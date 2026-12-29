@@ -1,0 +1,318 @@
+/// Dates and times where a clock hangs on the wall: a `Zone` tells what time it is there for a
+/// `std.time.Timestamp`, and which moment a date and time there means.
+///
+/// The moment stays std's `Timestamp` and the wall clock std's `DateTime`; the rules of a zone are pkg
+/// `time`'s. New here is the calendar arithmetic on top: a day later, the start of the week, the last
+/// moment of the month, also when the clocks change in between.
+///
+/// Days have 23 or 25 hours when the clocks change. `zone.add(t, Span { days: 1 })` is the same time
+/// tomorrow; `Span { hours: 24 }` is 24 hours from now.
+namespace fx.datetime
+
+/// A place's clock. Make one and keep it; its functions take a `Timestamp` each time.
+pub struct Zone {
+    /// `Europe/London`, `+03:00` or `UTC`
+    pub name: str
+    pub rules: time.TimeZone
+}
+pub fn Zone.utc() -> Zone { Zone { name: "UTC", rules: time.TimeZone.utc() } }
+/// A clock that is always as far ahead of UTC.
+pub fn Zone.fixed(ahead: std.time.Duration) -> Zone {
+    let secs = std.num.min<i64>(std.num.max<i64>(ahead.ns / BILLION, -86399), 86399)
+    let name = offset_text(secs)
+    Zone { rules: time.TimeZone.fixed(secs.to_i32(), name), name }
+}
+/// One of the system's zones by its name, such as `Europe/London`; read from its files, so keep it.
+pub fn Zone.load(name: str) -> Zone needs { std.sys.Fs } fails { NoZone } {
+    let rules = time.load_system(name) catch {
+        time.TzError { .. } => fail NoZone { name: name.clone() }
+        std.sys.IoError { .. } => fail NoZone { name: name.clone() }
+    }
+    Zone { name: name.clone(), rules }
+}
+/// `Europe/London`, `+03:00`, `+0300`, `GMT+3`, `UTC` or `Z`.
+pub fn Zone.named(text: str) -> Zone needs { std.sys.Fs } fails { NoZone } {
+    if text == "UTC" || text == "GMT" || text == "Z" { return Zone.utc() }
+    if parse_offset(text) is .Some(secs) { return Zone.fixed(std.time.seconds(secs)) }
+    Zone.load(text)?
+}
+/// The zone this machine is set to: `TZ` if it names one, or what `/etc/localtime` points to.
+pub fn Zone.here() -> Zone needs { std.sys.Fs, std.sys.Env } fails { NoZone } {
+    if std.sys.Env.var("TZ") is .Some(tz) && tz.len() > 0 {
+        let name = if tz.starts_with(":") { tz[1..].clone() } else { tz }
+        return Zone.named(name)?
+    }
+    let to = std.sys.Fs.read_link("/etc/localtime") catch { std.sys.IoError { .. } => fail NoZone { name: "/etc/localtime" } }
+    let halves = to.split("zoneinfo/")
+    if halves.len() < 2 { fail NoZone { name: to } }
+    Zone.named(halves[halves.len() - 1])?
+}
+/// There is no such zone, or the system has no file for it.
+@derive(Eq, Show)
+pub struct NoZone { pub name: str }
+
+priv const BILLION: i64 = 1000000000
+priv const DAY: i64 = 86400
+
+priv fn two(n: i64) -> str { if n < 10 { "0${n}" } else { "${n}" } }
+/// To the minute, as ISO 8601 has it.
+priv fn offset_text(secs: i64) -> str {
+    let n = std.i64.abs(to_minute(secs)) / 60
+    "${if to_minute(secs) < 0 { "-" } else { "+" }}${two(n / 60)}:${two(n % 60)}"
+}
+priv fn to_minute(secs: i64) -> i64 { std.i64.div_floor(secs + 30, 60) * 60 }
+/// `+03:00`, `+0300` or `+3`, with or without `GMT` or `UTC` in front; in seconds.
+priv fn parse_offset(text: str) -> Option<i64> {
+    let s = if text.starts_with("GMT") || text.starts_with("UTC") { text[3..] } else { text[0..] }
+    let b: [u8] = s
+    if b.len < 2 || (b[0] != 43 && b[0] != 45) { return .None }
+    let digits: u64 = 0
+    let n: i64 = 0
+    for i in 1..b.len {
+        if b[i] == 58 { if i != b.len - 3 || digits == 0 { return .None }; continue }
+        if b[i] < 48 || b[i] > 57 { return .None }
+        digits += 1
+        if digits > 4 { return .None }
+        n = n * 10 + (b[i] - 48).to_i64()
+    }
+    let colon = b.len > 3 && b[b.len - 3] == 58
+    let (hours, minutes) = if digits <= 2 && !colon { (n, 0i64) } else if digits >= 3 { (n / 100, n % 100) } else { return .None }
+    if hours > 23 || minutes > 59 { return .None }
+    let secs = hours * 3600 + minutes * 60
+    .Some(if b[0] == 45 { -secs } else { secs })
+}
+
+// from a moment to the wall and back
+
+/// How far the clock there is ahead of UTC at `t`, in seconds.
+pub fn Zone.offset(z: Zone, t: std.time.Timestamp) -> i64 { z.rules.offset_at(std.i64.div_floor(t.ns, BILLION)).offset_secs.to_i64() }
+/// What calendar and clock show there at `t`.
+pub fn Zone.read(z: Zone, t: std.time.Timestamp) -> std.time.DateTime { z.rules.date_time_at(t) }
+pub fn Zone.date(z: Zone, t: std.time.Timestamp) -> std.time.Date { z.read(t).date }
+pub fn Zone.weekday(z: Zone, t: std.time.Timestamp) -> std.time.Weekday { std.time.weekday(z.read(t).date) }
+
+/// Which moment is meant when the clocks change. When they go forward, some times are skipped; when they go back, some come twice.
+@derive(Eq, Copy, Show)
+pub enum Pick {
+    /// Skipped: as much later as the clocks were moved. Twice: the first.
+    Compatible
+    /// Skipped: as much earlier. Twice: the first.
+    Earlier
+    /// Skipped: as much later. Twice: the second.
+    Later
+    /// Neither: it fails.
+    Reject
+}
+/// Why a date and time there is no moment.
+@derive(Eq, Copy, Show)
+pub enum NoTime {
+    /// the clocks skipped it, and `Pick.Reject` was asked for
+    Skipped
+    /// it came twice, and `Pick.Reject` was asked for
+    Repeated
+    /// outside the years 1677 to 2262
+    OutOfRange
+}
+/// The moment when calendar and clock there show `dt`.
+pub fn Zone.at(z: Zone, dt: std.time.DateTime, pick: Pick = .Compatible) -> std.time.Timestamp fails { NoTime } {
+    let w = wall_secs(dt)
+    let ahead = match z.rules.resolve_local(w) {
+        .Unique(only) => only.offset_secs
+        .Ambiguous { earlier, later } => match pick { .Compatible | .Earlier => earlier.offset_secs, .Later => later.offset_secs, .Reject => fail NoTime.Repeated }
+        .Gap { before, after, .. } => match pick { .Compatible | .Later => before.offset_secs, .Earlier => after.offset_secs, .Reject => fail NoTime.Skipped }
+    }
+    in_range(stamp(w - ahead.to_i64(), dt.time.nano))?
+}
+priv fn in_range(t: Option<std.time.Timestamp>) -> std.time.Timestamp fails { NoTime } { let .Some(x) = t else { fail NoTime.OutOfRange }; x }
+/// Seconds since 1970 on the wall.
+priv fn wall_secs(dt: std.time.DateTime) -> i64 { std.time.days_from_civil(dt.date) * DAY + dt.time.hour.to_i64() * 3600 + dt.time.minute.to_i64() * 60 + dt.time.second.to_i64() }
+priv fn stamp(secs: i64, nano: u32) -> Option<std.time.Timestamp> {
+    // the first second of the range has no whole number of nanoseconds in it, hence the half steps
+    let up = if secs < 0 { secs + 1 } else { secs }
+    let rest = if secs < 0 { nano.to_i64() - BILLION } else { nano.to_i64() }
+    let ns = std.i64.checked_mul(up, BILLION) catch { std.Overflow => return .None }
+    .Some(std.time.Timestamp { ns: std.i64.checked_add(ns, rest) catch { std.Overflow => return .None } })
+}
+/// For the start and the end of something that began before 1677 or goes on after 2262.
+priv fn nearest_stamp(secs: i64, nano: u32) -> std.time.Timestamp { stamp(secs, nano) ?? std.time.Timestamp { ns: if secs < 0 { std.i64.MIN } else { std.i64.MAX } } }
+
+/// The moment for `w` on the wall with the offset `now` if it is right then too, so that within an hour
+/// that comes twice one stays in the same one; otherwise as `Compatible`.
+priv fn staying(z: Zone, w: i64, now: i64) -> i64 {
+    let secs = w - now
+    if z.rules.offset_at(secs).offset_secs.to_i64() == now { secs } else { compatible(z, w) }
+}
+priv fn compatible(z: Zone, w: i64) -> i64 {
+    match z.rules.resolve_local(w) {
+        .Unique(only) => w - only.offset_secs.to_i64()
+        .Ambiguous { earlier, .. } => w - earlier.offset_secs.to_i64()
+        .Gap { before, .. } => w - before.offset_secs.to_i64()
+    }
+}
+
+// arithmetic
+
+/// How far to go. Hours and less are time that passes; days and more are pages of the calendar.
+@derive(Eq, Copy, Show)
+pub struct Span { pub years: i64 = 0, pub months: i64 = 0, pub weeks: i64 = 0, pub days: i64 = 0, pub hours: i64 = 0, pub minutes: i64 = 0, pub seconds: i64 = 0, pub nanos: i64 = 0 }
+/// `t` and then `by`: first the time that passes, then years and months together (January 31st and one
+/// month is the last of February), then weeks and days. The time of day stays, as far as the clocks allow.
+pub fn Zone.add(z: Zone, t: std.time.Timestamp, by: Span) -> std.time.Timestamp fails { NoTime } {
+    let moved = std.time.Timestamp { ns: passed(t.ns, by) catch { std.Overflow => fail NoTime.OutOfRange } }
+    if by.years == 0 && by.months == 0 && by.weeks == 0 && by.days == 0 { return moved }
+    let dt = z.read(moved)
+    let (months, days) = pages(by) catch { std.Overflow => fail NoTime.OutOfRange }
+    let .Some(month) = std.time.add_months_checked(dt.date, months) else { fail NoTime.OutOfRange }
+    let .Some(date) = std.time.add_days_checked(month, days) else { fail NoTime.OutOfRange }
+    z.at(std.time.DateTime { date, time: dt.time })?
+}
+priv fn passed(ns: i64, by: Span) -> i64 fails { std.Overflow } {
+    let n = std.i64.checked_add(ns, by.nanos)?
+    n = std.i64.checked_add(n, std.i64.checked_mul(by.seconds, BILLION)?)?
+    n = std.i64.checked_add(n, std.i64.checked_mul(by.minutes, 60 * BILLION)?)?
+    std.i64.checked_add(n, std.i64.checked_mul(by.hours, 3600 * BILLION)?)?
+}
+priv fn pages(by: Span) -> (i64, i64) fails { std.Overflow } {
+    (std.i64.checked_add(by.months, std.i64.checked_mul(by.years, 12)?)?, std.i64.checked_add(by.days, std.i64.checked_mul(by.weeks, 7)?)?)
+}
+priv fn opposite(n: i64) -> i64 { std.i64.saturating_sub(0, n) }
+/// `by` back from `t`, in the same order as `add`.
+pub fn Zone.subtract(z: Zone, t: std.time.Timestamp, by: Span) -> std.time.Timestamp fails { NoTime } {
+    z.add(t, Span { years: opposite(by.years), months: opposite(by.months), weeks: opposite(by.weeks), days: opposite(by.days), hours: opposite(by.hours), minutes: opposite(by.minutes), seconds: opposite(by.seconds), nanos: opposite(by.nanos) })?
+}
+
+/// What to change on calendar and clock; what is None stays.
+@derive(Copy)
+pub struct Change { pub year: Option<i32> = .None, pub month: Option<std.time.Month> = .None, pub day: Option<std.time.Day> = .None, pub hour: Option<std.time.Hour> = .None, pub minute: Option<std.time.Minute> = .None, pub second: Option<std.time.Second> = .None, pub nano: Option<std.time.Nano> = .None }
+/// `t` with some of what the wall shows changed. A day that the month hasn't is its last one.
+pub fn Zone.set(z: Zone, t: std.time.Timestamp, to: Change) -> std.time.Timestamp fails { NoTime } {
+    let dt = z.read(t)
+    let year = to.year ?? dt.date.year
+    let month = to.month ?? dt.date.month
+    let last = std.time.days_in_month(year, month)
+    let day = to.day ?? dt.date.day
+    let date = std.time.Date { year, month, day: if day > last { std.time.Day(last) } else { day } }
+    let nano = to.nano ?? dt.time.nano
+    let there = std.time.DateTime { date, time: std.time.TimeOfDay { hour: to.hour ?? dt.time.hour, minute: to.minute ?? dt.time.minute, second: to.second ?? dt.time.second, nano } }
+    in_range(stamp(staying(z, wall_secs(there), z.offset(t)), nano))?
+}
+
+// the start, the end and the nearest
+
+@derive(Eq, Copy, Show)
+pub enum Unit { Second, Minute, Hour, Day, Week, Month, Year }
+priv fn is_clock(u: Unit) -> bool { u == .Second || u == .Minute || u == .Hour }
+priv fn first_of(year: i32, month: std.time.Month) -> i64 { std.time.days_from_civil(std.time.Date { year, month, day: 1 }) * DAY }
+priv fn steady(w: i64, size: i64) -> (i64, i64) { let from = std.i64.div_floor(w, size) * size; (from, from + size) }
+/// Where the unit around `w` starts and where the next one does, on the wall.
+priv fn around(w: i64, u: Unit, week: std.time.Weekday) -> (i64, i64) {
+    match u {
+        .Second => (w, w + 1)
+        .Minute => steady(w, 60)
+        .Hour => steady(w, 3600)
+        .Day => steady(w, DAY)
+        .Week => {
+            // 1970-01-01 was a Thursday
+            let from = std.i64.div_floor(w, DAY)
+            let back = std.i64.rem_floor(from + 3 - day_number(week), 7)
+            ((from - back) * DAY, (from - back + 7) * DAY)
+        }
+        .Month => { let d = std.time.civil_from_days(std.i64.div_floor(w, DAY)); let next = std.time.add_months(std.time.Date { year: d.year, month: d.month, day: 1 }, 1); (first_of(d.year, d.month), first_of(next.year, next.month)) }
+        .Year => { let d = std.time.civil_from_days(std.i64.div_floor(w, DAY)); (first_of(d.year, 1), first_of(d.year + 1, 1)) }
+    }
+}
+/// Monday is 0.
+priv fn day_number(d: std.time.Weekday) -> i64 { match d { .Mon => 0, .Tue => 1, .Wed => 2, .Thu => 3, .Fri => 4, .Sat => 5, .Sun => 6 } }
+priv fn settled(z: Zone, w: i64, u: Unit, now: i64) -> i64 { if is_clock(u) { staying(z, w, now) } else { compatible(z, w) } }
+
+/// The first moment of the second, minute, hour, day, week, month or year that `t` is in there.
+pub fn Zone.start_of(z: Zone, t: std.time.Timestamp, u: Unit, week: std.time.Weekday = .Sun) -> std.time.Timestamp {
+    let now = z.offset(t)
+    let (from, _) = around(std.i64.div_floor(t.ns, BILLION) + now, u, week)
+    nearest_stamp(settled(z, from, u, now), 0)
+}
+/// Its last moment, one nanosecond before the next one begins. When the clocks skip that, the moment before they are changed.
+pub fn Zone.end_of(z: Zone, t: std.time.Timestamp, u: Unit, week: std.time.Weekday = .Sun) -> std.time.Timestamp {
+    let now = z.offset(t)
+    let (_, next) = around(std.i64.div_floor(t.ns, BILLION) + now, u, week)
+    let w = next - 1
+    let secs = w - now
+    if !is_clock(u) || z.rules.offset_at(secs).offset_secs.to_i64() != now {
+        secs = match z.rules.resolve_local(w) {
+            .Unique(only) => w - only.offset_secs.to_i64()
+            .Ambiguous { later, .. } => w - later.offset_secs.to_i64()
+            .Gap { before, after, .. } => change_in(z, w - after.offset_secs.to_i64(), w - before.offset_secs.to_i64()) - 1
+        }
+    }
+    nearest_stamp(secs, 999999999)
+}
+/// The start of this one or of the next, whichever is nearer on the wall; the next one if it is as far.
+pub fn Zone.nearest(z: Zone, t: std.time.Timestamp, u: Unit, week: std.time.Weekday = .Sun) -> std.time.Timestamp {
+    let now = z.offset(t)
+    let w = std.i64.div_floor(t.ns, BILLION) + now
+    let (from, next) = around(w, u, week)
+    let nano = std.i64.rem_floor(t.ns, BILLION)
+    // twice the way back against the whole, without the seconds overflowing as nanoseconds
+    let back = (w - from) * 2 + (if nano * 2 >= BILLION { 1 } else { 0 })
+    let near = if back < next - from { from } else { next }
+    nearest_stamp(settled(z, near, u, now), 0)
+}
+/// The first second with another offset than `from` has, at `to` or before; the two must differ.
+priv fn change_in(z: Zone, from: i64, to: i64) -> i64 {
+    let old = z.rules.offset_at(from).offset_secs
+    let lo = from
+    let hi = to
+    while hi - lo > 1 {
+        let mid = lo + (hi - lo) / 2
+        if z.rules.offset_at(mid).offset_secs == old { lo = mid } else { hi = mid }
+    }
+    hi
+}
+/// The clocks are changed at `at` (seconds since 1970), from `before` to `after` seconds ahead of UTC.
+@derive(Eq, Copy, Show)
+pub struct Shift { pub at: i64, pub before: i64, pub after: i64 }
+/// When the clocks are changed there, after `from` and up to `to`. It looks at every day in between.
+pub fn Zone.shifts(z: Zone, from: std.time.Timestamp, to: std.time.Timestamp) -> Vec<Shift> { shifts_in(z, std.i64.div_floor(from.ns, BILLION), std.i64.div_floor(to.ns, BILLION)) }
+/// The same in seconds since 1970.
+pub fn shifts_in(z: Zone, from: i64, to: i64) -> Vec<Shift> {
+    let found: Vec<Shift> = []
+    let at = from
+    while at < to {
+        let end = if to - at > DAY { at + DAY } else { to }
+        let before = z.rules.offset_at(at).offset_secs
+        if z.rules.offset_at(end).offset_secs != before {
+            end = change_in(z, at, end)
+            found.push(Shift { at: end, before: before.to_i64(), after: z.rules.offset_at(end).offset_secs.to_i64() })
+        }
+        at = end
+    }
+    found
+}
+
+// text
+
+/// With the offset there: `1970-01-01T12:00:00.000+12:00`.
+pub fn Zone.iso(z: Zone, t: std.time.Timestamp) -> str {
+    let ahead = to_minute(z.offset(t))
+    let there = fx.datetime.iso(std.time.Timestamp { ns: std.i64.saturating_add(t.ns, ahead * BILLION) })
+    "${there[0..there.len() - 1]}${offset_text(ahead)}"
+}
+/// And its name: `2024-06-01T14:15:00.000+01:00[Europe/London]`. `fx.schema.Zoned` reads and saves this.
+pub fn Zone.iso_named(z: Zone, t: std.time.Timestamp) -> str { "${z.iso(t)}[${z.name}]" }
+/// `2024-12-25`, the date there.
+pub fn Zone.iso_date(z: Zone, t: std.time.Timestamp) -> str { std.time.format_civil(z.read(t), "%F") }
+/// As `std.time.format_civil` does it: `zone.format(t, "%a %e %b, %H:%M")`.
+pub fn Zone.format(z: Zone, t: std.time.Timestamp, how: str) -> str { std.time.format_civil(z.read(t), how) }
+
+/// A date and time without an offset, as on a wall: `2024-06-01 14:15`, `2024-06-01T14:15:30.5` or only `2024-06-01`.
+pub fn parse_civil(s: str) -> std.time.DateTime fails { std.Malformed } {
+    let b: [u8] = s
+    if b.len < 10 || (b.len > 10 && b[10] != 32 && b[10] != 84) { fail std.Malformed { at: std.num.min<u64>(b.len, 10) } }
+    let date = std.time.parse_date(s[0..10])?
+    if b.len == 10 { return std.time.DateTime { date, time: std.time.TimeOfDay { hour: 0, minute: 0, second: 0, nano: 0 } } }
+    // on a day every reader has, as if it were UTC, so an offset at the end is one too many
+    let time = if b.len == 16 { "${s[11..]}:00" } else { s[11..].clone() }
+    std.time.DateTime { date, time: std.time.utc(std.time.parse_rfc3339("1970-01-01T${time}Z")?).time }
+}
+/// Such a text, as the clock there: `london.parse("2024-06-01 14:15")`.
+pub fn Zone.parse(z: Zone, s: str, pick: Pick = .Compatible) -> std.time.Timestamp fails { std.Malformed, NoTime } { z.at(parse_civil(s)?, pick)? }

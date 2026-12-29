@@ -1,0 +1,106 @@
+/// The part for somebody else's page, without a connection.
+namespace ui_server
+
+struct Shop { name: str = "" }
+@derive(crossing.Wire)
+enum Heard1 { Name(str) }
+enum Act1 { Nothing }
+@derive(crossing.Wire)
+enum Fetch { Name, Slow }
+impl ui.Component<Heard1, Act1, Fetch> for Shop {
+    fn view(m: Shop, mut u: ui.Ui) -> Option<Heard1> { u.text(if m.name.is_empty() { "waiting" } else { m.name.clone() }, "w-[50vw]"); .None }
+    fn update(mut m: Shop, move msg: Heard1, mut _todo: ui_host.Todo<Act1, Fetch>) { let Heard1.Name(n) = move msg; m.name = n }
+    fn wants(m: Shop) -> Vec<ui_work.Job<Fetch>> {
+        let jobs: Vec<ui_work.Job<Fetch>> = [ui_work.Job { key: "slow", cmd: Fetch.Slow }]
+        if m.name.is_empty() { jobs.push(ui_work.Job { key: "name", cmd: Fetch.Name }) }
+        jobs
+    }
+}
+
+test "a part has what came in time, is sent once and whole, and leaves the rest to the browser" {
+    provide { std.sys.Host, NoAddresses } {
+        let hall = Hall.new(1)
+        std.sync.Shared.with_mutex(hall.posts) { mut all => let _ = all.put(7, Post {}) }
+        let seen = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let o = Options { folder: "" }
+        let ask = Ask { id: 7, url: "/", who: ui_site.Visitor {}, nonce: "", zstd: false, part: true, pictures: "", seen: seen.share() }
+        let .Some(v) = move came<Shop, Heard1, Act1, Fetch>(hall, o, move ask, { _who => Shop {} }) else { assert false; return }
+        let _ = settle<Shop, Act1, Fetch>(hall, o, mut v, v.began + 299)
+        assert !v.is_sent()
+        let w = crossing.Writer {}
+        crossing.put(Heard1.Name("Soup </script>"), mut w)
+        let _ = heard<Shop, Heard1, Act1, Fetch>(hall, mut v, Answer { visit: 7, key: "name", came: .Msg(crossing.done(move w)) })
+        let _ = settle<Shop, Act1, Fetch>(hall, o, mut v, v.began + 300)
+        assert v.is_sent() && v.until == v.began + 300
+        let .Some(p) = std.sync.Shared.with_mutex(hall.posts) { mut all => all.remove(7) } else { assert false; return }
+        assert p.over && (match p.head { .Some(.Page(status)) => status == 200u16, _ => false })
+        let text = std.text.from_utf8_lossy(p.text.view_of())
+        assert text.contains("<template shadowrootmode=\"open\">") && text.contains("Soup &lt;/script&gt;") && !text.contains("waiting")
+        assert text.contains("50cqw") && !text.contains("50vw") && !text.contains("<html")
+        assert text.contains("\"key\":\"name\"") && !text.contains("\"key\":\"slow\"")
+        v.end()
+        std.sync.Shared.release(move seen)
+        hall.close()
+    }
+}
+
+const LOGO: str = "{\"format\":1,\"files\":[{\"name\":\"a b.png\",\"kind\":\"image\",\"width\":1,\"height\":1,\"scales\":[{\"scale\":1,\"path\":\"a b.png\",\"sha256\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\"}]}]}"
+
+test "a browser keeps a picture only under the mark of what is in it" {
+    let o = Options { folder: "", assets: .Some(ui_host.Assets.read("/assets", LOGO)?) }
+    assert stays(o, "/assets/a%20b.png", "v=0123456789abcdef")
+    for (path, query) in [("/assets/a%20b.png", ""), ("/assets/a%20b.png", "v=0123456789abcdee"), ("/assets/a%20b.png", "v="), ("/assets/b.png", "v=0123456789abcdef"), ("/a%20b.png", "v=0123456789abcdef"), ("/assets/assets.json", "v=0123456789abcdef")] { assert !stays(o, path, query) }
+    assert !stays(Options { folder: "" }, "/assets/a%20b.png", "v=0123456789abcdef")
+}
+
+test "a page of another site gets the whole address of the pictures, and no host that is none" {
+    let o = Options { folder: "" }
+    assert pictures_at(o, "app.example:8080") == "//app.example:8080/assets/" && pictures_at(o, "[::1]:4180") == "//[::1]:4180/assets/"
+    for bad in ["", "a\"><script>", "a/b", "a b", "a@b", "a?b", "a#b", "a\\b"] { assert pictures_at(o, bad) == "" }
+    for address in ["https://app.example", "https://app.example/"] { assert pictures_at(Options { folder: "", address: address.clone() }, "inside:1") == "https://app.example/assets/" }
+}
+
+test "how large the part will be is said with what is asked for" {
+    let all: Vec<(str, Option<(f64, f64)>)> = [
+        ("text/html, */*", .None)
+        ("application/vnd.blood.part", .Some((600.0, 480.0)))
+        ("text/html;q=0.5, application/vnd.blood.part; width=500; height=420", .Some((500.0, 420.0)))
+        ("application/vnd.blood.part;width=0;height=99999999", .Some((600.0, 480.0)))
+        ("application/vnd.blood.parts", .None)
+    ]
+    for (accept, wanted) in all { assert part_size(accept) == wanted }
+}
+layer NoApp: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/api/all", 0)?; b.add(.Get, "/part", 1)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(r) { return r }
+        let r = http.Response.text(200, "all")
+        if req.route_id() == 1 { r.with_content_type("$PART; charset=utf-8") } else { r }
+    }
+}
+
+fn rule(nonce: str, by: [str]) -> str { for (name, value) in page_heads(nonce, false, false, by) { if name == "Content-Security-Policy" { return value.clone() } }; "" }
+
+test "every answer has the heads that keep others out, and no other site has a page of it in a frame unless it is named" {
+    let hall = Hall.new(1)
+    provide { NoApp } { provide { Doors(hall, []) } {
+        for at in ["/api/all", "/nothing"] {
+            let r = http.call_exchange(http.TestReq.get(at))
+            for (name, value) in serving.HEADS { assert r.headers_all(name) == [value.clone()] }
+        }
+    } }
+    hall.close()
+    let one: Vec<str> = ["https://example.com"]
+    // Also with `strict: false`, which has no nonce.
+    for nonce in ["n", ""] { assert rule(nonce, []).ends_with("frame-ancestors 'none'") && rule(nonce, one).ends_with("frame-ancestors https://example.com") }
+    assert rule("n", []).contains("'nonce-n'") && !rule("", []).contains("script-src")
+}
+test "a part has no head that would say something about the page of another site, which may send all of them on" {
+    let hall = Hall.new(1)
+    provide { NoApp } { provide { Doors(hall, []) } {
+        let r = http.call_exchange(http.TestReq.get("/part"))
+        for (name, _) in serving.HEADS { assert r.headers_all(name).is_empty() }
+    } }
+    hall.close()
+    for nonce in ["n", ""] { assert !page_heads(nonce, false, true, []).any({ h => h.0 == "Content-Security-Policy" }) }
+}

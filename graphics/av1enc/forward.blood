@@ -1,0 +1,212 @@
+namespace av1enc
+
+// The transforms forward: the steps of the inverse ones in `av1dec`, each turned over, from the last to
+// the first.
+
+@derive(Copy)
+struct Move {
+    turn: bool
+    a: u64
+    b: u64
+    c: [f32; 4]
+}
+
+struct Way {
+    special: u64
+    cosine: bool = false
+    /// Where every sample goes, and with which sign.
+    into: Vec<u64> = []
+    sign: Vec<f32> = []
+    moves: Vec<Move> = []
+    /// Where every coefficient comes from.
+    from: Vec<u64> = []
+}
+
+struct Forward {
+    ways: Vec<Way> = []
+    lanes: Vec<simd<f32, 8>> = []
+    temp: Vec<f32> = []
+}
+
+fn new_forward() -> Forward {
+    let f = Forward { lanes: Vec.filled<simd<f32, 8>>(64, all(0.0)), temp: Vec.filled<f32>(64 * 64, 0.0) }
+    for p in av1dec.all_programs() { f.ways.push(turned_over(p)) }
+    for i in 0..5 { f.ways[i].cosine = true }
+    f
+}
+
+fn turned_over(p: av1dec.Program) -> Way {
+    let w = Way { special: p.special }
+    let n = p.out.len()
+    for i in 0..n {
+        w.into.push(p.out[i])
+        w.sign.push(if p.minus[i] { -1.0 } else { 1.0 })
+        w.from.push(0)
+    }
+    for i in 0..n { w.from[p.take[i]] = i }
+    let i = p.steps.len()
+    while i > 0 {
+        i -= 1
+        let s = p.steps[i]
+        let part: f32 = 1.0 / 4096.0
+        w.moves.push(Move { turn: s.turn, a: s.a, b: s.b, c: [s.c[0].to_f32() * part, s.c[2].to_f32() * part, s.c[1].to_f32() * part, s.c[3].to_f32() * part] })
+    }
+    w
+}
+
+@inline(always)
+fn all(v: f32) -> simd<f32, 8> { std.simd.f32x8.splat(v) }
+
+// The steps of the short cosine transforms, written out. The samples are where `into` puts them, and the coefficients
+// where `from` looks for them: both ways are the same as in the lists of steps.
+@inline(always)
+fn cosine_4(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>, d: simd<f32, 8>) -> [simd<f32, 8>; 4] {
+    let (p, q, r, s) = (a + d, b + c, b - c, a - d)
+    let half = all(0.70710678)
+    [(p + q) * half, s * all(0.92387953) + r * all(0.38268343), (p - q) * half, s * all(0.38268343) - r * all(0.92387953)]
+}
+
+@inline(always)
+fn cosine_8(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    let e = cosine_4(v[0] + v[7], v[1] + v[6], v[2] + v[5], v[3] + v[4])
+    let (a, b, c, d) = (v[0] - v[7], v[1] - v[6], v[2] - v[5], v[3] - v[4])
+    let half = all(0.70710678)
+    let (p, q) = ((b + c) * half, (b - c) * half)
+    let (s, t, u, w) = (a + p, a - p, d + q, d - q)
+    [e[0], s * all(0.98078528) + u * all(0.19509032), e[1], t * all(0.83146961) - w * all(0.55557023),
+        e[2], t * all(0.55557023) + w * all(0.83146961), e[3], s * all(0.19509032) - u * all(0.98078528)]
+}
+
+fn Way.run(w: Way, mut v: [simd<f32, 8>]) {
+    if w.special != av1dec.PLAIN { return w.run_special(mut v) }
+    if w.cosine && v.len() == 4 {
+        let c = cosine_4(v[0], v[1], v[2], v[3])
+        for i in 0..4 { v[w.from[i]] = c[i] }
+        return
+    }
+    if w.cosine && v.len() == 8 {
+        let c = cosine_8([v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]])
+        for i in 0..8 { v[w.from[i]] = c[i] }
+        return
+    }
+    for s in w.moves {
+        let x = v[s.a]
+        let y = v[s.b]
+        if s.turn {
+            v[s.a] = x * all(s.c[0]) + y * all(s.c[1])
+            v[s.b] = x * all(s.c[2]) + y * all(s.c[3])
+        }
+        else {
+            v[s.a] = x + y
+            v[s.b] = x - y
+        }
+    }
+}
+
+fn Way.run_special(w: Way, mut v: [simd<f32, 8>]) {
+    if w.special == av1dec.SINE_4 {
+        let (a, b, c, d) = (v[0], v[1], v[2], v[3])
+        let (s1, s2, s3, s4) = (all(0.32251), all(0.60596), all(0.81641), all(0.92847))
+        v[0] = a * s1 + b * s2 + c * s3 + d * s4
+        v[1] = (a + b - d) * s3
+        v[2] = a * s4 - b * s1 - c * s3 + d * s2
+        v[3] = a * s2 - b * s4 + c * s3 - d * s1
+        return
+    }
+    let k = all(if w.special == av1dec.COPY_4 { 1.4142135 } else if w.special == av1dec.COPY_8 { 2.0 } else if w.special == av1dec.COPY_16 { 2.828427 } else { 4.0 })
+    for i in 0..w.from.len() { v[i] = v[i] * k }
+}
+
+/// Transforms the differences `from`, in rows as wide as the block, into eight times the coefficients at
+/// `x * h + y`, where `h` is the number of rows that are coded.
+@overflow(wrap)
+fn Forward.run(mut f: Forward, from: [i16], tx: u64, kind: u64, mut to: [f32]) {
+    let (wl, hl) = (av1dec.TXW[tx], av1dec.TXH[tx])
+    let w = 1u64 << wl
+    let h = 1u64 << hl
+    let rows = std.num.min(h, 32)
+    let cols = std.num.min(w, 32)
+    let down = av1dec.program_of(av1dec.DOWN[kind], hl)
+    let across = av1dec.program_of(av1dec.ACROSS[kind], wl)
+    let x: u64 = 0
+    while x < w {
+        {
+            let way = f.ways[down]
+            for i in 0..h {
+                let row = from[i * w + x..i * w + w]
+                let v: [f32; 8] = [0.0; 8]
+                if w == 4 { for j in 0..4 { v[j] = row[j].to_f32() } } else { for j in 0..8 { v[j] = row[j].to_f32() } }
+                let r = std.simd.f32x8.from_array(v)
+                f.lanes[way.into[i]] = if way.sign[i] < 0.0 { all(0.0) - r } else { r }
+            }
+            way.run(mut f.lanes[0..h])
+            for i in 0..rows {
+                let v = f.lanes[way.from[i]]
+                if w == 4 {
+                    let v = v.to_array()
+                    for j in 0..4 { f.temp[i * 4 + j] = v[j] }
+                }
+                else { v.store_slice(mut f.temp, i * w + x) }
+            }
+        }
+        x += 8
+    }
+    // The area is a power of two, and so is the scale but for a factor of the root of two.
+    let scale = all((if (wl + hl) & 1 == 1 { 11.313708f32 } else { 16.0 }) / (1u64 << ((wl + hl) / 2)).to_f32())
+    let y: u64 = 0
+    while y < rows {
+        let way = f.ways[across]
+        if w == 4 {
+            let v: [[f32; 8]; 4] = [[0.0; 8]; 4]
+            for i in 0..std.num.min(rows, 8) { for j in 0..4 { v[j][i] = f.temp[(y + i) * 4 + j] } }
+            for j in 0..4 { f.lanes[way.into[j]] = std.simd.f32x8.from_array(v[j]) * all(way.sign[j]) }
+        }
+        else {
+            let x: u64 = 0
+            while x < w {
+                let v = [all(0.0); 8]
+                for i in 0..std.num.min(rows, 8) { v[i] = std.simd.f32x8.load_slice(f.temp, (y + i) * w + x) }
+                let v = swap_sides(v)
+                for j in 0..8 {
+                    let r = v[j]
+                    f.lanes[way.into[x + j]] = if way.sign[x + j] < 0.0 { all(0.0) - r } else { r }
+                }
+                x += 8
+            }
+        }
+        way.run(mut f.lanes[0..w])
+        for i in 0..cols {
+            let v = f.lanes[way.from[i]] * scale
+            if rows == 4 {
+                let v = v.to_array()
+                for j in 0..4 { to[i * 4 + j] = v[j] }
+            }
+            else { v.store_slice(mut to, i * rows + y) }
+        }
+        y += 8
+    }
+}
+
+@inline(always)
+fn zip_low(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.f32x8.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3]])
+}
+
+@inline(always)
+fn zip_high(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.f32x8.from_array([x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7]])
+}
+
+@inline(always)
+fn zip_all(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] {
+    [zip_low(v[0], v[4]), zip_high(v[0], v[4]), zip_low(v[1], v[5]), zip_high(v[1], v[5]),
+        zip_low(v[2], v[6]), zip_high(v[2], v[6]), zip_low(v[3], v[7]), zip_high(v[3], v[7])]
+}
+
+// Zipping the first half with the second three times swaps rows and columns.
+@inline(always)
+fn swap_sides(v: [simd<f32, 8>; 8]) -> [simd<f32, 8>; 8] { zip_all(zip_all(zip_all(v))) }

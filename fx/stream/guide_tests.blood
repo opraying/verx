@@ -1,0 +1,91 @@
+/// The examples of `docs/FX_STREAM.md`.
+namespace fx.stream.guide
+
+@derive(std.Eq, std.Show) priv struct BadLine { line: str }
+priv fn price(move line: str) -> Result<i64, BadLine> {
+    try { .Ok(std.text.parse_i64(line)?) } catch { std.Malformed {} | std.Overflow {} => .Err(BadLine { line }) }
+}
+priv fn cheap(limit: i64, x: i64) -> bool { x <= limit }
+priv fn sum(move a: i64, move b: i64) -> i64 { a + b }
+
+/// Bytes in pieces, as a file or a socket gives them.
+priv fn total(move pieces: Vec<Vec<u8>>, limit: i64) -> i64 fails { BadLine } {
+    fx.stream.items(pieces)
+        .decode_utf8()
+        .lines()
+        .may_fail(fx.stream.failure<BadLine>())
+        .try_map(price)
+        .filter_with(limit, cheap)
+        .try_run(fx.stream.fold<i64, i64>(0, sum))?
+}
+test "guide: bytes to a sum" {
+    let pieces: Vec<Vec<u8>> = [std.bytes.of_str("10\n2"), std.bytes.of_str("0\n300\n")]
+    assert total(pieces.clone(), 100)? == 30
+    let bad: Vec<Vec<u8>> = [std.bytes.of_str("10\nten\n")]
+    assert (try total(bad, 100)) is .Err(BadLine { line: "ten" })
+}
+
+priv fn label(move n: i64) -> str { "${n}%" }
+test "guide: a user interface takes what is there, once a turn" {
+    let ch = std.sync.Channel.new<i64>(0)
+    let progress = fx.stream.poll<i64>(ch).changes().map(label)
+    let shown: Vec<str> = []
+    for n in [10i64, 10, 40] { let _ = ch.send(n) }
+    assert progress.ready(mut shown, 100) is .Wait
+    assert shown == ["10%", "40%"]
+    progress.close()
+    std.sync.Channel.release(move ch)
+}
+priv fn asked(move text: str) -> str { "find ${text}" }
+test "guide: a search field waits until the typing stops" {
+    let typed = fx.queue.stream<str, std.tasks.NoError>(fx.queue.unbounded<str, std.tasks.NoError>())
+        .debounce(std.time.millis(300))
+        .changes()
+        .map(asked)
+    let asks: Vec<str> = []
+    // On a key: put the text in.
+    let _ = typed.put("b")
+    let _ = typed.put("blood")
+    // Once a frame, at the time `now`. `t.wakes()` says when the next frame is needed at the latest.
+    let now: u64 = 0
+    let t = fx.stream.at(now)
+    assert typed.ready_at(mut t, mut asks, 10) is .Wait
+    assert asks.len() == 0 && t.wakes() == .Some(300000000)
+    let later = fx.stream.at(300000000)
+    let _ = typed.ready_at(mut later, mut asks, 10)
+    assert asks == ["find blood"]
+    typed.close()
+}
+
+/// Writes the lines in batches: 100 at once, or what there is after a second.
+priv fn save(lines: std.sync.Channel<str>, mut written: Vec<u64>) needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    fx.stream.receive<str>(lines).group_within(100, std.time.seconds(1)).live_each({ move batch => written.push(batch.len()) })?
+}
+test "guide: batches by size and time" {
+    let lines = std.sync.Channel.new<str>(0)
+    defer (move lines).release()
+    for _ in 0..250 { let _ = lines.send("x") }
+    lines.close()
+    let written: Vec<u64> = []
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } { save(lines, mut written)? }
+    assert written == [100, 100, 50]
+}
+
+priv fn fetch_page(move n: i64) -> Result<i64, BadLine> { if n == 3 { .Err(BadLine { line: "3" }) } else { .Ok(n * 100) } }
+test "guide: up to four at once, in order" {
+    let sizes: Vec<i64> = []
+    let bad: u64 = 0
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        fx.stream.items<i64>([1, 2, 3, 4]).par_each(4, |move n: i64| -> Result<i64, BadLine> { fetch_page(n) }, |move r: Result<i64, BadLine>| {
+            match r { .Ok(size) => sizes.push(size), .Err(_) => bad = bad + 1 }
+        })?
+    }
+    assert sizes == [100, 200, 400] && bad == 1
+}
+test "guide: a buffer between a slow source and a slow reader" {
+    let sum = provide { std.tasks.PoolTasks } {
+        fx.stream.gather<i64, i64>(1, 16, |_i: u64, ch: std.sync.Channel<i64>| { fx.stream.iter<std.Range, u64>(std.iter.range(0, 100)).map({ move n => n.to_i64() }).into_channel(ch) },
+            |ch: std.sync.Channel<i64>| -> i64 { fx.stream.receive<i64>(ch).run(fx.stream.fold<i64, i64>(0, sum)) })
+    }
+    assert sum == 4950
+}

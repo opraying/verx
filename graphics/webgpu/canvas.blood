@@ -1,0 +1,227 @@
+/// A picture that is drawn on something shown.
+namespace webgpu
+
+/// What the shaders of a canvas may read of it, at the buffer `Canvas.moment`: its size in pixels, how many of them are one point,
+/// and the seconds since it was first drawn.
+pub const MOMENT: str = "struct Canvas { size: vec2f, scale: f32, time: f32 }"
+pub const MOMENT_SIZE: u64 = 16
+
+/// The numbers of `Canvas.view` and `Canvas.moment`, for backends.
+pub const VIEW: u32 = 1
+pub const NOW: u32 = 2
+
+/// Made once and there as long as it is asked for: the numbers from `first` up to `end`, of which `id` is the one that was wanted.
+struct Kept { key: str, id: Id, first: u32, end: u32, used: bool = true, wrote: u64 = 0 }
+
+/// What an app draws on. A view declares all of it each time, as it does with everything else; what is the same as before
+/// costs nothing.
+///
+/// ```blood
+/// u.gpu("w-full h-60 rounded-xl") { mut g =>
+///     let ring = g.once("ring") { mut d =>
+///         let code = d.create_shader_module(RING)
+///         d.create_render_pipeline(vertex: .{ module: code }, fragment: .Some(.{ module: code }))
+///     }
+///     g.pass() { mut p =>
+///         p.set_pipeline(ring)
+///         p.draw(3)
+///     }
+/// }
+/// ```
+pub struct Canvas {
+    device: Device
+    kept: Vec<Kept> = []
+    commands: Vec<Command> = []
+    going: bool = false
+    opaque: bool = false
+    /// What was handed on last.
+    was: Vec<Command> = []
+    was_going: bool = false
+    was_opaque: bool = false
+    drawn: bool = false
+    problem: Option<str> = .None
+}
+
+/// What has to be done for a canvas to show something else than before.
+@derive(Eq) pub struct Frame {
+    pub owner: u64
+    /// First, and once.
+    pub setup: Vec<Op>
+    /// Whenever it is drawn.
+    pub commands: Vec<Command>
+    /// It is drawn with every frame of the display.
+    pub going: bool
+    pub opaque: bool
+}
+
+pub fn Canvas.numbered(owner: u64) -> Canvas { Canvas { device: Device.numbered(owner) } }
+
+/// What is drawn on: the texture that is shown next.
+pub fn Canvas.view(c: Canvas) -> TextureView { TextureView { id: Id { owner: c.device.owner, number: VIEW } } }
+/// The uniform buffer with the size and the time, as `MOMENT` says. It is right for every frame without the app doing anything.
+pub fn Canvas.moment(c: Canvas) -> Buffer { Buffer { id: Id { owner: c.device.owner, number: NOW } } }
+
+/// Draw it again with every frame of the display, with another time. The view is not asked for that.
+pub fn Canvas.animate(mut c: Canvas) { c.going = true }
+/// Nothing behind it is seen, which is less work for the system.
+pub fn Canvas.opaque(mut c: Canvas) { c.opaque = true }
+
+/// What was wrong with what it drew last. It shows what it did before that.
+pub fn Canvas.problem(c: Canvas) -> Option<str> { c.problem.clone() }
+
+/// What `make` makes, the first time. It is there until a view does not ask for this key any more, so put into the key what it
+/// is made of: when the code of a shader changes, so does what is made of it.
+pub fn Canvas.once<T: Resource>(mut c: Canvas, key: str, make: |mut Device| -> T) -> T {
+    for k in mut c.kept { if k.key == key { k.used = true; return Resource.with_id(k.id) } }
+    let first = c.device.next
+    let made = make(mut c.device)
+    c.kept.push(Kept { key: key.clone(), id: made.id_of(), first, end: c.device.next })
+    made
+}
+
+/// A buffer with these bytes for a uniform or for vertices, written again only when they are others.
+pub fn Canvas.buffer(mut c: Canvas, key: str, data: Data, usage: u32 = UNIFORM) -> Buffer {
+    let bytes = padded(data.bytes)
+    let size = bytes.len()
+    let full = "$key $size $usage"
+    let b: Buffer = c.once(full) { mut d => d.create_buffer(size: size, usage: usage | COPY_DST) }
+    let now = bytes.hash()
+    for k in mut c.kept {
+        if k.key != full || k.wrote == now { continue }
+        k.wrote = now
+        c.device.ops.push(.WriteBuffer { buffer: b.id, offset: 0, data: bytes.clone() })
+    }
+    b
+}
+
+/// A texture to draw on that is always as large as the canvas: for depth, or for more samples than one. It cannot be in a bind group.
+pub fn Canvas.attachment(mut c: Canvas, format: TextureFormat, sample_count: u32 = 1) -> TextureView {
+    c.once("attachment $format $sample_count") { mut d =>
+        let id = d.name()
+        d.ops.push(.CreateAttachment { id, format, sample_count })
+        TextureView { id }
+    }
+}
+
+/// How a pass on the canvas begins. `depth` and `samples` are attachments.
+@derive(Copy, Eq) pub struct Onto { pub clear: Color = Color { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }, pub depth: Option<TextureView> = .None, pub samples: Option<TextureView> = .None }
+
+/// Draw on the canvas, over nothing or over `clear`.
+pub fn Canvas.pass(mut c: Canvas, on: Onto = Onto {}, draw: |mut RenderPass| -> ()) {
+    let Onto { clear, depth, samples } = on
+    let view = c.view()
+    // With several samples they are drawn on, and what comes of them is on the canvas.
+    let color = match samples {
+        .Some(many) => ColorAttachment { view: many, resolve_target: .Some(view), load: .Clear(clear), store: .Discard }
+        .None => ColorAttachment { view, load: .Clear(clear) }
+    }
+    let deep: Option<DepthStencilAttachment> = match depth { .Some(d) => .Some(DepthStencilAttachment { view: d, depth_store: .Discard }), .None => .None }
+    let e = c.device.create_command_encoder()
+    let p = e.begin_render_pass(color_attachments: [color], depth_stencil_attachment: deep)
+    draw(mut p)
+    p.end(mut e)
+    c.submit(e.finish())
+}
+
+/// Work something out before what is drawn after it, and again with every frame.
+pub fn Canvas.compute(mut c: Canvas, work: |mut ComputePass| -> ()) {
+    let e = c.device.create_command_encoder()
+    let p = e.begin_compute_pass()
+    work(mut p)
+    p.end(mut e)
+    c.submit(e.finish())
+}
+
+/// Commands for every frame. What is to happen once is submitted to the `Device` in `once`.
+pub fn Canvas.submit(mut c: Canvas, move commands: CommandBuffer) {
+    let CommandBuffer { commands: more } = move commands
+    c.commands.append_move(move more)
+}
+
+/// The color of every point, worked out by `code`: WGSL with a function for the fragment stage.
+///
+/// ```blood
+/// g.effect("@fragment fn main(@builtin(position) at: vec4f) -> @location(0) vec4f { return vec4f(at.xy / canvas.size, 0.5, 1.0); }")
+/// ```
+///
+/// The code may use `canvas`, a `MOMENT`. With `data` it has a `@group(0) @binding(1) var<uniform>` of its own for that.
+pub fn Canvas.effect(mut c: Canvas, code: str, data: Data = Data {}) {
+    let more = !data.bytes.is_empty()
+    let key = "effect ${code.hash()} $more"
+    let pipeline: RenderPipeline = c.once(key) { mut d =>
+        let entries: Vec<BindGroupLayoutEntry> = [BindGroupLayoutEntry { binding: 0, visibility: IN_VERTEX | IN_FRAGMENT, ty: BindingType.UNIFORM }]
+        if more { entries.push(BindGroupLayoutEntry { binding: 1, visibility: IN_VERTEX | IN_FRAGMENT, ty: BindingType.UNIFORM }) }
+        let group = d.create_bind_group_layout(entries: entries)
+        let layout = d.create_pipeline_layout(bind_group_layouts: [group])
+        // Behind the code, so that the lines a mistake is on are those of the code.
+        let module = d.create_shader_module(effect_code(code))
+        d.create_render_pipeline(layout: .Some(layout), vertex: .{ module: module, entry_point: "canvas_corner" }, fragment: .Some(.{ module: module }))
+    }
+    let moment = c.moment()
+    let entries: Vec<BindGroupEntry> = [BindGroupEntry { binding: 0, resource: .Buffer(moment) }]
+    if more { entries.push(BindGroupEntry { binding: 1, resource: .Buffer(c.buffer("effect", data.clone().end())) }) }
+    let of = data.clone().end().bytes.len()
+    let group: BindGroup = c.once("$key group $of") { mut d =>
+        let layout = d.get_bind_group_layout(pipeline, 0)
+        d.create_bind_group(layout: layout, entries: entries.clone())
+    }
+    c.pass() { mut p =>
+        p.set_pipeline(pipeline)
+        p.set_bind_group(0, group)
+        p.draw(3)
+    }
+}
+/// All of the shader of an effect.
+pub fn effect_code(code: str) -> str { "$code\n$FILL" }
+/// One triangle that covers everything.
+const FILL: str = "struct Canvas { size: vec2f, scale: f32, time: f32 }\n@group(0) @binding(0) var<uniform> canvas: Canvas;\n@vertex fn canvas_corner(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i & 1u) * 4.0 - 1.0, f32(i >> 1u) * 4.0 - 1.0, 0.0, 1.0); }"
+
+// -- For who has canvases ---------------------------------------------------------
+
+/// Before it is drawn on again.
+pub fn Canvas.begin(mut c: Canvas) {
+    c.commands = []
+    c.going = false
+    c.opaque = false
+    for k in mut c.kept { k.used = false }
+}
+
+/// After that: what is to be done, or nothing if it looks as before.
+pub fn Canvas.finish(mut c: Canvas) -> Option<Frame> {
+    c.let_go()
+    let same = c.drawn && c.device.ops.is_empty() && c.commands == c.was && c.going == c.was_going && c.opaque == c.was_opaque
+    if same { return .None }
+    c.drawn = true
+    c.was = c.commands.clone()
+    c.was_going = c.going
+    c.was_opaque = c.opaque
+    .Some(Frame { owner: c.device.owner, setup: c.device.take(), commands: std.mem.take(mut c.commands), going: c.going, opaque: c.opaque })
+}
+
+fn Canvas.let_go(mut c: Canvas) {
+    let left: Vec<Kept> = []
+    for k in move std.mem.take(mut c.kept) {
+        if k.used { left.push(k) } else { for n in k.first..k.end { c.device.ops.push(.Drop(Id { owner: c.device.owner, number: n })) } }
+    }
+    c.kept = left
+}
+
+/// What the GPU said of the last frame. Whether that is something else than before. After a problem all of it is made again the
+/// next time, so that the same is said as long as nothing is better.
+pub fn Canvas.told(mut c: Canvas, move problem: Option<str>) -> bool {
+    if problem is .Some(_) {
+        for k in mut c.kept { k.used = false }
+        c.let_go()
+        c.drawn = false
+    }
+    if c.problem == problem { return false }
+    c.problem = move problem
+    true
+}
+
+/// Everything it made is gone: make it again.
+pub fn Canvas.lost(mut c: Canvas) {
+    c.kept = []
+    c.device.ops = []
+    c.drawn = false
+}

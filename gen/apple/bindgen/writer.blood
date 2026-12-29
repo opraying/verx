@@ -1,0 +1,285 @@
+/// One framework as a Blood package: a file for each class, and one each for what belongs to none.
+namespace apple_bindgen
+
+struct Writer {
+    framework: str,
+    package: str,
+    platforms: Vec<str>,
+    docs: Map<str, str>,
+    on: Map<str, Availability>,
+    files: Vec<emit.File>,
+    /// The operations of each extern service, see `sys_of`.
+    sys: Map<str, str>,
+    sys_names: emit.Taken,
+    /// Whether a function that belongs to no class is called.
+    has_functions: bool,
+    /// `NSView -frame` to `Sys.ns_view_frame`, for calls that are declared.
+    calls: Map<str, str>,
+    symbols: Set<str>,
+    /// The type of a method's body to the call in `Bodies` that makes it.
+    shapes: Map<str, str>,
+    shape_names: emit.Taken,
+    bodies: Map<str, str>,
+    /// The same for blocks as arguments, made by `Blocks`.
+    block_shapes: Map<str, str>,
+    block_names: emit.Taken,
+    blocks: Map<str, str>,
+    /// And for blocks that a body is given, called by `Calls`.
+    call_shapes: Map<str, str>,
+    call_names: emit.Taken,
+    handler_calls: Map<str, str>,
+    skipped: Vec<emit.Skipped>,
+    written: u64,
+    /// `NsInputStream.read` for each function that people wrote themselves.
+    by_hand: Set<str>,
+    /// C functions that are called through `newer.c`.
+    jumps: Vec<str>,
+}
+
+pub fn Model.write(mut m: Model, at: u64, by_hand: emit.ByHand) -> emit.Output {
+    let f = m.frameworks[at].clone()
+    let package = package_of(f.name)
+    let w = Writer {
+        framework: f.name.clone(), package: package.clone(), platforms: f.platforms.clone(), docs: f.docs.clone(), on: f.on.clone(),
+        files: [], sys: Map.new(), sys_names: emit.Taken.new(), has_functions: false, calls: Map.new(), symbols: Set.new(),
+        shapes: Map.new(), shape_names: emit.Taken.new(), bodies: Map.new(),
+        block_shapes: Map.new(), block_names: emit.Taken.new(), blocks: Map.new(),
+        call_shapes: Map.new(), call_names: emit.Taken.new(), handler_calls: Map.new(), skipped: [], written: 0, by_hand: Set.new(), jumps: []
+    }
+    for name in by_hand.functions { let _ = w.by_hand.insert(name.clone()) }
+    let homes = m.enum_homes(f, package)
+    // Protocols first, so that a protocol's own file declares its calls and the classes use them.
+    for protocols in [true, false] {
+        for c in f.classes {
+            let is_protocol = match m.classes.lookup(c.name) { .Some(k) => k.is_protocol, .None => false }
+            if is_protocol == protocols && w.is_here("class:${c.name}") { w.write_class(mut m, c, homes) }
+        }
+    }
+    w.write_loose_enums(m, homes)
+    w.write_numbers(f)
+    w.write_c_objects(mut m, f)
+    w.write_functions(mut m, f)
+    w.write_records(m)
+    w.write_bodies()
+    w.write_blocks()
+    w.write_calls()
+    w.write_jumps()
+    w.write_sys()
+    w.write_bundle(m, by_hand)
+    for s in by_hand.symbols { let _ = w.symbols.insert(s.clone()) }
+    let manifest = w.manifest(m, by_hand)
+    emit.Output { files: w.files.clone(), manifest, skipped: w.skipped.clone(), written: w.written }
+}
+
+/// What says that a service may be called on any thread. The objects of Foundation are for one thread at a time, but for no certain one;
+/// those of AppKit and UIKit are for the main thread. What Security answers may take long, so it is best asked on another thread.
+fn Writer.anywhere(w: Writer) -> str { if w.framework == "Foundation" || w.framework == "Security" { "shareable " } else { "" } }
+
+fn Writer.page(w: Writer, about: str) -> emit.Page { emit.Page.new(w.package, about, "the ${w.framework} headers by `gen/apple/bindgen`") }
+
+fn Writer.finish(mut w: Writer, name: str, move page: emit.Page) {
+    w.files.push(emit.File { name: "$name.blood", text: page.text() })
+}
+
+/// The extern service with the calls of the class whose file is `file`: `SysV` for `ns_view`, `Sys` for functions of no class. Blood goes
+/// through all services of a bundle wherever a function that needs it is called, and through all operations of a service in each
+/// function that calls one. So neither one for each class will do, which gave AppKit a thousand, nor one for a framework: with
+/// some hundred operations in each, checking the bindings and what is built on them costs least (`docs/BLOOD_DEFECTS.md`).
+fn sys_of(file: str) -> str {
+    if file == "functions" { return "Sys" }
+    let parts = file.split("_")
+    let word = if parts.len() > 1 { parts[1].clone() } else { parts[0].clone() }
+    "Sys${emit.uppercase(word[0..1])}"
+}
+fn is_sys(service: str) -> bool { service.ends_with("Sys") || service.starts_with("Sys") && service.len() == 4 }
+fn Writer.sys_services(w: Writer) -> Vec<str> {
+    let names = [k.clone() for k in w.sys.keys_view()]
+    names.sort()
+    names
+}
+
+fn Writer.write_sys(mut w: Writer) {
+    let names = w.sys_services()
+    if names.is_empty() { return }
+    let page = w.page("The calls themselves, unchecked: a `Ref` keeps nothing alive.")
+    for name in names { page.define([], "pub ${w.anywhere()}extern service $name {\n${w.sys.get(name) ?? continue}}") }
+    w.finish("sys", move page)
+}
+
+/// The name to call `code` by, which is a declaration with `#` for its name. It is declared once for the framework, and
+/// called after `file`, the class that is the first to need it.
+fn Writer.call(mut w: Writer, file: str, key: str, name: str, symbol: str, code: str) -> str {
+    if w.calls.lookup(key) is .Some(known) { return known }
+    if file == "functions" { w.has_functions = true }
+    let op = w.sys_names.claim(emit.shortened(if file == "functions" { name.clone() } else { "${file}_$name" }, 110))
+    let service = sys_of(file)
+    let known = w.sys.lookup(service) ?? ""
+    if !known.is_empty() { known.push("\n") }
+    known.push(code.replace("#", op))
+    known.push("\n")
+    let full = "$service.$op"
+    w.sys.insert(service, move known)
+    w.calls.insert(key.clone(), full.clone())
+    let _ = w.symbols.insert(symbol.clone())
+    full
+}
+
+/// Whether any system has it.
+fn Writer.is_here(w: Writer, key: str) -> bool {
+    match w.on.lookup(key) { .Some(a) => !a.on.is_empty(), .None => true }
+}
+
+/// 140000 is 14, 100700 is 10.7.
+fn version(n: u64) -> str {
+    let minor = n / 100 % 100
+    if minor == 0 { "${n / 10000}" } else { "${n / 10000}.$minor" }
+}
+
+/// The first paragraph of the header's comment, then `apple`, which is what to search the documentation for. Systems
+/// are only named where they differ from those that have `within`, a class or, if empty, the framework.
+fn Writer.doc_of(w: Writer, key: str, apple: str, within: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if w.docs.lookup(key) is .Some(text) && !is_heading(text) {
+        for line in text.split("¶") {
+            let t = line.trim().replace("\\c ", "")
+            if t.is_empty() { if out.is_empty() { continue } else { break } }
+            if t.starts_with("- ") && !out.is_empty() { break }
+            for l in emit.wrapped(t) { out.push(l.clone()) }
+        }
+        if !out.is_empty() { out.push("") }
+    }
+    let tail = apple.clone()
+    if w.on.lookup(key) is .Some(a) {
+        tail.push(w.since_text(a))
+        tail.push(w.where_text(a, key, within))
+        let deprecated: Vec<str> = []
+        for p in a.on { if p.deprecated { deprecated.push(platform_name(p.platform)) } }
+        if !deprecated.is_empty() {
+            tail.push(if deprecated.len() == a.on.len() { ". Deprecated" } else { ". Deprecated on ${std.text.join(deprecated, ", ")}" })
+            if w.docs.lookup("depmsg:$key") is .Some(why) { tail.push(": ${why.replace("¶", " ")}") }
+        }
+    }
+    for l in emit.wrapped(tail) { out.push(l.clone()) }
+    out
+}
+
+/// "Geometry and layer hierarchy properties.": the header's title for a group, which clang gives to its first method.
+fn is_heading(text: str) -> bool {
+    let t = text.trim()
+    !t.contains("¶") && t.split(" ").len() <= 7 && (t.ends_with(" methods.") || t.ends_with(" properties."))
+}
+
+fn platform_name(p: str) -> str {
+    match p { "macos" => "macOS", "ios" => "iOS", "tvos" => "tvOS", "visionos" => "visionOS", "watchos" => "watchOS", _ => p.clone() }
+}
+
+/// The class each enum is written with: the one whose name begins it. `NSWindowStyleMask` goes to `NSWindow`.
+fn Model.enum_homes(m: Model, f: Framework, package: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for group in m.enums.keys_view() {
+        let e = m.enums.get(group) ?? continue
+        if e.package != package { continue }
+        let best = ""
+        let own = words(group)
+        for c in f.classes {
+            let ws = words(c.name)
+            if ws.len() > 1 && emit.common(ws, own) == ws.len() && c.name.len() > best.len() && Class.extends(c) is .None { best = c.name.clone() }
+        }
+        out.insert(group.clone(), best)
+    }
+    out
+}
+
+fn Writer.write_loose_enums(mut w: Writer, m: Model, homes: Map<str, str>) {
+    let page = w.page("Enums that go with no class.")
+    let any = false
+    for group in homes.keys_view() {
+        let home = homes.get(group) ?? continue
+        let e = m.enums.get(group) ?? continue
+        if (home.is_empty() || !w.is_here("class:$home")) {
+            w.write_enum(m, e, mut page)
+            any = true
+        }
+    }
+    if any { w.finish("enums", move page) }
+}
+
+fn Writer.write_numbers(mut w: Writer, f: Framework) {
+    let page = w.page("Numbers the headers define outside any enum.")
+    let taken = emit.Taken.new()
+    let any = false
+    for k in f.constants {
+        if emit.is_identifier(k.group) || !k.text.is_empty() || !emit.is_identifier(k.name) || !w.is_here("const:${k.name}") { continue }
+        let label = taken.claim(emit.uppercase(snake(k.name)))
+        page.define(w.doc_of("const:${k.name}", "`${k.name}`", ""), "pub const $label: i64 = ${k.value}")
+        any = true
+    }
+    if any { w.finish("numbers", move page) }
+}
+
+fn Writer.write_records(mut w: Writer, m: Model) {
+    let page = w.page("Structs that go by value.")
+    let any = false
+    for name in m.records.keys_view() {
+        let r = m.records.get(name) ?? continue
+        if r.package != w.package { continue }
+        // Blood wants a large value to be moved or cloned, not copied unseen.
+        let derived = if r.bytes > 64 { "Eq, Show" } else { "Copy, Eq, Show" }
+        let code = "@derive($derived)\n@repr(C)\npub struct $name {\n"
+        for field in r.fields { code.push("    pub $field,\n") }
+        code.push("}")
+        page.define(["`${r.c_name}`"], code)
+        any = true
+    }
+    if any { w.finish("structs", move page) }
+}
+
+/// Holds the bundles of the packages below too, so that a program provides only the topmost.
+fn Writer.write_bundle(mut w: Writer, m: Model, by_hand: emit.ByHand) {
+    let names: Vec<str> = []
+    for s in by_hand.services { names.push(s.clone()) }
+    for s in w.sys_services() { names.push(s.clone()) }
+    if !w.bodies.is_empty() { names.push("Bodies") }
+    if !w.blocks.is_empty() { names.push("Blocks") }
+    if !w.handler_calls.is_empty() { names.push("Calls") }
+    names.sort()
+    let code = "pub bundle ${w.framework} = {\n    objc.Objects,\n    objc.Subclasses,\n    objc.Replies,\n"
+    for f in m.frameworks {
+        let p = package_of(f.name)
+        if p == w.package { break }
+        if w.uses(p, by_hand) { code.push("    $p.${f.name},\n") }
+    }
+    // Whoever can use this framework at all is not on these.
+    if w.platforms.len() == 1 && w.platforms[0] == "macos" {
+        code.push("    objc.MacOs,\n")
+    } else {
+        for p in PLATFORMS { if !w.platforms.contains(p) { code.push("    ${lacking(p)},\n") } }
+    }
+    for n in names { code.push("    $n,\n") }
+    code.push("}")
+    let page = w.page("The whole of ${w.framework}.")
+    page.define(["Provide this to call anything in the package, and write `needs { ${w.package}.${w.framework} }` in functions of your own that do."], code)
+    w.files.push(emit.File { name: "${w.package}.blood", text: page.text() })
+}
+
+fn Writer.uses(w: Writer, package: str, by_hand: emit.ByHand) -> bool {
+    for f in w.files { if f.text.contains("$package.") { return true } }
+    by_hand.code.contains("$package.")
+}
+
+fn Writer.manifest(w: Writer, m: Model, by_hand: emit.ByHand) -> str {
+    let deps: Vec<str> = ["bloodobjc"]
+    let test_deps: Vec<str> = []
+    for p in m.order {
+        if p == w.package { break }
+        if w.uses(p, by_hand) { deps.push(p.clone()) } else if by_hand.test_code.contains("$p.") { test_deps.push(p.clone()) }
+    }
+    let links = ""
+    let c_sources = by_hand.c_sources.clone()
+    if !w.jumps.is_empty() { c_sources.push("sdk/newer.c") }
+    if !c_sources.is_empty() { links.push("        common: Link { c_sources: [\"${std.text.join(c_sources, "\", \"")}\"] }\n") }
+    // A static library for iOS cannot name frameworks. The app it goes into links them.
+    if w.platforms.contains("macos") { links.push("        macos: Link { frameworks: [\"${w.framework}\"] }\n") }
+    let out = emit.Manifest { by: "gen/apple/bindgen", home: "bindings/apple", package: w.package.clone(), deps, test_deps, symbols: w.symbols.clone(), links }
+    out.text(by_hand)
+}

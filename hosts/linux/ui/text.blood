@@ -1,0 +1,328 @@
+/// Styled text: one Pango layout for each node with words, drawn by its box. The rules are those of the other systems: CSS puts
+/// half of the extra height of a line above its letters.
+namespace ui_gtk
+
+/// Pango counts in these.
+const FINE: f64 = 1024.0
+const UNBOUNDED: f64 = 100000.0
+
+fn fine(n: f64) -> i32 { std.f64.round(n * FINE).to_i32() }
+
+/// Weights go up to 1000 in steps of their own.
+fn weight_of(css: i32) -> pango.Weight { pango.Weight.from_raw(std.num.clamp(css, 1, 1000)) }
+
+fn font_of(s: fabric.NodeVisuals, families: str) -> glib.Owned<pango.FontDescription> needs { Kit } {
+    let d = pango.FontDescription.new()
+    if !families.is_empty() { d.get().set_family(families) }
+    d.get().set_absolute_size((s.font_size ?? fabric.DEFAULT_FONT_SIZE) * FINE)
+    d.get().set_weight(weight_of(s.font_weight ?? 400))
+    if s.look.italic { d.get().set_style(.Italic) }
+    d
+}
+
+fn hex(n: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0u32..6 { let d = ((n >> (20u32 - i * 4u32)) & 15u32).to_u64(); out = "$out${digits[d..d + 1]}" }
+    out
+}
+
+/// What Pango is told about the bytes from `from` to `to`, in its own words. `base` has its font and line already.
+fn words_about(mut out: Vec<str>, from: u64, to: u64, s: fabric.NodeVisuals, base: fabric.NodeVisuals, families: str, features: [str], part: bool) {
+    let at = "$from $to"
+    let color = s.text_color
+    // What has the color of the text around it is drawn with that, so that it fades with it.
+    if color != base.text_color {
+        out.push("$at foreground #${hex(color >> 8u32)}")
+        out.push("$at foreground-alpha ${(std.num.max(color & 255u32, 1u32) * 257u32)}")
+    }
+    if part {
+        // These words know no list, and take none of what is said if there is a comma.
+        if !families.is_empty() { out.push("$at family \"${std.text.replace(families, "\"", "")}\"") }
+        out.push("$at absolute-size ${fine(s.font_size ?? fabric.DEFAULT_FONT_SIZE)}")
+        out.push("$at weight ${s.font_weight ?? 400}")
+        if s.look.italic { out.push("$at style italic") }
+        if is_seen(s.background) {
+            out.push("$at background #${hex(s.background >> 8u32)}")
+            out.push("$at background-alpha ${(std.num.max(s.background & 255u32, 1u32) * 257u32)}")
+        }
+    }
+    if s.letter_spacing is .Some(k) && k != 0.0 { out.push("$at letter-spacing ${fine(k)}") }
+    // One at a time, as a comma ends what is said. All of them count.
+    for f in features { out.push("$at font-features \"$f\"") }
+    let .Some(d) = s.look.decoration else { return }
+    let (under, through, over) = match d.line { .Underline => (true, false, false), .LineThrough => (false, true, false), .UnderlineLineThrough => (true, true, false), .Overline => (false, false, true), .None => (false, false, false) }
+    if under {
+        out.push("$at underline ${match d.style { .Double => "double-line", .Wavy => "error-line", _ => "single-line" }}")
+        if d.color is .Some(c) { out.push("$at underline-color #${hex(c >> 8u32)}") }
+    }
+    if through {
+        out.push("$at strikethrough true")
+        if d.color is .Some(c) { out.push("$at strikethrough-color #${hex(c >> 8u32)}") }
+    }
+    if over {
+        out.push("$at overline single")
+        if d.color is .Some(c) { out.push("$at overline-color #${hex(c >> 8u32)}") }
+    }
+}
+
+/// Ascent and descent of the font, whole as browsers have them.
+fn GtkHost.normal_line(h: GtkHost, s: fabric.NodeVisuals) -> f64 needs { Kit } {
+    let context = widget(h.nodes[0].raw).pango_context()
+    let font = font_of(s, h.families(s.look.font))
+    let m = context.get().metrics(.Some(font.get()), .None)
+    let high = std.f64.round(m.get().ascent().to_f64() / FINE) + std.f64.round(m.get().descent().to_f64() / FINE)
+    m.release()
+    font.release()
+    context.release()
+    high
+}
+
+/// The first of `families` that is installed.
+fn GtkHost.first_there(h: GtkHost, families: str) -> str needs { Kit } {
+    if !families.contains(",") { return families.clone() }
+    let context = widget(h.nodes[0].raw).pango_context()
+    defer context.release()
+    let wanted = pango.FontDescription.new()
+    defer wanted.release()
+    wanted.get().set_family(families)
+    let .Some(font) = move context.get().load_font(wanted.get()) else { return "" }
+    let about = font.get().describe()
+    let name = about.get().family() ?? ""
+    about.release()
+    font.release()
+    name
+}
+
+/// `PANGO_ATTR_INDEX_TO_TEXT_END`.
+const TEXT_END: u32 = 4294967295
+
+/// A layout with `text`, or its `runs`, as `s` has it.
+fn GtkHost.composed(h: GtkHost, text: str, runs: [ui_host.Run], s: fabric.NodeVisuals) -> glib.Owned<pango.Layout> needs { Kit } { h.composed_in(text, runs, [], s) }
+
+/// The same, with the height of the line for some of the runs.
+fn GtkHost.composed_in(h: GtkHost, text: str, runs: [ui_host.Run], lines: [Option<f64>], s: fabric.NodeVisuals) -> glib.Owned<pango.Layout> needs { Kit } {
+    let made = widget(h.nodes[0].raw).create_pango_layout(.None)
+    let l = made.get()
+    let families = h.families(s.look.font)
+    let font = font_of(s, families)
+    l.set_font_description(.Some(font.get()))
+    font.release()
+    // For all of the text, and before what is for a part of it: with the height of the line behind two parts of different weight or
+    // size, `pango_layout_get_size` of Pango 1.52.1 reads address 0.
+    let about: Vec<str> = ["0 $TEXT_END absolute-line-height ${fine(s.line_height ?? h.normal_line(s))}"]
+    if s.look.word_break == .KeepAll { about.push("0 $TEXT_END allow-breaks true") }
+    let shown = ""
+    if runs.is_empty() { shown = s.look.shown(text); words_about(mut about, 0, shown.len() + 1, s, s, families, h.features(s), false) }
+    for i in 0..runs.len() {
+        let r = runs[i]
+        // What is said of the letter for a box says `leave_room`.
+        if r.room is .Some(_) { shown = "$shown${ui_host.BOX}"; continue }
+        let piece = r.visuals.look.shown(r.text)
+        let from = shown.len()
+        shown = "$shown$piece"
+        if i < lines.len() && lines[i] is .Some(line) { about.push("$from ${shown.len()} absolute-line-height ${fine(line)}") }
+        let own = h.families(r.visuals.look.font)
+        // The font for all of the text has the whole list already.
+        words_about(mut about, from, shown.len(), r.visuals, s, if own == families { "" } else { h.first_there(own) }, h.features(r.visuals), true)
+    }
+    l.set_text(shown)
+    let attributes = pango.AttrList.from_string(std.text.join(about, "\n"))
+    if attributes is .Some(a) { l.set_attributes(.Some(a.get())) }
+    let _ = glib.release_some(move attributes)
+    // The app says which way it goes, as `dir` of a page.
+    l.set_auto_dir(false)
+    if s.look.rtl {
+        let c = kept(l.context())
+        c.set_base_dir(.Rtl)
+        l.context_changed()
+    }
+    l.set_wrap(breaks_of(s))
+    if s.look.indent != 0.0 { l.set_indent(fine(s.look.indent)) }
+    l.set_alignment(side_of(s))
+    if s.text_align == .Some(.Justify) { l.set_justify(true) }
+    made
+}
+
+fn breaks_of(s: fabric.NodeVisuals) -> pango.WrapMode { if s.look.word_break == .All { .Char } else if s.look.cuts_long_words { .WordChar } else { .Word } }
+
+fn side_of(s: fabric.NodeVisuals) -> pango.Alignment {
+    match s.text_align ?? .Start {
+        .Left => .Left
+        .Center => .Center
+        .Right => .Right
+        .Start | .Justify => if s.look.rtl { .Right } else { .Left }
+        .End => if s.look.rtl { .Left } else { .Right }
+    }
+}
+
+/// Show the text of `node` the way its style says.
+fn GtkHost.write(mut h: GtkHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let role = h.nodes[at].role
+    if role == .Field { h.write_field(node); return }
+    if role == .Area { h.write_area(node); return }
+    if role.is_button() { h.dress(node); return }
+    if role != .Text && role != .Press { return }
+    if role == .Press && h.nodes[at].text.is_empty() && h.nodes[at].runs.is_empty() { h.nodes[at].forget_layout(); return }
+    let s = h.look_of(node)
+    if role == .Press && s.text_align is .None { s.text_align = .Some(.Center) }
+    let line = s.line_height ?? h.normal_line(s)
+    s.line_height = .Some(line)
+    let made = h.composed(h.nodes[at].text, h.nodes[at].runs, s)
+    let seats = h.seats_in(h.nodes[at].runs, s, line)
+    if !seats.is_empty() { leave_room(made.get(), seats) }
+    h.nodes[at].seats = seats
+    h.nodes[at].forget_layout()
+    h.nodes[at].layout = .Some(made.into_ref())
+    h.nodes[at].line = line
+    let selectable = s.look.selectable && (h.nodes[at].seats.is_empty() || !goes_against(h.words_of(node), s.look.rtl))
+    if role == .Text && (selectable || h.nodes[at].control != h.nodes[at].raw) { h.fill_label(node, s) }
+    widget(h.nodes[at].raw).queue_draw()
+}
+
+/// Text that can be selected is a label of GTK's own, laid over the box with the words as they were measured. It stays one.
+fn GtkHost.fill_label(mut h: GtkHost, node: u32, s: fabric.NodeVisuals) needs { Kit } {
+    let at = node.to_u64()
+    if h.nodes[at].control == h.nodes[at].raw {
+        let made = gtk.Label.new(.None)
+        made.get().set_yalign(0.0f32)
+        let w = made.get().as_gtk_widget()
+        w.set_parent(widget(h.nodes[at].raw))
+        h.nodes[at].control = w.handle()
+        made.release()
+    }
+    let .Some(raw) = h.nodes[at].layout else { return }
+    let l: pango.Layout = glib.Handle.wrap(raw)
+    let c = glib.Handle.wrap<gtk.Label>(h.nodes[at].control)
+    let text = l.text()
+    // The same words again would end the selection.
+    if c.text() != text { c.set_text(text) }
+    let about = l.attributes()
+    if about is .Some(a) { c.set_attributes(.Some(a.get())) } else { c.set_attributes(.None) }
+    let _ = glib.release_some(move about)
+    let one = ui_host.one_line(s)
+    c.set_wrap(!one)
+    c.set_wrap_mode(breaks_of(s))
+    let most = s.max_lines ?? 0
+    c.set_lines(if one || most < 1 { -1 } else { most })
+    c.set_ellipsize(if s.ellipsis || most > 1 { .End } else { .None })
+    // A label takes left and right the other way round when it goes from right to left, and has to be told that: else Pango finds it in the
+    // letters, and puts lines that go against the label at the other side.
+    c.as_gtk_widget().set_direction(if s.look.rtl { .Rtl } else { .Ltr })
+    let at_side: pango.Alignment = match (side_of(s), s.look.rtl) { (.Left, true) => .Right, (.Right, true) => .Left, (a, _) => a }
+    let (side, just): (f32, gtk.Justification) = match at_side { .Center => (0.5f32, gtk.Justification.Center), .Right => (1.0f32, gtk.Justification.Right), _ => (0.0f32, gtk.Justification.Left) }
+    c.set_xalign(side)
+    c.set_justify(if s.text_align == .Some(.Justify) { .Fill } else { just })
+    c.set_selectable(s.look.selectable)
+    // As in a browser, Tab goes past it.
+    c.as_gtk_widget().set_focusable(false)
+    h.set_rule(node, ".blood-$node { ${letters_css(h, s)} } .blood-$node > selection { background-color: ${match s.accent { .Some(c) => css_color(c / 256u32 * 256u32 + 77u32), .None => "alpha(@blood_accent, 0.3)" }}; color: inherit; }")
+    let spot = h.nodes[at].spot
+    h.place_control(node, spot.width, spot.height)
+}
+
+fn Node.label(n: Node) -> Option<gtk.Label> { if n.live && n.role == .Text && n.control != n.raw { .Some(glib.Handle.wrap<gtk.Label>(n.control)) } else { .None } }
+
+/// A press ends every selection, as in a browser.
+fn GtkHost.unselect(h: GtkHost) needs { Kit } {
+    for n in h.nodes { if n.label() is .Some(l) && l.selection_bounds() is .Some(_) { l.select_region(0, 0) } }
+}
+
+fn GtkHost.copy_selected(h: GtkHost) -> bool needs { Kit } {
+    for n in h.nodes {
+        if n.label() is .Some(l) && l.selection_bounds() is .Some((from, to)) {
+            let text = l.text()
+            h.to_clipboard(without_boxes(text, byte_of(text, from), byte_of(text, to), n.seats))
+            return true
+        }
+    }
+    false
+}
+
+fn Node.forget_layout(mut n: Node) needs { glib.Runtime } {
+    if n.layout is .Some(l) { drop_ref<pango.Layout>(l) }
+    n.layout = .None
+}
+
+/// Give the layout this much room, and say how much it takes.
+fn fit_words(l: pango.Layout, s: fabric.NodeVisuals, width: f64) -> (f64, f64) needs { Kit } {
+    let one = ui_host.one_line(s)
+    let most = s.max_lines ?? 0
+    let bound = width < UNBOUNDED && (!one || s.ellipsis)
+    l.set_width(if bound { std.f64.ceil(width * FINE).to_i32() } else { -1 })
+    l.set_single_paragraph_mode(false)
+    l.set_ellipsize(if s.ellipsis || most > 1 { .End } else { .None })
+    l.set_height(if one { -1 } else if most > 0 { -most } else { -100000 })
+    let (w, t) = l.size()
+    // Pango leaves out the space after the last letter, but wants room for it. In a browser it is there.
+    (w.to_f64() / FINE + (s.letter_spacing ?? 0.0).max(0.0), t.to_f64() / FINE)
+}
+
+fn GtkHost.measure_words(h: GtkHost, node: u32, input: taffy.LayoutInput) -> taffy.LayoutOutput needs { Kit } {
+    let n = h.nodes[node.to_u64()]
+    let .Some(raw) = n.layout else { return taffy.LayoutOutput { width: input.known_width ?? 0.0, height: input.known_height ?? 0.0, content_width: 0.0, content_height: 0.0, first_baseline: .None } }
+    let l: pango.Layout = glib.Handle.wrap(raw)
+    let s = h.look_of(node)
+    let wraps = !ui_host.one_line(s)
+    let full = fit_words(l, s, UNBOUNDED)
+    let limit = input.known_width ?? match input.available.width {
+        .Definite(w) => w
+        .MaxContent => UNBOUNDED
+        .MinContent if wraps && !n.seats.is_empty() => {
+            let (all, widest) = (0.0f64, 0.0f64)
+            for t in n.seats { all += t.room.width; widest = widest.max(t.room.width) }
+            ((full.0 - all).max(0.0) * ui_host.longest_piece(h.words_of(node), s.look.word_break)).max(widest)
+        }
+        .MinContent => if wraps { full.0 * ui_host.longest_piece(h.words_of(node), s.look.word_break) } else { full.0 }
+    }
+    let size = if wraps && limit < full.0 { fit_words(l, s, limit) } else { full }
+    // Up to whole pixels; lines are exactly as high as they were made.
+    let scale = h.scale()
+    let width = std.f64.ceil(size.0 * scale - 0.01) / scale
+    let height = if !n.seats.is_empty() { height_with(l, n.seats, n.line) } else if n.line > 0.0 { std.f64.round(size.1 / n.line).max(1.0) * n.line } else { size.1 }
+    if n.seats.is_empty() && s.max_lines is .Some(most) { height = height.min(most.to_f64() * n.line) }
+    let baseline = l.baseline().to_f64() / FINE
+    widget(n.raw).queue_draw()
+    taffy.LayoutOutput { width: input.known_width ?? width, height: input.known_height ?? height, content_width: width, content_height: height, first_baseline: .Some(baseline) }
+}
+
+fn GtkHost.words_of(h: GtkHost, node: u32) -> str {
+    let n = h.nodes[node.to_u64()]
+    if n.runs.is_empty() { return n.text.clone() }
+    std.text.join([r.text.clone() for r in n.runs], "")
+}
+
+/// A label that can be selected has a pointer of its own, which hides the one of the window: over a link in it that has to be the hand.
+fn GtkHost.point_labels(h: GtkHost, shape: str) needs { Kit } {
+    let own = if shape == "pointer" { "pointer" } else { "text" }
+    for n in h.nodes { if n.label() is .Some(l) && l.selectable() { l.as_gtk_widget().set_cursor_from_name(.Some(own.clone())) } }
+}
+
+/// Give the layout of `n` the room there is inside the insets, and say where in the node it goes.
+fn settle_words(n: Node, l: pango.Layout, s: fabric.NodeVisuals) -> (f64, f64) needs { Kit } {
+    let room = n.box().within(n.insets)
+    let (width, height) = fit_words(l, s, room.width)
+    let x = room.x
+    // A layout without a width does not know what its middle is.
+    if l.width() < 0 { x += match side_of(s) { .Center => (room.width - width) / 2.0, .Right => room.width - width, _ => 0.0 } }
+    (x, if n.role == .Press { room.y + std.f64.round((room.height - height) / 2.0) } else { room.y })
+}
+
+/// Draw the text inside the insets. In a button it is in the middle.
+fn GtkHost.draw_words(h: GtkHost, node: u32, on: gtk.Snapshot, move s: fabric.NodeVisuals) needs { Kit } {
+    let n = h.nodes[node.to_u64()]
+    // GTK draws what can be selected.
+    if n.role == .Text && n.control != n.raw { return }
+    let .Some(raw) = n.layout else { return }
+    let l: pango.Layout = glib.Handle.wrap(raw)
+    if n.role == .Press && s.text_align is .None { s.text_align = .Some(.Center) }
+    let (x, y) = settle_words(n, l, s)
+    let shadows = [gsk.Shadow { color: rgba(t.color), dx: t.dx.to_f32(), dy: t.dy.to_f32(), radius: t.blur.to_f32() } for t in s.text_shadows]
+    if !shadows.is_empty() { on.push_shadow(shadows) }
+    on.save()
+    on.translate(point(x, y))
+    if n.seats.is_empty() { on.append_layout(l, rgba(s.text_color)) } else { append_with_boxes(on, l, rgba(s.text_color)) }
+    on.restore()
+    if !shadows.is_empty() { on.pop() }
+}

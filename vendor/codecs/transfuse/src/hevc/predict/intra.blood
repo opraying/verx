@@ -1,0 +1,360 @@
+namespace transfuse.hevc
+
+/// The neighbouring samples of an intra block (8.4.4.2) as one line, from below the left column up
+/// to the corner and on to the end of the top row: `p[-1][y]` is at `CORNER - 1 - y` and
+/// `p[x][-1]` at `CORNER + 1 + x`. The space on both sides lets vector loads run over.
+pub const CORNER: u64 = 80
+
+/// What intra prediction needs to know about a block besides its neighbours.
+@derive(Copy)
+pub struct IntraBlock {
+    pub log2: u32
+    pub mode: u8
+    pub bits: u32
+    /// The neighbours may be smoothed: luma, or any plane in 4:4:4, unless `intra_smoothing_disabled_flag`.
+    pub smooth: bool
+    /// The strong filter of 32x32 luma blocks is on.
+    pub strong: bool
+    /// Block edges next to the neighbours may be filtered in DC prediction: luma below 32x32.
+    pub dc_edges: bool
+    /// The same for the horizontal and vertical modes: also needs `disableIntraBoundaryFilter` to be 0.
+    pub angular_edges: bool
+}
+
+/// `intraPredAngle` by mode, table 8-5.
+priv const ANGLES: [i32; 35] = [
+    0, 0, 32, 26, 21, 17, 13, 9, 5, 2, 0, -2, -5, -9, -13, -17, -21, -26,
+    -32, -26, -21, -17, -13, -9, -5, -2, 0, 2, 5, 9, 13, 17, 21, 26, 32,
+]
+/// `invAngle` for modes 11 to 25, table 8-6.
+priv const INVERSE_ANGLES: [i32; 15] = [
+    -4096, -1638, -910, -630, -482, -390, -315, -256, -315, -390, -482, -630, -910, -1638, -4096,
+]
+
+/// Predicts a block into `dst[at + y * stride + x]`. `line` holds its neighbours, already substituted.
+@overflow(wrap)
+pub fn predict_intra(b: IntraBlock, line: [i16; 160], mut dst: [i16], at: u64, stride: u64) {
+    if b.smooth && needs_smoothing(b.log2, b.mode) {
+        let smoothed = [0i16; 160]
+        smooth_neighbours(line, b, mut smoothed)
+        predict_from(b, smoothed, mut dst, at, stride)
+    } else {
+        predict_from(b, line, mut dst, at, stride)
+    }
+}
+
+@inline(always) @overflow(wrap)
+fn predict_from(b: IntraBlock, p: [i16; 160], mut dst: [i16], at: u64, stride: u64) {
+    if b.mode == 0 { planar(p, b.log2, b.bits, mut dst, at, stride) }
+    else if b.mode == 1 { dc(p, b, mut dst, at, stride) }
+    else { angular(p, b, mut dst, at, stride) }
+}
+
+/// `filterFlag` of 8.4.4.2.3.
+@inline @overflow(wrap)
+fn needs_smoothing(log2: u32, mode: u8) -> bool {
+    if mode == 1 || log2 < 3 { return false }
+    let m = mode.to_i32()
+    let distance = std.num.min((m - 26).abs(), (m - 10).abs())
+    distance > (if log2 == 3 { 7 } else if log2 == 4 { 1 } else { 0 })
+}
+
+/// The filtering process of neighbouring samples (8.4.4.2.3).
+@overflow(wrap)
+fn smooth_neighbours(p: [i16; 160], b: IntraBlock, mut out: [i16; 160]) {
+    let n = 1u64 << b.log2
+    let from = CORNER - 2 * n
+    let to = CORNER + 2 * n
+    let first = p[from].to_i32()
+    let corner = p[CORNER].to_i32()
+    let last = p[to].to_i32()
+    let limit = 1 << (b.bits - 5).to_i32()
+    if b.strong && b.log2 == 5 && (corner + last - 2 * p[CORNER + n].to_i32()).abs() < limit
+        && (corner + first - 2 * p[CORNER - n].to_i32()).abs() < limit {
+        for i in 0..64u64 {
+            let k = i.to_i32()
+            out[from + i] = (((64 - k) * first + k * corner + 32) >> 6).to_i16()
+            out[CORNER + i] = (((64 - k) * corner + k * last + 32) >> 6).to_i16()
+        }
+        out[to] = p[to]
+        return
+    }
+    let two = std.simd.i16x16.splat(2)
+    if b.bits <= 13 {
+        // Sums fit 15 bits. The last vector runs over into the spare space.
+        for k in 0..n / 4 {
+            let at = from + 1 + 16 * k
+            let c = std.simd.i16x16.load_slice(p, at)
+            let sum = std.simd.i16x16.load_slice(p, at - 1) + std.simd.i16x16.load_slice(p, at + 1) + c + c + two
+            (sum >> two).store_slice(mut out, at)
+        }
+    } else {
+        for i in from + 1..to {
+            out[i] = ((p[i - 1].to_i32() + 2 * p[i].to_i32() + p[i + 1].to_i32() + 2) >> 2).to_i16()
+        }
+    }
+    out[from] = p[from]
+    out[to] = p[to]
+}
+
+/// `x + 1` from 0 on.
+priv const RAMP: [i16; 32] = [
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16,
+    17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32,
+]
+
+/// Planar mode (8.4.4.2.4).
+@overflow(wrap)
+priv fn planar(p: [i16; 160], log2: u32, bits: u32, mut dst: [i16], at: u64, stride: u64) {
+    if log2 == 2 { return planar4(p, mut dst, at, stride) }
+    if bits <= 10 { return planar16(p, log2, mut dst, at, stride) }
+    let n = 1u64 << log2
+    let size = n.to_i32()
+    let right = p[CORNER + 1 + n]
+    let below = p[CORNER - 1 - n]
+    let shift = std.simd.i32x8.splat((log2 + 1).to_i32())
+    for k in 0..n / 8 {
+        let ramp = std.simd.i16x8.load_slice(RAMP, 8 * k)
+        // Weights of the left and right neighbours.
+        let across = interleave(std.simd.i16x8.splat(size.to_i16()) - ramp, ramp)
+        let top = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(p, CORNER + 1 + 8 * k))
+        let step = std.simd.i32x8.splat(below.to_i32()) - top
+        let base = top * std.simd.i32x8.splat(size) + std.simd.i32x8.splat(size)
+        for y in 0..n {
+            base = base + step
+            let ends = interleave(std.simd.i16x8.splat(p[CORNER - 1 - y]), std.simd.i16x8.splat(right))
+            narrow8((base + std.simd.i16x16.madd(ends, across)) >> shift).store_slice(mut dst, at + y * stride + 8 * k)
+        }
+    }
+}
+
+/// Up to 10 bits every sum fits an unsigned 16-bit lane.
+@overflow(wrap)
+priv fn planar16(p: [i16; 160], log2: u32, mut dst: [i16], at: u64, stride: u64) {
+    let n = 1u64 << log2
+    let size = n.to_i16()
+    let shift = (log2 + 1).to_i16()
+    let mask = (1i32 << (16 - shift.to_i32())).to_i16() - 1
+    let right = p[CORNER + 1 + n]
+    let below = p[CORNER - 1 - n]
+    if n == 8 {
+        let ramp = std.simd.i16x8.load_slice(RAMP, 0)
+        let top = std.simd.i16x8.load_slice(p, CORNER + 1)
+        let weight = std.simd.i16x8.splat(size) - ramp
+        let base = ramp * std.simd.i16x8.splat(right) + top * std.simd.i16x8.splat(size) + std.simd.i16x8.splat(size)
+        let step = std.simd.i16x8.splat(below) - top
+        for y in 0..8u64 {
+            base = base + step
+            let sum = base + weight * std.simd.i16x8.splat(p[CORNER - 1 - y])
+            ((sum >> std.simd.i16x8.splat(shift)) & std.simd.i16x8.splat(mask)).store_slice(mut dst, at + y * stride)
+        }
+        return
+    }
+    for k in 0..n / 16 {
+        let ramp = std.simd.i16x16.load_slice(RAMP, 16 * k)
+        let top = std.simd.i16x16.load_slice(p, CORNER + 1 + 16 * k)
+        let weight = std.simd.i16x16.splat(size) - ramp
+        let base = ramp * std.simd.i16x16.splat(right) + top * std.simd.i16x16.splat(size) + std.simd.i16x16.splat(size)
+        let step = std.simd.i16x16.splat(below) - top
+        for y in 0..n {
+            base = base + step
+            let sum = base + weight * std.simd.i16x16.splat(p[CORNER - 1 - y])
+            ((sum >> std.simd.i16x16.splat(shift)) & std.simd.i16x16.splat(mask)).store_slice(mut dst, at + y * stride + 16 * k)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn planar4(p: [i16; 160], mut dst: [i16], at: u64, stride: u64) {
+    let right = p[CORNER + 5].to_i32()
+    let below = p[CORNER - 5].to_i32()
+    for y in 0..4u64 {
+        let left = p[CORNER - 1 - y].to_i32()
+        let k = y.to_i32()
+        let row = at + y * stride
+        for x in 0..4u64 {
+            let j = x.to_i32()
+            dst[row + x] = (((3 - j) * left + (j + 1) * right + (3 - k) * p[CORNER + 1 + x].to_i32() + (k + 1) * below + 4) >> 3).to_i16()
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn dc(p: [i16; 160], b: IntraBlock, mut dst: [i16], at: u64, stride: u64) {
+    let n = 1u64 << b.log2
+    let sum = n.to_i32()
+    for i in 0..n { sum += p[CORNER - 1 - i].to_i32() + p[CORNER + 1 + i].to_i32() }
+    let v = sum >> (b.log2 + 1).to_i32()
+    for y in 0..n { std.slice.fill(mut dst[at + y * stride..at + y * stride + n], v.to_i16()) }
+    if b.dc_edges {
+        for i in 1..n {
+            dst[at + i] = ((p[CORNER + 1 + i].to_i32() + 3 * v + 2) >> 2).to_i16()
+            dst[at + i * stride] = ((p[CORNER - 1 - i].to_i32() + 3 * v + 2) >> 2).to_i16()
+        }
+        dst[at] = ((p[CORNER - 1].to_i32() + 2 * v + p[CORNER + 1].to_i32() + 2) >> 2).to_i16()
+    }
+}
+
+/// Angular modes (8.4.4.2.6). Modes below 18 are predicted as their mirror image and transposed.
+@overflow(wrap)
+priv fn angular(p: [i16; 160], b: IntraBlock, mut dst: [i16], at: u64, stride: u64) {
+    let n = 1u64 << b.log2
+    let mode = std.num.min(b.mode.to_u64(), 34)
+    let angle = ANGLES[mode]
+    let vertical = mode >= 18
+    // `ref[x]` is at `32 + x`.
+    let main = [0i16; 112]
+    let used = if angle < 0 { n + 1 } else { 2 * n + 1 }
+    for k in 0..(used + 15) / 16 {
+        if vertical { std.simd.i16x16.load_slice(p, CORNER + 16 * k).store_slice(mut main, 32 + 16 * k) }
+        else { reverse16(std.simd.i16x16.load_slice(p, CORNER - 15 - 16 * k)).store_slice(mut main, 32 + 16 * k) }
+    }
+    let extend = -((n.to_i32() * angle) >> 5)
+    if angle < 0 && extend > 1 {
+        let inverse = INVERSE_ANGLES[mode - 11]
+        for i in 1..=extend {
+            let k = ((128 - i * inverse) >> 8).to_u64()
+            main[32 - i.to_u64()] = if vertical { p[CORNER - k] } else { p[CORNER + k] }
+        }
+    }
+    // `(32 - f) * a + f * c + 16` fits 16 bits up to 10 bits per sample.
+    if n == 4 { angular4(main, angle, vertical, b.bits, mut dst, at, stride) }
+    else if vertical {
+        for y in 0..n {
+            let (from, f) = step_of(angle, y)
+            let to = at + y * stride
+            if n == 8 { blend8(main, from, f, b.bits).store_slice(mut dst, to) }
+            else { for k in 0..n / 16 { blend16(main, from + 16 * k, f, b.bits).store_slice(mut dst, to + 16 * k) } }
+        }
+    } else {
+        for x in 0..n / 8 {
+            let v = [(0u64, 0i32); 8]
+            for i in 0..8u64 { v[i] = step_of(angle, 8 * x + i) }
+            for y in 0..n / 8 {
+                let r = [std.simd.i16x8.splat(0); 8]
+                for i in 0..8u64 { r[i] = blend8(main, v[i].0 + 8 * y, v[i].1, b.bits) }
+                let rows = transpose8(r)
+                for i in 0..8u64 { rows[i].store_slice(mut dst, at + (8 * y + i) * stride + 8 * x) }
+            }
+        }
+    }
+    if angle == 0 && b.angular_edges {
+        let (low, high) = transfuse.media.sample_limits(b.bits)
+        let corner = p[CORNER].to_i32()
+        for i in 0..n {
+            if vertical {
+                let v = p[CORNER + 1].to_i32() + ((p[CORNER - 1 - i].to_i32() - corner) >> 1)
+                dst[at + i * stride] = transfuse.mc.clip(v, low, high).to_i16()
+            } else {
+                let v = p[CORNER - 1].to_i32() + ((p[CORNER + 1 + i].to_i32() - corner) >> 1)
+                dst[at + i] = transfuse.mc.clip(v, low, high).to_i16()
+            }
+        }
+    }
+}
+
+@inline(always)
+priv fn reverse16(v: simd<i16, 16>) -> simd<i16, 16> {
+    let a = v.to_array()
+    std.simd.i16x16.from_array([
+        a[15], a[14], a[13], a[12], a[11], a[10], a[9], a[8], a[7], a[6], a[5], a[4], a[3], a[2], a[1], a[0],
+    ])
+}
+
+/// Where line `i` of an angular block starts in the reference, and the weight of the sample after it.
+@inline(always) @overflow(wrap)
+priv fn step_of(angle: i32, i: u64) -> (u64, i32) {
+    let move_by = (i.to_i32() + 1) * angle
+    ((33 + (move_by >> 5)).to_u64(), move_by & 31)
+}
+
+@inline(always) @overflow(wrap)
+priv fn blend16(main: [i16; 112], at: u64, f: i32, bits: u32) -> simd<i16, 16> {
+    let a = std.simd.i16x16.load_slice(main, at)
+    if f == 0 { return a }
+    let c = std.simd.i16x16.load_slice(main, at + 1)
+    if bits <= 10 {
+        let five = std.simd.i16x16.splat(5)
+        return ((a << five) + (c - a) * std.simd.i16x16.splat(f.to_i16()) + std.simd.i16x16.splat(16)) >> five
+    }
+    transfuse.mc.join8(blend8(main, at, f, bits), blend8(main, at + 8, f, bits))
+}
+
+@inline(always) @overflow(wrap)
+priv fn blend8(main: [i16; 112], at: u64, f: i32, bits: u32) -> simd<i16, 8> {
+    let a = std.simd.i16x8.load_slice(main, at)
+    if f == 0 { return a }
+    let c = std.simd.i16x8.load_slice(main, at + 1)
+    if bits <= 10 {
+        let five = std.simd.i16x8.splat(5)
+        return ((a << five) + (c - a) * std.simd.i16x8.splat(f.to_i16()) + std.simd.i16x8.splat(16)) >> five
+    }
+    let sum = std.simd.i16x16.madd(interleave(a, c), interleave(std.simd.i16x8.splat((32 - f).to_i16()), std.simd.i16x8.splat(f.to_i16())))
+    narrow8((sum + std.simd.i32x8.splat(16)) >> std.simd.i32x8.splat(5))
+}
+
+@inline(never) @overflow(wrap)
+priv fn angular4(main: [i16; 112], angle: i32, vertical: bool, bits: u32, mut dst: [i16], at: u64, stride: u64) {
+    let v = [0i16; 16]
+    if bits <= 10 {
+        let (i0, f0) = step_of(angle, 0)
+        let (i1, f1) = step_of(angle, 1)
+        let (i2, f2) = step_of(angle, 2)
+        let (i3, f3) = step_of(angle, 3)
+        let r0 = main[i0..i0 + 5]; let r1 = main[i1..i1 + 5]; let r2 = main[i2..i2 + 5]; let r3 = main[i3..i3 + 5]
+        let a = std.simd.i16x16.from_array([
+            r0[0], r0[1], r0[2], r0[3], r1[0], r1[1], r1[2], r1[3], r2[0], r2[1], r2[2], r2[3], r3[0], r3[1], r3[2], r3[3],
+        ])
+        let c = std.simd.i16x16.from_array([
+            r0[1], r0[2], r0[3], r0[4], r1[1], r1[2], r1[3], r1[4], r2[1], r2[2], r2[3], r2[4], r3[1], r3[2], r3[3], r3[4],
+        ])
+        let g0 = f0.to_i16(); let g1 = f1.to_i16(); let g2 = f2.to_i16(); let g3 = f3.to_i16()
+        let f = std.simd.i16x16.from_array([g0, g0, g0, g0, g1, g1, g1, g1, g2, g2, g2, g2, g3, g3, g3, g3])
+        // `(32 - f) * a + f * c` with one multiplication.
+        let five = std.simd.i16x16.splat(5)
+        v = (((a << five) + (c - a) * f + std.simd.i16x16.splat(16)) >> five).to_array()
+    } else {
+        for y in 0..4u64 {
+            let (from, f) = step_of(angle, y)
+            let r = main[from..from + 5]
+            for x in 0..4u64 { v[4 * y + x] = (((32 - f) * r[x].to_i32() + f * r[x + 1].to_i32() + 16) >> 5).to_i16() }
+        }
+    }
+    if !vertical {
+        v = [v[0], v[4], v[8], v[12], v[1], v[5], v[9], v[13], v[2], v[6], v[10], v[14], v[3], v[7], v[11], v[15]]
+    }
+    store4x4(std.simd.i16x16.from_array(v), mut dst[at..at + 3 * stride + 4], stride)
+}
+
+/// Transposes an 8x8 block.
+@inline(always)
+fn transpose8(r: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 8] {
+    let a = zip4(r[0], r[1], r[2], r[3])
+    let b = zip4(r[4], r[5], r[6], r[7])
+    let out = r
+    for i in 0..4u64 {
+        let p = a[i].to_array(); let q = b[i].to_array()
+        out[2 * i] = std.simd.i16x8.from_array([p[0], p[1], p[2], p[3], q[0], q[1], q[2], q[3]])
+        out[2 * i + 1] = std.simd.i16x8.from_array([p[4], p[5], p[6], p[7], q[4], q[5], q[6], q[7]])
+    }
+    out
+}
+
+/// Lanes `2i` and `2i + 1` of four vectors, side by side, for `i` in 0..4.
+@inline(always)
+priv fn zip4(a: simd<i16, 8>, b: simd<i16, 8>, c: simd<i16, 8>, d: simd<i16, 8>) -> [simd<i16, 8>; 4] {
+    let p = interleave(a, b).to_array()
+    let q = interleave(c, d).to_array()
+    [
+        std.simd.i16x8.from_array([p[0], p[1], q[0], q[1], p[2], p[3], q[2], q[3]]),
+        std.simd.i16x8.from_array([p[4], p[5], q[4], q[5], p[6], p[7], q[6], q[7]]),
+        std.simd.i16x8.from_array([p[8], p[9], q[8], q[9], p[10], p[11], q[10], q[11]]),
+        std.simd.i16x8.from_array([p[12], p[13], q[12], q[13], p[14], p[15], q[14], q[15]]),
+    ]
+}
+
+/// Table 8-3: `IntraPredModeC` in 4:2:2 by `modeIdx`.
+const MODE_422: [u8; 35] = [
+    0, 1, 2, 2, 2, 2, 3, 5, 7, 8, 10, 12, 13, 15, 17, 18, 19, 20,
+    21, 22, 23, 23, 24, 24, 25, 25, 26, 27, 27, 28, 28, 29, 29, 30, 31,
+]

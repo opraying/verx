@@ -1,0 +1,257 @@
+/// What a class made in Blood can answer: `on_…` for each method, `super_…` for what the parent does,
+/// and one service, `Bodies`, that turns a closure of each shape into something Objective-C can call.
+namespace apple_bindgen
+
+/// Classes Apple means to be subclassed. Of the rest any method can still be answered, by `objc.Subclass.on`.
+fn is_for_subclassing(class: str) -> bool {
+    match class {
+        "NSResponder" | "NSView" | "NSControl" | "NSWindow" | "NSViewController" | "NSWindowController" | "NSTextView" | "NSGestureRecognizer" => true
+        "UIResponder" | "UIView" | "UIControl" | "UIWindow" | "UIViewController" | "UIGestureRecognizer" => true
+        "CALayer" | "NSOperation" | "NSFormatter" | "NSDocument" => true
+        _ => false
+    }
+}
+
+/// A value as a method body gets and gives it, and the word for it in the name of a shape.
+struct Wire { ty: str, word: str, by_value: bool }
+
+fn Model.wire(m: Model, a: Mapped) -> Wire {
+    let whole = match a.ty {
+        .Unit => return Wire { ty: "()", word: "", by_value: false }
+        .Block(parts) => {
+            let handler = "objc.Handler<${m.block_type(parts)}>"
+            let word = m.handler_word(parts)
+            return if a.optional { Wire { ty: "Option<$handler>", word: "optional_$word", by_value: false } } else { Wire { ty: handler, word, by_value: false } }
+        }
+        .Plain(t) | .Record(t) => t.clone()
+        .Enum(group) => m.enum_number(group)
+        _ => return if a.optional { Wire { ty: "Option<objc.Ref>", word: "optional", by_value: false } } else { Wire { ty: "objc.Ref", word: "object", by_value: false } }
+    }
+    // `std.ffi.Ptr<u8>` is a `ptr`.
+    let bare = whole[0..whole.find("<") ?? whole.len()].clone()
+    let parts = bare.split(".")
+    let word = snake(parts[parts.len() - 1])
+    for prefix in ["cg_", "ns_", "ca_", "ui_", "mtl_", "av_", "un_", "wk_", "objc_"] {
+        if word.starts_with(prefix) { word = word[prefix.len()..word.len()].clone() }
+    }
+    let by_value = a.ty is .Record(_)
+    if a.optional { Wire { ty: "Option<$whole>", word: "optional_$word", by_value } } else { Wire { ty: whole, word, by_value } }
+}
+
+/// `fn(objc.Ref, bool) -> ()` for what a block gets and gives.
+fn Model.block_type(m: Model, parts: [Mapped]) -> str {
+    let types: Vec<str> = []
+    for i in 0..parts.len() - 1 {
+        let g = m.wire(parts[i])
+        types.push(if g.by_value { "move ${g.ty}" } else { g.ty.clone() })
+    }
+    "fn(${std.text.join(types, ", ")}) -> ${m.wire(parts[parts.len() - 1]).ty}"
+}
+
+/// `handler_of_i64`: what it gets has to be in the name, or two shapes would share it.
+fn Model.handler_word(m: Model, parts: [Mapped]) -> str {
+    let wires: Vec<Wire> = []
+    for i in 0..parts.len() - 1 { wires.push(m.wire(parts[i])) }
+    let types: Vec<str> = []
+    let shape = shape_of(wires, m.wire(parts[parts.len() - 1]), mut types)
+    if shape == "plain" { "handler" } else { "handler_$shape" }
+}
+
+/// The call in `Calls` for the handlers among `given`, for the documentation.
+fn Writer.handler_notes(mut w: Writer, m: Model, given: [Mapped]) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in given {
+        let .Block(parts) = g.ty else { continue }
+        let ty = m.block_type(parts)
+        if w.call_shapes.lookup(ty) is .None {
+            let wires: Vec<Wire> = []
+            for i in 0..parts.len() - 1 { wires.push(m.wire(parts[i])) }
+            let result = m.wire(parts[parts.len() - 1])
+            let types: Vec<str> = []
+            let maker = w.call_names.claim(shape_of(wires, result, mut types))
+            let params: Vec<str> = ["handler: objc.Handler<$ty>"]
+            for i in 0..wires.len() { params.push("${if wires[i].by_value { "move " } else { "" }}a$i: ${wires[i].ty}") }
+            let back = if result.word.is_empty() { "" } else { " -> ${result.ty}" }
+            w.handler_calls.insert(maker.clone(), "${emit.listed("    ", "fn $maker", params, "$back = \"blood_objc_call_block\"")}\n")
+            w.call_shapes.insert(ty.clone(), maker)
+        }
+        out.push("Call the handler with `Calls.${w.call_shapes.get(ty) ?? ""}`.")
+    }
+    out
+}
+
+/// The types of a method's body, and the call in `Bodies` that makes one.
+struct Shape { block: str, maker: str }
+
+fn Writer.shape(mut w: Writer, given: [Wire], result: Wire) -> Shape {
+    let types: Vec<str> = ["objc.Ref"]
+    let name = shape_of(given, result, mut types)
+    let list = std.text.join(types, ", ")
+    let block = "objc.ObjcBlock<fn($list) -> ${result.ty}>"
+    if w.shapes.lookup(block) is .Some(known) { return Shape { block, maker: known } }
+    let maker = w.shape_names.claim(name)
+    w.bodies.insert(maker.clone(), maker_of(maker, list, result, block))
+    w.shapes.insert(block.clone(), maker.clone())
+    Shape { block, maker }
+}
+
+/// The type of a block argument, and the call in `Blocks` that makes one.
+fn Writer.block_shape(mut w: Writer, m: Model, parts: [Mapped]) -> Shape {
+    let _ = w.handler_notes(m, parts)
+    let given: Vec<Wire> = []
+    for i in 0..parts.len() - 1 { given.push(m.wire(parts[i])) }
+    let result = m.wire(parts[parts.len() - 1])
+    let types: Vec<str> = []
+    let name = shape_of(given, result, mut types)
+    let list = std.text.join(types, ", ")
+    let block = "objc.ObjcBlock<fn($list) -> ${result.ty}>"
+    if w.block_shapes.lookup(block) is .Some(known) { return Shape { block, maker: known } }
+    let maker = w.block_names.claim(name)
+    w.blocks.insert(maker.clone(), maker_of(maker, list, result, block))
+    w.block_shapes.insert(block.clone(), maker.clone())
+    Shape { block, maker }
+}
+
+fn maker_of(maker: str, list: str, result: Wire, block: str) -> str {
+    "    @objc_block(\"repeatable\")\n    fn $maker(f: |$list| -> ${result.ty}) -> $block\n"
+}
+
+/// The name for a shape; its types go to `types`.
+fn shape_of(given: [Wire], result: Wire, mut types: Vec<str>) -> str {
+    let of: Vec<str> = []
+    for g in given {
+        // Unless it is moved, a struct would arrive as a pointer.
+        types.push(if g.by_value { "move ${g.ty}" } else { g.ty.clone() })
+        of.push(g.word.clone())
+    }
+    let name = if of.is_empty() { "" } else { "of_${std.text.join(of, "_")}" }
+    if !result.word.is_empty() { name.push(if name.is_empty() { "to_${result.word}" } else { "_to_${result.word}" }) }
+    if name.is_empty() { name = "plain" }
+    emit.shortened(name, 90)
+}
+
+/// `on_…` and, with a parent to ask, `super_…` for each method.
+fn Writer.write_overrides(mut w: Writer, mut m: Model, place: Place, with_super: bool, methods: [Declared], mut page: emit.Page, mut taken: emit.Taken) {
+    let first = true
+    for d in methods {
+        let x = d.method.clone()
+        if x.on_class || is_runtime_only(x.selector) || !w.is_here("method:${d.by} ${key(x)}") { continue }
+        try {
+            let given: Vec<Wire> = []
+            let mapped: Vec<Mapped> = []
+            for i in 0..x.args.len() {
+                let a = x.args[i].clone()
+                let one = if is_context(a, keyword(x.selector, i)) { Mapped { ty: .Plain("u64"), optional: false } } else { m.map(a.ty, place.class, w.package)? }
+                given.push(m.wire(one))
+                mapped.push(one)
+            }
+            if std.text.count(x.selector, ":") != x.args.len() { continue }
+            let result = m.wire(m.map(x.result, place.class, w.package)?)
+            if first { page.section("To answer in a class of your own") }
+            first = false
+            let shape = w.shape(given, result)
+            let own = emit.shortened(emit.not_reserved(method_name(x, false)), 90)
+            let answer = taken.claim("on_$own")
+            let doc: Vec<str> = ["Answers `-[${d.by} ${x.selector}]` with `Bodies.${shape.maker}`."]
+            for n in w.handler_notes(m, mapped) { doc.push(n.clone()) }
+            page.define(
+                doc,
+                "${emit.listed("", "pub fn ${place.prefix}$answer", ["mut c: objc.Subclass", "move body: ${shape.block}"], " needs { objc.Subclasses } {")}\n    c.on(c\"${x.selector}\", move body)\n}"
+            )
+            if with_super { w.write_super(m, place, d, own, given, result, mut page, mut taken) }
+        } catch {
+            // Reported already, with the method itself.
+            Unsupported { .. } => {}
+        }
+    }
+}
+
+fn Writer.write_super(mut w: Writer, m: Model, place: Place, d: Declared, own: str, given: [Wire], result: Wire, mut page: emit.Page, mut taken: emit.Taken) {
+    let x = d.method.clone()
+    let names = emit.Taken.new()
+    for reserved in ["this", "parent", "to", "sel"] { let _ = names.claim(reserved) }
+    let params: Vec<str> = ["this: objc.Ref", "parent: objc.ObjcClass"]
+    let declared: Vec<str> = ["@ptr to: [u64]", "sel: objc.ObjcSel"]
+    let passed: Vec<str> = ["this.as_parent(parent)", "objc.Objects.selector(c\"${x.selector}\")"]
+    for i in 0..given.len() {
+        let label = names.claim(if emit.is_identifier(x.args[i].name) { emit.not_reserved(snake(x.args[i].name)) } else { "arg_$i" })
+        params.push("$label: ${given[i].ty}")
+        declared.push("${if given[i].by_value { "move " } else { "" }}$label: ${given[i].ty}")
+        passed.push(if m.is_large(given[i].ty) { "move $label.clone()" } else { label })
+    }
+    let back = if result.word.is_empty() { "" } else { " -> ${result.ty}" }
+    let run = w.call(place.file, "super ${d.by} ${key(x)}", "super_$own", "objc_msgSendSuper", emit.listed("    ", "fn #", declared, "$back = \"objc_msgSendSuper\""))
+    let name = taken.claim("super_$own")
+    let code = emit.listed("", "pub fn ${place.prefix}$name", params, "$back${needs_of("$run objc.Objects.selector")} {")
+    code.push("\n")
+    code.push(emit.listed("    ", run, passed, ""))
+    code.push("\n}")
+    page.define(["What `parent` does for it."], code)
+}
+
+fn Writer.write_bodies(mut w: Writer) {
+    let names = w.bodies.keys_view().to_vec()
+    if names.is_empty() { return }
+    names.sort()
+    let page = w.page("Closures as method bodies.")
+    let code = "pub ${w.anywhere()}extern service Bodies {\n"
+    for i in 0..names.len() {
+        if i > 0 { code.push("\n") }
+        code.push(w.bodies.get(names[i]) ?? "")
+    }
+    code.push("}")
+    page.define([
+        "Each takes a closure with the receiver first, then the method's arguments, and is named for them:",
+        "`of_rect_to_bool` for `|this, move rect| -> bool`. An `object` is an `objc.Ref`, an `optional` one may be",
+        "nil, an enum comes as its number, and a struct needs `move`.",
+        "",
+        "The closure may be called for as long as the class exists, so it can keep numbers and `objc.Ref`s, but",
+        "nothing with an owner. It can call what is provided where it is written."
+    ], code)
+    let _ = w.symbols.insert("_Block_copy")
+    let _ = w.symbols.insert("_Block_release")
+    w.files.push(emit.File { name: "bodies.blood", text: page.text() })
+}
+
+fn Writer.write_blocks(mut w: Writer) {
+    let names = w.blocks.keys_view().to_vec()
+    if names.is_empty() { return }
+    names.sort()
+    let page = w.page("Closures as arguments.")
+    let code = "pub ${w.anywhere()}extern service Blocks {\n"
+    for i in 0..names.len() {
+        if i > 0 { code.push("\n") }
+        code.push(w.blocks.get(names[i]) ?? "")
+    }
+    code.push("}")
+    page.define([
+        "Each takes a closure and is named for its arguments: `of_object_u64_stop` for `|object, at, stop| -> ()`.",
+        "An `object` is an `objc.Ref`, an `optional` one may be nil, an enum comes as its number, and a struct needs",
+        "`move`. `stop.now()` ends a walk through a collection.",
+        "",
+        "The closure may be called later and on another thread, so it can keep numbers and `objc.Ref`s, but nothing",
+        "with an owner. The method that takes the block also lets go of it."
+    ], code)
+    let _ = w.symbols.insert("_Block_copy")
+    let _ = w.symbols.insert("_Block_release")
+    w.files.push(emit.File { name: "blocks.blood", text: page.text() })
+}
+
+fn Writer.write_calls(mut w: Writer) {
+    let names = w.handler_calls.keys_view().to_vec()
+    if names.is_empty() { return }
+    names.sort()
+    let page = w.page("Calls to blocks that a method body is given.")
+    let code = "pub ${w.anywhere()}extern service Calls {\n"
+    for i in 0..names.len() {
+        if i > 0 { code.push("\n") }
+        code.push(w.handler_calls.get(names[i]) ?? "")
+    }
+    code.push("}")
+    page.define([
+        "Named for what the handler gets, like `Blocks`. A handler is good until the body returns; to answer later,",
+        "`keep` it and `drop` it after the call. Most want to be called exactly once."
+    ], code)
+    let _ = w.symbols.insert("blood_objc_call_block")
+    w.files.push(emit.File { name: "calls.blood", text: page.text() })
+}

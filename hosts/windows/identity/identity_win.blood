@@ -1,0 +1,103 @@
+/// Whether it is the owner who sits at a computer with Windows: Windows Hello asks, for the face, the finger or the PIN.
+///
+/// ```blood
+/// provide { ui_winui.WinUi3, identity_win.Hello } { app() }
+/// ```
+///
+/// Windows does not tell which of them it will be, so `way` says `.Password`: there is always a PIN. Without Windows Hello nobody is asked,
+/// not even for the password of the account, and there is no way.
+namespace identity_win
+
+const CAN: u32 = 1
+/// The questions count from here, so that nobody takes an old answer for the new one.
+const FIRST: u32 = 16
+
+pub layer Hello: identity.Identity needs { ui_winui.Kit, ui_winui.Views } {
+    let door: std.sync.Mutex<Door> = std.sync.Mutex.new(Door {});
+    defer closed(door);
+    fn way() -> Option<identity.By> { door.with { mut d => { d.go_on(); d.way() } } }
+    fn ask(why: str) { door.with { mut d => d.ask(why) } }
+    fn answer() -> identity.Answer { door.with { mut d => { d.go_on(); d.answer.clone() } } }
+    fn end() { door.with { mut d => d.end() } }
+}
+
+fn closed(door: std.sync.Mutex<Door>) needs { ui_winui.Kit } { door.with { mut d => { d.end(); if d.looks is .Some(r) { let_go(r) }; d = Door {} } } }
+
+fn let_go(r: win32.Ref) needs { ui_winui.Kit } { win32.adopted<win32.IUnknown>(r).release() }
+
+/// It owns a reference to each.
+struct Door { looked: bool = false, looks: Option<win32.Ref> = .None, can: bool = false, asks: Option<win32.Ref> = .None, count: u32 = FIRST, answer: identity.Answer = .Waiting }
+
+/// The first time it may say that there is none: `identity.ANSWERED` rings when Windows knows.
+fn Door.way(mut d: Door) -> Option<identity.By> needs { ui_winui.Kit } {
+    if !d.looked {
+        d.looked = true
+        let _ = try {
+            let o = windows_core.UserConsentVerifier.check_availability_async()?
+            let told = try { o.get().tell(ui_winui.rings(identity.ANSWERED, CAN))? }
+            if told is .Err(e) { o.release(); fail e }
+            d.looks = .Some(o.into_ref())
+        }
+    }
+    if d.can { .Some(.Password) } else { .None }
+}
+
+fn Door.ask(mut d: Door, why: str) needs { ui_winui.Kit, ui_winui.Views } {
+    d.end()
+    d.count += 1
+    let asked = try {
+        let o = over(ui_winui.front_window(), why)?
+        let told = try { o.get().tell(ui_winui.rings(identity.ANSWERED, d.count))? }
+        if told is .Err(e) { o.release(); fail e }
+        d.asks = .Some(o.into_ref())
+    }
+    if asked is .Err(e) { d.answer = .Not(ui_winui.trouble_of(e)); ring() }
+}
+
+/// The question, over a window: without one it would come up behind the app.
+fn over(window: win32.Hwnd, why: str) -> win32.Owned<windows_core.UserConsentVerificationResultOperation> needs { ui_winui.Kit } fails { win32.Error } {
+    let p = winrt.statics(c"Windows.Security.Credentials.UI.UserConsentVerifier", shell.IUserConsentVerifierInterop.iid(), 6)?
+    defer { let _ = try p.end(0) }
+    let words = winrt.text(why)
+    defer winrt.free_text(words)
+    win32.Interface.wrap<shell.IUserConsentVerifierInterop>(p.this).request_verification_for_window_async<windows_core.UserConsentVerificationResultOperation>(window, shell.Hstring { raw: words })?
+}
+
+/// So that the app hears of an answer that is there at once.
+fn ring() needs { ui_winui.Kit } { windowing.ring(ui_winui.rings(identity.ANSWERED, 0), 0) }
+
+fn Door.go_on(mut d: Door) needs { ui_winui.Kit, ui_winui.Views } {
+    for s in ui_winui.Views.said(identity.ANSWERED) {
+        if s.with is .Some(r) { let_go(r) }
+        if s.number == CAN && d.looks is .Some(o) {
+            d.can = try { win32.Interface.wrap<windows_core.UserConsentVerifierAvailabilityOperation>(o).results()? is .Available } catch { win32.Error { .. } => false }
+            let_go(o)
+            d.looks = .None
+        }
+        if s.number == d.count && d.asks is .Some(o) {
+            d.answer = try { meant(win32.Interface.wrap<windows_core.UserConsentVerificationResultOperation>(o).results()?) } catch { win32.Error { code } => .Not(ui_winui.trouble_of(win32.Error { code })) }
+            let_go(o)
+            d.asks = .None
+        }
+    }
+}
+
+fn meant(r: windows_core.UserConsentVerificationResult) -> identity.Answer {
+    match r {
+        .Verified => .Yes
+        .Canceled => .Not(trouble.cancelled())
+        .RetriesExhausted => .Not(trouble.not_now("It was somebody else, too many times"))
+        .DeviceBusy => .Not(trouble.not_now("Windows Hello is busy"))
+        .DisabledByPolicy => .Not(trouble.refused("Windows Hello is not allowed on this computer"))
+        _ => .Not(trouble.missing("Windows Hello is not set up on this computer"))
+    }
+}
+
+fn Door.end(mut d: Door) needs { ui_winui.Kit } {
+    d.answer = .Waiting
+    let .Some(o) = d.asks else { return }
+    let its = win32.Interface.wrap<windows_core.UserConsentVerificationResultOperation>(o)
+    let _ = try winrt.AsIAsyncInfo.as_async_info(its).cancel()
+    let_go(o)
+    d.asks = .None
+}

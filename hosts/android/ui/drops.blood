@@ -1,0 +1,155 @@
+/// Files that are dragged here from another app, or out of its half of the screen. What Android gives is an address that only lives
+/// as long as the activity, and no path, so what is let go is copied: a piece with every turn of the loop, as it may be large, or
+/// come from far away. The app hears of it when all are here.
+namespace ui_android
+
+/// Files on their way, for what is at that point of a surface.
+struct Haul { surface: u32, x: f64, y: f64, left: Vec<Copying>, paths: Vec<str> = [] }
+
+struct Copying { from: i32, to: i32, path: str }
+
+/// The folder in the cache of the app that they are put in. It is emptied when the first ones come, as the app may use them until it ends.
+const DROPPED: str = "dropped"
+
+/// So much at once, and so many nanoseconds in one turn: half a frame.
+const PIECE: u64 = 262144
+const TURN: i64 = 8_000_000
+
+/// What was let go is copied from now on. False if there is no file in it.
+fn AndroidHost.haul(mut h: AndroidHost, event: android.view.DragEvent, surface: u32, x: f64, y: f64) -> bool needs { Kit } {
+    let .Some(raw) = h.activity else { return false }
+    let data = event.clip_data()
+    let left: Vec<Copying> = []
+    let paths: Vec<str> = []
+    if data is .Some(d) {
+        // Without asking the addresses can't be read, and what is open stays so when that ends.
+        let leave = jni.Handle.wrap<android.app.Activity>(raw).request_drag_and_drop_permissions(event)
+        let folder = h.fresh_folder()
+        for i in 0..d.get().item_count() {
+            let item = d.get().item_at(i)
+            let uri = item.get().uri()
+            if uri is .Some(u) {
+                match u.get().scheme() ?? "" {
+                    "file" => paths.push(u.get().path() ?? "")
+                    "content" => if h.begin_copy(u.get(), "$folder/$i") is .Some(c) { left.push(c) }
+                    _ => paths.push(address_of(u.get()))
+                }
+            }
+            let _ = jni.release_some(move uri)
+            item.release()
+        }
+        if leave is .Some(l) { l.get().release() }
+        let _ = jni.release_some(move leave)
+    }
+    let _ = jni.release_some(move data)
+    if left.is_empty() && paths.is_empty() { return false }
+    h.hauls.push(Haul { surface, x, y, left, paths })
+    true
+}
+
+/// A folder nothing is in yet, and the ones of the last run are gone.
+fn AndroidHost.fresh_folder(mut h: AndroidHost) -> str needs { Kit } {
+    let cache = jni.Handle.wrap<android.content.Context>(h.context).cache_dir()
+    let base = if cache is .Some(c) { "${c.get().absolute_path() ?? ""}/$DROPPED" } else { "" }
+    let _ = jni.release_some(move cache)
+    if h.folders == 0 { clear_out(base) }
+    h.folders += 1
+    "$base/${h.folders}"
+}
+
+fn clear_out(path: str) needs { Kit } {
+    let f = android.java.io.File.new(path)
+    for name in f.get().list() { clear_out("$path/$name") }
+    let _ = f.get().delete()
+    f.release()
+}
+
+fn AndroidHost.begin_copy(h: AndroidHost, uri: android.net.Uri, folder: str) -> Option<Copying> needs { Kit } {
+    let all = jni.Handle.wrap<android.content.Context>(h.context).content_resolver()
+    defer all.release()
+    let name = safe_name(name_of(all.get(), uri))
+    try {
+        let got = all.get().open_file_descriptor(uri, "r")?
+        if got is .None { let _ = jni.release_some(move got); return .None }
+        let from = if got is .Some(g) { g.get().detach_fd() } else { -1 }
+        let _ = jni.release_some(move got)
+        let place = android.java.io.File.new(folder)
+        let _ = place.get().mkdirs()
+        place.release()
+        let path = "$folder/$name"
+        let target = android.java.io.File.new(path)
+        defer target.release()
+        let to = try { android.os.ParcelFileDescriptor.open(target.get(), WRITTEN)? } catch { jni.Thrown { .. } => { shut(from); return .None } }
+        let fd = to.get().detach_fd()
+        to.release()
+        .Some(Copying { from, to: fd, path })
+    } catch { jni.Thrown { .. } => .None }
+}
+
+/// `MODE_WRITE_ONLY`, `MODE_CREATE` and `MODE_TRUNCATE`.
+const WRITTEN: i32 = 0x2C000000
+
+/// What a file is called for the user; the end of its address if nobody says.
+fn name_of(all: android.content.ContentResolver, uri: android.net.Uri) -> str needs { Kit } {
+    let name = uri.last_path_segment() ?? ""
+    // `OpenableColumns.DISPLAY_NAME`.
+    let rows = all.query(uri, ["_display_name"], .None, .None)
+    if rows is .Some(r) {
+        if r.get().move_to_first() { name = r.get().string(0) ?? name }
+        r.get().close()
+    }
+    let _ = jni.release_some(move rows)
+    name
+}
+
+/// Another app chose the name: it must not lead out of the folder.
+fn safe_name(name: str) -> str {
+    let last = ""
+    for part in name.split("/") { if !part.is_empty() { last = part.clone() } }
+    if last == "" || last == "." || last == ".." { "file" } else { last }
+}
+
+test "a name from another app stays in its folder" {
+    assert [safe_name(n) for n in ["a b.txt", "../../x.so", "..", "", "a/"]] == ["a b.txt", "x.so", "file", "file", "a"]
+}
+
+fn shut(fd: i32) needs { Kit } { let _ = try jni.Pipes.close(fd) }
+
+/// Copy for one turn. What is here by then, and in how many milliseconds to go on, if there is more.
+fn AndroidHost.fetch(mut h: AndroidHost) -> (Option<Haul>, Option<u64>) needs { Kit } {
+    if h.hauls.is_empty() { return (.None, .None) }
+    let until = android.os.SystemClock.elapsed_realtime_nanos() + TURN
+    let room: Vec<u8> = Vec.filled(PIECE, 0u8)
+    while !h.hauls[0].left.is_empty() {
+        let c = h.hauls[0].left[0]
+        let (from, to) = (c.from, c.to)
+        match a_piece(from, to, mut room) {
+            .More => if android.os.SystemClock.elapsed_realtime_nanos() >= until { return (.None, .Some(0)) }
+            .Later => return (.None, .Some(30))
+            .End(whole) => {
+                shut(from)
+                shut(to)
+                if whole { h.hauls[0].paths.push(h.hauls[0].left[0].path.clone()) }
+                h.hauls[0].left = [Copying { from: c.from, to: c.to, path: c.path.clone() } for c in h.hauls[0].left.view_of()[1..]]
+            }
+        }
+    }
+    let all = std.mem.replace(mut h.hauls, [])
+    let first: Option<Haul> = .None
+    for one in move all { if first is .None { first = .Some(one) } else { h.hauls.push(one) } }
+    (first, if h.hauls.is_empty() { .None } else { .Some(0) })
+}
+
+enum Piece { More, Later, End(bool) }
+
+fn a_piece(from: i32, to: i32, mut room: [u8]) -> Piece needs { Kit } {
+    try {
+        // The other side may still be fetching it.
+        if !jni.is_ready(from, 0)? { return .Later }
+        let n = jni.Pipes.read(from, mut room)?
+        if n <= 0 { return .End(n == 0) }
+        let at = 0i64
+        while at < n { at += jni.Pipes.write(to, room[at.to_u64()..n.to_u64()])? }
+        .More
+    } catch { std.os.Errno { .. } => .End(false) }
+}

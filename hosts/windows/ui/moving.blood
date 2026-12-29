@@ -1,0 +1,130 @@
+/// What moves. WinUI plays where a node is, how it is turned and how far it is seen through: see `flights.blood`. The rest is worked out
+/// here for each frame, with the values of `ui_motion`, when WinUI is about to show one, and that one box is painted again.
+namespace ui_winui
+
+/// The value on the screen, if something plays on `channel`. As in CSS an animation counts before transitions.
+fn Host.sample(h: Host, node: u32, channel: ui_motion.Channel) -> Option<ui_motion.Sample> {
+    if h.rounds[node.to_u64()].at(channel, h.now) is .Some(v) { return .Some(v) }
+    if h.sampler.is_active() { h.sampler.shown(node, channel) } else { .None }
+}
+
+fn Host.is_calm(h: Host, node: u32) -> bool { h.rounds[node.to_u64()].is_empty() && !h.sampler.is_active() }
+
+/// How a node looks at this moment.
+fn Host.look_now(h: Host, node: u32) -> fabric.NodeVisuals {
+    let v = h.looks[node.to_u64()].clone()
+    if h.is_calm(node) { return v }
+    ui_host.look_with(v) { c => h.sample(node, c) }
+}
+
+/// How large it is at this moment, where the app has it.
+fn Host.frame_now(h: Host, node: u32) -> ui_host.Frame {
+    let f = h.items[node.to_u64()].frame
+    if !h.is_calm(node) && h.sample(node, .Size) is .Some(.Pair { x, y }) { f.width = x; f.height = y }
+    f
+}
+
+/// How it is turned, scaled and moved by what no animation of WinUI has.
+fn Host.matrix_of(h: Host, node: u32) -> ui_motion.Sample {
+    let i = h.items[node.to_u64()]
+    let f = h.frame_now(node)
+    let m = h.followed[node.to_u64()].on(h.looks[node.to_u64()].transform).at(f.width, f.height)
+    if h.is_calm(node) { return m }
+    m = h.sample(node, .Transform) ?? m
+    if h.sample(node, .Position) is .Some(.Pair { x, y }) { m = ui_motion.Sample.moving(x - i.frame.x, y - i.frame.y).after(m) }
+    m
+}
+
+/// Turned, scaled and moved. WinUI puts an element on whole pixels, but not what is done to it after that.
+fn Host.turn(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    if h.is_moved(node) {
+        if std.Map.lookup(h.wings, node) is .Some(w) && w.on { h.set_matrix_parts(node, false)? }
+        return
+    }
+    let m = h.matrix_of(node)
+    let i = h.items[node.to_u64()]
+    let plain = m == ui_motion.Sample.IDENTITY
+    if plain && !i.turned { return }
+    let .Matrix { a, b, c, d, e: x, f: y, g, h: k } = m else { return }
+    h.items[node.to_u64()].turned = !plain
+    as_a<winui.UiElement>(i.raw).set_transform_matrix(winrt.Matrix4x4 {
+        m11: a.to_f32(), m12: b.to_f32(), m13: 0.0f32, m14: g.to_f32(), m21: c.to_f32(), m22: d.to_f32(), m23: 0.0f32, m24: k.to_f32()
+        m31: 0.0f32, m32: 0.0f32, m33: 1.0f32, m34: 0.0f32, m41: x.to_f32(), m42: y.to_f32(), m43: 0.0f32, m44: 1.0f32
+    })?
+    // That ended the animation, if there was one, but for a matrix that was set already: then its parts say the same.
+    if std.Map.lookup(h.wings, node) is .Some(w) && w.on { h.set_matrix_parts(node, true)?; let _ = h.wings.insert(node, Wings { parts: w.parts, how: w.how, on: false }) }
+}
+
+fn Host.show_through(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    let i = h.items[node.to_u64()]
+    let opacity = h.looks[node.to_u64()].opacity
+    // A disabled button whose class does not say how that looks is dimmed.
+    if i.disabled && i.role.is_button() && opacity >= 1.0 { opacity = 0.5 }
+    if h.followed[node.to_u64()].opacity is .Some(o) { opacity = o } else if h.is_faded(node) { return } else if !h.is_calm(node) && h.sample(node, .Opacity) is .Some(.Number(o)) { opacity = o }
+    // It is on its way elsewhere, and there are not two of it.
+    if h.is_left(node) { opacity = 0.0 }
+    as_a<winui.UiElement>(i.raw).set_opacity(opacity.max(0.0).min(1.0))?
+}
+
+/// Shows a node as it is at this moment. `all` is false if it only moves.
+fn Host.refresh(mut h: Host, node: u32, all: bool) needs { Kit, std.Unsafe } fails { win32.Error } {
+    if all { h.paint(node)?; h.arrange(node)?; return }
+    h.refresh_moves(node)?
+}
+
+fn Host.refresh_moves(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    h.show_through(node)?
+    h.turn(node)?
+}
+
+/// Shows a node on its way to other values.
+fn Host.animate(mut h: Host, node: u32, changes: [ui_motion.Change]) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let others = h.take_off(node, changes)
+    let paints = others.any({ c => !ui_host.moves_only(c.channel) })
+    if !others.is_empty() { h.sampler.apply(node, move others) }
+    h.refresh(node, paints)?
+}
+
+/// The same for one that goes when it is there.
+fn Host.retire(mut h: Host, node: u32, changes: [ui_motion.Change]) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let long: f64 = 0.0
+    for c in changes { long = long.max(long_of(c)) }
+    if long <= 0.0 { h.events.push((node, .Retired)); return }
+    h.leaving.push(Leaving { node, long, until: .None })
+    h.drop_back(node)?
+    h.animate(node, changes)?
+}
+
+/// Whether the next frame has to be asked for.
+fn Host.is_playing(h: Host) -> bool {
+    if h.tug is .Some(t) && t.freed is .Some(_) { return true }
+    if h.sampler.is_active() || !h.waiting_to_fly.is_empty() || !h.lifts.is_empty() || h.leaving.any({ l => l.until is .None }) { return true }
+    for i in 0..h.items.len() { if h.items[i].live && !h.rounds[i].is_empty() && !h.turning.contains(i.to_u32()) { return true } }
+    false
+}
+
+/// The frame at the time `now`, in seconds.
+fn Host.play(mut h: Host, now: f64) needs { Kit, std.Unsafe } {
+    h.now = now
+    h.launch()
+    if h.tug is .Some(t) && t.freed is .Some(_) { h.show_tug() }
+    // Who has something to show, and whether it has to be painted.
+    let moved: Vec<(u32, bool)> = []
+    for one in h.sampler.step(now) {
+        if h.has(one.node) { note(mut moved, one.node, !ui_host.moves_only(one.channel)) }
+    }
+    for i in 0..h.items.len() {
+        if !h.items[i].live || h.rounds[i].is_empty() || h.turning.contains(i.to_u32()) { continue }
+        h.rounds[i].step(now)
+        note(mut moved, i.to_u32(), !h.rounds[i].only_move())
+    }
+    if !moved.is_empty() { h.stirs() }
+    for (node, all) in moved { try { h.refresh(node, all)? } catch { win32.Error { code } => h.report("a frame: ${win32.Error { code }.message()} ${winrt.why()}") } }
+    h.fly_on()
+    h.draw_stale()
+}
+
+fn note(mut moved: Vec<(u32, bool)>, node: u32, all: bool) {
+    for i in 0..moved.len() { if moved[i].0 == node { if all { moved[i] = (node, true) }; return } }
+    moved.push((node, all))
+}

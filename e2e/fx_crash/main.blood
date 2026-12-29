@@ -1,0 +1,126 @@
+namespace fx_crash
+
+/// The kinds of write that a run must come to, so that none is left out without a word when `fx.jobs` changes.
+priv const KINDS: [str; 9] = ["add ", "prepare ", "claim ", "result ", "done ", "again ", "give-up ", "retry ", "forget "]
+priv const PLACES: [str; 7] = ["before", "opened", "torn", "filled", "flushed", "renamed", "after"]
+priv const MINUTE: u64 = 60_000_000_000
+
+layer Told.Out(): Told needs { std.sys.Stdio } { fn say(line: str) { let _ = try std.sys.Stdio.write_out(std.bytes.of_str("${line}\n")) } }
+
+bundle Here = { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.sys.Env.arg(0) == .Some("work") { child() } else { try { all()? } catch { Broken { what } => { std.sys.Stdio.eprintln("fx_crash: ${what}"); 1 } } }
+    }
+}
+/// `work DIR MODE TRIES POINT`
+priv fn child() -> u8 needs { Here } {
+    let mode: Mode = match std.sys.Env.arg(2) ?? "" { "Fresh" => .Fresh, "Again" => .Again, _ => .Rest }
+    let tries = (std.sys.Env.arg(3) ?? "").parse_u64() ?? 3
+    provide { Told.Out } {
+        provide { Points.Waiting(std.sys.Env.arg(4) ?? "") } {
+            provide { MarkedDisk } {
+                provide { fx.store.Store.Files(std.sys.Env.arg(1) ?? "") } {
+                    provide { Marked } { try { work(mode, tries)?; 0 } catch {
+                        fx.store.StoreError { doing, key, why } => { std.sys.Stdio.eprintln("${fx.store.StoreError { doing, key, why }}"); 1 }
+                        fx.schema.SchemaError { .. } => { std.sys.Stdio.eprintln("a job that doesn't fit"); 1 }
+                        std.tasks.Cancelled { .. } => { std.sys.Stdio.eprintln("cancelled"); 1 }
+                    } }
+                }
+            }
+        }
+    }
+}
+
+struct Broken { what: str }
+priv fn broken(e: std.sys.IoError) -> Broken { Broken { what: "$e" } }
+
+/// Runs it, and kills it at `stop` if there is one. What it said, without the points, and the points; and whether it was killed.
+priv struct Ran { lines: Vec<str>, points: Vec<str>, killed: bool }
+priv fn run(dir: str, mode: Mode, tries: u64, stop: str) -> Ran needs { Here } fails { Broken } {
+    let cmd = std.sys.command(try { std.sys.Process.self_path()? } catch { e => fail broken(e) })
+    for a in ["work", dir.clone(), match mode { .Fresh => "Fresh", .Again => "Again", .Rest => "Rest" }, "$tries", stop.clone()] { std.sys.arg(mut cmd, a) }
+    let c = try { std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())? } catch { e => fail broken(e) }
+    let said = std.bytes.Bytes.new()
+    let there = std.bytes.of_str("at ${stop}\n")
+    let reached = false
+    let trouble = try {
+        while !reached && c.read_stdout_within(mut said, MINUTE)? > 0 { reached = stop != "" && std.text.from_utf8_lossy(said.view_of()).ends_with(std.text.from_utf8_lossy(there)) }
+        if reached { let _ = try std.sys.Process.kill(c.pid().to_u64(), std.sys.SIGKILL) }
+    }
+    if trouble is .Err(e) { c.abort(); fail broken(e) }
+    let end = try { c.close()? } catch { e => fail broken(e) }
+    let killed = end.status is .Signal { number: 9 }
+    if reached != killed { fail Broken { what: "at ${stop} it ended with ${end.status}" } }
+    if !killed && !(end.status is .Code { code: 0 }) { fail Broken { what: "${end.status}: ${end.stderr}" } }
+    let r = Ran { lines: [], points: [], killed }
+    for l in std.text.from_utf8_lossy(said.view_of()).split("\n") { if l.starts_with("at ") { r.points.push(l[3..].clone()) } else if l != "" { r.lines.push(l.clone()) } }
+    r
+}
+priv fn found(dir: str) -> Vec<(str, str)> needs { Here } fails { Broken } { provide { fx.store.Store.Files(dir.clone()) } { try { results()? } catch { e => fail Broken { what: "$e" } } } }
+priv fn cleared(dir: str) needs { Here } fails { Broken } { try { std.sys.Fs.remove_tree(dir)? } catch { std.sys.IoError { kind: .NotFound, .. } => (), e => fail broken(e) } }
+priv fn unfinished(dir: str) -> u64 needs { Here } { let n: u64 = 0; for f in std.sys.Fs.list(dir) ?? [] { if f.name.starts_with(".") { n += 1 } }; n }
+priv fn any_of(points: Vec<str>, first: str, last: str) -> bool { for x in points { if x.starts_with(first) && x.ends_with(last) { return true } }; false }
+/// Those of one more run.
+priv fn more(mut lines: Vec<str>, r: Ran) { for l in r.lines { lines.push(l.clone()) } }
+priv fn told(at: str, wrong: Vec<str>) -> u64 needs { Here } { for w in wrong { std.sys.Stdio.eprintln("WRONG ${at}: ${w}") }; wrong.len() }
+
+priv fn all() -> u8 needs { Here } fails { Broken } {
+    let root = ".scratch/fx-crash"
+    let dir = "${root}/${std.sys.Process.pid()}"
+    let _ = try std.sys.Fs.make_dir_all(root)
+    defer { let _ = try std.sys.Fs.remove_tree(dir) }
+    cleared(dir)?
+    let whole = run(dir, .Fresh, 3, "")?
+    let bad = told("without a kill", wrongs(whole.lines, found(dir)?, .Some("")))
+    let points = whole.points.clone()
+    for k in KINDS { for p in PLACES {
+        if k == "forget " && p != "before" && p != "after" { continue }
+        if !any_of(points, k, ".${p}") { std.sys.Stdio.eprintln("WRONG: no point ${k}${p}"); bad += 1 }
+    } }
+    let seeded = std.sys.Env.arg(0) == .Some("seeds")
+    if !seeded { bad += each(dir, points)? }
+    let first = if seeded { (std.sys.Env.arg(1) ?? "").parse_u64() ?? 0 } else { 0 }
+    let many = if seeded { (std.sys.Env.arg(2) ?? "").parse_u64() ?? 1 } else { 20 }
+    let kills: u64 = 0
+    for seed in first..first + many { let (b, k) = by_seed(dir, points, seed)?; bad += b; kills += k }
+    std.sys.Stdio.eprintln("${many} seeds, killed ${kills} times; ${bad} wrong")
+    if bad == 0 { 0 } else { 1 }
+}
+/// Killed once at each point. Then the rest is done on the same files, and then all that has a name is put in once more.
+priv fn each(dir: str, points: Vec<str>) -> u64 needs { Here } fails { Broken } {
+    let bad: u64 = 0
+    let left: u64 = 0
+    let killed: u64 = 0
+    for p in points {
+        cleared(dir)?
+        let r = run(dir, .Fresh, 3, p)?
+        if !r.killed { bad += told(p, ["it was never reached"]); continue }
+        killed += 1
+        let cut = p.split(".")[0].split(" ")[1].clone()
+        let lines = r.lines.clone()
+        more(mut lines, run(dir, .Rest, 3, "")?)
+        bad += told(p, wrongs(lines, found(dir)?, .Some(cut.clone())))
+        more(mut lines, run(dir, .Again, 3, "")?)
+        bad += told("${p}, and again", wrongs(lines, found(dir)?, .Some(cut)))
+        left = std.num.max<u64>(left, unfinished(dir))
+    }
+    std.sys.Stdio.eprintln("${points.len()} points, killed at ${killed}; ${bad} wrong; at most ${left} unfinished files left beside the others")
+    bad
+}
+/// One to four kills on the same files, at points that the seed picks.
+priv fn by_seed(dir: str, points: Vec<str>, seed: u64) -> (u64, u64) needs { Here } fails { Broken } {
+    let dice = std.rand.seeded(seed)
+    let kills = 1 + dice.below(4)
+    cleared(dir)?
+    let lines: Vec<str> = []
+    let killed: u64 = 0
+    for i in 0..kills {
+        let r = run(dir, if i == 0 { .Fresh } else { .Again }, 3 + kills, points[dice.below(points.len())])?
+        if r.killed { killed += 1 }
+        more(mut lines, r)
+    }
+    more(mut lines, run(dir, .Again, 3 + kills, "")?)
+    (told("with seed ${seed}", wrongs(lines, found(dir)?, .None)), killed)
+}

@@ -1,0 +1,199 @@
+/// Shortcuts that work in front of other apps. The desktop has them, and its portal is asked for them; the user may be asked too,
+/// and may choose other keys. After `Portal/global_hotkeys.mbt` of mbt-linux.
+namespace ui_gtk
+
+struct Wished { id: u64, chord: ui_host.Chord }
+
+/// What the portal was asked and has not answered yet: for a session, or for the shortcuts in it.
+struct Asking { ear: Option<glib.Ref> = .None, binds: bool }
+
+const PORTAL: str = "org.freedesktop.portal.Desktop"
+const PORTAL_PATH: str = "/org/freedesktop/portal/desktop"
+const SHORTCUTS: str = "org.freedesktop.portal.GlobalShortcuts"
+
+/// The key as X11 calls it.
+fn key_symbol(key: str) -> Option<str> needs { Kit } {
+    let rows: [(str, str)] = [
+        ("enter", "Return"), ("tab", "Tab"), ("space", "space"), ("backspace", "BackSpace"), ("escape", "Escape"), ("home", "Home"), ("end", "End")
+        ("pageup", "Page_Up"), ("pagedown", "Page_Down"), ("delete", "Delete"), ("arrowleft", "Left"), ("arrowright", "Right"), ("arrowup", "Up"), ("arrowdown", "Down")
+    ]
+    for (ours, theirs) in rows { if ours == key { return .Some(theirs.clone()) } }
+    for i in 1..25 { if key == "f$i" { return .Some("F$i") } }
+    let letters = [c for c in key.chars()]
+    if letters.len() != 1 { return .None }
+    gdk.keyval_name(gdk.unicode_to_keyval(letters[0]))
+}
+
+/// As the portal reads it, such as "CTRL+SHIFT+k".
+fn trigger_of(c: ui_host.Chord) -> Option<str> needs { Kit } {
+    let .Some(key) = key_symbol(c.key) else { return .None }
+    .Some("${if c.cmd || c.ctrl { "CTRL+" } else { "" }}${if c.alt { "ALT+" } else { "" }}${if c.shift { "SHIFT+" } else { "" }}$key")
+}
+
+/// As the user reads it.
+fn chord_words(c: ui_host.Chord) -> str needs { Kit } {
+    "${if c.cmd || c.ctrl { "Ctrl+" } else { "" }}${if c.alt { "Alt+" } else { "" }}${if c.shift { "Shift+" } else { "" }}${if c.key.len() == 1 { std.text.upper(c.key) } else { key_symbol(c.key) ?? c.key.clone() }}"
+}
+
+/// Have the shortcut from now on, or no longer.
+fn GtkHost.set_hotkey(mut h: GtkHost, id: u64, chord: Option<ui_host.Chord>) needs { Kit } {
+    h.abroad.keys.retain { k => k.id != id }
+    if chord is .Some(c) {
+        if trigger_of(c) is .None || h.bus() is .None { h.tell(.Key(id, .Refused)); return }
+        h.abroad.keys.push(Wished { id, chord: c.clone() })
+    }
+    // All that change now are asked for together: a session takes its shortcuts only once.
+    h.abroad.turn += 1u32
+    let _ = glib.Loop.after(0u32, abroad(h.abroad.turn, KEYS_CHANGED))
+}
+
+fn GtkHost.refuse_all(mut h: GtkHost) needs { Kit } {
+    h.stop_asking()
+    let ids = [k.id for k in h.abroad.keys]
+    h.abroad.keys.clear()
+    for id in ids { h.tell(.Key(id, .Refused)) }
+}
+
+fn GtkHost.stop_asking(mut h: GtkHost) needs { Kit } {
+    if h.abroad.asked is .Some(a) && a.ear is .Some(e) { drop_ref<gio.DBusProxy>(e) }
+    h.abroad.asked = .None
+}
+
+/// The desktop forgets the shortcuts it gave.
+fn GtkHost.drop_session(mut h: GtkHost) needs { Kit } {
+    if h.abroad.session.is_empty() { return }
+    let was = h.abroad.session.clone()
+    h.abroad.session = ""
+    if h.bus() is .Some(b) { b.call(.Some(PORTAL), was, "org.freedesktop.portal.Session", "Close", .None, .None, std.Flags.empty(), -1, .None, abroad(0u32, PANEL_ANSWERED)) }
+}
+
+fn GtkHost.ask_keys(mut h: GtkHost) needs { Kit } {
+    h.drop_session()
+    h.stop_asking()
+    if h.abroad.keys.is_empty() { return }
+    match h.abroad.portal {
+        .Some(_) => h.ask(false)
+        .None => gio.DBusProxy.new_for_bus(.Session, std.Flags.of(gio.DBusProxyFlags.DoNotLoadProperties), .None, PORTAL, PORTAL_PATH, SHORTCUTS, .None, abroad(h.abroad.turn, KEYS_KNOWN))
+    }
+}
+
+fn GtkHost.portal_known(mut h: GtkHost, turn: u32, signal: glib.Signal) needs { Kit } {
+    let .Some(r) = gio.result_of(signal) else { return }
+    defer r.release()
+    try {
+        let p = gio.DBusProxy.for_bus_finish(r.get())?.into_ref()
+        if h.abroad.portal is .Some(_) { drop_ref<gio.DBusProxy>(p) } else {
+            h.abroad.portal = .Some(p)
+            let _ = glib.Handle.wrap<gio.DBusProxy>(p).connect_g_signal(abroad(0u32, KEYS_SAID))
+        }
+        if turn == h.abroad.turn { h.ask(false) }
+    } catch { glib.GError { .. } => if turn == h.abroad.turn { h.refuse_all() } }
+}
+
+/// A name for what is asked now, which the portal makes a path of.
+fn GtkHost.request_name(h: GtkHost, binds: bool) -> str { "blood${h.abroad.turn}${if binds { "b" } else { "a" }}" }
+
+/// Ask for a session, or for the shortcuts in it. The answer may be there before the call returns, so who hears it comes first.
+fn GtkHost.ask(mut h: GtkHost, binds: bool) needs { Kit } {
+    let .Some(bus) = h.bus() else { return }
+    h.stop_asking()
+    h.abroad.asked = .Some(Asking { binds })
+    let us = std.text.replace(std.text.replace(bus.unique_name() ?? "", ":", ""), ".", "_")
+    gio.DBusProxy.new_for_bus(
+        .Session, std.Flags.of(gio.DBusProxyFlags.DoNotLoadProperties), .None, PORTAL, "$PORTAL_PATH/request/$us/${h.request_name(binds)}",
+        "org.freedesktop.portal.Request", .None, abroad(h.abroad.turn, REQUEST_KNOWN),
+    )
+}
+
+fn GtkHost.request_known(mut h: GtkHost, turn: u32, signal: glib.Signal) needs { Kit } {
+    let .Some(r) = gio.result_of(signal) else { return }
+    defer r.release()
+    try {
+        let ear = gio.DBusProxy.for_bus_finish(r.get())?.into_ref()
+        let wanted: Option<bool> = if h.abroad.asked is .Some(a) && a.ear is .None && turn == h.abroad.turn { .Some(a.binds) } else { .None }
+        let .Some(binds) = wanted else { drop_ref<gio.DBusProxy>(ear); return }
+        let .Some(portal) = h.abroad.portal else { drop_ref<gio.DBusProxy>(ear); return }
+        h.abroad.asked = .Some(Asking { ear: .Some(ear), binds })
+        let _ = glib.Handle.wrap<gio.DBusProxy>(ear).connect_g_signal(abroad(turn, REQUEST_DONE))
+        let name = h.request_name(binds)
+        let (call, kind, text) = if binds {
+            let wishes = ["('${k.id}', {'description': <${quoted(chord_words(k.chord))}>, 'preferred_trigger': <${quoted(trigger_of(k.chord) ?? "")}>})" for k in h.abroad.keys]
+            ("BindShortcuts", "(oa(sa{sv})sa{sv})", "(${quoted(h.abroad.session)}, [${std.text.join(wishes, ", ")}], '', {'handle_token': <'$name'>})")
+        } else { ("CreateSession", "(a{sv})", "({'handle_token': <'$name'>, 'session_handle_token': <'$name'>},)") }
+        let .Some(v) = value_of(kind, text) else { h.refuse_all(); return }
+        // The user may take long to answer, but that comes later: the call itself returns at once.
+        glib.Handle.wrap<gio.DBusProxy>(portal).call(call, .Some(v.get()), std.Flags.empty(), -1, .None, abroad(turn, REQUEST_ANSWERED))
+        v.release()
+    } catch { glib.GError { .. } => if turn == h.abroad.turn { h.refuse_all() } }
+}
+
+/// The call came back. Only that it failed is news: there is no portal, or none for shortcuts.
+fn GtkHost.request_answered(mut h: GtkHost, turn: u32, signal: glib.Signal) needs { Kit } {
+    let .Some(portal) = h.abroad.portal else { return }
+    let .Some(r) = gio.result_of(signal) else { return }
+    defer r.release()
+    try { glib.Handle.wrap<gio.DBusProxy>(portal).call_finish(r.get())?.release() } catch { glib.GError { .. } => if turn == h.abroad.turn { h.refuse_all() } }
+}
+
+/// What the portal says to what it was asked.
+fn GtkHost.request_done(mut h: GtkHost, turn: u32, signal: glib.Signal) needs { Kit } {
+    let (_, name, said) = gio.DBusProxy.g_signal_from(signal)
+    let .Some(said) = move said else { return }
+    defer said.release()
+    if name != .Some("Response") || turn != h.abroad.turn || !is_kind(said.get(), "(ua{sv})") { return }
+    let .Some(a) = h.abroad.asked else { return }
+    let binds = a.binds
+    h.stop_asking()
+    if number_in(said.get(), 0) != 0 { h.refuse_all(); return }
+    let results = said.get().child_value(1)
+    defer results.release()
+    if !binds {
+        h.abroad.session = found_text(results.get(), "session_handle")
+        if h.abroad.session.is_empty() { h.refuse_all() } else { h.ask(true) }
+        return
+    }
+    let given = given_keys(results.get())
+    let refused = [k.id for k in h.abroad.keys if !given.contains("${k.id}")]
+    h.abroad.keys.retain { k => given.contains("${k.id}") }
+    for id in refused { h.tell(.Key(id, .Refused)) }
+}
+
+/// The value called `name` in a dictionary.
+fn found(v: glib.Variant, name: str) -> Option<glib.Owned<glib.Variant>> needs { Kit } {
+    for i in 0..v.n_children() {
+        let pair = v.child_value(i)
+        defer pair.release()
+        if text_in(pair.get(), 0) != name { continue }
+        let boxed = pair.get().child_value(1)
+        let it = boxed.get().get_variant()
+        boxed.release()
+        return .Some(it)
+    }
+    .None
+}
+
+fn found_text(v: glib.Variant, name: str) -> str needs { Kit } {
+    let .Some(it) = found(v, name) else { return "" }
+    let t = if is_kind(it.get(), "s") || is_kind(it.get(), "o") { let (t, _) = it.get().get_string(); t } else { "" }
+    it.release()
+    t
+}
+
+fn given_keys(results: glib.Variant) -> Vec<str> needs { Kit } {
+    let .Some(all) = found(results, "shortcuts") else { return [] }
+    defer all.release()
+    if !is_kind(all.get(), "a(sa{sv})") { return [] }
+    let ids: Vec<str> = []
+    for i in 0..all.get().n_children() { let one = all.get().child_value(i); ids.push(text_in(one.get(), 0)); one.release() }
+    ids
+}
+
+fn GtkHost.key_said(mut h: GtkHost, signal: glib.Signal) needs { Kit } {
+    let (_, name, said) = gio.DBusProxy.g_signal_from(signal)
+    let .Some(said) = move said else { return }
+    defer said.release()
+    if name != .Some("Activated") || h.abroad.session.is_empty() || text_in(said.get(), 0) != h.abroad.session { return }
+    let pressed = text_in(said.get(), 1)
+    let ids = [k.id for k in h.abroad.keys if "${k.id}" == pressed]
+    for id in ids { h.tell(.Key(id, .Pressed)) }
+}

@@ -1,0 +1,434 @@
+/// WebSockets for `lasting` on Android.
+///
+/// ```blood
+/// provide { jni.Android, std.tasks.PoolTasks, lasting_android.Wires } { app() }
+/// // In a job: Android lets nobody wait for the network on the thread of the windows.
+/// let over = lasting.keep(lasting.Call { url: "wss://example.com/room" }) { t => … }
+/// ```
+///
+/// Android has no WebSockets of its own. What is said on the wire is up to Blood's own `http.WsClient`; the connection, its certificates and
+/// what the manifest allows are the system's. `ws://` works only where the manifest allows it.
+///
+/// `say` may also be called on the thread of the windows. It goes out then with the next look of whoever hears, a twentieth of a second later at most.
+namespace lasting_android
+
+/// So long Java waits at once, before it is looked whether there is something to say.
+const SLICE_MS: u64 = 50
+/// So much Java gives at once.
+const PART: u64 = 8192
+/// So long a good-bye waits for the other side.
+const BYE_MS: u64 = 1000
+
+/// A connection. `under` is the socket itself, `at` what is spoken over: the same, or TLS on it.
+@derive(Copy)
+struct Wire { under: jni.Ref, at: jni.Ref, from: jni.Ref, to: jni.Ref }
+
+struct Place {
+    gen: u32 = 0
+    wire: Option<Wire> = .None
+    client: http.WsClient = http.WsClient.closed()
+    /// What was offered, if it was more than one: `WsClient` knows only one, so they are not its business. Until the answer has come.
+    offers: Vec<str> = []
+    head: Vec<u8> = []
+    is_open: bool = false
+    words: Vec<lasting.Word> = []
+    pongs: u64 = 0
+    gone: Option<lasting.Gone> = .None
+    reads: bool = false
+    writes: bool = false
+}
+
+struct Desk { places: Vec<Place> = [] }
+
+pub layer Wires: lasting.Sockets needs { jni.Runtime, std.sys.Random, std.tasks.Tasks } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {})
+    defer all_end(desk)
+    fn open(c: lasting.Call) -> lasting.Line fails { lasting.Gone } { opened(desk, c)? }
+    fn hear(l: lasting.Line, within_ms: u64) -> Option<lasting.Word> fails { lasting.Gone } { let w = held(desk, l)?; defer w.drop(); heard(desk, l, w, within_ms)? }
+    fn say(l: lasting.Line, w: lasting.Word) fails { lasting.Gone } { let at = held(desk, l)?; defer at.drop(); sent(desk, l, at, .Word(w.clone()))? }
+    fn ping(l: lasting.Line, within_ms: u64) fails { lasting.Gone } { let w = held(desk, l)?; defer w.drop(); pinged(desk, l, w, within_ms)? }
+    fn close(l: lasting.Line, code: u16, why: str) { left(desk, l, code, why) }
+}
+
+fn all_end(desk: std.sync.Mutex<Desk>) needs { jni.Runtime } {
+    desk.with { mut d =>
+        for p in d.places { if p.wire is .Some(w) { w.end(); w.drop() } }
+        d.places.clear()
+    }
+}
+
+fn now() -> u64 needs { jni.Runtime } { android.os.SystemClock.uptime_millis().to_u64() }
+
+/// The thread of the windows has the number of the program.
+fn is_for_windows() -> bool needs { jni.Runtime } { android.os.Process.my_tid() == android.os.Process.my_pid() }
+
+fn is_told_to_stop() -> bool needs { std.tasks.Tasks } { scope { std.tasks.scope_token().is_cancelled() } }
+
+fn again(r: jni.Ref) -> jni.Ref needs { jni.Runtime } { jni.keep<jni.Object>(r).into_ref() }
+
+fn Wire.keep(w: Wire) -> Wire needs { jni.Runtime } { Wire { under: again(w.under), at: again(w.at), from: again(w.from), to: again(w.to) } }
+fn Wire.drop(w: Wire) needs { jni.Runtime } { for r in [w.under, w.at, w.from, w.to] { jni.release_ref(r) } }
+
+/// Whoever waits for it is told at once.
+fn Wire.end(w: Wire) needs { jni.Runtime } { shut(w.at); shut(w.under) }
+
+fn shut(socket: jni.Ref) needs { jni.Runtime } { try { jni.Handle.wrap<android.java.net.Socket>(socket).close()? } catch { jni.Thrown { .. } => {} } }
+
+/// The place of a line, if it is still there.
+fn Desk.find(d: Desk, l: lasting.Line) -> Option<u64> {
+    let i = l.slot.to_u64()
+    if i < d.places.len() && d.places[i].gen == l.gen && d.places[i].wire is .Some(_) { .Some(i) } else { .None }
+}
+
+/// The connection of a line, which stays there until `drop` even if another thread closes it.
+fn held(desk: std.sync.Mutex<Desk>, l: lasting.Line) -> Wire needs { jni.Runtime } fails { lasting.Gone } {
+    let w: Option<Wire> = desk.with { mut d =>
+        let .Some(i) = d.find(l) else { return .None }
+        let .Some(w) = d.places[i].wire else { return .None }
+        .Some(w.keep())
+    }
+    w ?? fail .Broke { why: "It has been closed" }
+}
+
+fn mask() -> [u8; 4] needs { std.sys.Random } fails { lasting.Gone } { let b = random(4)?; [b[0], b[1], b[2], b[3]] }
+
+fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { lasting.Gone } {
+    let b = try { std.sys.Random.bytes(n)? } catch { _ => fail .Broke { why: "The system has no random numbers" } }
+    if b.len() != n { fail .Broke { why: "The system has no random numbers" } }
+    b
+}
+
+// -- Calling --------------------------------------------------------------------------
+
+fn opened(desk: std.sync.Mutex<Desk>, c: lasting.Call) -> lasting.Line needs { jni.Runtime, std.sys.Random, std.tasks.Tasks } fails { lasting.Gone } {
+    let u = try { http.ws_parse_url(c.url)? } catch { _ => fail .Refused { status: 0, why: "${c.url} is no address of a WebSocket" } }
+    if is_for_windows() { fail .Refused { status: 0, why: "Android lets nobody wait for the network on the thread of the windows: call in a job" } }
+    let is_safe = u.scheme == .Https
+    // In an address one of IPv6 has brackets, for Java it has none.
+    let host = if u.host.starts_with("[") { u.host[1..u.host.len() - 1].clone() } else { u.host.clone() }
+    if !is_safe && !may_be_read(host) { fail .Refused { status: 0, why: "The manifest of the app does not allow ws:// to $host" } }
+    let client = asking(u, c)?
+    let until = now() + c.within_ms
+    let w = reached(host, u.port.to_i32(), is_safe, c.within_ms)?
+    let l = desk.with { mut d =>
+        let free = d.places.len()
+        for i in 0..d.places.len() { if d.places[i].wire is .None { free = i; break } }
+        if free == d.places.len() { d.places.push(Place {}) }
+        let gen = d.places[free].gen + 1
+        d.places[free] = Place { gen, wire: .Some(w), client: move client, offers: if c.protocols.len() > 1 { c.protocols.clone() } else { [] } }
+        lasting.Line { slot: free.to_u32(), gen }
+    }
+    errdefer left(desk, l, 1001, "")
+    let own = held(desk, l)?
+    defer own.drop()
+    flush(desk, l, own)
+    loop {
+        let (is_open, gone): (bool, Option<lasting.Gone>) = desk.with { mut d => if d.find(l) is .Some(i) { (d.places[i].is_open, d.places[i].gone.clone()) } else { (false, .None) } }
+        if is_open { return l }
+        if gone is .Some(g) { fail g }
+        if is_told_to_stop() { fail .Broke { why: "It was called off" } }
+        let at = now()
+        if at >= until { fail .Broke { why: "Nobody answered in time" } }
+        read(desk, l, own, std.num.min(until - at, SLICE_MS))
+    }
+}
+
+/// Whether others may read what goes there.
+fn may_be_read(host: str) -> bool needs { jni.Runtime } {
+    let p = android.security.NetworkSecurityPolicy.instance()
+    defer p.release()
+    p.get().is_cleartext_traffic_permitted_with_hostname(host)
+}
+
+/// The request, in what is to be sent.
+fn asking(u: http.Url, c: lasting.Call) -> http.WsClient needs { std.sys.Random } fails { lasting.Gone } {
+    let raw = random(16)?
+    let nonce: [u8; 16] = [0u8; 16]
+    for i in 0..16 { nonce[i] = raw[i] }
+    let one: Option<str> = if c.protocols.len() == 1 { .Some(c.protocols[0].clone()) } else { .None }
+    let name = if u.port == http.default_port(u.scheme) { u.host.clone() } else { "${u.host}:${u.port}" }
+    let limits = http.WsClientConfig { max_frame_bytes: c.largest, max_message_bytes: c.largest }
+    let client = try { http.WsClient.connect(name, u.target, nonce, c.headers.view_of(), one, limits)? } catch { _ => fail .Refused { status: 0, why: "This cannot be sent as a header" } }
+    if c.protocols.len() > 1 {
+        for p in c.protocols { if p.is_empty() || std.bytes.of_str(p).any({ b => b <= 32 || b >= 127 || b == 44 }) { fail .Refused { status: 0, why: "This cannot be sent as a protocol" } } }
+        // Before the empty line at its end.
+        let all = client.tx_view().to_vec()
+        client.consume_tx(all.len())
+        client.push_unsent_tx(all[0..all.len() - 2])
+        client.push_unsent_tx(std.bytes.of_str("Sec-WebSocket-Protocol: ${std.text.join(c.protocols, ", ")}\r\n\r\n"))
+    }
+    client
+}
+
+struct Watch { over: bool = false, late: bool = false }
+
+/// Java gets there, with TLS if `is_safe`. Somebody stands beside it and closes the socket when it takes too long or the job is told to stop.
+fn reached(host: str, port: i32, is_safe: bool, within_ms: u64) -> Wire needs { jni.Runtime, std.tasks.Tasks } fails { lasting.Gone } {
+    let under = android.java.net.Socket.new().into_ref()
+    let state: std.sync.Mutex<Watch> = std.sync.Mutex.new(Watch {})
+    let out = scope {
+        let me = android.os.Process.my_tid()
+        let beside = fork { if android.os.Process.my_tid() != me { watch(under, within_ms, state) } }
+        let r = try connected(under, host, port, is_safe, within_ms)
+        state.with { mut s => s.over = true }
+        std.tasks.Task.cancel(move beside)
+        r
+    }
+    let Watch { late, .. } = std.sync.Mutex.into_inner(move state)
+    match move out {
+        .Ok(w) => w
+        .Err(t) => {
+            shut(under)
+            jni.release_ref(under)
+            fail .Broke { why: if late { "Nobody answered in time" } else if is_told_to_stop() { "It was called off" } else { plain(t.what) } }
+        }
+    }
+}
+
+fn watch(under: jni.Ref, within_ms: u64, state: std.sync.Mutex<Watch>) needs { jni.Runtime, std.tasks.Tasks } {
+    let late = try { std.tasks.sleep(std.time.millis(within_ms.to_i64()))?; true } catch { std.tasks.Cancelled { .. } => false }
+    // More than once: what is closed before it has begun goes on.
+    loop {
+        let over = state.with { mut s => { if !s.over && late { s.late = true }; s.over } }
+        if over { return }
+        shut(under)
+        android.os.SystemClock.sleep(20)
+    }
+}
+
+fn connected(under: jni.Ref, host: str, port: i32, is_safe: bool, within_ms: u64) -> Wire needs { jni.Runtime } fails { jni.Thrown } {
+    let s = jni.Handle.wrap<android.java.net.Socket>(under)
+    // It looks the name up, which ends by itself.
+    let there = android.java.net.InetSocketAddress.new_with_hostname(host, port)
+    defer there.release()
+    if there.get().is_unresolved() { fail jni.Thrown { what: "No address is known for $host" } }
+    let ms = std.num.clamp(within_ms, 1, 2_000_000_000).to_i32()
+    s.connect_with_timeout(there.get(), ms)?
+    s.set_tcp_no_delay(true)?
+    s.set_so_timeout(ms)?
+    let at = if is_safe { spoken_safely(s, host, port)? } else { again(under) }
+    errdefer jni.release_ref(at)
+    let both = jni.Handle.wrap<android.java.net.Socket>(at)
+    let .Some(from) = both.input_stream()? else { fail jni.Thrown { what: "no connection" } }
+    let from = from.into_ref()
+    errdefer jni.release_ref(from)
+    let .Some(to) = both.output_stream()? else { fail jni.Thrown { what: "no connection" } }
+    Wire { under, at, from, to: to.into_ref() }
+}
+
+/// TLS over a socket, with whoever the certificate is for being who was called.
+fn spoken_safely(s: android.java.net.Socket, host: str, port: i32) -> jni.Ref needs { jni.Runtime } fails { jni.Thrown } {
+    let .Some(all) = android.javax.net.ssl.SSLSocketFactory.default() else { fail jni.Thrown { what: "no TLS" } }
+    defer all.release()
+    let .Some(made) = jni.Handle.wrap<android.javax.net.ssl.SSLSocketFactory>(jni.Handle.handle(all.get())).create_socket(s, host, port, true)? else { fail jni.Thrown { what: "no TLS" } }
+    let at = made.into_ref()
+    errdefer jni.release_ref(at)
+    let t = jni.Handle.wrap<android.javax.net.ssl.SSLSocket>(at)
+    // Java looks only at who signed the certificate, unless it is told to look at the name as well.
+    let .Some(how) = t.ssl_parameters() else { fail jni.Thrown { what: "no TLS" } }
+    defer how.release()
+    how.get().set_endpoint_identification_algorithm(.Some("HTTPS"))
+    t.set_ssl_parameters(how.get())
+    t.start_handshake()?
+    at
+}
+
+/// "java.net.ConnectException: Failed to connect to …" without its class.
+fn plain(what: str) -> str {
+    let at = std.text.find(what, ": ") ?? return what.clone()
+    if what[0..at].contains(" ") { what.clone() } else { what[at + 2..what.len()].clone() }
+}
+
+// -- Saying ---------------------------------------------------------------------------
+
+/// Sends what is waiting. If another thread is at it, that one sends this too: so all goes out in its order.
+fn flush(desk: std.sync.Mutex<Desk>, l: lasting.Line, w: Wire) needs { jni.Runtime } {
+    if is_for_windows() { return }
+    let mine = false
+    loop {
+        let part: Option<Vec<u8>> = desk.with { mut d =>
+            let .Some(i) = d.find(l) else { return .None }
+            if d.places[i].writes && !mine { return .None }
+            let all = d.places[i].client.tx_view().to_vec()
+            d.places[i].client.consume_tx(all.len())
+            d.places[i].writes = !all.is_empty()
+            if all.is_empty() { .None } else { .Some(all) }
+        }
+        let .Some(bytes) = part else { return }
+        mine = true
+        let to = jni.Handle.wrap<android.java.io.OutputStream>(w.to)
+        try { to.write_with_bytes([(if x > 127 { x.to_i32() - 256 } else { x.to_i32() }).to_i8() for x in bytes])?; to.flush()? } catch {
+            jni.Thrown { what } => {
+                desk.with { mut d => if d.find(l) is .Some(i) { d.places[i].writes = false; d.places[i].lose(plain(what)) } }
+                return
+            }
+        }
+    }
+}
+
+fn Place.lose(mut p: Place, why: str) { if p.gone is .None { p.gone = .Some(.Broke { why: why.clone() }) } }
+
+enum Out { Word(lasting.Word), Ping, Bye(http.WsClose) }
+
+fn Place.queue(mut p: Place, what: Out, key: [u8; 4]) -> Option<lasting.Gone> {
+    if p.gone is .Some(g) { return .Some(g.clone()) }
+    let done = match what {
+        .Word(.Text(t)) => try p.client.send_text(t, key)
+        .Word(.Bytes(b)) => try p.client.send_binary(b.view_of(), key)
+        .Ping => try p.client.send_ping([], key)
+        .Bye(c) => try p.client.close(c, key)
+    }
+    if done is .Ok(_) { .None } else { .Some(.Broke { why: "It is not open" }) }
+}
+
+fn sent(desk: std.sync.Mutex<Desk>, l: lasting.Line, w: Wire, what: Out) needs { jni.Runtime, std.sys.Random } fails { lasting.Gone } {
+    let key = mask()?
+    let wrong: Option<lasting.Gone> = desk.with { mut d => if d.find(l) is .Some(i) { d.places[i].queue(what, key) } else { .Some(.Broke { why: "It has been closed" }) } }
+    if wrong is .Some(g) { fail g }
+    flush(desk, l, w)
+}
+
+// -- Hearing --------------------------------------------------------------------------
+
+/// Reads once, for so long at most.
+fn read(desk: std.sync.Mutex<Desk>, l: lasting.Line, w: Wire, within_ms: u64) needs { jni.Runtime, std.sys.Random } {
+    let mine = desk.with { mut d => if d.find(l) is .Some(i) && !d.places[i].reads { d.places[i].reads = true; true } else { false } }
+    // Another thread does it.
+    if !mine { android.os.SystemClock.sleep(10); return }
+    let room: Vec<i8> = [0i8 for _ in 0..PART]
+    let got = try {
+        jni.Handle.wrap<android.java.net.Socket>(w.at).set_so_timeout(std.num.max(within_ms, 1).to_i32())?
+        jni.Handle.wrap<android.java.io.InputStream>(w.from).read_with_b(mut room)?
+    }
+    let key = try mask()
+    desk.with { mut d =>
+        let .Some(i) = d.find(l) else { return }
+        d.places[i].reads = false
+        match got {
+            .Ok(n) => d.places[i].take(if n < 0 { .None } else { .Some([(if x < 0 { x.to_i32() + 256 } else { x.to_i32() }).to_u8() for x in room[0..n.to_u64()]]) })
+            .Err(t) => if !t.what.contains("SocketTimeout") { d.places[i].lose(plain(t.what)) }
+        }
+        // One key for one answer: the next one gets the key of the next look.
+        if key is .Ok(k) { let _ = d.places[i].client.encode_next_reply(k) }
+    }
+    flush(desk, l, w)
+}
+
+/// What came, or nothing if the other side has gone.
+fn Place.take(mut p: Place, came: Option<Vec<u8>>) {
+    let events: Vec<http.WsEvent> = []
+    let wrong: Option<http.WsError> = .None
+    match came {
+        .None => p.client.on_eof(mut events)
+        .Some(bytes) => {
+            let now = bytes.clone()
+            if !p.offers.is_empty() {
+                for b in bytes { p.head.push(b) }
+                match answer_without(p.head.view_of(), p.offers) {
+                    .Waits => { if p.head.len() > 16384 { p.lose("This is no answer of a WebSocket") }; return }
+                    .Wrong => { p.lose("It speaks a protocol that was not offered"); return }
+                    .Is(rest) => { now = rest; p.offers = []; p.head = [] }
+                }
+            }
+            if (try p.client.receive(now.view_of(), mut events)) is .Err(e) { wrong = .Some(e) }
+        }
+    }
+    for e in events {
+        match e {
+            .Opened { .. } => p.is_open = true
+            .Message(.Text(t)) => p.words.push(.Text(t.clone()))
+            .Message(.Binary(b)) => p.words.push(.Bytes(b.clone()))
+            .Ping(_) => {}
+            .Pong(_) => p.pongs += 1
+            .Closed(.Clean(.Status { code, reason })) => if p.gone is .None { p.gone = .Some(.Closed { code, why: reason.clone() }) }
+            .Closed(.Clean(.NoStatus)) => if p.gone is .None { p.gone = .Some(.Closed { code: 1005, why: "" }) }
+            .Closed(.Abnormal) => p.lose("The connection broke off")
+        }
+    }
+    if wrong is .Some(e) && p.gone is .None { p.gone = .Some(lasting.meant(e)) }
+}
+
+enum Answer { Waits, Wrong, Is(Vec<u8>) }
+
+/// The answer without the line that says which of the protocols it is, once all of its head is there.
+fn answer_without(raw: [u8], offers: [str]) -> Answer {
+    let end: Option<u64> = for i in 3..raw.len() { if raw[i] == 10 && raw[i - 1] == 13 && raw[i - 2] == 10 && raw[i - 3] == 13 { break Option<u64>.Some(i + 1) } } else { .None }
+    let .Some(end) = end else { return .Waits }
+    let head = std.bytes.to_str(raw[0..end]) ?? return .Wrong
+    let (out, wrong) = ("", false)
+    let lines = head[0..end - 4].clone()
+    for line in lines.split("\r\n") {
+        if std.text.lower(line).starts_with("sec-websocket-protocol:") {
+            let one = line[23..line.len()].trim()
+            if !offers.any({ o => o == one }) { wrong = true }
+            continue
+        }
+        out.push(line)
+        out.push("\r\n")
+    }
+    if wrong { return .Wrong }
+    out.push("\r\n")
+    let all: Vec<u8> = [b for b in std.bytes.of_str(out)]
+    for b in raw[end..raw.len()] { all.push(b) }
+    .Is(all)
+}
+
+fn heard(desk: std.sync.Mutex<Desk>, l: lasting.Line, w: Wire, within_ms: u64) -> Option<lasting.Word> needs { jni.Runtime, std.sys.Random } fails { lasting.Gone } {
+    let until = now() + within_ms
+    loop {
+        let (word, gone): (Option<lasting.Word>, Option<lasting.Gone>) = desk.with { mut d =>
+            let .Some(i) = d.find(l) else { return (.None, .Some(.Broke { why: "It has been closed" })) }
+            if !d.places[i].words.is_empty() { return (.Some(d.places[i].words[0].clone()), .None) }
+            (.None, d.places[i].gone.clone())
+        }
+        if word is .Some(it) { desk.with { mut d => if d.find(l) is .Some(i) { d.places[i].words = d.places[i].words[1..].to_vec() } }; return .Some(it) }
+        if gone is .Some(g) { fail g }
+        let at = now()
+        if at >= until { return .None }
+        flush(desk, l, w)
+        read(desk, l, w, std.num.min(until - at, SLICE_MS))
+    }
+}
+
+fn pongs_of(desk: std.sync.Mutex<Desk>, l: lasting.Line) -> (u64, Option<lasting.Gone>) {
+    desk.with { mut d => if d.find(l) is .Some(i) { (d.places[i].pongs, d.places[i].gone.clone()) } else { (0u64, .Some(.Broke { why: "It has been closed" })) } }
+}
+
+fn pinged(desk: std.sync.Mutex<Desk>, l: lasting.Line, w: Wire, within_ms: u64) needs { jni.Runtime, std.sys.Random } fails { lasting.Gone } {
+    let before = pongs_of(desk, l).0
+    sent(desk, l, w, .Ping)?
+    let until = now() + within_ms
+    loop {
+        let (pongs, gone) = pongs_of(desk, l)
+        if pongs > before { return }
+        if gone is .Some(g) { fail g }
+        let at = now()
+        if at >= until { fail .Broke { why: "The other side does not answer any more" } }
+        read(desk, l, w, std.num.min(until - at, SLICE_MS))
+    }
+}
+
+/// Says good-bye if somebody is there, waits a little for theirs, and lets go of all.
+fn left(desk: std.sync.Mutex<Desk>, l: lasting.Line, code: u16, why: str) needs { jni.Runtime, std.sys.Random } {
+    let .Ok(w) = try held(desk, l) else { return }
+    defer w.drop()
+    if !is_for_windows() {
+        let bye = match try http.WsClose.try_new(code, why) { .Ok(b) => b, .Err(_) => http.WsClose.normal() }
+        if (try sent(desk, l, w, .Bye(bye))) is .Ok(_) {
+            let until = now() + BYE_MS
+            loop {
+                let over = desk.with { mut d => if d.find(l) is .Some(i) { d.places[i].gone is .Some(_) } else { true } }
+                let at = now()
+                if over || at >= until { break }
+                read(desk, l, w, std.num.min(until - at, SLICE_MS))
+            }
+        }
+    }
+    let own: Option<Wire> = desk.with { mut d =>
+        let .Some(i) = d.find(l) else { return .None }
+        let own = d.places[i].wire
+        d.places[i] = Place { gen: l.gen }
+        own
+    }
+    if own is .Some(o) { o.end(); o.drop() }
+}

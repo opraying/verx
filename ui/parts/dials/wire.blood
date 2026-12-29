@@ -1,0 +1,360 @@
+/// The debugging protocol: requests and answers as in JSON-RPC, packed as CBOR (RFC 8949). It knows no transport.
+///
+/// `{"id": 1, "method": "SetDialValue", "params": {"panel": "card", "path": "radius", "value": 12, "phase": "update"}}`
+///
+/// Methods: `GetDials {panel?}`, `SetDialValue {panel, path, value, phase?}` where `phase` is `update` while a finger is down and
+/// `commit` (also without one) when it lifts, `TriggerDialAction {panel, path}`, `ResetDial {panel, path?}`,
+/// `ShuffleDials {panel, path?, near?}`, `LockDial {panel, path}`, `SeekDials {panel, time}`, `DialVersion {panel, act: new | pick | drop | rename, version?, name?}`, `UndoDial {panel}`,
+/// `RedoDial {panel}`, `ExportDials {panel}`. Every answer that changed something has the new `revision`.
+///
+/// A value on its way through here is a `std.json.Value`, which says all that CBOR does and we need. As JSON text it is only in
+/// what `saved` keeps.
+namespace dials
+
+fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+fn flag(on: bool) -> std.json.Value { .Bool { value: on } }
+fn real(n: f64) -> std.json.Value { std.json.Value.from_f64(n) }
+fn list(all: [std.json.Value]) -> std.json.Value {
+    let items: buf<std.json.Value> = std.buf.new()
+    for one in all { std.buf.push(mut items, one.clone()) }
+    .List { items }
+}
+fn got(j: std.json.Value, key: str) -> std.json.Value {
+    let .Some(v) = j.get_view(key) else { return .Null }
+    v.to_owned()
+}
+
+pub fn Value.to_json(v: Value) -> std.json.Value {
+    match v {
+        .Number(n) => real(n)
+        .Flag(on) => flag(on)
+        .Text(t) => text(t)
+        .Many(all) => list([real(n) for n in all])
+        .Nothing => .Null
+    }
+}
+
+pub fn value_of(j: std.json.Value) -> Value {
+    if j.as_f64() is .Some(n) { return .Number(n) }
+    if j.as_bool() is .Some(on) { return .Flag(on) }
+    if j.as_str() is .Some(t) { return .Text(t) }
+    if !j.is_array() { return .Nothing }
+    let all: Vec<f64> = []
+    for i in 0..j.len() {
+        let .Some(one) = j.at_view(i) else { return .Nothing }
+        let .Some(n) = one.as_f64() else { return .Nothing }
+        all.push(n)
+    }
+    .Many(all)
+}
+
+/// The control as DialKit names it, with where its values may go.
+fn Kind.describe(k: Kind, mut o: std.json.ObjectBuilder) {
+    let word = match k {
+        .Slider(r) => { describe_reach(r, mut o); "slider" }
+        .Toggle => "toggle"
+        .Words(hint) => { if !hint.is_empty() { o.push("placeholder", text(hint)) }; "text" }
+        .Choice(all) => {
+            let options: Vec<std.json.Value> = []
+            for (value, label) in all {
+                let one = std.json.object()
+                one.push("value", text(value))
+                one.push("label", text(label))
+                options.push(one.finish())
+            }
+            o.push("options", list(options))
+            "select"
+        }
+        .Color(gradient) => if gradient { "gradient" } else { "color" }
+        .Picture(all) => { o.push("options", list([text(s) for s in all])); "image" }
+        .Pad(x, y, (across, up)) => {
+            let (a, b) = (std.json.object(), std.json.object())
+            describe_reach(x, mut a)
+            a.push("label", text(across))
+            describe_reach(y, mut b)
+            b.push("label", text(up))
+            o.push("x", a.finish())
+            o.push("y", b.finish())
+            "pad"
+        }
+        .Range(r) => { describe_reach(r, mut o); "range" }
+        .Angle => "angle"
+        .Vector(r, linked, names) => { describe_reach(r, mut o); o.push("linked", flag(linked)); o.push("labels", list([text(n) for n in std.text.split(names, " ")])); "vector" }
+        .Anchor => "anchor"
+        .Stepper(r) => { describe_reach(r, mut o); "stepper" }
+        .Seed => "seed"
+        .Progress(seconds, loops) => { o.push("duration", real(seconds)); o.push("loop", flag(loops)); "progress" }
+        .Monitor => "monitor"
+        .Path(width, height) => { o.push("width", real(width)); o.push("height", real(height)); "path" }
+        .Spring => "spring"
+        .Easing => "easing"
+        .Transition => "transition"
+        .Clip => "clip"
+        .Action => "action"
+        .Folder(closed) => { o.push("collapsed", flag(closed)); "folder" }
+    }
+    o.push("type", text(word))
+}
+
+fn describe_reach(r: measures.Reach, mut o: std.json.ObjectBuilder) {
+    o.push("min", real(r.low))
+    o.push("max", real(r.high))
+    if r.step > 0.0 { o.push("step", real(r.step)) }
+}
+
+fn values_json(all: [(str, Value)]) -> std.json.Value {
+    let o = std.json.object()
+    for (path, v) in all { o.push(path, v.to_json()) }
+    o.finish()
+}
+
+pub fn Panel.to_json(p: Panel) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", text(p.id))
+    o.push("name", text(p.name))
+    o.push("revision", std.json.Value.from_u64(p.revision))
+    let controls: Vec<std.json.Value> = []
+    for c in p.controls {
+        let one = std.json.object()
+        one.push("path", text(c.path))
+        one.push("label", text(c.label))
+        c.kind.describe(mut one)
+        if !c.unit.is_empty() { one.push("unit", text(c.unit)) }
+        if c.start != .Nothing {
+            one.push("default", c.start.to_json())
+            one.push("value", p.value(c).to_json())
+        }
+        if p.is_locked(c.path) { one.push("locked", flag(true)) }
+        for (path, seen) in p.watched { if path == c.path { one.push("values", list([real(n) for n in seen])) } }
+        controls.push(one.finish())
+    }
+    o.push("controls", list(controls))
+    o.push("versions", list([text(v.name) for v in p.versions]))
+    o.push("version", std.json.Value.from_u64(p.now))
+    o.finish()
+}
+
+/// What to keep until the app is started again: what was set in every version of every panel.
+pub fn Desk.saved(d: Desk) -> str {
+    let all = std.json.object()
+    for p in d.panels {
+        let o = std.json.object()
+        o.push("now", std.json.Value.from_u64(p.now))
+        let versions: Vec<std.json.Value> = []
+        for v in p.versions {
+            let one = std.json.object()
+            one.push("name", text(v.name))
+            one.push("values", values_json(v.turned))
+            versions.push(one.finish())
+        }
+        o.push("versions", list(versions))
+        o.push("locked", list([text(s) for s in p.locked]))
+        all.push(p.id, o.finish())
+    }
+    all.finish().encode()
+}
+
+/// Put back what `saved` gave, for the panels there are. What no longer fits is left out; false if the text is none of ours.
+pub fn Desk.restore(mut d: Desk, saved: str) -> bool {
+    let all = std.json.Value.parse(saved) catch { _ => return false }
+    if !all.is_object() { return false }
+    d.revision += 1
+    let revision = d.revision
+    for i in 0..d.panels.len() {
+        let p = d.panels[i].clone()
+        if p.read(all) {
+            p.revision = revision
+            d.panels[i] = p
+        }
+    }
+    true
+}
+
+fn Panel.read(mut p: Panel, all: std.json.Value) -> bool {
+    let o = got(all, p.id)
+    let versions = got(o, "versions")
+    let read: Vec<Version> = []
+    for i in 0..versions.len() {
+        let .Some(one) = versions.at_view(i) else { continue }
+        let values = got(one, "values")
+        let turned: Vec<(str, Value)> = []
+        for c in p.controls {
+            let .Some(v) = c.kind.fit(value_of(got(values, c.path)), c.start) else { continue }
+            if v != c.start { turned.push((c.path.clone(), v)) }
+        }
+        let name = word(one, "name")
+        read.push(Version { name: if name.is_empty() { "V${i + 1}" } else { name }, turned: turned.clone(), before: turned })
+    }
+    if read.is_empty() { return false }
+    let now = got(o, "now").as_u64() ?? 0
+    p.now = if now < read.len() { now } else { 0 }
+    p.versions = read
+    p.locked = []
+    let locked = got(o, "locked")
+    for i in 0..locked.len() { if locked.at_view(i) is .Some(one) { if one.as_str() is .Some(path) { p.locked.push(path) } } }
+    p.past = []
+    p.ahead = []
+    p.open = ""
+    true
+}
+
+/// The news for whoever is connected, after something changed.
+pub fn Desk.news(d: Desk, since: u64) -> Option<Vec<u8>> {
+    if d.revision == since { return .None }
+    let params = std.json.object()
+    params.push("revision", std.json.Value.from_u64(d.revision))
+    params.push("panels", list([text(p.id) for p in d.panels if p.revision > since]))
+    let o = std.json.object()
+    o.push("method", text("DialsChanged"))
+    o.push("params", params.finish())
+    .Some(packed(o.finish()))
+}
+
+fn word(j: std.json.Value, key: str) -> str {
+    match j.get_view(key) { .Some(v) => v.as_str() ?? "", .None => "" }
+}
+
+fn Desk.done(mut d: Desk, request: std.json.Value) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", got(request, "id"))
+    let params = got(request, "params")
+    match d.asked(word(request, "method"), params) {
+        .Ok(result) => o.push("result", result)
+        .Err(why) => {
+            let e = std.json.object()
+            e.push("message", text(why))
+            o.push("error", e.finish())
+        }
+    }
+    o.finish()
+}
+
+fn Desk.asked(mut d: Desk, method: str, params: std.json.Value) -> Result<std.json.Value, str> {
+    let id = word(params, "panel")
+    if method == "GetDials" {
+        let o = std.json.object()
+        o.push("revision", std.json.Value.from_u64(d.revision))
+        o.push("panels", list([p.to_json() for p in d.panels if id.is_empty() || p.id == id]))
+        return .Ok(o.finish())
+    }
+    let .Some(panel) = d.panel(id) else { return .Err("there is no panel \"$id\"") }
+    let path = word(params, "path")
+    let version = match params.get_view("version") { .Some(v) => v.as_u64() ?? panel.now, .None => panel.now }
+    let done = match method {
+        "SetDialValue" => {
+            if !panel.controls.any({ c => c.path == path }) { return .Err("\"$id\" has no \"$path\"") }
+            let value: Value = match params.get_view("value") { .Some(j) => value_of(j), .None => .Nothing }
+            if !panel.controls.any({ c => c.path == path && c.kind.fit(value, c.start) is .Some(_) }) { return .Err("\"$path\" cannot have this value") }
+            if panel.is_locked(path) { return .Err("\"$path\" is locked") }
+            if word(params, "phase") == "update" { d.turn(id, .Set(path, value)) } else {
+                // The last of a drag may be what is there already.
+                let _ = d.turn(id, .Set(path, value))
+                d.turn(id, .Done)
+            }
+        }
+        "TriggerDialAction" => { if !d.turn(id, .Press(path.clone())) { return .Err("\"$id\" has no action \"$path\"") }; true }
+        "ResetDial" => d.turn(id, .Reset(path))
+        "ShuffleDials" => d.turn(id, if (got(params, "near").as_bool() ?? false) { .Vary(path) } else { .Shuffle(path) })
+        "LockDial" => { if !panel.controls.any({ c => c.path == path }) { return .Err("\"$id\" has no \"$path\"") }; d.turn(id, .Lock(path)) }
+        "SeekDials" => d.turn(id, .Seek(got(params, "time").as_f64() ?? 0.0))
+        "UndoDial" => d.turn(id, .Undo)
+        "RedoDial" => d.turn(id, .Redo)
+        "DialVersion" => match word(params, "act") {
+            "new" => d.turn(id, .NewVersion)
+            "pick" => d.turn(id, .Pick(version))
+            "drop" => d.turn(id, .Drop(version))
+            "rename" => d.turn(id, .Rename(version, word(params, "name")))
+            act => return .Err("a version cannot \"$act\"")
+        }
+        "ExportDials" => {
+            let o = std.json.object()
+            o.push("values", values_json([(c.path.clone(), panel.value(c)) for c in panel.controls if c.start != .Nothing]))
+            o.push("changes", text(panel.changes()))
+            o.push("prompt", text(panel.prompt()))
+            return .Ok(o.finish())
+        }
+        _ => return .Err("there is no method \"$method\"")
+    }
+    let o = std.json.object()
+    o.push("changed", flag(done))
+    o.push("revision", std.json.Value.from_u64(d.revision))
+    .Ok(o.finish())
+}
+
+/// Do what a request asks, and answer it.
+pub fn Desk.answer(mut d: Desk, request: [u8]) -> Vec<u8> {
+    let .Some(asked) = unpacked(request) else {
+        let (o, e) = (std.json.object(), std.json.object())
+        e.push("message", text("this is not CBOR"))
+        o.push("id", .Null)
+        o.push("error", e.finish())
+        return packed(o.finish())
+    }
+    packed(d.done(asked))
+}
+
+/// A value as CBOR has it: whole numbers as such, others in the fewest bytes that keep them.
+pub fn packed(v: std.json.Value) -> Vec<u8> {
+    let e = cbor.Encoder.new()
+    pack_into(mut e, v)
+    e.finish()
+}
+
+fn pack_into(mut e: cbor.Encoder, v: std.json.Value) {
+    match v {
+        .Null => e.null()
+        .Bool { value } => e.bool(value)
+        .Number { value: _ } => {
+            if v.as_i64() is .Some(n) { e.i64(n) } else { e.float_preferred(v.as_f64() ?? 0.0) }
+        }
+        .Str { value } => e.text(value)
+        .List { items } => {
+            e.array(items.len())
+            for i in 0..items.len() { pack_into(mut e, items[i]) }
+        }
+        .Object { keys, values } => {
+            e.map(keys.len())
+            for i in 0..keys.len() {
+                e.text(keys[i])
+                pack_into(mut e, values[i])
+            }
+        }
+    }
+}
+
+/// What the bytes say. Nothing if they are no CBOR, or say more than such a value can.
+pub fn unpacked(bytes: [u8]) -> Option<std.json.Value> {
+    let doc = cbor.Doc.parse(bytes) catch { _ => return .None }
+    unpack(doc, doc.root(), bytes)
+}
+
+fn unpack(doc: cbor.Doc, id: cbor.NodeId, bytes: [u8]) -> Option<std.json.Value> {
+    match doc.kind(id) {
+        .Null | .Undefined => .Some(.Null)
+        .Bool => .Some(flag(doc.as_bool(id) ?? false))
+        .Unsigned => .Some(std.json.Value.from_u64(doc.as_u64(id) ?? 0))
+        .Negative => match doc.as_i64(id) { .Some(n) => .Some(std.json.Value.from_i64(n)), .None => .None }
+        .Float16 | .Float32 | .Float64 => match doc.as_f64(id) { .Some(n) => if is_real(n) { .Some(real(n)) } else { .None }, .None => .None }
+        .Text => match doc.as_str(id, bytes) { .Some(s) => .Some(text(s)), .None => .None }
+        .Array => {
+            let all: Vec<std.json.Value> = []
+            let it = doc.array_iter(id)
+            while it.next(doc) is .Some(one) {
+                let .Some(v) = unpack(doc, one, bytes) else { return .None }
+                all.push(v)
+            }
+            .Some(list(all))
+        }
+        .Map => {
+            let o = std.json.object()
+            let it = doc.map_iter(id)
+            while it.next(doc) is .Some((key, one)) {
+                let .Some(name) = doc.as_str(key, bytes) else { return .None }
+                let .Some(v) = unpack(doc, one, bytes) else { return .None }
+                o.push(name, v)
+            }
+            .Some(o.finish())
+        }
+        _ => .None
+    }
+}

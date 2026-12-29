@@ -1,0 +1,359 @@
+/// CSS animations: the `animation` shorthand and `@keyframes`, read into what an element shows at each step. As a browser
+/// does it; MBT knows only the four of Tailwind.
+///
+/// A step says something about the properties a platform can move without the app: `opacity`, `transform`, `translate`,
+/// `scale`, `rotate`, `background-color`, `border-color`, `border-width`, `border-radius`, `box-shadow`, `filter` and
+/// `backdrop-filter`. Others are passed over.
+///
+/// Different from CSS: `transform`, `translate`, `scale` and `rotate` count as one property, so a step that has one of
+/// them has the others as the element has them.
+namespace tailwind
+
+/// One animation of the shorthand.
+@derive(Eq)
+pub struct AnimationTiming {
+    pub name: str
+    pub ease: ui_motion.Ease
+    pub rounds: ui_motion.Rounds
+}
+
+/// What an element shows at one point of a round.
+pub struct AnimationStep {
+    /// From 0 to 1.
+    pub at: f64
+    /// Towards the next step, for the properties this one has.
+    pub ease: ui_motion.Ease
+    channels: u32
+    /// Only what `has` says is of the step.
+    pub style: ResolvedStyle
+    /// All transforms, those of the element itself too. Every step and `Animation.rest` begin with the same functions.
+    pub transforms: Vec<TransformOp>
+}
+
+pub struct Animation {
+    pub timing: AnimationTiming
+    /// In the order of time. The first need not be at 0, nor the last at 1.
+    pub steps: Vec<AnimationStep>
+    /// The transforms of the element without the animation.
+    pub rest: Vec<TransformOp>
+    /// The `TW_DEP_*` bits the steps depend on.
+    pub deps: u32
+}
+
+/// Whether the step says anything about `channel`.
+pub fn AnimationStep.has(s: AnimationStep, channel: ui_motion.Channel) -> bool { s.channels & channel_bit(channel) != 0u32 }
+
+// ── The shorthand ────────────────────────────────────────────────────────────
+
+/// `s` or `ms`, in seconds.
+priv fn css_seconds(css: str) -> Option<f64> {
+    if number_with(css, "ms") is .Some(v) { return .Some(v / 1000.0) }
+    number_with(css, "s")
+}
+
+/// A timing function, `steps()` too.
+fn motion_ease(css: str) -> Option<ui_motion.Ease> {
+    match css {
+        "step-start" => return .Some(.Steps { count: 1u32, first: true, last: false })
+        "step-end" => return .Some(.Hold)
+        _ => {}
+    }
+    let inside = before(after(css, "steps(") ?? { return ease_of_css(css) }, ")") ?? { return .None }
+    let (number, how) = cut_at(inside, ',') ?? (inside, "end")
+    let count = parse_i32_opt(number.trim()) ?? { return .None }
+    let (first, last): (bool, bool) = match how.trim() {
+        "end" | "jump-end" => (false, true)
+        "start" | "jump-start" => (true, false)
+        "none" | "jump-none" => (false, false)
+        "both" | "jump-both" => (true, true)
+        _ => return .None
+    }
+    if count < 1 || !first && !last && count < 2 { return .None }
+    .Some(.Steps { count: count.to_u32(), first, last })
+}
+
+/// Take one word of the shorthand, or the value of the property `only`. False if it is none.
+priv fn AnimationTiming.take(mut t: AnimationTiming, word: str, only: str, mut timed: bool, mut paused: bool) -> bool {
+    if (only.is_empty() || only == "duration" || only == "delay") && css_seconds(word) is .Some(v) {
+        // The first time is the duration.
+        if only == "duration" || only.is_empty() && !timed {
+            if v < 0.0 { return false }
+            t.rounds.duration = v
+            timed = true
+        } else { t.rounds.delay = v }
+        return true
+    }
+    if (only.is_empty() || only == "timing-function") && motion_ease(word) is .Some(e) { t.ease = e; return true }
+    if only.is_empty() || only == "iteration-count" {
+        if word == "infinite" { t.rounds.count = .None; return true }
+        if parse_f64_opt(word) is .Some(n) && n >= 0.0 { t.rounds.count = .Some(n); return true }
+    }
+    if only.is_empty() || only == "direction" {
+        let way: Option<ui_motion.Direction> = match word {
+            "normal" => .Some(.Normal), "reverse" => .Some(.Reverse), "alternate" => .Some(.Alternate), "alternate-reverse" => .Some(.AlternateReverse), _ => .None
+        }
+        if way is .Some(d) { t.rounds.direction = d; return true }
+    }
+    if only.is_empty() || only == "fill-mode" {
+        let kept: Option<(bool, bool)> = match word {
+            "forwards" => .Some((false, true)), "backwards" => .Some((true, false)), "both" => .Some((true, true)), "none" if !only.is_empty() => .Some((false, false)), _ => .None
+        }
+        if kept is .Some((before, after)) { t.rounds.before = before; t.rounds.after = after; return true }
+    }
+    if (only.is_empty() || only == "play-state") && (word == "running" || word == "paused") { paused = word == "paused"; return true }
+    if (only.is_empty() || only == "name") && (t.name.is_empty() || !only.is_empty()) { t.name = word.clone(); return true }
+    false
+}
+
+/// The animations `css` lists, with what `parts` say of a single property over it: the property without `animation-`, and its
+/// value. An animation that is `none`, paused or not to be understood is left out.
+pub fn parse_animations(design: DesignSystemSpec, css: str, parts: [(str, str)]) -> Vec<AnimationTiming> {
+    let out: Vec<AnimationTiming> = Vec.new()
+    let text = css_atom_value(design, css)
+    let list = split_balanced(text, ',') ?? { return out }
+    for i in 0..list.len() {
+        let t = AnimationTiming { name: "", ease: CSS_EASE, rounds: ui_motion.Rounds {} }
+        let good = true
+        let timed = false
+        let paused = false
+        for word in split_balanced(list[i].trim(), ' ') ?? Vec.new() {
+            if !word.is_empty() && !t.take(css_atom_value(design, word), "", mut timed, mut paused) { good = false }
+        }
+        for (only, value) in parts {
+            // A list that is shorter begins again.
+            let values = split_balanced(css_atom_value(design, value), ',') ?? { continue }
+            let _ = t.take(values[i % values.len()].trim(), only, mut timed, mut paused)
+        }
+        if good && !paused && !t.name.is_empty() && t.name != "none" { out.push(move t) }
+    }
+    out
+}
+
+// ── The steps ────────────────────────────────────────────────────────────────
+
+/// A step as it is written, for every element that has the animation.
+struct WrittenStep {
+    at: f64
+    ease: Option<ui_motion.Ease>
+    channels: u32
+    rules: CompiledClassList
+    /// Of the properties `translate`, `scale` and `rotate`, and of `transform`.
+    own: Vec<TransformOp>
+    turns: Vec<TransformOp>
+}
+
+/// Without `/* … */`.
+priv fn without_comments(css: str) -> str {
+    let out = ""
+    let first = true
+    for part in css.split("/*") {
+        if first { out = part.clone(); first = false; continue }
+        // What comes after the end of the comment.
+        let ended = false
+        for piece in part.split("*/") {
+            if ended { out = out.concat(piece) }
+            ended = true
+        }
+    }
+    out
+}
+
+/// The body of an `@keyframes` rule: where each block holds, and its declarations. Blocks for the same time are one.
+priv fn keyframe_blocks(css: str) -> Vec<(f64, Vec<(str, str)>)> {
+    let out: Vec<(f64, Vec<(str, str)>)> = Vec.new()
+    let text = without_comments(css)
+    for block in text.split("}") {
+        let (where, body) = cut_at(block, '{') ?? { continue }
+        let list: Vec<(str, str)> = Vec.new()
+        for one in split_balanced(body, ';') ?? Vec.new() {
+            let (name, value) = cut_at(one, ':') ?? { continue }
+            // CSS passes over what is important here.
+            if value.contains("!") { continue }
+            list.push((std.text.ascii_lower_str(name.trim()), value.trim().clone()))
+        }
+        for place in where.split(",") {
+            let at = match place.trim() { "from" => 0.0, "to" => 1.0, p => match number_with(p, "%") { .Some(n) => n / 100.0, .None => continue } }
+            if at < 0.0 || at > 1.0 { continue }
+            let i: u64 = 0
+            while i < out.len() && out[i].0 < at { i += 1 }
+            if i < out.len() && out[i].0 == at {
+                for d in list { out[i].1.push(d.clone()) }
+            } else { out.insert(i, (at, list.clone())) catch { std.NotFound { .. } => {} } }
+        }
+    }
+    out
+}
+
+/// The utility that gives a property a value written by hand; empty when there is none.
+priv fn utility_for(name: str, value: str) -> str {
+    let v = std.text.join(css_words(value), "_")
+    match name {
+        "opacity" | "filter" | "backdrop-filter" => "[$name:$v]"
+        "background-color" | "background" => "bg-[$v]"
+        "border-color" => "border-[color:$v]"
+        "border-width" => "border-[length:$v]"
+        "border-radius" => "rounded-[$v]"
+        "box-shadow" => if v == "none" { "shadow-none" } else { "shadow-[$v]" }
+        _ => ""
+    }
+}
+
+/// Cut at white space.
+priv fn css_words(css: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let start: u64 = 0
+    for i in 0..css.len() + 1 {
+        if i < css.len() && !is_ws_byte(css.byte(i)) { continue }
+        if i > start { out.push(css[start..i].clone()) }
+        start = i + 1
+    }
+    out
+}
+
+fn written_steps(design: DesignSystemSpec, css: str) -> Vec<WrittenStep> {
+    let out: Vec<WrittenStep> = Vec.new()
+    for (at, declarations) in keyframe_blocks(css) {
+        let classes: Vec<str> = Vec.new()
+        let own = TransformList { ops: Vec.new(), touched: false }
+        let step = WrittenStep { at, ease: .None, channels: 0u32, rules: parse_tw_classes("", design), own: Vec.new(), turns: Vec.new() }
+        for (name, value) in declarations {
+            match name {
+                "animation-timing-function" => if motion_ease(css_atom_value(design, value)) is .Some(e) { step.ease = .Some(e) }
+                "transform" => {
+                    step.turns = css_transforms(design, value)
+                    if step.turns.is_empty() && value != "none" { continue }
+                }
+                "translate" | "scale" | "rotate" => {
+                    // Said to be nothing: that is over what the element has.
+                    let nothing: [TransformOp] = match name { "translate" => [.TranslateX(0.0), .TranslateY(0.0)], "scale" => [.ScaleX(1.0), .ScaleY(1.0)], _ => [.Rotate(0.0)] }
+                    let values = css_values(design, value)
+                    if values.is_empty() { continue }
+                    if values[0] == "none" { for op in nothing { own.set(op) } } else { apply_css_transform_property(name, values, mut own) }
+                    if name == "translate" && values.len() == 1 { own.set(.TranslateY(0.0)) }
+                }
+                _ => {
+                    let class = utility_for(name, value)
+                    if class.is_empty() || parse_class(design, class) is .None { continue }
+                    classes.push(class)
+                }
+            }
+            step.channels = step.channels | channels_of(name)
+        }
+        step.own = own.ops.clone()
+        step.rules = parse_tw_classes(std.text.join(classes, " "), design)
+        out.push(move step)
+    }
+    out
+}
+
+/// What takes the place of `op` where a list has none of its kind.
+priv fn idle_transform(op: TransformOp) -> TransformOp {
+    match op {
+        .TranslateX(_) | .TranslateXPercent(_) => .TranslateX(0.0)
+        .TranslateY(_) | .TranslateYPercent(_) => .TranslateY(0.0)
+        .TranslateZ(_) => .TranslateZ(0.0)
+        .ScaleX(_) => .ScaleX(1.0)
+        .ScaleY(_) => .ScaleY(1.0)
+        .ScaleZ(_) => .ScaleZ(1.0)
+        .Rotate(_) | .RotateZ(_) => .Rotate(0.0)
+        .RotateX(_) => .RotateX(0.0)
+        .RotateY(_) => .RotateY(0.0)
+        .SkewX(_) => .SkewX(0.0)
+        .SkewY(_) => .SkewY(0.0)
+        .Perspective(_) => .Perspective(0.0)
+        .RotateAbout(x, y, z, _) => .RotateAbout(x, y, z, 0.0)
+        .Matrix(_) => .Matrix(FLAT_MATRIX)
+    }
+}
+
+/// `shape` with the functions of `own` in their places.
+priv fn filled(shape: Vec<TransformOp>, own: Vec<TransformOp>) -> Vec<TransformOp> {
+    let list = TransformList { ops: shape.clone(), touched: false }
+    for op in own { list.set(op) }
+    list.ops.clone()
+}
+
+// ── Tailwind's own ───────────────────────────────────────────────────────────
+
+pub fn animate_css(name: str) -> Option<str> {
+    match name {
+        "spin" => .Some("spin 1s linear infinite"),
+        "ping" => .Some("ping 1s cubic-bezier(0, 0, 0.2, 1) infinite"),
+        "pulse" => .Some("pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite"),
+        "bounce" => .Some("bounce 1s infinite"),
+        "none" => .Some("none"),
+        _ => .None,
+    }
+}
+
+const TAILWIND_KEYFRAMES: [str; 4] = ["spin", "ping", "pulse", "bounce"]
+
+/// The body of the `@keyframes` rule: the design's own, or one of Tailwind's four.
+pub fn DesignSystemSpec.keyframes(d: DesignSystemSpec, name: str) -> Option<str> {
+    if std.Map.lookup_str(d.tokens.keyframes, name) is .Some(css) { return .Some(css) }
+    match name {
+        "spin" => .Some("to { transform: rotate(360deg); }"),
+        "ping" => .Some("75%, 100% { transform: scale(2); opacity: 0; }"),
+        "pulse" => .Some("50% { opacity: 0.5; }"),
+        "bounce" => .Some("0%, 100% { transform: translateY(-25%); animation-timing-function: cubic-bezier(0.8, 0, 1, 1); } 50% { transform: none; animation-timing-function: cubic-bezier(0, 0, 0.2, 1); }"),
+        _ => .None,
+    }
+}
+
+/// Let the class `animate-<name>` play `steps`, the body of an `@keyframes` rule, as `timing` says:
+/// `("wiggle", "1s ease-in-out infinite", "0%, 100% { rotate: -3deg } 50% { rotate: 3deg }")`. The steps can be named in
+/// `animate-[wiggle_200ms]` as well. In Tailwind's `@theme` it is `--animate-wiggle` with `@keyframes wiggle`.
+pub fn DesignTokens.animate(mut t: DesignTokens, name: str, timing: str, steps: str) {
+    std.Map.insert_str_view(mut t.vars, "animate-$name", "$name $timing")
+    std.Map.insert_str_view(mut t.keyframes, name, steps.clone())
+}
+
+/// The whole rule, or nothing if the body could end anything else.
+fn DesignSystemSpec.keyframes_rule(d: DesignSystemSpec, name: str) -> str {
+    let body = d.keyframes(name) ?? { return "" }
+    let depth: i64 = 0
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == '<' || b == '@' || b == '\\' { return "" }
+        if b == '{' { depth += 1 }
+        if b == '}' { depth -= 1 }
+        if depth < 0 || depth > 1 { return "" }
+    }
+    if depth != 0 || css_ident_safe(name) != name { return "" }
+    "@keyframes $name { ${body.trim()} }\n"
+}
+
+// ── For one element ──────────────────────────────────────────────────────────
+
+/// The steps of `name`, read once.
+fn TailwindCompiler.steps_of(mut tc: TailwindCompiler, name: str) -> Option<u64> {
+    for i in 0..tc.keyframes.len() { if tc.keyframes[i].0 == name { return .Some(i) } }
+    let css = tc.design.keyframes(name)?
+    let steps = written_steps(tc.design, css)
+    tc.keyframes.push((name.clone(), move steps))
+    .Some(tc.keyframes.len() - 1)
+}
+
+/// What goes on on an element with this style; `ctx` has its text color. An animation without steps is left out, as in CSS.
+pub fn TailwindCompiler.animations(mut tc: TailwindCompiler, rs: ResolvedStyle, ctx: TwContext) -> Vec<Animation> {
+    let out: Vec<Animation> = Vec.new()
+    let css = rs.animation ?? { return out }
+    for timing in parse_animations(tc.design, css, rs.animation_parts) {
+        let at = tc.steps_of(timing.name) ?? { continue }
+        let written = tc.keyframes[at].1
+        let shape = TransformList { ops: rs.transforms.clone(), touched: false }
+        for w in written {
+            for op in w.own { if !shape.ops.any({ o => transform_slot(o) == transform_slot(op) }) { shape.ops.push(idle_transform(op)) } }
+        }
+        let steps: Vec<AnimationStep> = Vec.new()
+        let deps = 0u32
+        for w in written {
+            let transforms = filled(shape.ops, w.own)
+            for op in w.turns { transforms.push(op) }
+            deps = deps | w.rules.deps
+            steps.push(AnimationStep { at: w.at, ease: w.ease ?? timing.ease, channels: w.channels, style: w.rules.resolve(ctx, tc.design), transforms })
+        }
+        out.push(Animation { timing: timing.clone(), steps, rest: shape.ops.clone(), deps })
+    }
+    out
+}

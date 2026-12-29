@@ -1,0 +1,87 @@
+/// Asks the maker of the app for a newer version, over whatever `http.Client` the app has.
+namespace guest_updates
+
+pub struct Source {
+    /// Where the text about the newest version is, with https://.
+    pub url: str
+    /// It is asked no more often than this, also over several starts, and also when it did not work.
+    pub every_ms: u64 = 21_600_000
+    /// What one time may cost: bytes of the guest, and time for all of it.
+    pub most_bytes: u64 = 16_777_216
+    pub most_ms: u64 = 300_000
+}
+
+@derive(Eq, Show)
+pub enum Fetched {
+    /// It was asked not long ago.
+    TooSoon
+    Nothing
+    /// It is there at the next start.
+    Installed(u64)
+}
+
+/// The text is short: more is none of ours.
+const MOST_TEXT: u64 = 262_144
+
+/// Asks, if it is time, and installs what is newer. For a thread that may wait. What comes is held in memory until all of it is there and right, so half of it is never on the disk.
+pub fn fetch(p: Place, from: Source, has: [crossing.Op], limits: guest_host.Limits) -> Fetched needs { guest_vm.Kernel, http.Client, std.sys.Clock, std.sys.Fs } fails { guest_release.Refused } {
+    if !from.url.starts_with("https://") { fail guest_release.Refused.Net("${from.url} does not begin with https://") }
+    if !p.may_ask(from.every_ms)? { return .TooSoon }
+    let until = std.sys.Clock.now() + from.most_ms * 1_000_000
+    let said = got(from.url, MOST_TEXT, until)?
+    let text = std.bytes.to_str(said.view_of()) catch { _ => fail guest_release.Refused.Unreadable }
+    let r = p.offered(text)? ?? return .Nothing
+    if r.size > from.most_bytes { fail guest_release.Refused.Net("the guest has ${r.size} bytes, and this app takes ${from.most_bytes}") }
+    let file = got(r.url, r.size, until)?
+    // It is held against the sum there.
+    install(p, text, file, has, limits)?
+    .Installed(r.number)
+}
+
+/// Asks again and again, until its task is cancelled. `tell` hears what came of it, for a log; nothing of it needs an answer.
+pub fn follow(p: Place, from: Source, has: [crossing.Op], limits: guest_host.Limits, tell: |Result<Fetched, guest_release.Refused>| -> ()) needs { guest_vm.Kernel, http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        let r: Result<Fetched, guest_release.Refused> = try fetch(p, from, has, limits)
+        if !(r is .Ok(.TooSoon)) { tell(r) }
+        // Looks more often than it asks, as the last time may have been at an earlier start.
+        if (try std.tasks.sleep(std.time.millis(std.num.clamp(from.every_ms / 8, 1_000, 3_600_000).to_i64()))) is .Err(_) { return }
+    }
+}
+
+/// Whether it is time, and if so notes it, before anything is asked: whatever happens then, this was the one time.
+fn Place.may_ask(p: Place, every_ms: u64) -> bool needs { std.sys.Clock, std.sys.Fs } fails { guest_release.Refused } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    std.sys.Fs.make_dir_all(p.folder) catch { e => fail disk(e) }
+    let l = p.lock() catch { e => fail disk(e) }
+    defer std.sys.Fs.Lock.release(move l)
+    let last: Option<i64> = try std.num.parse_i64((std.sys.Fs.read_text("${p.folder}/asked") ?? "").trim())
+    // A clock that was set back does not make it wait for years.
+    if last is .Some(t) && t <= now && (now - t).to_u64() < every_ms { return false }
+    std.sys.Fs.write_atomic("${p.folder}/asked", std.bytes.of_str("$now")) catch { e => fail disk(e) }
+    true
+}
+
+fn net(e: http.ClientError) -> guest_release.Refused { guest_release.Refused.Net("$e") }
+
+/// All of an answer, in time and no larger than `most`.
+fn got(url: str, most: u64, until: u64) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { guest_release.Refused } {
+    let now = std.sys.Clock.now()
+    if now >= until { fail guest_release.Refused.Net("it takes too long") }
+    let ms = (until - now) / 1_000_000 + 1
+    let t = http.ClientTimeout {}
+    let limits = http.ClientTimeout { connect_ms: std.num.min(t.connect_ms, ms), headers_ms: std.num.min(t.headers_ms, ms), total_ms: ms, idle_ms: std.num.min(t.idle_ms, ms) }
+    // As it is, not packed: the size and the sum are those of the file.
+    let req = http.ClientRequest.get(url).with_timeout(limits).with_max_response_bytes(most).with_header("Accept-Encoding", "identity") catch { _ => fail guest_release.Refused.Net("bad header") }
+    let (status, _, body) = http.OpenedResponse.into_parts(http.Client.open(req) catch { e => fail net(e) })
+    defer http.Client.close_body_quiet(move body)
+    if status != 200 { fail guest_release.Refused.Net("$url answers with $status") }
+    let out: Vec<u8> = []
+    loop {
+        let c = http.Client.read_body(mut body, 65_536) catch { e => fail net(e) }
+        if c.data.len() > most - out.len() { fail guest_release.Refused.Net("$url gives more than $most bytes") }
+        out.push_bytes(c.data.view_of())
+        if c.done { break }
+        if std.sys.Clock.now() >= until { fail guest_release.Refused.Net("it takes too long") }
+    }
+    out
+}

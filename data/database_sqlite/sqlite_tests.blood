@@ -1,0 +1,326 @@
+namespace database_sqlite
+
+@derive(Eq, Show, sql.Row)
+struct Note { id: i64, text: str }
+
+const TABLE: str = "create table notes (id integer primary key, text text not null unique)"
+
+fn add(text: str) -> i64 needs { sql.Db } fails { sql.Error } { sql"insert into notes (text) values (${text})".exec()? }
+fn notes() -> Vec<Note> needs { sql.Db } fails { sql.Error } { sql"select id, text from notes order by id".query_as<Note>()? }
+fn count() -> i64 needs { sql.Db } fails { sql.Error } { sql.scalar<i64>("select count(*) from notes", [])? }
+/// The same on a `Database`, for work in the background.
+fn count_there() -> i64 needs { database.Database } { provide { database.Sql } { try { count()? } catch { _ => -1 } } }
+fn add_there(text: str) -> bool needs { database.Database } { provide { database.Sql } { (try add(text)).is_ok() } }
+fn wrong(s: str) -> Option<sql.Error> needs { sql.Db } { match try sql.exec(s, []) { .Ok(_) => .None, .Err(e) => .Some(e) } }
+
+test "what it is and can do" {
+    provide { Engine, Memory(Options {}) } {
+        let a = database.Database.about()
+        assert a.engine == "SQLite" && a.version == "3.55.0"
+        assert a.can == [.FullText, .Ranges, .Json, .Maths]
+        assert a.added == []
+    }
+}
+
+test "rows of a type, and how many were changed" {
+    provide { Engine, Memory(Options {}), database.Sql } {
+        sql.exec_script(TABLE)?
+        assert add("one")? == 1 && add("two")? == 1
+        assert notes()? == [Note { id: 1, text: "one" }, Note { id: 2, text: "two" }]
+        assert sql"update notes set text = text || '!'".exec()? == 2
+        // What changes nothing says so, whatever was changed before it.
+        assert sql"create table other (x)".exec()? == 0
+        assert sql"delete from notes where id = 9".exec()? == 0
+        assert (sql"insert into notes (text) values (${"three"}) returning id, text".returning_all<Note>()?) == [Note { id: 3, text: "three" }]
+        assert (try sql"select id, text from notes where id = 9".query_one<Note>()) is .Err(.NotFound)
+    }
+}
+
+test "every kind of value comes back as it was" {
+    provide { Engine, Memory(Options {}), database.Sql } {
+        let vals: Vec<sql.Val> = [.Null, .Bool(true), .Int(std.i64.MIN), .Real(0.1), .Text("ä 笔记 🙂"), .Text(""), .Bytes([0u8, 255u8]), .Bytes([])]
+        let out = sql.Db.run(.Auto, .Query, "select ?, ?, ?, ?, ?, ?, ?, ?", vals, 0)?
+        let back: Vec<sql.Val> = [.Null, .Int(1), .Int(std.i64.MIN), .Real(0.1), .Text("ä 笔记 🙂"), .Text(""), .Bytes([0u8, 255u8]), .Bytes([])]
+        assert out is .Rows { rows } && rows.items[0].vals == back
+        assert (try sql.scalar<str>("select cast(x'ff' as text)", [])) is .Err(.Decode)
+        assert database.Database.why() == "A text is not UTF-8"
+    }
+}
+
+test "what goes wrong says which kind it was, and why" {
+    provide { Engine, Memory(Options {}), database.Sql } {
+        sql.exec_script("${TABLE}; create table parts (note integer not null references notes (id), n integer check (n > 0))")?
+        let _ = add("one")?
+        assert wrong("insert into notes (text) values ('one')") == .Some(.UniqueViolation)
+        assert database.Database.why() == "UNIQUE constraint failed: notes.text"
+        assert wrong("insert into notes (id, text) values (1, 'x')") == .Some(.UniqueViolation)
+        assert wrong("insert into parts values (7, 1)") == .Some(.ForeignKeyViolation)
+        assert wrong("insert into parts values (1, 0)") == .Some(.Constraint)
+        assert wrong("insert into notes (text) values (null)") == .Some(.Constraint)
+        assert wrong("select nothing from notes") == .Some(.Syntax { at: 7 })
+        assert wrong("select 1; select 2") == .Some(.Usage)
+        assert wrong("  -- nothing") == .Some(.Usage)
+        assert wrong("select ?") == .Some(.Usage)
+        assert wrong("select 1; -- the end") == .None
+        // A name in double quotes is a name, never a text.
+        assert wrong("select \"one\"") is .Some(.Syntax { .. })
+        assert count()? == 1
+    }
+}
+
+test "all of a transaction or nothing" {
+    provide { Engine, Memory(Options {}), database.Sql } {
+        sql.exec_script(TABLE)?
+        sql.tx { mut t => let _ = t.exec(sql"insert into notes (text) values ('a')")? }?
+        assert count()? == 1
+        let gone = try sql.tx { mut t =>
+            let _ = t.exec(sql"insert into notes (text) values ('b')")?
+            let _ = t.exec(sql"insert into notes (text) values ('a')")?
+        }
+        assert gone is .Err(.UniqueViolation) && count()? == 1
+        // Its number is of no use afterwards.
+        let id = sql.Db.begin(.Immediate)?
+        sql.Db.commit(id)?
+        assert (try sql.Db.run(.In(id), .Query, "select 1", [], 0)) is .Err(.Transaction)
+        assert (try sql.Db.commit(id)) is .Err(.Transaction)
+        assert (try sql.Db.rollback(0)) is .Err(.Transaction)
+    }
+}
+
+test "one that only reads can't write, and the next one can" {
+    provide { Engine, Memory(Options {}), database.Sql } {
+        sql.exec_script(TABLE)?
+        let id = sql.Db.begin(.ReadOnly)?
+        assert (try sql.Db.run(.In(id), .Exec, "insert into notes (text) values ('a')", [], 0)) is .Err(.Usage)
+        sql.Db.rollback(id)?
+        assert add("a")? == 1
+    }
+}
+
+test "a transaction that its own statement ends is over" {
+    provide { Engine, Memory(Options {}), database.Sql } {
+        sql.exec_script(TABLE)?
+        let _ = add("a")?
+        let id = sql.Db.begin(.Deferred)?
+        assert (try sql.Db.run(.In(id), .Exec, "insert or rollback into notes (text) values ('a')", [], 0)) is .Err(.UniqueViolation)
+        assert (try sql.Db.commit(id)) is .Err(.Transaction)
+        let id = sql.Db.begin(.Deferred)?
+        assert (try sql.Db.run(.In(id), .Exec, "commit", [], 0)) is .Err(.Transaction)
+        // One that is begun as text would keep everyone else out.
+        assert wrong("begin") == .Some(.Transaction)
+        assert (try sql.exec_script("begin; insert into notes (text) values ('b')")) is .Err(.Transaction)
+        assert count()? == 1 && add("c")? == 1
+    }
+}
+
+test "one that can't be committed yet stays open" {
+    provide { Engine, Memory(Options {}), database.Sql } {
+        sql.exec_script("create table a (id integer primary key, b integer references a (id) deferrable initially deferred)")?
+        let id = sql.Db.begin(.Deferred)?
+        let _ = sql.Db.run(.In(id), .Exec, "insert into a values (1, 2)", [], 0)?
+        assert (try sql.Db.commit(id)) is .Err(.ForeignKeyViolation)
+        let _ = sql.Db.run(.In(id), .Exec, "insert into a values (2, null)", [], 0)?
+        sql.Db.commit(id)?
+        assert sql.scalar<i64>("select count(*) from a", [])? == 2
+    }
+}
+
+test "statements that are kept find new tables and new values" {
+    // Only two are kept, so three take turns.
+    provide { Engine, Memory(Options { statements: 2 }), database.Sql } {
+        sql.exec_script("create table t (a); insert into t values (1)")?
+        for round in 0i64..4 {
+            for n in 1u64..=3 {
+                let out = sql.Db.run(.Auto, .Query, "select ? + ${n}", [.Int(round)], n)?
+                assert out is .Rows { rows } && rows.items[0].vals[0] == .Int(round + n.to_i64())
+            }
+        }
+        let s = "select * from t"
+        assert sql.Db.run(.Auto, .Query, s, [], 9)? is .Rows { rows } && rows.columns == ["a"]
+        sql.exec_script("alter table t add column b default 5")?
+        assert sql.Db.run(.Auto, .Query, s, [], 9)? is .Rows { rows } && rows.columns == ["a", "b"] && rows.items[0].vals == [.Int(1), .Int(5)]
+        // The same number for another text is another statement.
+        assert sql.Db.run(.Auto, .Query, "select 7", [], 9)? is .Rows { rows } && rows.items[0].vals == [.Int(7)]
+        // One that failed is not in the way.
+        assert (try sql.Db.run(.Auto, .Query, s, [.Int(1)], 9)) is .Err(.Usage)
+        assert sql.Db.run(.Auto, .Query, s, [], 9)? is .Rows { rows } && rows.items.len() == 1
+    }
+}
+
+test "tables grow with the app, and a file keeps them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Engine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("笔记.db")?
+        let first = sql.Migration { version: 1, name: "notes", up: TABLE }
+        let second = sql.Migration { version: 2, name: "when", up: "alter table notes add column day text" }
+        provide { File(path, Options {}), database.Sql } {
+            assert sql.migrate([first.clone()])? == 1
+            let _ = add("one")?
+        }
+        provide { File(path, Options {}), database.Sql } {
+            assert sql.migrate([first.clone(), second.clone()])? == 1 && sql.migrate([first, second])? == 0
+            assert notes()? == [Note { id: 1, text: "one" }]
+        }
+        provide { File(path, Options { read_only: true }), database.Sql } {
+            assert count()? == 1 && (try add("two")) is .Err(.Usage)
+        }
+    }
+}
+
+fn opens(path: str, o: Options) -> Option<sql.Error> needs { Engine } { try { provide { File(path, o) } { let _ = database.Database.about(); Option<sql.Error>.None } } catch { e => .Some(e) } }
+
+test "a file that is not there, or is none" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Engine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        assert opens(dir.join("a.db")?, Options { make: false }) == .Some(.Connection)
+        assert opens("${dir.join("no")?}/a.db", Options {}) == .Some(.Connection)
+        let text = dir.join("text.db")?
+        std.sys.write_text(text, "This is a text, and no database at all. It is long enough to be looked at, though, as the first hundred bytes count.")?
+        assert opens(text, Options {}) == .Some(.Internal)
+        assert opens(dir.join("b.db")?, Options { setup: "no statement" }) is .Some(.Syntax { .. })
+        assert opens("${dir.join("a")?}\0b", Options {}) == .Some(.Usage)
+    }
+}
+
+test "who reads does not wait for who writes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Engine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { File(dir.join("a.db")?, Options { wait_ms: 20 }), database.Sql } {
+            sql.exec_script(TABLE)?
+            let _ = add("a")?
+            let id = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(id), .Exec, "insert into notes (text) values ('b')", [], 0)?
+            // It sees what was there before.
+            assert count()? == 1
+            assert (try add("c")) is .Err(.Busy)
+            assert database.Database.why() == "Someone else still uses it"
+            sql.Db.commit(id)?
+            assert count()? == 2 && add("c")? == 1
+        }
+    }
+}
+
+fn many_at_once() -> bool needs { database.Database, std.tasks.Tasks } {
+    scope {
+        let a = fork { for i in 0..100 { if !add_there("a${i}") { break false } } else { true } }
+        let b = fork { for i in 0..100 { if !add_there("b${i}") { break false } } else { true } }
+        let c = fork { for _ in 0..200 { if count_there() < 0 { break false } } else { true } }
+        let d = fork { for _ in 0..200 { if count_there() < 0 { break false } } else { true } }
+        let written = [a.join_ok(), b.join_ok()]
+        let read = [c.join_ok(), d.join_ok()]
+        written == [true, true] && read == [true, true]
+    }
+}
+
+test "many threads read and write at once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, Engine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { File(dir.join("a.db")?, Options {}), database.Sql } {
+            sql.exec_script(TABLE)?
+            assert many_at_once() && count()? == 200
+        }
+        provide { Memory(Options {}), database.Sql } {
+            sql.exec_script(TABLE)?
+            assert many_at_once() && count()? == 200
+        }
+    }
+}
+
+test "what is not committed is gone" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Engine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.db")?
+        provide { File(path, Options {}), database.Sql } {
+            sql.exec_script(TABLE)?
+            let id = sql.Db.begin(.Immediate)?
+            let _ = sql.Db.run(.In(id), .Exec, "insert into notes (text) values ('b')", [], 5)?
+        }
+        provide { File(path, Options {}), database.Sql } { assert count()? == 0 }
+    }
+}
+
+test "words are found, in Chinese too" {
+    provide { Engine, Memory(Options {}), database.Sql } {
+        sql.exec_script("create virtual table texts using fts5 (body, tokenize = 'trigram')")?
+        for t in ["跨平台框架的数据库", "the quick brown fox", "数据库迁移"] { let _ = sql"insert into texts (body) values (${t})".exec()? }
+        assert (sql.scalar<i64>("select count(*) from texts where texts match ?", [.Text("数据库")])?) == 2
+        assert (sql.scalar<str>("select highlight(texts, 0, '[', ']') from texts where texts match 'rown'", [])?) == "the quick b[rown] fox"
+        assert (sql.scalar<i64>("with recursive n (x) as (select 1 union all select x + 1 from n where x < 10) select sum(x) from n", [])?) == 55
+        assert (sql.scalar<i64>("select json_extract(?, '$.a[1]')", [.Text("{\"a\": [1, 2]}")])?) == 2
+    }
+}
+
+test "a guest gets at no other file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Engine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (own, other, new) = (dir.join("own.db")?, dir.join("other.db")?, dir.join("new.db")?)
+        provide { File(other, Options {}), database.Sql } { sql.exec_script("create table secrets (x); insert into secrets values ('key')")? }
+        provide { File(own, Options.for_guest()), database.Sql } {
+            sql.exec_script(TABLE)?
+            let _ = add("one")?
+            for s in ["attach '${other}' as o", "attach 'file:${other}?mode=ro' as o", "attach '${new}' as o", "attach ':memory:' as o", "vacuum into '${new}'", "VACUUM main INTO '${new}'",
+                "pragma hard_heap_limit = 1000", "pragma soft_heap_limit = 1000", "pragma temp_store_directory = '${other}'", "pragma data_store_directory = '${other}'"] {
+                assert wrong(s) is .Some(_)
+                assert (try sql.exec_script(s)) is .Err(_)
+            }
+            // Nor with the name as a value.
+            for s in ["attach ? as o", "vacuum into ?"] { assert (try sql.exec(s, [.Text(new.clone())])) is .Err(_) }
+            assert !std.sys.Fs.exists(new)?
+            // What an app does with its own goes on.
+            sql.exec_script("vacuum; pragma user_version = 3; analyze; reindex")?
+            sql.exec_script("create virtual table texts using fts5 (body); insert into texts values ('a b'); create temp table t (x); insert into t values (1)")?
+            assert count()? == 1 && sql.scalar<i64>("pragma user_version", [])? == 3
+        }
+    }
+}
+
+const ENDLESS: str = "with recursive n (x) as (select 1 union all select x + 1 from n)"
+test "a statement of a guest ends in time, and nothing is left of it" {
+    provide { Engine, Memory(Options { query_ms: 100, ..Options.for_guest() }), database.Sql } {
+        sql.exec_script(TABLE)?
+        assert wrong("$ENDLESS select count(*) from n") == .Some(.Timeout)
+        assert (try sql.exec_script("$ENDLESS insert into notes (text) select 'a' || x from n")) == .Err(.Timeout)
+        assert count()? == 0
+        // Each has its own time, also in a transaction, which goes with the statement that ended it.
+        let id = sql.Db.begin(.Immediate)?
+        let _ = sql.Db.run(.In(id), .Exec, "insert into notes (text) values ('a')", [], 0)?
+        assert (try sql.Db.run(.In(id), .Exec, "$ENDLESS insert into notes (text) select 'b' || x from n", [], 0)) is .Err(_)
+        let _ = try sql.Db.rollback(id)
+        assert count()? == 0 && add("c")? == 1
+    }
+}
+
+test "rows of a guest do not fill the memory of the app" {
+    provide { Engine, Memory(Options { rows_bytes: 10_000, ..Options.for_guest() }), database.Sql } {
+        assert (try sql.Db.run(.Auto, .Query, "$ENDLESS select x, 'some words' from n limit 100000", [], 0)) == .Err(.Usage)
+        assert (try sql.Db.run(.Auto, .Query, "select zeroblob(10001)", [], 0)) == .Err(.Usage)
+        assert (try sql.Db.run(.Auto, .Query, "select zeroblob(9000)", [], 0)) is .Ok(_)
+    }
+}
+
+fn endless_there() -> Option<sql.Error> needs { database.Database } { provide { database.Sql } { wrong("$ENDLESS insert into notes (text) select 'a' || x from n") } }
+fn told_to_stop() -> (Option<sql.Error>, u64) needs { database.Database, std.tasks.Tasks } {
+    let began = std.perf.now_ns()
+    let how = scope {
+        let token = std.tasks.scope_token()
+        let other = fork { let _ = try std.tasks.sleep(std.time.millis(100)); token.cancel() }
+        let how = endless_there()
+        other.join_ok()
+        how
+    }
+    (how, (std.perf.now_ns() - began) / 1_000_000)
+}
+test "a statement of a guest ends when its job is told to stop, and the database goes on" {
+    provide { std.tasks.PoolTasks, Engine, Memory(Options.for_guest()), database.Sql } {
+        sql.exec_script(TABLE)?
+        let (how, ms) = told_to_stop()
+        assert how == .Some(.Timeout) && ms < 10_000
+        assert count()? == 0 && add("a")? == 1
+    }
+}

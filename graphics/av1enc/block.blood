@@ -1,0 +1,522 @@
+namespace av1enc
+
+// One block: the ways to predict it, and what each comes to.
+
+/// What the blocks above and to the left mean for the contexts of a block.
+@derive(Copy)
+struct Side {
+    there: bool = false
+    skip: bool = false
+    mode: u8 = 0
+    size: u8 = 0
+    tx: u8 = 0
+}
+
+/// A block as it is written.
+@derive(Copy)
+struct Pick {
+    r: u32 = 0
+    c: u32 = 0
+    size: u64 = 0
+    mode: u64 = 0
+    uv: u64 = 0
+    angle: [i32; 2] = [0; 2]
+    cfl: [i32; 2] = [0; 2]
+    tx: u64 = 0
+    /// How many times the transform is split.
+    depth: u64 = 0
+    skip: bool = false
+    /// The first of its transform blocks in luma, and in chroma.
+    luma: u64 = 0
+    chroma: u64 = 0
+    cost: f32 = 0.0
+}
+
+/// What some way to code part of a block comes to.
+@derive(Copy)
+struct Tried {
+    cost: f32 = 0.0
+    /// What of it says for every transform block that there is nothing.
+    empty: f32 = 0.0
+    any: bool = false
+    first: u64 = 0
+}
+
+@derive(Copy)
+struct Guess {
+    score: f32
+    mode: u64
+    angle: i32
+}
+
+/// The samples of a block and the contexts it leaves, to have them again after other ways were tried.
+struct Keep {
+    planes: Vec<Vec<u16>> = []
+    up: [[u8; 16]; 3] = [[0; 16]; 3]
+    left: [[u8; 16]; 3] = [[0; 16]; 3]
+}
+
+fn new_keep() -> Keep { Keep { planes: [Vec.filled<u16>(64 * 64, 0), Vec.filled<u16>(64 * 64, 0), Vec.filled<u16>(64 * 64, 0)] } }
+
+/// The state of one tile while it is written. The tile of the decoder has the picture as it will be read.
+struct Maker {
+    t: av1dec.Tile
+    /// The picture as it should be, laid out like that of the tile.
+    from: Vec<av1dec.Plane>
+    slopes: Vec<[f32; 3]>
+    /// What the superblocks have of change in the middle, and what an error costs there.
+    usual: f32
+    weight: f32
+    /// The index of the step in the whole picture and in the superblock, and whether that is still to be written.
+    base: i32
+    q: i32
+    tell: bool = false
+    how: Effort
+    prices: Prices
+    forward: Forward
+    room: Room
+    differ: Vec<i16>
+    best_hits: Vec<u32>
+    /// All levels and transform blocks of the superblock, also those of ways not taken.
+    hits: Vec<u32> = []
+    units: Vec<Unit> = []
+    picks: Vec<Pick> = []
+    nodes: Vec<Node> = []
+    up: Vec<Side>
+    left: [Side; 16] = [Side {}; 16]
+    /// For every size of a square, and one for the ways of a single block.
+    keeps: Vec<Keep>
+    steps: [Steps; 3]
+    // The same contexts for what is written, which lags behind.
+    out: Coder = Coder {}
+    up_out: Vec<Side>
+    left_out: [Side; 16] = [Side {}; 16]
+    coef_up_out: Vec<Vec<u8>> = []
+    coef_left_out: Vec<Vec<u8>> = []
+}
+
+/// How much is tried.
+@derive(Copy)
+struct Effort {
+    /// Ways to predict luma that are carried out in full.
+    luma: u64 = 1
+    chroma: u64 = 1
+    /// How often a transform may split.
+    splits: u64 = 1
+    /// Whether other transforms than the cosine one are tried: 0 no, 1 the one that goes with the mode, 2 all.
+    kinds: u64 = 1
+    /// Whether halves of squares are tried.
+    halves: bool = false
+}
+
+const CAREFUL: Effort = Effort { luma: 3, chroma: 2, splits: 1, kinds: 1, halves: true }
+
+/// What a bit is worth: a share of the square of the step.
+const WORTH: f32 = 0.17
+
+/// The steps for coefficients at eight times their size, by plane.
+fn steps_of(f: av1dec.Frame) -> [Steps; 3] {
+    let out = [Steps { dc: 0.0, ac: 0.0, weight: 0.0 }; 3]
+    let ac = av1dec.AC_Q8[f.h.base_q.to_u64()].to_f32()
+    for p in 0..3 {
+        out[p] = Steps {
+            dc: av1dec.DC_Q8[av1dec.clip(f.h.base_q + f.h.q_dc[p], 0, 255).to_u64()].to_f32(),
+            ac: av1dec.AC_Q8[av1dec.clip(f.h.base_q + f.h.q_ac[p], 0, 255).to_u64()].to_f32(),
+            weight: BIT / (WORTH * ac * ac)
+        }
+    }
+    out
+}
+
+/// Keeps the samples of plane `p` under the units from `r`, `c`, and the contexts there.
+@overflow(wrap)
+fn Maker.keep(mut m: Maker, k: u64, p: u64, r: u64, c: u64, w4: u64, h4: u64) {
+    let (sx, sy) = m.t.halves(p)
+    let (w, h) = (std.num.max(w4 * 4 >> sx, 4), std.num.max(h4 * 4 >> sy, 4))
+    let (x, y) = ((c >> sx) * 4, (r >> sy) * 4)
+    let stride = m.t.planes[p].stride
+    for i in 0..h {
+        let at = (y + i) * stride + x
+        let _ = std.slice.copy_from(mut m.keeps[k].planes[p].slice_mut(i * 64, i * 64 + w), m.t.planes[p].data[at..at + w])
+    }
+    for i in 0..w / 4 { m.keeps[k].up[p][i] = m.t.coef_up[p][x / 4 + i] }
+    for i in 0..h / 4 { m.keeps[k].left[p][i] = m.t.coef_left[p][((r & 31) >> sy) + i] }
+}
+
+/// Puts back what `keep` took.
+@overflow(wrap)
+fn Maker.again(mut m: Maker, k: u64, p: u64, r: u64, c: u64, w4: u64, h4: u64) {
+    let (sx, sy) = m.t.halves(p)
+    let (w, h) = (std.num.max(w4 * 4 >> sx, 4), std.num.max(h4 * 4 >> sy, 4))
+    let (x, y) = ((c >> sx) * 4, (r >> sy) * 4)
+    let stride = m.t.planes[p].stride
+    for i in 0..h {
+        let at = (y + i) * stride + x
+        let _ = std.slice.copy_from(mut m.t.planes[p].data.slice_mut(at, at + w), m.keeps[k].planes[p][i * 64..i * 64 + w])
+    }
+    for i in 0..w / 4 { m.t.coef_up[p][x / 4 + i] = m.keeps[k].up[p][i] }
+    for i in 0..h / 4 { m.t.coef_left[p][((r & 31) >> sy) + i] = m.keeps[k].left[p][i] }
+}
+
+/// The place of a transform block of the current block, and what is around it.
+@inline
+@overflow(wrap)
+fn Maker.place(m: Maker, p: u64, x4: u64, y4: u64, tx: u64) -> av1dec.Place {
+    let (sx, sy) = m.t.halves(p)
+    let w4 = 1u64 << (av1dec.TXW[tx] - 2)
+    let h4 = 1u64 << (av1dec.TXH[tx] - 2)
+    let ry = (y4 & (15 >> sy)) + 1
+    let rx = (x4 & (15 >> sx)) + 1
+    av1dec.Place {
+        x: x4 * 4, y: y4 * 4, w: w4 * 4, h: h4 * 4, bits: 8,
+        up: (if p == 0 { m.t.b.up } else { m.t.b.up_uv }) || y4 > m.t.b.r >> sy,
+        left: (if p == 0 { m.t.b.left } else { m.t.b.left_uv }) || x4 > m.t.b.c >> sx,
+        up_right: m.t.is_ready(p, ry - 1, rx + w4), down_left: m.t.is_ready(p, ry + h4, rx - 1),
+    }
+}
+
+@overflow(wrap)
+fn Maker.done(mut m: Maker, p: u64, x4: u64, y4: u64, tx: u64) {
+    let (sx, sy) = m.t.halves(p)
+    let ry = (y4 & (15 >> sy)) + 1
+    let rx = (x4 & (15 >> sx)) + 1
+    let bits = ((1u64 << (1u64 << (av1dec.TXW[tx] - 2))) - 1) << rx
+    for y in 0..1u64 << (av1dec.TXH[tx] - 2) { m.t.ready[p][ry + y] |= bits }
+}
+
+/// The shelf of a transform block.
+@inline
+@overflow(wrap)
+fn shelf_of(tx: u64, p: u64, kind: u64, sign: u64) -> Shelf {
+    let (w, h) = (av1dec.TXW[tx], av1dec.TXH[tx])
+    let size = (std.num.max(w, h) + std.num.min(w, h) - 4 + 1) >> 1
+    Shelf { chroma: std.num.min(p, 1), size, class: class_of(kind), area: std.num.min(w, 5) + std.num.min(h, 5) - 4, sign }
+}
+
+/// Codes what a predicted transform block lacks, with the best of the transforms `kinds`, and adds it.
+@overflow(wrap)
+fn Maker.coded(mut m: Maker, f: av1dec.Frame, p: u64, x4: u64, y4: u64, tx: u64, kinds: [u64], mut to: Tried) {
+    let (wl, hl) = (av1dec.TXW[tx], av1dec.TXH[tx])
+    let w = 1u64 << wl
+    let h = 1u64 << hl
+    let stride = m.t.planes[p].stride
+    let start = y4 * 4 * stride + x4 * 4
+    let square: i32 = 0
+    {
+        let a = m.from[p].data
+        let b = m.t.planes[p].data
+        for y in 0..h {
+            let at = start + y * stride
+            square += differ(a[at..at + w], b[at..at + w], mut m.differ[y * w..y * w + w])
+        }
+    }
+    let (sx, sy) = m.t.halves(p)
+    let left_at = (y4 & (31 >> sy))
+    let wide = std.num.min(w / 4, ((m.t.cols + sx) >> sx) - x4)
+    let high = std.num.min(h / 4, ((m.t.rows + sy) >> sy) - y4)
+    let near = av1dec.near_coefs(m.t.coef_up[p][x4..x4 + wide], m.t.coef_left[p][left_at..left_at + high])
+    let shelf = shelf_of(tx, p, 0, near.sign)
+    let zero = av1dec.CC_SKIP + (shelf.size * 13 + m.t.zero_context(p, tx, near)) * 2
+    let q = m.steps[p]
+    let whole = square.to_f32() * q.weight * 64.0
+    let empty = m.prices.of[zero + 1]
+    let best = whole + empty
+    let got = Chosen {}
+    let best_kind: u64 = 0
+    // Nothing is worth coding where even all of it costs less than a level would.
+    if whole > 4.0 * BIT {
+        for kind in kinds {
+            m.room.need(f.tools, tx, class_of(kind))
+            m.forward.run(m.differ, tx, kind, mut m.room.coef)
+            let shelf = shelf_of(tx, p, kind, near.sign)
+            let one = m.room.choose(m.prices, tx, shelf, q)
+            if one.eob == 0 { continue }
+            let cost = whole + one.cost + m.prices.of[zero] + (if p == 0 { m.kind_price(tx, kind) } else { 0.0 })
+            if cost < best {
+                best = cost
+                best_kind = kind
+                got = one
+                std.mem.swap(mut m.room.hits, mut m.best_hits)
+            }
+        }
+    }
+    to.cost += best
+    let mark: u8 = 0
+    let unit = Unit { first: m.hits.len().to_u32(), kind: best_kind.to_u8() }
+    if got.eob > 0 {
+        to.any = true
+        unit.count = got.count.to_u16()
+        unit.eob = got.eob.to_u16()
+        let shift = av1dec.count(w * h > 256, w * h > 1024)
+        let hl = std.num.min(hl, 5)
+        let low = (1u64 << hl) - 1
+        let coded = av1dec.Coded { eob: got.eob, kind: best_kind }
+        let spots = m.room.spots[tx * 3 + class_of(best_kind)]
+        let sum: u64 = 0
+        for hit in m.best_hits[0..got.count] {
+            m.hits.push(hit)
+            let rc = spots[(hit >> 16).to_u64()].rc.to_u64()
+            let level = ((hit & 0xffff) >> 1).to_u64()
+            sum += level
+            let v = ((level * (if rc == 0 { q.dc } else { q.ac }).to_u64()) >> shift).to_i32()
+            m.t.coef[rc] = if hit & 1 == 1 { std.num.max(-v, -32768) } else { std.num.min(v, 32767) }
+            coded.rows = std.num.max(coded.rows, (rc & low) + 1)
+            coded.cols = std.num.max(coded.cols, (rc >> hl) + 1)
+            if rc == 0 { mark = if hit & 1 == 1 { 64 } else { 128 } }
+        }
+        mark |= std.num.min(sum, 63).to_u8()
+        m.t.work.inverse(f.tools.programs, mut m.t.coef, coded, tx, mut m.t.planes[p].data, av1dec.Spot { at: start, stride, bits: 8 })
+    }
+    else { to.empty += empty }
+    m.units.push(unit)
+    std.slice.fill(mut m.t.coef_up[p].slice_mut(x4, x4 + wide), mark)
+    std.slice.fill(mut m.t.coef_left[p].slice_mut(left_at, left_at + high), mark)
+}
+
+@inline(always)
+@overflow(wrap)
+fn differ(a: [u16], b: [u16], mut to: [i16]) -> i32 {
+    let sum: i32 = 0
+    for i in 0..to.len() {
+        let d = a[i].to_i16() - b[i].to_i16()
+        to[i] = d
+        sum += d.to_i32() * d.to_i32()
+    }
+    sum
+}
+
+/// Where the type of a luma transform is written, and as which symbol of how many. None for the sizes that have only one.
+@inline
+@overflow(wrap)
+fn Maker.kind_symbol(m: Maker, tx: u64, kind: u64) -> Option<(u64, u64, u64)> {
+    let most = std.num.max(av1dec.TXW[tx], av1dec.TXH[tx]) - 2
+    let least = std.num.min(av1dec.TXW[tx], av1dec.TXH[tx]) - 2
+    if most > 2 { return .None }
+    if least == 2 { .Some((av1dec.CD_ITX5 + (least * 13 + m.t.b.mode) * 5, SYMBOL_5[kind].to_u64(), 5)) }
+    else { .Some((av1dec.CD_ITX7 + (least * 13 + m.t.b.mode) * 7, SYMBOL_7[kind].to_u64(), 7)) }
+}
+
+@inline
+fn Maker.kind_price(m: Maker, tx: u64, kind: u64) -> f32 {
+    if m.kind_symbol(tx, kind) is .Some((at, v, _)) { m.prices.of[at + v] } else { 0.0 }
+}
+
+/// Codes the luma of the current block with transforms of size `tx`, one after the other.
+@overflow(wrap)
+fn Maker.luma(mut m: Maker, f: av1dec.Frame, tx: u64, kinds: [u64]) -> Tried {
+    let b = m.t.b
+    let got = Tried { first: m.units.len() }
+    let w4 = 1u64 << (av1dec.TXW[tx] - 2)
+    let h4 = 1u64 << (av1dec.TXH[tx] - 2)
+    let y = b.r
+    while y < b.r + b.h4 {
+        let x = b.c
+        while x < b.c + b.w4 {
+            if x < m.t.cols && y < m.t.rows {
+                let place = m.place(0, x, y, tx)
+                m.t.predict_intra(f, 0, place)
+                m.coded(f, 0, x, y, tx, kinds, mut got)
+            }
+            m.done(0, x, y, tx)
+            x += w4
+        }
+        y += h4
+    }
+    m.t.b.luma_w = (b.c + b.w4) * 4
+    m.t.b.luma_h = (b.r + b.h4) * 4
+    got
+}
+
+/// Codes both planes of chroma of the current block.
+@overflow(wrap)
+fn Maker.chroma(mut m: Maker, f: av1dec.Frame) -> Tried {
+    let b = m.t.b
+    let got = Tried { first: m.units.len() }
+    let tx = av1dec.chroma_tx(b.size, m.t.half)
+    let (sx, sy) = m.t.half
+    let kind = if std.num.max(av1dec.TXW[tx], av1dec.TXH[tx]) > 4 { 0u64 } else { av1dec.MODE_TYPE[b.uv].to_u64() }
+    for p in 1..3 {
+        let place = m.place(p, b.c >> sx, b.r >> sy, tx)
+        m.t.predict_intra(f, p, place)
+        m.coded(f, p, b.c >> sx, b.r >> sy, tx, [kind], mut got)
+    }
+    got
+}
+
+/// The luma mode with the contexts of its neighbours.
+@inline
+fn mode_at(up: Side, left: Side) -> u64 {
+    let near = [0u64, 1, 2, 3, 4, 4, 4, 4, 3, 0, 1, 2, 0]
+    av1dec.CD_KF_Y + (near[up.mode] * 5 + near[left.mode]) * 13
+}
+
+/// Where the number of splits of the transform is written, and how many values it has.
+fn depth_at(size: u64, up: Side, left: Side) -> (u64, u64) {
+    let largest = av1dec.TX_MAX[size]
+    let above = if up.there { av1dec.TXW[up.tx] } else { 0 }
+    let before = if left.there { av1dec.TXH[left.tx] } else { 0 }
+    let ctx = av1dec.count(above >= av1dec.TXW[largest], before >= av1dec.TXH[largest])
+    let d = av1dec.TX_DEPTH[size]
+    if d == 1 { (av1dec.CD_TX8 + ctx * 2, 2) } else { (av1dec.CD_TX + ((d - 2) * 3 + ctx) * 3, 3) }
+}
+
+@inline
+fn slanted(mode: u64) -> bool { mode >= av1dec.V_PRED && mode <= av1dec.D67_PRED }
+
+/// Makes the block at `r`, `c` the current one.
+fn Maker.enter(mut m: Maker, r: u64, c: u64, size: u64) {
+    let w4 = av1dec.BW4[size]
+    let h4 = av1dec.BH4[size]
+    let (sx, sy) = m.t.half
+    let b = av1dec.Block { r, c, size, w4, h4, up: r > 0, left: c > 0 }
+    b.chroma = !m.mono() && (sy == 0 || r & 1 == 1 || h4 & 1 == 0) && (sx == 0 || c & 1 == 1 || w4 & 1 == 0)
+    b.up_uv = if h4 == 1 && sy == 1 { r > 1 } else { b.up }
+    b.left_uv = if w4 == 1 && sx == 1 { c > 1 } else { b.left }
+    m.t.b = b
+    m.t.a = if b.up { m.t.mi[(r - 1) * m.t.stride + c] } else { av1dec.Mi {} }
+    m.t.l = if b.left { m.t.mi[r * m.t.stride + c - 1] } else { av1dec.Mi {} }
+}
+
+fn Maker.mono(m: Maker) -> bool { m.from.len() == 1 }
+
+/// Notes the block for the predictions of later ones.
+@overflow(wrap)
+fn Maker.note(mut m: Maker, p: Pick, level: [u8; 4]) {
+    let u = av1dec.Mi { size: p.size.to_u8(), mode: p.mode.to_u8(), uv: p.uv.to_u8(), tx: p.tx.to_u8(), skip: p.skip, level }
+    let (r, c) = (p.r.to_u64(), p.c.to_u64())
+    for y in r..r + av1dec.BH4[p.size] {
+        let at = y * m.t.stride + c
+        std.slice.fill(mut m.t.mi.slice_mut(at, at + av1dec.BW4[p.size]), u)
+    }
+}
+
+/// Finds a good way to code the block of size `size` at `r`, `c`, and leaves the picture and the contexts as they are
+/// after it. Returns the number of the pick.
+@overflow(wrap)
+fn Maker.block(mut m: Maker, f: av1dec.Frame, r: u64, c: u64, size: u64) -> u64 {
+    m.enter(r, c, size)
+    let b = m.t.b
+    let up = m.up[c]
+    let left = m.left[r & 15]
+    let pick = Pick { r: r.to_u32(), c: c.to_u32(), size, tx: av1dec.TX_MAX[size] }
+    let ways = m.guess_luma(f, up, left)
+    let before = m.before(r, c, b.w4, b.h4)
+    let largest = av1dec.TX_MAX[size]
+    let (depth, depths) = if size > av1dec.BLOCK_4X4 { depth_at(size, up, left) } else { (0u64, 0u64) }
+    let flat_price = if depths > 0 { m.prices.of[depth] } else { 0.0 }
+    let best = Tried { cost: std.f32.MAX }
+    let last = true
+    let last_keep = m.keeps.len() - 1
+    let kinds_all: [u64; 4] = [0, 3, 1, 2]
+    for i in 0..std.num.min(m.how.luma, ways.len()) {
+        let way = ways[i]
+        m.back(before, 0, r, c, b.w4, b.h4)
+        m.t.b.mode = way.mode
+        m.t.b.angle[0] = way.angle
+        let own = av1dec.MODE_TYPE[way.mode].to_u64()
+        let kinds: Vec<u64> = if m.how.kinds == 0 || av1dec.TXW[largest] > 4 || av1dec.TXH[largest] > 4 || own == 0 { [0] } else { [0, own] }
+        let one = m.luma(f, largest, kinds)
+        one.cost += m.mode_price(up, left, way) + flat_price
+        if one.cost < best.cost {
+            best = one
+            pick.mode = way.mode
+            pick.angle[0] = way.angle
+            last = true
+            if i + 1 < std.num.min(m.how.luma, ways.len()) || m.how.splits > 0 { m.keep(last_keep, 0, r, c, b.w4, b.h4) }
+        }
+        else { last = false }
+    }
+    m.t.b.mode = pick.mode
+    m.t.b.angle[0] = pick.angle[0]
+    if depths > 0 && best.any && m.busy_block() > 1.5 {
+        let tx = largest
+        for d in 1..std.num.min(m.how.splits + 1, depths) {
+            tx = av1dec.TX_SPLIT[tx]
+            m.back(before, 0, r, c, b.w4, b.h4)
+            let own = av1dec.MODE_TYPE[pick.mode].to_u64()
+            let kinds: Vec<u64> = if m.how.kinds == 0 || av1dec.TXW[tx] > 4 || av1dec.TXH[tx] > 4 || own == 0 { [0] } else { [0, own] }
+            let one = m.luma(f, tx, if m.how.kinds == 2 && av1dec.TXW[tx] < 5 && av1dec.TXH[tx] < 5 { kinds_all[0..] } else { kinds[0..] })
+            one.cost += m.mode_price(up, left, Guess { score: 0.0, mode: pick.mode, angle: pick.angle[0] }) + m.prices.of[depth + d]
+            if one.cost < best.cost {
+                best = one
+                pick.tx = tx
+                pick.depth = d
+                last = true
+                if d + 1 < std.num.min(m.how.splits + 1, depths) { m.keep(last_keep, 0, r, c, b.w4, b.h4) }
+            }
+            else {
+                last = false
+                break
+            }
+        }
+    }
+    if !last { m.again(last_keep, 0, r, c, b.w4, b.h4) }
+    pick.luma = best.first
+    let total = best
+    if b.chroma {
+        let one = m.best_chroma(f, before, mut pick)
+        total.cost += one.cost
+        total.empty += one.empty
+        total.any = total.any || one.any
+        pick.chroma = one.first
+    }
+    pick.skip = !total.any
+    let skip = av1dec.CD_SKIP + 2 * av1dec.count(up.skip, left.skip)
+    pick.cost = if total.any { total.cost + m.prices.of[skip] } else { total.cost - total.empty + m.prices.of[skip + 1] }
+    m.sides(pick)
+    m.note(pick, [0; 4])
+    m.picks.push(pick)
+    m.picks.len() - 1
+}
+
+/// The contexts around a block before it is coded.
+@derive(Copy)
+struct Before {
+    ready: [[u64; 34]; 3] = [[0; 34]; 3]
+    up: [[u8; 16]; 3] = [[0; 16]; 3]
+    left: [[u8; 16]; 3] = [[0; 16]; 3]
+}
+
+@overflow(wrap)
+fn Maker.before(m: Maker, r: u64, c: u64, w4: u64, h4: u64) -> Before {
+    let b = Before { ready: m.t.ready }
+    for p in 0..m.from.len() {
+        let (sx, sy) = m.t.halves(p)
+        for i in 0..std.num.max(w4 >> sx, 1) { b.up[p][i] = m.t.coef_up[p][(c >> sx) + i] }
+        for i in 0..std.num.max(h4 >> sy, 1) { b.left[p][i] = m.t.coef_left[p][((r & 31) >> sy) + i] }
+    }
+    b
+}
+
+/// Goes back to the contexts before plane `p` of the block was coded.
+@overflow(wrap)
+fn Maker.back(mut m: Maker, b: Before, p: u64, r: u64, c: u64, w4: u64, h4: u64) {
+    let (sx, sy) = m.t.halves(p)
+    m.t.ready[p] = b.ready[p]
+    for i in 0..std.num.max(w4 >> sx, 1) { m.t.coef_up[p][(c >> sx) + i] = b.up[p][i] }
+    for i in 0..std.num.max(h4 >> sy, 1) { m.t.coef_left[p][((r & 31) >> sy) + i] = b.left[p][i] }
+}
+
+/// `busy` for the current block.
+@overflow(wrap)
+fn Maker.busy_block(m: Maker) -> f32 {
+    let b = m.t.b
+    let across = m.t.stride / 2
+    let sum: f32 = 0.0
+    for y in b.r / 2..(b.r + b.h4 + 1) / 2 { for v in m.slopes[y * across + b.c / 2..y * across + (b.c + b.w4 + 1) / 2] { sum += v[0] + v[1] } }
+    sum * 4.0 / ((b.w4 * b.h4).to_f32() * m.steps[0].ac * m.steps[0].ac)
+}
+
+fn Maker.sides(mut m: Maker, p: Pick) {
+    let s = Side { there: true, skip: p.skip, mode: p.mode.to_u8(), size: p.size.to_u8(), tx: p.tx.to_u8() }
+    let (r, c) = (p.r.to_u64(), p.c.to_u64())
+    std.slice.fill(mut m.up.slice_mut(c, c + av1dec.BW4[p.size]), s)
+    for y in 0..av1dec.BH4[p.size] { m.left[(r & 15) + y] = s }
+}
+
+@inline
+fn Maker.mode_price(m: Maker, up: Side, left: Side, way: Guess) -> f32 {
+    let v = m.prices.of[mode_at(up, left) + way.mode]
+    if m.t.b.size >= av1dec.BLOCK_8X8 && slanted(way.mode) { v += m.prices.of[av1dec.CD_ANGLE + (way.mode - 1) * 7 + (way.angle + 3).to_u64()] }
+    v
+}

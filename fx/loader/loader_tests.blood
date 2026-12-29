@@ -1,0 +1,317 @@
+namespace fx.loader
+
+priv fn small() -> cache.Config { cache.Config { max_entries: 10 } }
+
+test "loads once" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<str, i64, str>(small())?
+        defer (move l).release()
+        let calls: i64 = 0
+        assert l.try_get("a", |k: str| -> Result<i64, str> { calls += 1; .Ok(k.len().to_i64()) })? == .Ok(1)
+        assert l.try_get("a", |_k: str| -> Result<i64, str> { calls += 1; .Ok(9) })? == .Ok(1)
+        assert calls == 1
+        assert l.peek("a") == .Some(1)
+        assert l.peek("b") is .None
+        l.forget("a")
+        assert l.try_get("a", |_k: str| -> Result<i64, str> { .Ok(9) })? == .Ok(9)
+        l.set("a", 5)
+        assert l.peek("a") == .Some(5)
+        l.forget_all()
+        assert l.peek("a") is .None
+        assert l.stats().entries == 0
+    }
+}
+
+test "a failure is not kept" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<str, i64, str>(small())?
+        defer (move l).release()
+        assert l.try_get("a", |_k: str| -> Result<i64, str> { .Err("down") })? == .Err("down")
+        assert l.try_get("a", |_k: str| -> Result<i64, str> { .Ok(1) })? == .Ok(1)
+    }
+}
+
+test "a value gets old" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<i64, i64, std.tasks.NoError>(cache.Config { max_entries: 10, ttl_ns: 1000 })?
+        defer (move l).release()
+        assert l.get(1, |k: i64| -> i64 { k * 2 })? == 2
+        assert l.get(1, |k: i64| -> i64 { k * 3 })? == 2
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1001 })
+        assert l.get(1, |k: i64| -> i64 { k * 3 })? == 3
+    }
+}
+
+test "what changes during a load wins" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<i64, i64, std.tasks.NoError>(small())?
+        defer (move l).release()
+        assert l.get(1, |_k: i64| -> i64 { l.set(1, 7); 2 })? == 2
+        assert l.peek(1) == .Some(7)
+        assert l.get(2, |_k: i64| -> i64 { l.forget(2); 2 })? == 2
+        assert l.peek(2) is .None
+    }
+}
+
+test "several at once" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<i64, i64, str>(small())?
+        defer (move l).release()
+        l.set(2, 20)
+        let asked: Vec<i64> = []
+        let got = l.try_get_all([1, 2, 3, 1, 4], |keys: [i64]| -> Result<Vec<(i64, i64)>, str> {
+            for k in keys { asked.push(k) }
+            .Ok([(3, 30), (1, 10)])
+        })?
+        assert got == .Ok([.Some(10), .Some(20), .Some(30), .Some(10), .None])
+        assert asked == [1, 3, 4]
+        assert l.peek(3) == .Some(30)
+        assert l.peek(4) is .None
+        assert l.try_get_all([1, 2], |_k: [i64]| -> Result<Vec<(i64, i64)>, str> { .Err("not asked") })? == .Ok([.Some(10), .Some(20)])
+        assert l.try_get_all([1, 5], |_k: [i64]| -> Result<Vec<(i64, i64)>, str> { .Err("down") })? == .Err("down")
+        assert l.try_get(5, |_k: i64| -> Result<i64, str> { .Ok(50) })? == .Ok(50)
+    }
+}
+
+test "threads share a load" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<i64, i64, str>(small())?
+        defer (move l).release()
+        let calls: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
+        scope {
+            let a = fork { slow(l, calls) }
+            let b = fork { slow(l, calls) }
+            let c = fork { slow(l, calls) }
+            assert slow(l, calls) + std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b) + std.tasks.Task.join_ok(move c) == 28
+        }
+        assert calls.load(.Acquire) == 1
+    }
+}
+priv fn slow(l: Loader<i64, i64, str>, calls: std.sync.Atomic<i64>) -> i64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let r = l.try_get(1, |_k: i64| -> Result<i64, str> { let _ = calls.fetch_add(1, .AcqRel); std.sys.Clock.sleep(std.time.millis(30)); .Ok(7) }) ?? .Err("stopped")
+    match r { .Ok(n) => n, .Err(_) => -100 }
+}
+test "two that load for each other" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<i64, i64, str>(small())?
+        defer (move l).release()
+        let calls: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
+        scope {
+            let a = fork { all_of(l, calls, [1, 2, 3]) }
+            let b = fork { all_of(l, calls, [3, 2, 1, 4]) }
+            assert std.tasks.Task.join_ok(move a) == 6
+            assert std.tasks.Task.join_ok(move b) == 10
+        }
+        assert calls.load(.Acquire) == 4
+    }
+}
+priv fn all_of(l: Loader<i64, i64, str>, calls: std.sync.Atomic<i64>, keys: [i64]) -> i64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let r = l.try_get_all(keys, |ks: [i64]| -> Result<Vec<(i64, i64)>, str> {
+        let _ = calls.fetch_add(ks.len.to_i64(), .AcqRel)
+        std.sys.Clock.sleep(std.time.millis(20))
+        let out: Vec<(i64, i64)> = []
+        for k in ks { out.push((k, k)) }
+        .Ok(out)
+    }) ?? .Err("stopped")
+    let sum: i64 = 0
+    match r { .Ok(all) => for x in all { sum += x ?? -100 }, .Err(_) => sum = -1000 }
+    sum
+}
+
+/// Loads slowly, and gives up when it is stopped.
+priv fn nap_load(calls: std.sync.Atomic<i64>, ms: i64) -> Result<i64, str> needs { std.tasks.Tasks } { let _ = calls.fetch_add(1, .AcqRel); try { std.tasks.sleep(std.time.millis(ms))?; .Ok(7) } catch { std.tasks.Cancelled { .. } => .Err("gave up") } }
+/// Asks for 1 as one job, which is stopped after `life` ms. None: it was stopped.
+priv fn job(l: Loader<i64, i64, str>, calls: std.sync.Atomic<i64>, ms: i64, life: i64) -> Option<Result<i64, str>> needs { std.sys.Clock, std.tasks.Tasks } {
+    let r: Option<Result<i64, str>> = .None
+    scope {
+        let me = std.tasks.scope_token()
+        scope {
+            let killer = fork { try { std.tasks.sleep(std.time.millis(life))?; me.cancel() } catch { std.tasks.Cancelled { .. } => () } }
+            r = try { .Some(l.try_get(1, |_k: i64| -> Result<i64, str> { nap_load(calls, ms) })?) } catch { std.tasks.Cancelled { .. } => .None }
+            std.tasks.Task.cancel(move killer)
+        }
+    }
+    r
+}
+test "whoever waited for a load that was stopped loads it again" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<i64, i64, str>(small())?
+        defer (move l).release()
+        let calls: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
+        scope {
+            let first = fork { job(l, calls, 60, 30) }
+            std.sys.Clock.sleep(std.time.millis(10))
+            let second = fork { job(l, calls, 60, 5000) }
+            assert std.tasks.Task.join_ok(move first) is .None
+            assert std.tasks.Task.join_ok(move second) == .Some(.Ok(7))
+        }
+        assert calls.load(.Acquire) == 2 && l.peek(1) == .Some(7)
+    }
+}
+test "who waits for the load of another can be stopped" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<i64, i64, str>(small())?
+        defer (move l).release()
+        let calls: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
+        scope {
+            let first = fork { job(l, calls, 300, 5000) }
+            std.sys.Clock.sleep(std.time.millis(20))
+            let from = std.sys.Clock.now()
+            assert job(l, calls, 300, 20) is .None
+            assert std.sys.Clock.now() - from < 250000000
+            assert std.tasks.Task.join_ok(move first) == .Some(.Ok(7))
+        }
+        assert calls.load(.Acquire) == 1
+    }
+}
+
+/// Asks for `k` together with others, as one job that is stopped after `life` ms. -1: it was stopped, -2: there is none, -3: it failed.
+priv fn together(l: Loader<i64, i64, str>, sizes: std.sync.Channel<u64>, k: i64, most: u64, life: i64) -> i64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let r: i64 = 0
+    scope {
+        let me = std.tasks.scope_token()
+        scope {
+            let killer = fork { try { std.tasks.sleep(std.time.millis(life))?; me.cancel() } catch { std.tasks.Cancelled { .. } => () } }
+            r = try { match l.try_get_together(k, |ks: [i64]| -> Result<Vec<(i64, i64)>, str> { tens(ks, sizes) }, std.time.millis(60), most)? { .Ok(.Some(v)) => v, .Ok(.None) => -2, .Err(_) => -3 } } catch { std.tasks.Cancelled { .. } => -1 }
+            std.tasks.Task.cancel(move killer)
+        }
+    }
+    r
+}
+/// Has nothing for 9, and fails when it is asked for 13.
+priv fn tens(ks: [i64], sizes: std.sync.Channel<u64>) -> Result<Vec<(i64, i64)>, str> {
+    let _ = sizes.send(ks.len)
+    let out: Vec<(i64, i64)> = []
+    for k in ks { if k == 13 { return .Err("unlucky") }; if k != 9 { out.push((k, k * 10)) } }
+    .Ok(out)
+}
+priv fn counts(sizes: std.sync.Channel<u64>) -> Vec<u64> { let out: Vec<u64> = []; while sizes.try_recv() is .Ok(n) { out.push(n) }; out.sort(); out }
+test "threads that ask for other keys share a load" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<i64, i64, str>(small())?
+        defer (move l).release()
+        let sizes: std.sync.Channel<u64> = std.sync.Channel.new(0)
+        defer (move sizes).release()
+        scope {
+            let a = fork { together(l, sizes, 1, 100, 5000) }
+            let b = fork { together(l, sizes, 2, 100, 5000) }
+            let c = fork { together(l, sizes, 2, 100, 5000) }
+            let d = fork { together(l, sizes, 9, 100, 5000) }
+            let mine = together(l, sizes, 3, 100, 5000)
+            assert [mine, std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c), std.tasks.Task.join_ok(move d)] == [30, 10, 20, 20, -2]
+        }
+        assert counts(sizes) == [4] && l.peek(2) == .Some(20) && l.peek(9) is .None
+        // What is kept isn't asked for again, and a failure is for all of them.
+        scope {
+            let a = fork { together(l, sizes, 13, 100, 5000) }
+            let b = fork { together(l, sizes, 14, 100, 5000) }
+            assert together(l, sizes, 1, 100, 5000) == 10
+            assert [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b)] == [-3, -3]
+        }
+        assert counts(sizes) == [2]
+    }
+}
+test "a load of several is full at some point" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<i64, i64, str>(small())?
+        defer (move l).release()
+        let sizes: std.sync.Channel<u64> = std.sync.Channel.new(0)
+        defer (move sizes).release()
+        scope {
+            let a = fork { together(l, sizes, 1, 2, 5000) }
+            let b = fork { together(l, sizes, 2, 2, 5000) }
+            let c = fork { together(l, sizes, 3, 2, 5000) }
+            let d = fork { together(l, sizes, 4, 2, 5000) }
+            assert std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b) + std.tasks.Task.join_ok(move c) + std.tasks.Task.join_ok(move d) == 100
+        }
+        assert counts(sizes) == [2, 2]
+        assert together(l, sizes, 5, 1, 5000) == 50
+    }
+}
+test "when the first one is stopped the others still get theirs" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<i64, i64, str>(small())?
+        defer (move l).release()
+        let sizes: std.sync.Channel<u64> = std.sync.Channel.new(0)
+        defer (move sizes).release()
+        scope {
+            let first = fork { together(l, sizes, 1, 100, 25) }
+            std.sys.Clock.sleep(std.time.millis(10))
+            let b = fork { together(l, sizes, 2, 100, 5000) }
+            let c = fork { together(l, sizes, 3, 100, 5000) }
+            assert [std.tasks.Task.join_ok(move first), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c)] == [-1, 20, 30]
+        }
+        assert counts(sizes) == [2]
+    }
+}
+
+test "an old value is shown while a new one is loaded" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<i64, i64, str>(cache.Config { max_entries: 10, ttl_ns: 10000 }, .Some(std.time.Duration { ns: 1000 }))?
+        defer (move l).release()
+        let shown: Vec<i64> = []
+        // There is none to show, and then it is new.
+        assert l.try_show(1, |_k: i64| -> Result<i64, str> { .Ok(10) }, |v: i64| { shown.push(v) })? is .Ok(a) && a.value == 10 && !a.old && a.wrong is .None
+        assert l.try_show(1, |_k: i64| -> Result<i64, str> { .Ok(11) }, |v: i64| { shown.push(v) })? is .Ok(b) && b.value == 10 && !b.old
+        assert shown == []
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000 })
+        assert l.peek(1) is .None && l.at_hand(1) is .Some(c) && c.value == 10 && c.old
+        // It fails: the old one stays, and says so.
+        assert l.try_show(1, |_k: i64| -> Result<i64, str> { .Err("down") }, |v: i64| { shown.push(v) })? is .Ok(d) && d.value == 10 && d.old && d.wrong == .Some("down")
+        assert shown == [10] && l.at_hand(1) is .Some(e) && e.old
+        // Who wants none but a new one hears of the failure.
+        assert l.try_get(1, |_k: i64| -> Result<i64, str> { .Err("down") })? == .Err("down")
+        assert l.try_show(1, |_k: i64| -> Result<i64, str> { .Ok(12) }, |v: i64| { shown.push(v) })? is .Ok(f) && f.value == 12 && !f.old
+        assert shown == [10, 10] && l.peek(1) == .Some(12)
+        // In the end it is gone.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 10001 })
+        assert l.at_hand(1) is .None && l.try_show(1, |_k: i64| -> Result<i64, str> { .Err("down") }, |v: i64| { shown.push(v) })? is .Err(why) && why == "down" && shown.len() == 2
+    }
+}
+
+test "what is said to be old is loaded again, and is there until then" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<i64, i64, str>(cache.Config { max_entries: 10, ttl_ns: 1000 })?
+        defer (move l).release()
+        l.set(1, 10)
+        l.set(2, 20)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 600 })
+        l.outdate(1)
+        l.outdate(3)
+        assert l.peek(1) is .None && l.at_hand(1) is .Some(a) && a.old && l.peek(2) == .Some(20) && l.at_hand(3) is .None
+        assert l.try_get_all([1, 2], |ks: [i64]| -> Result<Vec<(i64, i64)>, str> { .Ok([(k, k * 100) for k in ks]) })? == .Ok([.Some(100), .Some(20)])
+        l.outdate_all()
+        assert l.peek(1) is .None && l.peek(2) is .None && l.at_hand(2) is .Some(b) && b.value == 20 && b.old
+        // A load that began before that is no newer.
+        assert l.try_get(1, |_k: i64| -> Result<i64, str> { l.outdate_all(); .Ok(5) })? == .Ok(5)
+        assert l.at_hand(1) is .Some(c) && c.value == 100 && c.old
+        l.set(2, 21)
+        assert l.peek(2) == .Some(21)
+        // It is not kept longer for that.
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 401 })
+        l.outdate(1)
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 600 })
+        assert l.at_hand(1) is .None
+    }
+}
+
+test "several who see an old value share one load" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let l = new<i64, i64, str>(small())?
+        defer (move l).release()
+        l.set(1, 5)
+        l.outdate_all()
+        let calls: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
+        scope {
+            let a = fork { shown_and_got(l, calls) }
+            let b = fork { shown_and_got(l, calls) }
+            assert [shown_and_got(l, calls), std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b)] == [57, 57, 57]
+        }
+        assert calls.load(.Acquire) == 1
+    }
+}
+priv fn shown_and_got(l: Loader<i64, i64, str>, calls: std.sync.Atomic<i64>) -> i64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let shown: i64 = 0
+    let r = l.try_show(1, |_k: i64| -> Result<i64, str> { nap_load(calls, 150) }, |v: i64| { shown = v }) ?? .Err("stopped")
+    match r { .Ok(h) => shown * 10 + h.value, .Err(_) => -1 }
+}

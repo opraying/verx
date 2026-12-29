@@ -1,0 +1,773 @@
+/// HEIC and AVIF: a picture packed like one of a film, or many side by side, in a file of boxes.
+namespace decoding
+
+/// A box: where its name is, and its content.
+@derive(Copy)
+struct Box { name: u64, at: u64, end: u64 }
+
+/// `.None` if it is damaged or goes on past `end`.
+fn boxes_in(b: [u8], from: u64, end: u64) -> Option<Vec<Box>> {
+    let (out, at): (Vec<Box>, u64) = ([], from)
+    while at + 8 <= end {
+        let (size, head) = (be(b, at, 4), 8u64)
+        if size == 1 { if at + 16 > end { return .None }; size = be(b, at + 8, 8); head = 16 }
+        if size == 0 { size = end - at }
+        if size < head || size > end - at { return .None }
+        out.push(Box { name: at + 4, at: at + head, end: at + size })
+        at += size
+    }
+    .Some(out)
+}
+
+fn find_box(b: [u8], all: Vec<Box>, name: [u8]) -> Option<Box> { for x in all { if at_is(b, x.name, name) { return .Some(x) } }; .None }
+
+/// Something the file has: a picture, a part of one, or what is said about it.
+struct Item {
+    id: u64
+    /// Where its kind is.
+    kind: u64
+    /// From where, and how many bytes.
+    parts: Vec<(u64, u64)> = []
+    /// Numbers of the boxes that say something about it, from 0.
+    says: Vec<u64> = []
+}
+
+/// Pictures side by side that are one: a photo of a phone has 48.
+struct Coded {
+    wide: u64
+    high: u64
+    across: u64 = 1
+    /// Size of one, and where each is.
+    tile_wide: u64
+    tile_high: u64
+    tiles: Vec<Vec<(u64, u64)>>
+    /// How to read them.
+    setup: (u64, u64)
+    /// Which of the ways that a stream of several layers can be read.
+    point: u64 = 0
+}
+
+struct Heif {
+    kind: Kind
+    lies: u8 = 1u8
+    moves: bool = false
+    main: Coded
+    /// What is seen of it: from where, and how much.
+    left: u64 = 0
+    top: u64 = 0
+    wide: u64
+    high: u64
+    alpha: Option<Coded> = .None
+    /// The numbers of how color was made of brightness, in H.273, and whether they use all of a byte.
+    matrix: Option<(u64, bool)> = .None
+}
+
+enum Opened { Is(Heif), More, Foreign }
+
+fn is_heif(b: [u8]) -> bool {
+    if !at_is(b, 4, b"ftyp") { return false }
+    let (at, end) = (8u64, std.num.min(be(b, 0, 4), b.len()))
+    while at + 4 <= end {
+        for name in [b"heic", b"heix", b"mif1", b"avif"] { if at_is(b, at, name) { return true } }
+        at += if at == 8 { 8 } else { 4 }
+    }
+    false
+}
+
+/// All that can be numbered in a file; more than that is damage.
+const MOST_ITEMS: u64 = 4096
+
+fn open_heif(b: [u8], mut p: Profile) -> Opened {
+    // The boxes up to the one that tells it all.
+    let (at, from, end) = (0u64, 0u64, 0u64)
+    while end == 0 {
+        if at + 16 > b.len() { return .More }
+        let (size, head) = (be(b, at, 4), 8u64)
+        if size == 1 { size = be(b, at + 8, 8); head = 16 }
+        // The last one of a file may leave out how long it is.
+        if size == 0 && at_is(b, at + 4, b"meta") { size = b.len() - at }
+        if size < head + 4 || size > 1u64 << 40 { return .Foreign }
+        if at_is(b, at + 4, b"meta") {
+            if at + size > b.len() { return .More }
+            from = at + head + 4
+            end = at + size
+        }
+        at += size
+    }
+    let .Some(all) = boxes_in(b, from, end) else { return .Foreign }
+    let .Some(items) = items_of(b, all) else { return .Foreign }
+    let .Some(first) = find_box(b, all, b"pitm") else { return .Foreign }
+    if first.end < first.at + 6 { return .Foreign }
+    let main = if b[first.at] == 0 { be(b, first.at + 4, 2) } else if first.end >= first.at + 8 { be(b, first.at + 4, 4) } else { return .Foreign }
+    match heif_of(b, all, items, main, mut p) { .Some(h) => .Is(move h), .None => if has_more(b, items, main) { .More } else { .Foreign } }
+}
+
+/// The plan of a picture made of several may come after what is there of the file.
+fn has_more(b: [u8], items: Vec<Item>, id: u64) -> bool {
+    let .Some(i) = items.find({ i => i.id == id }) else { return false }
+    at_is(b, i.kind, b"grid") && i.parts.any({ part => part.0 + part.1 > b.len() })
+}
+
+fn items_of(b: [u8], all: Vec<Box>) -> Option<Vec<Item>> {
+    let out: Vec<Item> = []
+    let info = find_box(b, all, b"iinf")?
+    if info.end < info.at + 8 { return .None }
+    for x in boxes_in(b, info.at + (if b[info.at] == 0 { 6 } else { 8 }), info.end)? {
+        if !at_is(b, x.name, b"infe") || x.end < x.at + 12 || b[x.at] < 2 || (b[x.at] > 2 && x.end < x.at + 14) { continue }
+        if out.len() == MOST_ITEMS { return .None }
+        let wide = b[x.at] > 2
+        out.push(Item { id: be(b, x.at + 4, if wide { 4 } else { 2 }), kind: x.at + (if wide { 10 } else { 8 }) })
+    }
+    // Where they are.
+    let place = find_box(b, all, b"iloc")?
+    let inside = match find_box(b, all, b"idat") { .Some(d) => d.at, .None => 0 }
+    let r = Numbers { at: place.at + 4, end: place.end }
+    let version = b[place.at]
+    if version > 2 { return .None }
+    let sizes = r.take(b, 2)?
+    let (for_at, for_size, for_base, for_index) = (sizes >> 12, (sizes >> 8) & 15, (sizes >> 4) & 15, if version == 0 { 0 } else { sizes & 15 })
+    if for_at > 8 || for_size > 8 || for_base > 8 || for_index > 8 { return .None }
+    let ids: u64 = if version < 2 { 2 } else { 4 }
+    for _ in 0..r.take(b, ids)? {
+        let id = r.take(b, ids)?
+        let how = if version == 0 { 0 } else { r.take(b, 2)? & 15 }
+        r.take(b, 2)?
+        let base = r.take(b, for_base)?
+        let parts: Vec<(u64, u64)> = []
+        for _ in 0..r.take(b, 2)? {
+            r.take(b, for_index)?
+            let (at, size) = (r.take(b, for_at)?, r.take(b, for_size)?)
+            if base > FARTHEST || at > FARTHEST || size > FARTHEST { return .None }
+            parts.push((base + at + (if how == 1 { inside } else { 0 }), size))
+        }
+        // Those made of other items are not for us.
+        if how > 1 { continue }
+        for i in 0..out.len() { if out[i].id == id { out[i].parts = parts.clone() } }
+    }
+    let about = boxes_in(b, find_box(b, all, b"iprp")?.at, find_box(b, all, b"iprp")?.end)?
+    for x in about {
+        if !at_is(b, x.name, b"ipma") { continue }
+        if x.end < x.at + 8 { return .None }
+        let (r, long) = (Numbers { at: x.at + 4, end: x.end }, b[x.at + 3] & 1 == 1)
+        for _ in 0..r.take(b, 4)? {
+            let id = r.take(b, if b[x.at] == 0 { 2 } else { 4 })?
+            let says: Vec<u64> = []
+            for _ in 0..r.take(b, 1)? {
+                let n = if long { r.take(b, 2)? & 0x7FFF } else { r.take(b, 1)? & 0x7F }
+                if n > 0 { says.push(n - 1) }
+            }
+            for i in 0..out.len() { if out[i].id == id { out[i].says = says.clone() } }
+        }
+    }
+    .Some(out)
+}
+
+const FARTHEST: u64 = 1_099_511_627_776
+
+/// Numbers one after the other.
+@derive(Copy)
+struct Numbers { at: u64, end: u64 }
+fn Numbers.take(mut n: Numbers, b: [u8], size: u64) -> Option<u64> {
+    if n.at + size > n.end { return .None }
+    n.at += size
+    .Some(be(b, n.at - size, size))
+}
+
+/// The items that `from` names, for a reason that is a word of four letters.
+fn named(b: [u8], all: Vec<Box>, why: [u8], from: u64) -> Option<Vec<u64>> {
+    let .Some(refs) = find_box(b, all, b"iref") else { return .Some([]) }
+    if refs.end < refs.at + 4 { return .None }
+    let ids: u64 = if b[refs.at] == 0 { 2 } else { 4 }
+    for x in boxes_in(b, refs.at + 4, refs.end)? {
+        if !at_is(b, x.name, why) { continue }
+        let r = Numbers { at: x.at, end: x.end }
+        if r.take(b, ids)? != from { continue }
+        let out: Vec<u64> = []
+        for _ in 0..r.take(b, 2)? { out.push(r.take(b, ids)?) }
+        return .Some(out)
+    }
+    .Some([])
+}
+
+/// What is said about a picture, and then what is said about one that is only another, turned or cut: `iden`. Also which one is read then.
+fn said_of(b: [u8], all: Vec<Box>, items: Vec<Item>, id: u64) -> Option<(Vec<u64>, u64)> {
+    let (at, says): (u64, Vec<u64>) = (id, [])
+    for _ in 0..4 {
+        let i = items.find({ i => i.id == at })?
+        let more = i.says.clone()
+        more.append_move(move says)
+        says = more
+        if !at_is(b, i.kind, b"iden") { return .Some((says, at)) }
+        let from = named(b, all, b"dimg", at)?
+        if from.len() != 1 { return .None }
+        at = from[0]
+    }
+    .None
+}
+
+fn heif_of(b: [u8], all: Vec<Box>, items: Vec<Item>, id: u64, mut p: Profile) -> Option<Heif> {
+    let about = boxes_in(b, find_box(b, all, b"iprp")?.at, find_box(b, all, b"iprp")?.end)?
+    let holds = find_box(b, about, b"ipco")?
+    let props = boxes_in(b, holds.at, holds.end)?
+    let (says, id) = said_of(b, all, items, id)?
+    let main = coded_of(b, all, items, props, id)?
+    let out = Heif { kind: if at_is(b, main.setup.0 - 4, b"av1C") { .Avif } else { .Heic }, wide: main.wide, high: main.high, main: main, moves: at_is(b, 8, b"avis") }
+    let film: Option<(u64, u64)> = .None
+    // How often it is turned to the left, and then whether it is seen in a mirror, from side to side.
+    let (turns, mirror) = (0u64, false)
+    for n in says {
+        if n >= props.len() { return .None }
+        let x = props[n]
+        if at_is(b, x.name, b"colr") && x.end >= x.at + 4 {
+            if at_is(b, x.at, b"prof") || at_is(b, x.at, b"rICC") { p.icc = b[x.at + 4..x.end].to_vec() }
+            if at_is(b, x.at, b"nclx") && x.end >= x.at + 11 {
+                film = .Some((be(b, x.at + 4, 2), be(b, x.at + 6, 2)))
+                out.matrix = .Some((be(b, x.at + 8, 2), b[x.at + 10] >= 128))
+            }
+        } else if at_is(b, x.name, b"irot") && x.end > x.at { turns = (turns + (b[x.at] & 3).to_u64()) % 4 }
+        else if at_is(b, x.name, b"imir") && x.end > x.at {
+            turns = (4 - turns) % 4
+            mirror = !mirror
+            // Upside down is from side to side, and then half around.
+            if b[x.at] & 1 == 0 { turns = (turns + 2) % 4 }
+        } else if at_is(b, x.name, b"clap") {
+            // One that is cut twice, or after it was turned, is rare.
+            if turns != 0 || mirror || out.wide != out.main.wide || out.high != out.main.high { return .None }
+            let (left, wide) = cut(b, x, 0, out.main.wide)?
+            let (top, high) = cut(b, x, 8, out.main.high)?
+            out.left = left
+            out.top = top
+            out.wide = wide
+            out.high = high
+        }
+    }
+    // Here it is first turned and then seen in the mirror.
+    if mirror { turns = (4 - turns) % 4 }
+    let ways: [u8; 8] = [1, 8, 3, 6, 2, 7, 4, 5]
+    out.lies = ways[turns + (if mirror { 4 } else { 0 })]
+    if p.icc.is_empty() && film is .Some((primaries, transfer)) { p.film = numbers_of(primaries, transfer) }
+    for other in items {
+        if other.id == id || !named(b, all, b"auxl", other.id)?.contains(id) { continue }
+        if !is_alpha(b, props, other) { continue }
+        // Colors that are multiplied already are rare, and not for us.
+        if !named(b, all, b"prem", id)?.is_empty() { return .None }
+        out.alpha = .Some(coded_of(b, all, items, props, other.id)?)
+        break
+    }
+    // Or each of the pictures side by side has its own.
+    if out.alpha is .None && out.main.tiles.len() > 1 { out.alpha = tiled_alpha(b, all, items, props, id, out.main)? }
+    .Some(out)
+}
+
+fn is_alpha(b: [u8], props: Vec<Box>, i: Item) -> bool {
+    i.says.any({ n => n < props.len() && at_is(b, props[n].name, b"auxC") && (finds(b[props[n].at..props[n].end], b"auxid:1\0") || finds(b[props[n].at..props[n].end], b"auxiliary:alpha")) })
+}
+
+/// `.Some(.None)` if there is no alpha, or not for all of them.
+fn tiled_alpha(b: [u8], all: Vec<Box>, items: Vec<Item>, props: Vec<Box>, id: u64, main: Coded) -> Option<Option<Coded>> {
+    let alphas = items.filter({ i => is_alpha(b, props, i) })
+    if alphas.len() < main.tiles.len() { return .Some(.None) }
+    let out = main.clone()
+    out.tiles = []
+    for name in named(b, all, b"dimg", id)? {
+        for a in alphas { if named(b, all, b"auxl", a.id)?.contains(name) { out.tiles.push(a.parts.clone()); out.setup = setup_of(b, props, a)?; break } }
+    }
+    .Some(if out.tiles.len() == main.tiles.len() { .Some(out) } else { .None })
+}
+
+/// What is left of a side of `all`: how much, and how far its middle is from the middle. Both are fractions; `.None` if they cut a pixel in two.
+fn cut(b: [u8], x: Box, at: u64, all: u64) -> Option<(u64, u64)> {
+    if x.end < x.at + 32 { return .None }
+    let (n, d, off, by) = (be(b, x.at + at, 4), be(b, x.at + at + 4, 4), be(b, x.at + 16 + at, 4), be(b, x.at + 20 + at, 4))
+    if d == 0 || by == 0 || n % d != 0 { return .None }
+    let size = n / d
+    if size == 0 || size > all { return .None }
+    let back = off >= 0x8000_0000
+    let far = if back { 0x1_0000_0000 - off } else { off }
+    if far * 2 % by != 0 { return .None }
+    // Twice as much, so that halves are whole.
+    let (middle, move_by) = (all - size, far * 2 / by)
+    if back && move_by > middle { return .None }
+    let left = if back { middle - move_by } else { middle + move_by }
+    // Half a pixel cannot be cut off.
+    if left / 2 + size > all { return .None }
+    .Some((left / 2, size))
+}
+
+/// What counts as sRGB, or as nothing said, is `.None`: most programs write the numbers of television and mean sRGB.
+fn numbers_of(primaries: u64, transfer: u64) -> Option<(u8, u8)> {
+    let how = if transfer == 2 { 13 } else { transfer }
+    if primaries > 255 || how > 255 { return .Some((0u8, 0u8)) }
+    if (primaries == 1 || primaries == 2) && (how == 1 || how == 6 || how == 13) { return .None }
+    .Some((if primaries == 2 { 1u8 } else { primaries.to_u8() }, how.to_u8()))
+}
+
+fn coded_of(b: [u8], all: Vec<Box>, items: Vec<Item>, props: Vec<Box>, id: u64) -> Option<Coded> {
+    let one = items.find({ i => i.id == id })?
+    let (wide, high) = size_of(b, props, one)?
+    if !at_is(b, one.kind, b"grid") {
+        return .Some(Coded { wide, high, tile_wide: wide, tile_high: high, tiles: [one.parts.clone()], setup: setup_of(b, props, one)?, point: point_of(b, props, one) })
+    }
+    if one.parts.len() != 1 || one.parts[0].1 < 8 || one.parts[0].0 + one.parts[0].1 > b.len() { return .None }
+    let at = one.parts[0].0
+    let (down, across) = (b[at + 2].to_u64() + 1, b[at + 3].to_u64() + 1)
+    let names = named(b, all, b"dimg", id)?
+    if names.len() != down * across { return .None }
+    let first = items.find({ i => i.id == names[0] })?
+    let (tile_wide, tile_high) = size_of(b, props, first)?
+    let setup = setup_of(b, props, first)?
+    let av1 = at_is(b, first.kind, b"av01")
+    if tile_wide * across < wide || tile_high * down < high { return .None }
+    let tiles: Vec<Vec<(u64, u64)>> = []
+    for name in names {
+        let tile = items.find({ i => i.id == name })?
+        // All are packed the same way, or one reader could not read them. Those of AV1 say so themselves.
+        let own = setup_of(b, props, tile)?
+        if at_is(b, tile.kind, b"av01") != av1 || (!av1 && !std.bytes.eq(b[own.0..own.1], b[setup.0..setup.1])) || size_of(b, props, tile)? != (tile_wide, tile_high) { return .None }
+        tiles.push(tile.parts.clone())
+    }
+    .Some(Coded { wide, high, across, tile_wide, tile_high, tiles, setup })
+}
+
+fn size_of(b: [u8], props: Vec<Box>, i: Item) -> Option<(u64, u64)> {
+    for n in i.says { if n < props.len() && at_is(b, props[n].name, b"ispe") && props[n].end >= props[n].at + 12 {
+        let (wide, high) = (be(b, props[n].at + 4, 4), be(b, props[n].at + 8, 4))
+        return if wide == 0 || high == 0 || wide > LONGEST_SIDE || high > LONGEST_SIDE { .None } else { .Some((wide, high)) }
+    } }
+    .None
+}
+
+fn point_of(b: [u8], props: Vec<Box>, i: Item) -> u64 {
+    for n in i.says { if n < props.len() && at_is(b, props[n].name, b"a1op") && props[n].end > props[n].at { return b[props[n].at].to_u64() } }
+    0
+}
+
+const LONGEST_SIDE: u64 = 1_048_576
+
+/// Where it says how a picture is packed, if it is in a way that is read here.
+fn setup_of(b: [u8], props: Vec<Box>, i: Item) -> Option<(u64, u64)> {
+    for n in i.says {
+        if n >= props.len() { return .None }
+        let (at, end) = (props[n].at, props[n].end)
+        if at_is(b, props[n].name, b"hvcC") && at_is(b, i.kind, b"hvc1") { return if end - at >= 23 { .Some((at, end)) } else { .None } }
+        if at_is(b, props[n].name, b"av1C") && at_is(b, i.kind, b"av01") {
+            return if end - at >= 4 { .Some((at, end)) } else { .None }
+        }
+    }
+    .None
+}
+
+fn look_heif(b: [u8], mut p: Profile) -> Look {
+    match open_heif(b, mut p) {
+        .Is(h) => upright(Facts { kind: h.kind, wide: h.wide, high: h.high, lies: h.lies, moves: h.moves })
+        .More => .More
+        .Foreign => .Foreign
+    }
+}
+
+/// Brightness, and color as two numbers, which has fewer pixels: half as many for each of the steps, or none at all.
+struct Planes {
+    wide: u64
+    high: u64
+    step_x: u64 = 0
+    step_y: u64 = 0
+    y: Vec<u8> = []
+    u: Vec<u8> = []
+    v: Vec<u8> = []
+    matrix: u64 = 2
+    full: bool = false
+    /// For one with more light than a screen has: the bits of each number, and all of them instead of those above. In a byte the light
+    /// would have visible steps.
+    deep: u64 = 0
+    fine_y: Vec<u16> = []
+    fine_u: Vec<u16> = []
+    fine_v: Vec<u16> = []
+    /// Rows at the top that are not here, an even number: `y`, `u` and `v` may be only a part of the picture.
+    gone: u64 = 0
+}
+
+fn Planes.side(p: Planes, wide: u64, plane: u64, down: bool) -> u64 { let s = if plane == 0 { 0 } else if down { p.step_y } else { p.step_x }; (wide + (1u64 << s) - 1) >> s }
+
+/// Puts one of the pictures side by side where it belongs. `from` is its brightness and then its color, a row after the other.
+fn Planes.put(mut p: Planes, from: [u8], wide: u64, high: u64, bits: [u64; 3], left: u64, top: u64) -> bool {
+    let at: u64 = 0
+    let two = bits[0] > 8 || bits[1] > 8
+    for c in 0u64..(if p.plain() { 1u64 } else { 3 }) {
+        let (w, h) = (p.side(wide, c, false), p.side(high, c, true))
+        let (all_wide, all_high) = (p.side(p.wide, c, false), p.side(p.high, c, true))
+        let (x, y) = (if c == 0 { left } else { left >> p.step_x }, if c == 0 { top } else { top >> p.step_y })
+        let row = w * (if two { 2 } else { 1 })
+        if at + row * h > from.len() || x > all_wide { return false }
+        let n = std.num.min(w, all_wide - x)
+        for line in 0..h {
+            if y + line >= all_high { break }
+            let to = (y + line) * all_wide + x
+            let source = from[at + line * row..at + line * row + row]
+            if p.deep > 0 { if c == 0 { put_deep(mut p.fine_y.slice_mut(to, to + n), source, two) } else if c == 1 { put_deep(mut p.fine_u.slice_mut(to, to + n), source, two) } else { put_deep(mut p.fine_v.slice_mut(to, to + n), source, two) }; continue }
+            if c == 0 { put_row(mut p.y.slice_mut(to, to + n), source, two, bits[0]) }
+            else if c == 1 { put_row(mut p.u.slice_mut(to, to + n), source, two, bits[1]) }
+            else { put_row(mut p.v.slice_mut(to, to + n), source, two, bits[1]) }
+        }
+        at += row * h
+    }
+    true
+}
+
+fn Planes.plain(p: Planes) -> bool { p.u.is_empty() && p.fine_u.is_empty() }
+
+@overflow(wrap)
+fn put_deep(mut to: [u16], from: [u8], two: bool) { for i in 0..to.len() { to[i] = if two { from[2 * i].to_u16() | (from[2 * i + 1].to_u16() << 8) } else { from[i].to_u16() } } }
+
+@overflow(wrap)
+fn put_row(mut to: [u8], from: [u8], two: bool, bits: u64) {
+    if !two { let _ = std.slice.copy_from(mut to, from[0..to.len()]); return }
+    let most = (1u32 << bits.to_u32()) - 1
+    for i in 0..to.len() { to[i] = std.num.min(((from[2 * i].to_u32() | (from[2 * i + 1].to_u32() << 8)) * 255 + most / 2) / most, 255).to_u8() }
+}
+
+/// The same with one that comes from the reader of HEVC.
+fn Planes.place(mut p: Planes, d: transfuse.media.Decoded, left: u64, top: u64) {
+    for c in 0u64..(if p.plain() { 1u64 } else { 3 }) {
+        let (all_wide, all_high) = (p.side(p.wide, c, false), p.side(p.high, c, true))
+        let (x, y) = (if c == 0 { left } else { left >> p.step_x }, if c == 0 { top } else { top >> p.step_y })
+        if x >= all_wide || y >= all_high { continue }
+        let (w, h) = (std.num.min(p.side(d.crop.width, c, false), all_wide - x), std.num.min(p.side(d.crop.height, c, true), all_high - y))
+        let at = y * all_wide + x
+        if p.deep > 0 { if c == 0 { d.copy_samples(c, mut p.fine_y.slice_mut(at, p.fine_y.len()), all_wide, w, h) } else if c == 1 { d.copy_samples(c, mut p.fine_u.slice_mut(at, p.fine_u.len()), all_wide, w, h) } else { d.copy_samples(c, mut p.fine_v.slice_mut(at, p.fine_v.len()), all_wide, w, h) } }
+        else if c == 0 { d.copy_bytes(c, mut p.y.slice_mut(at, p.y.len()), all_wide, w, h) }
+        else if c == 1 { d.copy_bytes(c, mut p.u.slice_mut(at, p.u.len()), all_wide, w, h) }
+        else { d.copy_bytes(c, mut p.v.slice_mut(at, p.v.len()), all_wide, w, h) }
+    }
+}
+
+/// With `bright` all bits are kept, if there are more than eight.
+fn Coded.planes(c: Coded, b: [u8], kind: Kind, bright: bool) -> Option<Planes> needs { std.tasks.Tasks } { if kind == .Avif { c.av1_planes(b, bright) } else { c.hevc_planes(b, bright) } }
+
+fn Coded.empty(c: Coded, step_x: u64, step_y: u64, plain: bool, deep: u64) -> Planes {
+    let p = Planes { wide: c.wide, high: c.high, step_x, step_y, deep }
+    let n = p.side(c.wide, 1, false) * p.side(c.high, 1, true)
+    if deep > 0 {
+        p.fine_y = std.Vec.filled<u16>(c.wide * c.high, 0u16)
+        if !plain { p.fine_u = std.Vec.filled<u16>(n, 0u16); p.fine_v = std.Vec.filled<u16>(n, 0u16) }
+        return p
+    }
+    p.y = std.Vec.zeroed_u8(c.wide * c.high)
+    if !plain {
+        p.u = std.Vec.zeroed_u8(n)
+        p.v = std.Vec.zeroed_u8(n)
+    }
+    p
+}
+
+fn Coded.av1_planes(c: Coded, b: [u8], bright: bool) -> Option<Planes> needs { std.tasks.Tasks } {
+    // The box says how much color there is too, but not in all files right.
+    let out = Planes { wide: 0, high: 0 }
+    let (half_wide, half_high) = (true, true)
+    let d = av1dec.Decoder.at(c.point)
+    let raw: Vec<u8> = []
+    for i in 0..c.tiles.len() {
+        let whole: Vec<u8> = []
+        for (at, size) in c.tiles[i] { if at + size > b.len() { return .None }; whole.push_bytes(b[at..at + size]) }
+        if (try { d.unit(whole, 0)? }) is .Err(_) { return .None }
+        // Of several layers the last one is the best.
+        let p = d.take()?
+        while d.take() is .Some(better) { p = better }
+        if i == 0 {
+            half_wide = p.half_wide
+            half_high = p.half_high
+            out = c.empty(if half_wide { 1 } else { 0 }, if half_high { 1 } else { 0 }, p.plain, if bright && p.bits > 8 { p.bits } else { 0 })
+        }
+        if p.width < c.tile_wide || p.height < c.tile_high || p.half_wide != half_wide || p.half_high != half_high { return .None }
+        raw.clear()
+        if p.bytes() is .None { p.write(mut raw) }
+        if !out.put(p.bytes() ?? raw, p.width, p.height, [p.bits, p.bits, p.bits], i % c.across * c.tile_wide, i / c.across * c.tile_high) { return .None }
+        out.matrix = p.matrix
+        out.full = p.full_range
+        d.reuse(p)
+    }
+    .Some(out)
+}
+
+/// What holds for all of the pictures side by side, as the beginning of a film, and what it says about their colors.
+fn Coded.start(c: Coded, b: [u8]) -> Option<(Vec<u8>, transfuse.media.Signal)> {
+    let (from, end) = c.setup
+    let (film, signal): (Vec<u8>, Option<transfuse.media.Signal>) = ([], .None)
+    let r = Numbers { at: from + 23, end }
+    for _ in 0..b[from + 22] {
+        r.take(b, 1)?
+        for _ in 0..r.take(b, 2)? {
+            let size = r.take(b, 2)?
+            if size < 3 || r.at + size > end { return .None }
+            let unit = b[r.at..r.at + size]
+            r.at += size
+            film.push_bytes([0u8, 0, 0, 1])
+            film.push_bytes(unit)
+            if unit[0] >> 1 & 63 == 33 {
+                let .Ok(s) = try { transfuse.hevc.parse_sps(transfuse.bits.unescape(unit[2..unit.len()]).bytes)? } else { return .None }
+                // As large as it says, and not larger.
+                if s.width * s.height > (c.tile_wide + 64) * (c.tile_high + 64) { return .None }
+                signal = .Some(s.signal)
+            }
+        }
+    }
+    .Some((film, signal?))
+}
+
+fn Coded.hevc_planes(c: Coded, b: [u8], bright: bool) -> Option<Planes> needs { std.tasks.Tasks } {
+    let from = c.setup.0
+    // The pictures follow as one film.
+    let (film, said) = c.start(b)?
+    let before = (b[from + 21] & 3).to_u64() + 1
+    for parts in c.tiles {
+        let whole: Vec<u8> = []
+        for (at, size) in parts { if at + size > b.len() { return .None }; whole.push_bytes(b[at..at + size]) }
+        let at: u64 = 0
+        while at + before < whole.len() {
+            let size = be(whole, at, before)
+            at += before
+            if size == 0 || size > whole.len() - at { return .None }
+            film.push_bytes([0u8, 0, 0, 1])
+            film.push_bytes(whole[at..at + size])
+            at += size
+        }
+    }
+    let chroma = b[from + 16] & 3
+    let out = c.empty(if chroma == 3 { 0 } else { 1 }, if chroma == 1 { 1 } else { 0 }, chroma == 0, if bright && b[from + 17] & 7 > 0 { 8 + (b[from + 17] & 7).to_u64() } else { 0 })
+    let (n, good) = (0u64, true)
+    let r = try transfuse.hevc.decode<std.tasks.NoError>(film) { p =>
+        // What the pictures say themselves may be something else.
+        let same = p.canvas.layout.format.chroma == (match chroma { 0 => transfuse.media.Chroma.Mono, 1 => .C420, 2 => .C422, _ => .C444 })
+        if same && (out.deep == 0 || p.canvas.layout.format.bits(0) == out.deep) && n < c.tiles.len() && p.crop.width >= c.tile_wide && p.crop.height >= c.tile_high { out.place(p, n % c.across * c.tile_wide, n / c.across * c.tile_high) } else { good = false }
+        n += 1
+    }
+    if r is .Err(_) || !good || n != c.tiles.len() { return .None }
+    out.matrix = said.matrix.to_u64()
+    out.full = said.full_range ?? false
+    .Some(out)
+}
+
+/// The pixels, `by` times smaller each way, and whether they have the colors of `screen` already.
+fn read_heif(b: [u8], by: u64, screen: icc.Space) -> Option<(image.Image, bool)> needs { std.tasks.Tasks } {
+    let p = Profile {}
+    let .Is(h) = open_heif(b, mut p) else { return .None }
+    let film = if p.film is .None && !p.icc.is_empty() { icc.film_of(p.icc) } else { p.film }
+    let bright: Option<icc.Bright> = if film is .Some((primaries, transfer)) { icc.Bright.of(primaries, transfer, screen) } else { .None }
+    let main = h.main.planes(b, h.kind, bright is .Some(_))?
+    if h.matrix is .Some((matrix, full)) { main.matrix = matrix; main.full = full }
+    let alpha: Option<Planes> = .None
+    if h.alpha is .Some(a) {
+        if a.wide != main.wide || a.high != main.high { return .None }
+        alpha = .Some(a.planes(b, h.kind, false)?)
+    }
+    let way = Way.of(h, main, alpha is .Some(_), by)
+    let dots: Vec<u8> = std.Vec.zeroed_u8(way.out_wide * way.out_high * 4)
+    // As many rows to each thread at a time.
+    let band = std.num.max(64 / way.less, 1)
+    std.tasks.par_for_chunks_mut(mut dots, band * way.out_wide * 4, |i, mut c| { way.rows(main, bright, alpha, i * band, mut c) })
+    .Some((image.Image { w: way.out_wide.to_u32(), h: way.out_high.to_u32(), pixels: dots }, main.deep > 0))
+}
+
+/// How the rows of a picture become pixels: `less` times smaller each way, after `half` has made one of two.
+struct Way { mix: Mix, half: bool, left: u64, top: u64, wide: u64, high: u64, less: u64, out_wide: u64, out_high: u64 }
+
+fn Way.of(h: Heif, main: Planes, alpha: bool, by: u64) -> Way {
+    let mix = Mix.of(main)
+    // With color in half as many pixels each way, half the size needs nothing made up in between.
+    let half = by > 1 && main.deep == 0 && !alpha && !mix.plain && !mix.same && main.step_x == 1 && main.step_y == 1 && h.left % 2 == 0 && h.top % 2 == 0
+    let (wide, high, less) = if half { (up(h.wide, 2), up(h.high, 2), by / 2) } else { (h.wide, h.high, by) }
+    Way { mix, half, left: h.left, top: h.top, wide, high, less, out_wide: up(h.wide, by), out_high: up(h.high, by) }
+}
+
+/// Which rows of `main` it takes to make the rows `from` to `to`, with those next to them.
+fn Way.needs_rows(w: Way, main: Planes, from: u64, to: u64) -> (u64, u64) {
+    let two: u64 = if w.half { 2 } else { 1 }
+    let first = w.top + from * w.less * two
+    let end = w.top + std.num.min(to * w.less, w.high) * two
+    ((if first < 2 { 0 } else { first - 2 }) / 2 * 2, std.num.min((end + 3) / 2 * 2, main.high))
+}
+
+/// As many rows as `to` has room for, from `first` on.
+fn Way.rows(w: Way, main: Planes, bright: Option<icc.Bright>, alpha: Option<Planes>, first: u64, mut to: [u8]) {
+    let (half, less, wide) = (w.half, w.less, w.wide)
+    let all = if half { up(main.wide, 2) } else { main.wide }
+    let (lines, row) = (Lines.of(all), std.Vec.zeroed_u8((all + 16) * 4))
+    let (from, end) = (first * less, std.num.min((first + to.len() / (w.out_wide * 4)) * less, w.high))
+    let small = Shrink.of(wide, end - from, less)
+    for y in from..end {
+        if main.deep > 0 { if bright is .Some(shown) { w.mix.deep_row(main, shown, w.top + y, mut row) } }
+        else if half { w.mix.half_row(main, w.top / 2 + y, mut lines, mut row) } else { w.mix.row(main, w.top + y, mut lines, mut row) }
+        if alpha is .Some(a) { set_alpha(mut row, a.y[(w.top + y) * a.wide..(w.top + y + 1) * a.wide], a.full) }
+        let left = if half { w.left / 2 } else { w.left }
+        if less == 1 { let _ = std.slice.copy_from(mut to[(y - from) * wide * 4..(y - from + 1) * wide * 4], row[left * 4..(left + wide) * 4]) }
+        else { small.take(row[left * 4..row.len()]) }
+    }
+    if less > 1 { let _ = std.slice.copy_from(mut to, small.dots) }
+}
+
+@overflow(wrap)
+fn set_alpha(mut row: [u8], a: [u8], full: bool) {
+    for x in 0..a.len() { row[x * 4 + 3] = if full { a[x] } else { std.num.clamp((a[x].to_i32() * 255 - 16 * 255 + 109) / 219, 0, 255).to_u8() } }
+}
+
+/// How much of each number is in each color, times 65536.
+@derive(Copy)
+struct Mix { plain: bool, same: bool, least: i32, y: i32, red_v: i32, green_u: i32, green_v: i32, blue_u: i32 }
+
+fn Mix.of(p: Planes) -> Mix {
+    let (kr, kb): (f64, f64) = match p.matrix { 1 => (0.2126, 0.0722), 9 | 10 => (0.2627, 0.0593), 4 => (0.30, 0.11), 7 => (0.212, 0.087), _ => (0.299, 0.114) }
+    let (y, c): (f64, f64) = if p.full { (1.0, 1.0) } else { (255.0 / 219.0, 255.0 / 224.0) }
+    let kg = 1.0 - kr - kb
+    let whole: fn(f64) -> i32 = { v => (v * 65536.0).round().to_i32() }
+    Mix {
+        plain: p.plain(), same: p.matrix == 0, least: if p.full { 0 } else { 16 }, y: whole(y),
+        red_v: whole(2.0 * (1.0 - kr) * c), green_u: whole(2.0 * (1.0 - kb) * kb / kg * c), green_v: whole(2.0 * (1.0 - kr) * kr / kg * c), blue_u: whole(2.0 * (1.0 - kb) * c),
+    }
+}
+
+/// Room for one row: brightness, both colors, and what is between two rows. Longer than the row, so that all of it is made sixteen at a time.
+struct Lines { y: Vec<i16>, u: Vec<i16>, v: Vec<i16>, sums: Vec<i16>, padded: Vec<u8> }
+fn Lines.of(wide: u64) -> Lines {
+    let n = (wide + 15) / 16 * 16 + 32
+    Lines { y: Vec.filled<i16>(n, 0), u: Vec.filled<i16>(n, 128), v: Vec.filled<i16>(n, 128), sums: Vec.filled<i16>(n, 0), padded: Vec.filled<u8>(n, 0) }
+}
+
+@overflow(wrap)
+fn widened(from: [u8], mut to: [i16]) {
+    let (n, x) = (from.len(), 0u64)
+    while x + 16 <= n { std.simd.i16x16.store_slice(std.simd.i16x16.widen_u8(std.simd.u8x16.load(from, x)), mut to, x); x += 16 }
+    while x < n { to[x] = from[x].to_i16(); x += 1 }
+}
+
+/// Color between two of its pixels is made of both, three parts of the nearer one: here between two rows and then in the row.
+@overflow(wrap)
+fn between(a: [u8], b: [u8], mut sums: Vec<i16>, mut to: Vec<i16>) {
+    let (n, x, three) = (a.len(), 0u64, std.simd.i16x16.splat(3))
+    while x + 16 <= n {
+        let sum = std.simd.i16x16.widen_u8(std.simd.u8x16.load(a, x)) * three + std.simd.i16x16.widen_u8(std.simd.u8x16.load(b, x))
+        std.simd.i16x16.store_slice(sum, mut sums, x + 1)
+        x += 16
+    }
+    while x < n { sums[x + 1] = a[x].to_i16() * 3 + b[x].to_i16(); x += 1 }
+    sums[0] = sums[1]
+    sums[n + 1] = sums[n]
+    let (thrice, eight, seven, four) = (std.simd.i16x8.splat(3), std.simd.i16x8.splat(8), std.simd.i16x8.splat(7), std.simd.i16x8.splat(4))
+    x = 0
+    while x < n {
+        let here = std.simd.i16x8.load_slice(sums, x + 1) * thrice
+        let l = ((here + std.simd.i16x8.load_slice(sums, x) + eight) >> four).to_array()
+        let r = ((here + std.simd.i16x8.load_slice(sums, x + 2) + seven) >> four).to_array()
+        std.simd.i16x16.store_slice(std.simd.i16x16.from_array([l[0], r[0], l[1], r[1], l[2], r[2], l[3], r[3], l[4], r[4], l[5], r[5], l[6], r[6], l[7], r[7]]), mut to, 2 * x)
+        x += 8
+    }
+}
+
+/// One row, whole.
+@overflow(wrap)
+fn Mix.row(m: Mix, p: Planes, y: u64, mut l: Lines, mut to: [u8]) {
+    let bright = p.y[(y - p.gone) * p.wide..(y - p.gone + 1) * p.wide]
+    widened(bright, mut l.y)
+    if !m.plain {
+        let (w, h) = (p.side(p.wide, 1, false), p.side(p.high, 1, true))
+        let here = y >> p.step_y
+        let other = if p.step_y == 0 { here } else if y & 1 == 0 { if here == 0 { 0 } else { here - 1 } } else { std.num.min(here + 1, h - 1) }
+        here -= p.gone >> p.step_y
+        other -= p.gone >> p.step_y
+        if p.step_x == 0 {
+            widened(p.u[here * w..(here + 1) * w], mut l.u)
+            widened(p.v[here * w..(here + 1) * w], mut l.v)
+        } else {
+            between(p.u[here * w..(here + 1) * w], p.u[other * w..(other + 1) * w], mut l.sums, mut l.u)
+            between(p.v[here * w..(here + 1) * w], p.v[other * w..(other + 1) * w], mut l.sums, mut l.v)
+        }
+    }
+    if m.same {
+        for x in 0..p.wide { to[x * 4] = l.v[x].to_u8(); to[x * 4 + 1] = bright[x]; to[x * 4 + 2] = l.u[x].to_u8(); to[x * 4 + 3] = 255 }
+        return
+    }
+    m.mixed(l, p.wide, mut to)
+}
+
+/// Color at `x` of a row, between the two nearest of its pixels, and those of another row.
+@inline
+@overflow(wrap)
+fn near_color(v: Vec<u16>, here: u64, other: u64, x: u64, last: u64, step: u64) -> f32 {
+    if step == 0 { return ((v[here + x].to_u32() * 3 + v[other + x].to_u32()).to_f32()) * 0.25 }
+    let at = x >> 1
+    let next = if x & 1 == 0 { if at == 0 { 0 } else { at - 1 } } else { std.num.min(at + 1, last) }
+    (((v[here + at].to_u32() * 3 + v[other + at].to_u32()) * 3 + v[here + next].to_u32() * 3 + v[other + next].to_u32()).to_f32()) * 0.0625
+}
+
+/// One row with more light than a screen has.
+fn Mix.deep_row(m: Mix, p: Planes, shown: icc.Bright, y: u64, mut to: [u8]) {
+    let (top, one) = (((1u64 << p.deep) - 1).to_f32(), (1u64 << (p.deep - 8)).to_f32())
+    // For full numbers the brightest is `top`, for others 235 of 255.
+    let (least, by_y, by_c) = if p.full { (0.0f32, 4095.0f32 / top, 4095.0f32 / top) } else { (16.0f32 * one, 4095.0f32 / (219.0f32 * one), 4095.0f32 / (224.0f32 * one)) }
+    let (w, h, middle) = (p.side(p.wide, 1, false), p.side(p.high, 1, true), 128.0f32 * one)
+    let here = y >> p.step_y
+    let other = if p.step_y == 0 { here } else if y & 1 == 0 { if here == 0 { 0 } else { here - 1 } } else { std.num.min(here + 1, h - 1) }
+    // What `Mix.of` made of the matrix, without the range.
+    let c: f32 = if p.full { 1.0 / 65536.0 } else { 224.0 / 255.0 / 65536.0 }
+    let (red_v, green_u, green_v, blue_u) = (m.red_v.to_f32() * c, m.green_u.to_f32() * c, m.green_v.to_f32() * c, m.blue_u.to_f32() * c)
+    let whole: fn(f32) -> u64 = { v => std.num.clamp(v + 0.5f32, 0.0f32, 4095.0f32).to_u64() }
+    for x in 0..p.wide {
+        let l = (p.fine_y[y * p.wide + x].to_f32() - least) * by_y
+        let (r, g, b) = if m.plain { (l, l, l) } else {
+            let (u, v) = (near_color(p.fine_u, here * w, other * w, x, w - 1, p.step_x), near_color(p.fine_v, here * w, other * w, x, w - 1, p.step_x))
+            if m.same { ((v - least) * by_y, l, (u - least) * by_y) } else {
+                let (cb, cr) = ((u - middle) * by_c, (v - middle) * by_c)
+                (l + cr * red_v, l - cb * green_u - cr * green_v, l + cb * blue_u)
+            }
+        }
+        let (red, green, blue) = shown.shown(whole(r), whole(g), whole(b))
+        to[x * 4] = red
+        to[x * 4 + 1] = green
+        to[x * 4 + 2] = blue
+        to[x * 4 + 3] = 255
+    }
+}
+
+/// One row of half as many pixels, and of half as many rows.
+@overflow(wrap)
+fn Mix.half_row(m: Mix, p: Planes, y: u64, mut l: Lines, mut to: [u8]) {
+    let w = p.side(p.wide, 1, false)
+    let above = 2 * y - p.gone
+    let a = p.y[above * p.wide..(above + 1) * p.wide]
+    let low = std.num.min(2 * y + 1, p.high - 1) - p.gone
+    let b = p.y[low * p.wide..(low + 1) * p.wide]
+    let (x, two, one, low_byte, eight) = (0u64, std.simd.i16x8.splat(2), std.simd.i16x8.splat(1), std.simd.i16x8.splat(255), std.simd.i16x8.splat(8))
+    while 2 * x + 16 <= p.wide {
+        // Both bytes of each number, added up.
+        let (u, v) = (std.simd.i16x8.load(a, 2 * x), std.simd.i16x8.load(b, 2 * x))
+        let sum = (u & low_byte) + ((u >> eight) & low_byte) + (v & low_byte) + ((v >> eight) & low_byte)
+        std.simd.i16x8.store_slice((sum + two) >> two, mut l.y, x)
+        x += 8
+    }
+    while x < w {
+        let next = std.num.min(2 * x + 1, p.wide - 1)
+        l.y[x] = (a[2 * x].to_i16() + a[next].to_i16() + b[2 * x].to_i16() + b[next].to_i16() + 2) >> 2
+        x += 1
+    }
+    let here = y - p.gone / 2
+    widened(p.u[here * w..(here + 1) * w], mut l.u)
+    widened(p.v[here * w..(here + 1) * w], mut l.v)
+    m.mixed(l, w, mut to)
+}
+
+/// `to` has room for some more pixels than `wide`.
+@overflow(wrap)
+fn Mix.mixed(m: Mix, l: Lines, wide: u64, mut to: [u8]) {
+    let s: fn(i32) -> simd<i32, 8> = { v => std.simd.i32x8.splat(v) }
+    let (none, most, down, middle, clear) = (s(0), s(255), s(16), s(128), s(-16777216))
+    let (by_y, red_v, green_u, green_v, blue_u, base) = (s(m.y), s(m.red_v), s(m.green_u), s(m.green_v), s(m.blue_u), s(32768 - m.least * m.y))
+    let x = 0u64
+    while x < wide {
+        let y = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(l.y, x)) * by_y + base
+        let u = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(l.u, x)) - middle
+        let v = std.simd.i32x8.widen_i16(std.simd.i16x8.load_slice(l.v, x)) - middle
+        let r = std.simd.i32x8.min(std.simd.i32x8.max((y + v * red_v) >> down, none), most)
+        let g = std.simd.i32x8.min(std.simd.i32x8.max((y - u * green_u - v * green_v) >> down, none), most)
+        let b = std.simd.i32x8.min(std.simd.i32x8.max((y + u * blue_u) >> down, none), most)
+        std.simd.i32x8.store(r | (g << s(8)) | (b << down) | clear, mut to, x * 4)
+        x += 8
+    }
+}

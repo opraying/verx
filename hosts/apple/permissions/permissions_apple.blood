@@ -1,0 +1,168 @@
+/// What the user lets the app do, as Apple's systems count it.
+///
+/// The app has to say what for, in its Info.plist: `NSCameraUsageDescription`, `NSMicrophoneUsageDescription`,
+/// `NSSpeechRecognitionUsageDescription`, `NSPhotoLibraryUsageDescription`, and `NSLocationWhenInUseUsageDescription` or, on a Mac,
+/// `NSLocationUsageDescription`. The system shows that to the user, and ends an app that asks without; here `ask` is false then.
+namespace permissions_apple
+
+pub bundle Parts = { avfoundation.AVFoundation, corelocation.CoreLocation, photos.Photos, speech.Speech, usernotifications.UserNotifications, objc.Subclasses, objc.Runtime, objc.NotTvOs, bell.Ringing }
+
+/// Who asks where the device is. It has to be there until the user has answered.
+struct Guide { manager: objc.Owned<corelocation.ClLocationManager>, ear: objc.Owned<foundation.NsObject> }
+
+pub struct Desk {
+    priv guides: Vec<Guide> = []
+    /// Of the notifications the system tells only later: what it said last, and the question that is on its way.
+    priv notices: Option<i64> = .None
+    priv looks: Vec<objc.Reply> = []
+}
+
+/// It begins to ask about the notifications, so that the answer is there when the app wants it.
+pub fn Desk.new() -> Desk needs { Parts } { let d = Desk {}; let _ = d.look(); d }
+
+/// For a layer to keep.
+pub fn kept() -> std.sync.Mutex<Desk> needs { Parts } { std.sync.Mutex.new(Desk.new()) }
+
+pub fn Desk.close(move d: Desk) needs { Parts } {
+    let Desk { guides, looks, .. } = d
+    std.Vec.drain_with(move looks) { move r => r.end() }
+    std.Vec.drain_with(move guides) { move g =>
+        let Guide { manager, ear } = g
+        manager.get().set_delegate(.None)
+        manager.release()
+        ear.release()
+    }
+}
+
+/// `.None` for what is another thing on each system.
+pub fn Desk.standing(mut d: Desk, what: permissions.Permission) -> Option<permissions.Standing> needs { Parts } {
+    match what {
+        .Camera | .Microphone => {
+            let kind = move media_of(what) ?? return .Some(.Missing)
+            let raw = avfoundation.AvCaptureDevice.authorization_status_for_media_type(kind.get()).to_raw()
+            kind.release()
+            .Some(standing_of(raw))
+        }
+        // Here the numbers are in another order.
+        .Speech => .Some(match speech.SfSpeechRecognizer.authorization_status() { .Authorized => .Given, .Denied => .Refused, .Restricted => .Barred, _ => .Open })
+        .Location => {
+            let m = corelocation.ClLocationManager.new()
+            let (raw, roughly) = (m.get().authorization_status().to_raw(), m.get().accuracy_authorization() == .ReducedAccuracy)
+            m.release()
+            .Some(place_of(raw, roughly))
+        }
+        .Photos => .Some(standing_of(photos.PhPhotoLibrary.authorization_status_for_access_level(.ReadWrite).to_raw()))
+        .Notices => .Some(if d.look() is .Some(raw) { notices_of(raw) } else if is_app() { .Open } else { .Barred })
+        .Screen | .Control => .None
+    }
+}
+
+/// As the camera and the photos count them.
+fn standing_of(raw: i64) -> permissions.Standing { match raw { 1 => .Barred, 2 => .Refused, 3 => .Given, 4 => .Partly, _ => .Open } }
+
+/// 3 is always, and 4 only while the app is used, which is all it asks for.
+fn place_of(raw: i32, roughly: bool) -> permissions.Standing { match raw { 1i32 => .Barred, 2i32 => .Refused, 3i32 | 4i32 => if roughly { .Partly } else { .Given }, _ => .Open } }
+
+/// 3 is only quietly, into the list. 4 is for a while, for an app that was not installed.
+fn notices_of(raw: i64) -> permissions.Standing { match raw { 1 => .Refused, 2 | 4 => .Given, 3 => .Partly, _ => .Open } }
+
+/// What is known, while the system is asked again; `CHANGED` rings if it says something else.
+fn Desk.look(mut d: Desk) -> Option<i64> needs { Parts } {
+    // The system ends a program that is no app when it asks for the center.
+    if !is_app() { return .None }
+    let waits: Vec<objc.Reply> = []
+    std.Vec.drain_with(std.mem.take(mut d.looks)) { move r =>
+        let there = try { r.wait(std.time.millis(0))?; true } catch { objc.NoAnswer { .. } => false }
+        if there { d.notices = .Some(r.i64_at(0)); r.end() } else { waits.push(r) }
+    }
+    if waits.is_empty() {
+        let known = d.notices ?? -1
+        let reply = objc.Reply.new()
+        let to = reply.to()
+        let center = usernotifications.UnUserNotificationCenter.current_notification_center()
+        center.get().get_notification_settings(usernotifications.Blocks.of_object { s =>
+            let raw = s.to<usernotifications.UnNotificationSettings>().authorization_status().to_raw()
+            to.put_i64(0, raw)
+            to.finish()
+            if raw != known { bell.Bell.named(permissions.CHANGED).ring() }
+        })
+        center.release()
+        waits.push(reply)
+    }
+    for r in move waits { d.looks.push(r) }
+    d.notices
+}
+
+fn media_of(what: permissions.Permission) -> Option<objc.Owned<foundation.NsString>> needs { objc.Objects } { if what == .Camera { avfoundation.av_media_type_video() } else { avfoundation.av_media_type_audio() } }
+
+pub fn is_app() -> bool needs { foundation.Foundation } {
+    let main = foundation.NsBundle.main_bundle()
+    let there = objc.release_some(main.get().bundle_identifier())
+    main.release()
+    there
+}
+
+/// Whether the app says what for.
+fn says_why(what: permissions.Permission) -> bool needs { foundation.Foundation } {
+    let keys: Vec<str> = match what {
+        .Camera => ["NSCameraUsageDescription"]
+        .Microphone => ["NSMicrophoneUsageDescription"]
+        .Speech => ["NSSpeechRecognitionUsageDescription"]
+        .Location => ["NSLocationWhenInUseUsageDescription", "NSLocationUsageDescription"]
+        .Photos => ["NSPhotoLibraryUsageDescription"]
+        .Notices => return is_app()
+        .Screen | .Control => return false
+    }
+    let main = foundation.NsBundle.main_bundle()
+    defer main.release()
+    keys.any { k =>
+        let name = foundation.NsString.from_str(k)
+        defer name.release()
+        objc.release_some(main.get().object_for_info_dictionary_key(name.get()))
+    }
+}
+
+pub fn Desk.ask(mut d: Desk, what: permissions.Permission) -> bool needs { Parts } {
+    if d.standing(what) != .Some(.Open) || !says_why(what) { return false }
+    match what {
+        .Camera | .Microphone => {
+            let kind = move media_of(what) ?? return false
+            avfoundation.AvCaptureDevice.request_access_for_media_type(kind.get(), avfoundation.Blocks.of_bool { _ => rings() })
+            kind.release()
+            true
+        }
+        .Speech => { speech.SfSpeechRecognizer.request_authorization(speech.Blocks.of_i64 { _ => rings() }); true }
+        .Photos => { photos.PhPhotoLibrary.request_authorization_for_access_level(.ReadWrite, photos.Blocks.of_i64 { _ => rings() }); true }
+        .Location => d.ask_where()
+        .Notices => {
+            let center = usernotifications.UnUserNotificationCenter.current_notification_center()
+            let wanted = std.Flags.of(usernotifications.UnAuthorizationOptions.Alert).with(.Sound).with(.Badge)
+            // They are looked at again when it rings, and that rings once more when the answer is there.
+            center.get().request_authorization_with_options(wanted, usernotifications.Blocks.of_bool_optional { _, _ => rings() })
+            center.release()
+            true
+        }
+        .Screen | .Control => false
+    }
+}
+
+fn rings() needs { bell.Ringing } { bell.Bell.named(permissions.CHANGED).ring() }
+
+fn Desk.ask_where(mut d: Desk) -> bool needs { Parts } {
+    if d.guides.is_empty() {
+        let ear = try { ear()? } catch { objc.SubclassError { .. } => return false }
+        let manager = corelocation.ClLocationManager.new()
+        manager.get().set_delegate(.Some(ear.get()))
+        d.guides.push(Guide { manager, ear })
+    }
+    d.guides[0].manager.get().request_when_in_use_authorization()
+    true
+}
+
+fn ear() -> objc.Owned<foundation.NsObject> needs { Parts } fails { objc.SubclassError } {
+    if objc.Runtime.get_class(c"BloodPermissionsEar") is .Some(there) { return objc.adopted<foundation.NsObject>(foundation.SysO.ns_object_new(objc.Objects.alloc(there))) }
+    let c = objc.Subclass.new("BloodPermissionsEar", foundation.SysO.ns_object_class())
+    // It also comes when the manager was made, before anybody has answered.
+    corelocation.ClLocationManagerDelegate.on_location_manager_did_change_authorization(mut c, corelocation.Bodies.of_object { _, m => if m.to<corelocation.ClLocationManager>().authorization_status() != .NotDetermined { rings() } })
+    c.finish()?.make<foundation.NsObject>()
+}

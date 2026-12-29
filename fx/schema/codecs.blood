@@ -1,0 +1,265 @@
+/// The same schema over another form of the data. Rules stay where they are, so the values are the same:
+///
+///     let tree = Doc.struct([.key("a", .number())]).to_codec_string_tree()   // {"a":"1"}
+///
+/// For a Blood type the form lies below its usual one:
+///
+///     let tree = of<Query>().to_encoded().to_codec_string_tree()
+///     let q = decode_through<Query>(tree, data)?
+namespace fx.schema
+
+/// Reads what `codec` makes of the data as a `T`.
+pub fn decode_through<T: Schema>(codec: Doc, v: std.json.Value, options: Options = Options {}) -> T fails { SchemaError } { decode<T>(codec.decode(v, options)?, options)? }
+pub fn encode_through<T: Schema>(codec: Doc, x: T, options: Options = Options {}) -> std.json.Value fails { SchemaError } { codec.encode(encode<T>(x, options)?, options)? }
+
+/// All leaves are text: numbers, booleans and null as they stand in JSON. `any` takes text, and lists
+/// and objects of it, but no other leaf, as nobody could tell what it was.
+pub fn Doc.to_codec_string_tree(move d: Doc) -> Doc { (move d).recoded(.Tree) }
+/// Where a list is expected, text alone is read as a list of one. For query strings and forms, where
+/// `?tag=a` may be a list. A list is always written as a list.
+pub fn Doc.to_codec_array_from_single(move d: Doc) -> Doc { (move d).recoded(.Single) }
+/// Reads the `null` that Go writes for a nil slice, map or pointer: a missing key if the key may be
+/// missing, otherwise the empty list or object. It is never written.
+pub fn Doc.to_codec_go_json(move d: Doc) -> Doc { (move d).recoded(.Go) }
+
+@derive(Eq, Copy)
+priv enum Form { Tree, Single, Go }
+
+/// Every node twice: as it was, for the value sides of nodes that are written in another way, and over
+/// the other form. For Go a third time: the empty one that null stands for. (What holds a function can
+/// only be doubled while it is taken apart, so all is done at once.)
+priv fn Doc.recoded(move d: Doc, form: Form) -> Doc {
+    let n = d.nodes.len()
+    // where a node is in the other form, and where it is when null may stand for it
+    let there: Vec<u64> = [if d.recoded_already(i, form) { i } else { n + i } for i in 0..n]
+    let nil: Vec<u64> = []
+    let whole: Vec<u64> = []
+    for i in 0..n {
+        if !(form is .Go) || d.recoded_already(i, form) { nil.push(there[i]) }
+        else if d.nodes[i].link is .Some(_) || d.nodes[i].kind is .Ref { .. } { nil.push(2 * n + i) }
+        else if d.is_open(i) { nil.push(3 * n + whole.len()); whole.push(i) }
+        else { nil.push(there[i]) }
+    }
+    let kinds: Vec<Kind> = [if d.nodes[i].link is .Some(_) { d.nodes[i].kind.clone() } else { d.recode(i, form, there, nil) } for i in 0..n]
+    let old: Vec<Node> = []
+    let new: Vec<Node> = []
+    let empty: Vec<Node> = []
+    let i: u64 = 0
+    for node in move d.nodes {
+        let (one, more) = twice(move node)
+        let (two, three) = twice(move more)
+        old.push(one)
+        new.push(moved_to(move two, kinds[i].clone(), there))
+        if form is .Go {
+            let kind: Kind = match kinds[i] { .Ref { .. } => .Ref { to: if old[i].kind is .Ref { to } { nil[to] } else { 0 } }, _ => kinds[i].clone() }
+            empty.push(moved_to(move three, move kind, nil))
+        }
+        i = i + 1
+    }
+    for x in move new { old.push(x) }
+    for x in move empty { old.push(x) }
+    d.nodes = old
+    for x in whole { let _ = d.add(.Union { members: [n + x, 2 * n + x], one: false }) }
+    for x in whole { d.empty_for_null(2 * n + x) }
+    for i in n..2 * n {
+        if form is .Tree && d.nodes[i].link is .None { if d.leaf_link(i) is .Some(l) { d.nodes[i].link = .Some(l) } }
+        if form is .Single && d.nodes[i].link is .None && d.nodes[i].kind is .Array { .. } {
+            let seen: Map<u64, u64> = Map.new()
+            let list = d.side(i, true, mut seen)
+            let text = d.add(.Text)
+            let from = d.union([list, text])
+            d.nodes[i].link = .Some(NodeLink { from, steps: [Step.array_from_single()] })
+        }
+    }
+    d.root = nil[d.root]
+    (move d).pruned()
+}
+priv fn moved_to(move node: Node, move kind: Kind, places: Vec<u64>) -> Node {
+    let link: Option<NodeLink> = match move node.link { .Some(l) => .Some(NodeLink { from: places[l.from], steps: l.steps }), .None => .None }
+    Node { kind, note: node.note, checks: node.checks, link }
+}
+/// The kind of a node over another form.
+priv fn Doc.recode(d: Doc, at: u64, form: Form, there: Vec<u64>, nil: Vec<u64>) -> Kind {
+    match d.nodes[at].kind.clone() {
+        .Array { items, optional, rest, after } => .Array { items: [nil[i] for i in items], optional, rest: if rest is .Some(r) { .Some(nil[r]) } else { .None }, after: [nil[i] for i in after] }
+        .Object { fields, rest, keyed } => {
+            let all = move fields
+            for i in 0..all.len() {
+                let may_miss = all[i].optional || all[i].fallback is .Some(_)
+                if form is .Go && may_miss && !d.takes_null(all[i].node, 0) { all[i].null_is_missing = true }
+                all[i].node = if may_miss { there[all[i].node] } else { nil[all[i].node] }
+                if form is .Tree { if all[i].fallback is .Some(x) { all[i].fallback = .Some(string_tree_of(x)) } }
+            }
+            // a key is text in every form
+            .Object { fields: all, rest: if rest is .Some(r) { .Some(nil[r]) } else { .None }, keyed: [Keyed { key: p.key, value: nil[p.value] } for p in keyed] }
+        }
+        .Union { members, one } => {
+            let all: Vec<u64> = []
+            // numbers, booleans and null first, or text would take them all
+            if form is .Tree { for m in members { if d.is_narrow(m) { all.push(there[m]) } } }
+            for m in members { if !(form is .Tree && d.is_narrow(m)) { all.push(there[m]) } }
+            .Union { members: all, one }
+        }
+        .Ref { to } => .Ref { to: there[to] }
+        same => same
+    }
+}
+/// Any number of items, or any keys: what is a slice or a map in Go.
+priv fn Doc.is_open(d: Doc, at: u64) -> bool {
+    match d.nodes[at].kind { .Array { items, rest: .Some(_), after, .. } => items.len() == 0 && after.len() == 0, .Object { fields, rest, keyed } => fields.len() == 0 && (rest is .Some(_) || keyed.len() > 0), _ => false }
+}
+/// The empty one, read from null. It has the rules of the full one.
+priv fn Doc.empty_for_null(mut d: Doc, at: u64) {
+    let list = d.nodes[at].kind is .Array { .. }
+    let null = d.add(.Null)
+    d.nodes[at].kind = if list { .Array { items: [], optional: 0, rest: .None } } else { .Object { fields: [], rest: .None } }
+    d.nodes[at].note = Note { expected: "null", secret: d.nodes[at].note.secret }
+    d.nodes[at].link = .Some(NodeLink { from: null, steps: [Step.null_as_empty(if list { "array" } else { "object" })] })
+}
+priv fn Doc.recoded_already(d: Doc, at: u64, form: Form) -> bool {
+    match form {
+        .Go => d.nodes[at].kind is .Union { members, .. } && members.len() == 2 && d.first_step(members[1]) == "nullAsEmpty"
+        // a list that takes text alone holds text already
+        _ => d.first_step(at) == "arrayFromSingle"
+    }
+}
+priv fn Doc.first_step(d: Doc, at: u64) -> str { if d.nodes[at].link is .Some(l) { if l.steps.len() > 0 { return l.steps[0].id.clone() } }; "" }
+
+/// Only the nodes that lead somewhere, in the order they had.
+pub fn Doc.pruned(move d: Doc) -> Doc {
+    let used: Vec<bool> = [false for _ in 0..d.nodes.len()]
+    let open: Vec<u64> = [d.root]
+    while open.try_pop() is .Some(at) {
+        if used[at] { continue }
+        used[at] = true
+        for b in d.parts(at) { open.push(b) }
+        if d.nodes[at].link is .Some(l) { open.push(l.from) }
+        for c in d.nodes[at].checks { if c.held is .Names { at: names } { open.push(names) } }
+    }
+    let place: Vec<u64> = []
+    let count: u64 = 0
+    for u in used { place.push(count); if u { count += 1 } }
+    let nodes: Vec<Node> = []
+    let i: u64 = 0
+    for n in move d.nodes {
+        if used[i] {
+            let kind = n.kind.moved_by({ x => place[x] })
+            let checks = move n.checks
+            for k in 0..checks.len() { if checks[k].held is .Names { at } { checks[k].held = .Names { at: place[at] } } }
+            let link: Option<NodeLink> = match move n.link { .Some(l) => .Some(NodeLink { from: place[l.from], steps: l.steps }), .None => .None }
+            nodes.push(Node { kind, note: n.note, checks, link })
+        }
+        i = i + 1
+    }
+    Doc { nodes, root: place[d.root] }
+}
+
+/// Two of one. A function can be used twice only while its owner is taken apart.
+priv fn twice(move n: Node) -> (Node, Node) {
+    let checks: Vec<Check> = []
+    let checks2: Vec<Check> = []
+    for c in move n.checks {
+        let run = c.run
+        let held: Held = match c.held { .None => .None, .Pattern { it } => .Pattern { it: Pattern.of(it.source, it.flags) }, .Names { at } => .Names { at } }
+        let (mine, parts) = two_parts(move c.parts)
+        checks2.push(Check { id: c.id.clone(), args: c.args.clone(), expected: c.expected.clone(), run, opaque: c.opaque, structural: c.structural, abort: c.abort, message: c.message.clone(), held, parts, note: c.note.clone() })
+        checks.push(Check { id: c.id, args: c.args, expected: c.expected, run, opaque: c.opaque, structural: c.structural, abort: c.abort, message: c.message, held: c.held, parts: mine, note: c.note })
+    }
+    let link: Option<NodeLink> = .None
+    let link2: Option<NodeLink> = .None
+    if move n.link is .Some(l) {
+        let steps: Vec<Step> = []
+        let steps2: Vec<Step> = []
+        for s in move l.steps {
+            let decode = s.decode
+            let encode = s.encode
+            let (mine, parts) = two_parts(move s.parts)
+            steps2.push(Step { id: s.id.clone(), args: s.args.clone(), decode, encode, parts })
+            steps.push(Step { id: s.id, args: s.args, decode, encode, parts: mine })
+        }
+        link = .Some(NodeLink { from: l.from, steps })
+        link2 = .Some(NodeLink { from: l.from, steps: steps2 })
+    }
+    let other = Node { kind: n.kind.clone(), note: n.note.clone(), checks: checks2, link: link2 }
+    (Node { kind: n.kind, note: n.note, checks, link }, other)
+}
+
+priv fn two_parts(move p: Option<Doc>) -> (Option<Doc>, Option<Doc>) { match move p { .Some(d) => { let (a, b) = two_docs(move d); (.Some(a), .Some(b)) }, .None => (.None, .None) } }
+/// A schema that is used in two places.
+priv fn two_docs(move d: Doc) -> (Doc, Doc) {
+    let names = d.names.clone()
+    let one: Vec<Node> = []
+    let two: Vec<Node> = []
+    for n in move d.nodes { let (a, b) = twice(move n); one.push(a); two.push(b) }
+    (Doc { nodes: one, names: d.names, root: d.root }, Doc { nodes: two, names, root: d.root })
+}
+
+/// What stands in the data in the end.
+priv fn last_node(d: Doc, at: u64) -> u64 {
+    let now = at
+    for _ in 0..d.nodes.len() { if d.nodes[now].link is .Some(l) { now = l.from } else if d.nodes[now].kind is .Ref { to } { now = to } else { break } }
+    now
+}
+priv fn Doc.is_narrow(d: Doc, at: u64) -> bool { match d.nodes[last_node(d, at)].kind { .Null => true, .Bool => true, .Number => true, _ => false } }
+priv fn Doc.takes_null(d: Doc, at: u64, depth: u64) -> bool {
+    let n = last_node(d, at)
+    match d.nodes[n].kind {
+        .Null => true
+        .Any => true
+        .Literal { value } => value.is_null()
+        .Union { members, .. } => d.nodes[n].checks.len() == 0 && depth < 8 && members.any({ m => d.takes_null(m, depth + 1) })
+        _ => false
+    }
+}
+/// How a leaf becomes text.
+priv fn Doc.leaf_link(mut d: Doc, at: u64) -> Option<NodeLink> {
+    match d.nodes[at].kind {
+        .Null => { let from = d.literal("null"); .Some(NodeLink { from, steps: [Step.literal_from_string(.Null)] }) }
+        .Bool => { let yes = d.literal("true"); let no = d.literal("false"); let from = d.union([yes, no]); .Some(NodeLink { from, steps: [Step.boolean_from_string()] }) }
+        .Number => { let from = d.add(.Text); .Some(NodeLink { from, steps: [Step.number_from_string()] }) }
+        .Literal { value } => {
+            if value.is_str() { return .None }
+            let v = value.clone()
+            let from = d.literal(v.encode())
+            .Some(NodeLink { from, steps: [Step.literal_from_string(v)] })
+        }
+        .Any => {
+            if d.nodes[at].checks.any({ c => c.id == TREE }) { return .None }
+            let from = d.add(.Any)
+            let _ = d.check(from, [string_tree_check()])
+            .Some(NodeLink { from, steps: [] })
+        }
+        _ => .None
+    }
+}
+/// What stands for `v` in a string tree.
+priv fn string_tree_of(v: std.json.Value) -> std.json.Value {
+    match v {
+        .Str { .. } => v.clone()
+        .List { items } => { let out: Vec<std.json.Value> = []; for i in 0..items.len() { out.push(string_tree_of(items[i])) }; js_list(out) }
+        .Object { keys, values } => { let o = Obj.new(); for i in 0..keys.len() { o.put(keys[i], string_tree_of(values[i])) }; o.finish() }
+        _ => string(number_text(v))
+    }
+}
+
+priv const TREE: str = "effect/schema/StringTree"
+priv fn string_tree_check() -> Check { Check { id: TREE.clone(), expected: "StringTree", run: is_string_tree } }
+priv fn is_string_tree(v: std.json.Value, a: std.json.Value) -> bool {
+    match v {
+        .Str { .. } => true
+        .List { items } => { for i in 0..items.len() { if !is_string_tree(items[i], a) { return false } }; true }
+        .Object { values, .. } => { for i in 0..values.len() { if !is_string_tree(values[i], a) { return false } }; true }
+        _ => false
+    }
+}
+
+/// This value for its text.
+pub fn Step.literal_from_string(move value: std.json.Value) -> Step { Step { id: "literalFromString", args: value, decode: always, encode: literal_out } }
+priv fn literal_out(_v: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> { .Ok(.Str { value: args.encode() }) }
+/// Text alone as a list of one.
+pub fn Step.array_from_single() -> Step { Step { id: "arrayFromSingle", decode: single_in, encode: unchanged } }
+priv fn single_in(v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> { if v.is_str() { .Ok(js_list([v.clone()])) } else { .Ok(v.clone()) } }
+/// The empty "array" or "object" for null.
+pub fn Step.null_as_empty(what: str) -> Step { Step { id: "nullAsEmpty", args: string(what), decode: empty_in, encode: never_nil } }
+priv fn empty_in(_v: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> { if args.as_str() == .Some("object") { .Ok(Obj.new().finish()) } else { .Ok(js_list([])) } }
+priv fn never_nil(_v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> { .Err("no value, as Go nil values are never encoded") }

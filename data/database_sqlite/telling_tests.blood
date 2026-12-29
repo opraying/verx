@@ -1,0 +1,250 @@
+/// What `TellingMemory` and `TellingFile` say was changed.
+namespace database_sqlite
+
+const TABLES: str = "create table notes (id integer primary key, text text not null unique, words integer not null default 0); create table tags (id integer primary key, note integer references notes (id) on delete cascade, name text); create table log (id integer primary key, what text); create trigger logged after update of text on notes begin insert into log (what) values (new.text); end; create table plain (name text primary key, n integer) without rowid"
+
+fn told(from: u64) -> str needs { database.Changes } {
+    let c = database.Changes.since(from)
+    if c.everything { return "everything" }
+    let out: Vec<str> = []
+    for t in c.tables { out.push(if t.all { "${t.table}:all" } else { "${t.table}:${t.rows}" }) }
+    out.sort()
+    std.text.join(out, " ")
+}
+fn now() -> u64 needs { database.Changes } { database.Changes.since(0).upto }
+/// What this one statement makes it say.
+fn says(s: str) -> str needs { database.Changes, sql.Db } { let from = now(); let _ = try sql.exec(s, []); told(from) }
+fn within(id: u64, s: str) needs { sql.Db } fails { sql.Error } { let _ = sql.Db.run(.In(id), .Exec, s, [], 0)? }
+
+test "each kind of change names its rows" {
+    provide { Engine, database.Changes.Board, TellingMemory(Options {}), database.Sql } {
+        sql.exec_script(TABLES)?
+        assert told(0) == "everything"
+        assert says("insert into notes (text) values ('a'), ('b'), ('c')") == "notes:[1, 2, 3]"
+        assert says("update notes set words = 1 where id = 2") == "notes:[2]"
+        assert says("update notes set id = 9 where id = 3") == "notes:[3, 9]"
+        assert says("insert into notes (id, text) values (2, 'z') on conflict (id) do update set words = 5") == "notes:[2]"
+        // 'a' is the text of 1, which is pushed out.
+        assert says("insert or replace into notes (id, text) values (20, 'a')") == "notes:[1, 20]"
+        assert says("delete from notes where id = 77") == "" && says("select * from notes") == ""
+        assert says("insert into plain values ('x', 1)") == "plain:all" && says("delete from plain") == "plain:all"
+        assert says("delete from notes") == "notes:[2, 9, 20]"
+        assert says("create table more (x)") == "everything" && says("drop table more") == "everything"
+        // One that returns what it wrote is a question to Blood.
+        let from = now()
+        assert (sql"insert into notes (text) values ('r') returning id".query_as<Id>()?).len() == 1 && told(from) == "notes:[1]"
+    }
+}
+@derive(sql.Row)
+struct Id { id: i64 }
+
+test "what triggers and foreign keys change is told too" {
+    provide { Engine, database.Changes.Board, TellingMemory(Options {}), database.Sql } {
+        sql.exec_script(TABLES)?
+        let _ = says("insert into notes (text) values ('a'), ('b')")
+        let _ = says("insert into tags (note, name) values (1, 'x'), (2, 'y'), (1, 'z')")
+        assert says("update notes set text = 'A' where id = 1") == "log:[1] notes:[1]"
+        assert says("delete from notes where id = 1") == "notes:[1] tags:[1, 3]"
+    }
+}
+
+test "a table for searching is told by its own name" {
+    provide { Engine, database.Changes.Board, TellingMemory(Options {}), database.Sql } {
+        sql.exec_script("create virtual table found using fts5 (text); create virtual table places using rtree (id, a, b)")?
+        assert says("insert into found (text) values ('some words')").contains("found:all")
+        assert says("insert into places values (1, 0, 1)").contains("places:all")
+    }
+}
+
+fn written() needs { sql.Db } fails { sql.Error } { sql.tx { mut t => let _ = t.exec(sql"update notes set words = 2 where id = 1")? }? }
+
+test "only what was committed is told, and only then" {
+    provide { Engine, database.Changes.Board, TellingMemory(Options {}), database.Sql } {
+        sql.exec_script(TABLES)?
+        let _ = says("insert into notes (text) values ('a'), ('b')")
+        let from = now()
+        let id = sql.Db.begin(.Deferred)?
+        within(id, "update notes set words = 1 where id = 1")?
+        assert told(from) == ""
+        sql.Db.rollback(id)?
+        assert told(from) == ""
+        // A statement that fails takes back what it did.
+        assert says("insert into notes (text) values ('c'), ('a')") == ""
+        // Nothing of the one before is left over. Changed and then deleted is one row, once.
+        let id = sql.Db.begin(.Deferred)?
+        within(id, "update notes set words = 1 where id = 2")?
+        within(id, "delete from notes where id = 2")?
+        sql.Db.commit(id)?
+        assert told(from) == "notes:[2]" && now() == from + 1
+        // In a part that is a transaction of its own to the code in it.
+        let from = now()
+        let id = sql.Db.begin(.Deferred)?
+        provide { database.Within(id), database.Sql } { written()? }
+        assert told(from) == ""
+        sql.Db.commit(id)?
+        assert told(from) == "notes:[1]"
+        // By an error that ends the whole transaction.
+        let from = now()
+        let id = sql.Db.begin(.Deferred)?
+        within(id, "update notes set words = 3")?
+        assert (try sql.Db.run(.In(id), .Exec, "insert or rollback into notes (text) values ('a')", [], 0)) is .Err(.UniqueViolation) && told(from) == ""
+        // And by a commit as text, which is one.
+        let id = sql.Db.begin(.Deferred)?
+        within(id, "update notes set words = 4 where id = 1")?
+        assert (try sql.Db.run(.In(id), .Exec, "commit", [], 0)) is .Err(.Transaction) && told(from) == "notes:[1]"
+    }
+}
+
+test "a commit that fails tells nothing: a foreign key" {
+    provide { Engine, database.Changes.Board, TellingMemory(Options {}), database.Sql } {
+        sql.exec_script("create table a (id integer primary key, b integer references a (id) deferrable initially deferred)")?
+        let from = now()
+        assert says("insert into a values (5, 6)") == ""
+        let id = sql.Db.begin(.Deferred)?
+        within(id, "insert into a values (1, 2)")?
+        assert (try sql.Db.commit(id)) is .Err(.ForeignKeyViolation) && told(from) == ""
+        within(id, "insert into a values (2, null)")?
+        sql.Db.commit(id)?
+        assert told(from) == "a:[1, 2]"
+        let from = now()
+        let id = sql.Db.begin(.Deferred)?
+        within(id, "insert into a values (3, 4)")?
+        assert (try sql.Db.commit(id)) is .Err(.ForeignKeyViolation)
+        sql.Db.rollback(id)?
+        assert told(from) == ""
+    }
+}
+
+test "a commit that fails tells nothing: someone else reads, and the disk is full" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Engine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (path, why) = (dir.join("a.db")?, "")
+        // Without a WAL a commit has to wait for those who read.
+        let a = conn_open(path, READ_WRITE | MAKE, Options { wait_ms: 1 }, true, mut why)?
+        a.script("create table t (id integer primary key, x)")?
+        assert a.news().everything
+        let b = conn_open(path, READ_WRITE, Options { wait_ms: 1 }, false, mut why)?
+        b.script("insert into t values (1, 1); begin")?
+        let _ = b.run(.Query, "select * from t", [], 0)?
+        a.script("begin")?
+        let _ = a.run(.Exec, "update t set x = 2", [], 0)?
+        assert (try a.script("commit")) is .Err(.Busy) && a.news().is_empty()
+        // By itself, a statement that can't be committed is taken back.
+        a.script("rollback")?
+        assert (try a.run(.Exec, "update t set x = 3", [], 0)) is .Err(.Busy) && a.news().is_empty()
+        b.script("commit")?
+        let _ = a.run(.Exec, "update t set x = 4", [], 0)?
+        assert a.news().tables == [database.Touched { table: "t", rows: [1] }]
+        a.script("pragma max_page_count = 3")?
+        let _ = a.news()
+        assert (try a.run(.Exec, "insert into t values (2, zeroblob(100000))", [], 0)).is_err() && a.news().is_empty()
+        a.close()
+        b.close()
+    }
+}
+
+test "a script says that all may have changed, unless it committed nothing" {
+    provide { Engine, database.Changes.Board, TellingMemory(Options {}), database.Sql } {
+        sql.exec_script(TABLES)?
+        let from = now()
+        sql.exec_script("begin; insert into notes (text) values ('a'); rollback")?
+        assert told(from) == ""
+        // The first part is there, though the second fails.
+        assert (try sql.exec_script("insert into notes (text) values ('a'); insert into notes (text) values ('a')")).is_err()
+        assert told(from) == "everything"
+    }
+}
+
+test "too many rows are the whole table, and too many tables are everything" {
+    provide { Engine, database.Changes.Board, TellingMemory(Options {}), database.Sql } {
+        sql.exec_script(TABLES)?
+        assert says("with recursive n (i) as (select 1 union all select i + 1 from n where i < 257) insert into notes (text) select 'n' || i from n") == "notes:all"
+        assert says("update notes set words = 1 where id <= 256").starts_with("notes:[1, 2")
+        for i in 0..65 { let _ = sql.exec("create table t$i (x)", [])? }
+        let from = now()
+        let id = sql.Db.begin(.Deferred)?
+        for i in 0..65 { within(id, "insert into t$i values (1)")? }
+        sql.Db.commit(id)?
+        assert told(from) == "everything"
+    }
+}
+
+test "who only reads is not disturbed, and says nothing" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Engine, database.Changes.Board } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("a.db")?
+        provide { TellingFile(path, Options { wait_ms: 20 }), database.Sql } {
+            sql.exec_script(TABLE)?
+            let _ = add("a")?
+            let from = now()
+            let id = sql.Db.begin(.Immediate)?
+            within(id, "insert into notes (text) values ('b')")?
+            assert count()? == 1 && told(from) == ""
+            sql.Db.commit(id)?
+            assert count()? == 2 && told(from) == "notes:[2]"
+            let from = now()
+            let id = sql.Db.begin(.ReadOnly)?
+            assert (try sql.Db.run(.In(id), .Exec, "delete from notes", [], 0)).is_err()
+            sql.Db.commit(id)?
+            assert told(from) == ""
+        }
+        let from = now()
+        provide { TellingFile(path, Options { read_only: true }), database.Sql } {
+            assert count()? == 2 && (try add("c")) is .Err(.Usage) && told(from) == ""
+        }
+    }
+}
+
+fn looked(s: str) -> str needs { sql.Db, database.Changes } fails { sql.Error } { let _ = sql.Db.run(.Auto, .Query, s, [], 7)?; let out = database.Changes.looked_at(); out.sort(); std.text.join(out, " ") }
+
+test "a query says which tables it looked at" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Engine, database.Changes.Board } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { TellingFile(dir.join("a.db")?, Options { tells_reads: true }), database.Sql } {
+            sql.exec_script("${TABLES}; create view named as select notes.text, tags.name from notes join tags on tags.note = notes.id; create virtual table found using fts5 (text)")?
+                        assert looked("select count(*) from notes")? == "notes"
+            // The second time as well.
+            assert looked("select count(*) from notes")? == "notes"
+            assert looked("select name from named")? == "notes tags"
+            assert looked("select 1 where exists (select 1 from log)")? == "log"
+            assert looked("select text from found where found match 'x'")? == "found"
+            // One that writes shows nothing.
+            let _ = sql.exec("update notes set words = 1 where id in (select note from tags)", [])?
+            assert database.Changes.looked_at().is_empty()
+        }
+    }
+}
+test "one that tells is kept to its own file like any other" {
+    for tells_reads in [false, true] {
+        provide { Engine, database.Changes.Board, TellingMemory(Options { tells_reads, ..Options.for_guest() }), database.Sql } {
+            sql.exec_script(TABLE)?
+            assert (try sql.exec("attach 'other.db' as other", [])).is_err() && (try sql.exec("vacuum into 'other.db'", [])).is_err()
+            assert says("insert into notes (text) values ('a')") == "notes:[1]" && looked("select text from notes")? == (if tells_reads { "notes" } else { "" })
+        }
+    }
+}
+
+test "a batch is all or nothing, and is told once" {
+    provide { Engine, database.Changes.Board, TellingMemory(Options { wait_ms: 100 }), database.Sql } {
+        sql.exec_script("$TABLES; create table late (note integer references notes (id) deferrable initially deferred)")?
+        let from = now()
+        let all = sql.batch()
+        let made = all.returning_one<Id>(sql"insert into notes (text) values ('a') returning id")
+        let more = all.exec(sql"update notes set words = 7")
+        let sees = all.query_one<Id>(sql"select words as id from notes")
+        let said = all.run()?
+        assert said.one(made)?.id == 1 && said.exec(more)? == 1 && said.one(sees)?.id == 7
+        assert told(from) == "notes:[1]" && database.Changes.since(from).upto == from + 1
+        // The second fails at once, and the third only when all is to be kept.
+        for wrong in ["insert into notes (text) values ('a')", "insert into late values (99)"] {
+            let from = now()
+            let how = try database.Database.together([sql.BatchOp { kind: .Exec, sql: "insert into notes (text) values ('b')", params: [] }, sql.BatchOp { kind: .Exec, sql: wrong.clone(), params: [] }])
+            assert how is .Err(_) && told(from) == "" && sql.scalar<i64>("select count(*) from notes", [])? == 1
+        }
+        // Nothing was left open.
+        assert says("insert into notes (text) values ('c')") == "notes:[2]"
+    }
+}

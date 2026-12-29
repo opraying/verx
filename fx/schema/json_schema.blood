@@ -1,0 +1,949 @@
+/// A schema as JSON Schema: what the data looks like, so of a converted value the written side.
+/// Follows Effect's `toJsonSchemaDocument`, merging of rules included.
+///
+/// A rule JSON Schema cannot say leaves the schema looser, never stricter; `omitted` names those.
+namespace fx.schema
+
+pub enum Dialect { Draft2020, Draft07, OpenApi31, OpenApi30 }
+
+pub struct JsonSchemaOptions {
+    pub dialect: Dialect = .Draft2020,
+    /// `Error` closes every object that has no place for other keys.
+    pub excess: Excess = .Ignore,
+    /// Says in words what a node or a rule expects where there is no description.
+    pub generate_descriptions: bool = false,
+    /// The keywords of `Note.extra` to write beside the standard ones, by name or, as in `x-*`, by how they begin.
+    pub extra: Vec<str> = [],
+    /// Which schemas become a definition, and by what name; `.None` as the answer leaves one where it is used. Without this
+    /// function it is every one that has a name. One that contains itself always becomes one.
+    ///
+    ///     fn often(c: Candidate) -> Option<str> { if c.kind == "Object" && c.used > 1 { .Some(if c.name == "" { "Shared" } else { c.name.clone() }) } else { .None } }
+    pub reference: Option<fn(Candidate) -> Option<str>> = .None,
+}
+/// A schema that may become a definition. Two that say the same are one.
+pub struct Candidate {
+    /// What it would be called; "" if it has no name.
+    pub name: str,
+    /// What the data is: "Object", "Array", "String" ..
+    pub kind: str,
+    /// In how many places it is used.
+    pub used: u64,
+}
+
+/// A schema could not be turned into another form.
+pub struct DocError { pub message: str, pub path: Vec<Key> = [] }
+impl std.Show for DocError { fn show(e: Self, mut s: str) { s.push(e.message); if e.path.len() > 0 { s.push("\n  at "); s.push(path_text(e.path)) } } }
+pub fn DocError.text(e: DocError) -> str { if e.path.len() == 0 { e.message.clone() } else { "${e.message}\n  at ${path_text(e.path)}" } }
+priv fn doc_error(message: str) -> DocError { DocError { message: message.clone() } }
+
+pub struct JsonSchema {
+    pub dialect: Dialect,
+    pub schema: std.json.Value,
+    /// An object, by name.
+    pub definitions: std.json.Value,
+    /// The ids of the rules that are not in the schema.
+    pub omitted: Vec<str> = [],
+}
+
+/// Schema and definitions in one value.
+pub fn JsonSchema.value(s: JsonSchema) -> std.json.Value {
+    if s.definitions.len() == 0 { return s.schema.clone() }
+    let out = Sheet.of(s.schema)
+    match s.dialect {
+        .Draft2020 => out.put("$$defs", s.definitions.clone())
+        .Draft07 => out.put("definitions", s.definitions.clone())
+        _ => out.put("components", Sheet.with("schemas", s.definitions.clone()).value())
+    }
+    out.value()
+}
+
+pub fn json_schema<T: Schema>(options: JsonSchemaOptions = JsonSchemaOptions {}) -> std.json.Value fails { DocError } { of<T>().to_json_schema(options)?.value() }
+
+pub fn Doc.to_json_schema(d: Doc, options: JsonSchemaOptions = JsonSchemaOptions {}) -> JsonSchema fails { DocError } {
+    let all = json_schemas(d, [d.root], options)?
+    JsonSchema { dialect: all.dialect, schema: all.schemas[0].clone(), definitions: all.definitions, omitted: all.omitted }
+}
+/// The schemas of several nodes, which share their definitions.
+priv fn json_schemas(whole: Doc, roots: Vec<u64>, options: JsonSchemaOptions) -> JsonSchemas fails { DocError } {
+    let own = JsonSchemaOptions { dialect: options.dialect.clone(), excess: options.excess.clone(), generate_descriptions: options.generate_descriptions, extra: options.extra.clone(), reference: options.reference }
+    let w = Writer { options: own, groups: [], named: Map.new(), seen: Map.new(), keys: Map.new(), bases: [], order: [], omitted: [], hidden: false, content: Map.new() }
+    let d = whole.clone()
+    w.unfold(mut d)
+    let names = d.names.keys_view()
+    let nodes = d.names.values_view()
+    for i in 0..names.len { w.named.insert(nodes[i], names[i].clone()) }
+    if w.options.reference is .Some(ask) {
+        for root in roots { w.count(d, root) }
+        for i in 0..w.groups.len() {
+            let at = w.groups[i].at
+            let c = Candidate { name: w.name_of(d, at), kind: kind_name(d.nodes[last_node(d, at)].kind), used: w.groups[i].used }
+            if ask(c) is .Some(name) { w.groups[i].name = name.clone() }
+        }
+    }
+    for root in roots { let open: Vec<u64> = []; w.plan(d, root, mut open) }
+    let schemas: Vec<std.json.Value> = []
+    for root in roots { let one = w.write(d, root, false)?.value(); schemas.push(js_adapt(one, options.dialect)?) }
+    let definitions = Sheet.new()
+    for at in w.order.clone() {
+        let body = w.write(d, at, true)?.value()
+        definitions.put(w.key(at), js_adapt(body, options.dialect)?)
+    }
+    JsonSchemas { dialect: options.dialect.clone(), schemas, definitions: definitions.value(), omitted: w.omitted.clone() }
+}
+priv fn js_adapt(v: std.json.Value, to: Dialect) -> std.json.Value fails { DocError } {
+    match to { .Draft2020 => v.clone(), .Draft07 => js_turn(v, .ToDraft07)?, .OpenApi31 => js_turn(v, .ToOpenApi31)?, .OpenApi30 => js_turn(v, .ToOpenApi30)? }
+}
+
+/// Schemas that say the same, by the first of them.
+priv struct Group { at: u64, used: u64, name: str }
+priv struct Writer {
+    options: JsonSchemaOptions,
+    /// Only with `JsonSchemaOptions.reference`.
+    groups: Vec<Group>,
+    named: Map<u64, str>,
+    seen: Map<u64, bool>,
+    /// The definition of a node.
+    keys: Map<u64, str>,
+    bases: Vec<(str, u64)>,
+    order: Vec<u64>,
+    omitted: Vec<str>,
+    /// What is being written stands in a secret.
+    hidden: bool = false,
+    /// For a text that holds JSON, the node that says what the JSON is.
+    content: Map<u64, u64>,
+}
+/// Gives the value of each JSON text a node of its own, so that it is written, named and shared like any other.
+priv fn Writer.unfold(mut w: Writer, mut d: Doc) {
+    for at in 0..d.nodes.len() {
+        if !d.holds_json(at) { continue }
+        let n = d.nodes[at].clone()
+        let name = w.named.get_cloned(at)
+        n.link = .None
+        d.nodes.push(n)
+        let to = d.nodes.len() - 1
+        w.content.insert(at, to)
+        if name is .Some(x) { w.named.insert(to, x); let _ = w.named.remove(at) }
+    }
+}
+/// Whether a node is written as text that is JSON. A text that is something else first, such as Base64, is not.
+priv fn Doc.holds_json(d: Doc, at: u64) -> bool {
+    let .Some(l) = d.nodes[at].link else { return false }
+    l.steps.len() > 0 && l.steps[0].id == "fromJsonString" && d.is_text(l.from)
+}
+priv fn Doc.is_text(d: Doc, at: u64) -> bool {
+    let now = at
+    for _ in 0..d.nodes.len() {
+        if d.nodes[now].link is .Some(_) { return false }
+        match d.nodes[now].kind { .Text => return true, .Ref { to } => { now = to }, _ => return false }
+    }
+    false
+}
+/// Whether the data holds something else than the value here.
+priv fn Doc.converted(d: Doc, at: u64) -> bool {
+    let now = at
+    for _ in 0..d.nodes.len() {
+        if d.nodes[now].link is .Some(_) { return true }
+        if d.nodes[now].kind is .Ref { to } { now = to } else { return false }
+    }
+    false
+}
+/// The name a node becomes a definition by; "" if it has none.
+priv fn Writer.name_of(w: Writer, d: Doc, at: u64) -> str {
+    let now = at
+    for _ in 0..d.nodes.len() {
+        if w.content.get_cloned(now) is .Some(to) {
+            // The text has a name of its own, or goes by that of what is in it.
+            if d.nodes[now].link is .Some(l) { if d.nodes[l.from].note.identifier != "" { return d.nodes[l.from].note.identifier.clone() } }
+            let inner = w.name_of(d, to)
+            return if inner == "" { "" } else { "${inner}Encoded" }
+        }
+        if d.nodes[now].note.identifier != "" { return d.nodes[now].note.identifier.clone() }
+        let name = last_part(w.named.get_cloned(now) ?? "")
+        if name != "" { return name }
+        let bare = d.nodes[now].note == Note {}
+        if !bare || d.nodes[now].link is .Some(_) || d.nodes[now].checks.len() > 0 { return "" }
+        if d.nodes[now].kind is .Ref { to } { now = to } else { return "" }
+    }
+    ""
+}
+/// What is written below a node.
+priv fn Writer.below(w: Writer, d: Doc, at: u64) -> Vec<u64> {
+    let .Some(to) = w.content.get_cloned(at) else { return d.below(at) }
+    let all = [to]
+    if d.nodes[at].link is .Some(l) { for x in d.below(l.from) { all.push(x) } }
+    all
+}
+priv fn Writer.key(w: Writer, at: u64) -> str { w.keys.get_cloned(at) ?? "" }
+
+/// A reference that says nothing of its own.
+priv fn Doc.is_bare(d: Doc, at: u64) -> bool { d.nodes[at].kind is .Ref { .. } && d.nodes[at].link is .None && d.nodes[at].checks.len() == 0 && d.nodes[at].note == Note {} }
+priv fn Writer.group_of(w: Writer, d: Doc, at: u64) -> Option<u64> {
+    for i in 0..w.groups.len() { let pairs: Vec<(u64, u64)> = []; if d.alike(at, w.groups[i].at, mut pairs) { return .Some(i) } }
+    .None
+}
+/// How often each schema is used, before any is written.
+priv fn Writer.count(mut w: Writer, d: Doc, from: u64) {
+    let at = from
+    for _ in 0..d.nodes.len() { if d.is_bare(at) { if d.nodes[at].kind is .Ref { to } { at = to } } }
+    if w.group_of(d, at) is .Some(i) { w.groups[i].used += 1; return }
+    w.groups.push(Group { at, used: 1, name: "" })
+    for c in w.below(d, at) { w.count(d, c) }
+}
+
+/// Finds the nodes that become definitions: named ones, and those a schema without names comes back to.
+priv fn Writer.plan(mut w: Writer, d: Doc, at: u64, mut open: Vec<u64>) {
+    if w.keys.contains(at) { return }
+    if w.seen.contains(at) { if open.contains(at) { w.define(d, at, "Recursive") }; return }
+    w.seen.insert(at, true)
+    let own = d.nodes[at].note.identifier != "" || w.named.contains(at) || w.content.contains(at)
+    let name = if w.options.reference is .Some(_) {
+        if d.is_bare(at) { "" } else if w.group_of(d, at) is .Some(i) { w.groups[i].name.clone() } else { "" }
+    } else if own { w.name_of(d, at) } else { "" }
+    if name != "" { w.define(d, at, name) }
+    open.push(at)
+    for c in w.below(d, at) { w.plan(d, c, mut open) }
+    let _ = open.try_pop()
+}
+priv fn last_part(path: str) -> str { let out = ""; for p in path.split(".") { out = p.clone() }; out }
+
+/// Two nodes of one name share a definition if they say the same, else the later one gets a number.
+priv fn Writer.define(mut w: Writer, d: Doc, at: u64, name: str) {
+    let base = if w.options.dialect is .OpenApi31 || w.options.dialect is .OpenApi30 { component_key(name) } else { name.clone() }
+    for b in w.bases.clone() {
+        if b.0 != base { continue }
+        let pairs: Vec<(u64, u64)> = []
+        if d.alike(at, b.1, mut pairs) { w.keys.insert(at, w.key(b.1)); return }
+    }
+    let key = base.clone()
+    let n: u64 = 0
+    while w.taken(key) { n = n + 1; key = "${base}_${n}" }
+    w.keys.insert(at, key)
+    w.bases.push((base, at))
+    w.order.push(at)
+}
+priv fn Writer.taken(w: Writer, key: str) -> bool { for k in w.keys.values_view() { if k == key { return true } }; false }
+
+/// OpenAPI allows only these characters in the name of a component.
+priv fn component_key(name: str) -> str {
+    let out = ""
+    let i = 0
+    while i < name.len() {
+        let b = name.byte(i)
+        if is_plain(b) || b == 46 || b == 95 || b == 45 { out.push(name[i..i + 1]) } else if b < 128 || b >= 192 { out.push("_") }
+        i = i + 1
+    }
+    if out == "" { "_" } else { out }
+}
+priv fn is_plain(b: u8) -> bool { (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57) }
+
+/// What stands in the data below a node.
+pub fn Doc.below(d: Doc, at: u64) -> Vec<u64> {
+    if d.nodes[at].link is .Some(l) { [l.from] } else { d.inside(at) }
+}
+/// The parts of the value, and what its keys must fit.
+priv fn Doc.inside(d: Doc, at: u64) -> Vec<u64> {
+    let all = d.parts(at)
+    for c in d.nodes[at].checks { if c.held is .Names { at: names } { all.push(names) } }
+    all
+}
+pub fn Doc.parts(d: Doc, at: u64) -> Vec<u64> {
+    match d.nodes[at].kind {
+        .Array { items, rest, after, .. } => { let all = items.clone(); if rest is .Some(r) { all.push(r) }; for i in after { all.push(i) }; all }
+        .Object { fields, rest, keyed } => { let all = [f.node for f in fields]; for p in keyed { all.push(p.key); all.push(p.value) }; if rest is .Some(r) { all.push(r) }; all }
+        .Union { members, .. } => members.clone()
+        .Ref { to } => [to]
+        _ => []
+    }
+}
+
+/// Whether two nodes describe the same data in the same words.
+pub fn Doc.alike(d: Doc, a: u64, b: u64, mut pairs: Vec<(u64, u64)>) -> bool {
+    if a == b || pairs.contains((a, b)) { return true }
+    pairs.push((a, b))
+    if d.nodes[a].note != d.nodes[b].note { return false }
+    if d.nodes[a].link is .Some(x) {
+        let .Some(y) = d.nodes[b].link else { return false }
+        let json = d.holds_json(a)
+        if json != d.holds_json(b) || !d.alike(x.from, y.from, mut pairs) { return false }
+        if !json { return true }
+        // What stands in the text is a part of the data too.
+        if x.steps.len() != y.steps.len() { return false }
+    } else if d.nodes[b].link is .Some(_) { return false }
+    if d.nodes[a].checks.len() != d.nodes[b].checks.len() { return false }
+    for i in 0..d.nodes[a].checks.len() {
+        if d.nodes[a].checks[i].id != d.nodes[b].checks[i].id || d.nodes[a].checks[i].args != d.nodes[b].checks[i].args || d.nodes[a].checks[i].note != d.nodes[b].checks[i].note { return false }
+    }
+    let same = match d.nodes[a].kind {
+        .Literal { value } => { let v = value.clone(); match d.nodes[b].kind { .Literal { value } => v == value, _ => false } }
+        .Array { optional, rest, after, .. } => { let n = optional; let r = rest is .Some(_); let k = after.len(); match d.nodes[b].kind { .Array { optional, rest, after, .. } => n == optional && r == (rest is .Some(_)) && k == after.len(), _ => false } }
+        .Union { one, .. } => { let o = one; match d.nodes[b].kind { .Union { one, .. } => o == one, _ => false } }
+        .Object { fields, rest, keyed } => {
+            let k = keyed.len()
+            let mine = [(f.name.clone(), f.optional, f.description.clone()) for f in fields]
+            let r = rest is .Some(_)
+            match d.nodes[b].kind { .Object { fields, rest, keyed } => k == keyed.len() && mine == [(f.name.clone(), f.optional, f.description.clone()) for f in fields] && r == (rest is .Some(_)), _ => false }
+        }
+        _ => kind_name(d.nodes[a].kind) == kind_name(d.nodes[b].kind)
+    }
+    if !same { return false }
+    let x = d.inside(a)
+    let y = d.inside(b)
+    if x.len() != y.len() { return false }
+    for i in 0..x.len() { if !d.alike(x[i], y[i], mut pairs) { return false } }
+    true
+}
+priv fn kind_name(k: Kind) -> str {
+    match k {
+        .Pending => "Pending", .Any => "Any", .Never => "Never", .Null => "Null", .Bool => "Boolean", .Number => "Number", .Text => "String",
+        .Literal { .. } => "Literal", .Array { .. } => "Array", .Object { .. } => "Object", .Union { .. } => "Union", .Ref { .. } => "Reference",
+    }
+}
+
+/// The JSON type of what stands in the data; "" if there may be several.
+priv fn Doc.json_type(d: Doc, at: u64) -> str {
+    match d.nodes[at].kind {
+        .Null => "null", .Bool => "boolean", .Number => "number", .Text => "string", .Array { .. } => "array", .Object { .. } => "object"
+        .Literal { value } => js_type_of(value)
+        .Ref { to } => d.json_type(to)
+        _ => ""
+    }
+}
+priv fn js_type_of(v: std.json.Value) -> str { match v { .Null => "null", .Bool { .. } => "boolean", .Number { .. } => "number", .Str { .. } => "string", .List { .. } => "array", .Object { .. } => "object" } }
+
+/// The schema of a node; `whole` writes a definition itself instead of a reference to it.
+priv fn Writer.write(mut w: Writer, d: Doc, at: u64, whole: bool) -> Sheet fails { DocError } {
+    if !whole && w.keys.contains(at) {
+        let to = if w.options.dialect is .OpenApi31 || w.options.dialect is .OpenApi30 { "#/components/schemas/" } else { "#/$$defs/" }
+        return Sheet.with("$$ref", js_text("${to}${escape_token(w.key(at))}"))
+    }
+    let before = w.hidden && !whole
+    w.hidden = before || d.nodes[at].note.secret
+    let out = w.body(d, at)?
+    w.hidden = before
+    out
+}
+priv fn Writer.body(mut w: Writer, d: Doc, at: u64) -> Sheet fails { DocError } {
+    if d.nodes[at].link is .Some(l) {
+        // Rules, examples and the default speak about the converted value.
+        let said = w.told_of_data(d, at)
+        if w.content.get_cloned(at) is .Some(to) {
+            let text = w.write(d, l.from, true)?
+            text.put("contentMediaType", js_text("application/json"))
+            text.cut("contentSchema")
+            // What a step after it makes of the JSON says nothing about the JSON.
+            if l.steps.len() == 1 { let inner = w.write(d, to, false)?; text.put("contentSchema", inner.value()) } else { for i in 0..said.len() { text.put(said.keys[i], said.values[i].clone()) } }
+            return text
+        }
+        return js_both(w.write(d, l.from, false)?, said, true)
+    }
+    if d.nodes[at].kind is .Ref { to } {
+        if d.converted(to) { return js_both(w.write(d, to, false)?, w.told_of_data(d, at), true) }
+        let own = Sheet.new()
+        w.annotate(d, at, mut own)
+        for c in d.nodes[at].checks { own = w.rule(d, at, c, d.json_type(to), move own)? }
+        let plain = !own.has("allOf")
+        return js_both(w.write(d, to, false)?, own, plain)
+    }
+    let out = w.shape(d, at)?
+    w.annotate(d, at, mut out)
+    for c in d.nodes[at].checks { out = w.rule(d, at, c, d.json_type(at), move out)? }
+    out
+}
+
+/// What the words of a converted value say about the data too.
+priv fn Writer.told_of_data(w: Writer, d: Doc, at: u64) -> Sheet {
+    let n = d.nodes[at].note
+    let said = Sheet.new()
+    if n.title != "" { said.put("title", js_text(n.title)) }
+    if n.description != "" { said.put("description", js_text(n.description)) }
+    for (k, v) in n.extra { if !k.starts_with("content") && w.wants(k) { said.put(k, v.clone()) } }
+    said
+}
+/// A keyword that JSON Schema gives a meaning is never written as one of the user.
+priv fn Writer.wants(w: Writer, key: str) -> bool { js_among(STANDARD_EXTRA, key) || !is_keyword(key) && js_chosen(w.options.extra, key) }
+priv fn js_chosen(names: Vec<str>, key: str) -> bool {
+    for n in names { if n == key || (n.ends_with("*") && key.starts_with(n[0..n.len() - 1])) { return true } }
+    false
+}
+priv const JS_OTHER_KEYS: [str; 28] = ["$$schema", "$$id", "$$ref", "$$defs", "$$anchor", "$$dynamicAnchor", "$$vocabulary", "$$comment", "type", "const", "enum", "allOf", "anyOf", "oneOf", "then", "else", "minContains", "maxContains", "definitions", "dependencies", "additionalItems", "title", "description", "format", "default", "examples", "nullable", "example"]
+priv fn is_keyword(key: str) -> bool { js_among(JS_OTHER_KEYS, key) || js_among(JS_TYPED_KEYS, key) || js_among(JS_REFUSED, key) || js_among(STANDARD_EXTRA, key) }
+
+priv fn Writer.annotate(w: Writer, d: Doc, at: u64, mut out: Sheet) { w.words(d.nodes[at].note, w.hidden || d.has_secret(at), mut out) }
+/// `secret`: an example of a secret is one too.
+priv fn Writer.words(w: Writer, n: Note, secret: bool, mut out: Sheet) {
+    if n.title != "" { out.put("title", js_text(n.title)) }
+    if n.description != "" { out.put("description", js_text(n.description)) }
+    else if w.options.generate_descriptions && n.expected != "" { out.put("description", js_text(n.expected)) }
+    if n.format != "" { out.put("format", js_text(n.format)) }
+    for (k, v) in n.extra { if w.wants(k) { out.put(k, v.clone()) } }
+    if secret { return }
+    if n.default is .Some(v) { out.put("default", v.clone()) }
+    if n.examples.len() > 0 { out.put("examples", js_list(n.examples)) }
+}
+
+/// Words that only tell something.
+priv const PLAIN_WORDS: [str; 6] = ["title", "description", "default", "examples", "readOnly", "writeOnly"]
+/// The keywords of a rule stand among those of the schema where that changes nothing, else in an `allOf`: words of the rule
+/// beside words of the schema, and all that may be more than words, such as a format.
+priv fn Writer.rule(mut w: Writer, d: Doc, at: u64, c: Check, on: str, move out: Sheet) -> Sheet fails { DocError } {
+    let said = Sheet.new()
+    w.words(c.note, w.hidden || d.has_secret(at), mut said)
+    let inline = for k in said.keys { if !js_among(PLAIN_WORDS, k) { break false } } else { true }
+    if c.held is .Names { at: keys } {
+        let names = w.write(d, keys, false)?
+        return js_both(move out, Sheet.with("propertyNames", if names.is_never() { std.json.Value.Bool { value: false } } else { names.value() }).with_all(said), inline)
+    }
+    let .Some(f) = fragment(c.id, c.args, on) else { if !w.omitted.contains(c.id) { w.omitted.push(c.id.clone()) }; return out }
+    let more = f.sheet.clone()
+    // The word "integer" says it already.
+    if w.options.generate_descriptions && c.expected != "" && more.len() > 0 && more.text("type") == "" { more.put("description", js_text(c.expected)) }
+    js_both(move out, (move more).with_all(said), inline)
+}
+
+priv fn Writer.shape(mut w: Writer, d: Doc, at: u64) -> Sheet fails { DocError } {
+    match d.nodes[at].kind {
+        .Pending => fail doc_error("The schema is not finished")
+        .Any => Sheet.new()
+        .Never => never_sheet()
+        .Null => js_typed("null")
+        .Bool => js_typed("boolean")
+        .Number => js_typed("number")
+        .Text => js_typed("string")
+        .Literal { value } => {
+            let out = Sheet.new()
+            if !value.is_array() && !value.is_object() { out = js_typed(js_type_of(value)) }
+            if !value.is_null() { out.put("enum", js_list([value.clone()])) }
+            out
+        }
+        .Array { items, optional, rest, after } => {
+            let out = js_typed("array")
+            if items.len() > 0 {
+                let first: Vec<std.json.Value> = []
+                for i in items { first.push(w.write(d, i, false)?.value()) }
+                out.put("prefixItems", js_list(first))
+            }
+            let least = items.len() - optional + after.len()
+            if least > 0 { out.put("minItems", std.json.Value.from_u64(least)) }
+            // nothing counts from the end of a list
+            if after.len() > 0 { return out }
+            match rest {
+                .Some(r) => { let more = w.write(d, r, false)?; if more.len() > 0 { out.put("items", more.value()) } }
+                .None => if items.len() == 0 { out.put("items", .Bool { value: false }) } else { out.put("maxItems", std.json.Value.from_u64(items.len())) }
+            }
+            out
+        }
+        .Object { fields, rest, keyed } => {
+            let out = js_typed("object")
+            let properties = Sheet.new()
+            let required: Vec<std.json.Value> = []
+            for f in fields {
+                let s = w.write(d, f.node, false)?
+                if f.null_is_missing { s = Sheet.with("anyOf", js_list([s.value(), js_typed("null").value()])) }
+                if f.description != "" && s.text("description") != f.description { s = js_both(move s, Sheet.with("description", js_text(f.description)), true) }
+                if f.fallback is .Some(v) { if !w.hidden && !d.has_secret(f.node) && !s.has("default") { s = js_both(move s, Sheet.with("default", v.clone()), true) } }
+                properties.put(f.name, s.value())
+                if !f.optional && f.fallback is .None { required.push(js_text(f.name)) }
+            }
+            if fields.len() > 0 { out.put("properties", properties.value()) }
+            if required.len() > 0 { out.put("required", js_list(required)) }
+            if keyed.len() > 0 { w.put_keyed(d, fields, rest, keyed, mut out)?; return out }
+            match rest {
+                .Some(r) => {
+                    let more = w.write(d, r, false)?
+                    if more.is_never() { out.put("additionalProperties", .Bool { value: false }) } else if more.len() > 0 { out.put("additionalProperties", more.value()) }
+                }
+                .None => out.put("additionalProperties", .Bool { value: !(w.options.excess is .Error) })
+            }
+            out
+        }
+        .Union { members, one } => {
+            let all: Vec<Sheet> = []
+            for m in members { all.push(w.write(d, m, false)?) }
+            if all.len() == 0 { return never_sheet() }
+            if one {
+                // Looser members may fit together where the real ones do not.
+                let seen: Vec<u64> = []
+                let exact = d.exact(at, mut seen)
+                return Sheet.with(if exact { "oneOf" } else { "anyOf" }, js_list([s.value() for s in all]))
+            }
+            if all.len() > 1 { if merged_enums(all) is .Some(s) { return s } }
+            let list: Vec<std.json.Value> = []
+            for s in all {
+                // A member that is itself only a choice adds nothing of its own.
+                if s.len() == 1 && s.has("anyOf") { for v in s.list("anyOf") { list.push(v.clone()) } } else { list.push(s.value()) }
+            }
+            Sheet.with("anyOf", js_list(list))
+        }
+        .Ref { to } => w.write(d, to, false)?
+    }
+}
+/// The keys that a schema chooses: by pattern where one says exactly which they are. Otherwise a closed object says with
+/// "propertyNames" what it can, and an open one nothing, since it can't tell these keys from others.
+priv fn Writer.put_keyed(mut w: Writer, d: Doc, fields: Vec<Field>, rest: Option<u64>, keyed: Vec<Keyed>, mut out: Sheet) fails { DocError } {
+    let strict = w.options.excess is .Error && rest is .None
+    let values: Vec<std.json.Value> = []
+    let any: Vec<std.json.Value> = []
+    let patterns = Sheet.new()
+    let vague = false
+    for p in keyed {
+        let s = w.write(d, p.value, false)?
+        let v: std.json.Value = if s.is_never() { .Bool { value: false } } else { s.value() }
+        values.push(v.clone())
+        let .Some(all) = d.key_patterns(p.key, [], 0) else {
+            vague = true
+            if !strict { for c in d.nodes[p.key].checks { if !w.omitted.contains(c.id) { w.omitted.push(c.id.clone()) } } }
+            continue
+        }
+        if all.len() == 0 { any.push(v.clone()) }
+        for one in all {
+            let both: std.json.Value = match patterns.get(one) {
+                .None => v.clone()
+                .Some(old) => if old.is_bool() || v.is_bool() { .Bool { value: false } } else { js_both(Sheet.of(old), Sheet.of(v), false).value() }
+            }
+            patterns.put(one, both)
+        }
+    }
+    if patterns.len() > 0 { out.put("patternProperties", patterns.value()) }
+    let every = js_list([Sheet.with("type", js_text("object")).and("additionalProperties", v.clone()).value() for v in any])
+    if vague && (strict || rest is .Some(_)) {
+        if strict {
+            let names: Vec<std.json.Value> = []
+            if fields.len() > 0 { names.push(Sheet.with("enum", js_list([js_text(f.name) for f in fields])).value()) }
+            for p in keyed { names.push(w.key_schema(d, p.key, 0)?.value()) }
+            out.put("propertyNames", if names.len() == 1 { names[0].clone() } else { Sheet.with("anyOf", js_list(names)).value() })
+        } else if rest is .Some(r) { values.push(w.write(d, r, false)?.value()) }
+        let more = if values.len() == 1 { values[0].clone() } else { Sheet.with("anyOf", js_list(values)).value() }
+        if !(more.is_object() && more.len() == 0) { out.put("additionalProperties", more) }
+        if any.len() > 0 { out.put("allOf", every) }
+    } else if any.len() == 1 && fields.len() == 0 && patterns.len() == 0 && !vague {
+        if !(any[0].is_object() && any[0].len() == 0) { out.put("additionalProperties", any[0].clone()) }
+    } else if any.len() > 0 {
+        out.put("allOf", every)
+    } else if rest is .Some(r) {
+        let more = w.write(d, r, false)?
+        if more.is_never() { out.put("additionalProperties", .Bool { value: false }) } else if more.len() > 0 { out.put("additionalProperties", more.value()) }
+    } else { out.put("additionalProperties", .Bool { value: vague || !strict }) }
+}
+priv const NUMBER_KEY: str = "^[+-]?\\d*\\.?\\d+(?:[Ee][+-]?\\d+)?$$"
+/// The patterns that together fit exactly these keys, none if every key fits. `.None` where patterns can't say it.
+priv fn Doc.key_patterns(d: Doc, at: u64, above: Vec<(str, std.json.Value)>, depth: u64) -> Option<Vec<str>> {
+    if depth > d.nodes.len() { return .None }
+    if d.nodes[at].link is .Some(l) { return d.key_patterns(l.from, [], depth + 1) }
+    let rules = above.clone()
+    if !key_converted(d, at, 0) { for c in d.nodes[at].checks { rules.push((c.id.clone(), c.args.clone())) } }
+    match d.nodes[at].kind {
+        .Ref { to } => d.key_patterns(to, rules, depth + 1)
+        .Text => {
+            if rules.len() == 0 { return .Some([]) }
+            if rules.len() > 1 { return .None }
+            let .Some(f) = fragment(rules[0].0, rules[0].1, "string") else { return .None }
+            if f.exact && f.sheet.len() == 1 && f.sheet.has("pattern") { .Some([f.sheet.text("pattern")]) } else { .None }
+        }
+        .Number => if rules.len() == 0 { .Some([NUMBER_KEY.clone()]) } else { .None }
+        .Literal { value } => if rules.len() == 0 { .Some(["^${quoted_pattern(value.as_str() ?? number_text(value))}$$"]) } else { .None }
+        .Union { members, one } => {
+            if members.len() == 0 || one || rules.len() > 0 { return .None }
+            let out: Vec<str> = []
+            for m in members {
+                let .Some(all) = d.key_patterns(m, [], depth + 1) else { return .None }
+                if all.len() == 0 { return .Some([]) }
+                for p in all { out.push(p.clone()) }
+            }
+            .Some(out)
+        }
+        _ => .None
+    }
+}
+/// What can be said about the text of a key.
+priv fn Writer.key_schema(mut w: Writer, d: Doc, at: u64, depth: u64) -> Sheet fails { DocError } {
+    if depth > d.nodes.len() { return js_typed("string") }
+    if d.nodes[at].link is .Some(l) { return w.key_schema(d, l.from, depth + 1)? }
+    match d.nodes[at].kind {
+        .Number => js_typed("string").and("pattern", js_text(NUMBER_KEY))
+        .Literal { value } => js_typed("string").and("enum", js_list([js_text(value.as_str() ?? number_text(value))]))
+        .Ref { to } => {
+            let s = w.key_schema(d, to, depth + 1)?
+            if key_converted(d, to, 0) || d.json_type(to) != "string" { return s }
+            for c in d.nodes[at].checks { s = w.rule(d, at, c, "string", move s)? }
+            s
+        }
+        .Union { members, .. } => {
+            let all: Vec<std.json.Value> = []
+            for m in members { all.push(w.key_schema(d, m, depth + 1)?.value()) }
+            Sheet.with("anyOf", js_list(all))
+        }
+        .Text => w.write(d, at, true)?
+        k => fail doc_error("A key is text or a number, not ${kind_name(k)}")
+    }
+}
+priv fn never_sheet() -> Sheet { Sheet.with("not", Sheet.new().value()) }
+priv fn js_typed(name: str) -> Sheet { Sheet.with("type", js_text(name)) }
+priv fn Sheet.is_never(s: Sheet) -> bool { s.len() == 1 && (s.get("not") is .Some(v) && v.is_object() && v.len() == 0) }
+
+/// `{type, enum}` of one type become a single one.
+priv fn merged_enums(all: Vec<Sheet>) -> Option<Sheet> {
+    let kind = all[0].text("type")
+    let values: Vec<std.json.Value> = []
+    for s in all {
+        if s.len() != 2 || kind == "" || s.text("type") != kind || !s.has("enum") { return .None }
+        for v in s.list("enum") { if values.contains(v) { return .None }; values.push(v.clone()) }
+    }
+    let out = js_typed(kind)
+    out.put("enum", js_list(values))
+    .Some(out)
+}
+
+/// Whether the schema written for a node accepts nothing the node refuses.
+priv fn Doc.exact(d: Doc, at: u64, mut seen: Vec<u64>) -> bool {
+    if seen.contains(at) { return true }
+    seen.push(at)
+    if !d.converted(at) {
+        for c in d.nodes[at].checks {
+            if c.held is .Names { .. } { if d.json_type(at) == "object" { continue } else { return false } }
+            let .Some(f) = fragment(c.id, c.args, d.json_type(at)) else { return false }
+            if !f.exact { return false }
+        }
+    }
+    match d.nodes[at].kind {
+        .Array { after, .. } if after.len() > 0 => return false
+        .Object { keyed, .. } => if keyed.any({ p => d.key_patterns(p.key, [], 0) is .None }) { return false }
+        _ => ()
+    }
+    for b in d.below(at) { if !d.exact(b, mut seen) { return false } }
+    true
+}
+
+priv struct Fragment { pub sheet: Sheet, pub exact: bool }
+
+/// A rule in the words of JSON Schema. Ids and arguments are Effect's, with or without
+/// "effect/schema/"; where a rule has one argument, that alone will do.
+/// `on` is the JSON type the rule stands on, "" if there are several.
+priv fn fragment(id: str, args: std.json.Value, on: str) -> Option<Fragment> {
+    let name = id.replace("effect/schema/", "")
+    let s = Sheet.new()
+    let exact = true
+    match name {
+        "isInt" => s.put("type", js_text("integer"))
+        "isFinite" => s.put("type", js_text("number"))
+        "isInt32" => { s.put("type", js_text("integer")); s.put("minimum", std.json.Value.from_i64(-2147483648)); s.put("maximum", std.json.Value.from_i64(2147483647)) }
+        "isUint32" => { s.put("type", js_text("integer")); s.put("minimum", std.json.Value.from_i64(0)); s.put("maximum", std.json.Value.from_i64(4294967295)) }
+        "isGreaterThan" => s.put("exclusiveMinimum", js_argument(args, "exclusiveMinimum")?)
+        "isGreaterThanOrEqualTo" => s.put("minimum", js_argument(args, "minimum")?)
+        "isLessThan" => s.put("exclusiveMaximum", js_argument(args, "exclusiveMaximum")?)
+        "isLessThanOrEqualTo" => s.put("maximum", js_argument(args, "maximum")?)
+        "isBetween" => {
+            s.put(if js_flag(args, "exclusiveMinimum") { "exclusiveMinimum" } else { "minimum" }, js_argument(args, "minimum")?)
+            s.put(if js_flag(args, "exclusiveMaximum") { "exclusiveMaximum" } else { "maximum" }, js_argument(args, "maximum")?)
+        }
+        "isMultipleOf" => s.put("multipleOf", js_argument(args, "divisor")?)
+        "isMinLength" => exact = js_sized(mut s, .Some(js_argument(args, "minLength")?), .None, on)
+        "isMaxLength" => exact = js_sized(mut s, .None, .Some(js_argument(args, "maxLength")?), on)
+        "isBetweenLength" => exact = js_sized(mut s, .Some(js_argument(args, "minimum")?), .Some(js_argument(args, "maximum")?), on)
+        "isMinCodePoints" => s.put("minLength", js_argument(args, "minCodePoints")?)
+        "isMaxCodePoints" => s.put("maxLength", js_argument(args, "maxCodePoints")?)
+        "isBetweenCodePoints" => { s.put("minLength", js_argument(args, "minimum")?); s.put("maxLength", js_argument(args, "maximum")?) }
+        "isMinProperties" => { s.put("minProperties", js_argument(args, "minProperties")?); exact = on == "object" }
+        "isMaxProperties" => { s.put("maxProperties", js_argument(args, "maxProperties")?); exact = on == "object" }
+        "isBetweenProperties" => { s.put("minProperties", js_argument(args, "minimum")?); s.put("maxProperties", js_argument(args, "maximum")?); exact = on == "object" }
+        "isPropertyNames" => { if !args.is_object() && !args.is_bool() { return .None }; s.put("propertyNames", args.clone()); exact = on == "object" }
+        "isUnique" => s.put("uniqueItems", .Bool { value: true })
+        "isPattern" => {
+            let flags = if args.get_view("flags") is .Some(f) { f.as_str() ?? "" } else { "" }
+            // "g" and "d" change nothing here; "y" holds the pattern to the start of the text
+            let more = flags.replace("g", "").replace("d", "").replace("u", "")
+            if more != "" && more != "y" { return .None }
+            let source = js_argument(args, "source")?
+            s.put("pattern", if more == "y" { js_text("^(?:${source.as_str() ?? ""})") } else { source })
+        }
+        "isTrimmed" => s.put("pattern", js_text("^\\S[\\s\\S]*\\S$$|^\\S$$|^$$"))
+        "isUUID" => {
+            let v: Option<i64> = if args.is_number() { args.as_i64() } else if args.get_view("version") is .Some(n) { n.as_i64() } else { .None }
+            let any = "|00000000-0000-0000-0000-000000000000|[fF]{8}-[fF]{4}-[fF]{4}-[fF]{4}-[fF]{12}"
+            let digit = if v is .Some(n) { "${n}" } else { "[1-8]" }
+            let rest = if v is .Some(_) { "" } else { any }
+            s.put("pattern", js_text("^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-${digit}[0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}${rest})$$"))
+            s.put("format", js_text("uuid"))
+        }
+        "isGUID" => s.put("pattern", js_text(GUID))
+        "isULID" => s.put("pattern", js_text(ULID))
+        "isAscii" => s.put("pattern", js_text(ASCII))
+        "isBase64" => s.put("pattern", js_text("^([0-9a-zA-Z+/]{4})*(([0-9a-zA-Z+/]{2}==)|([0-9a-zA-Z+/]{3}=))?$$"))
+        "isBase64Url" => s.put("pattern", js_text("^([0-9a-zA-Z-_]{4})*(([0-9a-zA-Z-_]{2}(==)?)|([0-9a-zA-Z-_]{3}(=)?))?$$"))
+        "isStartingWith" => s.put("pattern", js_text("^${escape_pattern(js_argument(args, "startsWith")?.as_str() ?? "")}"))
+        "isEndingWith" => s.put("pattern", js_text("${escape_pattern(js_argument(args, "endsWith")?.as_str() ?? "")}$$"))
+        "isIncluding" => s.put("pattern", js_text(escape_pattern(js_argument(args, "includes")?.as_str() ?? "")))
+        // Letters beyond a to z are left to the rule itself.
+        "isUppercased" => { s.put("pattern", js_text("^[^a-z]*$$")); exact = false }
+        "isLowercased" => { s.put("pattern", js_text("^[^A-Z]*$$")); exact = false }
+        "isCapitalized" => { s.put("pattern", js_text("^(?:[^a-z][\\s\\S]*)?$$")); exact = false }
+        "isUncapitalized" => { s.put("pattern", js_text("^(?:[^A-Z][\\s\\S]*)?$$")); exact = false }
+        _ => return .None
+    }
+    .Some(Fragment { sheet: s, exact })
+}
+priv const GUID: str = "^([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$$"
+priv const ASCII: str = "^[\\x00-\\x7F]*$$"
+
+/// The argument by its name in Effect, or the only one there is.
+priv fn js_argument(args: std.json.Value, name: str) -> Option<std.json.Value> {
+    if args.is_null() { return .None }
+    if !args.is_object() { return .Some(args.clone()) }
+    if args.get_view(name) is .Some(v) { .Some(v.to_owned()) } else { .None }
+}
+priv fn js_flag(args: std.json.Value, name: str) -> bool { args.get_view(name) is .Some(v) && v.as_bool() == .Some(true) }
+
+/// A length means characters for a string and items for a list. Without a known type both are said.
+/// The rule counts UTF-16 units and JSON Schema characters, of which one may be two units. So a least is halved,
+/// that no good text is refused, and only "not empty" and "empty" say the same as the rule.
+priv fn js_sized(mut s: Sheet, min: Option<std.json.Value>, max: Option<std.json.Value>, on: str) -> bool {
+    if on == "string" || on == "" {
+        if min is .Some(n) { let units = n.as_i64() ?? 0; s.put("minLength", int((units + 1) / 2)) }
+        if max is .Some(n) { s.put("maxLength", n.clone()) }
+    }
+    if on == "array" || on == "" {
+        if min is .Some(n) { s.put("minItems", n.clone()) }
+        if max is .Some(n) { s.put("maxItems", n.clone()) }
+    }
+    let least = if min is .Some(n) { n.as_i64() ?? 0 } else { 0 }
+    let most = if max is .Some(n) { n.as_i64() ?? 1 } else { 0 }
+    on == "array" || (on == "string" && least <= 1 && most == 0)
+}
+
+/// Text as a pattern that finds just that text.
+pub fn escape_pattern(s: str) -> str {
+    let out = s.replace("\\", "\\\\")
+    for c in ["/", "^", "$$", "*", "+", "?", ".", "(", ")", "|", "[", "]", "{", "}"] { out = out.replace(c, "\\${c}") }
+    out
+}
+
+// merging
+
+priv const LOWER: [str; 5] = ["minimum", "exclusiveMinimum", "minLength", "minItems", "minProperties"]
+priv const UPPER: [str; 5] = ["maximum", "exclusiveMaximum", "maxLength", "maxItems", "maxProperties"]
+
+/// Both schemas at once. `inline`: the keywords of `right` may stand among those of `left`.
+priv fn js_both(move left: Sheet, move right: Sheet, inline: bool) -> Sheet {
+    if left.len() == 0 { return right }
+    if right.len() == 0 { return left }
+    let l = left.text("type")
+    let r = right.text("type")
+    if (l == "number" || l == "integer") && (r == "number" || r == "integer") {
+        right.cut("type")
+        if r == "integer" { left.put("type", js_text("integer")) }
+        if right.len() == 0 { return left }
+    }
+    if inline { if js_tightened(left, right) is .Some(both) { return both } }
+    let members: Vec<std.json.Value> = if right.len() == 1 && right.has("allOf") { right.list("allOf") } else { [right.value()] }
+    if left.has("allOf") {
+        let all = left.list("allOf")
+        for m in move members { all.push(move m) }
+        left.put("allOf", js_list(all))
+        return left
+    }
+    if left.has("$$ref") {
+        let all: Vec<std.json.Value> = [left.value()]
+        for m in move members { all.push(move m) }
+        return Sheet.with("allOf", js_list(all))
+    }
+    left.put("allOf", js_list(members))
+    left
+}
+priv fn js_tightened(left: Sheet, right: Sheet) -> Option<Sheet> {
+    if left.has("$$ref") || right.has("allOf") { return .None }
+    let out = left.clone()
+    for i in 0..right.keys.len() {
+        let k = right.keys[i].clone()
+        let .Some(old) = left.get(k) else { out.put(k, right.values[i].clone()); continue }
+        let lower = for x in LOWER { if x == k { break true } } else { false }
+        let upper = for x in UPPER { if x == k { break true } } else { false }
+        if !lower && !upper { return .None }
+        let a = old.as_f64()?
+        let b = right.values[i].as_f64()?
+        if (lower && b > a) || (upper && b < a) { out.put(k, right.values[i].clone()) }
+    }
+    if out.number("minimum") is .Some(m) { if out.number("exclusiveMinimum") is .Some(x) { out.cut(if x >= m { "minimum" } else { "exclusiveMinimum" }) } }
+    if out.number("maximum") is .Some(m) { if out.number("exclusiveMaximum") is .Some(x) { out.cut(if x <= m { "maximum" } else { "exclusiveMaximum" }) } }
+    .Some(out)
+}
+
+/// A name as a part of a JSON Pointer in a URI.
+priv fn escape_token(name: str) -> str {
+    let s = name.replace("~", "~0").replace("/", "~1")
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let kept = b < 128 && (is_plain(b) || is_mark(b))
+        if kept { out.push(s[i..i + 1]) } else {
+            let high = b.to_u64() / 16
+            let low = b.to_u64() % 16
+            out.push("%")
+            out.push("0123456789ABCDEF"[high..high + 1])
+            out.push("0123456789ABCDEF"[low..low + 1])
+        }
+    }
+    out
+}
+priv fn is_mark(b: u8) -> bool { let i = 0; let marks = ";,/?:@&=+$$-_.!~*'()"; while i < marks.len() { if marks.byte(i) == b { return true }; i = i + 1 }; false }
+
+// other dialects
+
+priv enum Turn { ToDraft07, ToOpenApi31, ToOpenApi30, FromDraft07, FromOpenApi31, FromOpenApi30, Strict }
+
+/// Rewrites a schema and every schema in it, the inner ones first. Leaves alone what only looks like
+/// a schema, such as an example.
+priv fn js_turn(v: std.json.Value, how: Turn) -> std.json.Value fails { DocError } {
+    if !v.is_object() { return v.clone() }
+    let s = Sheet.of(v)
+    for i in 0..s.keys.len() {
+        let now = s.values[i].clone()
+        match s.keys[i] {
+            "properties" | "patternProperties" | "$$defs" | "definitions" | "dependentSchemas" => {
+                let inner = Sheet.of(now)
+                for k in 0..inner.keys.len() { let one = inner.values[k].clone(); inner.values[k] = js_turn(one, how)? }
+                if now.is_object() { s.values[i] = inner.value() }
+            }
+            "items" | "additionalItems" | "prefixItems" | "allOf" | "anyOf" | "oneOf" | "additionalProperties" | "propertyNames" | "not" | "contains" | "if" | "then" | "else" | "unevaluatedItems" | "unevaluatedProperties" | "contentSchema" => {
+                if now is .List { items } {
+                    let all: Vec<std.json.Value> = []
+                    for k in 0..items.len() { all.push(js_turn(items[k], how)?) }
+                    s.values[i] = js_list(all)
+                } else { s.values[i] = js_turn(now, how)? }
+            }
+            _ => ()
+        }
+    }
+    match how {
+        .ToDraft07 => to_draft07(move s)
+        .ToOpenApi31 => s.value()
+        .ToOpenApi30 => to_openapi30(move s)?
+        .FromDraft07 => from_draft07(move s)
+        .FromOpenApi31 => { moved_ref(mut s, "#/components/schemas/"); one_example(mut s); s.value() }
+        .FromOpenApi30 => from_openapi30(move s)
+        .Strict => strict_step(move s)
+    }
+}
+priv fn moved_ref(mut s: Sheet, from: str) { let r = s.text("$$ref"); if r.starts_with(from) { s.put("$$ref", js_text(r.replace(from, "#/$$defs/"))) } }
+priv fn one_example(mut s: Sheet) {
+    let .Some(x) = s.get("example") else { return }
+    s.cut("example")
+    let all: Vec<std.json.Value> = [x.clone()]
+    for y in s.list("examples") { if !all.contains(y) { all.push(y.clone()) } }
+    s.put("examples", js_list(all))
+}
+
+priv fn to_draft07(move s: Sheet) -> std.json.Value {
+    let r = s.text("$$ref")
+    if r.starts_with("#/$$defs/") { s.put("$$ref", js_text(r.replace("#/$$defs/", "#/definitions/"))) }
+    if s.get("prefixItems") is .Some(first) {
+        let more = s.get("items")
+        s.cut("prefixItems")
+        s.put("items", first.clone())
+        if more is .Some(m) { s.put("additionalItems", m.clone()) }
+    }
+    s.value()
+}
+
+/// OpenAPI 3.0 knows no lists by place, no rules for keys and no type "null"; bounds that are
+/// excluded are said with a flag, and there is one example.
+priv fn to_openapi30(move s: Sheet) -> std.json.Value fails { DocError } {
+    for k in ["contentEncoding", "contentMediaType", "contentSchema"] { s.cut(k) }
+    for k in ["prefixItems", "propertyNames"] { if s.has(k) { fail doc_error("Cannot convert JSON Schema keyword \"${k}\" to OpenAPI 3.0: it has no equivalent.") } }
+    for k in ["minimum", "maximum"] {
+        let out = if k == "minimum" { "exclusiveMinimum" } else { "exclusiveMaximum" }
+        if s.get(out) is .Some(n) { if n.is_number() { s.put(k, n.clone()); s.put(out, .Bool { value: true }) } }
+    }
+    if s.has("examples") { let all = s.list("examples"); s.cut("examples"); if all.len() > 0 { s.put("example", all[0].clone()) } }
+    if s.text("type") == "array" {
+        if !s.has("items") { s.put("items", Sheet.new().value()) }
+        if s.get("items") == .Some(std.json.Value.Bool { value: false }) { s.put("items", Sheet.new().value()); s.put("maxItems", std.json.Value.from_i64(0)) }
+    }
+    if s.text("type") == "null" { s.cut("type"); s.put("nullable", .Bool { value: true }); s.put("enum", js_list([std.json.Value.Null])) }
+    for k in ["anyOf", "oneOf"] {
+        if !s.has(k) { continue }
+        let null = Sheet.with("nullable", .Bool { value: true })
+        null.put("enum", js_list([std.json.Value.Null]))
+        let nothing = null.value()
+        let left: Vec<std.json.Value> = []
+        let found = false
+        for m in s.list(k) { if m == nothing { found = true } else { left.push(m.clone()) } }
+        if !found || left.len() == 0 { continue }
+        if left.len() > 1 { s.put(k, js_list(left)); s.put("nullable", .Bool { value: true }); continue }
+        s.cut(k)
+        let only = Sheet.of(left[0])
+        if only.has("$$ref") { only = Sheet.with("allOf", js_list([left[0].clone()])) }
+        if only.has("enum") { let all = only.list("enum"); all.push(.Null); only.put("enum", js_list(all)) }
+        only.put("nullable", .Bool { value: true })
+        for i in 0..s.keys.len() { only.put(s.keys[i], s.values[i].clone()) }
+        return only.value()
+    }
+    s.value()
+}
+priv fn from_draft07(move s: Sheet) -> std.json.Value {
+    moved_ref(mut s, "#/definitions/")
+    if s.has("$$ref") {
+        // Beside a reference draft-07 ignores everything.
+        let r = s.get("$$ref") ?? .Null
+        let defs = s.get("definitions")
+        s = Sheet.with("$$ref", r)
+        if defs is .Some(d) { s.put("definitions", d.clone()) }
+    }
+    if s.get("items") is .Some(x) {
+        if x.is_array() {
+            let more = s.get("additionalItems")
+            s.put("prefixItems", x.clone())
+            if more is .Some(m) { s.put("items", m.clone()) } else { s.cut("items") }
+        }
+    }
+    s.cut("additionalItems")
+    if s.get("definitions") is .Some(d) { s.cut("definitions"); s.put("$$defs", d.clone()) }
+    s.value()
+}
+priv fn from_openapi30(move s: Sheet) -> std.json.Value {
+    moved_ref(mut s, "#/components/schemas/")
+    if s.has("$$ref") { return Sheet.with("$$ref", js_text(s.text("$$ref"))).value() }
+    one_example(mut s)
+    for k in ["minimum", "maximum"] {
+        let out = if k == "minimum" { "exclusiveMinimum" } else { "exclusiveMaximum" }
+        let .Some(x) = s.get(out) else { continue }
+        let .Some(on) = x.as_bool() else { continue }
+        s.cut(out)
+        if on { if s.get(k) is .Some(n) { s.put(out, n.clone()); s.cut(k) } }
+    }
+    let null = s.get("nullable") == .Some(std.json.Value.Bool { value: true })
+    s.cut("nullable")
+    if !null || !s.has("type") { return s.value() }
+    if s.has("enum") && !s.list("enum").contains(.Null) { let all = s.list("enum"); all.push(.Null); s.put("enum", js_list(all)) }
+    s.put("type", js_list([js_text(s.text("type")), js_text("null")]))
+    s.value()
+}
+
+// an object to change
+
+/// An object of JSON with its keys in order; for this package itself. Its methods are used from several files, and those of
+/// a private type can't be.
+pub struct Sheet { pub keys: Vec<str>, pub values: Vec<std.json.Value> }
+pub fn Sheet.new() -> Sheet { Sheet { keys: [], values: [] } }
+pub fn Sheet.with(key: str, move v: std.json.Value) -> Sheet { Sheet { keys: [key.clone()], values: [v] } }
+pub fn Sheet.of(v: std.json.Value) -> Sheet {
+    let out = Sheet.new()
+    let .Object { keys, .. } = v else { return out }
+    for i in 0..keys.len() { if v.get_view(keys[i]) is .Some(x) { out.put(keys[i], x.to_owned()) } }
+    out
+}
+/// With one more.
+pub fn Sheet.and(move s: Sheet, key: str, move v: std.json.Value) -> Sheet { s.put(key, move v); s }
+/// With all of another.
+pub fn Sheet.with_all(move s: Sheet, more: Sheet) -> Sheet { for i in 0..more.len() { s.put(more.keys[i], more.values[i].clone()) }; s }
+pub fn Sheet.len(s: Sheet) -> u64 { s.keys.len() }
+priv fn Sheet.find(s: Sheet, key: str) -> Option<u64> { for i in 0..s.keys.len() { if s.keys[i] == key { return .Some(i) } }; .None }
+pub fn Sheet.has(s: Sheet, key: str) -> bool { s.find(key) is .Some(_) }
+pub fn Sheet.get(s: Sheet, key: str) -> Option<std.json.Value> { if s.find(key) is .Some(i) { .Some(s.values[i].clone()) } else { .None } }
+pub fn Sheet.put(mut s: Sheet, key: str, move v: std.json.Value) { if s.find(key) is .Some(i) { s.values[i] = v } else { s.keys.push(key.clone()); s.values.push(move v) } }
+pub fn Sheet.cut(mut s: Sheet, key: str) { if s.find(key) is .Some(i) { let _ = s.keys.try_remove(i); let _ = s.values.try_remove(i) } }
+pub fn Sheet.text(s: Sheet, key: str) -> str { if s.find(key) is .Some(i) { s.values[i].as_str() ?? "" } else { "" } }
+pub fn Sheet.number(s: Sheet, key: str) -> Option<f64> { if s.find(key) is .Some(i) { s.values[i].as_f64() } else { .None } }
+pub fn Sheet.list(s: Sheet, key: str) -> Vec<std.json.Value> { let out: Vec<std.json.Value> = []; if s.get(key) is .Some(v) { if v is .List { items } { for i in 0..items.len() { out.push(items[i].clone()) } } }; out }
+pub fn Sheet.value(s: Sheet) -> std.json.Value { let o = Obj.new(); for i in 0..s.keys.len() { o.put(s.keys[i], s.values[i].clone()) }; o.finish() }
+
+priv fn js_text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+priv fn js_list(xs: Vec<std.json.Value>) -> std.json.Value { let out = std.buf.new<std.json.Value>(); for x in xs { out.push(x.clone()) }; .List { items: out } }

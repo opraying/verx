@@ -1,0 +1,96 @@
+/// Recording, for Android. It hears nothing while another app is in front: Android shuts the microphone then.
+namespace sounds_android
+
+const MAY: str = "android.permission.RECORD_AUDIO"
+
+pub layer Recorder: sounds.Microphone needs { ui_android.Kit, ui_android.Views } {
+    let tape: std.sync.Mutex<Tape> = std.sync.Mutex.new(Tape {});
+    defer stopped(tape);
+    fn start(path: str) { tape.with { mut t => t.start(path) } }
+    fn pause() { tape.with { mut t => if t.step is .Recording(_, _) { t.done = t.length(); t.since = .None; t.step = .Paused(t.done); if t.machine is .Some(m) { recorder(m).pause() } } } }
+    fn go_on() { tape.with { mut t => if t.step is .Paused(_) { t.since = .Some(moment()); t.step = .Recording(t.done, 0.0); if t.machine is .Some(m) { recorder(m).resume() } } } }
+    fn stop() -> f64 { tape.with { mut t => t.stop() } }
+    fn end() {
+        let path = tape.with { mut t => let p = if t.machine is .Some(_) { t.path.clone() } else { "" }; let _ = t.stop(); p }
+        if path.is_empty() { return }
+        let f = android.java.io.File.new(path)
+        let _ = f.get().delete()
+        f.release()
+    }
+    fn now() -> sounds.Take { tape.with { mut t => t.now() } }
+}
+
+fn stopped(tape: std.sync.Mutex<Tape>) needs { ui_android.Kit } { tape.with { mut t => let _ = t.stop() } }
+
+struct Tape {
+    path: str = ""
+    step: sounds.Take = .Idle
+    /// Owned.
+    machine: Option<jni.Ref> = .None
+    /// How long it was before the last pause, and since when it goes: Android does not say how long it is.
+    done: f64 = 0.0
+    since: Option<f64> = .None
+}
+
+fn recorder(r: jni.Ref) -> android.media.MediaRecorder { jni.Handle.wrap(r) }
+fn moment() -> f64 needs { ui_android.Kit } { android.os.SystemClock.elapsed_realtime().to_f64() / 1000.0 }
+fn Tape.length(t: Tape) -> f64 needs { ui_android.Kit } { t.done + (if t.since is .Some(s) { moment() - s } else { 0.0 }) }
+
+fn Tape.start(mut t: Tape, path: str) needs { ui_android.Kit, ui_android.Views } {
+    let _ = t.stop()
+    t.path = path.clone()
+    if !path.ends_with(".m4a") { t.step = .Not(trouble.failed("Android records .m4a only")); return }
+    if ui_android.has_leave(MAY) { t.begin(); return }
+    // An answer to a question before this one.
+    let _ = ui_android.Views.said(sounds.ALLOWED)
+    t.step = if ui_android.ask_leave(sounds.ALLOWED, [MAY]) { .Asking } else { .Not(trouble.not_now("There is no window to ask in")) }
+}
+
+fn Tape.begin(mut t: Tape) needs { ui_android.Kit } {
+    // One channel, for one voice needs no more.
+    let made = android.media.MediaRecorder.new()
+    let m = made.get()
+    let fine = try {
+        jni.attempt() {
+            m.set_audio_source(android.media.MediaRecorderAudioSource.MIC)
+            m.set_output_format(android.media.MediaRecorderOutputFormat.MPEG_4)
+            m.set_audio_encoder(android.media.MediaRecorderAudioEncoder.AAC)
+            m.set_audio_channels(1)
+            m.set_audio_sampling_rate(44100)
+            m.set_audio_encoding_bit_rate(96000)
+            m.set_output_file(t.path)
+        }?
+        m.prepare()?
+        jni.attempt() { m.start() }?
+        ""
+    } catch { jni.Thrown { what } => ui_android.plain_words(what) }
+    if !fine.is_empty() { m.release(); made.release(); t.step = .Not(trouble.failed(fine)); return }
+    t.machine = .Some(made.into_ref())
+    t.done = 0.0
+    t.since = .Some(moment())
+    t.step = .Recording(0.0, 0.0)
+}
+
+fn Tape.now(mut t: Tape) -> sounds.Take needs { ui_android.Kit, ui_android.Views } {
+    for s in ui_android.Views.said(sounds.ALLOWED) { if t.step == .Asking { if s.allowed { t.begin() } else { t.step = .Not(trouble.refused("The microphone is not allowed")) } } }
+    if t.step is .Recording(_, _) && t.machine is .Some(m) {
+        // The loudest since the last question; 0 the first time.
+        let peak = recorder(m).max_amplitude().to_f64()
+        t.step = .Recording(t.length(), if peak < 1.0 { 0.0 } else { sounds.loudness(20.0 * std.f64.log10(peak / 32767.0)) })
+    }
+    t.step.clone()
+}
+
+fn Tape.stop(mut t: Tape) -> f64 needs { ui_android.Kit } {
+    let length = t.length()
+    t.step = .Idle
+    t.done = 0.0
+    t.since = .None
+    let .Some(r) = t.machine else { return 0.0 }
+    t.machine = .None
+    // It throws when nothing was recorded yet, and leaves no file that can be played.
+    let whole = try { jni.attempt() { recorder(r).stop() }?; true } catch { jni.Thrown { .. } => false }
+    recorder(r).release()
+    jni.release_ref(r)
+    if whole { length } else { 0.0 }
+}

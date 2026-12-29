@@ -1,0 +1,211 @@
+namespace serving_trial
+
+const NEAR: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+const MINUTE: u64 = 60_000_000_000
+const SECRET: str = "kept-to-itself-4711"
+
+bundle Here = { http.Call, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks }
+
+/// What a server said and how it ended.
+struct Ran { said: str, end: str, ms: u64 }
+
+linear struct Server { child: std.sys.IoChild, said: std.bytes.Bytes }
+
+fn begin(which: str, env: Vec<str>) -> Server needs { Here } fails { std.sys.IoError } { started("serve", which, env)? }
+fn started(what: str, with: str, env: Vec<str>) -> Server needs { Here } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    std.sys.arg(mut cmd, what)
+    std.sys.arg(mut cmd, with)
+    cmd.env = .Some(env.clone())
+    Server { child: std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?, said: std.bytes.Bytes.new() }
+}
+fn settings(db: str) -> Vec<str> { ["TRIAL_DB=$db", "TRIAL_KEY=$SECRET"] }
+
+fn Server.text(s: Server) -> str { std.text.from_utf8_lossy(s.said.view_of()) }
+/// Reads what it says next; no when it says no more.
+fn Server.more(mut s: Server) -> bool needs { std.sys.Process } { (s.child.read_stderr_within(mut s.said, MINUTE) ?? 0) > 0 }
+fn Server.hear(mut s: Server, text: str) needs { std.sys.Process } { while !s.text().contains(text) && s.more() {} }
+/// How to reach it; nothing if it never listened.
+fn Server.port(mut s: Server) -> Option<str> needs { std.sys.Process } {
+    loop {
+        for line in s.text().split("\n") { if line.starts_with("listens on port ") && s.text().contains("$line\n") { return .Some("http://127.0.0.1:${line["listens on port ".len()..]}") } }
+        if !s.more() { return .None }
+    }
+}
+fn Server.tell(s: Server, signal: i32 = std.os.SIGTERM) needs { std.sys.Process } { let _ = try std.sys.Process.kill(s.child.pid().to_u64(), signal) }
+/// Waits until it has ended.
+fn Server.over(move s: Server) -> Ran needs { Here } fails { std.sys.IoError } {
+    let from = std.sys.Clock.now()
+    while s.more() {}
+    let Server { child, said } = move s
+    let end = child.close()?
+    Ran { said: std.text.from_utf8_lossy(said.view_of()), end: "${end.status}", ms: (std.sys.Clock.now() - from) / 1_000_000 }
+}
+
+fn noted(base: str, text: str, ms: u64) -> str needs { http.Call } {
+    let api = Notes.Http.Client { base: base.clone() }
+    match try api.add(Draft { text: text.clone(), ms }) { .Ok(t) => t, .Err(_) => "no answer" }
+}
+fn list(base: str) -> str needs { http.Call } {
+    let api = Notes.Http.Client { base: base.clone() }
+    match try api.list() { .Ok(all) => std.text.join(all, " "), .Err(_) => "no answer" }
+}
+
+/// Writes a note, sends the signal while it is being written, and waits for the end.
+fn told_to_stop(mut s: Server, base: str, text: str, ms: u64) -> str needs { Here } {
+    scope {
+        let asking = fork { noted(base, text, ms) }
+        s.hear("begun")
+        s.tell()
+        let answer = asking.join_ok()
+        answer
+    }
+}
+
+/// Ctrl-C while a note is being written, and once more.
+fn interrupted(db: str) -> u64 needs { Here } fails { std.sys.IoError } {
+    let s = begin("new", settings(db))?
+    let base = s.port() ?? "nowhere"
+    let before = list(base)
+    let six = scope {
+        let asking = fork { noted(base, "six", 2000) }
+        s.hear("begun")
+        s.tell(std.os.SIGINT)
+        asking.join_ok()
+    }
+    let once = s.over()?
+    let shut = closed(db)
+    let s = begin("new", settings(db))?
+    let base = s.port() ?? "nowhere"
+    let between = list(base)
+    let (seven, twice) = scope {
+        let asking = fork { noted(base, "seven", 4000) }
+        s.hear("begun")
+        s.tell(std.os.SIGINT)
+        std.sys.Clock.sleep(std.time.millis(500))
+        s.tell(std.os.SIGINT)
+        let ran = try s.over()
+        (asking.join_ok(), ran)
+    }
+    let twice = twice?
+    let s = begin("new", settings(db))?
+    let base = s.port() ?? "nowhere"
+    let after = list(base)
+    s.tell()
+    let _ = s.over()?
+    holds("Ctrl-C is as SIGTERM: it answers first and closes the database last", six == "six" && between == "$before six" && once.end == "code(0)" && once.said.trim().ends_with("ended") && shut, "answered $six, ended with ${once.end}, closed $shut")
+        + holds("a second Ctrl-C ends it at once, and the file is whole", seven == "no answer" && twice.end == "code(130)" && twice.ms < 1500 && after == between, "answered $seven, ended with ${twice.end} after ${twice.ms} ms, $after")
+}
+
+/// One thing that has to be so, and what was seen.
+fn holds(what: str, ok: bool, seen: str) -> u64 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("${if ok { "well " } else { "WRONG" }} $what: $seen"); if ok { 0 } else { 1 } }
+
+fn no_settings() -> u64 needs { Here } fails { std.sys.IoError } {
+    let none = begin("new", [])?.over()?
+    let port = begin("new", ["TRIAL_KEY=$SECRET", "TRIAL_PORT=many"])?.over()?
+    holds("what is missing is said at once", none.end == "code(2)" && none.said.contains("TRIAL_DB") && none.said.contains("TRIAL_KEY"), "${none.end} ${none.said}")
+        + holds("so is what does not do, without the key", port.end == "code(2)" && port.said.contains("TRIAL_DB") && port.said.contains("TRIAL_PORT") && !port.said.contains(SECRET), "${port.end} ${port.said}")
+}
+
+/// Whether the file was closed: the last to leave takes the log of what was written away.
+fn closed(db: str) -> bool needs { std.sys.Fs } { !(std.sys.Fs.exists("$db-wal") ?? true) }
+
+fn old_and_new(db: str) -> u64 needs { Here } fails { std.sys.IoError } {
+    let first = begin("old", settings(db))?
+    let base = first.port() ?? "nowhere"
+    let one = noted(base, "one", 0)
+    first.tell()
+    let ran = first.over()?
+    let second = begin("new", settings(db))?
+    let base = second.port() ?? "nowhere"
+    let there = list(base)
+    let two = told_to_stop(mut second, base, "two", 2000)
+    let was = second.over()?
+    let shut = closed(db)
+    holds("a new file", one == "one" && ran.end == "code(0)", ran.said)
+        + holds("an old file is brought up to date", there == "one" && was.said.contains("schema: 1 new steps"), there)
+        + holds("told to stop, it answers first and closes the database last", two == "two" && was.end == "code(0)" && was.said.contains("\"status\":201") && was.said.trim().ends_with("ended") && shut, "answered $two, ended with ${was.end}, closed $shut\n${was.said}")
+        + holds("the key is nowhere", !was.said.contains(SECRET), "")
+}
+
+fn broken(db: str) -> u64 needs { Here } fails { std.sys.IoError } {
+    let s = begin("broken", settings(db))?
+    let base = s.port()
+    // It has ended already, unless it is wrong: then nobody else would stop it.
+    if base is .Some(_) { s.tell() }
+    let ran = s.over()?
+    holds("a step that fails", base is .None && ran.end == "code(1)" && ran.said.contains("nowhere"), "${ran.end} ${ran.said}")
+}
+
+fn too_long(db: str) -> u64 needs { Here } fails { std.sys.IoError } {
+    let s = begin("new", settings(db))?
+    let base = s.port() ?? "nowhere"
+    let there = list(base)
+    let from = std.sys.Clock.now()
+    let answer = told_to_stop(mut s, base, "three", 8000)
+    let ms = (std.sys.Clock.now() - from) / 1_000_000
+    let ran = s.over()?
+    let again = begin("new", settings(db))?
+    let base = again.port() ?? "nowhere"
+    let after = list(base)
+    again.tell()
+    let last = again.over()?
+    holds("after a step that failed all is there", there == "one two", there)
+        + holds("who takes more than 5 seconds is cut off", answer == "no answer" && ms >= 4500 && ms < 7500, "$answer after $ms ms, ended with ${ran.end} ${ran.ms} ms later")
+        + holds("and the file is whole", after.starts_with("one two") && last.end == "code(0)", after)
+}
+
+/// Copied while a note is being written, by a process of its own, and then served in the place of the first.
+fn restored(db: str) -> u64 needs { Here } fails { std.sys.IoError } {
+    let s = begin("new", settings(db))?
+    let base = s.port() ?? "nowhere"
+    let before = list(base)
+    let copy = "$db-copy"
+    let (made, four) = scope {
+        let asking = fork { noted(base, "four", 1000) }
+        s.hear("begun")
+        let made = try { started("backup", copy, settings(db))?.over()? }
+        (made, asking.join_ok())
+    }
+    s.tell()
+    let _ = s.over()?
+    let made = made?
+    let again = begin("new", settings(copy))?
+    let base = again.port() ?? "nowhere"
+    let there = list(base)
+    let five = noted(base, "five", 0)
+    again.tell()
+    let ran = again.over()?
+    holds("a copy is made while it is served", made.end == "code(0)" && four == "four", "${made.end} after ${made.ms} ms ${made.said}")
+        + holds("and is served as the first was", there == before && five == "five" && ran.end == "code(0)", there)
+}
+
+fn all() -> u64 needs { Here } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let db = dir.join("notes.db")?
+    no_settings()? + old_and_new(db)? + broken(db)? + too_long(db)? + interrupted(db)? + restored(db)?
+}
+
+/// 0: it was told to stop and did; 1: it could not start; 2: what it was given does not do.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() == 2 && args[0] == "serve" {
+            let settings = settings_of() ?? return 2
+            let how = try { provide { database_sqlite.Engine } { provide { database_sqlite.File(settings.db.clone(), database_sqlite.Options { setup: "pragma synchronous = full" }) } { serve(settings, args[1]) } } }
+            match how { .Ok(n) => { std.sys.Stdio.eprintln("ended"); return n }, .Err(e) => { std.sys.Stdio.eprintln("the database cannot be opened: $e"); return 1 } }
+        }
+        if args.len() == 2 && args[0] == "backup" {
+            let settings = settings_of() ?? return 2
+            let how = try { provide { database_sqlite.Engine } { provide { database_sqlite.File(settings.db.clone(), database_sqlite.Options { make: false }) } { try database_backup.save(args[1]) } } }
+            match how {
+                .Ok(.Ok(_)) => return 0
+                .Ok(.Err(e)) => std.sys.Stdio.eprintln("$e")
+                .Err(e) => std.sys.Stdio.eprintln("the database cannot be opened: $e")
+            }
+            return 1
+        }
+        provide { http.DnsLookup, http.ClientFetch(NEAR), http.Call.FromClient } { match try all() { .Ok(0) => 0, .Ok(_) => 1, .Err(e) => { std.sys.Stdio.eprintln("$e"); 1 } } }
+    }
+}

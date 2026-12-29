@@ -1,0 +1,297 @@
+/// All libraries together, and what becomes of their types.
+namespace linux_bindgen
+
+pub struct Model {
+    pub libraries: Vec<Library>,
+    kinds: Map<str, Kind>,
+    /// Structs that go by value, and how the others are counted.
+    values: Set<str>,
+    counted: Map<str, str>,
+    /// The structs of classes by their names, and by those of their classes.
+    tables: Map<str, Table>,
+    /// Functions of interfaces that are called without a look at whether they are there: `needed.txt`.
+    pub needed: Set<str>,
+}
+
+/// What a type is in Blood, by its name in full.
+@derive(Eq) pub enum Type {
+    Unit,
+    Number(str),
+    Bool,
+    Text,
+    Enum(str),
+    Flags(str),
+    /// Something counted: an object, an interface, an opaque record.
+    Object(str),
+    /// A struct with its fields.
+    Value(str),
+    /// Texts up to a null.
+    Texts,
+    /// A `GList` or `GSList` of objects or, without a name, texts.
+    List { of: str, single: bool },
+}
+
+@derive(Show) pub struct Unsupported { pub why: str }
+
+/// The names that WebKitGTK gives itself in C, which leave those of Apple's frameworks free: a program for both may have a
+/// package of either.
+pub fn package_of(library: str) -> str {
+    match library { "WebKit" => "webkitgtk", "JavaScriptCore" => "jsc", _ => emit.lowercase(library) }
+}
+
+pub fn Model.build(move libraries: Vec<Library>) -> Model {
+    let m = Model { libraries: [], kinds: Map.new(), values: Set.new(), counted: Map.new(), tables: Map.new(), needed: Set.new() }
+    let in_place: Set<str> = Set.new()
+    for l in libraries {
+        for t in l.tables {
+            m.tables.insert(t.name.clone(), t.clone())
+            if !t.of.is_empty() { m.tables.insert("of ${t.of}", t.clone()) }
+        }
+        for k in l.kinds {
+            if !k.name.is_empty() && !m.kinds.contains(k.name) { m.kinds.insert(k.name.clone(), k.clone()) }
+            for f in k.functions { for a in f.args { if a.in_place { let _ = in_place.insert(a.ty.name.clone()) } } }
+        }
+        for f in l.functions { for a in f.args { if a.in_place { let _ = in_place.insert(a.ty.name.clone()) } } }
+    }
+    m.libraries = move libraries
+    let names = m.kinds.keys_view().to_vec()
+    // A struct may be made of others, in whatever order.
+    for _ in 0..4u64 {
+        for n in names {
+            let k = m.kinds.get(n) ?? continue
+            if k.sort == .Record && !m.values.contains(n) && m.is_value(k, in_place.contains(n)) { let _ = m.values.insert(n.clone()) }
+        }
+    }
+    for n in names {
+        let how = m.counting(n)
+        if !how.is_empty() { m.counted.insert(n.clone(), how) }
+    }
+    m
+}
+
+/// Whether C hands it out as the struct itself. Pointers in it are fine where the caller has the room for it anyway, as
+/// for a `GtkTextIter`: nobody gets to see them.
+fn Model.is_value(m: Model, k: Kind, in_place: bool) -> bool {
+    if !symbol_in(k, "ref").is_empty() || k.has_union || k.fields.is_empty() || is_simd(k.name) { return false }
+    for f in k.fields {
+        if f.ty.c.contains("*") || f.ty.name == "gpointer" {
+            if !in_place { return false }
+            continue
+        }
+        if m.field_type(f.ty) is .None { return false }
+    }
+    true
+}
+
+/// What the compiler of C knows as four numbers in one register. The GIR has it as a struct of four, which would not lie at
+/// a multiple of 16 bytes, where C reads and writes it.
+pub fn is_simd(name: str) -> bool { name == "Graphene.Simd4F" || name == "Graphene.Simd4X4F" }
+
+/// The type of a field in a struct that goes by value.
+fn Model.field_type(m: Model, ty: TypeRef) -> Option<str> {
+    if ty.c.contains("*") || ty.name == "gpointer" { return .Some("u64") }
+    if ty.array is .Some(a) {
+        let .Some(n) = a.fixed else { return .None }
+        if ty.items.len() != 1 { return .None }
+        let of = m.field_type(ty.items[0]) ?? return .None
+        return .Some("[$of; $n]")
+    }
+    if ty.name == "gboolean" { return .Some("i32") }
+    if ty.name == "Graphene.Simd4F" { return .Some("simd<f32, 4>") }
+    if ty.name == "Graphene.Simd4X4F" { return .Some("[simd<f32, 4>; 4]") }
+    if number_type(ty.name) is .Some(n) { return .Some(n) }
+    if m.values.contains(ty.name) { return .Some(ty.name.clone()) }
+    let k = m.kinds.get(ty.name) ?? return .None
+    match k.sort {
+        .Enum => .Some("i32")
+        .Flags => .Some("u32")
+        .Alias => m.field_type(k.stands_for[0])
+        _ => .None
+    }
+}
+
+/// The size of something in a table, which it also lies at a multiple of if it is no table itself.
+fn Model.slot_size(m: Model, s: Slot) -> Option<(u64, u64)> {
+    let one: (u64, u64) = match s.ty {
+        "" | "gsize" | "GType" => (8, 8)
+        "gboolean" | "guint" | "gint" => (4, 4)
+        _ => {
+            let t = m.tables.get(s.ty) ?? return .None
+            (m.place(t, "") ?? return .None, 8)
+        }
+    }
+    .Some((one.0 * s.count, one.1))
+}
+
+/// How many bytes from the start of a class's struct one of its functions is, or its size for no name at all.
+pub fn Model.place(m: Model, t: Table, name: str) -> Option<u64> {
+    let at: u64 = 0
+    for f in t.fields {
+        let (size, step) = m.slot_size(f) ?? return .None
+        at = (at + step - 1) / step * step
+        if f.name == name { return .Some(at) }
+        at = at + size
+    }
+    if name.is_empty() { .Some((at + 7) / 8 * 8) } else { .None }
+}
+
+/// The function that gives an interface's number; empty for a class.
+fn Model.interface_type(m: Model, name: str) -> str {
+    let k = m.kinds.get(name) ?? return ""
+    if k.sort == .Interface { k.get_type.clone() } else { "" }
+}
+
+/// The struct of a class that others can be made from, or of an interface that they can have.
+pub fn Model.table_of(m: Model, k: Kind) -> Option<Table> {
+    if k.sort != .Interface && (k.sort != .Class || m.counting(k.name) != "o") { return .None }
+    .Some((m.tables.get("of ${k.name}") ?? return .None).clone())
+}
+
+/// In the words of `runtime.c`; empty if nobody says how.
+fn Model.counting(m: Model, name: str) -> str {
+    let k = m.kinds.get(name) ?? return ""
+    if k.sort == .Interface { return "o" }
+    if k.sort == .Class {
+        let top = k.clone()
+        loop { top = (m.kinds.get(top.parent) ?? break).clone() }
+        if top.name == "GObject.Object" { return "o" }
+        return if top.ref_with.is_empty() || top.unref_with.is_empty() { "" } else { "r${top.ref_with},${top.unref_with}" }
+    }
+    if k.sort != .Record || m.values.contains(name) { return "" }
+    // A new one floats, as a widget does.
+    if name == "GLib.Variant" { return "rg_variant_ref_sink,g_variant_unref" }
+    if !k.get_type.is_empty() && k.get_type != "intern" { return "b${k.get_type}" }
+    for pair in [("ref", "unref"), ("copy", "free")] {
+        let (more, less) = pair
+        let a = symbol_in(k, more)
+        let b = symbol_in(k, less)
+        if !a.is_empty() && !b.is_empty() { return "r$a,$b" }
+    }
+    ""
+}
+
+fn symbol_in(k: Kind, name: str) -> str {
+    for f in k.functions { if f.name == name && f.args.is_empty() { return f.symbol.clone() } }
+    ""
+}
+
+fn number_type(name: str) -> Option<str> {
+    match name {
+        "gint" | "gint32" | "pid_t" => .Some("i32")
+        "guint" | "guint32" | "gunichar" | "uid_t" | "gid_t" => .Some("u32")
+        "gint64" | "glong" | "gssize" | "goffset" | "off_t" | "time_t" => .Some("i64")
+        "guint64" | "gulong" | "gsize" | "GType" => .Some("u64")
+        "gshort" | "gint16" => .Some("i16")
+        "gushort" | "guint16" => .Some("u16")
+        "gint8" | "gchar" => .Some("i8")
+        "guint8" | "guchar" => .Some("u8")
+        "gfloat" => .Some("f32")
+        "gdouble" => .Some("f64")
+        _ => .None
+    }
+}
+
+/// Whether `library` may name what `owner` declares.
+fn Model.sees(m: Model, library: str, owner: str) -> bool {
+    for l in m.libraries {
+        if l.name == owner { return true }
+        if l.name == library { return false }
+    }
+    false
+}
+
+/// Of a type as `library` uses it. How many stars belong to it is for `stars`.
+pub fn Model.map(m: Model, ty: TypeRef, library: str) -> Type fails { Unsupported } {
+    if ty.array is .Some(a) {
+        let of = if ty.items.len() == 1 { ty.items[0].name.clone() } else { "" }
+        if a.to_null && (of == "utf8" || of == "filename") { return .Texts }
+        fail Unsupported { why: "array of $of" }
+    }
+    match ty.name {
+        "none" => return .Unit
+        "gboolean" => return .Bool
+        "utf8" | "filename" => return .Text
+        "GLib.List" | "GLib.SList" => {
+            if ty.items.len() != 1 { fail Unsupported { why: "list of who knows what" } }
+            let single = ty.name == "GLib.SList"
+            return match m.map(ty.items[0], library)? {
+                .Text => .List { of: "", single }
+                .Object(n) => .List { of: n, single }
+                _ => fail Unsupported { why: "list of ${ty.items[0].name}" }
+            }
+        }
+        _ => {}
+    }
+    if number_type(ty.name) is .Some(n) { return .Number(n) }
+    let k = m.kinds.get(ty.name) ?? fail Unsupported { why: ty.name.clone() }
+    if is_foreign(k.name) { fail Unsupported { why: k.name.clone() } }
+    if !m.sees(library, first_part(k.name)) { fail Unsupported { why: ty.name.clone() } }
+    match k.sort {
+        .Alias => m.map(TypeRef { name: k.stands_for[0].name.clone(), c: ty.c.clone(), items: k.stands_for[0].items.clone(), array: k.stands_for[0].array }, library)?
+        .Enum => .Enum(k.name.clone())
+        .Flags => .Flags(k.name.clone())
+        .Callback => fail Unsupported { why: "callback ${ty.name}" }
+        _ => {
+            if m.values.contains(k.name) { return .Value(k.name.clone()) }
+            if !m.counted.contains(k.name) { fail Unsupported { why: ty.name.clone() } }
+            .Object(k.name.clone())
+        }
+    }
+}
+
+/// How many pointers C's name for it goes through.
+fn stars(c: str) -> u64 {
+    if c == "gpointer" || c == "gconstpointer" { return 1 }
+    std.text.count(c, "*") + if c == "GStrv" { 2 } else { 0 }
+}
+
+/// How many it should be: one for a number would be a place to write to, or many numbers, that nobody told of.
+fn usual_stars(t: Type) -> u64 {
+    match t { .Text | .Object(_) | .Value(_) | .List { .. } => 1, .Texts => 2, _ => 0 }
+}
+
+/// The class above, the nearest that has a package. What adopts an interface is an object, whatever else it is.
+pub fn Model.parent_of(m: Model, k: Kind) -> str {
+    if k.sort == .Class { return if m.kinds.contains(k.parent) { k.parent.clone() } else { "" } }
+    if k.sort != .Interface { return "" }
+    for i in k.interfaces {
+        let p = m.kinds.get(i) ?? continue
+        if p.sort == .Class { return i.clone() }
+    }
+    "GObject.Object"
+}
+
+/// The interfaces that `k` adopts and no class above it does.
+pub fn Model.own_interfaces(m: Model, k: Kind) -> Vec<str> {
+    let above: Set<str> = Set.new()
+    m.add_all_of(m.parent_of(k), mut above)
+    let out: Vec<str> = []
+    for i in k.interfaces {
+        let p = m.kinds.get(i) ?? continue
+        if p.sort == .Interface && !above.contains(i) && !out.contains(i) { out.push(i.clone()) }
+    }
+    out
+}
+
+fn Model.add_all_of(m: Model, name: str, mut to: Set<str>) {
+    let k = m.kinds.get(name) ?? return
+    if !to.insert(name.clone()) { return }
+    m.add_all_of(m.parent_of(k), mut to)
+    for i in k.interfaces { m.add_all_of(i, mut to) }
+}
+
+/// Everything that `name` is, with the way there from `path`; a class before what comes after it.
+pub fn Model.ways(m: Model, name: str, path: str, mut out: Vec<(str, str)>) {
+    let k = m.kinds.get(name) ?? return
+    for (known, _) in out { if known == name { return } }
+    out.push((name.clone(), path.clone()))
+    let up = m.parent_of(k)
+    if !up.is_empty() { m.ways(up, "$path.parent", mut out) }
+    for i in m.own_interfaces(k) { m.ways(i, "$path.${m.cast(i)}", mut out) }
+}
+
+/// `gtk_widget`, for `as_gtk_widget`: no two libraries have the same.
+fn Model.cast(m: Model, name: str) -> str {
+    let k = m.kinds.get(name) ?? return ""
+    snake(k.c)
+}

@@ -1,0 +1,122 @@
+/// Which scroll view the wheel or two fingers move when one is in another. AppKit gives all to the one under the pointer, also when that is
+/// at its end. In a browser what is around it goes on then, unless its class says `overscroll-contain` or `overscroll-none`; so here.
+namespace ui_appkit
+
+/// What the fingers or the wheel move, `on`, until they are let go of; none leaves it to AppKit. `at` is when a wheel turned last.
+struct Wheeling { on: Option<objc.Ref> = .None, at: f64 = 0.0 }
+
+/// Somebody who goes on turning a wheel means what turned before, for this many milliseconds.
+const SAME_WHEEL: f64 = 500.0
+
+/// What one that is scrolled has to say: whether it goes on that way, whether it moves along this axis at all, and what it does at its end.
+@derive(Copy)
+struct Leeway { goes: bool, along: bool, keeps: tailwind.Overscroll }
+
+/// Which of these, from the inside out, is moved. None is the first, as AppKit has it.
+fn moved_by(all: [Leeway]) -> Option<u64> {
+    for i in 0..all.len() {
+        if all[i].goes { return if i == 0 { .None } else { .Some(i) } }
+        // It keeps what is left, and springs back or stands still.
+        if all[i].along && all[i].keeps != .Auto { return if i == 0 { .None } else { .Some(i) } }
+    }
+    .None
+}
+
+/// The scroll views under a point of a view, from the inside out. None at all over a web page, which knows by itself.
+fn reels_at(content: appkit.NsView, x: f64, y: f64) -> Vec<objc.Ref> needs { Kit, Views } {
+    let out: Vec<objc.Ref> = []
+    let up = kept_some(content.hit_test(objc.CgPoint.new(x, y)))
+    while up is .Some(v) {
+        if Views.scrolls_itself(v.handle()) { return [] }
+        if kept_some(appkit.NsScrollView.downcast(v.handle().to<foundation.NsObject>())) is .Some(s) { out.push(s.handle()) }
+        up = kept_some(v.superview())
+    }
+    out
+}
+
+fn reach_of(reel: objc.Ref, dx: f64, dy: f64) -> Leeway needs { Kit, Views } {
+    let s = reel.to<appkit.NsScrollView>()
+    let how = match Views.node_of(reel) { .Some(node) => Views.keeps_scroll_of(node), .None => tailwind.OverscrollSpec {} }
+    let across = dx.abs() > dy.abs()
+    let (seen, whole) = (kept(s.content_view()).handle().to<appkit.NsView>().bounds(), match kept_some(s.document_view()) { .Some(d) => d.frame(), .None => return Leeway { goes: false, along: false, keeps: .Auto } })
+    let (from, long, of, by) = if across { (seen.origin.x, seen.size.width, whole.size.width, dx) } else { (seen.origin.y, seen.size.height, whole.size.height, dy) }
+    Leeway { goes: if by > 0.0 { from > 0.5 } else { from + long < of - 0.5 }, along: of > long + 0.5, keeps: if across { how.across } else { how.down } }
+}
+
+/// The scroll view further out that moves by this much; none if it is the first.
+fn outer_of(content: appkit.NsView, x: f64, y: f64, dx: f64, dy: f64) -> Option<objc.Ref> needs { Kit, Views } {
+    let reels = reels_at(content, x, y)
+    if reels.len() < 2 { return .None }
+    let reaches = [reach_of(r, dx, dy) for r in reels]
+    .Some(reels[moved_by(reaches)?])
+}
+
+/// It is kept for as long, whatever becomes of its page.
+fn Stage.wheels(mut at: Stage, on: Option<objc.Ref>, now: f64) needs { Kit } {
+    let kept_on: Option<objc.Ref> = match on { .Some(r) => .Some(objc.Objects.retain(r)), .None => .None }
+    at.let_wheel_go()
+    at.wheeling = .Some(Wheeling { on: kept_on, at: now })
+}
+
+fn Stage.let_wheel_go(mut at: Stage) needs { Kit } {
+    if at.wheeling is .Some(w) && w.on is .Some(r) { objc.Objects.release(r) }
+    at.wheeling = .None
+}
+
+/// Who gets a scroll event: AppKit's choice, nobody yet, or a scroll view further out. `again` is the first event of these fingers, that waited.
+struct Course { on: Option<objc.Ref> = .None, waits: bool = false, again: Option<objc.Ref> = .None }
+
+/// Fingers that have not moved yet do not say where to: their first event waits for the next. Who gets `again` releases it.
+fn Stage.course(mut at: Stage, event: appkit.NsEvent, content: appkit.NsView, x: f64, y: f64) -> Course needs { Kit, Views } {
+    let (dx, dy) = (event.scrolling_delta_x(), event.scrolling_delta_y())
+    let still = dx == 0.0 && dy == 0.0
+    let now = event.timestamp() * 1000.0
+    let first: Option<objc.Ref> = .None
+    match fingers_of(event) {
+        .None => {
+            if still { return Course {} }
+            if at.wheeling is .Some(w) && now - w.at < SAME_WHEEL { at.wheeling = .Some(Wheeling { on: w.on, at: now }) } else { at.wheels(outer_of(content, x, y, dx, dy), now) }
+        }
+        .Some(.Down) => {
+            at.let_wheel_go()
+            if still {
+                // With only one there is nothing to choose.
+                if reels_at(content, x, y).len() < 2 { return Course {} }
+                if at.began is .Some(old) { objc.Objects.release(old) }
+                at.began = .Some(objc.Objects.retain(event.handle()))
+                return Course { waits: true }
+            }
+            at.wheels(outer_of(content, x, y, dx, dy), now)
+        }
+        .Some(what) => if at.began is .Some(_) {
+            if still && what == .Move { return Course { waits: true } }
+            let on: Option<objc.Ref> = if still { .None } else { outer_of(content, x, y, dx, dy) }
+            at.wheels(on, now)
+            first = std.mem.replace(mut at.began, .None)
+        }
+    }
+    Course { on: match at.wheeling { .Some(w) => w.on, .None => .None }, again: first }
+}
+
+/// Whether `event` goes to a scroll view further out, or waits, and is used up.
+fn Stage.passes_on(mut at: Stage, event: appkit.NsEvent) -> bool needs { Kit, Views } {
+    if event.type_() != .ScrollWheel { return false }
+    let .Some(window) = kept_some(event.window()) else { return false }
+    let .Some(content) = kept_some(window.content_view()) else { return false }
+    let spot = event.location_in_window()
+    if kept_some(content.superview()) is .Some(v) { spot = v.convert_point_from_view(spot, .None) }
+    let to = at.course(event, content, spot.x, spot.y)
+    if to.waits { return true }
+    let app = at.native.to<appkit.NsApplication>()
+    if to.again is .Some(first) {
+        // A scroll view that gets the first event of a gesture takes all others from the queue until the fingers are up: this one too.
+        app.post_event(event, true)
+        let e = first.to<appkit.NsEvent>()
+        if to.on is .Some(reel) { reel.to<appkit.NsResponder>().scroll_wheel(e) } else { app.send_event(e) }
+        objc.Objects.release(first)
+        return true
+    }
+    let .Some(reel) = to.on else { return false }
+    reel.to<appkit.NsResponder>().scroll_wheel(event)
+    true
+}

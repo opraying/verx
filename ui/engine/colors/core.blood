@@ -1,0 +1,1398 @@
+/// Pure-Blood multi-space color core ported from `opraying/colors/Colors`.
+///
+/// Covers packed `0xRRGGBBAA` `Color`, normalized `[0.0, 1.0]` `Rgba`,
+/// `Hsv`, `Hsl`, `Hwb`, `Lab`, `Lch`,
+/// `Oklab`, `Oklch`, wide-gamut `ColorSpace` / `WideColor` with Bradford D65 <-> D50
+/// adaptation, and hue-preserving `ColorModel`.
+namespace colors
+
+pub const COLOR_EPS: f64 = 1.0e-6
+pub const COLOR_ACHROMATIC: f64 = 2.0e-4
+
+priv const HEX_UPPER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'A', 'B', 'C', 'D', 'E', 'F',
+]
+priv const HEX_LOWER: [u8; 16] = [
+    '0', '1', '2', '3', '4', '5', '6', '7',
+    '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+]
+
+// ============================================================================
+// Scalar helpers
+// ============================================================================
+
+/// Clamp `value` to `[lo, hi]`, mapping `NaN` to `lo`.
+@inline
+pub fn clamp_d(value: f64, lo: f64, hi: f64) -> f64 {
+    if (std.f64.is_nan(value) || value < lo) {
+        lo
+    } else if (value > hi) {
+        hi
+    } else {
+        value
+    }
+}
+
+/// Clamp `value` to `[0.0, 1.0]`, mapping `NaN` to `0.0`.
+@inline
+pub fn clamp01(value: f64) -> f64 {
+    clamp_d(value, 0.0, 1.0)
+}
+
+/// Clamp an `i32` to `[lo, hi]`.
+@inline
+pub fn clamp_i32(value: i32, lo: i32, hi: i32) -> i32 {
+    if (value < lo) {
+        lo
+    } else if (value > hi) {
+        hi
+    } else {
+        value
+    }
+}
+
+/// Wrap an angle in degrees into `[0.0, 360.0)`.
+@inline
+pub fn wrap_deg(h: f64) -> f64 {
+    let m = h - std.f64.floor(h / 360.0) * 360.0
+    if (m < 0.0) {
+        m + 360.0
+    } else if (m >= 360.0) {
+        0.0
+    } else {
+        m
+    }
+}
+
+@inline
+priv fn sign_d(x: f64) -> f64 {
+    if (x < 0.0) { -1.0 } else { 1.0 }
+}
+
+@inline
+priv fn max3(a: f64, b: f64, c: f64) -> f64 {
+    std.f64.max(std.f64.max(a, b), c)
+}
+
+@inline
+priv fn min3(a: f64, b: f64, c: f64) -> f64 {
+    std.f64.min(std.f64.min(a, b), c)
+}
+
+@inline
+priv fn round_to_u32_byte(v: f64) -> u32 {
+    clamp_i32(std.f64.round(clamp01(v) * 255.0).to_i32(), 0, 255).to_u32()
+}
+
+@inline
+priv fn round_half_up_byte(v: f64) -> u32 {
+    clamp_i32((clamp01(v) * 255.0 + 0.5).to_i32(), 0, 255).to_u32()
+}
+
+@inline
+priv fn round_n(v: f64, scale: f64) -> f64 {
+    let r = std.f64.round(v * scale) / scale
+    if (r == 0.0) { 0.0 } else { r }
+}
+
+priv fn push_hex_byte(mut out: std.bytes.Bytes, byte_val: u32, upper: bool) {
+    let hi = ((byte_val >> 4) & 0xFu32).to_u64()
+    let lo = (byte_val & 0xFu32).to_u64()
+    if (upper) {
+        out.push_byte(HEX_UPPER[hi])
+        out.push_byte(HEX_UPPER[lo])
+    } else {
+        out.push_byte(HEX_LOWER[hi])
+        out.push_byte(HEX_LOWER[lo])
+    }
+}
+
+priv fn push_f64_compact(mut out: std.bytes.Bytes, val: f64) {
+    let s = std.text.show(val)
+    if (s.ends_with(".0")) {
+        let end = s.len() - 2
+        out.push_str(s[0..end])
+    } else {
+        out.push_str(s)
+    }
+}
+
+priv fn ascii_str(out: std.bytes.Bytes) -> str {
+    // Only ASCII bytes are pushed into formatter buffers.
+    out.to_str() ?? ""
+}
+
+priv fn format_hex_u32(packed: u32, upper: bool, include_alpha_if_opaque: bool) -> str {
+    let r = (packed >> 24) & 0xFFu32
+    let g = (packed >> 16) & 0xFFu32
+    let b = (packed >> 8) & 0xFFu32
+    let a = packed & 0xFFu32
+    let out = std.bytes.Bytes.with_capacity(9)
+    out.push_byte('#')
+    push_hex_byte(mut out, r, upper)
+    push_hex_byte(mut out, g, upper)
+    push_hex_byte(mut out, b, upper)
+    if (include_alpha_if_opaque || a != 255u32) {
+        push_hex_byte(mut out, a, upper)
+    }
+    ascii_str(out)
+}
+
+// ============================================================================
+// Transfer functions (IEC 61966-2-1 sRGB + wide-gamut RGB spaces)
+// ============================================================================
+
+/// Exact 256-entry IEC 61966-2-1 lookup table mapping 8-bit sRGB `0..=255` -> linear `[0, 1]`.
+pub const SRGB_U8_TO_LINEAR_LUT: [f64; 256] = [
+    0.0, 0.0003035269835488375, 0.000607053967097675, 0.0009105809506465125,
+    0.00121410793419535, 0.0015176349177441874, 0.001821161901293025, 0.0021246888848418626,
+    0.0024282158683907, 0.0027317428519395373, 0.003035269835488375, 0.003346535763899161,
+    0.003676507324047436, 0.004024717018496307, 0.004391442037410293, 0.004776953480693729,
+    0.005181516702338386, 0.005605391624202723, 0.006048833022857054, 0.006512090792594475,
+    0.006995410187265387, 0.007499032043226175, 0.008023192985384994, 0.008568125618069307,
+    0.009134058702220787, 0.00972121732023785, 0.010329823029626936, 0.010960094006488246,
+    0.011612245179743885, 0.012286488356915872, 0.012983032342173012, 0.013702083047289686,
+    0.014443843596092545, 0.01520851442291271, 0.01599629336550963, 0.016807375752887384,
+    0.017641954488384078, 0.018500220128379697, 0.019382360956935723, 0.0202885630566524,
+    0.021219010376003555, 0.02217388479338738, 0.02315336617811041, 0.024157632448504756,
+    0.02518685962736163, 0.026241221894849898, 0.027320891639074894, 0.028426039504420793,
+    0.0295568344378088, 0.030713443732993635, 0.03189603307301153, 0.033104766570885055,
+    0.03433980680868217, 0.03560131487502034, 0.03688945040110004, 0.0382043715953465,
+    0.03954623527673284, 0.04091519690685319, 0.042311410620809675, 0.043735029256973465,
+    0.04518620438567554, 0.046665086336880095, 0.04817182422688942, 0.04970656598412723,
+    0.05126945837404324, 0.052860647023180246, 0.05448027644244237, 0.05612849004960009,
+    0.05780543019106723, 0.0595112381629812, 0.06124605423161761, 0.06301001765316767,
+    0.06480326669290577, 0.06662593864377289, 0.06847816984440017, 0.07036009569659588,
+    0.07227185068231748, 0.07421356838014963, 0.07618538148130785, 0.07818742180518633,
+    0.08021982031446832, 0.0822827071298148, 0.08437621154414882, 0.08650046203654976,
+    0.08865558628577294, 0.09084171118340768, 0.09305896284668745, 0.0953074666309647,
+    0.09758734714186246, 0.09989872824711389, 0.10224173308810132, 0.10461648409110419,
+    0.10702310297826761, 0.10946171077829933, 0.1119324278369056, 0.11443537382697373,
+    0.11697066775851084, 0.11953842798834562, 0.12213877222960187, 0.12477181756095049,
+    0.12743768043564743, 0.1301364766903643, 0.13286832155381798, 0.13563332965520566,
+    0.13843161503245183, 0.14126329114027164, 0.14412847085805777, 0.14702726649759498,
+    0.14995978981060856, 0.15292615199615017, 0.1559264637078274, 0.1589608350608804,
+    0.162029375639111, 0.1651321945016676, 0.16826940018969075, 0.1714411007328226,
+    0.17464740365558504, 0.17788841598362912, 0.18116424424986022, 0.184474994500441,
+    0.18782077230067787, 0.19120168274079138, 0.1946178304415758, 0.19806931955994886,
+    0.20155625379439707, 0.20507873639031693, 0.20863687014525575, 0.21223075741405523,
+    0.21586050011389926, 0.2195261997292692, 0.2232279573168085, 0.22696587351009836,
+    0.23074004852434915, 0.23455058216100522, 0.238397573812271, 0.24228112246555486,
+    0.24620132670783548, 0.25015828472995344, 0.25415209433082675, 0.2581828529215958,
+    0.26225065752969623, 0.26635560480286247, 0.2704977910130658, 0.27467731206038465,
+    0.2788942634768104, 0.2831487404299921, 0.2874408377269175, 0.29177064981753587,
+    0.2961382707983211, 0.3005437944157765, 0.3049873140698863, 0.30946892281750854,
+    0.31398871337571754, 0.31854677812509186, 0.32314320911295075, 0.3277780980565422,
+    0.33245153634617935, 0.33716361504833037, 0.3419144249086609, 0.3467040563550296,
+    0.35153259950043936, 0.3564001441459435, 0.3613067797835095, 0.3662525955988395,
+    0.3712376804741491, 0.3762621229909065, 0.38132601143253014, 0.386429433787049,
+    0.39157247774972326, 0.39675523072562685, 0.4019777798321958, 0.4072402119017367,
+    0.41254261348390375, 0.4178850708481375, 0.4232676699860717, 0.4286904966139066,
+    0.43415363617474895, 0.4396571738409188, 0.44520119451622786, 0.45078578283822346,
+    0.45641102318040466, 0.4620769996544071, 0.467783796112159, 0.47353149614800955,
+    0.4793201831008268, 0.4851499400560704, 0.4910208498478356, 0.4969329950608704,
+    0.5028864580325687, 0.5088813208549338, 0.5149176653765214, 0.5209955732043543,
+    0.5271151257058131, 0.5332764040105052, 0.5394794890121072, 0.5457244613701866,
+    0.5520114015120001, 0.5583403896342679, 0.5647115057049292, 0.5711248294648731,
+    0.5775804404296506, 0.5840784178911641, 0.5906188409193369, 0.5972017883637634,
+    0.6038273388553378, 0.6104955708078648, 0.6172065624196511, 0.6239603916750761,
+    0.6307571363461468, 0.6375968739940326, 0.6444796819705821, 0.6514056374198242,
+    0.6583748172794485, 0.665387298282272, 0.6724431569576875, 0.6795424696330938,
+    0.6866853124353135, 0.6938717612919899, 0.7011018919329731, 0.7083757798916868,
+    0.7156935005064807, 0.7230551289219693, 0.7304607400903537, 0.7379104087727308,
+    0.7454042095403874, 0.7529422167760779, 0.7605245046752924, 0.768151147247507,
+    0.7758222183174236, 0.7835377915261935, 0.7912979403326302, 0.799102738014409,
+    0.8069522576692516, 0.8148465722161012, 0.8227857543962835, 0.8307698767746546,
+    0.83879901174074, 0.846873231509858, 0.8549926081242338, 0.8631572134541023,
+    0.8713671191987972, 0.8796223968878317, 0.8879231178819663, 0.8962693533742664,
+    0.9046611743911496, 0.9130986517934192, 0.9215818562772946, 0.9301108583754237,
+    0.938685728457888, 0.9473065367331999, 0.9559733532492861, 0.9646862478944651,
+    0.9734452903984125, 0.9822505503331171, 0.9911020971138298, 1.0,
+]
+
+/// sRGB gamma-encoded `[0, 1]` -> linear light `[0, 1]` (exact LUT hit for 8-bit grid values).
+@inline
+pub fn srgb_to_linear(value: f64) -> f64 {
+    if (value <= 0.04045) {
+        return value / 12.92
+    }
+    if (value >= 0.0 && value <= 1.0) {
+        let scaled = value * 255.0
+        let idx = std.f64.round(scaled)
+        if (std.f64.abs(scaled - idx) <= 1.0e-12) {
+            return SRGB_U8_TO_LINEAR_LUT[idx.to_u64()]
+        }
+    }
+    std.f64.pow((value + 0.055) / 1.055, 2.4)
+}
+
+/// Linear light `[0, 1]` -> sRGB gamma-encoded `[0, 1]`.
+@inline
+pub fn linear_to_srgb(value: f64) -> f64 {
+    if (value <= 0.0031308) {
+        value * 12.92
+    } else {
+        1.055 * std.f64.pow(value, 1.0 / 2.4) - 0.055
+    }
+}
+
+/// Sign-preserving extended sRGB -> linear (HDR-safe).
+@inline
+pub fn srgb_to_linear_ext(c: f64) -> f64 {
+    let ac = c.abs()
+    let v = if (ac <= 0.04045) {
+        ac / 12.92
+    } else if (ac == 1.0) {
+        1.0
+    } else {
+        std.f64.pow((ac + 0.055) / 1.055, 2.4)
+    }
+    sign_d(c) * v
+}
+
+/// Sign-preserving extended linear -> sRGB (HDR-safe).
+@inline
+pub fn linear_to_srgb_ext(c: f64) -> f64 {
+    let ac = c.abs()
+    let v = if (ac <= 0.0031308) {
+        ac * 12.92
+    } else if (ac == 1.0) {
+        1.0
+    } else {
+        1.055 * std.f64.pow(ac, 1.0 / 2.4) - 0.055
+    }
+    sign_d(c) * v
+}
+
+priv fn a98_to_linear(c: f64) -> f64 {
+    sign_d(c) * std.f64.pow(c.abs(), 563.0 / 256.0)
+}
+
+priv fn linear_to_a98(c: f64) -> f64 {
+    sign_d(c) * std.f64.pow(c.abs(), 256.0 / 563.0)
+}
+
+priv fn prophoto_to_linear(c: f64) -> f64 {
+    let ac = c.abs()
+    let v = if (ac <= 16.0 / 512.0) { ac / 16.0 } else { std.f64.pow(ac, 1.8) }
+    sign_d(c) * v
+}
+
+priv fn linear_to_prophoto(c: f64) -> f64 {
+    let ac = c.abs()
+    let v = if (ac >= 1.0 / 512.0) { std.f64.pow(ac, 1.0 / 1.8) } else { 16.0 * ac }
+    sign_d(c) * v
+}
+
+priv fn rec2020_to_linear(c: f64) -> f64 {
+    let alpha = 1.09929682680944
+    let beta = 0.018053968510807
+    let ac = c.abs()
+    let v = if (ac < beta * 4.5) {
+        ac / 4.5
+    } else {
+        std.f64.pow((ac + alpha - 1.0) / alpha, 1.0 / 0.45)
+    }
+    sign_d(c) * v
+}
+
+priv fn linear_to_rec2020(c: f64) -> f64 {
+    let alpha = 1.09929682680944
+    let beta = 0.018053968510807
+    let ac = c.abs()
+    let v = if (ac > beta) {
+        alpha * std.f64.pow(ac, 0.45) - (alpha - 1.0)
+    } else {
+        4.5 * ac
+    }
+    sign_d(c) * v
+}
+
+// ============================================================================
+// Packed 0xRRGGBBAA UInt32 helpers
+// ============================================================================
+
+/// Pack RGBA channels (`0..255`, clamped) into `0xRRGGBBAA` `u32`.
+@inline
+pub fn rgba_u32(r: i32, g: i32, b: i32, a: i32) -> u32 {
+    let rc = clamp_i32(r, 0, 255).to_u32()
+    let gc = clamp_i32(g, 0, 255).to_u32()
+    let bc = clamp_i32(b, 0, 255).to_u32()
+    let ac = clamp_i32(a, 0, 255).to_u32()
+    (rc << 24) | (gc << 16) | (bc << 8) | ac
+}
+
+/// Convert `0xRRGGBB` RGB + alpha (`0..255`) to `0xRRGGBBAA`.
+@inline
+pub fn rgb_u32(rgb_bits: u32, a: i32) -> u32 {
+    let ac = clamp_i32(a, 0, 255).to_u32()
+    ((rgb_bits & 0xFFFFFFu32) << 8) | ac
+}
+
+/// Scale a `0xRRGGBBAA` color's alpha channel by `factor` (`0.0..=1.0`).
+pub fn rgba_u32_with_alpha(rgba_bits: u32, factor: f64) -> u32 {
+    let a = (rgba_bits & 0xFFu32).to_f64()
+    let next_a = clamp_i32(std.f64.round(a * clamp01(factor)).to_i32(), 0, 255).to_u32()
+    (rgba_bits & 0xFFFFFF00u32) | next_a
+}
+
+/// Format `0xRRGGBBAA` `u32` as lowercase `#rrggbb` (when opaque) or `#rrggbbaa`.
+pub fn rgba_u32_to_hex(rgba_bits: u32) -> str {
+    format_hex_u32(rgba_bits, false, false)
+}
+
+/// Format `0xRRGGBBAA` `u32` as CSS `rgb(r, g, b)` or `rgba(r, g, b, a)`.
+pub fn rgba_u32_to_css(rgba_bits: u32) -> str {
+    let r = (rgba_bits >> 24) & 0xFFu32
+    let g = (rgba_bits >> 16) & 0xFFu32
+    let b = (rgba_bits >> 8) & 0xFFu32
+    let a = rgba_bits & 0xFFu32
+    if (a >= 255u32) {
+        "rgb($r, $g, $b)"
+    } else {
+        let out = std.bytes.Bytes.with_capacity(32)
+        out.push_str("rgba($r, $g, $b, ")
+        push_f64_compact(mut out, round_n(a.to_f64() / 255.0, 1000.0))
+        out.push_byte(')')
+        ascii_str(out)
+    }
+}
+
+// ============================================================================
+// Core color value types
+// ============================================================================
+
+/// Packed `0xRRGGBBAA` sRGB color.
+@derive(Eq, Hash, Copy)
+pub struct Color {
+    pub packed: u32,
+}
+
+/// Straight (non-premultiplied) sRGB color with components in `[0.0, 1.0]`.
+@derive(Eq, Copy)
+pub struct Rgba {
+    pub r: f64,
+    pub g: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+/// HSV color (`h` in `[0, 360)`, `s`/`v` in `[0, 100]`, `a` in `[0, 1]`).
+@derive(Eq, Copy)
+pub struct Hsv {
+    pub h: f64,
+    pub s: f64,
+    pub v: f64,
+    pub a: f64,
+}
+
+/// HSL color (`h` in `[0, 360)`, `s`/`l` in `[0, 100]`, `a` in `[0, 1]`).
+@derive(Eq, Copy)
+pub struct Hsl {
+    pub h: f64,
+    pub s: f64,
+    pub l: f64,
+    pub a: f64,
+}
+
+/// HWB color (`h` in `[0, 360)`, `w`/`b` in `[0, 100]`, `a` in `[0, 1]`).
+@derive(Eq, Copy)
+pub struct Hwb {
+    pub h: f64,
+    pub w: f64,
+    pub b: f64,
+    pub a: f64,
+}
+
+/// CIE Lab color (D50 white point, `l` in `[0, 100]`, `a`/`b` chromaticity, `alpha` in `[0, 1]`).
+@derive(Eq, Copy)
+pub struct Lab {
+    pub l: f64,
+    pub a: f64,
+    pub b: f64,
+    pub alpha: f64,
+}
+
+/// CIE LCH color (D50 white point, `l` in `[0, 100]`, `c` >= 0, `h` in `[0, 360)`, `alpha` in `[0, 1]`).
+@derive(Eq, Copy)
+pub struct Lch {
+    pub l: f64,
+    pub c: f64,
+    pub h: f64,
+    pub alpha: f64,
+}
+
+/// OKLab color (`l` in `[0, 1]`, `a`/`b` chromaticity, `alpha` in `[0, 1]`).
+@derive(Eq, Copy)
+pub struct Oklab {
+    pub l: f64,
+    pub a: f64,
+    pub b: f64,
+    pub alpha: f64,
+}
+
+/// OKLCH color (`l` in `[0, 100]`, `c` >= 0, `h` in `[0, 360)`, `a` in `[0, 1]`).
+@derive(Eq, Copy)
+pub struct Oklch {
+    pub l: f64,
+    pub c: f64,
+    pub h: f64,
+    pub a: f64,
+}
+
+/// Wide-gamut & device-independent color spaces.
+@derive(Eq, Hash, Copy)
+pub enum ColorSpace {
+    Srgb,
+    LinearSrgb,
+    ExtendedSrgb,
+    DisplayP3,
+    LinearDisplayP3,
+    A98Rgb,
+    ProPhotoRgb,
+    Rec2020,
+    XyzD65,
+    XyzD50,
+}
+
+/// Unclamped wide-gamut color with explicit `ColorSpace` tag and alpha `[0.0, 1.0]`.
+@derive(Eq, Copy)
+pub struct WideColor {
+    pub space: ColorSpace,
+    pub c0: f64,
+    pub c1: f64,
+    pub c2: f64,
+    pub alpha: f64,
+}
+
+/// Synchronized hue-preserving multi-space color model for color pickers.
+@derive(Eq)
+pub struct ColorModel {
+    pub rgb: Rgba,
+    pub hsv: Hsv,
+    pub hsl: Hsl,
+    pub oklch: Oklch,
+}
+
+@derive(Copy)
+priv struct Vec3 {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+@inline
+priv fn mat3_mul_v(
+    m00: f64, m01: f64, m02: f64,
+    m10: f64, m11: f64, m12: f64,
+    m20: f64, m21: f64, m22: f64,
+    x: f64, y: f64, z: f64,
+) -> Vec3 {
+    Vec3 {
+        x: m00 * x + m01 * y + m02 * z,
+        y: m10 * x + m11 * y + m12 * z,
+        z: m20 * x + m21 * y + m22 * z,
+    }
+}
+
+// ============================================================================
+// Standard CSS Color 4 3x3 Matrices
+// ============================================================================
+
+@inline
+priv fn xyz_d65_to_d50_v(x: f64, y: f64, z: f64) -> Vec3 {
+    mat3_mul_v(
+        1.0479298208405488, 0.022946793341019088, -0.05019222954313557,
+        0.029627815688159344, 0.990434484573249, -0.01707382502938514,
+        -0.009243058152591178, 0.015055144896577895, 0.7518742899580008,
+        x, y, z,
+    )
+}
+
+@inline
+priv fn xyz_d50_to_d65_v(x: f64, y: f64, z: f64) -> Vec3 {
+    mat3_mul_v(
+        0.9554734527042182, -0.023098536874261423, 0.0632593086610217,
+        -0.028369706963208136, 1.0099954580058226, 0.021041398966943008,
+        0.012314001688319899, -0.020507696433477912, 1.3303659366080753,
+        x, y, z,
+    )
+}
+
+@inline
+priv fn lin_srgb_to_xyz_d65_v(r: f64, g: f64, b: f64) -> Vec3 {
+    mat3_mul_v(
+        0.4123907992659595, 0.357584339383878, 0.1804807884018343,
+        0.21263900587151036, 0.715168678767756, 0.07219231536073371,
+        0.01933081871559185, 0.11919477979462599, 0.9505321522496607,
+        r, g, b,
+    )
+}
+
+@inline
+priv fn xyz_d65_to_lin_srgb_v(x: f64, y: f64, z: f64) -> Vec3 {
+    mat3_mul_v(
+        3.2409699419045213, -1.5373831775700935, -0.4986107602930033,
+        -0.9692436362808798, 1.8759675015077206, 0.04155505740717561,
+        0.05563007969699361, -0.20397695888897657, 1.0569715142428786,
+        x, y, z,
+    )
+}
+
+@inline
+priv fn lin_p3_to_xyz_d65_v(r: f64, g: f64, b: f64) -> Vec3 {
+    mat3_mul_v(
+        0.4865709486482162, 0.26566769316909306, 0.1982172852343625,
+        0.2289745640697488, 0.6917385218365064, 0.079286914093745,
+        0.0, 0.04511338185890264, 1.043944368900976,
+        r, g, b,
+    )
+}
+
+@inline
+priv fn xyz_d65_to_lin_p3_v(x: f64, y: f64, z: f64) -> Vec3 {
+    mat3_mul_v(
+        2.493496911941425, -0.9313836179191239, -0.40271078445071684,
+        -0.8294889695615747, 1.7626640603183463, 0.023624685841943577,
+        0.03584583024378447, -0.07617238926804182, 0.9568845240076872,
+        x, y, z,
+    )
+}
+
+@inline
+priv fn lin_a98_to_xyz_d65_v(r: f64, g: f64, b: f64) -> Vec3 {
+    mat3_mul_v(
+        0.5766690429101305, 0.1855582379065463, 0.1882286462349947,
+        0.29734497525053605, 0.6273635662554661, 0.07529145849399788,
+        0.02703136138641234, 0.07068885253582723, 0.9913375368376388,
+        r, g, b,
+    )
+}
+
+@inline
+priv fn xyz_d65_to_lin_a98_v(x: f64, y: f64, z: f64) -> Vec3 {
+    mat3_mul_v(
+        2.0415879038107465, -0.5650069742788596, -0.34473135077832956,
+        -0.9692436362808795, 1.8759675015077202, 0.04155505740717557,
+        0.013444280632031142, -0.11836239223101838, 1.0151749943912054,
+        x, y, z,
+    )
+}
+
+@inline
+priv fn lin_prophoto_to_xyz_d50_v(r: f64, g: f64, b: f64) -> Vec3 {
+    mat3_mul_v(
+        0.7977604896723027, 0.13518583717574031, 0.0313493495815248,
+        0.2880711282292934, 0.7118432178101014, 0.00008565396060525902,
+        0.0, 0.0, 0.8251046025104601,
+        r, g, b,
+    )
+}
+
+@inline
+priv fn xyz_d50_to_lin_prophoto_v(x: f64, y: f64, z: f64) -> Vec3 {
+    mat3_mul_v(
+        1.3457989731028281, -0.25558010007997534, -0.05110628506753401,
+        -0.5446224939028347, 1.5082327413132781, 0.02053603239147973,
+        0.0, 0.0, 1.2119675456389454,
+        x, y, z,
+    )
+}
+
+@inline
+priv fn lin_rec2020_to_xyz_d65_v(r: f64, g: f64, b: f64) -> Vec3 {
+    mat3_mul_v(
+        0.6369580483012914, 0.14461690358620832, 0.1688809751641721,
+        0.2627002120112671, 0.6779980715188708, 0.05930171646986196,
+        0.0, 0.028072693049087428, 1.060985057710791,
+        r, g, b,
+    )
+}
+
+@inline
+priv fn xyz_d65_to_lin_rec2020_v(x: f64, y: f64, z: f64) -> Vec3 {
+    mat3_mul_v(
+        1.7166511879712674, -0.35567078377639233, -0.25336628137365974,
+        -0.6666843518324892, 1.6164812366349395, 0.01576854581391113,
+        0.017639857445310783, -0.042770613257808524, 0.9421031212354738,
+        x, y, z,
+    )
+}
+
+// ============================================================================
+// Packed Color
+// ============================================================================
+
+@inline
+pub fn Color.from_packed(packed: u32) -> Color {
+    Color { packed }
+}
+
+pub fn Color.rgba(r: i32, g: i32, b: i32, a: i32) -> Color {
+    Color { packed: rgba_u32(r, g, b, a) }
+}
+
+pub fn Color.rgb(r: i32, g: i32, b: i32) -> Color {
+    Color { packed: rgba_u32(r, g, b, 255) }
+}
+
+pub fn Color.from_rgb_hex(hex: u32) -> Color {
+    Color { packed: rgb_u32(hex, 255) }
+}
+
+pub fn Color.from_rgba_hex(hex: u32) -> Color {
+    Color { packed: hex }
+}
+
+pub fn Color.from_rgba(c: Rgba) -> Color {
+    c.to_color()
+}
+
+pub fn Color.transparent() -> Color { Color { packed: 0x00000000u32 } }
+pub fn Color.black() -> Color { Color { packed: 0x000000FFu32 } }
+pub fn Color.white() -> Color { Color { packed: 0xFFFFFFFFu32 } }
+
+@inline
+pub fn Color.r(c: Color) -> i32 { ((c.packed >> 24) & 0xFFu32).to_i32() }
+
+@inline
+pub fn Color.g(c: Color) -> i32 { ((c.packed >> 16) & 0xFFu32).to_i32() }
+
+@inline
+pub fn Color.b(c: Color) -> i32 { ((c.packed >> 8) & 0xFFu32).to_i32() }
+
+@inline
+pub fn Color.a(c: Color) -> i32 { (c.packed & 0xFFu32).to_i32() }
+
+pub fn Color.with_alpha(c: Color, factor: f64) -> Color {
+    Color { packed: rgba_u32_with_alpha(c.packed, factor) }
+}
+
+pub fn Color.set_alpha(c: Color, a: i32) -> Color {
+    let ac = clamp_i32(a, 0, 255).to_u32()
+    Color { packed: (c.packed & 0xFFFFFF00u32) | ac }
+}
+
+/// Uppercase `#RRGGBB`, or `#RRGGBBAA` when not opaque.
+pub fn Color.to_hex(c: Color) -> str {
+    format_hex_u32(c.packed, true, false)
+}
+
+/// Lowercase `#rrggbb`, or `#rrggbbaa` when not opaque.
+pub fn Color.to_hex_lower(c: Color) -> str {
+    format_hex_u32(c.packed, false, false)
+}
+
+pub fn Color.to_css(c: Color) -> str {
+    rgba_u32_to_css(c.packed)
+}
+
+pub fn Color.to_rgba(c: Color) -> Rgba {
+    Rgba {
+        r: c.r().to_f64() / 255.0,
+        g: c.g().to_f64() / 255.0,
+        b: c.b().to_f64() / 255.0,
+        a: c.a().to_f64() / 255.0,
+    }
+}
+
+pub fn Color.lerp(c: Color, other: Color, t: f64) -> Color {
+    let u = clamp01(t)
+    let r0 = c.r().to_f64()
+    let g0 = c.g().to_f64()
+    let b0 = c.b().to_f64()
+    let a0 = c.a().to_f64()
+    let r = (r0 + (other.r().to_f64() - r0) * u + 0.5).to_i32().to_u32()
+    let g = (g0 + (other.g().to_f64() - g0) * u + 0.5).to_i32().to_u32()
+    let b = (b0 + (other.b().to_f64() - b0) * u + 0.5).to_i32().to_u32()
+    let a = (a0 + (other.a().to_f64() - a0) * u + 0.5).to_i32().to_u32()
+    Color { packed: (r << 24) | (g << 16) | (b << 8) | a }
+}
+
+pub fn Color.lerp_oklab(c: Color, other: Color, t: f64) -> Color {
+    let u = clamp01(t)
+    let w1 = 1.0 - u
+    let al1 = c.a().to_f64() / 255.0
+    let al2 = other.a().to_f64() / 255.0
+    let al = al1 * w1 + al2 * u
+    if (al <= 0.0001) {
+        return Color.transparent()
+    }
+    let p1 = al1 * w1 / al
+    let p2 = al2 * u / al
+    let o1 = rgba_to_oklab(c.to_rgba())
+    let o2 = rgba_to_oklab(other.to_rgba())
+    let out = oklab_to_rgba(Oklab {
+        l: o1.l * p1 + o2.l * p2,
+        a: o1.a * p1 + o2.a * p2,
+        b: o1.b * p1 + o2.b * p2,
+        alpha: clamp01(al),
+    })
+    let r = round_half_up_byte(out.r)
+    let g = round_half_up_byte(out.g)
+    let b = round_half_up_byte(out.b)
+    let a = round_half_up_byte(out.a)
+    Color { packed: (r << 24) | (g << 16) | (b << 8) | a }
+}
+
+pub fn Color.relative_luminance(c: Color) -> f64 {
+    let r = srgb_to_linear(c.r().to_f64() / 255.0)
+    let g = srgb_to_linear(c.g().to_f64() / 255.0)
+    let b = srgb_to_linear(c.b().to_f64() / 255.0)
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+pub fn Color.contrast_ratio(c: Color, other: Color) -> f64 {
+    let l1 = c.relative_luminance()
+    let l2 = other.relative_luminance()
+    if (l1 >= l2) {
+        (l1 + 0.05) / (l2 + 0.05)
+    } else {
+        (l2 + 0.05) / (l1 + 0.05)
+    }
+}
+
+// ============================================================================
+// Rgba constructors & formatters
+// ============================================================================
+
+pub fn Rgba.new(r: f64, g: f64, b: f64, a: f64) -> Rgba {
+    Rgba { r: clamp01(r), g: clamp01(g), b: clamp01(b), a: clamp01(a) }
+}
+
+pub fn Rgba.rgb(r: f64, g: f64, b: f64) -> Rgba {
+    Rgba.new(r, g, b, 1.0)
+}
+
+pub fn Rgba.from_u24(rgb_bits: u32, alpha: f64) -> Rgba {
+    let r = ((rgb_bits >> 16) & 0xFFu32).to_f64() / 255.0
+    let g = ((rgb_bits >> 8) & 0xFFu32).to_f64() / 255.0
+    let b = (rgb_bits & 0xFFu32).to_f64() / 255.0
+    Rgba { r, g, b, a: clamp01(alpha) }
+}
+
+pub fn Rgba.from_packed(packed: u32) -> Rgba {
+    Color.from_packed(packed).to_rgba()
+}
+
+pub fn Rgba.transparent() -> Rgba { Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } }
+pub fn Rgba.black() -> Rgba { Rgba { r: 0.0, g: 0.0, b: 0.0, a: 1.0 } }
+pub fn Rgba.white() -> Rgba { Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 } }
+
+pub fn Rgba.with_alpha(c: Rgba, a: f64) -> Rgba {
+    Rgba { r: c.r, g: c.g, b: c.b, a: clamp01(a) }
+}
+
+pub fn Rgba.to_u24(c: Rgba) -> u32 {
+    let r = round_to_u32_byte(c.r)
+    let g = round_to_u32_byte(c.g)
+    let b = round_to_u32_byte(c.b)
+    (r << 16) | (g << 8) | b
+}
+
+pub fn Rgba.to_packed(c: Rgba) -> u32 {
+    let r = round_to_u32_byte(c.r)
+    let g = round_to_u32_byte(c.g)
+    let b = round_to_u32_byte(c.b)
+    let a = round_to_u32_byte(c.a)
+    (r << 24) | (g << 16) | (b << 8) | a
+}
+
+pub fn Rgba.to_color(c: Rgba) -> Color {
+    Color { packed: c.to_packed() }
+}
+
+pub fn Rgba.to_hex_rgb(c: Rgba) -> str {
+    let u = c.to_u24()
+    let out = std.bytes.Bytes.with_capacity(7)
+    out.push_byte('#')
+    push_hex_byte(mut out, (u >> 16) & 0xFFu32, false)
+    push_hex_byte(mut out, (u >> 8) & 0xFFu32, false)
+    push_hex_byte(mut out, u & 0xFFu32, false)
+    ascii_str(out)
+}
+
+pub fn Rgba.to_hex(c: Rgba) -> str {
+    rgba_u32_to_hex(c.to_packed())
+}
+
+pub fn Rgba.to_css(c: Rgba) -> str {
+    rgba_u32_to_css(c.to_packed())
+}
+
+priv fn push_alpha_suffix(mut out: std.bytes.Bytes, a: f64, scale: f64) {
+    let ar = round_n(clamp01(a), scale)
+    if (ar < 1.0) {
+        out.push_str(" / ")
+        push_f64_compact(mut out, ar)
+    }
+    out.push_byte(')')
+}
+
+pub fn Rgba.to_css_hsl(c: Rgba) -> str {
+    let hsl = rgba_to_hsl(c)
+    let out = std.bytes.Bytes.with_capacity(40)
+    out.push_str("hsl(")
+    push_f64_compact(mut out, round_n(hsl.h, 100.0))
+    out.push_byte(' ')
+    push_f64_compact(mut out, round_n(hsl.s, 100.0))
+    out.push_str("% ")
+    push_f64_compact(mut out, round_n(hsl.l, 100.0))
+    out.push_byte('%')
+    push_alpha_suffix(mut out, c.a, 1000.0)
+    ascii_str(out)
+}
+
+pub fn Rgba.to_css_oklch(c: Rgba) -> str {
+    let ok = rgba_to_oklch(c)
+    let out = std.bytes.Bytes.with_capacity(48)
+    out.push_str("oklch(")
+    push_f64_compact(mut out, round_n(ok.l / 100.0, 10000.0))
+    out.push_byte(' ')
+    push_f64_compact(mut out, round_n(ok.c, 10000.0))
+    out.push_byte(' ')
+    push_f64_compact(mut out, round_n(ok.h, 100.0))
+    push_alpha_suffix(mut out, c.a, 1000.0)
+    ascii_str(out)
+}
+
+pub fn Rgba.lerp(c: Rgba, other: Rgba, t: f64) -> Rgba {
+    let u = clamp01(t)
+    Rgba.new(
+        c.r + (other.r - c.r) * u,
+        c.g + (other.g - c.g) * u,
+        c.b + (other.b - c.b) * u,
+        c.a + (other.a - c.a) * u,
+    )
+}
+
+pub fn Rgba.lerp_oklab(c: Rgba, other: Rgba, t: f64) -> Rgba {
+    let u = clamp01(t)
+    let w1 = 1.0 - u
+    let o1 = rgba_to_oklab(c)
+    let o2 = rgba_to_oklab(other)
+    let al = o1.alpha * w1 + o2.alpha * u
+    if (al <= 0.0001) {
+        return Rgba.transparent()
+    }
+    oklab_to_rgba(Oklab {
+        l: (o1.l * o1.alpha * w1 + o2.l * o2.alpha * u) / al,
+        a: (o1.a * o1.alpha * w1 + o2.a * o2.alpha * u) / al,
+        b: (o1.b * o1.alpha * w1 + o2.b * o2.alpha * u) / al,
+        alpha: clamp01(al),
+    })
+}
+
+// ============================================================================
+// Space conversions: HSV, HSL, HWB, OKLab, OKLCH, Lab, LCH
+// ============================================================================
+
+pub fn rgba_to_hsv(rgb: Rgba) -> Hsv {
+    let r = clamp01(rgb.r)
+    let g = clamp01(rgb.g)
+    let b = clamp01(rgb.b)
+    let mx = max3(r, g, b)
+    let mn = min3(r, g, b)
+    let d = mx - mn
+    let h = if (d < COLOR_EPS) {
+        0.0
+    } else if (mx == r) {
+        wrap_deg(60.0 * ((g - b) / d))
+    } else if (mx == g) {
+        wrap_deg(60.0 * ((b - r) / d + 2.0))
+    } else {
+        wrap_deg(60.0 * ((r - g) / d + 4.0))
+    }
+    let s = if (mx < COLOR_EPS) { 0.0 } else { d / mx * 100.0 }
+    Hsv { h, s, v: mx * 100.0, a: clamp01(rgb.a) }
+}
+
+priv fn hue_sector_rgb(hp: f64, c: f64, x: f64) -> (f64, f64, f64) {
+    if (hp < 1.0) {
+        (c, x, 0.0)
+    } else if (hp < 2.0) {
+        (x, c, 0.0)
+    } else if (hp < 3.0) {
+        (0.0, c, x)
+    } else if (hp < 4.0) {
+        (0.0, x, c)
+    } else if (hp < 5.0) {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    }
+}
+
+pub fn hsv_to_rgba(hsv: Hsv) -> Rgba {
+    let h = wrap_deg(hsv.h)
+    let s = clamp01(hsv.s / 100.0)
+    let v = clamp01(hsv.v / 100.0)
+    let c = v * s
+    let hp = h / 60.0
+    let rem = hp - std.f64.floor(hp / 2.0) * 2.0
+    let x = c * (1.0 - (rem - 1.0).abs())
+    let m = v - c
+    let (r1, g1, b1) = hue_sector_rgb(hp, c, x)
+    Rgba.new(r1 + m, g1 + m, b1 + m, hsv.a)
+}
+
+pub fn rgba_to_hsl(rgb: Rgba) -> Hsl {
+    let r = clamp01(rgb.r)
+    let g = clamp01(rgb.g)
+    let b = clamp01(rgb.b)
+    let mx = max3(r, g, b)
+    let mn = min3(r, g, b)
+    let d = mx - mn
+    let l = (mx + mn) / 2.0
+    let h = if (d < COLOR_EPS) {
+        0.0
+    } else if (mx == r) {
+        wrap_deg(60.0 * ((g - b) / d))
+    } else if (mx == g) {
+        wrap_deg(60.0 * ((b - r) / d + 2.0))
+    } else {
+        wrap_deg(60.0 * ((r - g) / d + 4.0))
+    }
+    let s = if (d < COLOR_EPS) {
+        0.0
+    } else {
+        d / std.f64.max(1.0 - (2.0 * l - 1.0).abs(), COLOR_EPS) * 100.0
+    }
+    Hsl { h, s, l: l * 100.0, a: clamp01(rgb.a) }
+}
+
+pub fn hsl_to_rgba(hsl: Hsl) -> Rgba {
+    let h = wrap_deg(hsl.h)
+    let s = clamp01(hsl.s / 100.0)
+    let l = clamp01(hsl.l / 100.0)
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s
+    let hp = h / 60.0
+    let rem = hp - std.f64.floor(hp / 2.0) * 2.0
+    let x = c * (1.0 - (rem - 1.0).abs())
+    let m = l - c / 2.0
+    let (r1, g1, b1) = hue_sector_rgb(hp, c, x)
+    Rgba.new(r1 + m, g1 + m, b1 + m, hsl.a)
+}
+
+pub fn rgba_to_hwb(rgb: Rgba) -> Hwb {
+    let hsv = rgba_to_hsv(rgb)
+    let r = clamp01(rgb.r)
+    let g = clamp01(rgb.g)
+    let b = clamp01(rgb.b)
+    let w = min3(r, g, b) * 100.0
+    let bl = (1.0 - max3(r, g, b)) * 100.0
+    Hwb { h: hsv.h, w, b: bl, a: clamp01(rgb.a) }
+}
+
+pub fn hwb_to_rgba(hwb: Hwb) -> Rgba {
+    let w = clamp01(hwb.w / 100.0)
+    let bl = clamp01(hwb.b / 100.0)
+    if (w + bl >= 1.0) {
+        let g = w / (w + bl)
+        return Rgba.new(g, g, g, hwb.a)
+    }
+    let base = hsl_to_rgba(Hsl { h: hwb.h, s: 100.0, l: 50.0, a: 1.0 })
+    let scale = 1.0 - w - bl
+    Rgba.new(base.r * scale + w, base.g * scale + w, base.b * scale + w, hwb.a)
+}
+
+pub fn rgba_to_oklab(rgb: Rgba) -> Oklab {
+    let r = srgb_to_linear(clamp01(rgb.r))
+    let g = srgb_to_linear(clamp01(rgb.g))
+    let b = srgb_to_linear(clamp01(rgb.b))
+    let l_ = std.f64.cbrt(0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b)
+    let m_ = std.f64.cbrt(0.2119034982 * r + 0.6806995451 * g + 0.1073969566 * b)
+    let s_ = std.f64.cbrt(0.0883024619 * r + 0.2817188376 * g + 0.6299787005 * b)
+    Oklab {
+        l: 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_,
+        a: 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_,
+        b: 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_,
+        alpha: clamp01(rgb.a),
+    }
+}
+
+pub fn oklab_to_rgba(ok: Oklab) -> Rgba {
+    let l_ = ok.l + 0.3963377774 * ok.a + 0.2158037573 * ok.b
+    let m_ = ok.l - 0.1055613458 * ok.a - 0.0638541728 * ok.b
+    let s_ = ok.l - 0.0894841775 * ok.a - 1.2914855480 * ok.b
+    let l = l_ * l_ * l_
+    let m = m_ * m_ * m_
+    let s = s_ * s_ * s_
+    let r = 4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s
+    let g = -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s
+    let b = -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    Rgba.new(
+        linear_to_srgb(clamp01(r)),
+        linear_to_srgb(clamp01(g)),
+        linear_to_srgb(clamp01(b)),
+        ok.alpha,
+    )
+}
+
+pub fn rgba_to_oklch(rgb: Rgba) -> Oklch {
+    let ok = rgba_to_oklab(rgb)
+    let c = std.f64.sqrt(ok.a * ok.a + ok.b * ok.b)
+    let h = if (c < COLOR_ACHROMATIC) {
+        0.0
+    } else {
+        wrap_deg(std.f64.atan2(ok.b, ok.a) * 180.0 / std.f64.PI)
+    }
+    Oklch { l: clamp01(ok.l) * 100.0, c, h, a: ok.alpha }
+}
+
+pub fn oklch_to_rgba(ok: Oklch) -> Rgba {
+    let l = clamp01(ok.l / 100.0)
+    let c = std.f64.max(ok.c, 0.0)
+    let rad = wrap_deg(ok.h) * std.f64.PI / 180.0
+    oklab_to_rgba(Oklab {
+        l,
+        a: c * std.f64.cos(rad),
+        b: c * std.f64.sin(rad),
+        alpha: ok.a,
+    })
+}
+
+pub fn rgba_to_lab(rgb: Rgba) -> Lab {
+    let r = srgb_to_linear(clamp01(rgb.r))
+    let g = srgb_to_linear(clamp01(rgb.g))
+    let b = srgb_to_linear(clamp01(rgb.b))
+    let x50 = 0.436065742824811 * r + 0.3851514688337912 * g + 0.14307845442264197 * b
+    let y50 = 0.22249319175623702 * r + 0.7168870538238823 * g + 0.06061979053616537 * b
+    let z50 = 0.013923904500943465 * r + 0.09708128566574634 * g + 0.7140993584005155 * b
+    let xr = x50 / 0.96422
+    let yr = y50
+    let zr = z50 / 0.82521
+    let eps = 216.0 / 24389.0
+    let kappa = 24389.0 / 27.0
+    let fx = if (xr > eps) { std.f64.cbrt(xr) } else { (kappa * xr + 16.0) / 116.0 }
+    let fy = if (yr > eps) { std.f64.cbrt(yr) } else { (kappa * yr + 16.0) / 116.0 }
+    let fz = if (zr > eps) { std.f64.cbrt(zr) } else { (kappa * zr + 16.0) / 116.0 }
+    Lab {
+        l: 116.0 * fy - 16.0,
+        a: 500.0 * (fx - fy),
+        b: 200.0 * (fy - fz),
+        alpha: clamp01(rgb.a),
+    }
+}
+
+pub fn lab_to_rgba(lab: Lab) -> Rgba {
+    let fy = (lab.l + 16.0) / 116.0
+    let fx = lab.a / 500.0 + fy
+    let fz = fy - lab.b / 200.0
+    let eps = 216.0 / 24389.0
+    let kappa = 24389.0 / 27.0
+    let fx3 = fx * fx * fx
+    let xr = if (fx3 > eps) { fx3 } else { (116.0 * fx - 16.0) / kappa }
+    let yr = if (lab.l > kappa * eps) {
+        let t = (lab.l + 16.0) / 116.0
+        t * t * t
+    } else {
+        lab.l / kappa
+    }
+    let fz3 = fz * fz * fz
+    let zr = if (fz3 > eps) { fz3 } else { (116.0 * fz - 16.0) / kappa }
+    let d65 = xyz_d50_to_d65_v(xr * 0.96422, yr, zr * 0.82521)
+    let lin = xyz_d65_to_lin_srgb_v(d65.x, d65.y, d65.z)
+    Rgba.new(
+        linear_to_srgb_ext(lin.x),
+        linear_to_srgb_ext(lin.y),
+        linear_to_srgb_ext(lin.z),
+        clamp01(lab.alpha),
+    )
+}
+
+pub fn rgba_to_lch(rgb: Rgba) -> Lch {
+    let lab = rgba_to_lab(rgb)
+    let c = std.f64.sqrt(lab.a * lab.a + lab.b * lab.b)
+    let h = if (c < COLOR_ACHROMATIC) {
+        0.0
+    } else {
+        wrap_deg(std.f64.atan2(lab.b, lab.a) * 180.0 / std.f64.PI)
+    }
+    Lch { l: lab.l, c, h, alpha: lab.alpha }
+}
+
+pub fn lch_to_rgba(lch: Lch) -> Rgba {
+    let c = std.f64.max(lch.c, 0.0)
+    let rad = wrap_deg(lch.h) * std.f64.PI / 180.0
+    lab_to_rgba(Lab {
+        l: lch.l,
+        a: c * std.f64.cos(rad),
+        b: c * std.f64.sin(rad),
+        alpha: lch.alpha,
+    })
+}
+
+pub fn Rgba.to_hsl(c: Rgba) -> Hsl { rgba_to_hsl(c) }
+pub fn Rgba.to_hwb(c: Rgba) -> Hwb { rgba_to_hwb(c) }
+pub fn Rgba.to_lab(c: Rgba) -> Lab { rgba_to_lab(c) }
+pub fn Rgba.to_lch(c: Rgba) -> Lch { rgba_to_lch(c) }
+pub fn Rgba.to_oklab(c: Rgba) -> Oklab { rgba_to_oklab(c) }
+pub fn Rgba.to_oklch(c: Rgba) -> Oklch { rgba_to_oklch(c) }
+
+pub fn Hsv.to_rgba(c: Hsv) -> Rgba { hsv_to_rgba(c) }
+pub fn Hsl.to_rgba(c: Hsl) -> Rgba { hsl_to_rgba(c) }
+pub fn Hwb.to_rgba(c: Hwb) -> Rgba { hwb_to_rgba(c) }
+pub fn Lab.to_rgba(c: Lab) -> Rgba { lab_to_rgba(c) }
+pub fn Lch.to_rgba(c: Lch) -> Rgba { lch_to_rgba(c) }
+pub fn Oklab.to_rgba(c: Oklab) -> Rgba { oklab_to_rgba(c) }
+pub fn Oklch.to_rgba(c: Oklch) -> Rgba { oklch_to_rgba(c) }
+
+// ============================================================================
+// WideColor
+// ============================================================================
+
+pub fn WideColor.new(space: ColorSpace, c0: f64, c1: f64, c2: f64, alpha: f64) -> WideColor {
+    WideColor { space, c0, c1, c2, alpha: clamp01(alpha) }
+}
+
+pub fn WideColor.from_rgba(c: Rgba) -> WideColor {
+    WideColor.new(.Srgb, c.r, c.g, c.b, c.a)
+}
+
+pub fn WideColor.from_color(c: Color) -> WideColor {
+    WideColor.from_rgba(c.to_rgba())
+}
+
+priv fn wide_to_xyz_d65_v(w: WideColor) -> Vec3 {
+    match w.space {
+        .Srgb | .ExtendedSrgb => lin_srgb_to_xyz_d65_v(
+            srgb_to_linear_ext(w.c0),
+            srgb_to_linear_ext(w.c1),
+            srgb_to_linear_ext(w.c2),
+        )
+        .LinearSrgb => lin_srgb_to_xyz_d65_v(w.c0, w.c1, w.c2)
+        .DisplayP3 => lin_p3_to_xyz_d65_v(
+            srgb_to_linear_ext(w.c0),
+            srgb_to_linear_ext(w.c1),
+            srgb_to_linear_ext(w.c2),
+        )
+        .LinearDisplayP3 => lin_p3_to_xyz_d65_v(w.c0, w.c1, w.c2)
+        .A98Rgb => lin_a98_to_xyz_d65_v(
+            a98_to_linear(w.c0),
+            a98_to_linear(w.c1),
+            a98_to_linear(w.c2),
+        )
+        .ProPhotoRgb => {
+            let d50 = lin_prophoto_to_xyz_d50_v(
+                prophoto_to_linear(w.c0),
+                prophoto_to_linear(w.c1),
+                prophoto_to_linear(w.c2),
+            )
+            xyz_d50_to_d65_v(d50.x, d50.y, d50.z)
+        }
+        .Rec2020 => lin_rec2020_to_xyz_d65_v(
+            rec2020_to_linear(w.c0),
+            rec2020_to_linear(w.c1),
+            rec2020_to_linear(w.c2),
+        )
+        .XyzD65 => Vec3 { x: w.c0, y: w.c1, z: w.c2 }
+        .XyzD50 => xyz_d50_to_d65_v(w.c0, w.c1, w.c2)
+    }
+}
+
+pub fn WideColor.to_space(c: WideColor, target: ColorSpace) -> WideColor {
+    if (c.space == target) {
+        return c
+    }
+    if ((c.space == .Srgb && target == .ExtendedSrgb) || (c.space == .ExtendedSrgb && target == .Srgb)) {
+        return WideColor { space: target, c0: c.c0, c1: c.c1, c2: c.c2, alpha: c.alpha }
+    }
+    let xyz = wide_to_xyz_d65_v(c)
+    let out = match target {
+        .Srgb | .ExtendedSrgb => {
+            let lin = xyz_d65_to_lin_srgb_v(xyz.x, xyz.y, xyz.z)
+            Vec3 {
+                x: linear_to_srgb_ext(lin.x),
+                y: linear_to_srgb_ext(lin.y),
+                z: linear_to_srgb_ext(lin.z),
+            }
+        }
+        .LinearSrgb => xyz_d65_to_lin_srgb_v(xyz.x, xyz.y, xyz.z)
+        .DisplayP3 => {
+            let lin = xyz_d65_to_lin_p3_v(xyz.x, xyz.y, xyz.z)
+            Vec3 {
+                x: linear_to_srgb_ext(lin.x),
+                y: linear_to_srgb_ext(lin.y),
+                z: linear_to_srgb_ext(lin.z),
+            }
+        }
+        .LinearDisplayP3 => xyz_d65_to_lin_p3_v(xyz.x, xyz.y, xyz.z)
+        .A98Rgb => {
+            let lin = xyz_d65_to_lin_a98_v(xyz.x, xyz.y, xyz.z)
+            Vec3 {
+                x: linear_to_a98(lin.x),
+                y: linear_to_a98(lin.y),
+                z: linear_to_a98(lin.z),
+            }
+        }
+        .ProPhotoRgb => {
+            let d50 = xyz_d65_to_d50_v(xyz.x, xyz.y, xyz.z)
+            let lin = xyz_d50_to_lin_prophoto_v(d50.x, d50.y, d50.z)
+            Vec3 {
+                x: linear_to_prophoto(lin.x),
+                y: linear_to_prophoto(lin.y),
+                z: linear_to_prophoto(lin.z),
+            }
+        }
+        .Rec2020 => {
+            let lin = xyz_d65_to_lin_rec2020_v(xyz.x, xyz.y, xyz.z)
+            Vec3 {
+                x: linear_to_rec2020(lin.x),
+                y: linear_to_rec2020(lin.y),
+                z: linear_to_rec2020(lin.z),
+            }
+        }
+        .XyzD65 => xyz
+        .XyzD50 => xyz_d65_to_d50_v(xyz.x, xyz.y, xyz.z)
+    }
+    WideColor { space: target, c0: out.x, c1: out.y, c2: out.z, alpha: c.alpha }
+}
+
+pub fn WideColor.in_gamut(c: WideColor, eps: f64) -> bool {
+    match c.space {
+        .XyzD65 | .XyzD50 | .ExtendedSrgb => true
+        _ => (
+            c.c0 >= -eps && c.c0 <= 1.0 + eps &&
+            c.c1 >= -eps && c.c1 <= 1.0 + eps &&
+            c.c2 >= -eps && c.c2 <= 1.0 + eps
+        )
+    }
+}
+
+pub fn WideColor.to_rgba_clipped(c: WideColor) -> Rgba {
+    let s = c.to_space(.Srgb)
+    Rgba.new(s.c0, s.c1, s.c2, s.alpha)
+}
+
+pub fn WideColor.to_color_clipped(c: WideColor) -> Color {
+    c.to_rgba_clipped().to_color()
+}
+
+pub fn WideColor.to_oklab(c: WideColor) -> Oklab {
+    let xyz = wide_to_xyz_d65_v(c)
+    let l_ = std.f64.cbrt(0.8190224379967030 * xyz.x + 0.3619062600528904 * xyz.y - 0.1288737815209879 * xyz.z)
+    let m_ = std.f64.cbrt(0.0329836539323885 * xyz.x + 0.9292868615863434 * xyz.y + 0.0361446663506424 * xyz.z)
+    let s_ = std.f64.cbrt(0.0481771893596242 * xyz.x + 0.2642395317527308 * xyz.y + 0.6335478284694309 * xyz.z)
+    Oklab {
+        l: 0.2104542683093140 * l_ + 0.7936177747023054 * m_ - 0.0040720430116193 * s_,
+        a: 1.9779985324311684 * l_ - 2.4285922420485799 * m_ + 0.4505937096174110 * s_,
+        b: 0.0259040424655478 * l_ + 0.7827717124575296 * m_ - 0.8086757549230774 * s_,
+        alpha: c.alpha,
+    }
+}
+
+pub fn WideColor.from_oklab(ok: Oklab, target: ColorSpace) -> WideColor {
+    let l_ = ok.l + 0.3963377773761749 * ok.a + 0.2158037573099136 * ok.b
+    let m_ = ok.l - 0.1055613458156586 * ok.a - 0.0638541728258133 * ok.b
+    let s_ = ok.l - 0.0894841775298119 * ok.a - 1.2914855480194092 * ok.b
+    let l = l_ * l_ * l_
+    let m = m_ * m_ * m_
+    let s = s_ * s_ * s_
+    let x = 1.2268798758459243 * l - 0.5578149944602171 * m + 0.2813910456659647 * s
+    let y = -0.0405757452148008 * l + 1.1122868032803170 * m - 0.0717110580655164 * s
+    let z = -0.0763729366746601 * l - 0.4214933324022432 * m + 1.5869240198367816 * s
+    WideColor.new(.XyzD65, x, y, z, ok.alpha).to_space(target)
+}
+
+pub fn WideColor.to_oklch(c: WideColor) -> Oklch {
+    let ok = c.to_oklab()
+    let ch = std.f64.sqrt(ok.a * ok.a + ok.b * ok.b)
+    let h = if (ch < COLOR_ACHROMATIC) {
+        0.0
+    } else {
+        wrap_deg(std.f64.atan2(ok.b, ok.a) * 180.0 / std.f64.PI)
+    }
+    Oklch { l: ok.l * 100.0, c: ch, h, a: ok.alpha }
+}
+
+pub fn WideColor.from_oklch(ok: Oklch, target: ColorSpace) -> WideColor {
+    let l = ok.l / 100.0
+    let c = std.f64.max(ok.c, 0.0)
+    let rad = wrap_deg(ok.h) * std.f64.PI / 180.0
+    WideColor.from_oklab(
+        Oklab { l, a: c * std.f64.cos(rad), b: c * std.f64.sin(rad), alpha: ok.a },
+        target,
+    )
+}
+
+pub fn WideColor.to_css(c: WideColor) -> str {
+    let space_name = match c.space {
+        .Srgb | .ExtendedSrgb => "srgb"
+        .LinearSrgb => "srgb-linear"
+        .DisplayP3 => "display-p3"
+        .LinearDisplayP3 => "display-p3-linear"
+        .A98Rgb => "a98-rgb"
+        .ProPhotoRgb => "prophoto-rgb"
+        .Rec2020 => "rec2020"
+        .XyzD65 => "xyz-d65"
+        .XyzD50 => "xyz-d50"
+    }
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("color(")
+    out.push_str(space_name)
+    out.push_byte(' ')
+    push_f64_compact(mut out, round_n(c.c0, 10000.0))
+    out.push_byte(' ')
+    push_f64_compact(mut out, round_n(c.c1, 10000.0))
+    out.push_byte(' ')
+    push_f64_compact(mut out, round_n(c.c2, 10000.0))
+    push_alpha_suffix(mut out, c.alpha, 10000.0)
+    ascii_str(out)
+}
+
+// ============================================================================
+// Hue-preserving ColorModel
+// ============================================================================
+
+priv fn derive_model_fresh(rgb: Rgba) -> ColorModel {
+    ColorModel {
+        rgb,
+        hsv: rgba_to_hsv(rgb),
+        hsl: rgba_to_hsl(rgb),
+        oklch: rgba_to_oklch(rgb),
+    }
+}
+
+priv fn derive_model_prev(rgb: Rgba, p: ColorModel) -> ColorModel {
+    let hsv = rgba_to_hsv(rgb)
+    let hsl = rgba_to_hsl(rgb)
+    let oklch = rgba_to_oklch(rgb)
+    if (hsv.s < COLOR_EPS || hsv.v < COLOR_EPS) {
+        hsv = Hsv { h: p.hsv.h, s: hsv.s, v: hsv.v, a: hsv.a }
+    }
+    if (hsv.v < COLOR_EPS) {
+        hsv = Hsv { h: hsv.h, s: p.hsv.s, v: hsv.v, a: hsv.a }
+    }
+    if (hsl.s < COLOR_EPS || hsl.l < COLOR_EPS || hsl.l > 100.0 - COLOR_EPS) {
+        hsl = Hsl { h: p.hsl.h, s: hsl.s, l: hsl.l, a: hsl.a }
+    }
+    if (hsl.l < COLOR_EPS || hsl.l > 100.0 - COLOR_EPS) {
+        hsl = Hsl { h: hsl.h, s: p.hsl.s, l: hsl.l, a: hsl.a }
+    }
+    if (oklch.c < COLOR_ACHROMATIC) {
+        oklch = Oklch { l: oklch.l, c: oklch.c, h: p.oklch.h, a: oklch.a }
+    }
+    ColorModel { rgb, hsv, hsl, oklch }
+}
+
+pub fn ColorModel.from_u24(rgb_bits: u32, alpha: f64) -> ColorModel {
+    derive_model_fresh(Rgba.from_u24(rgb_bits, alpha))
+}
+
+pub fn ColorModel.follow_rgba(c: ColorModel, rgb: Rgba) -> ColorModel {
+    derive_model_prev(rgb, c)
+}
+
+pub fn ColorModel.with_hsv(c: ColorModel, hsv: Hsv) -> ColorModel {
+    let norm = Hsv {
+        h: wrap_deg(hsv.h),
+        s: clamp_d(hsv.s, 0.0, 100.0),
+        v: clamp_d(hsv.v, 0.0, 100.0),
+        a: clamp01(hsv.a),
+    }
+    let next_rgb = hsv_to_rgba(norm)
+    let derived = derive_model_prev(next_rgb, c)
+    ColorModel { rgb: derived.rgb, hsv: norm, hsl: derived.hsl, oklch: derived.oklch }
+}

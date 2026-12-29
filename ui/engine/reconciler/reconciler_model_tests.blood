@@ -1,0 +1,262 @@
+/// Structure laws: whatever the previous tree was, reconciling must leave the host
+/// exactly as mounting the next tree fresh would.
+namespace reconciler
+
+priv fn named(what: str, name: str, move children: Vec<SpecNode>) -> SpecNode {
+    SpecNode.keyed(kind(what), key(name), [PropEntry { name: prop("name"), value: .Str(name.clone()) }], move children)
+}
+
+/// `kind:name(children)` for the host subtree under `node`.
+priv fn dump(h: MockHost, node: u32, mut out: str) {
+    let kids = h.child_ids(node)
+    for i in 0..kids.len() {
+        let kid = kids[i]
+        out.push(kind_name(h.nodes[kid.to_u64()].kind))
+        out.push(":")
+        match h.prop(kid, prop("name")) {
+            .Some(.Str(s)) => out.push(s)
+            _ => out.push("?")
+        }
+        out.push("(")
+        dump(h, kid, mut out)
+        out.push(")")
+    }
+}
+
+priv fn shape(h: MockHost, node: u32) -> str {
+    let out: str = ""
+    dump(h, node, mut out)
+    out
+}
+
+/// Two hosts with the same extra portal target, node 1.
+priv fn host_with_target() -> MockHost {
+    let h = MockHost.new()
+    h.virtual_kinds.push(kind("fragment"))
+    h.virtual_props.push(prop("elided"))
+    let _ = h.create(kind("overlay"))
+    h
+}
+
+test "portal children mount under the portal and leave with it" {
+    let host = host_with_target()
+    let tree = LiveTree.new(host.root_id())
+    let modal = named("modal", "m", [named("text", "t", [])]).with_portal(1u32)
+    tree.mount(mut host, named("app", "a", [named("box", "b", [modal])]))
+    assert shape(host, 1u32) == "modal:m(text:t())"
+    assert shape(host, 0u32) == "app:a(box:b())"
+
+    let wider = named("modal", "m", [named("text", "t", []), named("text", "u", [])]).with_portal(1u32)
+    tree.reconcile(mut host, named("app", "a", [named("box", "b", [wider])]))
+    assert shape(host, 1u32) == "modal:m(text:t()text:u())"
+
+    // Removing an ancestor removes the portal from its own target.
+    tree.reconcile(mut host, named("app", "a", []))
+    assert shape(host, 1u32) == ""
+    assert host.violations.is_empty()
+}
+
+priv fn modal(name: str, move inside: Vec<SpecNode>) -> SpecNode { named("modal", name, move inside).with_portal(1u32) }
+
+priv fn stack_of_modals() -> SpecNode {
+    named("app", "a", [
+        modal("outer", [named("box", "b", [modal("inner", [modal("last", [])]), modal("second", [])])]),
+        modal("other", []),
+    ])
+}
+
+test "a portal inside a portal lies over it, whether they come together or not" {
+    let stacked = "modal:outer(box:b())modal:inner()modal:last()modal:second()modal:other()"
+    let host = host_with_target()
+    let tree = LiveTree.new(host.root_id())
+    tree.mount(mut host, stack_of_modals())
+    assert shape(host, 1u32) == stacked && host.violations.is_empty()
+
+    tree.reconcile(mut host, named("app", "a", []))
+    assert shape(host, 1u32) == ""
+    tree.reconcile(mut host, stack_of_modals())
+    assert shape(host, 1u32) == stacked && host.violations.is_empty()
+
+    // One that the host leaves out: its children are portals' neighbours all the same.
+    tree.reconcile(mut host, named("app", "a", [named("fragment", "f", [named("box", "x", [modal("in x", [])])]).with_portal(1u32)]))
+    assert shape(host, 1u32) == "box:x()modal:in x()" && host.violations.is_empty()
+}
+
+test "a portal in a retired subtree is still torn down" {
+    let host = host_with_target()
+    let tree = LiveTree.new(host.root_id())
+    let modal = named("modal", "m", []).with_portal(1u32)
+    tree.mount(mut host, named("app", "a", [named("box", "b", [modal]).with_ref("box")]))
+    let .Some(box_id) = tree.lookup_ref("box") else { assert false; return }
+    host.retire_ids.push(box_id)
+    tree.reconcile(mut host, named("app", "a", []))
+    assert !host.is_destroyed(box_id)
+    assert shape(host, 1u32) == ""
+}
+
+test "parking detaches nested portals, refs and focus; reviving restores them" {
+    let host = host_with_target()
+    let tree = LiveTree.new(host.root_id())
+    let tab: fn() -> SpecNode = || {
+        let menu = named("menu", "m", []).with_portal(1u32)
+        named("tab", "one", [named("input", "i", []).with_ref("field"), menu]).with_keep_alive()
+    }
+    tree.mount(mut host, named("app", "a", [tab()]))
+    let .Some(field) = tree.lookup_ref("field") else { assert false; return }
+    tree.set_focused_host(.Some(field))
+
+    tree.reconcile(mut host, named("app", "a", []))
+    assert shape(host, 1u32) == ""
+    assert tree.lookup_ref("field") is .None
+    assert host.blurred.len() == 1
+
+    tree.reconcile(mut host, named("app", "a", [tab()]))
+    assert shape(host, 1u32) == "menu:m()"
+    assert tree.lookup_ref("field") == .Some(field)
+    assert host.violations.is_empty()
+}
+
+test "parked children belong to their parent" {
+    let host = host_with_target()
+    let tree = LiveTree.new(host.root_id())
+    let tab: fn() -> SpecNode = || named("tab", "same", []).with_keep_alive()
+    tree.mount(mut host, named("app", "a", [named("box", "x", [tab()]), named("box", "y", [tab()])]))
+    let boxes = host.child_ids(host.child_ids(0u32)[0])
+    let first = host.child_ids(boxes[0])[0]
+    let second = host.child_ids(boxes[1])[0]
+    tree.reconcile(mut host, named("app", "a", [named("box", "x", []), named("box", "y", [])]))
+    assert tree.stats().kept_subtrees == 2
+    tree.reconcile(mut host, named("app", "a", [named("box", "x", [tab()]), named("box", "y", [tab()])]))
+    assert host.child_ids(boxes[0])[0] == first
+    assert host.child_ids(boxes[1])[0] == second
+
+    // Unmounting the parent destroys what it parked.
+    tree.reconcile(mut host, named("app", "a", [named("box", "x", []), named("box", "y", [tab()])]))
+    tree.reconcile(mut host, named("app", "a", [named("box", "y", [tab()])]))
+    assert host.is_destroyed(first)
+    assert tree.stats().kept_subtrees == 0
+}
+
+test "elided containers keep sibling order and switch in place" {
+    let host = host_with_target()
+    let tree = LiveTree.new(host.root_id())
+    tree.mount(mut host, named("app", "a", [named("fragment", "f", [named("t", "1", [])]), named("t", "z", [])]))
+    tree.reconcile(mut host, named("app", "a", [named("fragment", "f", [named("t", "1", []), named("t", "2", [])]), named("t", "z", [])]))
+    assert shape(host, 0u32) == "app:a(t:1()t:2()t:z())"
+
+    let first = host.child_ids(host.child_ids(0u32)[0])[0]
+    let panel: fn(bool) -> SpecNode = |elided| {
+        let node = named("box", "p", [named("t", "1", [])])
+        if (elided) { node.props.push(PropEntry { name: prop("elided"), value: .Bool(true) }) }
+        node
+    }
+    tree.reconcile(mut host, named("app", "a", [panel(true), named("t", "z", [])]))
+    assert shape(host, 0u32) == "app:a(t:1()t:z())"
+    first = host.child_ids(host.child_ids(0u32)[0])[0]
+    tree.reconcile(mut host, named("app", "a", [panel(false), named("t", "z", [])]))
+    assert shape(host, 0u32) == "app:a(box:p(t:1())t:z())"
+    assert !host.is_destroyed(first)
+    tree.reconcile(mut host, named("app", "a", [panel(true), named("t", "z", [])]))
+    assert shape(host, 0u32) == "app:a(t:1()t:z())"
+    assert !host.is_destroyed(first)
+    assert host.violations.is_empty()
+}
+
+@derive(Copy)
+priv struct Dice { state: u64 }
+
+priv fn Dice.roll(mut d: Dice, sides: u64) -> u64 {
+    d.state = (d.state * 48271u64) % 2147483647u64
+    d.state % sides
+}
+
+priv fn random_node(mut d: Dice, name: str, depth: u64) -> SpecNode {
+    let kids: Vec<SpecNode> = []
+    if (depth > 0) {
+        // A random ordered subset of six keys.
+        let start = d.roll(6)
+        for i in 0..6 {
+            if (d.roll(2) == 0) { continue }
+            let slot = (start + i * 5) % 6
+            kids.push(random_node(mut d, "$name$slot", depth - 1))
+        }
+    }
+    let pick = d.roll(12)
+    let what = if (pick < 3) { "fragment" } else if (pick < 8) { "box" } else { "row" }
+    let node = named(what, name, move kids)
+    if (what == "box" && d.roll(3) == 0) { node.props.push(PropEntry { name: prop("elided"), value: .Bool(true) }) }
+    if (d.roll(5) == 0) { node = node.with_keep_alive() }
+    if (d.roll(8) == 0) { node = node.with_slot("side") }
+    node
+}
+
+test "random edits match a fresh mount" {
+    for seed in 1..60 {
+        let host = host_with_target()
+        let tree = LiveTree.new(host.root_id())
+        for step in 0..12 {
+            let state = seed * 7919u64 + step
+            let a = Dice { state }
+            let b = Dice { state }
+            let _ = a.roll(9)
+            let _ = b.roll(9)
+            tree.reconcile(mut host, random_node(mut a, "n", 3))
+            let fresh = host_with_target()
+            let other = LiveTree.new(fresh.root_id())
+            other.mount(mut fresh, random_node(mut b, "n", 3))
+            assert shape(host, 0u32) == shape(fresh, 0u32)
+            assert host.violations.is_empty()
+        }
+        tree.dispose(mut host)
+        assert shape(host, 0u32) == ""
+        for i in 2..host.nodes.len() { assert host.nodes[i].destroyed }
+        assert host.violations.is_empty()
+    }
+}
+
+/// The children of a row before and after a change. A child is `kind` or `kind#key`.
+priv fn children_after(before: [str], after: [str]) -> (Vec<u32>, Vec<u32>) {
+    let host = MockHost.new()
+    let tree = LiveTree.new(host.root_id())
+    tree.mount(mut host, row_of(before))
+    let row = host.child_ids(host.root_id())[0]
+    let first = host.child_ids(row).clone()
+    tree.reconcile(mut host, row_of(after))
+    assert host.violations.is_empty()
+    (first, host.child_ids(row).clone())
+}
+
+priv fn row_of(kids: [str]) -> SpecNode {
+    let specs: Vec<SpecNode> = []
+    for k in kids {
+        let props: Vec<PropEntry> = [PropEntry { name: prop("k"), value: .Str(k.clone()) }]
+        let parts = k.split("#")
+        if parts.len() == 2 {
+            specs.push(SpecNode.keyed(kind(parts[0]), key(parts[1]), move props, []))
+        } else {
+            specs.push(SpecNode.make(kind(k), move props, []))
+        }
+    }
+    SpecNode.make(kind("row"), [], move specs)
+}
+
+test "without keys, children are matched by kind from the front" {
+    let (was, now) = children_after(["icon", "field"], ["icon", "field", "button"])
+    assert now[0] == was[0] && now[1] == was[1] && !was.contains(now[2])
+    let (two, three) = children_after(["field", "field"], ["field", "field", "field"])
+    assert three[0] == two[0] && three[1] == two[1]
+
+    let (a, b) = children_after(["scroll", "bar"], ["banner", "scroll", "bar"])
+    assert b[1] == a[0] && b[2] == a[1]
+    let (c, d) = children_after(["icon", "field", "label"], ["icon", "field", "button", "label"])
+    assert d[0] == c[0] && d[1] == c[1] && d[3] == c[2]
+    let (e, f) = children_after(["icon", "field", "button", "label"], ["icon", "field", "label"])
+    assert f[0] == e[0] && f[1] == e[1] && f[2] == e[3]
+    let (g, h) = children_after(["spinner", "field"], ["icon", "field"])
+    assert h[1] == g[1]
+}
+
+test "a key decides among children without one" {
+    let (was, now) = children_after(["row#a", "row#b", "label"], ["row#b", "row#a", "row#c", "label"])
+    assert now[1] == was[0] && now[0] == was[1] && now[3] == was[2]
+}

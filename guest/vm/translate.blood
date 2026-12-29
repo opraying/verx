@@ -1,0 +1,1411 @@
+namespace guest_vm
+
+// One pass from the Wasm of a function to words. Values that meet at a label do so in their home slots: whoever branches
+// there brings them. The Blood compiler makes blocks without values and no if, so there that costs nothing.
+
+priv const I32: u8 = 0x7f
+priv const I64: u8 = 0x7e
+priv const F32: u8 = 0x7d
+priv const F64: u8 = 0x7c
+priv const V128: u8 = 0x7b
+/// Where the value of an operand is: in its home slot, still in a local, or known.
+priv const TEMP: u8 = 0
+priv const LOCAL: u8 = 1
+priv const KNOWN: u8 = 2
+priv const NONE: u64 = 0xffff_ffff_ffff_ffff
+
+/// dirty: an i32 whose upper half may hold rubbish (after i32.wrap_i64)
+@derive(Copy)
+priv struct Operand { how: u8, ty: u8, dirty: bool, slot: u16, home: u16, imm: u64 }
+@derive(Copy)
+priv struct Label {
+    loops: bool, used: bool, height: u64, top: u64, patch: u64, pos: u64, undo: u64,
+    /// Where the file has the types of what it takes and what it leaves, and how many.
+    from: u64, takes: u64, to: u64, leaves: u64,
+    /// The branch of an if past its first half, while that has nowhere to go.
+    other: u64, kind: u64
+}
+/// kind 0: 16 bits in c, 1: 32 bits in b and c, 2 and 3: half a word of a table
+@derive(Copy)
+priv struct Patch { at: u64, op: u64, next: u64, kind: u64 }
+
+pub struct Translator {
+    pub code: Vec<u64>
+    /// first word of each function, 0 while it has not run
+    pub entry: Vec<u32>
+    pub functions: u64 = 0
+    pub nanos: u64 = 0
+    pub problem: str = ""
+    /// Off until the first frame is there: code that is not fused runs as well, and fusing takes a third of the time.
+    pub fusing: bool = true
+    /// Whether functions the packer named are run by the loop itself.
+    pub natives: bool = true
+    /// Functions that wait for it: first and last word, first slot of a temporary.
+    later: Vec<(u32, u32, u32)> = []
+    p: u64 = 0
+    es: Vec<Operand> = []
+    ls: Vec<Label> = []
+    ps: Vec<Patch> = []
+    undo: Vec<u32> = []
+    set: Vec<bool> = []
+    zero: Vec<bool> = []
+    slot: Vec<u32> = []
+    ty: Vec<u8> = []
+    kept: Vec<u64> = []
+    at: Vec<u32> = []
+    cost: Vec<u32> = []
+    ops_b: Vec<u8> = []
+    /// start of the last instruction while its destination may still change
+    last: u64 = 0xffff_ffff_ffff_ffff
+    top: u64 = 0
+    most: u64 = 0
+    params: u64 = 0
+    to: u64 = 0
+    leaves: u64 = 0
+    /// Entries of the table being translated that go where values have to be brought first: entry, label.
+    stubs: Vec<(u64, u64)> = []
+    /// For a function in which a branch is too far for 16 bits: no comparison and branch in one.
+    far: bool = false
+    /// The function of the host that was called last, and where its arguments are.
+    asked: u64 = 0
+    asked_base: u64 = 0
+    /// Where it goes on after a pause, which is how a stop for want of fuel ends.
+    paused_pc: u64 = 0
+    paused_base: u64 = 0
+}
+
+pub fn Translator.new(functions: u64) -> Translator {
+    let code: Vec<u64> = Vec.with_capacity(1 << 18)
+    code.push(HALT)
+    Translator {
+        code, entry: Vec.filled(functions, 0u32),
+        es: Vec.with_capacity(64), ls: Vec.with_capacity(64), ps: Vec.with_capacity(128),
+        undo: Vec.with_capacity(64), set: Vec.with_capacity(256), zero: Vec.with_capacity(256),
+        slot: Vec.with_capacity(256), ty: Vec.with_capacity(256), kept: Vec.with_capacity(8),
+        at: Vec.filled(4096, 0u32), cost: Vec.filled(4097, 0u32), ops_b: Vec.filled(4096, 0u8),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn cells(ty: u8) -> u64 { if ty == V128 { 2 } else { 1 } }
+@inline(always)
+@overflow(wrap)
+priv fn w3(op: u64, a: u64, b: u64, c: u64) -> u64 { op | (a & 65535) << 16 | (b & 65535) << 32 | (c & 65535) << 48 }
+@inline(always)
+@overflow(wrap)
+priv fn w2(op: u64, a: u64, i: u64) -> u64 { op | (a & 65535) << 16 | (i & 0xffff_ffff) << 32 }
+@overflow(wrap)
+@inline(always)
+priv fn fits(v: u64, ty: u8) -> bool {
+    let s = if ty == I32 { v.to_i32().to_i64() } else { v.to_i64() }
+    s >= -32768 && s < 32768
+}
+/// The opposite of a comparison, NONE if op is none.
+priv fn opposite(op: u64) -> u64 {
+    if op < 40 {
+        let base = if op < 20 { 0u64 } else { 20u64 }
+        let n: [u8; 10] = [1, 0, 8, 9, 6, 7, 4, 5, 2, 3]
+        return base + n[(op - base) >> 1].to_u64() * 2 + (op & 1)
+    }
+    if op < 50 {
+        let n: [u8; 10] = [1, 0, 6, 7, 8, 9, 2, 3, 4, 5]
+        return 40 + n[op - 40].to_u64()
+    }
+    NONE
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn Translator.put(mut t: Translator, w: u64) { t.code.push(w) }
+@inline(always)
+@overflow(wrap)
+priv fn Translator.def(mut t: Translator, w: u64) {
+    t.last = t.code.len()
+    t.code.push(w)
+}
+@inline(always)
+@overflow(wrap)
+priv fn Translator.push(mut t: Translator, how: u8, ty: u8, slot: u64, imm: u64) -> u64 {
+    let home = t.top
+    t.top += cells(ty)
+    if t.top > t.most { t.most = t.top }
+    t.es.push(Operand { how, ty, dirty: false, slot: slot.to_u16(), home: home.to_u16(), imm })
+    home
+}
+@inline(always)
+@overflow(wrap)
+priv fn Translator.temp(mut t: Translator, ty: u8) -> u64 { t.push(TEMP, ty, 0, 0) }
+@inline(always)
+@overflow(wrap)
+priv fn Translator.pop(mut t: Translator) -> Operand {
+    let n = t.es.len() - 1
+    let e = t.es[n]
+    t.es.truncate(n)
+    t.top = e.home.to_u64()
+    e
+}
+@overflow(wrap)
+priv fn Translator.known(mut t: Translator, d: u64, v: u64, ty: u8) {
+    t.last = NONE
+    if ty == I32 || ty == F32 || v <= 0xffff_ffff { t.put(w2(CONST32, d, v)) }
+    else if v.to_i32().to_i64().to_u64() == v { t.put(w2(CONST32S, d, v)) }
+    else {
+        t.put(w3(CONST64, d, 0, 0))
+        t.put(v)
+    }
+}
+/// The slot that holds the value.
+@overflow(wrap)
+priv fn Translator.where(mut t: Translator, e: Operand) -> u64 {
+    if e.how == LOCAL { return e.slot.to_u64() }
+    if e.how == KNOWN { t.known(e.home.to_u64(), e.imm, e.ty) }
+    e.home.to_u64()
+}
+/// The value into slot d, the upper half of an i32 clean.
+@overflow(wrap)
+priv fn Translator.bring(mut t: Translator, d: u64, e: Operand) {
+    if e.how == KNOWN {
+        t.known(d, e.imm, e.ty)
+        return
+    }
+    let s = if e.how == LOCAL { e.slot.to_u64() } else { e.home.to_u64() }
+    let clean = !(e.ty == I32 && e.dirty)
+    if s == d && clean { return }
+    t.def(w3(if e.ty == V128 { COPY128 } else { if clean { COPY } else { COPY32 } }, d, s, 0))
+}
+/// Operand i into its home slot.
+@overflow(wrap)
+priv fn Translator.settle(mut t: Translator, i: u64) {
+    let e = t.es[i]
+    if e.how == TEMP { return }
+    if e.how == LOCAL { t.put(w3(if e.ty == V128 { COPY128 } else { COPY }, e.home.to_u64(), e.slot.to_u64(), 0)) } else { t.known(e.home.to_u64(), e.imm, e.ty) }
+    t.last = NONE
+    e.how = TEMP
+    t.es[i] = e
+}
+@inline(always)
+@overflow(wrap)
+priv fn Translator.made(t: Translator, e: Operand) -> bool { e.how == TEMP && t.last != NONE && t.code[t.last] >> 16 & 65535 == e.home.to_u64() }
+
+@overflow(wrap)
+priv fn Translator.distance(mut t: Translator, at: u64, kind: u64, r: u64) fails { Unsupported } {
+    let w = t.code[at]
+    t.code[at] = if kind == 0 {
+        if r.to_i64() < -32768 || r.to_i64() > 32767 { fail Unsupported { what: FAR, at: t.p } }
+        w & 0xffff_ffff_ffff | r << 48
+    } else { if kind == 2 { w | r & 0xffff_ffff } else { w & 0xffff_ffff | r << 32 } }
+}
+/// A branch at word op to label d. The word at holds the distance.
+@overflow(wrap)
+priv fn Translator.aim(mut t: Translator, d: u64, at: u64, op: u64, kind: u64) fails { Unsupported } {
+    let i = t.ls.len() - 1 - d
+    let l = t.ls[i]
+    l.used = true
+    if l.loops { t.distance(at, kind, l.pos - op - 1)? } else {
+        t.ps.push(Patch { at, op, next: l.patch, kind })
+        l.patch = t.ps.len() - 1
+    }
+    t.ls[i] = l
+}
+@inline(always)
+@overflow(wrap)
+priv fn Translator.binary(mut t: Translator, op: u64, out: u8, swaps: bool, short: bool) { t.two(op, out, out, swaps, short) }
+/// op with two slots; op + 1 is the same with a constant, if short
+@overflow(wrap)
+priv fn Translator.two(mut t: Translator, op: u64, input: u8, out: u8, swaps: bool, short: bool) {
+    let b = t.pop()
+    let a = t.pop()
+    let o = op
+    if swaps && a.how == KNOWN && b.how != KNOWN {
+        let x = a
+        a = b
+        b = x
+    }
+    if b.how == KNOWN && (op == I32_SUB_RR || op == I64_SUB_RR) {
+        let n = 0 - b.imm
+        if fits(n, input) {
+            o = if op == I32_SUB_RR { I32_ADD_RR } else { I64_ADD_RR }
+            b.imm = n
+        }
+    }
+    if short && b.how == KNOWN && fits(b.imm, input) {
+        let s = t.where(a)
+        let d = t.temp(out)
+        t.def(w3(o + 1, d, s, b.imm))
+        return
+    }
+    let y = t.where(b)
+    let x = t.where(a)
+    let d = t.temp(out)
+    t.def(w3(o, d, x, y))
+}
+@overflow(wrap)
+priv fn Translator.unary(mut t: Translator, op: u64, out: u8) {
+    let a = t.pop()
+    let x = t.where(a)
+    let d = t.temp(out)
+    t.def(w3(op, d, x, 0))
+}
+@overflow(wrap)
+priv fn Translator.is_zero(mut t: Translator, ty: u8) {
+    let e = t.es[t.es.len() - 1]
+    if ty == I32 && t.made(e) {
+        let w = t.code[t.last]
+        let n = opposite(w & 65535)
+        if n != NONE {
+            t.code[t.last] = w & ~65535u64 | n
+            return
+        }
+    }
+    let a = t.pop()
+    let x = t.where(a)
+    let d = t.temp(I32)
+    t.def(w3(if ty == I32 { I32_EQ_RI } else { I64_EQ_RI }, d, x, 0))
+}
+@overflow(wrap)
+priv fn Translator.set_local(mut t: Translator, x: u64, ty: u8, e: Operand) {
+    if e.how == LOCAL && e.slot.to_u64() == x { return }
+    let straight = t.made(e) && !(ty == I32 && e.dirty)
+    let es_n = t.es.len()
+    let any = false
+    if es_n > 0 {
+        for i in 0..es_n { if t.es[i].how == LOCAL && t.es[i].slot.to_u64() == x { any = true; break } }
+    }
+    if any {
+        // Operands that still name the local need its old value: copied before the instruction that sets it.
+        let from = t.last
+        t.kept.clear()
+        if straight {
+            for i in from..t.code.len() { t.kept.push(t.code[i]) }
+            t.code.truncate(from)
+        }
+        for i in 0..t.es.len() { if t.es[i].how == LOCAL && t.es[i].slot.to_u64() == x { t.settle(i) } }
+        if straight {
+            t.last = t.code.len()
+            for i in 0..t.kept.len() { t.code.push(t.kept[i]) }
+        }
+    }
+    if straight { t.code[t.last] = t.code[t.last] & ~0xffff_0000u64 | x << 16 } else { t.bring(x, e) }
+    t.last = NONE
+}
+/// The slot of the address on top; the offset may move into it.
+@overflow(wrap)
+priv fn Translator.address(mut t: Translator, mut off: u64) -> u64 {
+    let a = t.pop()
+    if a.how == KNOWN && a.imm + off <= 0xffff_ffff {
+        a.imm += off
+        off = 0
+    }
+    let s = t.where(a)
+    if off <= 65535 { return s }
+    t.last = NONE
+    t.put(w3(EA, a.home.to_u64(), s, 0))
+    t.put(off)
+    off = 0
+    if a.home.to_u64() >= t.most { t.most = a.home.to_u64() + 1 }
+    a.home.to_u64()
+}
+@inline(always)
+@overflow(wrap)
+priv fn Translator.offset(mut t: Translator, d: [u8]) -> u64 {
+    let _ = leb(d, mut t.p)
+    leb(d, mut t.p)
+}
+@overflow(wrap)
+priv fn Translator.load(mut t: Translator, d: [u8], op: u64, ty: u8) {
+    let off = t.offset(d)
+    let s = t.address(mut off)
+    let x = t.temp(ty)
+    t.def(w3(op, x, s, off))
+}
+@overflow(wrap)
+priv fn Translator.store(mut t: Translator, d: [u8], op: u64) {
+    let off = t.offset(d)
+    let v = t.pop()
+    let x = t.where(v)
+    let s = t.address(mut off)
+    t.last = NONE
+    t.put(w3(op, x, s, off))
+}
+@overflow(wrap)
+priv fn Translator.extract(mut t: Translator, d: [u8], op: u64, ty: u8) {
+    let a = t.pop()
+    let x = t.where(a)
+    let y = t.temp(ty)
+    t.def(w3(op, y, x, d[t.p].to_u64()))
+    t.p += 1
+}
+@overflow(wrap)
+priv fn Translator.replace(mut t: Translator, d: [u8], op: u64) {
+    let b = t.pop()
+    let a = t.pop()
+    let y = t.where(b)
+    let x = t.where(a)
+    let z = t.temp(V128)
+    t.def(w3(op, z, x, y))
+    t.put(d[t.p].to_u64())
+    t.p += 1
+}
+/// Operand i into its home slot, and clean.
+@overflow(wrap)
+priv fn Translator.home(mut t: Translator, i: u64) {
+    t.settle(i)
+    let e = t.es[i]
+    if e.ty == I32 && e.dirty {
+        t.put(w3(COPY32, e.home.to_u64(), e.home.to_u64(), 0))
+        t.last = NONE
+        e.dirty = false
+        t.es[i] = e
+    }
+}
+/// Whether the last n operands already are where a label with this top wants them.
+@overflow(wrap)
+priv fn Translator.there(t: Translator, n: u64, top: u64) -> bool {
+    let len = t.es.len()
+    if n == 0 { return true }
+    if t.es[len - n].home.to_u64() != top { return false }
+    for i in len - n..len {
+        let e = t.es[i]
+        if e.how != TEMP || (e.ty == I32 && e.dirty) { return false }
+    }
+    true
+}
+/// Copies of the last n operands to the slots from top on, which are never above their homes: so none is overwritten before its turn.
+@overflow(wrap)
+priv fn Translator.carry(mut t: Translator, n: u64, top: u64) {
+    let len = t.es.len()
+    let at = top
+    for i in len - n..len {
+        let e = t.es[i]
+        t.bring(at, e)
+        at += cells(e.ty)
+    }
+    t.last = NONE
+}
+@overflow(wrap)
+priv fn Translator.leave(mut t: Translator) {
+    let n = t.es.len() - t.leaves
+    if t.leaves == 0 { t.put(w3(RET, t.params, 0, 0)) } else if t.leaves == 1 && t.es[n].ty != V128 {
+        let e = t.es[n]
+        let s = t.where(e)
+        if e.ty == I32 && e.dirty {
+            t.put(w3(COPY32, e.home.to_u64(), s, 0))
+            s = e.home.to_u64()
+        }
+        t.put(w3(RET1, t.params, s, 0))
+    } else {
+        let from = t.es[n].home.to_u64()
+        t.carry(t.leaves, from)
+        let e = t.es[t.es.len() - 1]
+        t.put(w3(RETN, t.params, from, e.home.to_u64() + cells(e.ty) - from))
+    }
+    t.last = NONE
+}
+/// Whether a branch to label d, 0 the innermost, can go straight there.
+priv fn Translator.straight(t: Translator, d: u64) -> bool {
+    let i = t.ls.len() - 1 - d
+    if i == 0 { return t.leaves == 0 }
+    let l = t.ls[i]
+    t.there(if l.loops { l.takes } else { l.leaves }, l.top)
+}
+@overflow(wrap)
+priv fn Translator.jump(mut t: Translator, d: u64) fails { Unsupported } {
+    if d == t.ls.len() - 1 { t.leave() } else {
+        let l = t.ls[t.ls.len() - 1 - d]
+        t.carry(if l.loops { l.takes } else { l.leaves }, l.top)
+        t.put(BR)
+        let at = t.code.len() - 1
+        t.aim(d, at, at, 1)?
+    }
+}
+/// A branch if c, or with flip if not c. Its distance is still missing; its kind is the result, its word the last one.
+@overflow(wrap)
+priv fn Translator.test(mut t: Translator, c: Operand, flip: bool) -> u64 {
+    let kind: u64 = 1
+    if !t.far && t.made(c) && t.code[t.last] & 65535 < 50 {
+        let w = t.code[t.last]
+        let op = w & 65535
+        if flip { op = opposite(op) }
+        t.code.truncate(t.last)
+        t.put(w3(op + 50, w >> 32, w >> 48, 0))
+        kind = 0
+    } else {
+        let s = t.where(c)
+        t.put(w3(if flip { BR_EQZ } else { BR_NEZ }, s, 0, 0))
+    }
+    t.last = NONE
+    kind
+}
+/// True if the condition is known and the branch always taken.
+@overflow(wrap)
+priv fn Translator.jump_if(mut t: Translator, d: u64) -> bool fails { Unsupported } {
+    let c = t.pop()
+    if c.how == KNOWN { return c.imm & 0xffff_ffff != 0 }
+    let straight = t.straight(d)
+    let kind = t.test(c, !straight)
+    let at = t.code.len() - 1
+    if straight { t.aim(d, at, at, kind)? } else {
+        // The opposite branch, over what brings the values.
+        t.jump(d)?
+        t.distance(at, kind, t.code.len() - at - 1)?
+    }
+    false
+}
+@overflow(wrap)
+priv fn Translator.call(mut t: Translator, d: [u8], y: Signature, word: u64, op: u64) {
+    let n = t.es.len()
+    for i in n - y.params..n {
+        let e = t.es[i]
+        t.bring(e.home.to_u64(), e)
+    }
+    let base = if y.params == 0 { t.top } else { t.es[n - y.params].home.to_u64() }
+    t.es.truncate(n - y.params)
+    t.top = base
+    t.last = NONE
+    t.put(w2(op, base, word))
+    for i in 0..y.results { let _ = t.temp(d[y.to + i]) }
+}
+/// Begins a block, a loop or, with the condition already taken off, an if.
+@overflow(wrap)
+priv fn Translator.begin(mut t: Translator, m: Module, d: [u8], o: u8, c: Operand) fails { Unsupported } {
+    let l = Label { loops: o == 3, used: false, height: 0, top: 0, patch: NONE, pos: 0, undo: t.undo.len(), from: 0, takes: 0, to: 0, leaves: 0, other: NONE, kind: 0 }
+    let b = d[t.p]
+    if b == 0x40 { t.p += 1 } else if b >= 0x7b && b <= 0x7f {
+        l.to = t.p
+        l.leaves = 1
+        t.p += 1
+    } else if b >= 0x41 && b < 0x80 { fail Unsupported { what: "type $b", at: t.p } } else {
+        let y = m.types[leb(d, mut t.p)]
+        l.from = y.from
+        l.takes = y.params
+        l.to = y.to
+        l.leaves = y.results
+    }
+    l.height = t.es.len() - l.takes
+    for i in 0..l.height { if t.es[i].how == LOCAL { t.settle(i) } }
+    for i in l.height..t.es.len() { t.home(i) }
+    l.top = if l.takes == 0 { t.top } else { t.es[l.height].home.to_u64() }
+    if o == 4 {
+        l.kind = t.test(c, true)
+        l.other = t.code.len() - 1
+    }
+    if o == 3 { t.last = NONE }
+    l.pos = t.code.len()
+    t.ls.push(l)
+}
+/// Operands of these types in their homes, from the top on.
+@overflow(wrap)
+priv fn Translator.meet(mut t: Translator, d: [u8], l: Label, from: u64, n: u64) {
+    t.es.truncate(l.height)
+    t.top = l.top
+    for i in 0..n { let _ = t.temp(d[from + i]) }
+}
+/// Forgets which locals were set since the label began.
+@overflow(wrap)
+priv fn Translator.forget(mut t: Translator, l: Label) {
+    while t.undo.len() > l.undo {
+        t.set[t.undo[t.undo.len() - 1].to_u64()] = false
+        t.undo.truncate(t.undo.len() - 1)
+    }
+}
+
+/// Skips one instruction that nothing reaches.
+@overflow(wrap)
+priv fn Translator.skip(mut t: Translator, d: [u8], o: u8) fails { Unsupported } {
+    match o {
+        0x0c | 0x0d | 0x10 | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x3f | 0x40 => { let _ = leb(d, mut t.p) }
+        0x41 | 0x42 => { let _ = sleb(d, mut t.p) }
+        0x43 => { t.p += 4 }
+        0x44 => { t.p += 8 }
+        0x0e => {
+            let n = leb(d, mut t.p)
+            for _ in 0..n + 1 { let _ = leb(d, mut t.p) }
+        }
+        0x11 => { let _ = t.offset(d) }
+        0x1c => {
+            let n = leb(d, mut t.p)
+            t.p += n
+        }
+        0xfc => {
+            let k = leb(d, mut t.p)
+            if k == 8 || k == 10 || k == 12 || k == 14 { let _ = t.offset(d) } else if k > 8 { let _ = leb(d, mut t.p) }
+        }
+        0xfd => {
+            let k = leb(d, mut t.p)
+            if k <= 11 || k == 92 || k == 93 { let _ = t.offset(d) }
+            else if k == 12 || k == 13 { t.p += 16 }
+            else if k >= 21 && k <= 34 { t.p += 1 }
+            else if k >= 84 && k <= 91 {
+                let _ = t.offset(d)
+                t.p += 1
+            }
+        }
+        _ => { if o >= 0x28 && o <= 0x3e { let _ = t.offset(d) } }
+    }
+}
+
+pub fn translate(mut t: Translator, m: Module, f: u64) fails { Unsupported } {
+    let start = t.code.len()
+    if f < m.imports.len() {
+        // Guest.answer returns from it, so nothing comes behind the question.
+        let n = m.imports[f].params
+        t.put(w3(n, n + 2, 0, 0))
+        t.put(w2(ASK, 0, f))
+        t.put(UNREACHABLE)
+        t.functions += 1
+        t.entry[f] = start.to_u32()
+        return
+    }
+    t.far = false
+    try { attempt(mut t, m, f)? } catch {
+        Unsupported { what, at } => {
+            t.code.truncate(start)
+            if what != FAR { fail Unsupported { what, at } }
+            t.far = true
+            try { attempt(mut t, m, f)? } catch {
+                Unsupported { what, at } => {
+                    t.code.truncate(start)
+                    fail Unsupported { what, at }
+                }
+            }
+        }
+    }
+}
+
+priv const FAR: str = "far branch"
+
+@overflow(wrap)
+priv fn attempt(mut t: Translator, m: Module, f: u64) fails { Unsupported } {
+    let d = m.data.view_of()
+    let sig = m.types[m.of[f].to_u64()]
+    t.p = m.body[f].to_u64()
+    let end = m.end[f].to_u64()
+    t.es.clear()
+    t.ls.clear()
+    t.ps.clear()
+    t.undo.clear()
+    t.set.clear()
+    t.zero.clear()
+    t.slot.clear()
+    t.ty.clear()
+    t.last = NONE
+    let s: u64 = 0
+    for i in 0..sig.params {
+        let ty = d[sig.from + i]
+        t.ty.push(ty)
+        t.slot.push(s.to_u32())
+        t.set.push(true)
+        t.zero.push(false)
+        s += cells(ty)
+    }
+    t.params = s
+    t.to = sig.to
+    t.leaves = sig.results
+    s += 2
+    let groups = leb(d, mut t.p)
+    for _ in 0..groups {
+        let n = leb(d, mut t.p)
+        let ty = d[t.p]
+        t.p += 1
+        for _ in 0..n {
+            t.ty.push(ty)
+            t.slot.push(s.to_u32())
+            t.set.push(false)
+            t.zero.push(false)
+            s += cells(ty)
+        }
+    }
+    t.top = s
+    t.most = s
+    let start = t.code.len()
+    t.put(0)
+    t.ls.push(Label { loops: false, used: false, height: 0, top: s, patch: NONE, pos: 0, undo: 0, from: 0, takes: 0, to: sig.to, leaves: sig.results, other: NONE, kind: 0 })
+    let live = true
+    let dead: u64 = 0
+    while t.p < end {
+        let o = d[t.p]
+        t.p += 1
+        if !live {
+            if o == 2 || o == 3 || o == 4 {
+                let _ = sleb(d, mut t.p)
+                dead += 1
+                continue
+            }
+            if o != 0x0b && (o != 5 || dead > 0) {
+                t.skip(d, o)?
+                continue
+            }
+            if dead > 0 {
+                dead -= 1
+                continue
+            }
+        }
+        match o {
+            0x00 => {
+                t.last = NONE
+                t.put(UNREACHABLE)
+                live = false
+            }
+            0x01 => {}
+            0x02 | 0x03 => t.begin(m, d, o, Operand { how: TEMP, ty: I32, dirty: false, slot: 0, home: 0, imm: 0 })?
+            0x04 => {
+                let c = t.pop()
+                t.begin(m, d, o, c)?
+            }
+            0x05 => {
+                if live {
+                    let l = t.ls[t.ls.len() - 1]
+                    t.carry(l.leaves, l.top)
+                    t.put(BR)
+                    let at = t.code.len() - 1
+                    t.aim(0, at, at, 1)?
+                }
+                let n = t.ls.len() - 1
+                let l = t.ls[n]
+                t.last = NONE
+                t.distance(l.other, l.kind, t.code.len() - l.other - 1)?
+                l.other = NONE
+                t.ls[n] = l
+                t.meet(d, l, l.from, l.takes)
+                t.forget(l)
+                live = true
+            }
+            0x0b => {
+                let l = t.ls[t.ls.len() - 1]
+                t.ls.truncate(t.ls.len() - 1)
+                // Whether anybody else arrives here.
+                let meets = l.used && !l.loops || l.other != NONE
+                if meets {
+                    if live && t.ls.len() > 0 { t.carry(l.leaves, l.top) }
+                    t.last = NONE
+                    let i = l.patch
+                    while i != NONE {
+                        let x = t.ps[i]
+                        t.distance(x.at, x.kind, t.code.len() - x.op - 1)?
+                        i = x.next
+                    }
+                    if l.other != NONE { t.distance(l.other, l.kind, t.code.len() - l.other - 1)? }
+                    t.meet(d, l, l.to, l.leaves)
+                    live = true
+                } else if !live {
+                    t.es.truncate(l.height)
+                    t.top = l.top
+                }
+                t.forget(l)
+                if t.ls.len() == 0 {
+                    if live { t.leave() }
+                    break
+                }
+            }
+            0x0c => {
+                t.jump(leb(d, mut t.p))?
+                live = false
+            }
+            0x0d => {
+                let x = leb(d, mut t.p)
+                if t.jump_if(x)? {
+                    t.jump(x)?
+                    live = false
+                }
+            }
+            0x0e => {
+                let n = leb(d, mut t.p)
+                let c = t.pop()
+                let x = t.where(c)
+                t.last = NONE
+                let at = t.code.len()
+                t.put(w2(BR_TABLE, x, n))
+                for _ in 0..(n + 2) / 2 { t.put(0) }
+                for i in 0..n + 1 {
+                    let y = leb(d, mut t.p)
+                    if t.straight(y) { t.aim(y, at + 1 + i / 2, at, 2 + (i & 1))? } else { t.stubs.push((i, y)) }
+                }
+                // Behind the table, once for each label where values have to be brought, what brings them.
+                while t.stubs.len() > 0 {
+                    let (_, y) = t.stubs[0]
+                    let r = t.code.len() - at - 1
+                    t.jump(y)?
+                    let kept: u64 = 0
+                    for k in 0..t.stubs.len() {
+                        let (i, z) = t.stubs[k]
+                        if z == y { t.distance(at + 1 + i / 2, 2 + (i & 1), r)? } else {
+                            t.stubs[kept] = (i, z)
+                            kept += 1
+                        }
+                    }
+                    t.stubs.truncate(kept)
+                }
+                live = false
+            }
+            0x0f => {
+                t.leave()
+                live = false
+            }
+            0x10 => {
+                let g = leb(d, mut t.p)
+                let own = if t.natives && g < m.native.len() { m.native[g] } else { 0 }
+                t.call(d, m.types[m.of[g].to_u64()], g, if own == 1 { NATIVE_MEMCMP } else if own == 2 { NATIVE_MULTI3 } else if own == 3 { NATIVE_ALLOC } else if own == 4 { NATIVE_FREE } else if own == 7 { NATIVE_JSON_NEXT } else if own == 6 { NATIVE_JSON_STOP } else { CALL })
+            }
+            0x11 => {
+                let g = leb(d, mut t.p)
+                if leb(d, mut t.p) != 0 { fail Unsupported { what: "tables", at: t.p } }
+                let c = t.pop()
+                let x = t.where(c)
+                if c.home.to_u64() >= t.most { t.most = c.home.to_u64() + 1 }
+                t.call(d, m.types[g], x | m.same[g].to_u64() << 16, CALL_INDIRECT)
+            }
+            0x1a => { let _ = t.pop() }
+            0x1b | 0x1c => {
+                if o == 0x1c {
+                    let n = leb(d, mut t.p)
+                    if d[t.p] < 0x7b { fail Unsupported { what: "type ${d[t.p]}", at: t.p } }
+                    t.p += n
+                }
+                let c = t.pop()
+                let b = t.pop()
+                let a = t.pop()
+                let z = t.where(c)
+                let y = t.where(b)
+                let x = t.where(a)
+                let r = t.temp(a.ty)
+                let n = t.es.len() - 1
+                let e = t.es[n]
+                e.dirty = a.dirty || b.dirty
+                t.es[n] = e
+                t.def(w3(if a.ty == V128 { SELECT128 } else { SELECT }, r, x, y))
+                t.put(z)
+            }
+            0x20 => {
+                let x = leb(d, mut t.p)
+                if !t.set[x] { t.zero[x] = true }
+                let _ = t.push(LOCAL, t.ty[x], t.slot[x].to_u64(), 0)
+            }
+            0x21 | 0x22 => {
+                let x = leb(d, mut t.p)
+                let e = t.pop()
+                let to = t.slot[x].to_u64()
+                t.set_local(to, t.ty[x], e)
+                if !t.set[x] {
+                    t.set[x] = true
+                    t.undo.push(x.to_u32())
+                }
+                if o == 0x22 { let _ = t.push(if e.how == KNOWN { KNOWN } else { LOCAL }, t.ty[x], to, e.imm) }
+            }
+            0x23 => {
+                let (ty, place) = m.globals[leb(d, mut t.p)]
+                let x = t.temp(ty)
+                if place == NONE { t.def(w3(GGET, x, 0, 0)) } else { t.def(w2(if ty == V128 { GLOBAL_GET128 } else { GLOBAL_GET }, x, place)) }
+            }
+            0x24 => {
+                let (ty, place) = m.globals[leb(d, mut t.p)]
+                let e = t.pop()
+                if e.ty == I32 && e.dirty && place != NONE {
+                    let s = t.where(e)
+                    t.put(w3(COPY32, e.home.to_u64(), s, 0))
+                    e.how = TEMP
+                }
+                let x = t.where(e)
+                t.last = NONE
+                if place == NONE { t.put(w3(GSET, x, 0, 0)) } else { t.put(w2(if ty == V128 { GLOBAL_SET128 } else { GLOBAL_SET }, x, place)) }
+            }
+            0x36 | 0x3e | 0x38 => t.store(d, STORE32)
+            0x37 | 0x39 => t.store(d, STORE64)
+            0x3a | 0x3c => t.store(d, STORE8)
+            0x3b | 0x3d => t.store(d, STORE16)
+            0x3f => {
+                t.p += 1
+                let x = t.temp(I32)
+                t.def(w3(MEMORY_SIZE, x, 0, 0))
+            }
+            0x40 => {
+                t.p += 1
+                t.unary(MEMORY_GROW, I32)
+            }
+            0x41 => { let _ = t.push(KNOWN, I32, 0, sleb(d, mut t.p) & 0xffff_ffff) }
+            0x42 => { let _ = t.push(KNOWN, I64, 0, sleb(d, mut t.p)) }
+            0x43 => {
+                let _ = t.push(KNOWN, F32, 0, std.bytes.load_u32_le(d, t.p).to_u64())
+                t.p += 4
+            }
+            0x44 => {
+                let _ = t.push(KNOWN, F64, 0, std.bytes.load_u64_le(d, t.p))
+                t.p += 8
+            }
+            0x45 => t.is_zero(I32)
+            0x50 => t.is_zero(I64)
+            0xa7 | 0xac | 0xad | 0xbc | 0xbd | 0xbe | 0xbf => t.convert(o)
+            0xfc => {
+                let k = leb(d, mut t.p)
+                match k {
+                    0 => t.unary(I32_TRUNC_SAT_F32_S, I32)
+                    1 => t.unary(I32_TRUNC_SAT_F32_U, I32)
+                    4 => t.unary(I64_TRUNC_SAT_F32_S, I64)
+                    5 => t.unary(I64_TRUNC_SAT_F32_U, I64)
+                    2 => t.unary(I32_TRUNC_SAT_F64_S, I32)
+                    3 => t.unary(I32_TRUNC_SAT_F64_U, I32)
+                    6 => t.unary(I64_TRUNC_SAT_F64_S, I64)
+                    7 => t.unary(I64_TRUNC_SAT_F64_U, I64)
+                    10 | 11 => {
+                        t.p += if k == 10 { 2u64 } else { 1u64 }
+                        let n = t.pop()
+                        let s = t.pop()
+                        let a = t.pop()
+                        let z = t.where(n)
+                        let y = t.where(s)
+                        let x = t.where(a)
+                        t.last = NONE
+                        t.put(w3(if k == 10 { MEMORY_COPY } else { MEMORY_FILL }, x, y, z))
+                    }
+                    _ => { fail Unsupported { what: "0xfc $k", at: t.p } }
+                }
+            }
+            0xfd => t.vector(d)?
+            0x2a => t.load(d, LOAD32, F32)
+            0x28 => t.load(d, LOAD32, I32)
+            0x29 => t.load(d, LOAD64, I64)
+            0x2b => t.load(d, LOAD64, F64)
+            0x2c => t.load(d, I32_LOAD8S, I32)
+            0x2d => t.load(d, LOAD8U, I32)
+            0x2e => t.load(d, I32_LOAD16S, I32)
+            0x2f => t.load(d, LOAD16U, I32)
+            0x30 => t.load(d, I64_LOAD8S, I64)
+            0x31 => t.load(d, LOAD8U, I64)
+            0x32 => t.load(d, I64_LOAD16S, I64)
+            0x33 => t.load(d, LOAD16U, I64)
+            0x34 => t.load(d, I64_LOAD32S, I64)
+            0x35 => t.load(d, LOAD32, I64)
+            0x67 => t.unary(I32_CLZ, I32)
+            0x68 => t.unary(I32_CTZ, I32)
+            0x69 => t.unary(I32_POPCNT, I32)
+            0x79 => t.unary(I64_CLZ, I64)
+            0x7a => t.unary(I64_CTZ, I64)
+            0x7b => t.unary(I64_POPCNT, I64)
+            0x99 => t.unary(F64_ABS, F64)
+            0x9a => t.unary(F64_NEG, F64)
+            0x9b => t.unary(F64_CEIL, F64)
+            0x9c => t.unary(F64_FLOOR, F64)
+            0x9d => t.unary(F64_TRUNC, F64)
+            0x9f => t.unary(F64_SQRT, F64)
+            0xb6 => t.unary(F32_DEMOTE_F64, F32)
+            0xb7 => t.unary(F64_CONVERT_I32_S, F64)
+            0xb8 => t.unary(F64_CONVERT_I32_U, F64)
+            0xb9 => t.unary(F64_CONVERT_I64_S, F64)
+            0xba => t.unary(F64_CONVERT_I64_U, F64)
+            0xc0 => t.unary(I32_EXTEND8_S, I32)
+            0xc1 => t.unary(I32_EXTEND16_S, I32)
+            0xc2 => t.unary(I64_EXTEND8_S, I64)
+            0xc3 => t.unary(I64_EXTEND16_S, I64)
+            0xc4 => t.unary(I64_EXTEND32_S, I64)
+            0x6a => t.binary(I32_ADD_RR, I32, true, true)
+            0x6b => t.binary(I32_SUB_RR, I32, false, true)
+            0x6c => t.binary(I32_MUL_RR, I32, true, true)
+            0x6d => t.binary(I32_DIV_S, I32, false, false)
+            0x6e => t.binary(I32_DIV_U, I32, false, false)
+            0x6f => t.binary(I32_REM_S, I32, false, false)
+            0x70 => t.binary(I32_REM_U, I32, false, false)
+            0x71 => t.binary(I32_AND_RR, I32, true, true)
+            0x72 => t.binary(I32_OR_RR, I32, true, true)
+            0x73 => t.binary(I32_XOR_RR, I32, true, true)
+            0x74 => t.binary(I32_SHL_RR, I32, false, true)
+            0x75 => t.binary(I32_SHR_S_RR, I32, false, true)
+            0x76 => t.binary(I32_SHR_U_RR, I32, false, true)
+            0x77 => t.binary(I32_ROTL_RR, I32, false, true)
+            0x78 => t.binary(I32_ROTR_RR, I32, false, true)
+            0x7c => t.binary(I64_ADD_RR, I64, true, true)
+            0x7d => t.binary(I64_SUB_RR, I64, false, true)
+            0x7e => t.binary(I64_MUL_RR, I64, true, true)
+            0x7f => t.binary(I64_DIV_S, I64, false, false)
+            0x80 => t.binary(I64_DIV_U, I64, false, false)
+            0x81 => t.binary(I64_REM_S, I64, false, false)
+            0x82 => t.binary(I64_REM_U, I64, false, false)
+            0x83 => t.binary(I64_AND_RR, I64, true, true)
+            0x84 => t.binary(I64_OR_RR, I64, true, true)
+            0x85 => t.binary(I64_XOR_RR, I64, true, true)
+            0x86 => t.binary(I64_SHL_RR, I64, false, true)
+            0x87 => t.binary(I64_SHR_S_RR, I64, false, true)
+            0x88 => t.binary(I64_SHR_U_RR, I64, false, true)
+            0x89 => t.binary(I64_ROTL_RR, I64, false, true)
+            0x8a => t.binary(I64_ROTR_RR, I64, false, true)
+            0xa0 => t.binary(F64_ADD, F64, false, false)
+            0xa1 => t.binary(F64_SUB, F64, false, false)
+            0xa2 => t.binary(F64_MUL, F64, false, false)
+            0xa3 => t.binary(F64_DIV, F64, false, false)
+            0xa6 => t.binary(F64_COPYSIGN, F64, false, false)
+            0x46 => t.two(I32_EQ_RR + 0, I32, I32, true, true)
+            0x47 => t.two(I32_EQ_RR + 2, I32, I32, true, true)
+            0x48 => t.two(I32_EQ_RR + 4, I32, I32, false, true)
+            0x49 => t.two(I32_EQ_RR + 6, I32, I32, false, true)
+            0x4a => t.two(I32_EQ_RR + 8, I32, I32, false, true)
+            0x4b => t.two(I32_EQ_RR + 10, I32, I32, false, true)
+            0x4c => t.two(I32_EQ_RR + 12, I32, I32, false, true)
+            0x4d => t.two(I32_EQ_RR + 14, I32, I32, false, true)
+            0x4e => t.two(I32_EQ_RR + 16, I32, I32, false, true)
+            0x4f => t.two(I32_EQ_RR + 18, I32, I32, false, true)
+            0x51 => t.two(I64_EQ_RR + 0, I64, I32, true, true)
+            0x52 => t.two(I64_EQ_RR + 2, I64, I32, true, true)
+            0x53 => t.two(I64_EQ_RR + 4, I64, I32, false, true)
+            0x54 => t.two(I64_EQ_RR + 6, I64, I32, false, true)
+            0x55 => t.two(I64_EQ_RR + 8, I64, I32, false, true)
+            0x56 => t.two(I64_EQ_RR + 10, I64, I32, false, true)
+            0x57 => t.two(I64_EQ_RR + 12, I64, I32, false, true)
+            0x58 => t.two(I64_EQ_RR + 14, I64, I32, false, true)
+            0x59 => t.two(I64_EQ_RR + 16, I64, I32, false, true)
+            0x5a => t.two(I64_EQ_RR + 18, I64, I32, false, true)
+            0x61 => t.two(F64_EQ + 0, F64, I32, false, false)
+            0x62 => t.two(F64_EQ + 1, F64, I32, false, false)
+            0x63 => t.two(F64_EQ + 2, F64, I32, false, false)
+            0x64 => t.two(F64_EQ + 3, F64, I32, false, false)
+            0x65 => t.two(F64_EQ + 4, F64, I32, false, false)
+            0x66 => t.two(F64_EQ + 5, F64, I32, false, false)
+            0x5b => t.two(F32_EQ, F32, I32, false, false)
+            0x5c => t.two(F32_NE, F32, I32, false, false)
+            0x5d => t.two(F32_LT, F32, I32, false, false)
+            0x5e => t.two(F32_GT, F32, I32, false, false)
+            0x5f => t.two(F32_LE, F32, I32, false, false)
+            0x60 => t.two(F32_GE, F32, I32, false, false)
+            0x8b => t.unary(F32_ABS, F32)
+            0x8c => t.unary(F32_NEG, F32)
+            0x8d => t.unary(F32_CEIL, F32)
+            0x8e => t.unary(F32_FLOOR, F32)
+            0x8f => t.unary(F32_TRUNC, F32)
+            0x90 => t.unary(F32_NEAREST, F32)
+            0x91 => t.unary(F32_SQRT, F32)
+            0x92 => t.binary(F32_ADD, F32, false, false)
+            0x93 => t.binary(F32_SUB, F32, false, false)
+            0x94 => t.binary(F32_MUL, F32, false, false)
+            0x95 => t.binary(F32_DIV, F32, false, false)
+            0x96 => t.binary(F32_MIN, F32, false, false)
+            0x97 => t.binary(F32_MAX, F32, false, false)
+            0x98 => t.binary(F32_COPYSIGN, F32, false, false)
+            0x9e => t.unary(F64_NEAREST, F64)
+            0xa4 => t.binary(F64_MIN, F64, false, false)
+            0xa5 => t.binary(F64_MAX, F64, false, false)
+            0xa8 => t.unary(I32_TRUNC_F32_S, I32)
+            0xa9 => t.unary(I32_TRUNC_F32_U, I32)
+            0xaa => t.unary(I32_TRUNC_F64_S, I32)
+            0xab => t.unary(I32_TRUNC_F64_U, I32)
+            0xae => t.unary(I64_TRUNC_F32_S, I64)
+            0xaf => t.unary(I64_TRUNC_F32_U, I64)
+            0xb0 => t.unary(I64_TRUNC_F64_S, I64)
+            0xb1 => t.unary(I64_TRUNC_F64_U, I64)
+            0xb2 => t.unary(F32_CONVERT_I32_S, F32)
+            0xb3 => t.unary(F32_CONVERT_I32_U, F32)
+            0xb4 => t.unary(F32_CONVERT_I64_S, F32)
+            0xb5 => t.unary(F32_CONVERT_I64_U, F32)
+            0xbb => t.unary(F64_PROMOTE_F32, F64)
+            _ => { fail Unsupported { what: "instruction $o", at: t.p } }
+        }
+        if !live {
+            dead = 0
+            t.last = NONE
+        }
+    }
+    let z0: u64 = 0
+    let z1: u64 = 0
+    for i in sig.params..t.ty.len() {
+        if t.zero[i] {
+            if z1 == 0 { z0 = t.slot[i].to_u64() }
+            z1 = t.slot[i].to_u64() + cells(t.ty[i])
+        }
+    }
+    if t.most > 65000 { fail Unsupported { what: "large frame", at: t.p } }
+    if t.fusing { t.fuse(start + 1, t.code.len(), s) } else { t.later.push((start.to_u32() + 1, t.code.len().to_u32(), s.to_u32())) }
+    t.code[start] = w3(t.params, t.most + 2, z0, z1 - z0)
+    t.functions += 1
+    t.entry[f] = start.to_u32()
+}
+
+@overflow(wrap)
+priv fn Translator.convert(mut t: Translator, o: u8) {
+    let n = t.es.len() - 1
+    let e = t.es[n]
+    let known = e.how == KNOWN
+    match o {
+        0xa7 => {
+            e.ty = I32
+            if known { e.imm = e.imm & 0xffff_ffff } else { e.dirty = true }
+        }
+        0xad => {
+            if !known && e.dirty {
+                t.unary(COPY32, I64)
+                return
+            }
+            if known { e.imm = e.imm & 0xffff_ffff }
+            e.ty = I64
+        }
+        0xac => {
+            if !known {
+                t.unary(I64_EXTEND32_S, I64)
+                return
+            }
+            e.ty = I64
+            e.imm = e.imm.to_i32().to_i64().to_u64()
+        }
+        0xbc => { e.ty = I32 }
+        0xbd => { e.ty = I64 }
+        0xbe => {
+            if !known && e.dirty {
+                t.unary(COPY32, F32)
+                return
+            }
+            e.ty = F32
+        }
+        _ => { e.ty = F64 }
+    }
+    t.es[n] = e
+}
+
+@overflow(wrap)
+priv fn Translator.vector(mut t: Translator, d: [u8]) fails { Unsupported } {
+    let k = leb(d, mut t.p)
+    match k {
+        12 => {
+            let x = t.temp(V128)
+            t.def(w3(CONST128, x, 0, 0))
+            t.put(std.bytes.load_u64_le(d, t.p))
+            t.put(std.bytes.load_u64_le(d, t.p + 8))
+            t.p += 16
+        }
+        13 => {
+            t.binary(I8X16_SHUFFLE, V128, false, false)
+            t.put(std.bytes.load_u64_le(d, t.p))
+            t.put(std.bytes.load_u64_le(d, t.p + 8))
+            t.p += 16
+        }
+        84 | 85 | 86 | 87 => {
+            let off = t.offset(d)
+            let lane = d[t.p].to_u64()
+            t.p += 1
+            let v = t.pop()
+            let x = t.where(v)
+            let s = t.address(mut off)
+            let z = t.temp(V128)
+            t.def(w3(if k == 84 { V128_LOAD8_LANE } else if k == 85 { V128_LOAD16_LANE } else if k == 86 { V128_LOAD32_LANE } else { V128_LOAD64_LANE }, z, s, off))
+            t.put(x | lane << 16)
+        }
+        88 | 89 | 90 | 91 => {
+            t.store(d, if k == 88 { V128_STORE8_LANE } else if k == 89 { V128_STORE16_LANE } else { if k == 90 { V128_STORE32_LANE } else { V128_STORE64_LANE } })
+            t.put(d[t.p].to_u64())
+            t.p += 1
+        }
+        82 => {
+            let c = t.pop()
+            let b = t.pop()
+            let a = t.pop()
+            let z = t.where(c)
+            let y = t.where(b)
+            let x = t.where(a)
+            let r = t.temp(V128)
+            t.def(w3(V128_BITSELECT, r, x, y))
+            t.put(z)
+        }
+        14 => t.binary(I8X16_SWIZZLE, V128, false, false)
+        15 => t.unary(I8X16_SPLAT, V128)
+        16 => t.unary(I16X8_SPLAT, V128)
+        17 => t.unary(I32X4_SPLAT, V128)
+        18 => t.unary(I64X2_SPLAT, V128)
+        19 => t.unary(I32X4_SPLAT, V128)
+        20 => t.unary(I64X2_SPLAT, V128)
+        35 => t.binary(I8X16_EQ, V128, false, false)
+        36 => t.binary(I8X16_NE, V128, false, false)
+        37 => t.binary(I8X16_LT_S, V128, false, false)
+        38 => t.binary(I8X16_LT_U, V128, false, false)
+        39 => t.binary(I8X16_GT_S, V128, false, false)
+        40 => t.binary(I8X16_GT_U, V128, false, false)
+        41 => t.binary(I8X16_LE_S, V128, false, false)
+        42 => t.binary(I8X16_LE_U, V128, false, false)
+        43 => t.binary(I8X16_GE_S, V128, false, false)
+        44 => t.binary(I8X16_GE_U, V128, false, false)
+        45 => t.binary(I16X8_EQ, V128, false, false)
+        46 => t.binary(I16X8_NE, V128, false, false)
+        47 => t.binary(I16X8_LT_S, V128, false, false)
+        48 => t.binary(I16X8_LT_U, V128, false, false)
+        49 => t.binary(I16X8_GT_S, V128, false, false)
+        50 => t.binary(I16X8_GT_U, V128, false, false)
+        51 => t.binary(I16X8_LE_S, V128, false, false)
+        52 => t.binary(I16X8_LE_U, V128, false, false)
+        53 => t.binary(I16X8_GE_S, V128, false, false)
+        54 => t.binary(I16X8_GE_U, V128, false, false)
+        55 => t.binary(I32X4_EQ, V128, false, false)
+        56 => t.binary(I32X4_NE, V128, false, false)
+        57 => t.binary(I32X4_LT_S, V128, false, false)
+        58 => t.binary(I32X4_LT_U, V128, false, false)
+        59 => t.binary(I32X4_GT_S, V128, false, false)
+        60 => t.binary(I32X4_GT_U, V128, false, false)
+        61 => t.binary(I32X4_LE_S, V128, false, false)
+        62 => t.binary(I32X4_LE_U, V128, false, false)
+        63 => t.binary(I32X4_GE_S, V128, false, false)
+        64 => t.binary(I32X4_GE_U, V128, false, false)
+        65 => t.binary(F32X4_EQ, V128, false, false)
+        66 => t.binary(F32X4_NE, V128, false, false)
+        67 => t.binary(F32X4_LT, V128, false, false)
+        68 => t.binary(F32X4_GT, V128, false, false)
+        69 => t.binary(F32X4_LE, V128, false, false)
+        70 => t.binary(F32X4_GE, V128, false, false)
+        71 => t.binary(F64X2_EQ, V128, false, false)
+        72 => t.binary(F64X2_NE, V128, false, false)
+        73 => t.binary(F64X2_LT, V128, false, false)
+        74 => t.binary(F64X2_GT, V128, false, false)
+        75 => t.binary(F64X2_LE, V128, false, false)
+        76 => t.binary(F64X2_GE, V128, false, false)
+        77 => t.unary(V128_NOT, V128)
+        78 => t.binary(V128_AND, V128, false, false)
+        79 => t.binary(V128_ANDNOT, V128, false, false)
+        80 => t.binary(V128_OR, V128, false, false)
+        81 => t.binary(V128_XOR, V128, false, false)
+        83 => t.unary(V128_ANY_TRUE, I32)
+        94 => t.unary(F32X4_DEMOTE_F64X2_ZERO, V128)
+        95 => t.unary(F64X2_PROMOTE_LOW_F32X4, V128)
+        96 => t.unary(I8X16_ABS, V128)
+        97 => t.unary(I8X16_NEG, V128)
+        98 => t.unary(I8X16_POPCNT, V128)
+        99 => t.unary(I8X16_ALL_TRUE, I32)
+        100 => t.unary(I8X16_BITMASK, I32)
+        101 => t.binary(I8X16_NARROW_I16X8_S, V128, false, false)
+        102 => t.binary(I8X16_NARROW_I16X8_U, V128, false, false)
+        103 => t.unary(F32X4_CEIL, V128)
+        104 => t.unary(F32X4_FLOOR, V128)
+        105 => t.unary(F32X4_TRUNC, V128)
+        106 => t.unary(F32X4_NEAREST, V128)
+        107 => t.binary(I8X16_SHL, V128, false, false)
+        108 => t.binary(I8X16_SHR_S, V128, false, false)
+        109 => t.binary(I8X16_SHR_U, V128, false, false)
+        110 => t.binary(I8X16_ADD, V128, false, false)
+        111 => t.binary(I8X16_ADD_SAT_S, V128, false, false)
+        112 => t.binary(I8X16_ADD_SAT_U, V128, false, false)
+        113 => t.binary(I8X16_SUB, V128, false, false)
+        114 => t.binary(I8X16_SUB_SAT_S, V128, false, false)
+        115 => t.binary(I8X16_SUB_SAT_U, V128, false, false)
+        116 => t.unary(F64X2_CEIL, V128)
+        117 => t.unary(F64X2_FLOOR, V128)
+        118 => t.binary(I8X16_MIN_S, V128, false, false)
+        119 => t.binary(I8X16_MIN_U, V128, false, false)
+        120 => t.binary(I8X16_MAX_S, V128, false, false)
+        121 => t.binary(I8X16_MAX_U, V128, false, false)
+        122 => t.unary(F64X2_TRUNC, V128)
+        123 => t.binary(I8X16_AVGR_U, V128, false, false)
+        124 => t.unary(I16X8_EXTADD_PAIRWISE_I8X16_S, V128)
+        125 => t.unary(I16X8_EXTADD_PAIRWISE_I8X16_U, V128)
+        126 => t.unary(I32X4_EXTADD_PAIRWISE_I16X8_S, V128)
+        127 => t.unary(I32X4_EXTADD_PAIRWISE_I16X8_U, V128)
+        128 => t.unary(I16X8_ABS, V128)
+        129 => t.unary(I16X8_NEG, V128)
+        130 => t.binary(I16X8_Q15MULR_SAT_S, V128, false, false)
+        131 => t.unary(I16X8_ALL_TRUE, I32)
+        132 => t.unary(I16X8_BITMASK, I32)
+        133 => t.binary(I16X8_NARROW_I32X4_S, V128, false, false)
+        134 => t.binary(I16X8_NARROW_I32X4_U, V128, false, false)
+        135 => t.unary(I16X8_EXTEND_LOW_I8X16_S, V128)
+        136 => t.unary(I16X8_EXTEND_HIGH_I8X16_S, V128)
+        137 => t.unary(I16X8_EXTEND_LOW_I8X16_U, V128)
+        138 => t.unary(I16X8_EXTEND_HIGH_I8X16_U, V128)
+        139 => t.binary(I16X8_SHL, V128, false, false)
+        140 => t.binary(I16X8_SHR_S, V128, false, false)
+        141 => t.binary(I16X8_SHR_U, V128, false, false)
+        142 => t.binary(I16X8_ADD, V128, false, false)
+        143 => t.binary(I16X8_ADD_SAT_S, V128, false, false)
+        144 => t.binary(I16X8_ADD_SAT_U, V128, false, false)
+        145 => t.binary(I16X8_SUB, V128, false, false)
+        146 => t.binary(I16X8_SUB_SAT_S, V128, false, false)
+        147 => t.binary(I16X8_SUB_SAT_U, V128, false, false)
+        148 => t.unary(F64X2_NEAREST, V128)
+        149 => t.binary(I16X8_MUL, V128, false, false)
+        150 => t.binary(I16X8_MIN_S, V128, false, false)
+        151 => t.binary(I16X8_MIN_U, V128, false, false)
+        152 => t.binary(I16X8_MAX_S, V128, false, false)
+        153 => t.binary(I16X8_MAX_U, V128, false, false)
+        155 => t.binary(I16X8_AVGR_U, V128, false, false)
+        156 => t.binary(I16X8_EXTMUL_LOW_I8X16_S, V128, false, false)
+        157 => t.binary(I16X8_EXTMUL_HIGH_I8X16_S, V128, false, false)
+        158 => t.binary(I16X8_EXTMUL_LOW_I8X16_U, V128, false, false)
+        159 => t.binary(I16X8_EXTMUL_HIGH_I8X16_U, V128, false, false)
+        160 => t.unary(I32X4_ABS, V128)
+        161 => t.unary(I32X4_NEG, V128)
+        163 => t.unary(I32X4_ALL_TRUE, I32)
+        164 => t.unary(I32X4_BITMASK, I32)
+        167 => t.unary(I32X4_EXTEND_LOW_I16X8_S, V128)
+        168 => t.unary(I32X4_EXTEND_HIGH_I16X8_S, V128)
+        169 => t.unary(I32X4_EXTEND_LOW_I16X8_U, V128)
+        170 => t.unary(I32X4_EXTEND_HIGH_I16X8_U, V128)
+        171 => t.binary(I32X4_SHL, V128, false, false)
+        172 => t.binary(I32X4_SHR_S, V128, false, false)
+        173 => t.binary(I32X4_SHR_U, V128, false, false)
+        174 => t.binary(I32X4_ADD, V128, false, false)
+        177 => t.binary(I32X4_SUB, V128, false, false)
+        181 => t.binary(I32X4_MUL, V128, false, false)
+        182 => t.binary(I32X4_MIN_S, V128, false, false)
+        183 => t.binary(I32X4_MIN_U, V128, false, false)
+        184 => t.binary(I32X4_MAX_S, V128, false, false)
+        185 => t.binary(I32X4_MAX_U, V128, false, false)
+        186 => t.binary(I32X4_DOT_I16X8_S, V128, false, false)
+        188 => t.binary(I32X4_EXTMUL_LOW_I16X8_S, V128, false, false)
+        189 => t.binary(I32X4_EXTMUL_HIGH_I16X8_S, V128, false, false)
+        190 => t.binary(I32X4_EXTMUL_LOW_I16X8_U, V128, false, false)
+        191 => t.binary(I32X4_EXTMUL_HIGH_I16X8_U, V128, false, false)
+        192 => t.unary(I64X2_ABS, V128)
+        193 => t.unary(I64X2_NEG, V128)
+        195 => t.unary(I64X2_ALL_TRUE, I32)
+        196 => t.unary(I64X2_BITMASK, I32)
+        199 => t.unary(I64X2_EXTEND_LOW_I32X4_S, V128)
+        200 => t.unary(I64X2_EXTEND_HIGH_I32X4_S, V128)
+        201 => t.unary(I64X2_EXTEND_LOW_I32X4_U, V128)
+        202 => t.unary(I64X2_EXTEND_HIGH_I32X4_U, V128)
+        203 => t.binary(I64X2_SHL, V128, false, false)
+        204 => t.binary(I64X2_SHR_S, V128, false, false)
+        205 => t.binary(I64X2_SHR_U, V128, false, false)
+        206 => t.binary(I64X2_ADD, V128, false, false)
+        209 => t.binary(I64X2_SUB, V128, false, false)
+        213 => t.binary(I64X2_MUL, V128, false, false)
+        214 => t.binary(I64X2_EQ, V128, false, false)
+        215 => t.binary(I64X2_NE, V128, false, false)
+        216 => t.binary(I64X2_LT_S, V128, false, false)
+        217 => t.binary(I64X2_GT_S, V128, false, false)
+        218 => t.binary(I64X2_LE_S, V128, false, false)
+        219 => t.binary(I64X2_GE_S, V128, false, false)
+        220 => t.binary(I64X2_EXTMUL_LOW_I32X4_S, V128, false, false)
+        221 => t.binary(I64X2_EXTMUL_HIGH_I32X4_S, V128, false, false)
+        222 => t.binary(I64X2_EXTMUL_LOW_I32X4_U, V128, false, false)
+        223 => t.binary(I64X2_EXTMUL_HIGH_I32X4_U, V128, false, false)
+        224 => t.unary(F32X4_ABS, V128)
+        225 => t.unary(F32X4_NEG, V128)
+        227 => t.unary(F32X4_SQRT, V128)
+        228 => t.binary(F32X4_ADD, V128, false, false)
+        229 => t.binary(F32X4_SUB, V128, false, false)
+        230 => t.binary(F32X4_MUL, V128, false, false)
+        231 => t.binary(F32X4_DIV, V128, false, false)
+        232 => t.binary(F32X4_MIN, V128, false, false)
+        233 => t.binary(F32X4_MAX, V128, false, false)
+        234 => t.binary(F32X4_PMIN, V128, false, false)
+        235 => t.binary(F32X4_PMAX, V128, false, false)
+        236 => t.unary(F64X2_ABS, V128)
+        237 => t.unary(F64X2_NEG, V128)
+        239 => t.unary(F64X2_SQRT, V128)
+        240 => t.binary(F64X2_ADD, V128, false, false)
+        241 => t.binary(F64X2_SUB, V128, false, false)
+        242 => t.binary(F64X2_MUL, V128, false, false)
+        243 => t.binary(F64X2_DIV, V128, false, false)
+        244 => t.binary(F64X2_MIN, V128, false, false)
+        245 => t.binary(F64X2_MAX, V128, false, false)
+        246 => t.binary(F64X2_PMIN, V128, false, false)
+        247 => t.binary(F64X2_PMAX, V128, false, false)
+        248 => t.unary(I32X4_TRUNC_SAT_F32X4_S, V128)
+        249 => t.unary(I32X4_TRUNC_SAT_F32X4_U, V128)
+        250 => t.unary(F32X4_CONVERT_I32X4_S, V128)
+        251 => t.unary(F32X4_CONVERT_I32X4_U, V128)
+        252 => t.unary(I32X4_TRUNC_SAT_F64X2_S_ZERO, V128)
+        253 => t.unary(I32X4_TRUNC_SAT_F64X2_U_ZERO, V128)
+        254 => t.unary(F64X2_CONVERT_LOW_I32X4_S, V128)
+        255 => t.unary(F64X2_CONVERT_LOW_I32X4_U, V128)
+        21 => t.extract(d, I8X16_EXTRACT_LANE_S, I32)
+        22 => t.extract(d, I8X16_EXTRACT_LANE_U, I32)
+        23 => t.replace(d, I8X16_REPLACE_LANE)
+        24 => t.extract(d, I16X8_EXTRACT_LANE_S, I32)
+        25 => t.extract(d, I16X8_EXTRACT_LANE_U, I32)
+        26 => t.replace(d, I16X8_REPLACE_LANE)
+        27 => t.extract(d, I32X4_EXTRACT_LANE, I32)
+        28 => t.replace(d, I32X4_REPLACE_LANE)
+        29 => t.extract(d, I64X2_EXTRACT_LANE, I64)
+        30 => t.replace(d, I64X2_REPLACE_LANE)
+        31 => t.extract(d, I32X4_EXTRACT_LANE, F32)
+        32 => t.replace(d, I32X4_REPLACE_LANE)
+        33 => t.extract(d, I64X2_EXTRACT_LANE, F64)
+        34 => t.replace(d, I64X2_REPLACE_LANE)
+        0 => t.load(d, LOAD128, V128)
+        1 => t.load(d, V128_LOAD8X8_S, V128)
+        2 => t.load(d, V128_LOAD8X8_U, V128)
+        3 => t.load(d, V128_LOAD16X4_S, V128)
+        4 => t.load(d, V128_LOAD16X4_U, V128)
+        5 => t.load(d, V128_LOAD32X2_S, V128)
+        6 => t.load(d, V128_LOAD32X2_U, V128)
+        7 => t.load(d, V128_LOAD8_SPLAT, V128)
+        8 => t.load(d, V128_LOAD16_SPLAT, V128)
+        9 => t.load(d, V128_LOAD32_SPLAT, V128)
+        10 => t.load(d, V128_LOAD64_SPLAT, V128)
+        11 => t.store(d, STORE128)
+        92 => t.load(d, V128_LOAD32_ZERO, V128)
+        93 => t.load(d, V128_LOAD64_ZERO, V128)
+        _ => { fail Unsupported { what: "vector instruction $k", at: t.p } }
+    }
+}
+
+/// Fuses what was translated without, and from now on everything at once. For the time after the first frame.
+pub fn Translator.settle_down(mut t: Translator) {
+    for i in 0..t.later.len() {
+        let (from, to, temps) = t.later[i]
+        t.fuse(from.to_u64(), to.to_u64(), temps.to_u64())
+    }
+    t.later.clear()
+    t.fusing = true
+}
+
+/// Only the number of the first word of a form changes, so distances stay as they are, and a branch into the middle of a
+/// form still finds a whole instruction. From the last instruction to the first, the cheapest way to the end.
+@overflow(wrap)
+priv fn Translator.fuse(mut t: Translator, from: u64, end: u64, temps: u64) {
+    let nwords = end - from
+    if nwords < 2 { return }
+    let code: [u64] = t.code.slice_mut(from, end)
+    if t.at.len() < nwords {
+        let cap = nwords * 2
+        t.at = Vec.filled(cap, 0u32)
+        t.cost = Vec.filled(cap + 1, 0u32)
+        t.ops_b = Vec.filled(cap, 0u8)
+    }
+    let at: [u32] = t.at.slice_mut(0, nwords)
+    let cost: [u32] = t.cost.slice_mut(0, nwords + 1)
+    let ops_b: [u8] = t.ops_b.slice_mut(0, nwords)
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < nwords {
+        let w = code[i]
+        let op = w & 255
+        at[n] = i.to_u32()
+        ops_b[n] = op.to_u8()
+        n += 1
+        i += if op >= 254 { COLD_WORDS[w >> 8 & 255 | (~w & 1) << 8].to_u64() } else { if op == BR_TABLE { 1 + ((w >> 32) + 2) / 2 } else { HOT_WORDS[op].to_u64() } }
+    }
+    cost[0] = 0
+    let second: u64 = 255
+    let third: u64 = 255
+    let prev_best: u32 = 0
+    let j: u64 = 1
+    while j <= n {
+        let k = n - j
+        let op = ops_b[k].to_u64()
+        let best = prev_best + 1
+        let row = FORM_ROW[op].to_u64()
+        if row != 0 {
+            let x = PAIR_FORM[(row - 1) << 8 | second].to_u64()
+            if x != 0 {
+                let form = op
+                while x != 0 {
+                    let g = FORMS[x - 1]
+                    x = g >> 24 & 255
+                    let op2 = g >> 16 & 255
+                    let long: u64 = if op2 == 255 { 2 } else { 3 }
+                    if long > j || (long == 3 && op2 != third) { continue }
+                    let c = cost[j - long] + 1
+                    if c >= best { continue }
+                    let tat = g >> 32 & 255
+                    if tat < 9 {
+                        let q = k + tat
+                        let s = code[at[q].to_u64()] >> 16 & 65535
+                        if s < temps || code[at[q + 1].to_u64()] >> (g >> 40 & 255) & 65535 != s { continue }
+                    }
+                    best = c
+                    form = g & 255
+                }
+                if form != op {
+                    let pos = at[k].to_u64()
+                    code[pos] = code[pos] & ~65535u64 | form
+                }
+            }
+        }
+        cost[j] = best
+        prev_best = best
+        third = second
+        second = op
+        j += 1
+    }
+}

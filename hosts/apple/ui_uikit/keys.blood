@@ -1,0 +1,374 @@
+/// A keyboard with keys, on a stand or in a case. UIKit takes Tab, the arrows and shortcuts for itself, unless there are
+/// commands for them that go first. The other keys go to what is typed into, or to the window when there is no such thing. In the
+/// order of `ui_appkit`.
+namespace ui_uikit
+
+const COMMAND: u32 = 1u32
+const CONTROL: u32 = 2u32
+const OPTION: u32 = 4u32
+const SHIFT: u32 = 8u32
+
+/// A key went down or up, with the others that were held then. `once`: nobody says when it goes up. No name: only those are other ones.
+struct Key { name: str, held: u32, down: bool, once: bool, time: f64 }
+
+/// The key that is held down, and when it counts again.
+struct Again { key: Key, at: f64 }
+
+/// Milliseconds until a key that is held down repeats, and between two times.
+const FIRST: f64 = 450.0
+const NEXT: f64 = 50.0
+
+/// The window of the system, one that has the keys when nothing is typed into.
+fn window_class() -> objc.ObjcClass needs { Kit, std.Unsafe } {
+    if objc.Runtime.get_class(c"BloodUiWindow") is .Some(cls) { return cls }
+    let base = uikit.SysW.ui_window_class()
+    let c = objc.Subclass.new("BloodUiWindow", base)
+    uikit.UiResponder.on_can_become_first_responder(mut c, uikit.Bodies.to_bool(|_| true))
+    uikit.UiResponder.on_key_commands(mut c, uikit.Bodies.to_optional(|this| commands_of(this)))
+    c.on(c"bloodUiKey:", uikit.Bodies.of_object(|this, command| commanded(this, command.to<uikit.UiKeyCommand>())))
+    uikit.UiResponder.on_presses_began(mut c, uikit.Bodies.of_object_optional(|this, presses, event| {
+        if !pressed(this, presses.to<foundation.NsSet>(), true) { uikit.UiResponder.super_presses_began(this, uikit.SysW.ui_window_class(), presses, event) }
+    }))
+    uikit.UiResponder.on_presses_ended(mut c, uikit.Bodies.of_object_optional(|this, presses, event| {
+        if !pressed(this, presses.to<foundation.NsSet>(), false) { uikit.UiResponder.super_presses_ended(this, uikit.SysW.ui_window_class(), presses, event) }
+    }))
+    uikit.UiResponder.on_presses_cancelled(mut c, uikit.Bodies.of_object_optional(|this, presses, event| {
+        if !pressed(this, presses.to<foundation.NsSet>(), false) { uikit.UiResponder.super_presses_cancelled(this, uikit.SysW.ui_window_class(), presses, event) }
+    }))
+    finished(move c, base)
+}
+
+/// What gets the letters that are typed.
+@derive(Copy, Eq)
+enum Typing { Nothing, Line, Lines, Other }
+
+/// The window keeps the field that has the focus. `Other` has all keys: a web page, or an input method that offers words.
+fn typing_in(window: objc.Ref) -> Typing needs { Kit } {
+    if window.to<uikit.UiResponder>().is_first_responder() { return .Nothing }
+    let .Some(field) = window.kept() else { return .Other }
+    if !field.to<uikit.UiResponder>().is_first_responder() || kept_some(field.to<uikit.UiTextInput>().marked_text_range()) is .Some(_) { return .Other }
+    if kept_some(uikit.UiTextField.downcast(field.to<foundation.NsObject>())) is .Some(_) { .Line } else { .Lines }
+}
+
+/// Keys that have a command, and the text that UIKit has for each.
+const NAMED: [(str, str); 9] = [("Tab", "\t"), ("Escape", "UIKeyInputEscape"), ("ArrowUp", "UIKeyInputUpArrow"), ("ArrowDown", "UIKeyInputDownArrow"), ("PageUp", "UIKeyInputPageUp"), ("PageDown", "UIKeyInputPageDown"), ("ArrowLeft", "UIKeyInputLeftArrow"), ("ArrowRight", "UIKeyInputRightArrow"), ("Enter", "\r")]
+
+/// Whether a key is a command of ours, so that nothing in UIKit gets it.
+fn is_command(what: Typing, name: str, held: u32) -> bool {
+    let arrow = name == "ArrowUp" || name == "ArrowDown" || name == "PageUp" || name == "PageDown"
+    if what == .Other || what == .Nothing { return false }
+    if held & COMMAND == 0u32 {
+        if held & (CONTROL | OPTION) != 0u32 { return false }
+        return name == "Tab" || held == 0u32 && name == "Escape" || arrow && what == .Line && held == 0u32
+    }
+    // With Command the arrows go to an end of the text, and these letters are for it.
+    if name == "Enter" { return true }
+    letters_in(name) == 1 && !(held & (OPTION | CONTROL) == 0u32 && (name == "a" || name == "c" || name == "v" || name == "x" || name == "z"))
+}
+
+fn commands_of(window: objc.Ref) -> Option<objc.Ref> needs { Kit, std.Unsafe } {
+    let what = typing_in(window)
+    if what == .Other || what == .Nothing { return .None }
+    let all = foundation.NsMutableArray.new()
+    let holds = [0u32, SHIFT, COMMAND, COMMAND | SHIFT, COMMAND | OPTION, COMMAND | CONTROL]
+    for held in holds {
+        for (name, input) in NAMED { if is_command(what, name, held) { add_command(all.get(), input, held) } }
+        if held & COMMAND == 0u32 { continue }
+        for c in std.text.chars("abcdefghijklmnopqrstuvwxyz0123456789-=[]\\;',./`") {
+            let k = std.text.from_scalar(c)
+            if is_command(what, k, held) { add_command(all.get(), k, held) }
+        }
+    }
+    .Some(all.autorelease())
+}
+
+fn add_command(all: foundation.NsMutableArray, input: str, held: u32) needs { uikit.UIKit } {
+    let flags = std.Flags.empty<uikit.UiKeyModifierFlags>()
+    if held & COMMAND != 0u32 { flags = flags.with(.Command) }
+    if held & CONTROL != 0u32 { flags = flags.with(.Control) }
+    if held & OPTION != 0u32 { flags = flags.with(.Alternate) }
+    if held & SHIFT != 0u32 { flags = flags.with(.Shift) }
+    let text = foundation.NsString.from_str(input)
+    let made = uikit.UiKeyCommand.key_command_with_input(text.get(), flags, objc.Objects.selector(c"bloodUiKey:"))
+    made.get().set_wants_priority_over_system_behavior(true)
+    all.add_object(made.handle().to<foundation.NsObject>())
+    made.release()
+    text.release()
+}
+
+fn called(input: str) -> str {
+    for (name, text) in NAMED { if text == input { return name.clone() } }
+    input.clone()
+}
+
+/// A command was typed. Held down it comes again and again.
+fn commanded(window: objc.Ref, command: uikit.UiKeyCommand) needs { Kit, std.Unsafe } {
+    let .Some(input) = kept_some(command.input()) else { return }
+    note_key(window, Key { name: called(input.to_str()), held: held_of(command.modifier_flags()), down: true, once: true, time: quartzcore.ca_current_media_time() * 1000.0 })
+}
+
+/// Tell of the keys that are for the app. Whether they all are.
+fn pressed(window: objc.Ref, presses: foundation.NsSet, down: bool) -> bool needs { Kit, std.Unsafe } {
+    note_changes(window, presses, down)
+    // What is typed into passes on what it had. A key may lead there and go up only then.
+    if down && typing_in(window) != .Nothing { return false }
+    let all = presses.all_objects()
+    let mine = true
+    for i in 0..all.get().count() {
+        let press = kept(all.get().object_at_index(i)).handle().to<uikit.UiPress>()
+        let name = match kept_some(press.key()) { .Some(key) => name_of(key), .None => "" }
+        if name.is_empty() { mine = false; continue }
+        let held = match kept_some(press.key()) { .Some(key) => held_of(key.modifier_flags()), .None => 0u32 }
+        note_key(window, Key { name, held, down, once: false, time: press.timestamp() * 1000.0 })
+    }
+    all.release()
+    mine
+}
+
+fn note_key(window: objc.Ref, k: Key) needs { Kit, std.Unsafe } {
+    if window.tag() == 0 { return }
+    let (word, called) = (foundation.NsString.from_str("key"), foundation.NsString.from_str(k.name))
+    let list = foundation.NsMutableArray.new()
+    list.get().add_object(word.get().as_ns_object())
+    list.get().add_object(called.get().as_ns_object())
+    for n in [k.held.to_f64(), if k.down { 1.0f64 } else { 0.0f64 }, if k.once { 1.0f64 } else { 0.0f64 }, k.time] {
+        let boxed = foundation.NsNumber.with_double(n)
+        list.get().add_object(boxed.get().as_ns_object())
+        boxed.release()
+    }
+    enqueue(window, list.handle())
+    list.release()
+    called.release()
+    word.release()
+}
+
+fn letters_in(text: str) -> u64 {
+    let n: u64 = 0
+    for _ in std.text.chars(text) { n += 1 }
+    n
+}
+
+fn held_of(f: std.Flags<uikit.UiKeyModifierFlags>) -> u32 {
+    (if f.contains(.Command) { COMMAND } else { 0u32 }) | (if f.contains(.Control) { CONTROL } else { 0u32 }) | (if f.contains(.Alternate) { OPTION } else { 0u32 }) | (if f.contains(.Shift) { SHIFT } else { 0u32 })
+}
+
+/// As a browser calls it, or the letter; "" for a key that only changes others.
+fn name_of(key: uikit.UiKey) -> str needs { uikit.UIKit } {
+    match key.key_code() {
+        .KeyboardReturnOrEnter | .KeypadEnter => "Enter"
+        .KeyboardTab => "Tab"
+        .KeyboardSpacebar => "Space"
+        .KeyboardDeleteOrBackspace => "Backspace"
+        .KeyboardDeleteForward => "Delete"
+        .KeyboardEscape => "Escape"
+        .KeyboardHome => "Home"
+        .KeyboardEnd => "End"
+        .KeyboardPageUp => "PageUp"
+        .KeyboardPageDown => "PageDown"
+        .KeyboardLeftArrow => "ArrowLeft"
+        .KeyboardRightArrow => "ArrowRight"
+        .KeyboardUpArrow => "ArrowUp"
+        .KeyboardDownArrow => "ArrowDown"
+        _ => {
+            let typed = key.characters_ignoring_modifiers()
+            let text = typed.get().to_str()
+            typed.release()
+            let held = key.modifier_flags()
+            if held.contains(.Command) {
+                let under = key.characters()
+                text = under_command(text, under.get().to_str(), held.contains(.Shift), held.contains(.Alternate) || held.contains(.Control), key.key_code().to_raw())
+                under.release()
+            }
+            // Others have names of UIKit's own.
+            if letters_in(text) == 1 { text } else { "" }
+        }
+    }
+}
+
+/// What a key is called with Command. `code` is where it is on the keyboard: letters from 4 and digits from 30, as USB counts them. UIKit does not
+/// say what another key held with it would give, so a letter that is not Latin goes by its place, as on an American keyboard. A digit that needs
+/// Shift, as in France, is meant without that too.
+fn under_command(typed: str, under: str, shift: bool, others: bool, code: i64) -> str {
+    let digit = code >= 30 && code <= 39
+    if digit && !shift && !others { return "${(code - 29) % 10}" }
+    let name = ui_host.shortcut_key(typed, if others { "" } else { under }, shift)
+    if name.len() == 1 || code < 4 || code > 29 { return name }
+    // Turkish and German letters are Latin ones, and have shortcuts of their own.
+    for c in std.text.chars(name) { if c < 0x370u32 { return name } }
+    let at = (code - 4).to_u64()
+    "${"abcdefghijklmnopqrstuvwxyz"[at..at + 1]}"
+}
+
+/// What `note_key` wrote down.
+fn key_in(list: foundation.NsArray) -> Option<Key> needs { Kit } {
+    if list.count() != 6 { return .None }
+    let word = kept_some(foundation.NsString.downcast(kept(list.object_at_index(0))))?
+    if word.to_str() != "key" { return .None }
+    let n: Vec<f64> = [kept(list.object_at_index(i)).handle().to<foundation.NsNumber>().double_value() for i in 2..6]
+    .Some(Key { name: kept(list.object_at_index(1)).handle().to<foundation.NsString>().to_str(), held: n[0].to_u32(), down: n[1] == 1.0, once: n[2] == 1.0, time: n[3] })
+}
+
+fn Key.repeats(k: Key) -> bool { !k.once && k.name != "Enter" && k.name != "Space" && k.name != "Escape" && k.held & COMMAND == 0u32 }
+
+/// A key for the app.
+fn keyed<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, k: Key) needs { Kit, Views } {
+    let chord = ui_host.Chord { cmd: k.held & COMMAND != 0u32, ctrl: k.held & CONTROL != 0u32, alt: k.held & OPTION != 0u32, shift: k.held & SHIFT != 0u32, key: std.text.lower(k.name) }
+    app.note(k.time, held_by(k.held))
+    app.holds(held_by(k.held))
+    if !k.down { if k.name == "Space" { let _ = app.space_up() }; return }
+    let plain = !(chord.cmd || chord.ctrl || chord.alt)
+    if plain && k.name == "Escape" && (app.cancel() || app.dismiss()) { return }
+    if app.text_key(chord) { return }
+    // A plain key is for what has the focus, and a shortcut only when nothing is typed into.
+    if (!plain || (app.scene.focused() is .None && !app.has_key_popover())) && app.chord(chord) { return }
+    if k.name == "Enter" && chord.ctrl && !(chord.cmd || chord.alt || chord.shift) && app.ask_by_key() { return }
+    if chord.cmd && chord.key == "[" && !(chord.alt || chord.ctrl || chord.shift) && app.back(.Done) { return }
+    if chord.cmd && chord.key == "w" && app.scene.front() != ui_host.ROOT { let _ = app.event(app.scene.front(), .Dismiss); return }
+    if app.key(k.name) { return }
+    if plain && k.name == "Tab" && app.scene.tab_stop(chord.shift) is .Some(n) { Views.tab_to(n); return }
+    if plain && app.scene.focused() is .Some(f) && Views.steer(f, k.name) { return }
+    if plain && k.name == "Space" && app.space_down() { return }
+    if plain && k.name == "Enter" && app.scene.focused() is .Some(f) && app.scene.is_button(f) { let _ = app.activate(); return }
+    let _ = app.scroll_by_key(k.name)
+}
+
+// -- The focus --------------------------------------------------------------------
+
+/// Put the focus on `node`. What is typed into gets the keyboard; of the others only the app knows. A ring is seen around them
+/// only for somebody who uses keys.
+fn UIKitHost.focus(mut h: UIKitHost, node: u32, quietly: bool) needs { Kit, std.Unsafe } {
+    let v = h.views[node.to_u64()]
+    if v.role == .Field || v.role == .Area {
+        if quietly { h.quiet = .Some(node) }
+        let _ = v.control.to<uikit.UiResponder>().become_first_responder()
+        return
+    }
+    if h.focused == .Some(node) { return }
+    if h.typed_into() is .Some(field) {
+        // A finger on a button leaves the keyboard where it is until it is up.
+        if quietly { return }
+        let _ = field.to<uikit.UiResponder>().resign_first_responder()
+    }
+    h.take_keys()
+    h.quiet = if quietly || !h.by_keys { .Some(node) } else { .None }
+    h.sought = !quietly && h.by_keys
+    let heard: Vec<(u32, ui_core.HostEvent)> = []
+    let _ = h.hear_focus(node, true, mut heard)
+    for e in move heard { h.heard.push(move e) }
+    h.ring()
+}
+
+/// The ring of the system, as wide as that of a Mac, in the color the app has for itself.
+const RING: f64 = 3.0
+const BLUE: u32 = 0x007AFFFFu32
+
+/// A ring around what somebody went to by keys, unless its class draws one.
+fn UIKitHost.ring(mut h: UIKitHost) needs { Kit, std.Unsafe } {
+    let wanted: Option<u32> = if h.sought && h.typed_into() is .None { h.focused } else { .None }
+    if h.ringed == wanted { return }
+    if h.ringed is .Some(old) {
+        h.ringed = .None
+        if h.looks[old.to_u64()] is .Some(s) { let look = s.clone(); look.outline = .None; look.corner_radius = h.round_was; h.wear(old, look) }
+    }
+    let .Some(node) = wanted else { return }
+    let look = match h.looks[node.to_u64()] { .Some(s) => s.clone(), .None => fabric.NodeVisuals.default() }
+    if look.outline is .Some(_) || has_ring(look) { return }
+    h.ringed = wanted
+    h.round_was = look.corner_radius
+    h.wear(node, ringed(look, h.views[node.to_u64()].role))
+}
+
+/// Whether its class draws a ring of its own: a shadow around it that is neither moved nor blurred.
+fn has_ring(look: fabric.NodeVisuals) -> bool { look.shadows.any({ s => !s.inset && s.dx == 0.0 && s.dy == 0.0 && s.blur == 0.0 && s.spread > 0.0 && (s.color & 255u32) != 0u32 }) }
+
+fn ringed(look: fabric.NodeVisuals, role: Role) -> fabric.NodeVisuals {
+    let out = look.clone()
+    // The class of a control of the system does not say how round it is.
+    if look.corner_radius == 0.0 && role.is_control() && role != .Field { out.corner_radius = match role { .Wheel | .Date => 12.0, .Push | .PopUp => 26.0, _ => 999.0 } }
+    out.outline = .Some(tailwind.OutlineSpec { width: RING, offset: 1.0, color: look.accent ?? BLUE, style: .Solid })
+    out
+}
+
+fn UIKitHost.wear(mut h: UIKitHost, node: u32, move look: fabric.NodeVisuals) needs { Kit, std.Unsafe } {
+    h.looks[node.to_u64()] = .Some(move look)
+    h.wrap(node)
+    h.arrange(node)
+}
+
+/// Take the focus from `node`.
+fn UIKitHost.blur(mut h: UIKitHost, node: u32) needs { Kit, std.Unsafe } {
+    let v = h.views[node.to_u64()]
+    if v.role == .Field || v.role == .Area { let _ = v.control.to<uikit.UiResponder>().resign_first_responder(); return }
+    if h.focused == .Some(node) { h.focused = .None; h.heard.push((node, .Focus(false))); h.ring() }
+}
+
+/// Nothing is typed into: the window has the keys. It has none that a web page wants.
+fn UIKitHost.take_keys(h: UIKitHost) needs { Kit } {
+    let .Some(window) = h.window_of(h.ahead) else { return }
+    window.handle().set_kept(.None)
+    let r = window.handle().to<uikit.UiResponder>()
+    if !r.is_first_responder() { let _ = r.become_first_responder() }
+}
+
+fn has_first(view: uikit.UiView, deep: u32) -> bool needs { Kit } {
+    if view.handle().to<uikit.UiResponder>().is_first_responder() { return true }
+    if deep == 0u32 { return false }
+    let all = kept(view.subviews())
+    for i in 0..all.count() { if has_first(kept(all.object_at_index(i)).handle().to<uikit.UiView>(), deep - 1u32) { return true } }
+    false
+}
+
+/// `node` is typed into now, or no longer.
+fn UIKitHost.typed_now(h: UIKitHost, node: u32, on_now: bool) needs { Kit } {
+    let .Some(window) = h.window_of(node) else { return }
+    if on_now { window.handle().set_kept(.Some(h.views[node.to_u64()].control)); return }
+    if h.focused is .None && !h.views.any({ v => v.live && (v.role == .Web || v.role == .Own || v.role == .Field || v.role == .Area) && has_first(v.control.to<uikit.UiView>(), if v.role == .Web || v.role == .Own { 4u32 } else { 0u32 }) }) { h.take_keys() }
+}
+
+/// The control the keyboard is for.
+fn UIKitHost.typed_into(h: UIKitHost) -> Option<objc.Ref> {
+    let v = h.views[(h.focused?).to_u64()]
+    if v.role == .Field || v.role == .Area { .Some(v.control) } else { .None }
+}
+
+// -- Fields -----------------------------------------------------------------------
+
+/// To the method of the class it is made from.
+pub shareable extern service ParentSys { fn plain(@ptr to: [u64], sel: objc.ObjcSel) = "objc_msgSendSuper" }
+
+/// A field that says when something is taken away, also when there is nothing: tokens before it go then.
+fn field_class() -> objc.ObjcClass needs { Kit, std.Unsafe } {
+    if objc.Runtime.get_class(c"BloodUiField") is .Some(cls) { return cls }
+    let c = objc.Subclass.new("BloodUiField", uikit.SysT.ui_text_field_class())
+    uikit.UiKeyInput.on_delete_backward(mut c, uikit.Bodies.plain(|this| taken_back(this, uikit.SysT.ui_text_field_class())))
+    finished(move c, uikit.SysT.ui_text_field_class())
+}
+
+/// The same with a magnifying glass, if `frame_field` shows it.
+fn search_class() -> objc.ObjcClass needs { Kit, std.Unsafe } {
+    if objc.Runtime.get_class(c"BloodUiSearch") is .Some(cls) { return cls }
+    let c = objc.Subclass.new("BloodUiSearch", uikit.SysS.ui_search_text_field_class())
+    uikit.UiKeyInput.on_delete_backward(mut c, uikit.Bodies.plain(|this| taken_back(this, uikit.SysS.ui_search_text_field_class())))
+    finished(move c, uikit.SysS.ui_search_text_field_class())
+}
+
+fn taken_back(this: objc.Ref, parent: objc.ObjcClass) needs { Kit, std.Unsafe } {
+    let list = foundation.NsMutableArray.new()
+    let name = foundation.NsString.from_str("Backspace")
+    list.get().add_object(this.to<foundation.NsObject>())
+    list.get().add_object(name.get().as_ns_object())
+    list.get().add_object(name.get().as_ns_object())
+    enqueue(this, list.handle())
+    name.release()
+    list.release()
+    ParentSys.plain(this.as_parent(parent), objc.Objects.selector(c"deleteBackward"))
+}
+
+test "a key with Command is called by the Latin letter on it" {
+    // Typed, with Command, Shift, other keys held, where it is.
+    let keys: [(str, str, bool, bool, i64, str); 10] = [
+        ("с", "c", false, false, 6, "c"), ("с", "с", false, false, 6, "c"), ("с", "≈", false, true, 6, "c"), ("С", "C", true, false, 6, "C"), ("j", "j", false, false, 6, "j")
+        ("j", "c", false, false, 6, "c"), ("ü", "ü", false, false, 24, "ü"), ("&", "&", false, false, 30, "1"), ("à", "à", false, false, 39, "0"), ("?", "/", true, false, 56, "?")
+    ]
+    for (typed, under, shift, others, code, wanted) in keys { assert "$typed ${under_command(typed, under, shift, others, code)}" == "$typed $wanted" }
+}

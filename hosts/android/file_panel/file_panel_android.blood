@@ -1,0 +1,197 @@
+/// The panel for documents, which shows what is on the phone, in the user's clouds, and in other apps that have some.
+///
+/// ```blood
+/// provide { ui_android.Android, std.sys.SystemFs, file_panel_android.System, file_panel_android.ByAddress } { app() }
+/// ```
+///
+/// It gives an address and no path, so `place` has no answer, and files are read with `ByAddress`. Android's panel has a button of its
+/// own, so `Wanted.button` is not used. An ending that Android has no kind for lets all files be chosen.
+namespace file_panel_android
+
+pub layer System: file_panel.FilePanels needs { ui_android.Kit, ui_android.Views } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {});
+    fn choose(w: file_panel.Wanted) -> u64 fails { trouble.Trouble } { let n = desk.with { mut d => d.choose(w) }; n? }
+    fn save(name: str, bytes: [u8]) -> u64 fails { trouble.Trouble } { let b = bytes.to_vec(); let n = desk.with { mut d => d.save(name, b) }; n? }
+    fn place(_name: str) -> u64 fails { trouble.Trouble } { fail trouble.missing(file_panel.NO_PATHS) }
+    fn has_paths() -> bool { false }
+    fn answer(panel: u64) -> file_panel.Answer { desk.with { mut d => d.answer(panel) } }
+    fn end(panel: u64) { desk.with { mut d => if panel == d.last { d.clear() } } }
+}
+
+/// Reads what the panel gave, and paths as well. On any thread.
+pub layer ByAddress: file_panel.Files needs { jni.Runtime, jni.Anywhere, jni.Pipes, std.sys.Fs } {
+    fn read(f: file_panel.File) -> Vec<u8> fails { file_panel.Unreadable } { if is_lent(f) { read_up_to(f, std.u64.MAX)? } else { provide { file_panel.Files.ByPath } { file_panel.Files.read(f)? } } }
+    fn first(f: file_panel.File, most: u64) -> Vec<u8> fails { file_panel.Unreadable } { if is_lent(f) { read_up_to(f, most)? } else { provide { file_panel.Files.ByPath } { file_panel.Files.first(f, most)? } } }
+    fn list(folder: file_panel.File) -> Vec<file_panel.Item> fails { file_panel.Unreadable } {
+        if !is_lent(folder) { return provide { file_panel.Files.ByPath } { file_panel.Files.list(folder)? } }
+        try { items_in(folder.address)? } catch { jni.Thrown { what } => fail file_panel.Unreadable { file: folder.clone(), trouble: trouble_of(what) } }
+    }
+}
+
+/// By the name of what Java threw.
+fn trouble_of(what: str) -> trouble.Trouble {
+    let why = ui_android.plain_words(what)
+    if what.contains("SecurityException") { trouble.refused(why) } else if what.contains("FileNotFoundException") { trouble.missing(why) } else { trouble.failed(why) }
+}
+
+fn is_lent(f: file_panel.File) -> bool { f.address.starts_with("content://") }
+
+fn read_up_to(f: file_panel.File, most: u64) -> Vec<u8> needs { jni.Anywhere, jni.Pipes } fails { file_panel.Unreadable } {
+    let fd = try { jni.open_address(f.address)? } catch { jni.Thrown { what } => fail file_panel.Unreadable { file: f.clone(), trouble: trouble_of(what) } }
+    let got: Option<Vec<u8>> = try { .Some(jni.read_first(fd, most)?) } catch { std.os.Errno { .. } => .None }
+    let _ = try jni.Pipes.close(fd)
+    got ?? fail file_panel.Unreadable { file: f.clone(), trouble: trouble.failed("it came to an end too early") }
+}
+
+/// Whose files they are is asked: the phone itself, or the app of a cloud.
+fn items_in(address: str) -> Vec<file_panel.Item> needs { jni.Runtime } fails { jni.Thrown } {
+    let at = android.net.Uri.parse(address)
+    defer at.release()
+    // The folder that was chosen is a tree; one inside of it is a document of that tree.
+    let id = if address.contains("/document/") { android.provider.DocumentsContract.document_id(at.get()) } else { android.provider.DocumentsContract.tree_document_id(at.get()) }
+    let inside = move android.provider.DocumentsContract.build_child_documents_uri_using_tree(at.get(), id ?? "") ?? return []
+    defer inside.release()
+    let app = jni.application()
+    defer app.release()
+    let all = jni.Handle.wrap<android.content.Context>(jni.Handle.handle(app.get())).content_resolver()
+    defer all.release()
+    let found: Option<jni.Ref> = .None
+    jni.attempt() { if move all.get().query(inside.get(), ["document_id", "_display_name", "mime_type", "_size"], .None, .None) is .Some(o) { found = .Some(o.into_ref()) } }?
+    let .Some(raw) = found else { return [] }
+    let c = jni.Handle.wrap<android.database.Cursor>(raw)
+    let out: Vec<file_panel.Item> = []
+    while c.move_to_next() {
+        let doc = c.string(0) ?? continue
+        let folder = c.string(2) == .Some("vnd.android.document/directory")
+        let u = move android.provider.DocumentsContract.build_document_uri_using_tree(at.get(), doc) ?? continue
+        out.push(file_panel.Item { file: file_panel.File { name: c.string(1) ?? doc, address: ui_android.address_of(u.get()) }, folder, bytes: if folder || c.is_null(3) { 0 } else { std.num.max(c.long(3), 0).to_u64() } })
+        u.release()
+    }
+    c.close()
+    jni.release_ref(raw)
+    file_panel.in_order(mut out)
+    out
+}
+
+struct Desk {
+    open: bool = false
+    last: u64 = 0
+    /// What `save` is to write.
+    bytes: Option<Vec<u8>> = .None
+    said: Option<file_panel.Answer> = .None
+}
+
+fn Desk.clear(mut d: Desk) needs { ui_android.Kit, ui_android.Views } {
+    if d.open { ui_android.ask_no_more(file_panel.ANSWERED) }
+    d.open = false
+    d.bytes = .None
+    d.said = .None
+    // What the one before said is not about the next one.
+    for s in ui_android.Views.said(file_panel.ANSWERED) { if s.intent is .Some(r) { jni.release_ref(r) } }
+}
+
+fn Desk.show(mut d: Desk, i: android.content.Intent) -> Result<u64, trouble.Trouble> needs { ui_android.Kit, ui_android.Views } {
+    if !ui_android.ask_for(file_panel.ANSWERED, i) { return .Err(trouble.not_now("There is no window to ask in")) }
+    d.open = true
+    d.last += 1
+    .Ok(d.last)
+}
+
+fn Desk.choose(mut d: Desk, w: file_panel.Wanted) -> Result<u64, trouble.Trouble> needs { ui_android.Kit, ui_android.Views } {
+    d.clear()
+    let i = android.content.Intent.new_with_action(if w.folder { android.content.Intent.ACTION_OPEN_DOCUMENT_TREE } else { android.content.Intent.ACTION_OPEN_DOCUMENT })
+    defer i.release()
+    if !w.folder {
+        i.get().add_category(android.content.Intent.CATEGORY_OPENABLE)
+        let kinds: Vec<str> = []
+        for e in w.endings { let k = ui_android.kind_of("a.$e"); if !kinds.contains(k) { kinds.push(k) } }
+        // The kind of what Android does not know.
+        if kinds.contains("application/octet-stream") { kinds.clear() }
+        i.get().set_type(.Some(if kinds.len() == 1 { kinds[0].clone() } else { "*/*" }))
+        if kinds.len() > 1 { i.get().put_extra_with_strings(android.content.Intent.EXTRA_MIME_TYPES, kinds) }
+        if w.many { i.get().put_extra_with_boolean(android.content.Intent.EXTRA_ALLOW_MULTIPLE, true) }
+    }
+    if w.from.starts_with("content://") {
+        let u = android.net.Uri.parse(w.from)
+        i.get().put_extra_with_parcelable(android.provider.DocumentsContract.EXTRA_INITIAL_URI, .Some(jni.Handle.handle(u.get())))
+        u.release()
+    }
+    d.show(i.get())
+}
+
+fn Desk.save(mut d: Desk, name: str, move bytes: Vec<u8>) -> Result<u64, trouble.Trouble> needs { ui_android.Kit, ui_android.Views } {
+    d.clear()
+    let i = android.content.Intent.new_with_action(android.content.Intent.ACTION_CREATE_DOCUMENT)
+    defer i.release()
+    i.get().add_category(android.content.Intent.CATEGORY_OPENABLE)
+    i.get().set_type(.Some(ui_android.kind_of(name)))
+    i.get().put_extra(android.content.Intent.EXTRA_TITLE, .Some(name.clone()))
+    let shown = d.show(i.get())
+    if shown is .Ok(_) { d.bytes = .Some(bytes) }
+    shown
+}
+
+fn Desk.answer(mut d: Desk, panel: u64) -> file_panel.Answer needs { ui_android.Kit, ui_android.Views } {
+    if panel == 0 || panel != d.last { return .Over }
+    if d.said is .Some(a) { return a.clone() }
+    if !d.open { return .Over }
+    let all = ui_android.Views.said(file_panel.ANSWERED)
+    if all.is_empty() { return .Waiting }
+    let a: file_panel.Answer = .Not(trouble.cancelled())
+    for s in all {
+        let .Some(raw) = s.intent else { continue }
+        // `RESULT_OK`.
+        if s.number == -1 { a = d.taken(jni.Handle.wrap<android.content.Intent>(raw)) }
+        jni.release_ref(raw)
+    }
+    d.open = false
+    d.bytes = .None
+    d.said = .Some(a.clone())
+    a
+}
+
+fn Desk.taken(d: Desk, i: android.content.Intent) -> file_panel.Answer needs { ui_android.Kit, ui_android.Views } {
+    let files: Vec<file_panel.File> = []
+    let several = i.clip_data()
+    if several is .Some(c) {
+        for n in 0..c.get().item_count() {
+            let item = c.get().item_at(n)
+            let u = item.get().uri()
+            if u is .Some(at) { files.push(file_at(at.get())) }
+            let _ = jni.release_some(move u)
+            item.release()
+        }
+    }
+    let _ = jni.release_some(move several)
+    let one = i.data()
+    defer { let _ = jni.release_some(move one) }
+    if one is .Some(u) {
+        if d.bytes is .Some(b) { return written(u.get(), b) }
+        if files.is_empty() { files.push(file_at(u.get())) }
+    }
+    if files.is_empty() { .Not(trouble.cancelled()) } else { .Files(files) }
+}
+
+fn file_at(uri: android.net.Uri) -> file_panel.File needs { ui_android.Kit, ui_android.Views } {
+    let address = ui_android.address_of(uri)
+    if !address.contains("/tree/") { return file_panel.File { name: ui_android.name_at(uri), address } }
+    // A folder has its name as the document that it is, too.
+    let id = android.provider.DocumentsContract.tree_document_id(uri) ?? ""
+    let doc = android.provider.DocumentsContract.build_document_uri_using_tree(uri, id)
+    let name = if doc is .Some(at) { ui_android.name_at(at.get()) } else { id }
+    let _ = jni.release_some(move doc)
+    file_panel.File { name, address }
+}
+
+fn written(uri: android.net.Uri, bytes: [u8]) -> file_panel.Answer needs { ui_android.Kit, ui_android.Views } {
+    let all = ui_android.here().content_resolver()
+    defer all.release()
+    try {
+        // The user may have chosen one that is there already, and longer.
+        let got = all.get().open_file_descriptor(uri, "wt")?
+        let fd = if got is .Some(g) { g.get().detach_fd() } else { -1 }
+        let _ = jni.release_some(move got)
+        if fd < 0 || !ui_android.write_to(fd, bytes) { return .Not(trouble.failed("there may be no room")) }
+        .Saved(file_at(uri))
+    } catch { jni.Thrown { what } => .Not(trouble_of(what)) }
+}

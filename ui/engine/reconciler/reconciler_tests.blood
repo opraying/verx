@@ -1,0 +1,231 @@
+/// Hermetic tests for `reconciler` (kernel laws, LIS keyed diff, prop diff,
+/// keep_alive park/revive, portals, slots, container elision, auto-blur, row positions).
+namespace reconciler
+
+priv fn prop_str(name: str, move val: str) -> PropEntry {
+    PropEntry { name: prop(name), value: .Str(val) }
+}
+
+priv fn item(id: str, label: str) -> SpecNode {
+    SpecNode.keyed(kind("item"), key(id), [prop_str("label", label.clone())], [])
+}
+
+test "will_unmount retires subtree intact while cleaning refs and focus" {
+    let host = MockHost.new()
+    let tree = LiveTree.new(host.root_id())
+    let leaf = SpecNode.keyed(kind("input"), key("i"), [], []).with_ref("modal_input")
+    let modal = SpecNode.keyed(kind("modal"), key("m"), [], [leaf]).with_ref("modal_root")
+    tree.mount(mut host, SpecNode.make(kind("root"), [], [modal]))
+    let modal_id = match tree.lookup_ref("modal_root") { .Some(id) => id, .None => { assert false; 0u32 } }
+    let input_id = match tree.lookup_ref("modal_input") { .Some(id) => id, .None => { assert false; 0u32 } }
+    host.retire_ids.push(modal_id)
+    tree.set_focused_host(.Some(input_id))
+    tree.reconcile(mut host, SpecNode.make(kind("root"), [], []))
+    // Host nodes NOT destroyed, hook called only on modal root, logical cleanup ran!
+    assert !host.is_destroyed(modal_id) && !host.is_destroyed(input_id)
+    assert host.will_unmount_calls.len() == 1 && host.will_unmount_calls[0] == modal_id
+    assert tree.lookup_ref("modal_root") == .None
+    assert tree.lookup_ref("modal_input") == .None
+    assert host.blurred.len() == 1 && host.blurred[0] == input_id
+}
+
+test "kernel diff classification and lifecycle table" {
+    assert classify_diff(0, 0, 0, 0) == .Steady
+    assert classify_diff(0, 0, 0, 2) == .InsertOnly
+    assert classify_diff(0, 3, 0, 0) == .DeleteOnly
+    assert classify_diff(0, 3, 0, 2) == .MiddleEdit
+
+    assert lifecycle_next(.Mounted, .Park) == .Parked
+    assert lifecycle_next(.Parked, .Park) == .Parked
+    assert lifecycle_next(.Parked, .Revive) == .Mounted
+    assert lifecycle_next(.Mounted, .Revive) == .Mounted
+    assert lifecycle_next(.Parked, .Evict) == .Disposed
+    assert lifecycle_next(.Mounted, .Unmount) == .Disposed
+    assert lifecycle_next(.Disposed, .Revive) == .Disposed
+
+    assert quiet_frame_check(0, 0) && !quiet_frame_check(1, 0)
+    assert row_position_stale(0, 1, 3, 3) && !row_position_stale(1, 1, 3, 3)
+}
+
+test "mount, keyed LIS reorder, minimal moves, and prop diff" {
+    let host = MockHost.new()
+    let tree = LiveTree.new(host.root_id())
+    tree.mount(mut host, SpecNode.make(kind("list"), [], [
+        item("a", "A"),
+        item("b", "B"),
+        item("c", "C"),
+        item("d", "D"),
+    ]))
+
+    let list_id = host.child_ids(host.root_id())[0]
+    let old_children = host.child_ids(list_id)
+    assert old_children.len() == 4
+    let id_a = old_children[0]
+    let id_b = old_children[1]
+    let id_c = old_children[2]
+    let id_d = old_children[3]
+
+    // Reorder [a, b, c, d] -> [d, a, b, c]: LIS is [a, b, c] (length 3), only 1 move (d)!
+    host.clear_ops()
+    tree.reconcile(mut host, SpecNode.make(kind("list"), [], [
+        item("d", "D2"),
+        item("a", "A"),
+        item("b", "B"),
+        item("c", "C"),
+    ]))
+    let next_children = host.child_ids(list_id)
+    assert next_children.len() == 4
+    assert next_children[0] == id_d
+    assert next_children[1] == id_a
+    assert next_children[2] == id_b
+    assert next_children[3] == id_c
+    assert host.move_count == 1 && !tree.is_quiet_frame()
+    assert host.prop(id_d, prop("label")) == .Some(.Str("D2"))
+
+    // Reconcile identical tree -> zero prop/move mutations.
+    host.clear_ops()
+    tree.reconcile(mut host, SpecNode.make(kind("list"), [], [
+        item("d", "D2"),
+        item("a", "A"),
+        item("b", "B"),
+        item("c", "C"),
+    ]))
+    assert tree.is_quiet_frame()
+    assert tree.row_position(id_d) == .Some((0, 4))
+    assert tree.row_position(id_c) == .Some((3, 4))
+
+    tree.dispose(mut host)
+    assert host.is_destroyed(list_id)
+}
+
+test "keep_alive parks and revives subtree preserving host node id" {
+    let host = MockHost.new()
+    let tree = LiveTree.new(host.root_id())
+    let p1: Vec<PropEntry> = [prop_str("t", "1")]
+    let panel = SpecNode.with_keep_alive(SpecNode.keyed(kind("panel"), key("tab1"), move p1, []))
+    tree.mount(mut host, SpecNode.make(kind("root"), [], [panel]))
+    let root_id = host.child_ids(host.root_id())[0]
+    let panel_id = host.child_ids(root_id)[0]
+
+    tree.reconcile(mut host, SpecNode.make(kind("root"), [], []))
+    assert host.child_ids(root_id).len() == 0
+    assert !host.is_destroyed(panel_id)
+    assert tree.stats().kept_subtrees == 1
+
+    let p2: Vec<PropEntry> = [prop_str("t", "2")]
+    let panel2 = SpecNode.with_keep_alive(SpecNode.keyed(kind("panel"), key("tab1"), move p2, []))
+    tree.reconcile(mut host, SpecNode.make(kind("root"), [], [panel2]))
+    assert host.child_ids(root_id)[0] == panel_id
+    assert host.prop(panel_id, prop("t")) == .Some(.Str("2"))
+    assert tree.stats().kept_subtrees == 0
+
+    tree.reconcile(mut host, SpecNode.make(kind("root"), [], []))
+    assert tree.evict_kept(mut host, key("tab1"))
+    assert host.is_destroyed(panel_id)
+    tree.dispose(mut host)
+}
+
+test "refs, slots, portals, container elision, auto-blur, and controlled guard" {
+    let host = MockHost.new()
+    host.virtual_kinds.push(kind("fragment"))
+    host.controlled_props.push(prop("value"))
+    let portal_target = host.root_id()
+
+    let tree = LiveTree.new(host.root_id())
+    let inp_props: Vec<PropEntry> = [prop_str("value", "abc")]
+    let input = SpecNode.with_ref(SpecNode.make(kind("input"), move inp_props, []), "inp")
+    let slotted = SpecNode.with_slot(SpecNode.make(kind("badge"), [], []), "header")
+    let modal = SpecNode.with_portal(SpecNode.make(kind("modal"), [], []), portal_target)
+    let frag_props: Vec<PropEntry> = []
+    let frag_children: Vec<SpecNode> = [input, slotted]
+    let frag = SpecNode.make(kind("fragment"), move frag_props, move frag_children)
+    tree.mount(mut host, SpecNode.make(kind("app"), [], [frag, modal]))
+
+    let .Some(inp_id) = tree.lookup_ref("inp") else { assert false; return }
+    let root_kids = host.child_ids(host.root_id())
+    // The modal goes to the parent of the app, over it.
+    assert root_kids.len() == 2
+    let app_id = root_kids[0]
+    let app_children = host.child_ids(app_id)
+    // Fragment was elided so input and badge are direct children of app.
+    assert app_children.len() == 2
+    assert app_children[0] == inp_id
+    assert tree.stats().virtual_nodes == 1
+
+    host.clear_ops()
+    tree.notify_controlled_change(mut host, inp_id, prop("value"), .Str("abc"), false)
+    assert host.op_count() == 1
+
+    tree.set_focused_host(.Some(inp_id))
+    tree.reconcile(mut host, SpecNode.make(kind("app"), [], []))
+    assert host.blurred.len() == 1 && host.blurred[0] == inp_id
+    assert tree.lookup_ref("inp") is .None
+    tree.dispose(mut host)
+}
+
+test "a duplicate key is reported once, when it appears" {
+    let host = MockHost.new()
+    let tree = LiveTree.new(host.root_id())
+    tree.mount(mut host, SpecNode.make(kind("list"), [], [item("a", "A"), item("b", "B"), item("a", "C")]))
+    let list = host.child_ids(host.root_id())[0]
+    assert tree.take_duplicates() == [DuplicateKey { parent: list, key: key("a"), first: 0, second: 2 }]
+    assert tree.take_duplicates().is_empty()
+
+    // The same list again, then one more child: the old pair is not news.
+    tree.reconcile(mut host, SpecNode.make(kind("list"), [], [item("a", "A"), item("b", "B"), item("a", "C")]))
+    assert tree.take_duplicates().is_empty()
+    tree.reconcile(mut host, SpecNode.make(kind("list"), [], [item("a", "A"), item("b", "B"), item("a", "C"), item("b", "D")]))
+    assert tree.take_duplicates() == [DuplicateKey { parent: list, key: key("b"), first: 1, second: 3 }]
+    assert host.child_ids(list).len() == 4 && host.violations.is_empty()
+}
+
+test "a duplicate key is found in a long list, and children without keys are not duplicates" {
+    let host = MockHost.new()
+    let tree = LiveTree.new(host.root_id())
+    let rows: Vec<SpecNode> = []
+    for i in 0..40 { rows.push(item("$i", "")) }
+    rows.push(item("7", ""))
+    tree.mount(mut host, SpecNode.make(kind("list"), [], move rows))
+    let found = tree.take_duplicates()
+    assert found.len() == 1 && found[0].first == 7 && found[0].second == 40
+    tree.reconcile(mut host, SpecNode.make(kind("list"), [], [SpecNode.make(kind("t"), [], []), SpecNode.make(kind("t"), [], [])]))
+    assert tree.take_duplicates().is_empty()
+}
+
+priv fn part_with_items(ids: [str]) -> SpecNode { SpecNode.keyed(kind("fragment"), key("p"), [], [item(i, i) for i in ids]) }
+
+/// The part is in another one that is no view either, so that what comes after it is found further out.
+priv fn page_with_part(ids: [str], after: bool) -> SpecNode {
+    let all: Vec<SpecNode> = [item("a", "a"), SpecNode.keyed(kind("fragment"), key("around"), [], [part_with_items(ids)])]
+    if (after) { all.push(item("b", "b")) }
+    SpecNode.make(kind("root"), [], all)
+}
+
+priv fn labels_of(h: MockHost) -> str {
+    let out: Vec<str> = []
+    for c in h.child_ids(h.child_ids(h.root_id())[0]) { if (h.prop(c, prop("label")) is .Some(.Str(s))) { out.push(s.clone()) } }
+    std.text.join(out, " ")
+}
+
+test "reconcile_in changes what is in one node, at its place, and nothing else" {
+    for after in [true, false] {
+        let end = if (after) { " b" } else { "" }
+        let host = MockHost.new()
+        host.virtual_kinds.push(kind("fragment"))
+        let tree = LiveTree.new(host.root_id())
+        tree.mount(mut host, page_with_part(["1", "2", "3"], after))
+        assert labels_of(host) == "a 1 2 3$end"
+        for ids in ["2 3 4", "4 2", "", "7 8", "8 9 7"] {
+            let words: Vec<str> = if (ids.is_empty()) { [] } else { [w.clone() for w in ids.split(" ")] }
+            assert tree.reconcile_in(mut host, key("p"), part_with_items(words))
+            assert labels_of(host) == (if (ids.is_empty()) { "a$end" } else { "a $ids$end" })
+            assert host.violations.is_empty()
+        }
+        // The tree knows it all: the whole page as it is now is nothing to do.
+        host.clear_ops()
+        tree.reconcile(mut host, page_with_part(["8", "9", "7"], after))
+        assert !host.ops.any({ o => !(o is .BeginCommit || o is .EndCommit) })
+        host.clear_ops()
+        assert !tree.reconcile_in(mut host, key("nobody"), part_with_items(["1"])) && host.ops.is_empty()
+    }
+}

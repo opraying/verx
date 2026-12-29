@@ -1,0 +1,116 @@
+/// Whether it is the owner who holds the phone.
+///
+/// ```blood
+/// provide { ui_android.Android, identity_android.System } { app() }
+/// ```
+namespace identity_android
+
+/// Android gives it without asking the user.
+const MAY: str = "android.permission.USE_BIOMETRIC"
+
+pub layer System: identity.Identity needs { ui_android.Kit, ui_android.Views } {
+    let door: std.sync.Mutex<Door> = std.sync.Mutex.new(Door {});
+    defer gone(door);
+    fn way() -> Option<identity.By> { way_now() }
+    fn ask(why: str) { door.with { mut d => d.ask(why) } }
+    fn answer() -> identity.Answer { door.with { mut d => d.hear(); d.answer.clone() } }
+    fn end() { door.with { mut d => d.end() } }
+}
+
+struct Door {
+    /// Owned: takes the question back.
+    back: Option<jni.Ref> = .None
+    /// The lock screen was opened for it.
+    locked: bool = false
+    answer: identity.Answer = .Waiting
+}
+
+fn gone(door: std.sync.Mutex<Door>) needs { ui_android.Kit, ui_android.Views } { door.with { mut d => d.end() } }
+
+fn way_now() -> Option<identity.By> needs { ui_android.Kit, ui_android.Views } {
+    let c = ui_android.here()
+    let known = ui_android.has_leave(MAY) && try { provide { jni.Api30.Checked } {
+        let m = c.service<android.hardware.biometrics.BiometricManager>()
+        let can = if m is .Some(b) { b.get().can_authenticate_with_authenticators(android.hardware.biometrics.BiometricManagerAuthenticators.BIOMETRIC_WEAK) == android.hardware.biometrics.BiometricManager.BIOMETRIC_SUCCESS } else { false }
+        let _ = jni.release_some(move m)
+        can
+    } } catch { jni.TooOld { .. } => false }
+    if known {
+        let all = c.package_manager()
+        let finger = all.get().has_system_feature("android.hardware.fingerprint")
+        all.release()
+        return .Some(if finger { .Finger } else { .Face })
+    }
+    let k = c.service<android.app.KeyguardManager>()
+    let safe = if k is .Some(m) { m.get().is_device_secure() } else { false }
+    let _ = jni.release_some(move k)
+    if safe { .Some(.Password) } else { .None }
+}
+
+fn Door.ask(mut d: Door, why: str) needs { ui_android.Kit, ui_android.Views } {
+    d.end()
+    // What a question before this one still said.
+    let _ = ui_android.Views.said(identity.ANSWERED)
+    if way_now() is .None { d.answer = .Not(trouble.missing("Nothing locks this phone")); ui_android.ring(identity.ANSWERED); return }
+    try { provide { jni.Api30.Checked } { d.prompt(why) } } catch { jni.TooOld { .. } => d.lock_screen(why) }
+}
+
+fn Door.prompt(mut d: Door, why: str) needs { ui_android.Kit, ui_android.Views, jni.Api30 } {
+    let c = ui_android.here()
+    let b = android.hardware.biometrics.BiometricPromptBuilder.new(c)
+    b.get().set_title(why)
+    b.get().set_allowed_authenticators(android.hardware.biometrics.BiometricManagerAuthenticators.BIOMETRIC_WEAK | android.hardware.biometrics.BiometricManagerAuthenticators.DEVICE_CREDENTIAL)
+    let p = b.get().build()
+    b.release()
+    let back = android.os.CancellationSignal.new()
+    let ear = android.hardware.biometrics.BiometricPromptAuthenticationCallback.hearing(android.hardware.biometrics.BiometricPromptAuthenticationCallbackHears { on_authentication_succeeded: ui_android.rings_for(identity.ANSWERED, "yes"), on_authentication_error: ui_android.rings_for(identity.ANSWERED, "no") })
+    let runs = c.main_executor()
+    if runs is .Some(r) { p.get().authenticate(back.get(), r.get(), ear.get()) }
+    let _ = jni.release_some(move runs)
+    ear.release()
+    p.release()
+    d.back = .Some(back.into_ref())
+}
+
+/// Before Android 11 the prompt cannot ask for the password as well; the lock screen asks for any of them.
+fn Door.lock_screen(mut d: Door, why: str) needs { ui_android.Kit, ui_android.Views } {
+    let k = ui_android.here().service<android.app.KeyguardManager>()
+    let i: Option<jni.Owned<android.content.Intent>> = if k is .Some(m) { m.get().create_confirm_device_credential_intent(why, "") } else { .None }
+    d.locked = if i is .Some(x) { ui_android.ask_for(identity.ANSWERED, x.get()) } else { false }
+    if !d.locked { d.answer = .Not(trouble.not_now("There is no window to ask in")); ui_android.ring(identity.ANSWERED) }
+    let _ = jni.release_some(move i)
+    let _ = jni.release_some(move k)
+}
+
+fn Door.end(mut d: Door) needs { ui_android.Kit, ui_android.Views } {
+    if d.back is .Some(r) {
+        if d.answer == .Waiting { let c: android.os.CancellationSignal = jni.Handle.wrap(r); c.cancel() }
+        jni.release_ref(r)
+    }
+    d.back = .None
+    if d.locked && d.answer == .Waiting { ui_android.ask_no_more(identity.ANSWERED) }
+    d.locked = false
+    d.answer = .Waiting
+}
+
+fn Door.hear(mut d: Door) needs { ui_android.Kit, ui_android.Views } {
+    for s in ui_android.Views.said(identity.ANSWERED) {
+        if s.intent is .Some(i) { jni.release_ref(i) }
+        if d.answer != .Waiting { continue }
+        // From the lock screen comes `Activity.RESULT_OK` or `RESULT_CANCELED`.
+        if d.locked { d.answer = if s.number == -1 { .Yes } else { .Not(trouble.cancelled()) } }
+        else if d.back is .Some(_) { d.answer = if s.what == "yes" { .Yes } else { answer_of(s.number) } }
+    }
+}
+
+/// `BiometricPrompt.BIOMETRIC_ERROR_…`
+fn answer_of(code: i64) -> identity.Answer {
+    match code {
+        // Another app or the lock of the screen took it away, or they did.
+        5 | 10 | 13 => .Not(trouble.cancelled())
+        3 => .Not(trouble.not_now("It took too long"))
+        7 | 9 => .Not(trouble.not_now("Too many tries: the phone has to be unlocked with its password first"))
+        14 => .Not(trouble.missing("Nothing locks this phone"))
+        _ => .Not(trouble.failed("It could not be found out ($code)"))
+    }
+}

@@ -1,0 +1,160 @@
+namespace encoding
+
+/// How a JPEG is written.
+@derive(Copy)
+pub struct JpegWay {
+    /// From 1 to 100, as others count it.
+    pub quality: u64 = 80
+    /// Whether chroma keeps all of its samples. Thin colored lines and letters stay clear, for a larger file.
+    pub sharp_color: bool = false
+}
+
+/// The bytes of a JPEG. It is progressive, with codes of its own, and lies on white. `.None` if a side is longer than 65535.
+/// `profile` is an ICC profile for the colors, or empty for sRGB.
+pub fn jpeg(p: pixels.Pixels, how: JpegWay, profile: [u8]) -> Option<Vec<u8>> {
+    if p.wide == 0 || p.high == 0 || p.wide > 65535 || p.high > 65535 || p.dots.len() != p.wide * p.high * 4 { return .None }
+    let quality = std.num.clamp(how.quality, 1, 100)
+    let steps = [steps_for(LUMA_STEPS, quality), steps_for(CHROMA_STEPS, quality)]
+    let planes = planes_of(p.dots, p.wide, p.high, !how.sharp_color)
+    for i in 0u64..3 { planes[i].round(steps[std.num.min(i, 1)]) }
+    let luma = lengths_in(planes[0..1])
+    let chroma = lengths_in(planes[1..3])
+    planes[0].choose(steps[0], luma, BIT_PRICE)
+    planes[1].choose(steps[1], chroma, BIT_PRICE)
+    planes[2].choose(steps[1], chroma, BIT_PRICE)
+    let out: Vec<u8> = []
+    put_head(mut out, p, steps, how, profile)
+    for s in best_scans(planes) { put_scan(mut out, s.0, s.1) }
+    push_16(mut out, 0xffd9)
+    .Some(out)
+}
+
+// About how many bits each symbol would take if the blocks were written one after the other.
+fn lengths_in(planes: [Component]) -> [f32; 256] {
+    let n = Notes {}
+    for c in planes { whole_blocks(c, mut n) }
+    // One more of each, for those that do not come yet.
+    for i in 0u64..256 { if i & 15 <= 10 && (i & 15 > 0 || i == 0 || i == 0xf0) { n.many[0][i] += 1 } }
+    let c = Codes.of(n.many[0])
+    let out: [f32; 256] = [16.0; 256]
+    for i in 0u64..256 { if c.size[i] > 0 { out[i] = c.size[i].to_f32() } }
+    out
+}
+
+@overflow(wrap)
+fn whole_blocks(c: Component, mut n: Notes) {
+    for b in 0..c.levels.len() / 64 {
+        let v = c.levels[b * 64..b * 64 + 64]
+        let run: u64 = 0
+        for k in 1u64..64 {
+            let size = size_at(v, k, 0)
+            if size == 0 { run += 1; continue }
+            while run > 15 { n.many[0][0xf0] += 1; run -= 16 }
+            n.many[0][(run << 4) | length_of(size).to_u64()] += 1
+            run = 0
+        }
+        if run > 0 { n.many[0][0] += 1 }
+    }
+}
+
+// Tries for each plane how its coefficients are best cut into scans, and gives the smallest.
+fn best_scans(planes: [Component]) -> Vec<(Scan, Notes)> {
+    let out: Vec<(Scan, Notes)> = []
+    out.push(with_notes(planes, Scan { plane: ALL, first: 0, last: 0, before: 0, now: 0 }))
+    for p in 0..planes.len() {
+        let best: Vec<(Scan, Notes)> = []
+        let least = std.u64.MAX
+        for way in ways_for(p) {
+            let made: Vec<(Scan, Notes)> = []
+            let size: u64 = 0
+            for s in way {
+                made.push(with_notes(planes, s))
+                size += made[made.len() - 1].1.size()
+            }
+            if size < least { least = size; best = made }
+        }
+        for s in move best { out.push(move s) }
+    }
+    out
+}
+
+fn with_notes(planes: [Component], s: Scan) -> (Scan, Notes) { (s, noted(planes, s)) }
+
+fn ways_for(plane: u64) -> Vec<Vec<Scan>> {
+    let ways: Vec<Vec<(u64, u64, u32, u32)>> = [
+        [(1, 63, 0, 0)],
+        [(1, 5, 0, 0), (6, 63, 0, 0)],
+        [(1, 9, 0, 0), (10, 63, 0, 0)],
+        [(1, 5, 0, 1), (6, 63, 0, 1), (1, 63, 1, 0)],
+        [(1, 5, 0, 2), (6, 63, 0, 2), (1, 63, 2, 1), (1, 63, 1, 0)]
+    ]
+    [[Scan { plane, first: s.0, last: s.1, before: s.2, now: s.3 } for s in way] for way in ways]
+}
+
+fn put_segment(mut out: Vec<u8>, kind: u64, data: [u8]) {
+    push_16(mut out, kind)
+    push_16(mut out, data.len() + 2)
+    out.push_bytes(data)
+}
+
+fn put_head(mut out: Vec<u8>, p: pixels.Pixels, steps: [[u16; 64]; 2], how: JpegWay, profile: [u8]) {
+    push_16(mut out, 0xffd8)
+    put_segment(mut out, 0xffe0, [74, 70, 73, 70, 0, 1, 1, 0, 0, 1, 0, 1, 0, 0])
+    // A profile goes in pieces that fit into a segment.
+    let most: u64 = 65519
+    let pieces = (profile.len() + most - 1) / most
+    if pieces < 256 {
+        for i in 0..pieces {
+            let v = std.slice.to_vec(b"ICC_PROFILE")
+            v.push(0)
+            v.push((i + 1).to_u8())
+            v.push(pieces.to_u8())
+            v.push_bytes(profile[i * most..std.num.min((i + 1) * most, profile.len())])
+            put_segment(mut out, 0xffe2, v)
+        }
+    }
+    for i in 0u64..2 {
+        let v: Vec<u8> = [i.to_u8()]
+        for q in steps[i] { v.push(q.to_u8()) }
+        put_segment(mut out, 0xffdb, v)
+    }
+    let frame: Vec<u8> = [8]
+    push_16(mut frame, p.high)
+    push_16(mut frame, p.wide)
+    let both: u8 = if how.sharp_color { 0x11 } else { 0x22 }
+    for v in [3u8, 1, both, 0, 2, 0x11, 1, 3, 0x11, 1] { frame.push(v) }
+    put_segment(mut out, 0xffc2, frame)
+}
+
+fn put_scan(mut out: Vec<u8>, s: Scan, n: Notes) {
+    let codes = [Codes.of(n.many[0]), Codes.of(n.many[1])]
+    for k in 0u64..2 {
+        if codes[k].symbols.is_empty() { continue }
+        let v: Vec<u8> = [((if s.first > 0 { 16u64 } else { 0 }) + k).to_u8()]
+        for i in 1u64..17 { v.push(codes[k].lengths[i]) }
+        v.push_bytes(codes[k].symbols)
+        put_segment(mut out, 0xffc4, v)
+    }
+    let head: Vec<u8> = if s.plane == ALL { [3, 1, 0, 2, 0x10, 3, 0x10] } else { [1, (s.plane + 1).to_u8(), 0] }
+    head.push(s.first.to_u8())
+    head.push(s.last.to_u8())
+    head.push(((s.before << 4) | s.now).to_u8())
+    put_segment(mut out, 0xffda, head)
+    let b = Bits { out: std.mem.replace(mut out, []) }
+    b.all(n.list, codes)
+    b.finish()
+    out = b.out
+}
+
+@overflow(wrap)
+fn Bits.all(mut b: Bits, list: [u32], codes: [Codes; 2]) {
+    for v in list {
+        let length = v >> 10 & 31
+        if v & BARE == 0 {
+            let c = codes[(v >> 9 & 1).to_u64()]
+            let i = (v & 255).to_u64()
+            b.put(c.code[i], c.size[i])
+        }
+        b.put(v >> 15, length)
+    }
+}

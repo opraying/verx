@@ -1,0 +1,88 @@
+/// Commands, handed to the GPU.
+namespace webgpu_bgpu
+
+fn Machine.submit(mut m: Machine, commands: [webgpu.Command]) needs { bgpu.Gpu, std.Log } {
+    let e = m.opened[0].device.create_command_encoder()
+    let at: u64 = 0
+    while at < commands.len() {
+        // A pass goes up to its end.
+        let end = at
+        if commands[at] is .BeginRenderPass(_) || commands[at] is .BeginComputePass(_) { while end < commands.len() && !(commands[end] is .EndPass) { end += 1 } }
+        match commands[at] {
+            .BeginRenderPass(desc) => m.render_pass(mut e, desc, commands[at + 1..end])
+            .BeginComputePass(label) => m.compute_pass(mut e, label, commands[at + 1..end])
+            _ => m.outside_pass(mut e, commands[at])
+        }
+        at = end + 1
+    }
+    let _ = m.opened[0].device.submit([e.finish()])
+}
+
+fn Machine.render_pass(mut m: Machine, mut e: bgpu.CommandEncoder, desc: webgpu.RenderPassDescriptor, inside: [webgpu.Command]) needs { bgpu.Gpu, std.Log } {
+    let colors: Vec<Option<bgpu.RenderPassColorAttachment>> = []
+    for c in desc.color_attachments {
+        let .Some(view_) = m.view(c.view.id) else { return }
+        let resolve: Option<bgpu.TextureView> = .None
+        if c.resolve_target is .Some(r) { let .Some(x) = m.view(r.id) else { return }; resolve = .Some(x) }
+        let load: bgpu_types.LoadOp<bgpu_types.Color> = match c.load { .Clear(with) => .Clear(color(with)), .Load => .Load }
+        colors.push(.Some(bgpu.RenderPassColorAttachment { view: view_, resolve_target: resolve, ops: bgpu_types.Operations { load, store: store_op(c.store) } }))
+    }
+    let deep: Option<bgpu.RenderPassDepthStencilAttachment> = .None
+    if desc.depth_stencil_attachment is .Some(d) {
+        let .Some(view_) = m.view(d.view.id) else { return }
+        let depth: bgpu_types.LoadOp<f32> = match d.depth_clear { .Some(v) => .Clear(v), .None => .Load }
+        let stencil: bgpu_types.LoadOp<u32> = match d.stencil_clear { .Some(v) => .Clear(v), .None => .Load }
+        deep = .Some(bgpu.RenderPassDepthStencilAttachment {
+            view: view_
+            depth_ops: .Some(bgpu_types.Operations { load: depth, store: store_op(d.depth_store) })
+            stencil_ops: if d.has_stencil { .Some(bgpu_types.Operations { load: stencil, store: store_op(d.stencil_store) }) } else { .None }
+        })
+    }
+    let p = e.begin_render_pass(label: desc.label.clone(), color_attachments: colors, depth_stencil_attachment: deep)
+    for c in inside {
+        match c {
+            .SetRenderPipeline(id) => if m.render(id) is .Some(x) { p.set_pipeline(x) }
+            .SetBindGroup { index, group, offsets } => if m.group(group) is .Some(x) { p.set_bind_group(index, x, offsets) }
+            .SetVertexBuffer { slot, buffer, offset, size } => if m.buffer(buffer) is .Some(x) { p.set_vertex_buffer(slot, x, offset, size) }
+            .SetIndexBuffer { buffer, format, offset, size } => if m.buffer(buffer) is .Some(x) { p.set_index_buffer(x, index_format(format), offset, size) }
+            .SetViewport { x, y, width, height, min_depth, max_depth } => p.set_viewport(x, y, width, height, min_depth, max_depth)
+            .SetScissorRect { x, y, width, height } => p.set_scissor_rect(x, y, width, height)
+            .SetBlendConstant(with) => p.set_blend_constant(color(with))
+            .SetStencilReference(v) => p.set_stencil_reference(v)
+            .Draw { vertex_count, instance_count, first_vertex, first_instance } => p.draw(span(first_vertex, vertex_count), span(first_instance, instance_count))
+            .DrawIndexed { index_count, instance_count, first_index, base_vertex, first_instance } => p.draw_indexed(span(first_index, index_count), base_vertex, span(first_instance, instance_count))
+            .DrawIndirect { buffer, offset } => if m.buffer(buffer) is .Some(x) { p.draw_indirect(x, offset) }
+            .DrawIndexedIndirect { buffer, offset } => if m.buffer(buffer) is .Some(x) { p.draw_indexed_indirect(x, offset) }
+            _ => {}
+        }
+    }
+    p.end(mut e)
+}
+fn span(first: u32, count: u32) -> std.Range { first.to_u64()..first.to_u64() + count.to_u64() }
+
+fn Machine.compute_pass(mut m: Machine, mut e: bgpu.CommandEncoder, label: str, inside: [webgpu.Command]) needs { bgpu.Gpu, std.Log } {
+    let p = e.begin_compute_pass(label: label.clone())
+    for c in inside {
+        match c {
+            .SetComputePipeline(id) => if m.compute(id) is .Some(x) { p.set_pipeline(x) }
+            .SetBindGroup { index, group, offsets } => if m.group(group) is .Some(x) { p.set_bind_group(index, x, offsets) }
+            .Dispatch { x, y, z } => p.dispatch_workgroups(x, y, z)
+            .DispatchIndirect { buffer, offset } => if m.buffer(buffer) is .Some(x) { p.dispatch_workgroups_indirect(x, offset) }
+            _ => {}
+        }
+    }
+    p.end(mut e)
+}
+
+fn Machine.outside_pass(mut m: Machine, mut e: bgpu.CommandEncoder, c: webgpu.Command) {
+    match c {
+        .CopyBufferToBuffer { from, from_offset, to, to_offset, size } => if m.buffer(from) is .Some(a) && m.buffer(to) is .Some(b) { e.copy_buffer_to_buffer(a, from_offset, b, to_offset, .Some(size)) }
+        .CopyBufferToTexture { from, rows: r, to, size } => if m.buffer(from) is .Some(a) && m.spot(to) is .Some(b) { e.copy_buffer_to_texture(.{ buffer: a, layout: rows(r) }, b, extent(size)) }
+        .CopyTextureToBuffer { from, to, rows: r, size } => if m.spot(from) is .Some(a) && m.buffer(to) is .Some(b) { e.copy_texture_to_buffer(a, .{ buffer: b, layout: rows(r) }, extent(size)) }
+        .CopyTextureToTexture { from, to, size } => if m.spot(from) is .Some(a) && m.spot(to) is .Some(b) { e.copy_texture_to_texture(a, b, extent(size)) }
+        .ClearBuffer { buffer, offset, size } => if m.buffer(buffer) is .Some(b) { e.clear_buffer(b, offset, size) }
+        .PushDebugGroup(label) => e.push_debug_group(label)
+        .PopDebugGroup => e.pop_debug_group()
+        _ => {}
+    }
+}

@@ -1,0 +1,233 @@
+/// What the desktop does for an app: colours from the screen, taps of the trackpad, sharing, opening something elsewhere.
+namespace computer
+
+@derive(Copy, Eq, Show)
+pub enum Picked {
+    /// The user is still looking.
+    Waiting
+    /// They left it with Escape.
+    Nothing
+    /// Red, green and blue from 0 to 1, in sRGB.
+    Colour(f64, f64, f64)
+}
+
+/// Rings when the user has picked a colour, or left it.
+pub const PICKED: str = "computer.picked"
+
+/// A loupe on the screen. Look at `picked` when `PICKED` rings, and `end` it.
+pub linear struct Loupe { priv sampler: objc.Owned<appkit.NsColorSampler>, priv reply: objc.Reply }
+
+pub fn pick_colour() -> Loupe needs { appkit.AppKit, bell.Ringing } {
+    let sampler = appkit.NsColorSampler.new()
+    let reply = objc.Reply.new()
+    let to = reply.to()
+    sampler.get().show_sampler_with_selection_handler(appkit.Blocks.of_optional { colour =>
+        to.put(0, colour)
+        to.finish()
+        bell.Bell.named(PICKED).ring()
+    })
+    Loupe { sampler, reply }
+}
+
+pub fn Loupe.picked(l: Loupe) -> Picked needs { appkit.AppKit } {
+    let there = try { l.reply.wait(std.time.millis(0))?; true } catch { objc.NoAnswer { .. } => false }
+    if !there { return .Waiting }
+    if move l.reply.take<appkit.NsColor>(0) is .Some(c) { let got = in_srgb(c.get()); c.release(); got } else { .Nothing }
+}
+
+/// A colour outside of sRGB becomes the nearest in it.
+fn in_srgb(c: appkit.NsColor) -> Picked needs { appkit.AppKit } {
+    let space = appkit.NsColorSpace.extended_srgb_color_space()
+    let same = c.color_using_color_space(space.get())
+    space.release()
+    if move same is .Some(s) {
+        let got = Picked.Colour(within(s.get().red_component()), within(s.get().green_component()), within(s.get().blue_component()))
+        s.release()
+        got
+    } else { .Nothing }
+}
+
+fn within(v: f64) -> f64 { std.f64.clamp(v, 0.0, 1.0) }
+
+pub fn Loupe.end(move l: Loupe) needs { appkit.AppKit } {
+    let Loupe { sampler, reply } = l
+    reply.end()
+    sampler.release()
+}
+
+@derive(Copy, Eq)
+pub enum Touch { Light, Strong, IntoPlace }
+
+/// Felt only with a finger on a trackpad that can do it.
+pub fn tap(t: Touch) needs { appkit.AppKit } {
+    let p = appkit.NsHapticFeedbackManager.default_performer()
+    p.get().perform_feedback_pattern(match t { .Light => .Generic, .Strong => .LevelChange, .IntoPlace => .Alignment }, .Now)
+    p.release()
+}
+
+/// The menu of the system for giving something to another app. `end` it before the next one. `ear` hears what the user does; it
+/// keeps the list of that, which begins with the bell, the title and the menu itself.
+pub linear struct Sharing { priv ear: objc.Owned<foundation.NsObject> }
+
+/// What the user did with the menu.
+@derive(Eq, Show)
+pub enum Passed {
+    /// They are still choosing, or the other app is still at it. Not every app says when it is done.
+    Waiting
+    /// They closed the menu.
+    Left
+    /// The app with this name took it.
+    Taken(str)
+    /// The app could not take it, and why. That the user left it there is `Left`.
+    Not(str)
+}
+
+/// Rings when a menu of `share` has an answer.
+pub const PASSED: str = "computer.passed"
+
+/// The one that is typed into, or else the first that can be seen: an app that is not in front has none to type into.
+fn front_window(app: appkit.NsApplication) -> Option<objc.Owned<appkit.NsWindow>> needs { appkit.AppKit } {
+    if move app.key_window() is .Some(w) { return .Some(w) }
+    if move app.main_window() is .Some(w) { return .Some(w) }
+    let all = app.ordered_windows()
+    defer all.release()
+    for i in 0..all.get().count() {
+        let o = all.get().object_at_index(i)
+        let it = appkit.NsWindow.downcast(o.get())
+        o.release()
+        if move it is .Some(w) { if w.get().is_visible() { return .Some(w) }; w.release() }
+    }
+    .None
+}
+
+/// At the pointer, or in the middle of the window when it is elsewhere. `.None` without a window.
+pub fn share(text: str) -> Option<Sharing> needs { appkit.AppKit, bell.Ringing } {
+    let items = foundation.NsMutableArray.new()
+    let t = foundation.NsString.from_str(text)
+    items.get().add_object(t.get())
+    t.release()
+    defer items.release()
+    share_items(items.get().as_ns_array(), "", PASSED)
+}
+
+/// Any objects the system can write to a pasteboard: texts, addresses, files. `title` becomes the subject of a letter. `rings` is the
+/// name of the bell for the answer.
+pub fn share_items(items: foundation.NsArray, title: str, rings: str) -> Option<Sharing> needs { appkit.AppKit, bell.Ringing } {
+    let app = appkit.NsApplication.shared_application()
+    defer app.release()
+    let window = move front_window(app.get()) ?? return .None
+    let on = window.get().content_view()
+    let at = window.get().mouse_location_outside_of_event_stream()
+    window.release()
+    let view_ = move on ?? return .None
+    defer view_.release()
+    let all = view_.get().bounds()
+    let p = view_.get().convert_point_from_view(at, .None)
+    let inside = p.x >= all.origin.x && p.y >= all.origin.y && p.x <= all.origin.x + all.size.width && p.y <= all.origin.y + all.size.height
+    let spot = if inside { p } else { objc.CgPoint { x: all.origin.x + all.size.width / 2.0, y: all.origin.y + all.size.height / 2.0 } }
+    let s = move Sharing.of_items(items, title, rings) ?? return .None
+    if move s.menu() is .Some(m) {
+        m.get().show_relative_to_rect(objc.CgRect { origin: spot, size: objc.CgSize { width: 1.0, height: 1.0 } }, view_.get(), .MinY)
+        m.release()
+    }
+    .Some(s)
+}
+
+/// The menu, not shown yet.
+fn Sharing.of_items(items: foundation.NsArray, title: str, rings: str) -> Option<Sharing> needs { appkit.AppKit, bell.Ringing } {
+    let cls = sharing_class() ?? return .None
+    let menu = appkit.NsSharingServicePicker.with_items(items)
+    let ear = objc.adopted<foundation.NsObject>(foundation.SysO.ns_object_new(objc.Objects.alloc(cls)))
+    let list = foundation.NsMutableArray.new()
+    for s in [rings.clone(), title.clone()] { let t = foundation.NsString.from_str(s); list.get().add_object(t.get()); t.release() }
+    list.get().add_object(menu.get())
+    ear.handle().set_kept(.Some(list.handle()))
+    list.release()
+    // The menu does not keep it, nor do the services.
+    menu.get().set_delegate(.Some(ear.get()))
+    menu.release()
+    .Some(Sharing { ear })
+}
+
+const HEAD: u64 = 3
+
+fn list_of(ear: objc.Ref) -> Option<foundation.NsMutableArray> needs { objc.Subclasses } { if ear.kept() is .Some(l) { .Some(l.to<foundation.NsMutableArray>()) } else { .None } }
+fn word_of(list: foundation.NsMutableArray, i: u64) -> str needs { foundation.Foundation } {
+    let o = list.as_ns_array().object_at_index(i)
+    defer o.release()
+    if move foundation.NsString.downcast(o.get()) is .Some(s) { read_out(move s) } else { "" }
+}
+fn Sharing.menu(s: Sharing) -> Option<objc.Owned<appkit.NsSharingServicePicker>> needs { appkit.AppKit } {
+    let list = list_of(s.ear.handle())?
+    let o = list.as_ns_array().object_at_index(HEAD - 1)
+    .Some(objc.adopted(o.into_ref()))
+}
+
+/// An answer is two words: what it is, and by whom or why.
+fn note(ear: objc.Ref, what: str, more: str) needs { appkit.AppKit, bell.Ringing } {
+    let .Some(list) = list_of(ear) else { return }
+    for s in [what.clone(), more.clone()] { let t = foundation.NsString.from_str(s); list.add_object(t.get()); t.release() }
+    bell.Bell.named(word_of(list, 0)).ring()
+}
+
+fn sharing_class() -> Option<objc.ObjcClass> needs { appkit.AppKit, bell.Ringing } {
+    let name = foundation.NsString.from_str("BloodSharing")
+    let there = foundation.ns_class_from_string(name.get())
+    name.release()
+    if there is .Some(cls) { return .Some(cls) }
+    let c = objc.Subclass.new("BloodSharing", foundation.SysO.ns_object_class())
+    let _ = appkit.NsSharingServicePickerDelegate.adopt(mut c)
+    let _ = appkit.NsSharingServiceDelegate.adopt(mut c)
+    appkit.NsSharingServicePickerDelegate.on_sharing_service_picker_delegate_for_sharing_service(mut c, appkit.Bodies.of_object_object_to_optional(|this, _, _| .Some(this)))
+    appkit.NsSharingServicePickerDelegate.on_sharing_service_picker_did_choose_sharing_service(mut c, appkit.Bodies.of_object_optional(|this, _, service_| if service_ is .None { note(this, "left", "") }))
+    appkit.NsSharingServiceDelegate.on_sharing_service_will_share_items(mut c, appkit.Bodies.of_object_object(|this, service_, _| {
+        let .Some(list) = list_of(this) else { return }
+        let title = foundation.NsString.from_str(word_of(list, 1))
+        if title.get().length() > 0 { service_.to<appkit.NsSharingService>().set_subject(.Some(title.get())) }
+        title.release()
+    }))
+    appkit.NsSharingServiceDelegate.on_sharing_service_did_share_items(mut c, appkit.Bodies.of_object_object(|this, service_, _| note(this, "taken", read_out(service_.to<appkit.NsSharingService>().title()))))
+    appkit.NsSharingServiceDelegate.on_sharing_service_did_fail_to_share_items(mut c, appkit.Bodies.of_object_object_object(|this, _, _, error| {
+        let e = error.to<foundation.NsError>()
+        // NSUserCancelledError
+        if e.code() == 3072 && read_out(e.domain()) == "NSCocoaErrorDomain" { note(this, "left", "") } else { note(this, "not", read_out(e.localized_description())) }
+    }))
+    try { .Some(c.finish()?.class()) } catch { objc.SubclassError { .. } => .None }
+}
+
+/// The last that was heard.
+pub fn Sharing.passed(s: Sharing) -> Passed needs { foundation.Foundation } {
+    let .Some(list) = list_of(s.ear.handle()) else { return .Waiting }
+    let n = list.as_ns_array().count()
+    if n <= HEAD { return .Waiting }
+    let more = word_of(list, n - 1)
+    match word_of(list, n - 2) { "taken" => .Taken(more), "not" => .Not(more), _ => .Left }
+}
+
+/// For who keeps it where something linear cannot be, and back.
+pub fn Sharing.into_ref(move s: Sharing) -> objc.Ref { let Sharing { ear } = s; ear.into_ref() }
+pub fn Sharing.of_ref(r: objc.Ref) -> Sharing { Sharing { ear: objc.adopted(r) } }
+
+pub fn Sharing.end(move s: Sharing) needs { appkit.AppKit } {
+    if move s.menu() is .Some(m) {
+        // It would say that the user left it.
+        m.get().set_delegate(.None)
+        m.get().close()
+        m.release()
+    }
+    let Sharing { ear } = s
+    ear.release()
+}
+
+/// Give an address to the app it belongs to: a page to the browser, a letter to the mail. False if there is none.
+pub fn open_address(address: str) -> bool needs { appkit.AppKit } {
+    let text = foundation.NsString.from_str(address)
+    let made = foundation.NsUrl.url_with_string(text.get())
+    text.release()
+    let url = move made ?? return false
+    let desk = appkit.NsWorkspace.shared_workspace()
+    let ok = desk.get().open_url(url.get())
+    desk.release()
+    url.release()
+    ok
+}

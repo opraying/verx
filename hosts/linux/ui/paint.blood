@@ -1,0 +1,288 @@
+/// What a box shows by itself, in the order of CSS: shadows, background, shadows inside, border; and over its content the
+/// outline. All of it is GSK's own drawing, so it is done on the graphics card where there is one.
+namespace ui_gtk
+
+fn rgba(c: u32) -> gdk.RGBA {
+    let v = fabric.ColorRGBA.from_u32(c)
+    gdk.RGBA { red: v.r.to_f32(), green: v.g.to_f32(), blue: v.b.to_f32(), alpha: v.a.to_f32() }
+}
+
+fn is_seen(c: u32) -> bool { (c & 255u32) != 0u32 }
+
+@derive(Copy)
+struct Area { x: f64, y: f64, width: f64, height: f64 }
+
+fn Area.rect(a: Area) -> graphene.Rect { rect(a.x, a.y, a.width, a.height) }
+/// All four edges further out.
+fn Area.grown(a: Area, by: f64) -> Area { Area { x: a.x - by, y: a.y - by, width: (a.width + by * 2.0).max(0.0), height: (a.height + by * 2.0).max(0.0) } }
+fn Area.within(a: Area, e: taffy.Edges) -> Area { Area { x: a.x + e.left, y: a.y + e.top, width: (a.width - e.left - e.right).max(0.0), height: (a.height - e.top - e.bottom).max(0.0) } }
+
+/// How far each corner is rounded.
+@derive(Copy)
+struct Corners { tl: f64, tr: f64, br: f64, bl: f64 }
+
+/// As large as they may be: together they are no longer than a side.
+fn Corners.of(s: fabric.NodeVisuals, width: f64, height: f64) -> Corners {
+    let c = match s.corners {
+        .Some(c) => Corners { tl: c.top_left, tr: c.top_right, br: c.bottom_right, bl: c.bottom_left }
+        .None => Corners { tl: s.corner_radius, tr: s.corner_radius, br: s.corner_radius, bl: s.corner_radius }
+    }
+    let k: f64 = 1.0
+    for (sum, side) in [(c.tl + c.tr, width), (c.bl + c.br, width), (c.tl + c.bl, height), (c.tr + c.br, height)] { if sum > side { k = k.min(side / sum) } }
+    Corners { tl: c.tl * k, tr: c.tr * k, br: c.br * k, bl: c.bl * k }
+}
+
+fn Corners.scaled(c: Corners, by: f64) -> Corners { Corners { tl: c.tl * by, tr: c.tr * by, br: c.br * by, bl: c.bl * by } }
+fn Corners.is_sharp(c: Corners) -> bool { c.tl <= 0.0 && c.tr <= 0.0 && c.br <= 0.0 && c.bl <= 0.0 }
+
+/// Those of an edge further out. A sharp one stays sharp.
+fn Corners.grown(c: Corners, by: f64) -> Corners { Corners { tl: further(c.tl, by), tr: further(c.tr, by), br: further(c.br, by), bl: further(c.bl, by) } }
+
+fn further(radius: f64, by: f64) -> f64 { if radius <= 0.0 { 0.0 } else { (radius + by).max(0.0) } }
+
+/// Those inside a border.
+fn Corners.within(c: Corners, e: taffy.Edges) -> Corners {
+    Corners { tl: (c.tl - e.left.max(e.top)).max(0.0), tr: (c.tr - e.right.max(e.top)).max(0.0), br: (c.br - e.right.max(e.bottom)).max(0.0), bl: (c.bl - e.left.max(e.bottom)).max(0.0) }
+}
+
+fn rounded(a: Area, c: Corners) -> gsk.RoundedRect needs { Kit } {
+    gsk.RoundedRect.init(a.rect(), square(c.tl), square(c.tr), square(c.br), square(c.bl))
+}
+
+fn square(side: f64) -> graphene.Size { graphene.Size { width: side.to_f32(), height: side.to_f32() } }
+
+/// The widths of the border.
+fn border_of(s: fabric.NodeVisuals) -> taffy.Edges {
+    if s.trim is .Some(t) { return t.edges() }
+    match s.border_sides {
+        .Some(b) => taffy.Edges { top: b.top_width, right: b.right_width, bottom: b.bottom_width, left: b.left_width }
+        .None => taffy.Edges { top: s.border_width, right: s.border_width, bottom: s.border_width, left: s.border_width }
+    }
+}
+
+/// GTK 4.14, on the graphics card, forgets to multiply the color of a blurred shadow with its alpha. Black does not show it, but blue
+/// becomes cyan. Mended in 4.16.
+fn forgets_alpha(root: gtk.Widget) -> bool needs { Kit } {
+    if gtk.minor_version() != 14u32 { return false }
+    let .Some(native) = kept_some(root.native()) else { return false }
+    let .Some(by) = kept_some(native.renderer()) else { return false }
+    let own = kept_some(gsk.CairoRenderer.downcast(by))
+    let old = kept_some(gsk.GLRenderer.downcast(by))
+    own is .None && old is .None
+}
+
+fn shade(one: fabric.Shadow, forgets: bool) -> gdk.RGBA {
+    let c = rgba(one.color)
+    if forgets && one.blur > 0.0 { gdk.RGBA { red: c.red * c.alpha, green: c.green * c.alpha, blue: c.blue * c.alpha, alpha: c.alpha } } else { c }
+}
+
+/// Everything behind the content. `tile` is the piece of a background that repeats, if there is one; `forgets` is `forgets_alpha`.
+fn paint_box(on: gtk.Snapshot, s: fabric.NodeVisuals, box: Area, tile: Option<view gdk.Texture>, forgets: bool) needs { Kit } {
+    let corners = Corners.of(s, box.width, box.height)
+    let outline = rounded(box, corners)
+    for i in 0..s.shadows.len() {
+        // The first in CSS is on top.
+        let one = s.shadows[s.shadows.len() - 1 - i]
+        if !one.inset && is_seen(one.color) { on.append_outset_shadow(outline, shade(one, forgets), one.dx.to_f32(), one.dy.to_f32(), one.spread.to_f32(), one.blur.max(0.0).to_f32()) }
+    }
+    let filled = is_seen(s.background) || s.gradient is .Some(_) || s.paint is .Some(_)
+    if filled {
+        if !corners.is_sharp() { on.push_rounded_clip(outline) }
+        if is_seen(s.background) { on.append_color(rgba(s.background), box.rect()) }
+        if s.gradient is .Some(g) { fade(on, g, box) }
+        if s.paint is .Some(p) { wash(on, p, box, tile) }
+        if !corners.is_sharp() { on.pop() }
+    }
+    let edges = border_of(s)
+    for i in 0..s.shadows.len() {
+        let one = s.shadows[s.shadows.len() - 1 - i]
+        if one.inset && is_seen(one.color) { on.append_inset_shadow(rounded(box.within(edges), corners.within(edges)), shade(one, forgets), one.dx.to_f32(), one.dy.to_f32(), one.spread.to_f32(), one.blur.max(0.0).to_f32()) }
+    }
+    edge(on, s, box, corners)
+}
+
+/// GSK wants two stops or more, each no earlier than the one before.
+fn color_stops(stops: [(u32, f64)]) -> Vec<gsk.ColorStop> {
+    let out: Vec<gsk.ColorStop> = []
+    let last: f64 = 0.0
+    for (color, place) in fabric.css_gradient_stops(stops) {
+        last = last.max(place).min(1.0)
+        out.push(gsk.ColorStop { offset: last.to_f32(), color: rgba(color) })
+    }
+    if out.len() == 1 { out.push(out[0]) }
+    out
+}
+
+fn fade(on: gtk.Snapshot, g: fabric.Gradient, box: Area) needs { Kit } {
+    let stops = color_stops([(p.color, p.position) for p in g.stops])
+    if stops.is_empty() || box.width <= 0.0 || box.height <= 0.0 { return }
+    match g.shape {
+        .Linear { degrees } => along(on, degrees, stops, box)
+        .Corner { right, down } => along(on, fabric.corner_degrees(right, down, box.width, box.height), stops, box)
+        .Radial { circle, size, x, y } => {
+            let (cx, cy) = (x.at(box.width, box.height), y.at(box.width, box.height))
+            let (rx, ry) = fabric.gradient_radii(circle, size, cx, cy, box.width, box.height)
+            around(on, cx, cy, rx, ry, stops, box)
+        }
+        .Conic { degrees, x, y } => on.append_conic_gradient(box.rect(), point(box.x + x.at(box.width, box.height), box.y + y.at(box.width, box.height)), degrees.to_f32(), stops)
+    }
+}
+
+fn along(on: gtk.Snapshot, degrees: f64, stops: [gsk.ColorStop], box: Area) needs { Kit } {
+    let (from, to) = fabric.gradient_line(degrees, box.width, box.height)
+    on.append_linear_gradient(box.rect(), point(box.x + from.0, box.y + from.1), point(box.x + to.0, box.y + to.1), stops)
+}
+
+fn around(on: gtk.Snapshot, x: f64, y: f64, rx: f64, ry: f64, stops: [gsk.ColorStop], box: Area) needs { Kit } {
+    if rx <= 0.0 || ry <= 0.0 { on.append_color(stops[stops.len() - 1].color, box.rect()); return }
+    on.append_radial_gradient(box.rect(), point(box.x + x, box.y + y), rx.to_f32(), ry.to_f32(), 0.0, 1.0, stops)
+}
+
+/// Several images, the first on top, or one that repeats.
+fn wash(on: gtk.Snapshot, p: fabric.BackgroundPaint, box: Area, tile: Option<view gdk.Texture>) needs { Kit } {
+    if p.tile_size() is .Some((width, height)) {
+        let .Some(piece) = tile else { return }
+        on.push_repeat(box.rect(), .Some(rect(box.x, box.y, width, height)))
+        on.append_texture(piece, rect(box.x, box.y, width, height))
+        on.pop()
+        return
+    }
+    if box.width <= 0.0 || box.height <= 0.0 { return }
+    for i in 0..p.layers.len() {
+        let l = p.layers[p.layers.len() - 1 - i]
+        let stops = color_stops(l.full_stops(box.width, box.height))
+        if stops.is_empty() { continue }
+        match l.degrees_in(box.width, box.height) {
+            .Some(degrees) => along(on, degrees, stops, box)
+            .None => { let (x, y, rx, ry) = l.radial_geometry(box.width, box.height); around(on, x, y, rx, ry, stops, box) }
+        }
+    }
+}
+
+fn edge(on: gtk.Snapshot, s: fabric.NodeVisuals, box: Area, corners: Corners) needs { Kit } {
+    let .Some(b) = s.border_sides else {
+        if s.border_width > 0.0 && is_seen(s.border_color) {
+            let (w, c) = (s.border_width.to_f32(), rgba(s.border_color))
+            on.append_border(rounded(box, corners), [w, w, w, w], [c, c, c, c])
+        }
+        return
+    }
+    let widths = [b.top_width, b.right_width, b.bottom_width, b.left_width]
+    let colors = [b.top_color, b.right_color, b.bottom_color, b.left_color]
+    match b.style {
+        .None | .Hidden => {}
+        .Dashed | .Dotted => dashes(on, box, corners, widths, colors, b.style)
+        .Double => {
+            let e = border_of(s)
+            let (outer, inner) = (taffy.Edges { top: stripe_of(e.top), right: stripe_of(e.right), bottom: stripe_of(e.bottom), left: stripe_of(e.left) }, taffy.Edges { top: e.top - stripe_of(e.top), right: e.right - stripe_of(e.right), bottom: e.bottom - stripe_of(e.bottom), left: e.left - stripe_of(e.left) })
+            lines(on, rounded(box, corners), [outer.top, outer.right, outer.bottom, outer.left], colors)
+            lines(on, rounded(box.within(inner), corners.within(inner)), [outer.top, outer.right, outer.bottom, outer.left], colors)
+        }
+        .Solid => lines(on, rounded(box, corners), widths, colors)
+    }
+}
+
+fn lines(on: gtk.Snapshot, outline: gsk.RoundedRect, widths: [f64], colors: [u32]) needs { Kit } {
+    on.append_border(outline, [widths[0].to_f32(), widths[1].to_f32(), widths[2].to_f32(), widths[3].to_f32()], [rgba(colors[0]), rgba(colors[1]), rgba(colors[2]), rgba(colors[3])])
+}
+
+/// Each of the two lines of a double one: a third in whole points, as Chromium has it, and half where there are less than three.
+fn stripe_of(width: f64) -> f64 { if width < 3.0 { width / 2.0 } else { std.f64.round(width / 3.0) } }
+
+/// One stroke in the width of the widest side where all have a line, else one along each. Dashes are as long as Chromium's.
+fn dashes(on: gtk.Snapshot, box: Area, corners: Corners, widths: [f64], colors: [u32], style: tailwind.BorderLineStyle) needs { Kit } {
+    let (width, color): (f64, u32) = (0.0, 0u32)
+    let all = true
+    for i in 0..4 {
+        if widths[i] <= 0.0 { all = false }
+        if widths[i] > width && is_seen(colors[i]) { width = widths[i]; color = colors[i] }
+    }
+    if width <= 0.0 { return }
+    let made = on.append_cairo(box.rect())
+    let c = made.get()
+    let half = width / 2.0
+    if all { trace_box(c, box.grown(-half), corners.grown(-half)) } else {
+        let (w, h) = (box.width, box.height)
+        for i in 0..4 {
+            if widths[i] <= 0.0 { continue }
+            let (x0, y0, x1, y1): (f64, f64, f64, f64) = if i == 0 { (0.0, half, w, half) } else if i == 1 { (w - half, 0.0, w - half, h) } else if i == 2 { (0.0, h - half, w, h - half) } else { (half, 0.0, half, h) }
+            c.move_to(box.x + x0, box.y + y0)
+            c.line_to(box.x + x1, box.y + y1)
+        }
+    }
+    dash_along(c, width, color, style)
+    made.release()
+}
+
+fn dash_along(c: cairo.Context, width: f64, color: u32, style: tailwind.BorderLineStyle) needs { Kit } {
+    match style {
+        .Dotted => c.set_dash([width, width], 0.0)
+        .Dashed => c.set_dash(if width >= 3.0 { [width * 2.0, width] } else { [width * 3.0, width * 2.0] }, 0.0)
+        _ => {}
+    }
+    c.set_line_width(width)
+    ink(c, color)
+    c.stroke()
+}
+
+fn ink(c: cairo.Context, color: u32) needs { Kit } {
+    let v = fabric.ColorRGBA.from_u32(color)
+    c.set_source_rgba(v.r, v.g, v.b, v.a)
+}
+
+fn trace_box(c: cairo.Context, a: Area, r: Corners) needs { Kit } {
+    let quarter = std.f64.PI / 2.0
+    c.new_sub_path()
+    c.arc(a.x + a.width - r.tr, a.y + r.tr, r.tr, -quarter, 0.0)
+    c.arc(a.x + a.width - r.br, a.y + a.height - r.br, r.br, 0.0, quarter)
+    c.arc(a.x + r.bl, a.y + a.height - r.bl, r.bl, quarter, quarter * 2.0)
+    c.arc(a.x + r.tl, a.y + r.tl, r.tl, quarter * 2.0, quarter * 3.0)
+    c.close_path()
+}
+
+/// `outline-…`: outside of the box, and over what is in it.
+fn paint_outline(on: gtk.Snapshot, s: fabric.NodeVisuals, box: Area) needs { Kit } {
+    let .Some(o) = s.outline else { return }
+    if o.width <= 0.0 || !is_seen(o.color) { return }
+    let out = o.offset + o.width
+    let corners = Corners.of(s, box.width, box.height)
+    let (w, c) = (o.width.to_f32(), rgba(o.color))
+    match o.style {
+        .None | .Hidden => {}
+        .Dashed | .Dotted => {
+            let made = on.append_cairo(box.grown(out).rect())
+            trace_box(made.get(), box.grown(out - o.width / 2.0), corners.grown(out - o.width / 2.0))
+            dash_along(made.get(), o.width, o.color, o.style)
+            made.release()
+        }
+        .Double => {
+            let line = stripe_of(o.width).to_f32()
+            on.append_border(rounded(box.grown(out), corners.grown(out)), [line, line, line, line], [c, c, c, c])
+            let inner = o.offset + stripe_of(o.width)
+            on.append_border(rounded(box.grown(inner), corners.grown(inner)), [line, line, line, line], [c, c, c, c])
+        }
+        .Solid => on.append_border(rounded(box.grown(out), corners.grown(out)), [w, w, w, w], [c, c, c, c])
+    }
+}
+
+/// Begin the filters, the last one first: it gets what the others leave. How many there are to end.
+fn push_filters(on: gtk.Snapshot, ops: [tailwind.FilterOp]) -> u64 needs { Kit } {
+    let count: u64 = 0
+    for i in 0..ops.len() {
+        match ops[ops.len() - 1 - i] {
+            // Both are standard deviations, and GSK wants twice that.
+            .Blur(n) => on.push_blur(n * 2.0)
+            .DropShadow(d) => on.push_shadow([gsk.Shadow { color: rgba(d.color), dx: d.dx.to_f32(), dy: d.dy.to_f32(), radius: (d.blur * 2.0).to_f32() }])
+            .Opacity(n) => on.push_opacity(n)
+            op => {
+                let .Some((effect, amount)) = op.effect() else { continue }
+                let .Some(t) = effect.tint(amount) else { continue }
+                // GSK multiplies from the left: a row here is what one color gives to all.
+                let m: Vec<f32> = [t.m[(i % 4) * 5 + i / 4].to_f32() for i in 0u64..16]
+                on.push_color_matrix(graphene.Matrix.init_from_float(m), graphene.Vec4.init(t.m[4].to_f32(), t.m[9].to_f32(), t.m[14].to_f32(), t.m[19].to_f32()))
+            }
+        }
+        count += 1
+    }
+    count
+}

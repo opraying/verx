@@ -1,0 +1,270 @@
+/// The way of a run: its steps on a line from the top down, with how long each took, and where it is now.
+namespace ui_agent
+
+/// A step of a run, or of a plan for one.
+@derive(bind.Pack)
+pub struct TrailStep {
+    /// `detail` is what it will do, is doing or did, or why it failed.
+    pub act: Act
+    /// The smaller steps in it.
+    pub parts: Vec<Act> = []
+    /// How much of it is done, from 0 to 1. Below 0 its parts say so, and without parts nobody knows.
+    pub done: f64 = -1.0
+    /// The app has more to show under it, such as its tool calls: `trail_with` asks for that while the step is open.
+    pub more: bool = false
+    /// How long it will probably take, in milliseconds; 0 where nobody knows. Only a plan shows it.
+    pub about: u64 = 0
+    /// Taken out of a plan: 0 for one that is in it, and else the higher the later. `plan_after` counts, and Undo brings back the last.
+    pub gone: u64 = 0
+}
+
+/// What a trail is like.
+pub struct Trail {
+    /// Read aloud for all of it.
+    pub label: str = "Steps"
+    /// The ids of the steps that are open, or closed, from the start. The others are open while they run, ask or have failed.
+    pub opened: Vec<str> = []
+    pub closed: Vec<str> = []
+    /// Only for reading: nothing is allowed, denied or tried again.
+    pub read_only: bool = false
+    /// It says aloud which step it is at. Not for a run that is long over.
+    pub speaks: bool = true
+}
+
+/// What the user wants: to go on again from the step of that id; one that asks may go on, or not.
+pub enum TrailDid { Retry(str), Allow(str), Deny(str) }
+
+/// The steps after what the user wanted. Tried again, that step and all after it wait as if they had never run. Allowed one runs,
+/// denied it is stopped.
+pub fn trail_after(steps: [TrailStep], did: TrailDid) -> Vec<TrailStep> {
+    let out: Vec<TrailStep> = [s.clone() for s in steps]
+    match did {
+        .Retry(id) => {
+            let from = false
+            for s in mut out {
+                if s.act.id == id { from = true }
+                if !from { continue }
+                s.act.state = .Waiting
+                s.act.ms = 0
+                s.act.detail = ""
+                s.done = -1.0
+                for p in mut s.parts { p.state = .Waiting; p.ms = 0; p.detail = "" }
+            }
+        }
+        .Allow(id) => { for s in mut out { if s.act.id == id { s.act.state = .Running } } }
+        .Deny(id) => { for s in mut out { if s.act.id == id { s.act.state = .Stopped; s.act.detail = "Not allowed" } } }
+    }
+    out
+}
+
+/// How long all of them took together.
+pub fn trail_ms(steps: [TrailStep]) -> u64 {
+    let ms: u64 = 0
+    for s in steps { if s.gone == 0 { ms += s.act.ms } }
+    ms
+}
+
+/// How many of them are done.
+pub fn trail_done(steps: [TrailStep]) -> u64 {
+    let n: u64 = 0
+    for s in steps { if s.gone == 0 && s.act.state == .Done { n += 1 } }
+    n
+}
+
+/// How much of a step is there, from 0 to 1; below 0 where nobody knows.
+fn TrailStep.part(s: TrailStep) -> f64 {
+    if s.done >= 0.0 { return s.done.min(1.0) }
+    if s.parts.is_empty() { return -1.0 }
+    let over: u64 = 0
+    for p in s.parts { if p.state.is_over() { over += 1 } }
+    over.to_f64() / s.parts.len().to_f64()
+}
+
+fn trail_percent(part: f64) -> str { "${std.f64.round(part * 100.0).to_i64()} %" }
+
+/// What a screen reader calls a step. The time is in it once it stands still.
+fn trail_says(u: ui.Ui, s: TrailStep, i: u64, n: u64) -> str {
+    let out = u.say_with("Step {0} of {1}: {2}, {3}", ["${i + 1}", "$n", "${s.act.title}", "${s.act.state.says(u)}"])
+    if s.act.state.is_over() && s.act.ms > 0 { "$out, ${took(u, s.act.ms)}" } else { out }
+}
+
+/// Where the run is, said aloud whenever that is another step, and what it wants or why it stopped.
+fn trail_tells(u: ui.Ui, steps: [TrailStep]) -> str {
+    let n = steps.len
+    for i in 0..n {
+        let a = steps[i].act
+        match a.state {
+            .Asking => return u.say_with("{0} needs approval", ["${a.title}"])
+            .Failed => return if a.detail.is_empty() { u.say_with("{0} failed", ["${a.title}"]) } else { u.say_with("{0} failed: {1}", [a.title.clone(), u.say(a.detail)]) }
+            .Running => return u.say_with("Step {0} of {1}: {2}", ["${i + 1}", "$n", "${a.title}"])
+            _ => {}
+        }
+    }
+    if n > 0 && trail_done(steps) == n { if n == 1 { u.say("1 step done") } else { u.say_with("All {0} steps done", ["$n"]) } } else { "" }
+}
+
+/// Which steps the user opened and closed, and which gets the focus because the button that had it is gone.
+@derive(bind.Pack)
+struct TrailSeen { opened: Vec<str> = [], closed: Vec<str> = [], hand: str = "" }
+
+/// What the user did counts; else a step is open while something is to be seen in it.
+fn TrailSeen.shows(t: TrailSeen, s: TrailStep) -> bool {
+    if t.opened.contains(s.act.id) { return true }
+    if t.closed.contains(s.act.id) { return false }
+    s.act.state == .Running || s.act.state == .Asking || s.act.state == .Failed
+}
+
+fn TrailSeen.turn(mut t: TrailSeen, id: str, open: bool) {
+    t.opened.retain({ x => x != id })
+    t.closed.retain({ x => x != id })
+    if open { t.opened.push(id.clone()) } else { t.closed.push(id.clone()) }
+}
+
+/// The steps of a run on a line. One that is done says how long it took; the one that runs shows its smaller steps and how far it
+/// is; one that asks holds the line up until it is allowed; and from one that failed the run can go on again. A step with
+/// something in it opens and closes with a press. All of it is one stop for Tab, and the arrows up and down, Home and End
+/// lead through it. It remembers what is open; the steps are the app's, and `trail_after` makes of them what the user wanted.
+///
+/// ```blood
+/// if ui_agent.trail(mut u, s.steps, ui_agent.Trail {}) is .Some(did) { s.steps = ui_agent.trail_after(s.steps, did) }
+/// ```
+pub fn trail(mut u: ui.Ui, steps: [TrailStep], t: Trail) -> Option<TrailDid> { trail_with(mut u, steps, t) { _u, _id => () } }
+
+/// The same; `under` declares what else belongs under the step of an id that has `more`, such as its tool calls.
+pub fn trail_with(mut u: ui.Ui, steps: [TrailStep], t: Trail, under: |mut ui.Ui, str| -> ()) -> Option<TrailDid> {
+    let got: Option<TrailDid> = .None
+    let all: Vec<TrailStep> = [s.clone() for s in steps if s.gone == 0]
+    let n = all.len()
+    if n == 0 {
+        let _ = ui_kit.empty_state(mut u, ui_kit.Empty { title: u.say("No steps yet"), detail: u.say("They are here as soon as the agent begins"), icon: "list-checks" })
+        return .None
+    }
+    u.with_state(TrailSeen { opened: t.opened.clone(), closed: t.closed.clone() }) { mut u, mut seen =>
+        u.col("@timeline.root flex-col") { mut u =>
+            u.role("list")
+            u.label(u.say(t.label))
+            u.walks("y")
+            u.announces(if t.speaks { trail_tells(u, all) } else { "" })
+            for i in 0..n {
+                let s = all[i].clone()
+                u.item(s.act.id) { mut u => if trail_row(mut u, s, t, (i, n), mut seen, under) is .Some(did) { got = .Some(did) } }
+            }
+        }
+    }
+    got
+}
+
+/// One step: its sign on the line, and beside it its name and what belongs to it.
+fn trail_row(mut u: ui.Ui, s: TrailStep, t: Trail, place: (u64, u64), mut seen: TrailSeen, under: |mut ui.Ui, str| -> ()) -> Option<TrailDid> {
+    let got: Option<TrailDid> = .None
+    let (i, n) = place
+    let last = i + 1 == n
+    let folds = s.more || !s.parts.is_empty()
+    let open = folds && seen.shows(s)
+    u.row("@timeline.item") { mut u =>
+        u.role("listitem")
+        u.label(trail_says(u, s, i, n))
+        u.col("w-6 shrink-0 items-center gap-1") { mut u =>
+            u.row("w-6 h-6 shrink-0 items-center justify-center") { mut u => state_sign(mut u, s.act.state) }
+            if !last { u.col("@timeline.line w-[2px] flex-1 min-h-[12px]") { _u => () } }
+        }
+        u.col("flex-1 min-w-0 gap-1 ${if last { "" } else { "pb-4" }}") { mut u =>
+            trail_head(mut u, s, (i, n), folds, open, mut seen)
+            u.col("w-full min-w-0 gap-2 px-1.5") { mut u =>
+                if trail_state(mut u, s, t, mut seen) is .Some(did) { got = .Some(did) }
+                if open && !s.parts.is_empty() { u.item("parts") { mut u => trail_parts(mut u, s) } }
+            }
+            // Lines that can be pressed reach as far as the name does.
+            if open && s.more { u.item("more") { mut u => u.col("w-full min-w-0") { mut u => under(mut u, s.act.id) } } }
+        }
+    }
+    got
+}
+
+/// The name of a step and how long it took. With something in it, it is a button that shows that.
+fn trail_head(mut u: ui.Ui, s: TrailStep, place: (u64, u64), folds: bool, open: bool, mut seen: TrailSeen) {
+    let line = "w-full min-w-0 min-h-6 px-1.5 flex-row items-start gap-3"
+    if !folds {
+        u.item("name") { mut u => u.row(line) { mut u => trail_name(mut u, s, false, false) } }
+        return
+    }
+    u.item("fold") { mut u =>
+        let hit = u.pressable("$line rounded-(--radius-control) hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring transition-[colors/hover]") { mut u => trail_name(mut u, s, true, open) }
+        u.label(trail_says(u, s, place.0, place.1))
+        u.expanded(open)
+        let here = seen.hand == s.act.id
+        u.autofocus_by_keys(here)
+        if here && u.focus_change() is .Some(true) { seen.hand = "" }
+        if hit { seen.turn(s.act.id, !open) }
+    }
+}
+
+fn trail_name(mut u: ui.Ui, s: TrailStep, folds: bool, open: bool) {
+    let still = s.act.state == .Waiting || s.act.state == .Stopped
+    u.paragraph(s.act.title, "flex-1 min-w-0 pt-0.5 text-start @timeline.title ${if still { "text-muted-foreground" } else { "" }}")
+    // As wide for a short time as for a long one, and there before it begins: the names keep their width.
+    u.text(if s.act.state == .Waiting { "" } else { took(u, s.act.ms) }, "min-w-[52px] shrink-0 pt-0.5 text-end @timeline.when")
+    u.row("w-3 h-6 shrink-0 items-center justify-center") { mut u => if folds { tool_turn(mut u, open) } }
+}
+
+/// What a step says of itself under its name, how far it is, and what it wants of the user.
+fn trail_state(mut u: ui.Ui, s: TrailStep, t: Trail, mut seen: TrailSeen) -> Option<TrailDid> {
+    let got: Option<TrailDid> = .None
+    let id = s.act.id.clone()
+    let failed = s.act.state == .Failed
+    if !s.act.detail.is_empty() { u.item("detail") { mut u => u.paragraph(u.say(s.act.detail), if failed { "w-full text-start select-text @label.regular.danger.xs" } else { "w-full text-start @timeline.detail" }) } }
+    if s.act.state == .Running {
+        u.item("far") { mut u =>
+            let part = s.part()
+            u.col("w-full min-w-0 py-0.5") { mut u =>
+                if part < 0.0 { ui_kit.progress_busy(mut u, "${s.act.title}, running") } else {
+                    ui_kit.progress(mut u, part)
+                    u.role("progressbar")
+                    u.label("${s.act.title}, ${trail_percent(part)}")
+                }
+            }
+        }
+    }
+    if t.read_only { return got }
+    if s.act.state == .Asking {
+        u.item("asks") { mut u =>
+            u.row("w-full min-w-0 flex-wrap items-center gap-2 py-0.5") { mut u =>
+                let yes = ui_kit.button(mut u, ui_kit.Button { label: u.say("Allow"), size: .Sm })
+                u.label(u.say_with("Allow {0}", ["${s.act.title}"]))
+                let no = ui_kit.button(mut u, ui_kit.Button { label: u.say("Deny"), kind: .Outline, size: .Sm })
+                u.label(u.say_with("Deny {0}", ["${s.act.title}"]))
+                if yes { got = .Some(.Allow(id.clone())) } else if no { got = .Some(.Deny(id.clone())) }
+                if yes || no { seen.hand = id.clone() }
+            }
+        }
+    }
+    if failed {
+        u.item("again") { mut u =>
+            u.row("w-full min-w-0 items-center py-0.5") { mut u =>
+                let again = ui_kit.button(mut u, ui_kit.Button { label: u.say("Retry from here"), kind: .Outline, size: .Sm, leading: "refresh-cw" })
+                u.label(u.say_with("Retry from {0}", ["${s.act.title}"]))
+                if again { got = .Some(.Retry(id.clone())); seen.hand = id.clone() }
+            }
+        }
+    }
+    got
+}
+
+/// The smaller steps of a step, closer together.
+fn trail_parts(mut u: ui.Ui, s: TrailStep) {
+    u.col("w-full min-w-0 gap-1") { mut u =>
+        u.role("list")
+        u.label(u.say_with("Parts of {0}", ["${s.act.title}"]))
+        for p in s.parts {
+            u.item(p.id) { mut u =>
+                u.row("w-full min-w-0 items-start gap-2") { mut u =>
+                    u.role("listitem")
+                    u.label("${p.title}, ${p.state.says(u)}")
+                    u.row("h-4 shrink-0 items-center") { mut u => state_sign(mut u, p.state, 12.0) }
+                    u.paragraph(p.title, if p.state == .Waiting { "flex-1 min-w-0 text-start @label.regular.muted.xs" } else { "flex-1 min-w-0 text-start @label.regular.label.xs" })
+                    if p.state != .Waiting { u.text(took(u, p.ms), "min-w-[52px] shrink-0 text-end tabular-nums @label.regular.muted.xs") }
+                }
+            }
+        }
+    }
+}

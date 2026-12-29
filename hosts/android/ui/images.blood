@@ -1,0 +1,310 @@
+/// Pictures, and the pieces of backgrounds that repeat.
+namespace ui_android
+
+/// A picture the threads read: which one the node shows, and whether the app was told.
+@derive(Copy)
+struct Photo { ours: bool = false, told: bool = false, shown: Option<jni.Ref> = .None }
+
+/// Java's bytes go from -128 to 127.
+fn java_bytes(bytes: [u8]) -> Vec<i8> { [(b.to_i32() - (if b > 127 { 256 } else { 0 })).to_i8() for b in bytes] }
+
+/// The first bytes of it, which say what it is.
+fn head_of(source: ui_core.ImageSource) -> Vec<u8> needs { Kit } {
+    match source {
+        .RawBytes(bytes) => bytes[0..std.num.min(bytes.len(), 21)].to_vec()
+        .FilePath(path) => {
+            let found: Vec<u8> = []
+            if path.is_empty() { return found }
+            try {
+                let file = android.java.io.FileInputStream.new(path)?
+                defer file.release()
+                while found.len() < 21 {
+                    let b = file.get().as_input_stream().read()?
+                    if b < 0 { break }
+                    found.push(b.to_u8())
+                }
+                file.get().as_input_stream().close()?
+            } catch { jni.Thrown { .. } => {} }
+            found
+        }
+        .Symbol(_) => []
+    }
+}
+
+/// Whether there may be more than one picture in it: a GIF, or a WebP whose head says so.
+fn may_move(head: [u8]) -> bool {
+    if head.len >= 4 && head[0..4] == [0x47u8, 0x49, 0x46, 0x38] { return true }
+    head.len >= 21 && head[0..4] == [0x52u8, 0x49, 0x46, 0x46] && head[12..16] == [0x56u8, 0x50, 0x38, 0x58] && (head[20] / 2u8) % 2u8 == 1u8
+}
+
+test "a GIF and a WebP of several pictures may move, and nothing else" {
+    let webp: Vec<u8> = [0x52, 0x49, 0x46, 0x46, 0, 0, 0, 0, 0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x58, 10, 0, 0, 0, 0x02]
+    assert may_move([0x47, 0x49, 0x46, 0x38]) && may_move(webp)
+    webp[20] = 0x10
+    assert !may_move(webp) && !may_move(webp[0..12]) && !may_move([]) && !may_move([0xFF, 0xD8, 0xFF, 0xE0])
+}
+
+/// It, if it moves.
+fn load_reel(source: ui_core.ImageSource) -> Option<jni.Ref> needs { Kit } {
+    try {
+        let from = match source {
+            .FilePath(path) => { let file = android.java.io.File.new(path); let s = android.graphics.ImageDecoder.create_source_with_file(file.get()); file.release(); s }
+            .RawBytes(bytes) => { let room = android.java.nio.ByteBuffer.wrap(java_bytes(bytes)); let s = android.graphics.ImageDecoder.create_source(room.get()); room.release(); s }
+            .Symbol(_) => return .None
+        }
+        defer from.release()
+        let made = android.graphics.ImageDecoder.decode_drawable(from.get())?
+        let moves = jni.cast<android.graphics.drawable.AnimatedImageDrawable, android.graphics.drawable.Drawable>(made.get())
+        made.release()
+        match move moves { .Some(r) => .Some(r.into_ref()), .None => .None }
+    } catch { jni.Thrown { .. } => .None }
+}
+
+/// How the camera was held, as a photo says it: 1 is upright.
+fn held(source: ui_core.ImageSource) -> i32 needs { Kit } {
+    try {
+        let e = match source {
+            .FilePath(path) => android.media.ExifInterface.new(path)?
+            .RawBytes(bytes) => { let in_ = android.java.io.ByteArrayInputStream.new(java_bytes(bytes)); defer in_.release(); android.media.ExifInterface.new_with_input_stream(in_.get())? }
+            .Symbol(_) => return 1
+        }
+        let n = e.get().attribute_int(android.media.ExifInterface.TAG_ORIENTATION, 1)
+        e.release()
+        n
+    } catch { jni.Thrown { .. } => 1i32 }
+}
+
+/// The same upright.
+fn upright(move t: jni.Owned<android.graphics.Bitmap>, held: i32) -> jni.Owned<android.graphics.Bitmap> needs { Kit } {
+    if held < 2 || held > 8 { return move t }
+    let m = android.graphics.Matrix.new()
+    m.get().set_rotate(match held { 3 => 180.0f32, 5 | 6 => 90.0f32, 7 | 8 => 270.0f32, _ => 0.0f32 })
+    if held == 2 || held == 5 || held == 7 { let _ = m.get().post_scale(-1.0f32, 1.0f32) }
+    if held == 4 { let _ = m.get().post_scale(1.0f32, -1.0f32) }
+    let made = android.graphics.Bitmap.create_bitmap_with_source_x_y_width_height_m_filter(t.get(), 0, 0, t.get().width(), t.get().height(), .Some(m.get()), false)
+    m.release()
+    t.release()
+    made
+}
+
+fn load(source: ui_core.ImageSource) -> Option<jni.Owned<android.graphics.Bitmap>> needs { Kit } {
+    match source {
+        .FilePath(path) => if path.is_empty() { .None } else { android.graphics.BitmapFactory.decode_file(path) }
+        .RawBytes(bytes) => if bytes.is_empty() { .None } else { android.graphics.BitmapFactory.decode_byte_array(java_bytes(bytes), 0, bytes.len().to_i32()) }
+        .Symbol(_) => .None
+    }
+}
+
+fn AndroidHost.set_image(mut h: AndroidHost, node: u32, source: ui_core.ImageSource) needs { Kit } {
+    let at = node.to_u64()
+    if h.nodes[at].picture is .Some(p) { jni.release_ref(p) }
+    h.nodes[at].picture = .None
+    if h.nodes[at].reel is .Some(r) { jni.release_ref(r) }
+    h.nodes[at].reel = .None
+    h.nodes[at].picture_width = 0.0
+    h.nodes[at].picture_height = 0.0
+    h.nodes[at].photo = Photo {}
+    h.arrivals.forget(node)
+    h.loader.leave(node)
+    let head = head_of(source)
+    let reel: Option<jni.Ref> = if may_move(head) { load_reel(source) } else { .None }
+    if reel is .Some(r) {
+        let d = jni.Handle.wrap<android.graphics.drawable.AnimatedImageDrawable>(r)
+        let (wide, high) = (d.as_drawable().intrinsic_width(), d.as_drawable().intrinsic_height())
+        d.as_drawable().set_bounds_with_left_top_right_bottom(0, 0, wide, high)
+        h.nodes[at].picture_width = wide.to_f64()
+        h.nodes[at].picture_height = high.to_f64()
+        h.nodes[at].reel = .Some(r)
+        // Android goes on with it by itself, and only while it is on the screen.
+        if !h.calm { d.start() }
+        h.came(node, .Shown(wide.to_f64(), high.to_f64()))
+        h.repaint(node)
+        return
+    }
+    match h.loader.seat(node, source) {
+        .Nothing => { if !source.is_nothing() { h.came(node, .Failed) }; h.repaint(node) }
+        .Foreign => h.let_system_read(node, source)
+        .Ours(width, height) => {
+            h.nodes[at].picture_width = width
+            h.nodes[at].picture_height = height
+            h.nodes[at].photo.ours = true
+            h.show_pixels(node)
+            h.repaint(node)
+        }
+    }
+}
+
+/// What the threads have read since the last call.
+fn AndroidHost.land_pictures(mut h: AndroidHost) needs { Kit } {
+    while h.loader.landed() is .Some(a) {
+        let nodes = if a.dots is .Some(p) { h.make_picture(a.key, p) } else { h.loader.give_up(a.key) }
+        for n in nodes { h.show_pixels(n) }
+    }
+    h.let_pictures_go()
+    // Those in sight come first, wherever it has been scrolled to since they were asked for.
+    let all = h.loader.waiting()
+    if all.len() < 2 { return }
+    let (wide, high) = (h.width.to_f64() / h.density, h.height.to_f64() / h.density)
+    let corner = place_of(h.stage)
+    for (node, job) in all {
+        let n = h.nodes[node.to_u64()]
+        let own = place_of(n.raw)
+        let (x, y) = ((own.0 - corner.0).to_f64() / h.density, (own.1 - corner.1).to_f64() / h.density)
+        ui_pictures.nearer(job, (y - high).max(-(y + n.height)).max(0.0) + (x - wide).max(-(x + n.width)).max(0.0))
+    }
+}
+
+fn AndroidHost.make_picture(mut h: AndroidHost, key: u64, p: pixels.Pixels) -> Vec<u32> needs { Kit } {
+    let made = android.graphics.Bitmap.create_bitmap_with_width_height_config(p.wide.to_i32(), p.high.to_i32(), .Argb8888)
+    // Its colors are multiplied by how much one sees of them, as Android wants them.
+    let good = try { made.get().handle().lend(c"copyPixelsFromBuffer", c"(Ljava/nio/Buffer;)V", p.dots)?; true } catch { jni.Thrown { .. } => false }
+    if !good { made.release(); return h.loader.give_up(key) }
+    // One that is much smaller than it could be is read from halves of it, or it would glitter.
+    made.get().set_has_mip_map(true)
+    h.loader.keep(key, made.into_ref(), p.wide, p.high)
+}
+
+/// The nodes that show them have references of their own.
+fn AndroidHost.let_pictures_go(mut h: AndroidHost) needs { Kit } { for r in h.loader.take_gone() { jni.release_ref(r) } }
+
+/// Small copies of large files stay in the folder that Android empties when it needs room.
+fn shelve_pictures() needs { Kit } {
+    let app = jni.application()
+    let cache = jni.Handle.wrap<android.content.Context>(jni.Handle.handle(app.get())).cache_dir()
+    if cache is .Some(c) && c.get().absolute_path() is .Some(path) { ui_pictures.shelve_in("$path/blood-pictures") }
+    let _ = jni.release_some(move cache)
+    app.release()
+}
+
+/// Shows what there is of a picture that is ours, which may be coarser than it should be; a finer one is on its way then.
+fn AndroidHost.show_pixels(mut h: AndroidHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    if !h.nodes[at].photo.ours { return }
+    let own = (h.nodes[at].picture_width, h.nodes[at].picture_height)
+    let shown: (f64, f64) = match h.nodes[at].fitted(own, h.look_of(node).fit) { .Some(a) => (a.width * h.density, a.height * h.density), .None => (0.0, 0.0) }
+    for _ in 0..2 {
+        match h.loader.want(node, shown.0, shown.1) {
+            .Here(made, _, _) => {
+                if h.nodes[at].photo.shown != .Some(made) {
+                    if h.nodes[at].picture is .Some(old) { jni.release_ref(old) }
+                    h.nodes[at].picture = .Some(jni.keep<android.graphics.Bitmap>(made).into_ref())
+                    h.nodes[at].photo.shown = .Some(made)
+                    h.repaint(node)
+                }
+                if !h.nodes[at].photo.told { h.nodes[at].photo.told = true; h.came(node, .Shown(own.0, own.1)) }
+                return
+            }
+            .Make(key, p) => { let _ = h.make_picture(key, p) }
+            .Wait => return
+            .Broken => break
+        }
+    }
+    let source = h.loader.source_of(node) ?? ui_core.ImageSource.FilePath("")
+    h.loader.leave(node)
+    h.let_system_read(node, source)
+}
+
+/// What not even the threads can read. All of it, and now.
+fn AndroidHost.let_system_read(mut h: AndroidHost, node: u32, source: ui_core.ImageSource) needs { Kit } {
+    let at = node.to_u64()
+    let head = head_of(source)
+    h.nodes[at].photo = Photo {}
+    match load(source) {
+        .Some(first) => {
+            let t = if head.len() > 2 && head[0] == 0xFF && head[1] == 0xD8 { upright(move first, held(source)) } else { move first }
+            h.nodes[at].picture_width = t.get().width().to_f64()
+            h.nodes[at].picture_height = t.get().height().to_f64()
+            // One that is much smaller than it could be is read from halves of it, or it would glitter.
+            t.get().set_has_mip_map(true)
+            h.nodes[at].picture = .Some(t.into_ref())
+            h.came(node, .Shown(h.nodes[at].picture_width, h.nodes[at].picture_height))
+        }
+        .None => if !source.is_nothing() { h.came(node, .Failed) }
+    }
+    h.repaint(node)
+}
+
+/// Who wants less to move sees them still.
+fn AndroidHost.run_reels(mut h: AndroidHost) needs { Kit } {
+    for i in 0..h.nodes.len() {
+        if !h.nodes[i].live { continue }
+        let .Some(r) = h.nodes[i].reel else { continue }
+        let d = jni.Handle.wrap<android.graphics.drawable.AnimatedImageDrawable>(r)
+        if h.calm { d.stop() } else { d.start() }
+        h.repaint(i.to_u32())
+    }
+}
+
+/// The app hears of it with the next turn of the loop.
+fn AndroidHost.came(mut h: AndroidHost, node: u32, what: ui_host.Arrival) needs { Kit } {
+    if h.arrivals.is_empty() { wake() }
+    h.arrivals.tell(node, what)
+}
+
+/// Where something of this size goes inside border and padding.
+fn Node.fitted(n: Node, size: (f64, f64), fit: fabric.ObjectFit) -> Option<Area> {
+    let room = n.box().within(n.insets)
+    let (w, t) = size
+    if room.width <= 0.0 || room.height <= 0.0 || w <= 0.0 || t <= 0.0 { return .None }
+    let (inside, over) = ((room.width / w).min(room.height / t), (room.width / w).max(room.height / t))
+    let (kx, ky): (f64, f64) = match fit { .Fill => (room.width / w, room.height / t), .Contain => (inside, inside), .Cover => (over, over), .None => (1.0, 1.0), .ScaleDown => (inside.min(1.0), inside.min(1.0)) }
+    .Some(Area { x: room.x + (room.width - w * kx) / 2.0, y: room.y + (room.height - t * ky) / 2.0, width: w * kx, height: t * ky })
+}
+
+/// Put the image into its box: inside border and padding, and cut off there.
+fn AndroidHost.draw_picture(h: AndroidHost, node: u32, b: Brush, s: fabric.NodeVisuals) needs { Kit } {
+    let n = h.nodes[node.to_u64()]
+    let .Some(place) = n.fitted((n.picture_width, n.picture_height), s.fit) else { return }
+    let room = n.box().within(n.insets)
+    let corners = Corners.of(s, n.width, n.height).within(n.insets)
+    if n.reel is .Some(r) {
+        let _ = b.on.save()
+        b.clip(room, corners)
+        b.on.translate(place.x.to_f32(), place.y.to_f32())
+        b.on.scale((place.width / n.picture_width).to_f32(), (place.height / n.picture_height).to_f32())
+        jni.Handle.wrap<android.graphics.drawable.AnimatedImageDrawable>(r).as_drawable().draw(b.on)
+        b.on.restore()
+        return
+    }
+    let .Some(p) = n.picture else { return }
+    if corners.is_sharp() {
+        let _ = b.on.save()
+        b.clip(room, corners)
+        b.dip(0x000000FFu32)
+        b.lay_down(jni.Handle.wrap(p), place)
+        b.on.restore()
+        return
+    }
+    // As a color to fill with, so that round corners are smooth.
+    let shader = android.graphics.BitmapShader.new(jni.Handle.wrap(p), .Clamp, .Clamp)
+    let m = android.graphics.Matrix.new()
+    // It may have fewer pixels than the file.
+    let (wide, high) = (jni.Handle.wrap<android.graphics.Bitmap>(p).width().to_f64(), jni.Handle.wrap<android.graphics.Bitmap>(p).height().to_f64())
+    m.get().set_scale((place.width / wide).to_f32(), (place.height / high).to_f32())
+    let _ = m.get().post_translate(place.x.to_f32(), place.y.to_f32())
+    shader.get().as_shader().set_local_matrix(.Some(m.get()))
+    m.release()
+    b.dip(0x000000FFu32)
+    b.ink.set_filter_bitmap(true)
+    b.ink.set_shader(.Some(shader.get().as_shader()))
+    shader.release()
+    // Beside a picture that does not fill the room there is nothing.
+    b.fill(room.shared(place), if room.shared(place).same_as(room) { corners } else { Corners.all(0.0) })
+}
+
+/// The piece of a background that repeats, made once for each background.
+fn AndroidHost.cut_tile(mut h: AndroidHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let paint: Option<fabric.BackgroundPaint> = match h.nodes[at].look { .Some(s) => s.paint.clone(), .None => .None }
+    if paint == h.nodes[at].tiled { return }
+    h.nodes[at].tiled = paint.clone()
+    if h.nodes[at].tile is .Some(t) { jni.release_ref(t) }
+    h.nodes[at].tile = .None
+    let .Some(p) = paint else { return }
+    let .Some((width, height)) = p.tile_size() else { return }
+    let scale = h.density
+    let (columns, rows) = (std.f64.ceil(width * scale).to_u64(), std.f64.ceil(height * scale).to_u64())
+    if columns == 0 || rows == 0 { return }
+    let made = android.graphics.Bitmap.create_bitmap_with_colors_width_height_config(unmixed(p.rasterize(columns, rows, scale), columns * rows), columns.to_i32(), rows.to_i32(), .Argb8888)
+    h.nodes[at].tile = .Some(made.into_ref())
+}

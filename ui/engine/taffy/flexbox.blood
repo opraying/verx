@@ -1,0 +1,1273 @@
+/// CSS Flexbox container layout: base sizes, line collection, flexible lengths,
+/// cross sizing, baseline alignment, `align-content`, auto margins and placement.
+/// Ported from `opraying/taffy/Taffy/flexbox_{compute,flexible,align,place}.mbt`.
+namespace taffy
+
+@derive(Copy)
+priv struct FlexConsts {
+    is_row: bool,
+    is_rtl: bool,
+    is_reverse: bool,
+    is_wrap: bool,
+    is_wrap_reverse: bool,
+    is_balanced: bool,
+    is_scroll_main: bool,
+    gap_main: f64,
+    gap_cross: f64,
+    justify_content: AlignContent,
+    align_items: AlignItems,
+    align_content: AlignContent,
+    container_main: f64,
+    container_cross: f64,
+    inner_main: f64,
+    inner_cross: f64,
+    inset_main: f64,
+    inset_cross: f64,
+    has_definite_main: bool,
+    has_definite_cross: bool,
+    min_main: Option<f64>,
+    max_main: Option<f64>,
+    min_cross: Option<f64>,
+    max_cross: Option<f64>,
+}
+
+@derive(Copy)
+priv struct FlexItem {
+    node: NodeId,
+    order: u32,
+    flex_grow: f64,
+    flex_shrink: f64,
+    flex_basis: f64,
+    inner_flex_basis: f64,
+    basis_is_definite: bool,
+    violation: f64,
+    frozen: bool,
+    hypothetical_main: f64,
+    hypothetical_outer_main: f64,
+    target_main: f64,
+    outer_target_main: f64,
+    target_cross: f64,
+    offset_main: f64,
+    offset_cross: f64,
+    resolved_min_main: f64,
+    max_main: Option<f64>,
+    align_self: AlignItems,
+    margin_main_start: f64,
+    margin_main_end: f64,
+    margin_cross_start: f64,
+    margin_cross_end: f64,
+    main_start_auto: bool,
+    main_end_auto: bool,
+    cross_start_auto: bool,
+    cross_end_auto: bool,
+    baseline: f64,
+    first_baseline: Option<f64>,
+    style_min_main: Option<f64>,
+    preferred_main: Option<f64>,
+    style_cross: Option<f64>,
+}
+
+@derive(Copy)
+priv struct FlexLine {
+    start: u64,
+    end: u64,
+    cross_size: f64,
+    offset_cross: f64,
+}
+
+// ============================================================================
+// Scalar helpers
+// ============================================================================
+
+priv fn opt_add(v: Option<f64>, d: f64) -> Option<f64> {
+    match v {
+        .Some(x) => .Some(x + d)
+        .None => .None
+    }
+}
+
+priv fn opt_floor(v: Option<f64>, lo: f64) -> Option<f64> {
+    match v {
+        .Some(x) => .Some(std.f64.max(x, lo))
+        .None => .None
+    }
+}
+
+priv fn opt_or(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+    if (a is .Some(_)) { a } else { b }
+}
+
+priv fn sum_gaps(gap: f64, count: u64) -> f64 {
+    if (count > 1) { gap * (count - 1).to_f64() } else { 0.0 }
+}
+
+/// Transfer a definite axis through `ratio` (width / height) onto the missing one.
+priv fn apply_ratio(w: Option<f64>, h: Option<f64>, ratio: Option<f64>) -> (Option<f64>, Option<f64>) {
+    let .Some(r) = ratio else { return (w, h) }
+    if (r <= 0.0) { return (w, h) }
+    match (w, h) {
+        (.Some(wv), .None) => (w, .Some(wv / r))
+        (.None, .Some(hv)) => (.Some(hv * r), h)
+        _ => (w, h)
+    }
+}
+
+@derive(Copy)
+priv struct AxisBounds {
+    min_w: Option<f64>,
+    max_w: Option<f64>,
+    min_h: Option<f64>,
+    max_h: Option<f64>,
+}
+
+/// Border-box `min`/`max` on both axes, without aspect-ratio transfer.
+priv fn raw_bounds(s: LayoutStyle, pw: Option<f64>, ph: Option<f64>, inset_w: f64, inset_h: f64) -> AxisBounds {
+    let (min_w, max_w) = style_min_max_w(s, pw, inset_w)
+    let (min_h, max_h) = style_min_max_h(s, ph, inset_h)
+    AxisBounds { min_w, max_w, min_h, max_h }
+}
+
+/// Border-box `min`/`max` with each pair transferred through `aspect-ratio`.
+priv fn ratio_bounds(s: LayoutStyle, pw: Option<f64>, ph: Option<f64>, inset_w: f64, inset_h: f64) -> AxisBounds {
+    let adj_w = if (s.box_sizing == .ContentBox) { inset_w } else { 0.0 }
+    let adj_h = if (s.box_sizing == .ContentBox) { inset_h } else { 0.0 }
+    let (min_w, min_h) = apply_ratio(s.min_width.resolve(pw), s.min_height.resolve(ph), s.aspect_ratio)
+    let (max_w, max_h) = apply_ratio(s.max_width.resolve(pw), s.max_height.resolve(ph), s.aspect_ratio)
+    AxisBounds {
+        min_w: opt_add(min_w, adj_w),
+        max_w: opt_add(max_w, adj_w),
+        min_h: opt_add(min_h, adj_h),
+        max_h: opt_add(max_h, adj_h),
+    }
+}
+
+/// Styled border-box size on both axes: resolve, ratio transfer, box sizing, clamp.
+priv fn sized_axes(s: LayoutStyle, pw: Option<f64>, ph: Option<f64>, inset_w: f64, inset_h: f64) -> (Option<f64>, Option<f64>) {
+    let adj_w = if (s.box_sizing == .ContentBox) { inset_w } else { 0.0 }
+    let adj_h = if (s.box_sizing == .ContentBox) { inset_h } else { 0.0 }
+    let (w, h) = apply_ratio(s.width.resolve(pw), s.height.resolve(ph), s.aspect_ratio)
+    let b = ratio_bounds(s, pw, ph, inset_w, inset_h)
+    let rw: Option<f64> = match w {
+        .Some(v) => .Some(clamp_opt(v + adj_w, b.min_w, b.max_w))
+        .None => .None
+    }
+    let rh: Option<f64> = match h {
+        .Some(v) => .Some(clamp_opt(v + adj_h, b.min_h, b.max_h))
+        .None => .None
+    }
+    (rw, rh)
+}
+
+priv fn definite_floor(v: f64) -> AvailableSpace {
+    .Definite(std.f64.max(v, 0.0))
+}
+
+/// Available space for an intrinsic sizing keyword, where there is `room`; `.None` for every other dimension.
+priv fn keyword_space(d: Dimension, room: AvailableSpace) -> Option<AvailableSpace> {
+    match d {
+        .MinContent => .Some(.MinContent)
+        .MaxContent => .Some(.MaxContent)
+        .FitContent(limit) => .Some(if limit >= NO_LIMIT { room } else { definite_floor(limit) })
+        _ => .None
+    }
+}
+
+priv fn FlexConsts.percent_main(c: FlexConsts) -> Option<f64> {
+    if (c.has_definite_main) { .Some(c.inner_main) } else { .None }
+}
+
+priv fn FlexConsts.percent_cross(c: FlexConsts) -> Option<f64> {
+    if (c.has_definite_cross) { .Some(c.inner_cross) } else { .None }
+}
+
+/// Containing-block `(width, height)` that children resolve percentages against.
+priv fn FlexConsts.percent_axes(c: FlexConsts) -> (Option<f64>, Option<f64>) {
+    if (c.is_row) { (c.percent_main(), c.percent_cross()) } else { (c.percent_cross(), c.percent_main()) }
+}
+
+/// Cross space offered to items. The parent's definite cross size caps an auto one.
+priv fn FlexConsts.offered_cross(c: FlexConsts, available: SizeSpace) -> AvailableSpace {
+    let offered = if (c.is_row) { available.height } else { available.width }
+    match offered {
+        .MinContent => offered
+        .Definite(v) => {
+            let outer = match c.max_cross { .Some(m) => std.f64.min(v, m), .None => v }
+            definite_floor(outer - c.inset_cross)
+        }
+        .MaxContent => match c.max_cross {
+            .Some(m) => definite_floor(m - c.inset_cross)
+            .None => offered
+        }
+    }
+}
+
+/// Main space offered to items: what is inside the parent, if that is known.
+priv fn FlexConsts.offered_main(c: FlexConsts, available: SizeSpace) -> AvailableSpace {
+    if (c.has_definite_main) { return definite_floor(c.inner_main) }
+    let offered = if (c.is_row) { available.width } else { available.height }
+    match offered { .Definite(v) => definite_floor(v - c.inset_main), _ => offered }
+}
+
+priv fn FlexItem.main_margins(it: FlexItem) -> f64 { it.margin_main_start + it.margin_main_end }
+priv fn FlexItem.cross_margins(it: FlexItem) -> f64 { it.margin_cross_start + it.margin_cross_end }
+priv fn FlexItem.has_cross_auto(it: FlexItem) -> bool { it.cross_start_auto || it.cross_end_auto }
+
+priv fn FlexItem.aligns_baseline(it: FlexItem, c: FlexConsts) -> bool {
+    c.is_row && it.align_self == .Baseline && !it.has_cross_auto()
+}
+
+/// Whether the item's height is definite for its own percentage children.
+priv fn FlexItem.height_is_definite(it: FlexItem, cs: LayoutStyle, c: FlexConsts) -> bool {
+    if (c.is_row) {
+        (it.align_self == .Stretch && cs.height == .Auto && !it.has_cross_auto()) || it.style_cross is .Some(_)
+    } else {
+        c.has_definite_main || it.basis_is_definite
+    }
+}
+
+priv fn flex_measure(
+    mut t: LayoutTree,
+    node: NodeId,
+    c: FlexConsts,
+    axis: RequestedAxis,
+    known: (Option<f64>, Option<f64>),
+    available: SizeSpace,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+    wants_baseline: bool = false,
+) -> LayoutOutput {
+    let (known_width, known_height) = known
+    let (parent_width, parent_height) = c.percent_axes()
+    compute_node(mut t, node, LayoutInput {
+        run_mode: .ComputeSize,
+        sizing_mode: .ContentSize,
+        axis,
+        available,
+        known_width,
+        known_height,
+        parent_width,
+        parent_height,
+        collapsible_top: false,
+        collapsible_bottom: false,
+        wants_baseline,
+    }, measurer)
+}
+
+/// The width there is for what is in an item of a column: one told to be as wide as its content does not ask how much room there is.
+priv fn keyword_cross(c: FlexConsts, known: Option<f64>, cs: LayoutStyle, room: AvailableSpace) -> AvailableSpace {
+    if c.is_row || known is .Some(_) { room } else { keyword_space(cs.width, room) ?? room }
+}
+
+/// How high an item of a column is that has no width of its own, where there is `room` for it: it gets its width first, that of its content
+/// and no more than there is, as what is in it wraps or shrinks in that and not in the width it would like.
+priv fn flex_height_in_room(
+    mut t: LayoutTree,
+    node: NodeId,
+    c: FlexConsts,
+    has_ratio: bool,
+    main_space: AvailableSpace,
+    room: f64,
+    limits: (Option<f64>, Option<f64>),
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> LayoutOutput {
+    let (lo, hi) = limits
+    let got = flex_measure(mut t, node, c, .Vertical, (.None, .None), axis_space(false, main_space, .Definite(room)), measurer)
+    if !t.has_flow_kids(node.index.to_u64()) || (!has_ratio && got.width <= room + 0.001) { return got }
+    let width = flex_measure(mut t, node, c, .Horizontal, (.None, .None), axis_space(false, main_space, .MaxContent), measurer).width
+    if width > room { width = room.max(flex_measure(mut t, node, c, .Horizontal, (.None, .None), axis_space(false, main_space, .MinContent), measurer).width) }
+    width = clamp_opt(width, lo, hi)
+    if width == got.width { return got }
+    flex_measure(mut t, node, c, .Vertical, (.Some(width), .None), axis_space(false, main_space, .Definite(width)), measurer)
+}
+
+priv fn axis_space(is_row: bool, main: AvailableSpace, cross: AvailableSpace) -> SizeSpace {
+    if (is_row) { SizeSpace { width: main, height: cross } } else { SizeSpace { width: cross, height: main } }
+}
+
+// ============================================================================
+// Item generation and base sizes (CSS Flexbox 9.2)
+// ============================================================================
+
+priv fn flex_item_from_style(node: NodeId, order: u32, cs: LayoutStyle, c: FlexConsts) -> FlexItem {
+    let (pct_w, _) = c.percent_axes()
+    let m = cs.margin.resolve_or_zero(pct_w)
+    // Items are placed from the left and from the top, the last one first where the direction is reversed; only `rtl` turns them around after.
+    let main_flip = c.is_row && c.is_rtl
+    let cross_flip = !c.is_row && c.is_rtl
+    let (ms, me, ms_auto, me_auto) = if (c.is_row) {
+        (m.left, m.right, cs.margin.left == .Auto, cs.margin.right == .Auto)
+    } else {
+        (m.top, m.bottom, cs.margin.top == .Auto, cs.margin.bottom == .Auto)
+    }
+    let (xs, xe, xs_auto, xe_auto) = if (c.is_row) {
+        (m.top, m.bottom, cs.margin.top == .Auto, cs.margin.bottom == .Auto)
+    } else {
+        (m.left, m.right, cs.margin.left == .Auto, cs.margin.right == .Auto)
+    }
+    let align = match cs.align_self {
+        .Some(.Normal) => AlignItems.Stretch
+        .Some(a) => a
+        .None => c.align_items
+    }
+    FlexItem {
+        node,
+        order,
+        flex_grow: cs.flex_grow,
+        flex_shrink: cs.flex_shrink,
+        flex_basis: 0.0,
+        inner_flex_basis: 0.0,
+        basis_is_definite: false,
+        violation: 0.0,
+        frozen: false,
+        hypothetical_main: 0.0,
+        hypothetical_outer_main: 0.0,
+        target_main: 0.0,
+        outer_target_main: 0.0,
+        target_cross: 0.0,
+        offset_main: 0.0,
+        offset_cross: 0.0,
+        resolved_min_main: 0.0,
+        max_main: .None,
+        align_self: align,
+        margin_main_start: if (main_flip) { me } else { ms },
+        margin_main_end: if (main_flip) { ms } else { me },
+        margin_cross_start: if (cross_flip) { xe } else { xs },
+        margin_cross_end: if (cross_flip) { xs } else { xe },
+        main_start_auto: if (main_flip) { me_auto } else { ms_auto },
+        main_end_auto: if (main_flip) { ms_auto } else { me_auto },
+        cross_start_auto: if (cross_flip) { xe_auto } else { xs_auto },
+        cross_end_auto: if (cross_flip) { xs_auto } else { xe_auto },
+        baseline: 0.0,
+        first_baseline: .None,
+        style_min_main: .None,
+        preferred_main: .None,
+        style_cross: .None,
+    }
+}
+
+priv fn flex_base_size(
+    mut t: LayoutTree,
+    mut it: FlexItem,
+    cs: LayoutStyle,
+    c: FlexConsts,
+    available: SizeSpace,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) {
+    let (pct_w, pct_h) = c.percent_axes()
+    let pct_main = c.percent_main()
+    let (_, _, _, inset_w, inset_h) = resolve_insets(cs, pct_w)
+    let (inset_main, inset_cross) = if (c.is_row) { (inset_w, inset_h) } else { (inset_h, inset_w) }
+    let adj_main = if (cs.box_sizing == .ContentBox) { inset_main } else { 0.0 }
+    let raw = raw_bounds(cs, pct_w, pct_h, inset_w, inset_h)
+    let via = ratio_bounds(cs, pct_w, pct_h, inset_w, inset_h)
+    let (raw_max_main, raw_min_cross, raw_max_cross) = if (c.is_row) {
+        (raw.max_w, raw.min_h, raw.max_h)
+    } else {
+        (raw.max_h, raw.min_w, raw.max_w)
+    }
+    let (via_min_main, via_max_main, via_min_cross, via_max_cross) = if (c.is_row) {
+        (via.min_w, via.max_w, via.min_h, via.max_h)
+    } else {
+        (via.min_h, via.max_h, via.min_w, via.max_w)
+    }
+    let (sized_w, sized_h) = sized_axes(cs, pct_w, pct_h, inset_w, inset_h)
+    let (main_size, cross_size) = if (c.is_row) { (sized_w, sized_h) } else { (sized_h, sized_w) }
+    it.preferred_main = main_size
+    it.style_cross = cross_size
+
+    let known_cross: Option<f64> = if (cross_size is .Some(_)) {
+        cross_size
+    } else if (!c.is_wrap && c.has_definite_cross && it.align_self == .Stretch && !it.has_cross_auto()) {
+        .Some(std.f64.max(clamp_opt(c.inner_cross - it.cross_margins(), raw_min_cross, raw_max_cross), 0.0))
+    } else {
+        .None
+    }
+    let known: (Option<f64>, Option<f64>) = if (c.is_row) { (.None, known_cross) } else { (known_cross, .None) }
+    let main_axis: RequestedAxis = if (c.is_row) { .Horizontal } else { .Vertical }
+    let definite_cross: Option<AvailableSpace> = if (c.has_definite_cross) {
+        let free = std.f64.max(c.inner_cross - it.cross_margins(), 0.0)
+        .Some(.Definite(clamp_opt(free, via_min_cross, via_max_cross)))
+    } else {
+        .None
+    }
+
+    // What it starts from is the size it asks for: `max-width` holds it only at the end, and what it gives up goes by the former (9.7).
+    let asked_main: Option<f64> = if (main_size is .Some(_)) {
+        let (w, h) = apply_ratio(cs.width.resolve(pct_w), cs.height.resolve(pct_h), cs.aspect_ratio)
+        opt_add(if (c.is_row) { w } else { h }, adj_main)
+    } else {
+        .None
+    }
+    let main_dim = if (c.is_row) { cs.width } else { cs.height }
+    let offered_main = c.offered_main(available)
+    let keyword: Option<AvailableSpace> = match keyword_space(cs.flex_basis, offered_main) {
+        .Some(k) => .Some(k)
+        .None => if (cs.flex_basis == .Auto && main_size is .None) { keyword_space(main_dim, offered_main) } else { .None }
+    }
+    let ratio_main: Option<f64> = match (cs.aspect_ratio, known_cross) {
+        (.Some(r), .Some(x)) => if (r <= 0.0) { .None } else if (c.is_row) { .Some(x * r) } else { .Some(x / r) }
+        _ => .None
+    }
+    let definite: Option<f64> = match opt_add(cs.flex_basis.resolve(pct_main), adj_main) {
+        .Some(v) => .Some(v)
+        .None => if (cs.flex_basis == .Auto && main_size is .Some(_)) {
+            asked_main
+        } else if (keyword is .None) {
+            ratio_main
+        } else {
+            .None
+        }
+    }
+    // The height of the content, if it is measured here as the automatic minimum needs it.
+    let content_height: Option<f64> = .None
+    let basis = match definite {
+        .Some(v) => v
+        .None => {
+            let main_space = match keyword {
+                .Some(k) => k
+                .None => if (offered_main == .MinContent) { AvailableSpace.MinContent } else { AvailableSpace.MaxContent }
+            }
+            let cross_space = keyword_cross(c, known_cross, cs, definite_cross ?? c.offered_cross(available))
+            let got = if (!c.is_row && known_cross is .None && cs.width == .Auto && cross_space is .Definite(room)) {
+                flex_height_in_room(mut t, it.node, c, cs.aspect_ratio is .Some(_), main_space, room, (via_min_cross, via_max_cross), measurer)
+            } else {
+                flex_measure(mut t, it.node, c, main_axis, known, axis_space(c.is_row, main_space, cross_space), measurer)
+            }
+            it.first_baseline = got.first_baseline
+            if (!c.is_row && main_space == .MaxContent && cross_space == (definite_cross ?? .MaxContent)) { content_height = .Some(got.height) }
+            if (c.is_row) { got.width } else { got.height }
+        }
+    }
+    it.flex_basis = std.f64.max(basis, inset_main)
+    it.inner_flex_basis = it.flex_basis - inset_main
+    it.basis_is_definite = definite is .Some(_)
+    if (cross_size is .Some(x)) {
+        it.target_cross = std.f64.max(x, inset_cross)
+    }
+    it.max_main = raw_max_main
+
+    let min_dim = if (c.is_row) { cs.min_width } else { cs.min_height }
+    let overflow = if (c.is_row) { cs.overflow_x } else { cs.overflow_y }
+    it.resolved_min_main = if (min_dim != .Auto) {
+        it.style_min_main = opt_add(min_dim.resolve(pct_main), adj_main)
+        it.style_min_main ?? 0.0
+    } else if (c.is_scroll_main) {
+        std.f64.max(clamp_opt(it.flex_basis, .None, raw_max_main), inset_main)
+    } else if (overflow == .Hidden || overflow == .Scroll) {
+        inset_main
+    } else {
+        // CSS knows one content height, so the smallest one needs no second look.
+        let content = content_height ?? {
+            let space = axis_space(c.is_row, .MinContent, keyword_cross(c, known_cross, cs, definite_cross ?? .MaxContent))
+            let got = if (!c.is_row && known_cross is .None && cs.width == .Auto && space.width is .Definite(room)) {
+                flex_height_in_room(mut t, it.node, c, cs.aspect_ratio is .Some(_), .MinContent, room, (via_min_cross, via_max_cross), measurer)
+            } else {
+                flex_measure(mut t, it.node, c, main_axis, known, space, measurer)
+            }
+            if (c.is_row) { got.width } else { got.height }
+        }
+        // Without a ratio a drawing has no size of its own but the one its style gives it.
+        if (cs.is_replaced && content <= inset_main) { content = main_size ?? content }
+        std.f64.max(clamp_opt(clamp_opt(content, .None, main_size), .None, via_max_main), inset_main)
+    }
+    let floor = std.f64.max(via_min_main ?? 0.0, it.resolved_min_main)
+    it.hypothetical_main = std.f64.max(clamp_opt(it.flex_basis, .Some(floor), via_max_main), inset_main)
+    it.target_main = it.hypothetical_main
+    it.hypothetical_outer_main = it.hypothetical_main + it.main_margins()
+}
+
+// ============================================================================
+// Line collection and flexible lengths (9.3, 9.7)
+// ============================================================================
+
+priv fn flex_collect_lines(items: [FlexItem], c: FlexConsts, limit: AvailableSpace) -> Vec<FlexLine> {
+    let n = items.len()
+    let lines: Vec<FlexLine> = []
+    if (n == 0) { return lines }
+    let budget = match limit {
+        .Definite(v) => v + 0.000001
+        // Every item breaks its own line.
+        .MinContent => -1.0e300
+        .MaxContent => 1.0e300
+    }
+    if (!c.is_wrap || limit == .MaxContent || (c.is_balanced && !c.has_definite_main && limit != .MinContent)) {
+        lines.push(FlexLine { start: 0, end: n, cross_size: 0.0, offset_cross: 0.0 })
+        return lines
+    }
+    let start: u64 = 0
+    if (c.is_balanced && c.has_definite_main) {
+        let sizes: Vec<f64> = Vec.with_capacity(n)
+        for i in 0..n { sizes.push(items[i].hypothetical_outer_main) }
+        let counts = flex_balanced_line_item_counts(sizes.view_of(), c.inner_main, c.gap_main, 1)
+        for i in 0..counts.len() {
+            let end = start + counts[i].to_u64()
+            lines.push(FlexLine { start, end, cross_size: 0.0, offset_cross: 0.0 })
+            start = end
+        }
+        return lines
+    }
+    while (start < n) {
+        let length = 0.0
+        let end = start
+        while (end < n) {
+            let next = length + items[end].hypothetical_outer_main + (if (end == start) { 0.0 } else { c.gap_main })
+            if (next > budget && end != start) { break }
+            length = next
+            end += 1
+        }
+        lines.push(FlexLine { start, end, cross_size: 0.0, offset_cross: 0.0 })
+        start = end
+    }
+    lines
+}
+
+priv fn flex_resolve_lengths(mut items: Vec<FlexItem>, line: FlexLine, inner_main: Option<f64>, c: FlexConsts) {
+    let gaps = sum_gaps(c.gap_main, line.end - line.start)
+    let hypothetical = gaps
+    for i in line.start..line.end { hypothetical += items[i].hypothetical_outer_main }
+    let container = inner_main ?? hypothetical
+    let growing = hypothetical < container
+    let shrinking = !c.is_scroll_main && hypothetical > container
+    let used = gaps
+    for i in line.start..line.end {
+        let it = items[i]
+        let frozen = (!growing && !shrinking)
+            || (it.flex_grow == 0.0 && it.flex_shrink == 0.0)
+            || (growing && it.flex_basis > it.hypothetical_main)
+            || (shrinking && it.flex_basis < it.hypothetical_main)
+        items[i].target_main = it.hypothetical_main
+        items[i].frozen = frozen
+        used += (if (frozen) { it.hypothetical_main } else { it.flex_basis }) + it.main_margins()
+    }
+    if (!growing && !shrinking) { return }
+    let initial_free = container - used
+
+    // Every pass freezes at least one item.
+    loop {
+        let live = false
+        let taken = gaps
+        let sum_grow = 0.0
+        let sum_shrink = 0.0
+        let sum_scaled = 0.0
+        for i in line.start..line.end {
+            let it = items[i]
+            if (it.frozen) {
+                taken += it.target_main + it.main_margins()
+            } else {
+                live = true
+                taken += it.flex_basis + it.main_margins()
+                sum_grow += it.flex_grow
+                sum_shrink += it.flex_shrink
+                sum_scaled += it.inner_flex_basis * it.flex_shrink
+            }
+        }
+        if (!live) { break }
+        let free = container - taken
+        let factor = if (growing) { sum_grow } else { sum_shrink }
+        if (factor > 0.0 && factor < 1.0) {
+            let scaled = initial_free * factor
+            if (scaled.abs() < free.abs()) { free = scaled }
+        }
+        let violation = 0.0
+        for i in line.start..line.end {
+            let it = items[i]
+            if (it.frozen) { continue }
+            let want = if (growing && sum_grow > 0.0) {
+                it.flex_basis + free * (it.flex_grow / sum_grow)
+            } else if (shrinking && sum_scaled > 0.0) {
+                it.flex_basis + free * (it.inner_flex_basis * it.flex_shrink / sum_scaled)
+            } else {
+                it.target_main
+            }
+            let clamped = std.f64.max(clamp_opt(want, .Some(it.resolved_min_main), it.max_main), 0.0)
+            items[i].target_main = clamped
+            items[i].violation = clamped - want
+            violation += clamped - want
+        }
+        for i in line.start..line.end {
+            if (items[i].frozen) { continue }
+            let v = items[i].violation
+            items[i].frozen = if (violation > 0.0) { v > 0.0 } else if (violation < 0.0) { v < 0.0 } else { true }
+        }
+    }
+}
+
+/// Longest line of a row whose width comes from its content (9.9.1). Browsers do not do this for the height of a column: that is
+/// what its items are high before they grow or shrink.
+priv fn flex_intrinsic_width(
+    mut t: LayoutTree,
+    mut items: Vec<FlexItem>,
+    styles: [LayoutStyle],
+    lines: [FlexLine],
+    c: FlexConsts,
+    main_space: AvailableSpace,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> f64 {
+    let longest = 0.0
+    let (pct_w, _) = c.percent_axes()
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let line_sum = sum_gaps(c.gap_main, line.end - line.start)
+        let largest = 0.0
+        for i in line.start..line.end {
+            let it = items[i]
+            let cs = styles[i]
+            let margins = it.main_margins()
+            let held = clamp_opt(it.flex_basis, .None, it.max_main)
+            let clamping = std.f64.max(held, it.preferred_main ?? held)
+            let lo = std.f64.max(it.resolved_min_main, it.style_min_main ?? 0.0)
+            if (it.flex_shrink == 0.0) { lo = std.f64.max(lo, clamping) }
+            let hi = it.max_main
+            if (it.flex_grow == 0.0) { hi = .Some(std.f64.min(clamping, hi ?? clamping)) }
+            let hi_le_lo = match hi { .Some(h) => h <= lo, .None => false }
+            let hi_le_pref = match (hi, it.preferred_main) { (.Some(h), .Some(p)) => h <= p, _ => false }
+            let is_scroll = cs.overflow_x == .Hidden || cs.overflow_x == .Scroll || cs.overflow_y == .Hidden || cs.overflow_y == .Scroll
+
+            let contribution = if ((hi_le_lo || hi_le_pref) && it.preferred_main is .Some(p)) {
+                clamp_opt(p, .Some(lo), hi) + margins
+            } else if (hi_le_lo) {
+                lo + margins
+            } else if (is_scroll && !it.basis_is_definite) {
+                it.flex_basis + margins
+            } else if (it.preferred_main is .Some(p)) {
+                let (_, _, _, inset_w, _) = resolve_insets(cs, pct_w)
+                clamp_opt(std.f64.max(p, inset_w) + margins, it.style_min_main, it.max_main)
+            } else {
+                let cross_space: AvailableSpace = if (c.has_definite_cross) { .Definite(c.inner_cross) } else { .MaxContent }
+                let known_cross: Option<f64> = if (it.style_cross is .Some(_)) {
+                    it.style_cross
+                } else if (it.align_self == .Stretch && !it.has_cross_auto() && c.has_definite_cross) {
+                    .Some(std.f64.max(c.inner_cross - it.cross_margins(), 0.0))
+                } else {
+                    .None
+                }
+                let size = flex_measure(mut t, it.node, c, .Horizontal, (.None, known_cross), SizeSpace { width: main_space, height: cross_space }, measurer).width
+                if (cs.aspect_ratio is .Some(r) && known_cross is .Some(x)) {
+                    if (r > 0.0) { size = std.f64.max(size, x * r) }
+                }
+                clamp_opt(size + margins, it.style_min_main, it.max_main)
+            }
+
+            let diff = contribution - margins - it.flex_basis
+            let grow1 = std.f64.max(it.flex_grow, 1.0)
+            let scaled_shrink = std.f64.max(it.flex_shrink, 1.0) * it.inner_flex_basis
+            let fraction = if (diff > 0.0) {
+                diff / grow1
+            } else if (diff < 0.0 && scaled_shrink != 0.0) {
+                diff / scaled_shrink
+            } else {
+                0.0
+            }
+            let flexed = if (fraction > 0.0) {
+                if (it.flex_grow == 0.0) { 0.0 } else { grow1 * fraction }
+            } else {
+                scaled_shrink * fraction
+            }
+            line_sum += clamp_opt(it.flex_basis + flexed, .Some(it.resolved_min_main), it.max_main) + margins
+            if (c.is_wrap) {
+                let free = if (fraction > 0.0) { grow1 * fraction } else { flexed }
+                largest = std.f64.max(largest, clamp_opt(it.flex_basis + free, .None, it.max_main) + margins)
+            }
+        }
+        longest = std.f64.max(longest, std.f64.max(line_sum, largest))
+    }
+    longest
+}
+
+// ============================================================================
+// Cross sizing and alignment (9.4 - 9.6)
+// ============================================================================
+
+priv fn flex_hypothetical_cross(
+    mut t: LayoutTree,
+    mut it: FlexItem,
+    cs: LayoutStyle,
+    c: FlexConsts,
+    available: SizeSpace,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) {
+    let offered = c.offered_cross(available)
+    let basis = if (c.has_definite_cross) { Option.Some(c.inner_cross) } else { offered.into_option() }
+    let (pct_w, _) = c.percent_axes()
+    let (_, _, _, inset_w, inset_h) = resolve_insets(cs, pct_w)
+    let inset_cross = if (c.is_row) { inset_h } else { inset_w }
+    let (bw, bh) = if (c.is_row) { (c.percent_main(), basis) } else { (basis, c.percent_main()) }
+    let raw = raw_bounds(cs, bw, bh, inset_w, inset_h)
+    let via = ratio_bounds(cs, bw, bh, inset_w, inset_h)
+    let (raw_lo, raw_hi) = if (c.is_row) { (raw.min_h, raw.max_h) } else { (raw.min_w, raw.max_w) }
+    let (lo, hi) = if (c.is_row) { (via.min_h, via.max_h) } else { (via.min_w, via.max_w) }
+    let cross_dim = if (c.is_row) { cs.height } else { cs.width }
+    let is_auto = cross_dim == .Auto
+    if (is_auto && it.target_main > 0.0 && cs.aspect_ratio is .Some(r)) {
+        if (r > 0.0) {
+            let derived = if (c.is_row) { it.target_main / r } else { it.target_main * r }
+            it.target_cross = std.f64.max(clamp_opt(derived, lo, hi), inset_cross)
+            return
+        }
+    }
+    // Nothing at all is a size as well, also as half of nothing.
+    if (it.target_cross > 0.0 || it.style_cross is .Some(_)) { return }
+
+    let stretch: Option<f64> = match basis {
+        .Some(b) => .Some(std.f64.max(b - it.cross_margins(), 0.0))
+        .None => .None
+    }
+    let stretched = is_auto && it.align_self == .Stretch && !it.has_cross_auto()
+    // The only line is as thick as the container, and the item fills it whatever its content is.
+    if (stretched && c.has_definite_cross && !c.is_wrap && stretch is .Some(room)) {
+        it.target_cross = std.f64.max(clamp_opt(room, lo, hi), inset_cross)
+        return
+    }
+    let keyword = keyword_space(cross_dim, match stretch { .Some(v) => .Definite(v), .None => offered })
+    // A container is as large as its content instead of filling the line. In a column that goes for one that is stretched as well: how
+    // wide its line is, is not known yet, and comes from this.
+    let shrink_to_fit = it.style_cross is .None && t.has_flow_kids(it.node.index.to_u64()) && (!c.is_row || !stretched)
+    let cross_space: AvailableSpace = match keyword {
+        .Some(k) => k
+        .None => if (shrink_to_fit) {
+            if (offered == .MinContent) { AvailableSpace.MinContent } else { AvailableSpace.MaxContent }
+        } else {
+            match stretch {
+                .Some(v) => AvailableSpace.Definite(clamp_opt(v, lo, hi))
+                .None => offered
+            }
+        }
+    }
+    let known_main: Option<f64> = if (c.is_row || c.has_definite_main || it.basis_is_definite) { .Some(it.target_main) } else { .None }
+    let known: (Option<f64>, Option<f64>) = if (c.is_row) { (known_main, .None) } else { (.None, known_main) }
+    let axis: RequestedAxis = if (c.is_row) { .Vertical } else { .Horizontal }
+    let main_space: AvailableSpace = .Definite(it.target_main)
+    let got = flex_measure(mut t, it.node, c, axis, known, axis_space(c.is_row, main_space, cross_space), measurer)
+    // Fit-content: wider than the column wraps in the width there is, but gets no smaller than its smallest content.
+    if (!c.is_row && shrink_to_fit && keyword is .None && cross_space == .MaxContent && offered is .Definite(_) && stretch is .Some(room)) {
+        if (got.width > room) {
+            let least = flex_measure(mut t, it.node, c, axis, known, axis_space(false, main_space, .MinContent), measurer)
+            got = if (least.width >= room) { least } else { flex_measure(mut t, it.node, c, axis, known, axis_space(false, main_space, .Definite(room)), measurer) }
+            if (least.width < room) { got.width = std.f64.min(got.width, room) }
+        }
+    }
+    if (got.first_baseline is .Some(_)) { it.first_baseline = got.first_baseline }
+    let size = if (c.is_row) { got.height } else { got.width }
+    it.target_cross = std.f64.max(clamp_opt(size, lo, hi), inset_cross)
+}
+
+priv fn flex_baselines(
+    mut t: LayoutTree,
+    mut items: Vec<FlexItem>,
+    styles: [LayoutStyle],
+    c: FlexConsts,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) {
+    for i in 0..items.len() {
+        let it = items[i]
+        if (!it.aligns_baseline(c)) { continue }
+        let known_h: Option<f64> = if (it.target_cross > 0.0 && it.height_is_definite(styles[i], c)) { .Some(it.target_cross) } else { .None }
+        let got = flex_measure(
+            mut t, it.node, c, .Both, (.Some(it.target_main), known_h),
+            SizeSpace { width: .Definite(it.target_main), height: .MaxContent }, measurer, true,
+        )
+        items[i].first_baseline = got.first_baseline
+        items[i].baseline = clip_baseline(items[i].first_baseline ?? got.height, got.height, styles[i]) + it.margin_cross_start
+    }
+}
+
+priv fn flex_line_cross_sizes(items: [FlexItem], mut lines: Vec<FlexLine>, c: FlexConsts) {
+    if (!c.is_wrap && c.has_definite_cross && lines.len() == 1) {
+        lines[0].cross_size = c.inner_cross
+        return
+    }
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let ascent = 0.0
+        for i in line.start..line.end {
+            if (items[i].aligns_baseline(c)) { ascent = std.f64.max(ascent, items[i].baseline) }
+        }
+        let size = 0.0
+        for i in line.start..line.end {
+            let it = items[i]
+            let outer = it.target_cross + it.cross_margins()
+            size = std.f64.max(size, if (it.aligns_baseline(c)) { ascent - it.baseline + outer } else { outer })
+        }
+        lines[li].cross_size = size
+    }
+    if (!c.is_wrap && lines.len() == 1) {
+        let hi: Option<f64> = match c.max_cross { .Some(m) => .Some(std.f64.max(m - c.inset_cross, 0.0)), .None => .None }
+        lines[0].cross_size = clamp_opt(lines[0].cross_size, opt_add(c.min_cross, 0.0 - c.inset_cross), hi)
+    }
+}
+
+priv fn sum_line_cross(lines: [FlexLine], gap: f64) -> f64 {
+    let sum = sum_gaps(gap, lines.len())
+    for i in 0..lines.len() { sum += lines[i].cross_size }
+    sum
+}
+
+/// Stretch auto cross sizes to the line, then resolve cross auto margins and `align-self`.
+priv fn flex_align_cross(mut items: Vec<FlexItem>, styles: [LayoutStyle], line: FlexLine, c: FlexConsts) {
+    let (pct_w, _) = c.percent_axes()
+    let basis = c.percent_cross()
+    let ascent = 0.0
+    let descent = 0.0
+    for i in line.start..line.end {
+        let it = items[i]
+        let cs = styles[i]
+        let cross_dim = if (c.is_row) { cs.height } else { cs.width }
+        if (cross_dim == .Auto && it.align_self == .Stretch && !it.has_cross_auto()) {
+            let (_, _, _, inset_w, inset_h) = resolve_insets(cs, pct_w)
+            let raw = raw_bounds(cs, basis, basis, inset_w, inset_h)
+            let (lo, hi, inset) = if (c.is_row) { (raw.min_h, raw.max_h, inset_h) } else { (raw.min_w, raw.max_w, inset_w) }
+            let room = std.f64.max(line.cross_size - it.cross_margins(), 0.0)
+            items[i].target_cross = std.f64.max(clamp_opt(room, lo, hi), inset)
+        }
+        if (it.aligns_baseline(c)) {
+            ascent = std.f64.max(ascent, it.baseline)
+            descent = std.f64.max(descent, it.target_cross + it.cross_margins() - it.baseline)
+        }
+    }
+    let flip = c.is_wrap_reverse
+    let baseline_flip = if (!c.is_row && c.is_rtl && c.is_wrap) { !flip } else { flip }
+    for i in line.start..line.end {
+        let it = items[i]
+        let free = line.cross_size - it.target_cross - it.cross_margins()
+        if (it.cross_start_auto && it.cross_end_auto) {
+            items[i].margin_cross_start = free / 2.0
+            items[i].margin_cross_end = free / 2.0
+            items[i].offset_cross = free / 2.0
+            continue
+        }
+        if (it.cross_start_auto) {
+            items[i].margin_cross_start = free
+            items[i].offset_cross = free
+            continue
+        }
+        if (it.cross_end_auto) {
+            items[i].margin_cross_end = free
+            items[i].offset_cross = it.margin_cross_start
+            continue
+        }
+        let shift = match it.align_self {
+            .Start => 0.0
+            .End => free
+            .FlexStart | .Stretch | .Normal => if (flip) { free } else { 0.0 }
+            .FlexEnd => if (flip) { 0.0 } else { free }
+            .Center => free / 2.0
+            .Baseline => if (!c.is_row) {
+                if (baseline_flip) { free } else { 0.0 }
+            } else if (flip) {
+                line.cross_size - descent - it.baseline
+            } else {
+                ascent - it.baseline
+            }
+        }
+        items[i].offset_cross = it.margin_cross_start + shift
+    }
+}
+
+/// Space before the first item, then between items, for `justify-content` / `align-content`.
+priv fn flex_distribute(free: f64, count: u64, gap: f64, mode: AlignContent, reversed: bool) -> (f64, f64) {
+    let n = count.to_f64()
+    let room = std.f64.max(free, 0.0)
+    let start = if (reversed) { free } else { 0.0 }
+    let end = if (reversed) { 0.0 } else { free }
+    let spread = count > 1 && free > 0.0
+    match mode {
+        .Start => (0.0, gap)
+        .End => (free, gap)
+        .FlexStart => (start, gap)
+        .FlexEnd => (end, gap)
+        .Center => (free / 2.0, gap)
+        // Distributed keywords fall back when there is nothing to distribute.
+        .Stretch | .Normal => (if (spread) { 0.0 } else { start }, gap)
+        .SpaceBetween => if (spread) { (0.0, gap + room / (n - 1.0)) } else if (free > 0.0) { (start, gap) } else { (0.0, gap) }
+        .SpaceAround => if (spread) { (room / (2.0 * n), gap + room / n) } else { (room / 2.0, gap) }
+        .SpaceEvenly => if (spread) { (room / (n + 1.0), gap + room / (n + 1.0)) } else { (room / 2.0, gap) }
+    }
+}
+
+priv fn relative_offset(cs: LayoutStyle, cb_w: f64, cb_h: f64, is_rtl: bool) -> (f64, f64) {
+    if (cs.position != .Relative) { return (0.0, 0.0) }
+    let left = cs.inset.left.resolve(.Some(cb_w))
+    let right = opt_neg(cs.inset.right.resolve(.Some(cb_w)))
+    let dx = if (is_rtl) { opt_or(right, left) } else { opt_or(left, right) }
+    let dy = opt_or(cs.inset.top.resolve(.Some(cb_h)), opt_neg(cs.inset.bottom.resolve(.Some(cb_h))))
+    (dx ?? 0.0, dy ?? 0.0)
+}
+
+priv fn opt_neg(v: Option<f64>) -> Option<f64> {
+    match v {
+        .Some(x) => .Some(0.0 - x)
+        .None => .None
+    }
+}
+
+// ============================================================================
+// Container entry point
+// ============================================================================
+
+priv fn compute_flexbox(
+    mut t: LayoutTree,
+    nid: NodeId,
+    input: LayoutInput,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> LayoutOutput {
+    let idx = nid.index.to_u64()
+    let s = LayoutStyle.clone_style(t.nodes[idx].style)
+    let is_row = s.flex_direction.is_row()
+    let available = input.available
+    let parent_w = opt_or(input.parent_width, available.width.into_option())
+    let parent_h = opt_or(input.parent_height, available.height.into_option())
+    let (pad, brd, _, inset_w, inset_h) = resolve_insets(s, parent_w)
+    let raw = raw_bounds(s, parent_w, parent_h, inset_w, inset_h)
+    let known_w = opt_floor(input.known_width, inset_w)
+    let known_h = opt_floor(input.known_height, inset_h)
+    if (input.sizing_mode == .InherentSize) {
+        let (sw, sh) = sized_axes(s, parent_w, parent_h, inset_w, inset_h)
+        known_w = opt_or(known_w, opt_floor(sw, inset_w))
+        known_h = opt_or(known_h, opt_floor(sh, inset_h))
+    }
+    // A max width bounds the space content is measured in.
+    if (known_w is .None && raw.max_w is .Some(cap)) {
+        let over = match available.width { .Definite(v) => v > cap, .MaxContent => true, .MinContent => false }
+        if (cap > 0.0 && over) { available.width = .Definite(cap) }
+    }
+    if (input.run_mode == .ComputeSize && !input.wants_baseline && known_w is .Some(w) && known_h is .Some(h)) {
+        return LayoutOutput.from_outer_size(w, h)
+    }
+
+    let inner_w: Option<f64> = match known_w { .Some(w) => .Some(std.f64.max(w - inset_w, 0.0)), .None => .None }
+    let inner_h: Option<f64> = match known_h { .Some(h) => .Some(std.f64.max(h - inset_h, 0.0)), .None => .None }
+    let (known_main, known_cross) = if (is_row) { (known_w, known_h) } else { (known_h, known_w) }
+    let (inset_main, inset_cross) = if (is_row) { (inset_w, inset_h) } else { (inset_h, inset_w) }
+    let main_gap = if (is_row) { s.column_gap } else { s.row_gap }
+    let cross_gap = if (is_row) { s.row_gap } else { s.column_gap }
+    let c = FlexConsts {
+        is_row,
+        is_rtl: s.dir == .Rtl,
+        is_reverse: s.flex_direction.is_reverse(),
+        is_wrap: s.flex_wrap.is_wrap(),
+        is_wrap_reverse: s.flex_wrap.is_reverse(),
+        is_balanced: s.flex_wrap == .Balanced,
+        is_scroll_main: (if (is_row) { s.overflow_x } else { s.overflow_y }) == .Scroll,
+        gap_main: main_gap.resolve_or_zero(if (is_row) { inner_w } else { inner_h }),
+        gap_cross: cross_gap.resolve_or_zero(if (is_row) { inner_h } else { inner_w }),
+        justify_content: if (s.justify_content == .Normal) { .FlexStart } else { s.justify_content },
+        align_items: if (s.align_items == .Normal) { .Stretch } else { s.align_items },
+        align_content: if (s.align_content == .Normal) { .Stretch } else { s.align_content },
+        container_main: known_main ?? 0.0,
+        container_cross: known_cross ?? 0.0,
+        inner_main: (if (is_row) { inner_w } else { inner_h }) ?? 0.0,
+        inner_cross: (if (is_row) { inner_h } else { inner_w }) ?? 0.0,
+        inset_main,
+        inset_cross,
+        has_definite_main: known_main is .Some(_),
+        has_definite_cross: known_cross is .Some(_),
+        min_main: if (is_row) { raw.min_w } else { raw.min_h },
+        max_main: if (is_row) { raw.max_w } else { raw.max_h },
+        min_cross: if (is_row) { raw.min_h } else { raw.min_w },
+        max_cross: if (is_row) { raw.max_h } else { raw.max_w },
+    }
+
+    // In-flow items in `order`, ties in document order.
+    let kids = t.flow_kids(idx)
+    let flow: Vec<NodeId> = Vec.with_capacity(kids.len())
+    let has_oof = false
+    for i in 0..kids.len() {
+        let ks = t.nodes[kids[i].index.to_u64()].style
+        if (ks.display == .DisplayNone) {
+            if (input.run_mode == .PerformLayout) { hide_subtree(mut t, kids[i]) }
+            continue
+        }
+        if (ks.position.is_out_of_flow()) {
+            has_oof = true
+            continue
+        }
+        flow.push(kids[i])
+        let at = flow.len() - 1
+        let rank = ks.order
+        while (at > 0 && t.nodes[flow[at - 1].index.to_u64()].style.order > rank) {
+            flow[at] = flow[at - 1]
+            at -= 1
+        }
+        flow[at] = kids[i]
+    }
+    let items: Vec<FlexItem> = Vec.with_capacity(flow.len())
+    let styles: Vec<LayoutStyle> = Vec.with_capacity(flow.len())
+    for i in 0..flow.len() {
+        let cs = style_in_room(mut t, flow[i], if (is_row) { c.offered_main(available) } else { c.offered_cross(available) }, measurer)
+        let it = flex_item_from_style(flow[i], i.to_u32(), cs, c)
+        flex_base_size(mut t, mut it, cs, c, available, measurer)
+        items.push(it)
+        styles.push(cs)
+    }
+
+    // Lines.
+    let main_space = if (is_row) { available.width } else { available.height }
+    // As narrow as it can be, whatever it may be at most: every item breaks.
+    let limit: AvailableSpace = if (is_row && !c.has_definite_main && main_space == .MinContent) {
+        .MinContent
+    } else if (c.max_main is .Some(cap)) {
+        let hi = cap - inset_main
+        let room = if (c.has_definite_main) { c.inner_main } else { std.f64.min(main_space.unwrap_or(cap) - inset_main, hi) }
+        definite_floor(clamp_opt(room, opt_add(c.min_main, 0.0 - inset_main), .None))
+    } else if (c.has_definite_main) {
+        .Definite(c.inner_main)
+    } else if (!is_row) {
+        if (main_space == .MinContent) { .MinContent } else { .MaxContent }
+    } else {
+        match main_space { .Definite(v) => definite_floor(v - inset_main), _ => main_space }
+    }
+    let lines = flex_collect_lines(items.view_of(), c, limit)
+
+    // Main size from content, then flexible lengths.
+    let from_content = main_space == .MaxContent || (main_space == .MinContent && !c.is_wrap)
+    let content_main: Option<f64> = .None
+    let provisional = c.percent_main()
+    if (!c.has_definite_main) {
+        let longest = 0.0
+        if (from_content && is_row) {
+            longest = flex_intrinsic_width(mut t, mut items, styles.view_of(), lines.view_of(), c, main_space, measurer)
+        } else {
+            for li in 0..lines.len() {
+                let sum = sum_gaps(c.gap_main, lines[li].end - lines[li].start)
+                for i in lines[li].start..lines[li].end { sum += items[i].hypothetical_outer_main }
+                longest = std.f64.max(longest, sum)
+            }
+        }
+        let outer = longest + inset_main
+        if (lines.len() > 1 && !c.is_balanced && main_space is .Definite(v)) { outer = std.f64.max(outer, v) }
+        let clamped = std.f64.max(clamp_opt(outer, c.min_main, c.max_main), inset_main)
+        let inner = clamped - inset_main
+        let gap = main_gap.resolve_or_zero(.Some(inner))
+        if (from_content) { content_main = .Some(inner) }
+        if (gap != c.gap_main || clamped != outer || from_content) { provisional = .Some(inner) }
+        c.gap_main = gap
+    }
+    for li in 0..lines.len() { flex_resolve_lengths(mut items, lines[li], provisional, c) }
+    for i in 0..items.len() {
+        items[i].outer_target_main = items[i].target_main + items[i].main_margins()
+        flex_hypothetical_cross(mut t, mut items[i], styles[i], c, available, measurer)
+    }
+    if (is_row) { flex_baselines(mut t, mut items, styles.view_of(), c, measurer) }
+
+    // Line cross sizes; `align-content: stretch` shares what is left.
+    flex_line_cross_sizes(items.view_of(), mut lines, c)
+    if (c.has_definite_cross && c.align_content == .Stretch && lines.len() > 0) {
+        let free = c.inner_cross - sum_line_cross(lines.view_of(), c.gap_cross)
+        if (free > 0.0) {
+            let each = free / lines.len().to_f64()
+            for li in 0..lines.len() { lines[li].cross_size += each }
+        }
+    }
+    let total_cross = sum_line_cross(lines.view_of(), c.gap_cross)
+
+    // Container size.
+    c.container_main = match known_main {
+        .Some(v) => v
+        .None => {
+            let longest = content_main ?? 0.0
+            if (content_main is .None) {
+                for li in 0..lines.len() {
+                    let sum = sum_gaps(c.gap_main, lines[li].end - lines[li].start)
+                    for i in lines[li].start..lines[li].end {
+                        let overflow = if (is_row) { styles[i].overflow_x } else { styles[i].overflow_y }
+                        sum += (if (overflow == .Scroll) { clamp_opt(items[i].flex_basis, .None, items[i].max_main) } else { items[i].target_main }) + items[i].main_margins()
+                    }
+                    longest = std.f64.max(longest, sum)
+                }
+            }
+            let outer = longest + inset_main
+            if (lines.len() > 1 && !c.is_balanced && main_space is .Definite(v)) { outer = std.f64.max(outer, v) }
+            std.f64.max(clamp_opt(outer, c.min_main, c.max_main), inset_main)
+        }
+    }
+    c.inner_main = std.f64.max(c.container_main - inset_main, 0.0)
+    if (known_cross is .None) {
+        c.container_cross = std.f64.max(clamp_opt(total_cross + inset_cross, c.min_cross, c.max_cross), inset_cross)
+        c.inner_cross = total_cross
+    }
+    for li in 0..lines.len() { flex_align_cross(mut items, styles.view_of(), lines[li], c) }
+    let (lead, between) = flex_distribute(c.inner_cross - total_cross, lines.len(), c.gap_cross, c.align_content, c.is_wrap_reverse)
+    let cursor = if (is_row) { pad.top + brd.top } else { pad.left + brd.left }
+    for k in 0..lines.len() {
+        let li = if (c.is_wrap_reverse) { lines.len() - 1 - k } else { k }
+        cursor += if (k == 0) { lead } else { between }
+        lines[li].offset_cross = cursor
+        cursor += lines[li].cross_size
+    }
+
+    let (width, height) = if (is_row) { (c.container_main, c.container_cross) } else { (c.container_cross, c.container_main) }
+    let client_w = std.f64.max(width - brd.horizontal(), 0.0)
+    let client_h = std.f64.max(height - brd.vertical(), 0.0)
+    let content_w = client_w
+    let content_h = client_h
+    let start_main = if (is_row) { pad.left + brd.left } else { pad.top + brd.top }
+
+    for li in 0..lines.len() {
+        flex_place_main(mut items, lines[li], start_main, c)
+    }
+    if (input.run_mode == .PerformLayout) {
+        for i in 0..items.len() {
+            let it = items[i]
+            let cs = styles[i]
+            let cross = line_offset(lines.view_of(), i) + it.offset_cross
+            let (x, y, w, h) = if (is_row) {
+                (it.offset_main, cross, it.target_main, it.target_cross)
+            } else {
+                (cross, it.offset_main, it.target_cross, it.target_main)
+            }
+            if (c.is_rtl) { x = width - (pad.right + brd.right) - (x - pad.left - brd.left) - w }
+            let (cb_w, cb_h) = if (is_row) { (c.inner_main, c.inner_cross) } else { (c.inner_cross, c.inner_main) }
+            let (dx, dy) = relative_offset(cs, cb_w, cb_h, c.is_rtl)
+            let definite_h = it.height_is_definite(cs, c)
+            let out = compute_node(mut t, it.node, LayoutInput {
+                run_mode: .PerformLayout,
+                sizing_mode: .InherentSize,
+                axis: .Both,
+                available: SizeSpace { width: .Definite(w), height: if (definite_h) { .Definite(h) } else { .MaxContent } },
+                known_width: .Some(w),
+                known_height: if (definite_h) { .Some(h) } else { .None },
+                parent_width: .Some(cb_w),
+                // Half of a height that comes from the content is no height.
+                parent_height: if (definite_h || (if (is_row) { c.has_definite_cross } else { c.has_definite_main })) { .Some(cb_h) } else { .None },
+                collapsible_top: false,
+                collapsible_bottom: false,
+            }, measurer)
+            if (out.first_baseline is .Some(_)) { items[i].first_baseline = out.first_baseline }
+            let cidx = it.node.index.to_u64()
+            t.nodes[cidx].layout.x = x + dx
+            t.nodes[cidx].layout.y = y + dy
+            t.nodes[cidx].layout.width = w
+            t.nodes[cidx].layout.height = h
+            t.nodes[cidx].layout.content_width = out.content_width
+            t.nodes[cidx].layout.content_height = out.content_height
+            t.nodes[cidx].layout.order = it.order
+            let reach_w = if (cs.overflow_x == .Visible) { std.f64.max(w, out.content_width) } else { w }
+            let reach_h = if (cs.overflow_y == .Visible) { std.f64.max(h, out.content_height) } else { h }
+            content_w = std.f64.max(content_w, x + dx - brd.left + reach_w)
+            content_h = std.f64.max(content_h, y + dy - brd.top + reach_h)
+        }
+        if (has_oof) {
+            for i in 0..kids.len() {
+                let ks = t.nodes[kids[i].index.to_u64()].style
+                if (ks.display != .DisplayNone && ks.position.is_out_of_flow()) {
+                    let at = flex_static_position(ks, c, pad, brd, width, height)
+                    layout_oof_child(mut t, kids[i], brd.left, brd.top, client_w, client_h, at, measurer)
+                }
+            }
+        }
+    }
+
+    // Sizing passes measured the baseline item before it was stretched.
+    if (input.run_mode == .ComputeSize && input.wants_baseline && lines.len() > 0) {
+        let pick = flex_baseline_item(items.view_of(), lines.view_of(), c)
+        let it = items[pick]
+        if (!it.aligns_baseline(c)) {
+            let (w, h) = if (is_row) { (it.target_main, it.target_cross) } else { (it.target_cross, it.target_main) }
+            let known_item_h: Option<f64> = if (it.height_is_definite(styles[pick], c)) { .Some(h) } else { .None }
+            let got = flex_measure(mut t, it.node, c, .Both, (.Some(w), known_item_h), SizeSpace { width: .Definite(w), height: .MaxContent }, measurer, true)
+            items[pick].first_baseline = got.first_baseline
+        }
+    }
+
+    LayoutOutput {
+        width,
+        height,
+        content_width: content_w,
+        content_height: content_h,
+        first_baseline: flex_container_baseline(items.view_of(), styles.view_of(), lines.view_of(), c),
+    }
+}
+
+/// `justify-content` and main auto margins: sets every `offset_main` on the line.
+priv fn flex_place_main(mut items: Vec<FlexItem>, line: FlexLine, start: f64, c: FlexConsts) {
+    let count = line.end - line.start
+    let free = c.inner_main - sum_gaps(c.gap_main, count)
+    let autos: f64 = 0.0
+    for i in line.start..line.end {
+        free -= items[i].outer_target_main
+        if (items[i].main_start_auto) { autos += 1.0 }
+        if (items[i].main_end_auto) { autos += 1.0 }
+    }
+    if (free > 0.0 && autos > 0.0) {
+        let each = free / autos
+        for i in line.start..line.end {
+            if (items[i].main_start_auto) { items[i].margin_main_start = each }
+            if (items[i].main_end_auto) { items[i].margin_main_end = each }
+        }
+        free = 0.0
+    }
+    let (lead, between) = flex_distribute(free, count, c.gap_main, c.justify_content, c.is_reverse)
+    let cursor = start + lead
+    for step in 0..count {
+        let i = if (c.is_reverse) { line.end - 1 - step } else { line.start + step }
+        if (step > 0) { cursor += between }
+        items[i].offset_main = cursor + items[i].margin_main_start
+        cursor += items[i].target_main + items[i].main_margins()
+    }
+}
+
+priv fn line_offset(lines: [FlexLine], item: u64) -> f64 {
+    for li in 0..lines.len() {
+        if (item < lines[li].end) { return lines[li].offset_cross }
+    }
+    0.0
+}
+
+/// The item whose baseline becomes the container's.
+priv fn flex_baseline_item(items: [FlexItem], lines: [FlexLine], c: FlexConsts) -> u64 {
+    let line = lines[if (c.is_wrap_reverse) { lines.len() - 1 } else { 0 }]
+    if (!c.is_row) { return if (c.is_reverse) { line.end - 1 } else { line.start } }
+    for i in line.start..line.end {
+        if (items[i].aligns_baseline(c)) { return i }
+    }
+    line.start
+}
+
+/// A scroll container's baseline stays inside its box.
+priv fn clip_baseline(base: f64, size: f64, cs: LayoutStyle) -> f64 {
+    if (cs.overflow_y == .Hidden || cs.overflow_y == .Scroll) { std.f64.max(std.f64.min(base, size), 0.0) } else { base }
+}
+
+priv fn flex_container_baseline(items: [FlexItem], styles: [LayoutStyle], lines: [FlexLine], c: FlexConsts) -> Option<f64> {
+    if (lines.len() == 0) { return .None }
+    let line = lines[if (c.is_wrap_reverse) { lines.len() - 1 } else { 0 }]
+    let pick = flex_baseline_item(items, lines, c)
+    let it = items[pick]
+    if (!c.is_row) {
+        let base = clip_baseline(it.first_baseline ?? it.target_main, it.target_main, styles[pick])
+        return .Some(it.offset_main + base)
+    }
+    let inner = if (it.aligns_baseline(c) && it.baseline != 0.0) {
+        it.baseline - it.margin_cross_start
+    } else {
+        it.first_baseline ?? it.target_cross
+    }
+    .Some(line.offset_cross + it.offset_cross + clip_baseline(inner, it.target_cross, styles[pick]))
+}
+
+/// Static position of an out-of-flow child: the content box edge its alignment picks.
+priv fn flex_static_position(cs: LayoutStyle, c: FlexConsts, pad: Edges, brd: Edges, width: f64, height: f64) -> StaticPosition {
+    let main_rev = if (c.is_row) { c.is_reverse != c.is_rtl } else { c.is_reverse }
+    let cross_rev = if (c.is_row) { c.is_wrap_reverse } else { c.is_wrap_reverse != c.is_rtl }
+    let main_edge: AxisStaticEdge = match c.justify_content {
+        .Start => if (c.is_row && c.is_rtl) { .End } else { .Start }
+        .End => if (c.is_row && c.is_rtl) { .Start } else { .End }
+        .FlexEnd => if (main_rev) { .Start } else { .End }
+        .Center | .SpaceAround | .SpaceEvenly => .Center
+        _ => if (main_rev) { .End } else { .Start }
+    }
+    let cross_edge: AxisStaticEdge = match cs.align_self ?? c.align_items {
+        .Center => .Center
+        .Start | .Baseline => if (!c.is_row && c.is_rtl) { .End } else { .Start }
+        .End => if (!c.is_row && c.is_rtl) { .Start } else { .End }
+        .FlexEnd => if (cross_rev) { .Start } else { .End }
+        _ => if (cross_rev) { .End } else { .Start }
+    }
+    let x0 = pad.left
+    let x1 = width - brd.horizontal() - pad.right
+    let y0 = pad.top
+    let y1 = height - brd.vertical() - pad.bottom
+    StaticPosition {
+        x: AxisStaticPosition { area_start: x0, area_end: x1, edge: if (c.is_row) { main_edge } else { cross_edge }, safe: false },
+        y: AxisStaticPosition { area_start: y0, area_end: y1, edge: if (c.is_row) { cross_edge } else { main_edge }, safe: false },
+    }
+}

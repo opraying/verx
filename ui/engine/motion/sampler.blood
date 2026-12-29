@@ -1,0 +1,142 @@
+/// Plays changes by computing them: for platforms without a compositor of their own that can,
+/// and for tests. The host asks for the values of each frame and writes them.
+namespace ui_motion
+
+/// `start` is none until the first frame that shows it.
+struct Playing { node: u32, change: Change, start: Option<f64> }
+@derive(Copy)
+struct Leaving { node: u32, long: f64, start: Option<f64> }
+
+/// A value to show now in place of the one the view holds.
+@derive(Copy, Eq, Show)
+pub struct Shown { pub node: u32, pub channel: Channel, pub value: Sample }
+
+pub struct Sampler {
+    playing: Vec<Playing>
+    leaving: Vec<Leaving>
+    /// The time of the last frame; none at rest, when that would be long ago.
+    now: Option<f64>
+}
+
+pub fn Sampler.new() -> Sampler { Sampler { playing: [], leaving: [], now: .None } }
+
+/// Whether there is a next frame to compute.
+pub fn Sampler.is_active(s: Sampler) -> bool { !s.playing.is_empty() || !s.leaving.is_empty() }
+
+fn since(start: Option<f64>, now: Option<f64>) -> f64 {
+    match (start, now) {
+        (.Some(a), .Some(b)) => b - a
+        _ => 0.0
+    }
+}
+
+/// What plays now, and for how many seconds it has. For tests.
+pub struct Played { pub node: u32, pub change: Change, pub since: f64 }
+pub fn Sampler.playing(s: Sampler) -> Vec<Played> { [Played { node: p.node, change: p.change.clone(), since: since(p.start, s.now) } for p in s.playing] }
+
+/// What `channel` of `node` shows, if something plays there.
+pub fn Sampler.shown(s: Sampler, node: u32, channel: Channel) -> Option<Sample> {
+    let base: Option<Sample> = .None
+    let model: Option<Sample> = .None
+    for p in s.playing {
+        if p.node != node || p.change.channel != channel { continue }
+        model = .Some(p.change.to)
+        if !p.change.adds() { base = .Some(p.change.at(since(p.start, s.now))) }
+    }
+    let value = base ?? model?
+    for p in s.playing {
+        if p.node != node || p.change.channel != channel || !p.change.adds() { continue }
+        value = value.add(p.change.at(since(p.start, s.now)), 1.0).add(p.change.to, -1.0)
+    }
+    .Some(value)
+}
+
+/// How much of each number a second `channel` of `node` moves at.
+fn Sampler.speed(s: Sampler, node: u32, channel: Channel) -> Option<Sample> {
+    let all: Option<Sample> = .None
+    for p in s.playing {
+        if p.node != node || p.change.channel != channel { continue }
+        let own = p.change.speed_at(since(p.start, s.now))
+        all = if all is .Some(sum) && sum.same_kind(own) { .Some(sum.add(own, 1.0)) } else { .Some(own) }
+    }
+    all
+}
+
+/// Show `node` going to values it already holds.
+pub fn Sampler.apply(mut s: Sampler, node: u32, move changes: Vec<Change>) {
+    for change in move changes {
+        if !change.adds() {
+            let channel = change.channel
+            if s.shown(node, channel) is .Some(now) { change = change.taking_over(now, s.speed(node, channel) ?? now.add(now, -1.0)) }
+            s.playing.retain({ p => p.node != node || p.channel_is_not(channel) })
+        }
+        if !change.is_idle() { s.playing.push(Playing { node, change, start: s.now }) }
+    }
+}
+
+fn Playing.channel_is_not(p: Playing, channel: Channel) -> bool { p.change.channel != channel }
+
+/// Play a way out. Whether there is one to wait for; `take_gone` tells when it is over.
+pub fn Sampler.retire(mut s: Sampler, node: u32, move changes: Vec<Change>) -> bool {
+    let long: f64 = 0.0
+    for c in changes { if !c.is_idle() { long = long.max(c.lasts()) } }
+    if long <= 0.0 { return false }
+    let all = changes.clone()
+    s.apply(node, move changes)
+    // What is seen at its end already stays there: the view holds the values from before, and these are not to be seen again.
+    for c in all { if !c.adds() && !c.is_idle() && s.shown(node, c.channel) is .None { s.playing.push(Playing { node, change: c.resting(), start: s.now }) } }
+    s.leaving.push(Leaving { node, long, start: s.now })
+    true
+}
+
+/// The view has another value now, without a motion of its own, as something in the hand: what is on its way in `channel` goes to that, from
+/// as far away as it is.
+pub fn Sampler.stands(mut s: Sampler, node: u32, channel: Channel, value: Sample) {
+    if s.playing.is_empty() { return }
+    let last: Option<Sample> = .None
+    for p in s.playing { if p.node == node && p.change.channel == channel && p.change.adds() { last = .Some(p.change.to) } }
+    let .Some(was) = last else { return }
+    if was == value || !was.same_kind(value) { return }
+    for i in 0..s.playing.len() {
+        if s.playing[i].node == node && s.playing[i].change.channel == channel && s.playing[i].change.adds() { s.playing[i].change.goes_by(value.less(was)) }
+    }
+}
+
+/// Forget the node.
+pub fn Sampler.cancel(mut s: Sampler, node: u32) {
+    s.playing.retain({ p => p.node != node })
+    s.leaving.retain({ l => l.node != node })
+}
+
+/// Go to the time `now`, in seconds, and return what to show: once more, with the final value,
+/// for a channel that has just come to rest.
+pub fn Sampler.step(mut s: Sampler, now: f64) -> Vec<Shown> {
+    s.now = .Some(now)
+    for i in 0..s.playing.len() { if s.playing[i].start is .None { s.playing[i].start = .Some(now) } }
+    for i in 0..s.leaving.len() { if s.leaving[i].start is .None { s.leaving[i].start = .Some(now) } }
+    let out: Vec<Shown> = []
+    for p in s.playing {
+        let (node, channel) = (p.node, p.change.channel)
+        if out.any({ o => o.node == node && o.channel == channel }) { continue }
+        if s.shown(node, channel) is .Some(value) { out.push(Shown { node, channel, value }) }
+    }
+    // On the way out the end is seen until the node goes. And one that adds up and is over stays as long as others that it adds to: it
+    // may be the last that began, and all go to where that goes.
+    let still = [p.change.adds() && since(p.start, .Some(now)) < p.change.lasts() for p in s.playing]
+    let on: Vec<(u32, Channel)> = []
+    for i in 0..still.len() { if still[i] { on.push((s.playing[i].node, s.playing[i].change.channel)) } }
+    s.playing.retain({ p => since(p.start, .Some(now)) < p.change.lasts() || s.leaving.any({ l => l.node == p.node }) || p.change.adds() && on.any({ o => o.0 == p.node && o.1 == p.change.channel }) })
+    if !s.is_active() { s.now = .None }
+    out
+}
+
+/// The nodes whose way out is over. The host removes them.
+pub fn Sampler.take_gone(mut s: Sampler) -> Vec<u32> {
+    let now = s.now
+    let gone = [l.node for l in s.leaving if l.start is .Some(_) && since(l.start, now) >= l.long]
+    s.leaving.retain({ l => l.start is .None || since(l.start, now) < l.long })
+    // What holds it in its place while others close up may play longer than its way out: else it would jump at the end.
+    s.playing.retain({ p => !gone.contains(p.node) || since(p.start, now) < p.change.lasts() })
+    if !s.is_active() { s.now = .None }
+    gone
+}

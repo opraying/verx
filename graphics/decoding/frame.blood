@@ -1,0 +1,462 @@
+/// The JPEG files that `image` does not read, or not so that all is left of them: with four inks, larger than it allows, a part of a TIFF, or
+/// one that ends too early, as after a broken connection. What is missing of that is gray.
+/// The numbers of each part of a color come out as they are in the file.
+namespace decoding
+
+/// Where the reading of the bits is.
+@derive(Copy)
+struct Bits {
+    at: u64
+    held: u64 = 0
+    count: u64 = 0
+    /// How many there were after the end, all zeros.
+    beyond: u64 = 0
+}
+
+/// At least 48 bits. A mark ends them, and what is asked for after that are zeros.
+fn Bits.fill(mut s: Bits, b: [u8]) {
+    while s.count <= 56 {
+        let v: u64 = 0
+        if s.at < b.len() && (b[s.at] != 0xFF || (s.at + 1 < b.len() && b[s.at + 1] == 0)) {
+            v = b[s.at].to_u64()
+            s.at += if v == 0xFF { 2 } else { 1 }
+        } else { s.beyond += 8 }
+        s.held |= v << (56 - s.count)
+        s.count += 8
+    }
+}
+
+fn Bits.take(mut s: Bits, b: [u8], n: u64) -> i32 {
+    if n == 0 { return 0i32 }
+    if s.count < n { s.fill(b) }
+    let v = (s.held >> (64 - n)).to_i32()
+    s.held <<= n
+    s.count -= n
+    v
+}
+
+/// A number of `n` bits, whose lower half stands for those below zero.
+fn Bits.signed(mut s: Bits, b: [u8], n: u64) -> i32 {
+    let v = s.take(b, n)
+    if n > 0 && v < (1i32 << (n - 1).to_i32()) { v - (1i32 << n.to_i32()) + 1 } else { v }
+}
+
+struct Codes {
+    /// For the next nine bits: how long the code is and what it says. 0 for a longer one.
+    short: Vec<u16>
+    /// For each length what the first code beyond is, to compare with sixteen bits, and where its numbers are.
+    ends: [u32; 18]
+    from: [i64; 18]
+    says: Vec<u8>
+}
+
+fn Codes.none() -> Codes { Codes { short: [], ends: [0; 18], from: [0; 18], says: [] } }
+
+fn Codes.of(counts: [u8], says: [u8]) -> Option<Codes> {
+    let c = Codes { short: [0u16 for _ in 0..512u64], ends: [0; 18], from: [0; 18], says: says.to_vec() }
+    let (code, i): (u64, u64) = (0, 0)
+    for size in 1..17u64 {
+        c.from[size] = i.to_i64() - code.to_i64()
+        for _ in 0..counts[size - 1].to_u64() {
+            if i >= says.len() || code >= 1u64 << size { return .None }
+            if size <= 9 {
+                let first = code << (9 - size)
+                for k in 0..1u64 << (9 - size) { c.short[first + k] = (size * 256 + says[i].to_u64()).to_u16() }
+            }
+            code += 1
+            i += 1
+        }
+        c.ends[size] = (code << (16 - size)).to_u32()
+        code <<= 1
+    }
+    .Some(c)
+}
+
+fn Bits.code(mut s: Bits, b: [u8], c: Codes) -> u64 {
+    if s.count < 16 { s.fill(b) }
+    let e = c.short[s.held >> 55].to_u64()
+    if e != 0 {
+        s.held <<= e >> 8
+        s.count -= e >> 8
+        return e & 255
+    }
+    let top = (s.held >> 48).to_u32()
+    for size in 10..17u64 {
+        if top < c.ends[size] {
+            let i = (s.held >> (64 - size)).to_i64() + c.from[size]
+            s.held <<= size
+            s.count -= size
+            return if i >= 0 && i.to_u64() < c.says.len() { c.says[i.to_u64()].to_u64() } else { 0 }
+        }
+    }
+    // No code is like this. The end is near.
+    s.held <<= 16
+    s.count -= 16
+    s.beyond += 16
+    0
+}
+
+/// One of the parts a color has, such as its light.
+struct Plane {
+    id: u8
+    /// How many blocks it has where the finest has the most.
+    h: u64
+    v: u64
+    table: u64
+    /// Blocks in a row and a column: all there are, and those that are seen.
+    across: u64 = 0
+    down: u64 = 0
+    seen_across: u64 = 0
+    seen_down: u64 = 0
+    /// So many pixels wide and high does each block become.
+    size: u64 = 8
+    dots: Vec<u8> = []
+    /// For files that come finer and finer: the numbers of all blocks, or the first of each.
+    held: Vec<i16> = []
+    dc: u64 = 0
+    ac: u64 = 0
+    last: i32 = 0i32
+    quant: [i32; 64] = [0i32; 64]
+}
+
+/// A picture of `count` numbers for each pixel.
+struct Frame {
+    wide: u64
+    high: u64
+    count: u64
+    dots: Vec<u8>
+    /// What Adobe's programs write down about the colors: 0 for none, 1 for light and two differences, 2 for that and black.
+    adobe: Option<u8>
+    ids: u32
+    jfif: bool
+}
+
+const LARGEST: u64 = 536_870_912
+
+/// The picture in eighths of its size: 1, 2, 4 or 8. `tables` come first; they are a file without a picture.
+fn read_frame(b: [u8], tables: [u8], eighths: u64) -> Option<Frame> {
+    let quants: Vec<[i32; 64]> = [[0i32; 64] for _ in 0..4u64]
+    let (dcs, acs): (Vec<Codes>, Vec<Codes>) = ([Codes.none() for _ in 0..4u64], [Codes.none() for _ in 0..4u64])
+    if !tables.is_empty() { read_marks(tables, mut quants, mut dcs, mut acs) }
+    let planes: Vec<Plane> = []
+    let out = Frame { wide: 0, high: 0, count: 0, dots: [], adobe: .None, ids: 0, jfif: false }
+    let (finer, every, most_h, most_v): (bool, u64, u64, u64) = (false, 0, 1, 1)
+    let (at, scans): (u64, u64) = (2, 0)
+    loop {
+        // What comes after the last scan may be missing.
+        while at + 1 < b.len() && !(b[at] == 0xFF && b[at + 1] != 0 && b[at + 1] != 0xFF && !(b[at + 1] >= 0xD0 && b[at + 1] <= 0xD7)) { at += 1 }
+        if at + 4 > b.len() || b[at + 1] == 0xD9 { break }
+        let (mark, body, end) = (b[at + 1], at + 4, at + 2 + be(b, at + 2, 2))
+        if end < body { return .None }
+        if end > b.len() { if scans == 0 { return .None }; break }
+        if mark == 0xDB || mark == 0xC4 { if !read_mark(mark, b[body..end], mut quants, mut dcs, mut acs) { return .None } }
+        else if mark == 0xDD { if end < body + 2 { return .None }; every = be(b, body, 2) }
+        else if mark == 0xE0 && at_is(b, body, b"JFIF\0") { out.jfif = true }
+        else if mark == 0xEE && at_is(b, body, b"Adobe") && end >= body + 12 { out.adobe = .Some(b[body + 11]) }
+        else if mark >= 0xC0 && mark <= 0xC2 {
+            if !planes.is_empty() || end < body + 6 || b[body] != 8 { return .None }
+            out.high = be(b, body + 1, 2)
+            out.wide = be(b, body + 3, 2)
+            out.count = b[body + 5].to_u64()
+            finer = mark == 0xC2
+            if out.wide == 0 || out.high == 0 || out.count == 0 || out.count > 4 || end < body + 6 + out.count * 3 { return .None }
+            for i in 0..out.count {
+                let one = body + 6 + i * 3
+                let (h, v) = ((b[one + 1] >> 4).to_u64(), (b[one + 1] & 15).to_u64())
+                if h == 0 || v == 0 || h > 4 || v > 4 || b[one + 2] > 3 { return .None }
+                most_h = std.num.max(most_h, h)
+                most_v = std.num.max(most_v, v)
+                planes.push(Plane { id: b[one], h, v, table: b[one + 2].to_u64() })
+                if i < 3 { out.ids = out.ids * 256 + b[one].to_u32() }
+            }
+            let (across, down, room): (u64, u64, u64) = (up(out.wide, 8 * most_h), up(out.high, 8 * most_v), 0)
+            for p in mut planes {
+                p.across = across * p.h
+                p.down = down * p.v
+                p.seen_across = up(up(out.wide * p.h, most_h), 8)
+                p.seen_down = up(up(out.high * p.v, most_v), 8)
+                p.size = eighths
+                // The coarser part comes out larger instead of being made larger after.
+                while p.size < 8 && p.size * 2 * p.h <= eighths * most_h && p.size * 2 * p.v <= eighths * most_v { p.size *= 2 }
+                room += p.across * p.down * (p.size * p.size + if finer { if p.size == 1 { 2 } else { 128 } } else { 0 })
+            }
+            if room > LARGEST { return .None }
+            for p in mut planes {
+                p.dots = std.Vec.filled<u8>(p.across * p.down * p.size * p.size, 128u8)
+                if finer { p.held = std.Vec.filled<i16>(p.across * p.down * (if p.size == 1 { 1 } else { 64 }), 0i16) }
+            }
+        }
+        else if mark == 0xDA {
+            scans += 1
+            let n = b[body].to_u64()
+            if planes.is_empty() || n == 0 || n > planes.len() || end < body + 4 + n * 2 || scans > 256 { return .None }
+            let which: Vec<u64> = []
+            for i in 0..n {
+                let one = body + 1 + i * 2
+                for j in 0..planes.len() { if planes[j].id == b[one] {
+                    planes[j].dc = (b[one + 1] >> 4).to_u64() & 3
+                    planes[j].ac = (b[one + 1] & 15).to_u64() & 3
+                    which.push(j)
+                } }
+            }
+            if which.len() != n { return .None }
+            for j in which { planes[j].quant = quants[planes[j].table] }
+            let how = body + 1 + n * 2
+            let scan = Scan { first: b[how].to_u64(), last: b[how + 1].to_u64(), before: (b[how + 2] >> 4).to_u64(), low: (b[how + 2] & 15).to_u64(), every, finer }
+            if scan.first > scan.last || scan.last > 63 || scan.low > 13 || (scan.first > 0 && n != 1) { return .None }
+            at = scan.read(b, end, which, mut planes, dcs, acs, up(out.wide, 8 * most_h), up(out.high, 8 * most_v))?
+            continue
+        }
+        at = end
+    }
+    if scans == 0 { return .None }
+    if finer { for p in mut planes { p.finish() } }
+    out.join(planes, eighths, most_h, most_v)
+    .Some(out)
+}
+
+/// What is damaged may have any number.
+fn short(v: i32) -> i16 { std.num.max(std.num.min(v, 32767i32), -32768i32).to_i16() }
+
+fn up(v: u64, by: u64) -> u64 { (v + by - 1) / by }
+
+fn read_marks(b: [u8], mut quants: Vec<[i32; 64]>, mut dcs: Vec<Codes>, mut acs: Vec<Codes>) {
+    let at: u64 = 2
+    while at + 4 <= b.len() && b[at] == 0xFF && b[at + 1] != 0xD9 {
+        let end = at + 2 + be(b, at + 2, 2)
+        if end < at + 4 || end > b.len() || !read_mark(b[at + 1], b[at + 4..end], mut quants, mut dcs, mut acs) { return }
+        at = end
+    }
+}
+
+/// The tables of one mark. False if they are damaged.
+fn read_mark(mark: u8, b: [u8], mut quants: Vec<[i32; 64]>, mut dcs: Vec<Codes>, mut acs: Vec<Codes>) -> bool {
+    let at: u64 = 0
+    if mark == 0xDB {
+        while at < b.len() {
+            let (which, wide) = ((b[at] & 15).to_u64(), if b[at] >> 4 == 0 { 1u64 } else { 2 })
+            if which > 3 || at + 1 + 64 * wide > b.len() { return false }
+            for i in 0..64u64 { quants[which][image.jpeg.ZIGZAG[i].to_u64()] = be(b, at + 1 + i * wide, wide).to_i32() }
+            at += 1 + 64 * wide
+        }
+    } else if mark == 0xC4 {
+        while at < b.len() {
+            if at + 17 > b.len() || (b[at] & 15) > 3 { return false }
+            let n: u64 = 0
+            for i in 0..16u64 { n += b[at + 1 + i].to_u64() }
+            if n > 256 || at + 17 + n > b.len() { return false }
+            let .Some(c) = Codes.of(b[at + 1..at + 17], b[at + 17..at + 17 + n]) else { return false }
+            if b[at] >> 4 == 0 { dcs[(b[at] & 15).to_u64()] = c } else { acs[(b[at] & 15).to_u64()] = c }
+            at += 17 + n
+        }
+    }
+    true
+}
+
+/// One way through the file.
+@derive(Copy)
+struct Scan { first: u64, last: u64, before: u64, low: u64, every: u64, finer: bool }
+
+/// Where the next mark is.
+fn Scan.read(scan: Scan, b: [u8], from: u64, which: Vec<u64>, mut planes: Vec<Plane>, dcs: Vec<Codes>, acs: Vec<Codes>, across: u64, down: u64) -> Option<u64> {
+    let s = Bits { at: from }
+    for i in which {
+        planes[i].last = 0
+        if (scan.first == 0 && scan.before == 0 && dcs[planes[i].dc].short.is_empty()) || (scan.last > 0 && acs[planes[i].ac].short.is_empty()) { return .None }
+    }
+    // The finer numbers are of no use for a picture of one pixel for each block.
+    if scan.first > 0 && planes[which[0]].size == 1 { return .Some(from) }
+    let alone = which.len() == 1
+    let (wide, high) = if alone { (planes[which[0]].seen_across, planes[which[0]].seen_down) } else { (across, down) }
+    let (until, run): (u64, u64) = (scan.every, 0)
+    for y in 0..high { for x in 0..wide {
+        if scan.every > 0 && until == 0 {
+            // A mark says that all begins anew.
+            while s.at + 1 < b.len() && !(b[s.at] == 0xFF && b[s.at + 1] != 0 && b[s.at + 1] != 0xFF) { s.at += 1 }
+            if s.at + 1 >= b.len() || b[s.at + 1] < 0xD0 || b[s.at + 1] > 0xD7 { return .Some(s.at) }
+            s = Bits { at: s.at + 2 }
+            for i in which { planes[i].last = 0 }
+            run = 0
+            until = scan.every
+        }
+        if scan.every > 0 { until -= 1 }
+        for i in which {
+            let (h, v) = if alone { (1u64, 1u64) } else { (planes[i].h, planes[i].v) }
+            for below in 0..v { for right in 0..h {
+                planes[i].block(mut s, b, scan, dcs[planes[i].dc], acs[planes[i].ac], x * h + right, y * v + below, mut run)
+            } }
+        }
+        // The file ends here, and the picture does not.
+        if s.beyond > 256 { return .Some(s.at) }
+    } }
+    .Some(s.at)
+}
+
+fn Plane.block(mut p: Plane, mut s: Bits, b: [u8], scan: Scan, dc: Codes, ac: Codes, x: u64, y: u64, mut run: u64) {
+    if !scan.finer {
+        let one: [i16; 64] = [0i16; 64]
+        p.last = short(p.last + s.signed(b, std.num.min(s.code(b, dc), 16))).to_i32()
+        one[0] = short(p.last)
+        let k: u64 = 1
+        while k < 64 {
+            let says = s.code(b, ac)
+            let (skip, size) = (says >> 4, says & 15)
+            if size == 0 { if skip < 15 { break }; k += 16; continue }
+            k += skip
+            let v = s.signed(b, size)
+            if k > 63 { break }
+            one[image.jpeg.ZIGZAG[k].to_u64()] = short(v)
+            k += 1
+        }
+        p.show(one[0..64], 0, x, y)
+        return
+    }
+    let step: u64 = if p.size == 1 { 1 } else { 64 }
+    let at = (y * p.across + x) * step
+    if scan.first == 0 {
+        if scan.before == 0 {
+            p.last = short(p.last + s.signed(b, std.num.min(s.code(b, dc), 16))).to_i32()
+            p.held[at] = short(p.last << scan.low.to_i32())
+        } else if s.take(b, 1) != 0 { p.held[at] = p.held[at] | (1i16 << scan.low.to_i16()) }
+        return
+    }
+    if scan.before == 0 {
+        if run > 0 { run -= 1; return }
+        let k = scan.first
+        while k <= scan.last {
+            let says = s.code(b, ac)
+            let (skip, size) = (says >> 4, says & 15)
+            if size == 0 {
+                if skip < 15 { run = (1u64 << skip) - 1 + s.take(b, skip).to_u64(); break }
+                k += 16
+                continue
+            }
+            k += skip
+            let v = s.signed(b, size)
+            if k > 63 { break }
+            p.held[at + image.jpeg.ZIGZAG[k].to_u64()] = short(v << scan.low.to_i32())
+            k += 1
+        }
+        return
+    }
+    p.refine(mut s, b, scan, ac, at, mut run)
+}
+
+/// One more bit for the numbers there are, and new ones among them.
+fn Plane.refine(mut p: Plane, mut s: Bits, b: [u8], scan: Scan, ac: Codes, at: u64, mut run: u64) {
+    let (more, k) = (1i16 << scan.low.to_i16(), scan.first)
+    if run == 0 {
+        while k <= scan.last {
+            let says = s.code(b, ac)
+            let (skip, size, new) = (says >> 4, says & 15, 0i16)
+            if size == 0 {
+                if skip < 15 { run = (1u64 << skip) + s.take(b, skip).to_u64(); break }
+            } else { new = if s.take(b, 1) != 0 { more } else { -more } }
+            while k <= scan.last {
+                let i = at + image.jpeg.ZIGZAG[k].to_u64()
+                if p.held[i] != 0 { p.sharpen(mut s, b, i, more) } else {
+                    if skip == 0 { if new != 0 { p.held[i] = new }; k += 1; break }
+                    skip -= 1
+                }
+                k += 1
+            }
+        }
+    }
+    if run > 0 {
+        while k <= scan.last {
+            let i = at + image.jpeg.ZIGZAG[k].to_u64()
+            if p.held[i] != 0 { p.sharpen(mut s, b, i, more) }
+            k += 1
+        }
+        run -= 1
+    }
+}
+
+fn Plane.sharpen(mut p: Plane, mut s: Bits, b: [u8], i: u64, more: i16) {
+    let v = p.held[i]
+    if s.take(b, 1) != 0 && (v.to_i32().abs() & more.to_i32()) == 0 { p.held[i] = if v > 0 { v.wrapping_add(more) } else { v.wrapping_sub(more) } }
+}
+
+fn Plane.show(mut p: Plane, numbers: [i16], from: u64, x: u64, y: u64) {
+    image.jpeg.idct_block_q32(numbers, from, p.quant[0..64], p.size.to_u32(), .Pillow, mut p.dots, p.across * p.size, (x * p.size).to_u32(), (y * p.size).to_u32())
+}
+
+fn Plane.finish(mut p: Plane) {
+    let held = std.mem.take(mut p.held)
+    let one: [i16; 64] = [0i16; 64]
+    for y in 0..p.seen_down { for x in 0..p.seen_across {
+        let i = y * p.across + x
+        if p.size == 1 { one[0] = held[i]; p.show(one[0..64], 0, x, y) } else { p.show(held, i * 64, x, y) }
+    } }
+}
+
+/// One row of a part, as wide as the picture. Between the points of a coarser part it goes evenly from one to the next.
+fn Plane.row(p: Plane, y: u64, wide: u64, high: u64, by_x: u64, by_y: u64, mut out: Vec<u8>) {
+    let stride = p.across * p.size
+    if by_x == 1 && by_y == 1 { for x in 0..wide { out[x] = p.dots[y * stride + x] }; return }
+    let (last_x, last_y) = (up(wide, by_x) - 1, up(high, by_y) - 1)
+    // In parts of twice `by`, from the middle of one point to that of the next.
+    let part_y = (y * 2 + 1 + by_y) % (by_y * 2)
+    let below = (y * 2 + 1 + by_y) / (by_y * 2)
+    let (a, c) = (std.num.min(below.saturating_sub(1), last_y) * stride, std.num.min(below, last_y) * stride)
+    let all = by_x * by_y * 4
+    for x in 0..wide {
+        let (part, right) = ((x * 2 + 1 + by_x) % (by_x * 2), (x * 2 + 1 + by_x) / (by_x * 2))
+        let (l, r) = (std.num.min(right.saturating_sub(1), last_x), std.num.min(right, last_x))
+        let top = p.dots[a + l].to_u64() * (by_x * 2 - part) + p.dots[a + r].to_u64() * part
+        let low = p.dots[c + l].to_u64() * (by_x * 2 - part) + p.dots[c + r].to_u64() * part
+        out[x] = ((top * (by_y * 2 - part_y) + low * part_y + all / 2) / all).to_u8()
+    }
+}
+
+fn Frame.join(mut f: Frame, planes: Vec<Plane>, eighths: u64, most_h: u64, most_v: u64) {
+    f.wide = up(f.wide * eighths, 8)
+    f.high = up(f.high * eighths, 8)
+    f.dots = std.Vec.zeroed_u8(f.wide * f.high * f.count)
+    let row = std.Vec.zeroed_u8(f.wide)
+    for y in 0..f.high { for i in 0..f.count {
+        let p = planes[i]
+        p.row(y, f.wide, f.high, std.num.max(most_h * eighths / (p.h * p.size), 1), std.num.max(most_v * eighths / (p.v * p.size), 1), mut row)
+        let at = y * f.wide * f.count + i
+        for x in 0..f.wide { f.dots[at + x * f.count] = row[x] }
+    } }
+}
+
+fn within(v: i32) -> u8 { std.num.max(std.num.min(v, 255i32), 0i32).to_u8() }
+
+/// Red, green and blue of light and its two differences.
+fn unmixed(y: u8, blue: u8, red: u8) -> (u8, u8, u8) {
+    let (l, b, r) = (y.to_i32() * 65536 + 32768, blue.to_i32() - 128, red.to_i32() - 128)
+    (within((l + 91881 * r) >> 16), within((l - 22554 * b - 46802 * r) >> 16), within((l + 116130 * b) >> 16))
+}
+
+/// As red, green, blue and alpha, or the four inks, 255 for all of one. It is a file of its own, whose inks are written the other way round.
+fn Frame.colors(f: Frame) -> Vec<u8> {
+    let out = std.Vec.zeroed_u8(f.wide * f.high * 4)
+    let plain = f.adobe == .Some(0u8) || (f.adobe is .None && !f.jfif && f.ids == 0x52_47_42)
+    for i in 0..f.wide * f.high {
+        let (at, to) = (i * f.count, i * 4)
+        if f.count == 1 { for c in 0..3u64 { out[to + c] = f.dots[at] }; out[to + 3] = 255; continue }
+        if f.count == 2 { return [] }
+        let (x, y, z) = (f.dots[at], f.dots[at + 1], f.dots[at + 2])
+        if f.count == 3 {
+            let (r, g, b) = if plain { (x, y, z) } else { unmixed(x, y, z) }
+            out[to] = r; out[to + 1] = g; out[to + 2] = b; out[to + 3] = 255
+        } else {
+            let (c, m, k) = if f.adobe is .None || f.adobe == .Some(0u8) { (255 - x, 255 - y, 255 - z) } else { unmixed(x, y, z) }
+            out[to] = c; out[to + 1] = m; out[to + 2] = k; out[to + 3] = 255 - f.dots[at + 3]
+        }
+    }
+    out
+}
+
+/// Inks on white paper, for a picture without a profile.
+fn wash(mut dots: Vec<u8>) {
+    let i: u64 = 0
+    while i + 4 <= dots.len() {
+        let k = 255 - dots[i + 3].to_u32()
+        for c in 0u64..3 { dots[i + c] = (((255 - dots[i + c].to_u32()) * k + 127) / 255).to_u8() }
+        dots[i + 3] = 255
+        i += 4
+    }
+}

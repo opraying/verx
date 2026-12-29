@@ -1,0 +1,501 @@
+/// Extended `tailwind` modules ported from `opraying/tailwind`:
+/// - Closed-form spring physics & CSS `linear()` easing (`TailwindTokens/spring.mbt`)
+/// - CSS `linear-gradient(...)` / `radial-gradient(...)` / `conic-gradient(...)` parser (`TailwindTokens/gradient_parse.mbt`)
+/// - 12-slot `SemanticPalette` & stock theme families (`TailwindTokens/semantic_palette.mbt`)
+/// - Tailwind v4.3.2 extended utility parser (`sr-only`, `columns-*`, `font-stretch-*`, `scroll-*`, `snap-*`, `mask-*`, 3D transforms)
+namespace tailwind
+
+// ── 1. Closed-form spring physics & CSS `linear()` easing ────────────────────
+
+/// Milliseconds until a spring stays within a thousandth of its end.
+pub fn spring_settle_ms(spring: ui_motion.Spring) -> f64 {
+    if (spring.stiffness <= 0.0 || spring.mass <= 0.0) { return 50.0 }
+    std.f64.max(spring.release(1.0, 0.0).settling(0.001) * 1000.0, 50.0)
+}
+
+priv fn fmt_easing_stop(x: f64) -> str {
+    let r = std.f64.round(x * 10000.0) / 10000.0
+    if (r == 0.0) { "0" } else { fmt_num(r) }
+}
+
+/// The spring as a CSS `linear()` easing over the time it takes to settle.
+pub fn spring_linear_easing_css(spring: ui_motion.Spring, samples: i32) -> str {
+    if (spring.stiffness <= 0.0 || spring.mass <= 0.0) { return "linear(0, 1)" }
+    let total = spring_settle_ms(spring) / 1000.0
+    let motion = spring.release(1.0, 0.0)
+    let zeta = spring.damping / (2.0 * std.f64.sqrt(spring.stiffness * spring.mass))
+    let raw_n = if (samples > 0) { samples } else if (zeta < 0.5) { 64 } else if (zeta < 0.95) { 40 } else { 24 }
+    let n = if (raw_n < 8) { 8 } else if (raw_n > 120) { 120 } else { raw_n }
+    let out = std.bytes.Bytes.with_capacity((n * 8).to_u64())
+    out.push_str("linear(0")
+    let i: i32 = 1
+    while (i < n) {
+        let t = total * i.to_f64() / n.to_f64()
+        out.push_str(", ")
+        out.push_str(fmt_easing_stop(1.0 - motion.at(t).x))
+        i = i + 1
+    }
+    out.push_str(", 1)")
+    ascii_str(out)
+}
+
+// ── 2. CSS gradient parser (`linear-gradient` / `radial-gradient` / `conic-gradient`) ─
+
+priv fn grad_to_lower(s: str) -> str {
+    let n = s.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    for i in 0..n {
+        let b = s.byte(i)
+        out.push_byte(if (b >= 'A' && b <= 'Z') { b + 32u8 } else { b })
+    }
+    ascii_str(out)
+}
+
+priv fn grad_split_commas(s: str) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    let n = s.len()
+    let depth: i32 = 0
+    let start: u64 = 0
+    for i in 0..n {
+        let b = s.byte(i)
+        if (b == '(') { depth = depth + 1 }
+        else if (b == ')' && depth > 0) { depth = depth - 1 }
+        else if (b == ',' && depth == 0) {
+            out.push(s[start..i].trim().clone())
+            start = i + 1
+        }
+    }
+    let tail = s[start..n].trim()
+    if (!tail.is_empty()) { out.push(tail.clone()) }
+    out
+}
+
+priv fn grad_parse_angle(arg: str) -> Option<f64> {
+    let t = grad_to_lower(arg.trim())
+    match t {
+        "to top" => return .Some(0.0),
+        "to right" => return .Some(90.0),
+        "to bottom" => return .Some(180.0),
+        "to left" => return .Some(270.0),
+        _ => (),
+    }
+    let n = t.len()
+    if (t.ends_with("deg")) { return parse_f64_opt(t[0..(n - 3)]) }
+    if (t.ends_with("turn")) {
+        return match parse_f64_opt(t[0..(n - 4)]) { .Some(v) => .Some(v * 360.0), .None => .None }
+    }
+    if (t.ends_with("rad")) {
+        return match parse_f64_opt(t[0..(n - 3)]) { .Some(v) => .Some(v * 57.29577951308232), .None => .None }
+    }
+    .None
+}
+
+priv fn grad_resolve_stop_color(raw: str, design: DesignSystemSpec, dark: bool, current_color: u32) -> Option<(u32, bool, bool)> {
+    let trimmed = raw.trim()
+    let sl = find_top_level_slash(trimmed)
+    let (base, alpha): (str, f64) = if (sl > 0i64 && (sl + 1i64).to_u64() < trimmed.len()) {
+        let su = sl.to_u64()
+        let mod_s = trimmed[(su + 1)..trimmed.len()].trim()
+        match parse_alpha_modifier(mod_s) {
+            .Some(a) => (trimmed[0..su].trim().clone(), a),
+            .None => (trimmed.clone(), 1.0),
+        }
+    } else {
+        (trimmed.clone(), 1.0)
+    }
+    if (base == "transparent") { return .Some((0x00000000u32, false, false)) }
+    if (base == "black") { return .Some((rgba_u32_with_alpha(0x000000FFu32, alpha), false, false)) }
+    if (base == "white") { return .Some((rgba_u32_with_alpha(0xFFFFFFFFu32, alpha), false, false)) }
+    if (base == "current" || base == "currentColor" || base == "currentcolor") {
+        return .Some((rgba_u32_with_alpha(current_color, alpha), false, true))
+    }
+    if (base.starts_with("var(") && base.ends_with(")")) {
+        let inner = base[4..(base.len() - 1)]
+        let comma = find_byte(inner, ',')
+        let var_name = if (comma >= 0i64) { inner[0..comma.to_u64()].trim().clone() } else { inner.trim().clone() }
+        match design.resolve_color(var_name, dark) {
+            .Some(c) => return .Some((rgba_u32_with_alpha(c, alpha), true, false)),
+            .None => if (comma >= 0i64) {
+                match parse_css_color(inner[(comma.to_u64() + 1)..inner.len()].trim()) {
+                    .Some(c) => return .Some((rgba_u32_with_alpha(c, alpha), true, false)),
+                    .None => return .None,
+                }
+            } else {
+                return .None
+            },
+        }
+    }
+    match parse_css_color(trimmed) {
+        .Some(c) => return .Some((c, false, false)),
+        .None => (),
+    }
+    match parse_css_color(base) {
+        .Some(c) => return .Some((rgba_u32_with_alpha(c, alpha), false, false)),
+        .None => (),
+    }
+    match design.resolve_color(base, dark) {
+        .Some(c) => return .Some((rgba_u32_with_alpha(c, alpha), true, false)),
+        .None => (),
+    }
+    match palette_v4_rgb(base) {
+        .Some(rgb) => return .Some((rgba_u32_with_alpha(rgb_u32(rgb, 255), alpha), false, false)),
+        .None => (),
+    }
+    match palette_rgb(base) {
+        .Some(rgb) => return .Some((rgba_u32_with_alpha(rgb_u32(rgb, 255), alpha), false, false)),
+        .None => (),
+    }
+    .None
+}
+
+priv fn grad_parse_stop(part: str, design: DesignSystemSpec, dark: bool, current_color: u32) -> Option<(u32, Option<f64>, bool, bool)> {
+    let t = part.trim()
+    let n = t.len()
+    if (n == 0) { return .None }
+    let depth: i32 = 0
+    let last_sp: i64 = -1i64
+    for i in 0..n {
+        let b = t.byte(i)
+        if (b == '(') { depth = depth + 1 }
+        else if (b == ')' && depth > 0) { depth = depth - 1 }
+        else if (b == ' ' && depth == 0) { last_sp = i.to_i64() }
+    }
+    let (col_s, pos_opt) = if (last_sp > 0i64 && (last_sp + 1i64).to_u64() < n) {
+        let lsu = last_sp.to_u64()
+        let tail = t[(lsu + 1)..n].trim()
+        if (tail.ends_with("%")) {
+            match parse_f64_opt(tail[0..(tail.len() - 1)]) {
+                .Some(pct) => (t[0..lsu].trim().clone(), Option<f64>.Some(clamp01(pct / 100.0))),
+                .None => (t.clone(), Option<f64>.None),
+            }
+        } else {
+            (t.clone(), Option<f64>.None)
+        }
+    } else {
+        (t.clone(), Option<f64>.None)
+    }
+    match grad_resolve_stop_color(col_s, design, dark, current_color) {
+        .Some((c, ut, uc)) => .Some((c, pos_opt, ut, uc)),
+        .None => .None,
+    }
+}
+
+pub fn parse_css_gradient_with_deps(
+    expr: str,
+    design: DesignSystemSpec,
+    dark: bool,
+    current_color: u32,
+) -> Option<(GradientSpec, bool, bool)> {
+    let raw = expr.trim()
+    let clean = if (raw.starts_with("image:")) { raw[6..raw.len()].trim() } else { raw }
+    let clen = clean.len()
+    let (tag, inner): (i32, str) = if (clean.starts_with("linear-gradient(") && clean.ends_with(")")) {
+        (1, clean[16..(clen - 1)].clone())
+    } else if (clean.starts_with("radial-gradient(") && clean.ends_with(")")) {
+        (2, clean[16..(clen - 1)].clone())
+    } else if (clean.starts_with("conic-gradient(") && clean.ends_with(")")) {
+        (3, clean[15..(clen - 1)].clone())
+    } else {
+        return .None
+    }
+    let parts = grad_split_commas(inner)
+    if (parts.len() < 2) { return .None }
+    let start_idx: u64 = 0
+    let kind: GradientKindSpec = if (tag == 1) {
+        if corner_of(grad_to_lower(parts[0])) is .Some((right, down)) { start_idx = 1; .Corner(right, down, "") } else {
+            match grad_parse_angle(parts[0]) {
+                .Some(deg) => { start_idx = 1; .Linear(deg) },
+                .None => .Linear(180.0),
+            }
+        }
+    } else if (tag == 2) {
+        let p0 = grad_to_lower(parts[0])
+        if (p0.contains("circle") || p0.contains("ellipse") || p0.starts_with("at ") ||
+            p0.contains("closest-") || p0.contains("farthest-")) {
+            start_idx = 1
+        }
+        .Radial
+    } else {
+        let p0 = grad_to_lower(parts[0])
+        if (p0.starts_with("from ")) {
+            start_idx = 1
+            let rest = p0[5..p0.len()]
+            let sp = find_byte(rest, ' ')
+            let deg_tok = if (sp >= 0i64) { rest[0..sp.to_u64()] } else { rest }
+            let deg = grad_parse_angle(deg_tok) ?? 0.0
+            .ConicFrom(deg, "")
+        } else {
+            .Conic
+        }
+    }
+    let raw_stops: Vec<(u32, Option<f64>)> = Vec.new()
+    let uses_theme = false
+    let uses_current = false
+    let i = start_idx
+    while (i < parts.len()) {
+        match grad_parse_stop(parts[i], design, dark, current_color) {
+            .Some((col, pos_opt, ut, uc)) => {
+                raw_stops.push((col, pos_opt))
+                if (ut) { uses_theme = true }
+                if (uc) { uses_current = true }
+            },
+            .None => return .None,
+        }
+        i = i + 1
+    }
+    let n = raw_stops.len()
+    if (n < 2) { return .None }
+    let stops: Vec<GradientStop> = Vec.with_capacity(n)
+    let k: u64 = 0
+    while (k < n) {
+        let (col, pos_opt) = raw_stops[k]
+        let pos = pos_opt ?? (k.to_f64() / (n - 1).to_f64())
+        stops.push(GradientStop { color: col, position: pos })
+        k = k + 1
+    }
+    .Some((GradientSpec { kind, stops }, uses_theme, uses_current))
+}
+
+pub fn parse_css_gradient_spec(expr: str, design: DesignSystemSpec, dark: bool, current_color: u32) -> Option<GradientSpec> {
+    match parse_css_gradient_with_deps(expr, design, dark, current_color) {
+        .Some((spec, _, _)) => .Some(spec),
+        .None => .None,
+    }
+}
+
+// ── 3. SemanticPalette & stock theme families ────────────────────────────────
+
+@derive(Eq, Copy)
+pub enum SemanticFamily { Apple, Neutral, Synth, Terminal }
+
+pub fn SemanticFamily.parse(s: str) -> Option<SemanticFamily> {
+    match grad_to_lower(s.trim()) {
+        "apple" => .Some(.Apple),
+        "neutral" => .Some(.Neutral),
+        "synth" => .Some(.Synth),
+        "terminal" => .Some(.Terminal),
+        _ => .None,
+    }
+}
+
+pub fn SemanticFamily.name(f: SemanticFamily) -> str {
+    match f { .Apple => "apple", .Neutral => "neutral", .Synth => "synth", .Terminal => "terminal" }
+}
+
+@derive(Eq, Copy)
+pub struct SemanticPalette {
+    pub canvas: u32,
+    pub surface: u32,
+    pub panel: u32,
+    pub raised: u32,
+    pub label: u32,
+    pub muted: u32,
+    pub accent: u32,
+    pub inactive_accent: u32,
+    pub on_accent: u32,
+    pub border: u32,
+    pub danger: u32,
+    pub success: u32,
+}
+
+priv fn sem_rgb(rgb: u32) -> u32 { ((rgb & 0xFFFFFFu32) << 8) | 0xFFu32 }
+
+pub fn semantic_family_palette(family: SemanticFamily, dark: bool) -> SemanticPalette {
+    match (family, dark) {
+        (.Apple, false) => SemanticPalette {
+            canvas: sem_rgb(0xf8fafcu32), surface: sem_rgb(0xffffffu32), panel: sem_rgb(0xf1f5f9u32), raised: sem_rgb(0xe2e8f0u32),
+            label: sem_rgb(0x0f172au32), muted: sem_rgb(0x64748bu32), accent: sem_rgb(0x2563ebu32), inactive_accent: sem_rgb(0x94a3b8u32),
+            on_accent: sem_rgb(0xffffffu32), border: sem_rgb(0xcbd5e1u32), danger: sem_rgb(0xdc2626u32), success: sem_rgb(0x16a34au32),
+        },
+        (.Apple, true) => SemanticPalette {
+            canvas: sem_rgb(0x020617u32), surface: sem_rgb(0x0f172au32), panel: sem_rgb(0x1e293bu32), raised: sem_rgb(0x334155u32),
+            label: sem_rgb(0xf8fafcu32), muted: sem_rgb(0x94a3b8u32), accent: sem_rgb(0x38bdf8u32), inactive_accent: sem_rgb(0x64748bu32),
+            on_accent: sem_rgb(0x020617u32), border: sem_rgb(0x334155u32), danger: sem_rgb(0xef4444u32), success: sem_rgb(0x22c55eu32),
+        },
+        (.Synth, _) => SemanticPalette {
+            canvas: sem_rgb(0x090b10u32), surface: sem_rgb(0x11151du32), panel: sem_rgb(0x161b26u32), raised: sem_rgb(0x1f2636u32),
+            label: sem_rgb(0xe2e8f0u32), muted: sem_rgb(0x94a3b8u32), accent: sem_rgb(0xf59e0bu32), inactive_accent: sem_rgb(0x64748bu32),
+            on_accent: sem_rgb(0x090b10u32), border: sem_rgb(0x2d3748u32), danger: sem_rgb(0xf43f5eu32), success: sem_rgb(0x10b981u32),
+        },
+        (.Terminal, _) => SemanticPalette {
+            canvas: sem_rgb(0x0c100du32), surface: sem_rgb(0x141b17u32), panel: sem_rgb(0x1b241fu32), raised: sem_rgb(0x243129u32),
+            label: sem_rgb(0xe6f4eau32), muted: sem_rgb(0x8ba896u32), accent: sem_rgb(0x34d399u32), inactive_accent: sem_rgb(0x64748bu32),
+            on_accent: sem_rgb(0x09110du32), border: sem_rgb(0x2e4337u32), danger: sem_rgb(0xf87171u32), success: sem_rgb(0x4ade80u32),
+        },
+        (.Neutral, false) => SemanticPalette {
+            canvas: sem_rgb(0xfafafau32), surface: sem_rgb(0xffffffu32), panel: sem_rgb(0xf4f4f5u32), raised: sem_rgb(0xe4e4e7u32),
+            label: sem_rgb(0x18181bu32), muted: sem_rgb(0x71717au32), accent: sem_rgb(0x4f46e5u32), inactive_accent: sem_rgb(0xa1a1aau32),
+            on_accent: sem_rgb(0xffffffu32), border: sem_rgb(0xd4d4d8u32), danger: sem_rgb(0xe11d48u32), success: sem_rgb(0x059669u32),
+        },
+        (.Neutral, true) => SemanticPalette {
+            canvas: sem_rgb(0x09090bu32), surface: sem_rgb(0x18181bu32), panel: sem_rgb(0x27272au32), raised: sem_rgb(0x3f3f46u32),
+            label: sem_rgb(0xfafafau32), muted: sem_rgb(0xa1a1aau32), accent: sem_rgb(0x6366f1u32), inactive_accent: sem_rgb(0x71717au32),
+            on_accent: sem_rgb(0xffffffu32), border: sem_rgb(0x3f3f46u32), danger: sem_rgb(0xf43f5eu32), success: sem_rgb(0x34d399u32),
+        },
+    }
+}
+
+/// The palette of a generated scheme: its surfaces map onto canvas, surface, panel and raised.
+/// The colors by name, in their usual order.
+pub fn SemanticPalette.slots(p: SemanticPalette) -> Vec<(str, u32)> {
+    [
+        ("canvas", p.canvas), ("surface", p.surface), ("panel", p.panel), ("raised", p.raised), ("label", p.label), ("muted", p.muted),
+        ("accent", p.accent), ("inactive_accent", p.inactive_accent), ("on_accent", p.on_accent), ("border", p.border),
+        ("danger", p.danger), ("success", p.success),
+    ]
+}
+
+/// The palette with another color in the slot `name`; as it is if there is no such slot.
+pub fn SemanticPalette.with_slot(p: SemanticPalette, name: str, rgba: u32) -> SemanticPalette {
+    let out = p
+    match name {
+        "canvas" => out.canvas = rgba,
+        "surface" => out.surface = rgba,
+        "panel" => out.panel = rgba,
+        "raised" => out.raised = rgba,
+        "label" => out.label = rgba,
+        "muted" => out.muted = rgba,
+        "accent" => out.accent = rgba,
+        "inactive_accent" | "inactive-accent" => out.inactive_accent = rgba,
+        "on_accent" | "on-accent" => out.on_accent = rgba,
+        "border" => out.border = rgba,
+        "danger" => out.danger = rgba,
+        "success" => out.success = rgba,
+        _ => (),
+    }
+    out
+}
+
+pub fn SemanticPalette.from_scheme(s: colors.SurfaceScheme) -> SemanticPalette {
+    SemanticPalette {
+        canvas: s.surface.packed, surface: s.panel.packed, panel: s.elevated_secondary.packed,
+        raised: (if (s.seed.is_dark) { s.elevated_primary } else { s.border_light }).packed,
+        label: s.text_primary.packed, muted: s.text_secondary.packed, accent: s.accent.packed,
+        inactive_accent: s.text_tertiary.packed, on_accent: s.on_accent.packed, border: s.border.packed,
+        danger: s.danger.packed, success: s.success.packed,
+    }
+}
+
+/// The palette under the token names an app shell uses: `accent` is the brand fill, `muted` is text.
+pub fn SemanticPalette.to_token_map(p: SemanticPalette) -> std.Map<str, u32> {
+    map_of([
+        ("canvas", p.canvas),
+        ("background", p.canvas),
+        ("surface", p.surface),
+        ("card", p.surface),
+        ("card-foreground", p.label),
+        ("elevated", p.raised),
+        ("popover", p.raised),
+        ("popover-foreground", p.label),
+        ("label", p.label),
+        ("foreground", p.label),
+        ("muted", p.muted),
+        ("muted-foreground", p.muted),
+        ("accent", p.accent),
+        ("primary", p.accent),
+        ("on-accent", p.on_accent),
+        ("primary-foreground", p.on_accent),
+        ("secondary", p.panel),
+        ("secondary-foreground", p.label),
+        ("line", p.border),
+        ("border", p.border),
+        ("input", p.border),
+        ("ring", p.accent),
+        ("danger", p.danger),
+        ("destructive", p.danger),
+        ("success", p.success),
+        ("panel", p.panel),
+        ("raised", p.raised),
+        ("inactive-accent", p.inactive_accent),
+    ])
+}
+
+/// The fills whose `text-` class takes the shade made for reading, where a design has one.
+priv fn is_fill_color(name: str) -> bool {
+    match name { "primary" | "success" | "warning" | "danger" | "destructive" | "info" => true, _ => false }
+}
+
+/// A status color as text: the fill, moved until it can be read on the surfaces and on its own soft well.
+priv fn status_text(s: colors.SurfaceScheme, fill: colors.Color, soft: colors.Color) -> u32 {
+    let out = fill
+    for under in [s.surface, s.panel, s.elevated_primary, soft] { out = fit_contrast(out, under, 4.5) }
+    out.packed
+}
+
+priv fn status_texts(s: colors.SurfaceScheme) -> Vec<(str, u32)> {
+    [
+        ("text-primary", s.text_accent.packed),
+        ("text-success", status_text(s, s.success, s.success_soft)),
+        ("text-warning", status_text(s, s.warning, s.warning_soft)),
+        ("text-danger", status_text(s, s.danger, s.danger_soft)),
+        ("text-destructive", status_text(s, s.danger, s.danger_soft)),
+        ("text-info", status_text(s, s.info, s.info_soft)),
+    ]
+}
+
+/// The palette's tokens and those only the scheme has: semantic fills, soft wells, hover, selection, sidebar.
+pub fn semantic_token_map(s: colors.SurfaceScheme, p: SemanticPalette) -> std.Map<str, u32> {
+    let out = p.to_token_map()
+    let hover = colors.Color.from_packed(p.panel).lerp_oklab(colors.Color.from_packed(p.raised), 0.5)
+    put_all(mut out, [
+        ("warning", s.warning.packed),
+        ("info", s.info.packed),
+        ("success-foreground", s.on_success.packed),
+        ("warning-foreground", s.on_warning.packed),
+        ("info-foreground", s.on_info.packed),
+        ("warning-bg", s.warning_soft.packed),
+        ("danger-bg", s.danger_soft.packed),
+        ("success-bg", s.success_soft.packed),
+        ("info-bg", s.info_soft.packed),
+        ("success-soft", s.success_soft.packed),
+        ("warning-soft", s.warning_soft.packed),
+        ("destructive-soft", s.danger_soft.packed),
+        ("info-soft", s.info_soft.packed),
+        ("destructive-foreground", s.on_danger.packed),
+        ("border-soft", s.border_light.packed),
+        ("border-heavy", s.border_heavy.packed),
+        ("text-accent", s.text_accent.packed),
+        ("surface-under", s.surface_under.packed),
+        ("control", s.control.packed),
+        ("tertiary-foreground", s.text_tertiary.packed),
+        ("sidebar-foreground", p.label),
+        ("hover", hover.packed),
+        ("selection", s.accent_bg_active.packed),
+        ("bubble", s.accent_bg.packed),
+        ("sidebar", s.surface_under.packed),
+        ("field", p.surface),
+    ])
+    put_all(mut out, status_texts(s))
+    out
+}
+
+/// A design system for an app shell. Glass and mica keep the shell's own `accent` and `muted`.
+pub fn semantic_design_system(
+    light_scheme: colors.SurfaceScheme,
+    dark_scheme: colors.SurfaceScheme,
+    light: SemanticPalette,
+    dark: SemanticPalette,
+    name: str,
+    shape: ThemeShape,
+    edit: |mut DesignTokens| -> (),
+) -> DesignSystemSpec {
+    default_design_system().extend(name, [], |mut t: DesignTokens| -> () {
+        put_all(mut t.light, semantic_colors(light_scheme, light, shape).entries())
+        put_all(mut t.dark, semantic_colors(dark_scheme, dark, shape).entries())
+        shape.apply(mut t)
+        edit(mut t)
+    })
+}
+
+priv fn semantic_colors(scheme: colors.SurfaceScheme, palette: SemanticPalette, shape: ThemeShape) -> std.Map<str, u32> {
+    let out = semantic_token_map(scheme, palette)
+    put_all(mut out, surface_edge_tokens(scheme, shape).entries())
+    for (k, v) in surface_material_tokens(scheme, shape).entries() {
+        if (k != "accent" && k != "muted") { std.Map.insert_str_view(mut out, k, v) }
+    }
+    out
+}
+
+pub fn SemanticFamily.corner_curve(f: SemanticFamily) -> CornerCurve {
+    match f { .Apple => .Continuous, .Neutral => .Circular, .Synth => .Bevel, .Terminal => .Square }
+}

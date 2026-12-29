@@ -1,0 +1,145 @@
+namespace traces
+
+@derive(http.Api)
+shareable service Notes {
+    @http.get(path: "/notes/{id}")
+    fn note(id: str) -> str
+}
+layer Some: Notes { fn note(id: str) -> str { "found" } }
+
+const NEAR: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+/// Asks for a note whose name is "secret", with what else there is in `parent`.
+fn ask(port: u16, site: str, parent: str) -> str needs { http.Client, Traces } {
+    provide { Asking(site) } {
+        let r = http.ClientRequest.get("http://127.0.0.1:$port/notes/secret")
+        if !parent.is_empty() { r.headers.set("traceparent", parent) ?? () }
+        match try http.Client.execute(r) { .Ok(r) => "${r.status}", .Err(e) => "$e" }
+    }
+}
+
+/// What the app and the server have of it afterwards.
+struct Both { said: str, app: Vec<otel.SpanData>, server: Vec<otel.SpanData> }
+
+/// `near`: the app takes the server for its own.
+fn asked(on: bool, near: bool, parent: str) -> Both needs { http.Client, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+    defer handle.release()
+    let port = handle.port()
+    let site = if near { "http://127.0.0.1:$port" } else { "http://127.0.0.1:1" }
+    scope {
+        let asking = fork {
+            let got = if on { provide { Kept("app", Limits {}) } { let said = ask(port, site, parent); (said, Traces.all()) } } else { provide { Off } { let said = ask(port, site, parent); (said, Traces.all()) } }
+            handle.shutdown()
+            got
+        }
+        let there = provide { Kept("server", Limits {}) } { provide { Some, Notes.Http.App, http.Exchange.FromApp, Answering, http.WorkerHandler.None, serving.Always } { serving.serve(move server) catch { _ => {} } }; Traces.all() }
+        let (said, app) = asking.join_ok()
+        Both { said, app, server: there }
+    }
+}
+
+test "what the app asked and what the server answered are one trace, without the address" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { http.DnsLookup, http.ClientFetch(NEAR) } {
+        let got = asked(true, true, "")?
+        assert got.said == "200" && got.app.len() == 1 && got.server.len() == 1
+        let (app, server) = (got.app[0].clone(), got.server[0].clone())
+        assert app.parent_span_id is .None && app.name == "GET"
+        assert server.context.span.trace_id == app.context.span.trace_id && server.parent_span_id == .Some(app.context.span.span_id)
+        assert server.name == "GET /notes/{id}" && server.attributes == [otel.Attribute.int("http.response.status_code", 200)]
+        assert !"$app$server".contains("secret")
+    } }
+}
+
+test "an app that traces nothing, and one that asks somebody else, sends no number" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { http.DnsLookup, http.ClientFetch(NEAR) } {
+        for (on, near) in [(false, true), (true, false)] {
+            let got = asked(on, near, "")?
+            assert got.said == "200" && got.app.is_empty()
+            assert got.server.len() == 1 && got.server[0].parent_span_id is .None
+        }
+    } }
+}
+
+test "a number from outside is taken if it is one, and a new one if not" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { http.DnsLookup, http.ClientFetch(NEAR) } {
+        let id = "4bf92f3577b34da6a3ce929d0e0e4736"
+        let good = asked(false, true, "00-$id-00f067aa0ba902b7-00")?
+        assert good.server[0].context.span.trace_id.to_hex() == id
+        for bad in ["00-$id-00f067aa0ba902b7-00-more", "00-${id}00-00f067aa0ba902b7-00", "00-00000000000000000000000000000000-00f067aa0ba902b7-00", "secret"] {
+            let got = asked(false, true, bad)?
+            assert got.server.len() == 1 && got.server[0].parent_span_id is .None && got.server[0].context.span.trace_id.to_hex() != id
+        }
+    } }
+}
+
+fn one(name: str, parent: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> needs { Traces } {
+    let span = Traces.begin(name, .Internal, parent)?
+    let at = span.context.span
+    Traces.end(move span)
+    .Some(at)
+}
+
+test "there are only so many, and one trace does not push out the others" {
+    provide { std.sys.Host } { provide { Kept("server", Limits { all: 5, of_one: 3 }) } {
+        let _ = one("other", .None)
+        let first = one("a0", .None)
+        for i in 1..6 { let _ = one("a$i", first) }
+        assert [s.name.clone() for s in Traces.all()] == ["other", "a3", "a4", "a5"]
+        for i in 0..3 { let _ = one("b$i", .None) }
+        assert [s.name.clone() for s in Traces.all()] == ["a4", "a5", "b0", "b1", "b2"]
+    } }
+}
+
+test "only what begins with the whole address of the server is at the server" {
+    assert is_at("http://localhost:80/a", "http://localhost:80") && is_at("http://localhost:80?a", "http://localhost:80/") && is_at("http://localhost:80", "http://localhost:80")
+    assert !is_at("http://localhost:8080/a", "http://localhost:80") && !is_at("http://localhost:80@b.c/", "http://localhost:80") && !is_at("http://b.c/", "")
+}
+
+/// A port that was free a moment ago.
+fn free() -> u16 needs { std.sys.Net } fails { std.sys.IoError } {
+    let l = http.listen(0)?
+    defer { std.sys.Net.close(move l) ?? () }
+    std.sys.Net.local_port(l)?
+}
+/// Every name is this machine. A client does not take a `Host` of one's own: what it asks for has to have the name.
+layer Here: http.HostLookup { fn resolve(_host: str) -> Vec<str> fails { http.FetchError } { ["127.0.0.1"] } }
+
+/// As a server has it. Its traces are asked for by two names.
+fn shown(port: u16) -> Vec<str> needs { http.Client, Traces, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError } {
+    let said: Vec<str> = []
+    provide { Some, Notes.Http.App, http.Exchange.FromApp, Answering, http.WorkerHandler.None, serving.Always } {
+        beside<std.sys.IoError>(port, { =>
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+            defer handle.release()
+            said = scope {
+                let asking = fork { let got: Vec<str> = [seen(port, "localhost"), seen(port, "notes.example.com")]; handle.shutdown(); got }
+                serving.serve(move server) catch { _ => {} }
+                asking.join_ok()
+            }
+        })?
+    }
+    said
+}
+fn seen(port: u16, host: str) -> str needs { http.Client } {
+    match try http.Client.get("http://$host:$port/traces") {
+        .Ok(r) => "${r.status} ${r.text() ?? ""}"
+        .Err(.Request { kind: .Connect { .. }, .. }) => "nobody"
+        // Anything else is not that nobody is there.
+        .Err(e) => "$e"
+    }
+}
+
+test "the traces are at a port of their own while the server works, if there are any" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { Here, http.ClientFetch(NEAR) } {
+        let port = free()?
+        provide { Kept("server", Limits {}) } {
+            let _ = one("a", .None)
+            let said = shown(port)?
+            assert said[0] == "200 ${std.json.encode(pieces(Traces.all()))}" && said[0].contains("\"who\":\"server\"")
+            assert said[1].starts_with("403")
+        }
+        assert seen(port, "localhost") == "nobody"
+        provide { Off } { assert shown(port)?[0] == "nobody" }
+    } }
+}

@@ -1,0 +1,479 @@
+/// One package of the Windows Runtime: a file for each class and interface, and the structs, enums and delegates of each part.
+namespace windows_bindgen
+
+struct RtWriter {
+    at: u64,
+    package: Package,
+    /// The service with the calls of the package, one for each shape.
+    service: str,
+    files: Vec<emit.File>,
+    calls: Map<str, str>,
+    symbols: Set<str>,
+    skipped: Vec<emit.Skipped>,
+    written: u64,
+    by_hand: Set<str>,
+}
+
+/// The numbers of the interfaces that a file needs, each with a name.
+struct RtIids { owner: str, names: Map<str, str>, taken: emit.Taken, code: str }
+
+fn RtIids.new(owner: str) -> RtIids { RtIids { owner: owner.clone(), names: Map.new(), taken: emit.Taken.new(), code: "" } }
+
+fn RtIids.name(mut x: RtIids, label: str, iid: str) -> str {
+    let known = x.names.lookup(iid) ?? {
+        let own = x.taken.claim(emit.uppercase(snake(label)))
+        x.names.insert(iid.clone(), own.clone())
+        x.code.push("\nconst ${x.owner}.$own: win32.Guid = ${guid_code(iid)}\n")
+        own
+    }
+    "${x.owner}.$known"
+}
+
+pub fn guid_code(text: str) -> str {
+    let parts = text.split("-")
+    if parts.len() != 5 { return "win32.Guid.ZERO" }
+    let rest = "${parts[3]}${parts[4]}"
+    let bytes: Vec<str> = []
+    for i in 0..8u64 { bytes.push("0x${rest[i * 2..i * 2 + 2]}") }
+    "win32.Guid { a: 0x${parts[0]}, b: 0x${parts[1]}, c: 0x${parts[2]}, d: [${std.text.join(bytes, ", ")}] }"
+}
+
+pub fn RtModel.write(m: RtModel, at: u64, by_hand: emit.ByHand, others: [Package]) -> emit.Output {
+    let p = m.packages[at].clone()
+    let w = RtWriter { at, package: p.clone(), service: "${p.bundle}Calls", files: [], calls: Map.new(), symbols: Set.new(), skipped: [], written: 0, by_hand: Set.new() }
+    for name in by_hand.functions { let _ = w.by_hand.insert(name.clone()) }
+    for s in by_hand.symbols { let _ = w.symbols.insert(s.clone()) }
+    if by_hand.code.contains("@indirect ") { let _ = w.symbols.insert("@indirect") }
+    let spaces: Vec<str> = []
+    for n in m.names[at] { if !spaces.contains(space_of(n)) { spaces.push(space_of(n)) } }
+    for s in spaces {
+        w.write_values(m, s, "structs", [.Struct])
+        w.write_values(m, s, "enums", [.Enum, .Flags])
+    }
+    for n in m.names[at] {
+        let k = m.kinds.lookup(n) ?? continue
+        if k.params > 0 || k.sort == .Interface && !k.only_for.is_empty() && !m.overridable.contains(n) { continue }
+        if k.sort == .Class || k.sort == .Interface || k.sort == .Delegate { w.write_object(m, rt_plain(n), k) }
+    }
+    let made: Vec<str> = []
+    for key in m.made.keys_view() { if m.at.lookup(key) == Option.Some(at) { made.push(key.clone()) } }
+    made.sort()
+    for key in made {
+        let ty = m.type_of(key)
+        if m.kinds.lookup(ty.name) is .Some(k) { w.write_object(m, ty, k) }
+    }
+    w.write_calls()
+    w.write_bundle(m, by_hand, others)
+    let manifest = w.manifest(m, by_hand, others)
+    emit.Output { files: w.files.clone(), manifest, skipped: w.skipped.clone(), written: w.written }
+}
+
+fn RtWriter.page(w: RtWriter, about: str) -> emit.Page { emit.Page.new(w.package.name, about, "the metadata of the Windows Runtime by `gen/windows/bindgen`") }
+
+fn RtWriter.file(mut w: RtWriter, name: str, text: str) {
+    let free = file_name(name)
+    let n: u64 = 2
+    loop {
+        let is_free = true
+        for f in w.files { if f.name == "$free.blood" { is_free = false } }
+        if is_free { break }
+        free = "${name}_$n"
+        n += 1
+    }
+    w.files.push(emit.File { name: "$free.blood", text: text.clone() })
+}
+
+/// The summary, then what Windows calls it.
+fn RtModel.about(m: RtModel, name: str, since: str, gone: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if m.docs.lookup(name) is .Some(doc) {
+        for l in emit.wrapped(doc) { out.push(l.clone()) }
+        out.push("")
+    }
+    let build = since_build(since)
+    out.push("`$name`${if build.is_empty() { "" } else { ". Since $build" }}")
+    if !gone.is_empty() {
+        out.push("")
+        for l in emit.wrapped("Out of use: $gone") { out.push(l.clone()) }
+    }
+    out
+}
+
+/// What came after the oldest Windows that programs run on, which is build 17763.
+fn since_build(since: str) -> str {
+    let parts = since.split(" ")
+    if parts.len() != 2 || last_part(parts[0]) != "UniversalApiContract" { return "" }
+    let build: u64 = match (std.num.parse_u64(parts[1]) ?? 0) / 65536 {
+        0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 => return ""
+        8 => 18362
+        9 | 10 => 19041
+        11 => 19645
+        12 => 20348
+        13 | 14 => 22000
+        15 => 22621
+        16 | 17 | 18 | 19 => 26100
+        _ => 26100
+    }
+    "Windows build $build"
+}
+
+fn RtWriter.write_values(mut w: RtWriter, m: RtModel, space: str, what: str, sorts: Vec<RtSort>) {
+    let page = w.page("The $what of `$space`.")
+    let any = false
+    for n in m.names[w.at] {
+        let k = m.kinds.lookup(n) ?? continue
+        if space_of(n) != space || !sorts.contains(k.sort) { continue }
+        if k.sort == .Struct { any = w.write_struct(m, k, mut page) || any } else { w.write_choices(m, k, mut page); any = true }
+    }
+    if any { w.file("${snake(last_part(space))}_$what", page.text()) }
+}
+
+fn RtWriter.write_struct(mut w: RtWriter, m: RtModel, k: RtKind, mut page: emit.Page) -> bool {
+    let label = m.labels.lookup(k.name) ?? last_part(k.name)
+    if w.by_hand.contains("$label.by_hand") { return false }
+    let shape = try { Option.Some(m.shape(rt_plain(k.name), w.at)?) } catch {
+        Unsupported { why } => {
+            w.skipped.push(emit.Skipped { owner: "", name: last_part(k.name), why })
+            Option<RtShape>.None
+        }
+    }
+    if shape is .None { return false }
+    let fields = ""
+    let zeros: Vec<str> = []
+    for (name, ty) in k.fields {
+        let s = m.shape(ty, w.at) ?? RtShape.Object
+        let own = not_reserved(snake(name))
+        let doc = m.docs.lookup("${k.name}.$name") ?? ""
+        for l in emit.wrapped(doc) { fields.push("    /// $l\n") }
+        match s {
+            .Enum(e) => fields.push("    /// The number of a `${w.name_of(m, e)}`: `to_raw` has it.\n")
+            .Flags(e) => fields.push("    /// The bits of `${w.name_of(m, e)}`: `win32.bits` has them.\n")
+            .Text => fields.push("    /// The address of a text: see `${w.rt("text")}`.\n")
+            .Bool => fields.push("    /// 1 if it is so, or 0.\n")
+            _ => {}
+        }
+        fields.push("    pub $own: ${w.raw_of(m, s).0},\n")
+        zeros.push("$own: ${w.zero_of(m, s)}")
+    }
+    let doc = m.about(k.name, k.since, k.gone)
+    page.define(doc, "@derive(Copy)\n@repr(C)\npub struct $label {\n$fields}")
+    let line = "pub const $label.ZERO: $label = $label { ${std.text.join(zeros, ", ")} }"
+    if line.len() > emit.WIDTH { line = "pub const $label.ZERO: $label = $label {\n    ${std.text.join(zeros, ",\n    ")},\n}" }
+    page.define([], line)
+    w.written += 1
+    true
+}
+
+fn RtWriter.write_choices(mut w: RtWriter, m: RtModel, k: RtKind, mut page: emit.Page) {
+    let label = m.labels.lookup(k.name) ?? last_part(k.name)
+    let flags = k.sort == .Flags
+    let taken = emit.Taken.new()
+    for own in ["Unlisted", "Self"] { let _ = taken.claim(own) }
+    let body = ""
+    let to = ""
+    let from = ""
+    let all: u64 = 0
+    let seen: Map<u64, str> = Map.new()
+    let others: Vec<(str, str, str)> = []
+    let count: u64 = 0
+    for c in k.cases {
+        // The metadata has the bits of a flag as they are, and may take the highest for a sign.
+        let bits = if flags && c.is_negative { 0u64.wrapping_sub(c.value) & 0xFFFFFFFF } else { c.value }
+        if flags && bits == 0 { continue }
+        let id = if c.is_negative && !flags { c.value | 1u64 << 63 } else { bits }
+        let own = taken.claim(joined(emit.split_words(c.name)))
+        if seen.lookup(id) is .Some(first) {
+            others.push((own, first, c.name.clone()))
+            continue
+        }
+        seen.insert(id, own.clone())
+        if m.docs.lookup("${k.name}.${c.name}") is .Some(doc) { for l in emit.wrapped(doc) { body.push("    /// $l\n") } }
+        body.push("    $own,\n")
+        let value = if c.is_negative && !flags { "-${c.value}" } else { "$bits" }
+        to.push(if flags { "            .$own => $value\n" } else { "        .$own => $value\n" })
+        from.push("        $value => .$own\n")
+        all = all | bits
+        count += 1
+    }
+    let head = "@derive(Copy, Eq, Hash, Show)\npub enum $label {\n$body"
+    let doc = m.about(k.name, k.since, k.gone)
+    w.written += 1
+    if flags && count > 0 {
+        doc.push("")
+        doc.push("Combine them as `std.Flags<$label>`.")
+        page.define(doc, "$head}")
+        page.define([], "impl std.BitFlags for $label {\n    fn to_mask(flag: $label) -> u64 {\n        match flag {\n$to        }\n    }\n\n    fn all_mask() -> u64 { $all }\n}")
+    } else {
+        page.define(doc, "$head    /// A value the metadata does not list.\n    Unlisted(i32),\n}")
+        page.define([], "pub fn $label.to_raw(v: $label) -> i32 {\n    match v {\n$to        .Unlisted(raw) => raw\n    }\n}")
+        page.define([], "pub fn $label.from_raw(raw: i32) -> $label {\n    match raw {\n$from        _ => .Unlisted(raw)\n    }\n}")
+    }
+    for (own, first, name) in others { page.define(["`$name`, which is the same."], "pub const $label.$own: $label = .$first") }
+}
+
+// Classes, interfaces and delegates
+
+/// One that is a class of its own to look at, or an interface that others may have too.
+fn is_collection(t: RtType) -> bool { !t.args.is_empty() && t.name.starts_with(COLLECTIONS) }
+
+/// Whether it can be read by number, so that nobody wants to go through it one by one.
+fn is_row(t: RtType) -> bool { t.name == "${COLLECTIONS}IVector`1" || t.name == "${COLLECTIONS}IVectorView`1" }
+
+/// The classes it is made from, the nearest first.
+fn RtModel.above(m: RtModel, k: RtKind) -> Vec<RtKind> {
+    let out: Vec<RtKind> = []
+    let up = k.base.clone()
+    while !up.is_empty() {
+        let p = m.kinds.lookup(up) ?? break
+        up = p.base.clone()
+        out.push(p)
+    }
+    out
+}
+
+/// The interfaces that a class or interface brings itself, which others have too.
+fn RtWriter.shared_parts(w: RtWriter, m: RtModel, ty: RtType) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in m.parents_of(ty) {
+        let k = m.kinds.lookup(p.ty.name) ?? continue
+        if !k.only_for.is_empty() || p.is_overridable || p.ty.name == "${COLLECTIONS}IIterable`1" { continue }
+        let key = if p.ty.args.is_empty() { p.ty.name.clone() } else { p.ty.show() }
+        let usable = try { let _ = m.shape(p.ty, w.at)?; true } catch { Unsupported { .. } => false }
+        if usable && !out.contains(key) { out.push(key) }
+    }
+    out
+}
+
+fn RtWriter.write_object(mut w: RtWriter, m: RtModel, ty: RtType, k: RtKind) {
+    let key = if ty.args.is_empty() { ty.name.clone() } else { ty.show() }
+    let label = m.labels.lookup(key) ?? return
+    let full = if ty.args.is_empty() { ty.name.clone() } else { ty.name[0..ty.name.find("`") ?? 0].clone() }
+    let doc = m.about(full, k.since, k.gone)
+    if !ty.args.is_empty() { doc = ["`${ty.show()}`"] }
+    let page = w.page("The ${match k.sort { .Class => "class", .Delegate => "delegate", _ => "interface" }} `${last_part(full)}`.")
+    let iids = RtIids.new(label)
+    // One that has nothing but functions of its own is only a name.
+    let is_object = k.sort != .Class || m.main_part(k) is .Some(_)
+    let above = m.above(k)
+    for p in above {
+        if m.at.lookup(p.name) is .Some(at) && at <= w.at { continue }
+        w.skipped.push(emit.Skipped { owner: "", name: last_part(k.name), why: "${last_part(p.name)}, which it is made from, is in no package" })
+        return
+    }
+    w.written += 1
+    if is_object {
+        let shared = w.shared_parts(m, ty)
+        let parent = if above.is_empty() { w.rt("IInspectable") } else { w.name_of(m, above[0].name) }
+        let fields: Vec<str> = ["priv parent: $parent"]
+        let wraps: Vec<str> = ["parent: win32.Interface.wrap(r)"]
+        for s in shared {
+            fields.push("priv ${m.as_name(s)}: ${w.name_of(m, s)}")
+            wraps.push("${m.as_name(s)}: win32.Interface.wrap(r)")
+        }
+        page.define(doc, braced("pub struct $label", fields))
+        let wrap = braced("$label", wraps).replace("\n", "\n        ")
+        page.define([], "impl win32.Interface for $label {\n    fn handle(o: $label) -> win32.Ref { o.parent.handle() }\n\n    fn wrap(r: win32.Ref) -> $label {\n        $wrap\n    }\n\n    fn iid() -> win32.Guid {\n        ${guid_code(m.iid(ty))}\n    }\n}")
+        let as_self = m.as_name(key)
+        page.define(["Whatever is ${if k.sort == .Class { "a" } else { "an" }} `$label`."], "pub trait As$label {\n    fn $as_self(o: Self) -> view $label from { o }\n}")
+        page.define([], "impl As$label for $label {\n    fn $as_self(o: $label) -> view $label { o }\n}")
+        let seen: Vec<str> = []
+        for s in shared {
+            page.define([], "impl ${w.trait_of(m, s)} for $label {\n    fn ${m.as_name(s)}(o: $label) -> view ${w.name_of(m, s)} { o.${m.as_name(s)} }\n}")
+            seen.push(s.clone())
+        }
+        // Each reads its own fields and asks the class above for the rest: Blood 0.0.22 lets no package read the private fields of
+        // another.
+        for n in 0..above.len() {
+            let p = above[n]
+            let way = if n == 0 { "o.parent" } else { "o.parent.${m.as_name(p.name)}()" }
+            page.define([], "impl ${w.trait_of(m, p.name)} for $label {\n    fn ${m.as_name(p.name)}(o: $label) -> view ${w.name_of(m, p.name)} { $way }\n}")
+            for s in w.shared_parts(m, rt_plain(p.name)) {
+                if seen.contains(s) { continue }
+                page.define([], "impl ${w.trait_of(m, s)} for $label {\n    fn ${m.as_name(s)}(o: $label) -> view ${w.name_of(m, s)} { o.parent.${m.as_name(s)}() }\n}")
+                seen.push(s.clone())
+            }
+        }
+    } else { page.define(doc, "pub struct $label {}") }
+    let taken = emit.Taken.new()
+    for own in ["handle", "wrap", "iid", m.as_name(key)] { let _ = taken.claim(own) }
+    if k.sort == .Class { w.write_makers(m, k, label, is_object, mut taken, mut iids, mut page) }
+    if k.sort == .Delegate { w.write_delegate(m, ty, k, label, mut iids, mut page) }
+    if is_object && k.sort != .Delegate { w.write_methods(m, ty, k, label, mut taken, mut iids, mut page) }
+    if k.sort == .Interface && m.has_answers(ty) { w.write_rt_answers(m, k, label, mut page) }
+    if k.sort == .Class {
+        let begun = false
+        for s in k.statics {
+            let of = m.kinds.lookup(s) ?? continue
+            let from = "${w.rt("statics")}(c\"${k.name}\", ${iids.name(last_part(s), of.iid)}, $$)"
+            w.write_group(m, rt_plain(s), full, label, "", from, "Of the class", mut begun, mut taken, mut iids, mut page)
+        }
+    }
+    w.file(m.name_in_snake(label), "${page.text()}${iids.code}")
+}
+
+/// `Name { a, b }`, or one to a line if that is too long.
+fn braced(before: str, items: [str]) -> str {
+    let line = "$before { ${std.text.join([i.clone() for i in items], ", ")} }"
+    if line.len() <= emit.WIDTH - 8 { return line }
+    let out = "$before {\n"
+    for i in items { out.push("    $i,\n") }
+    out.push("}")
+    out
+}
+
+fn RtWriter.write_methods(mut w: RtWriter, m: RtModel, ty: RtType, k: RtKind, label: str, mut taken: emit.Taken, mut iids: RtIids, mut page: emit.Page) {
+    let full = if ty.args.is_empty() { ty.name.clone() } else { ty.name[0..ty.name.find("`") ?? 0].clone() }
+    let begun = false
+    let own: Vec<RtType> = []
+    if k.sort == .Interface { own.push(ty.clone()) }
+    let parents = m.parents_of(ty)
+    let has_row = is_row(ty)
+    for p in parents { if is_row(p.ty) { has_row = true } }
+    for p in parents {
+        let of = m.kinds.lookup(p.ty.name) ?? continue
+        if of.only_for == k.name && !p.is_overridable { own.push(p.ty.clone()) } else if is_collection(p.ty) && !(has_row && p.ty.name == "${COLLECTIONS}IIterable`1") { own.push(p.ty.clone()) }
+    }
+    for part in own {
+        let name = if part.args.is_empty() { last_part(part.name) } else { m.part_label(part) }
+        let from = "${w.rt(if m.overridable.contains(part.name) { "base_part" } else { "part" })}(this, ${iids.name(name, m.iid(part))}, $$)"
+        let about = if is_collection(part) { part.name[0..part.name.find("`") ?? 0].clone() } else { full.clone() }
+        w.write_group(m, part, about, label, label, from, "What it does", mut begun, mut taken, mut iids, mut page)
+    }
+    w.write_extras(m, ty, label, own, mut page)
+}
+
+/// The methods of one interface. `from` has `$$` where the place in the table goes.
+fn RtWriter.write_group(mut w: RtWriter, m: RtModel, part: RtType, owner: str, label: str, this: str, from: str, title: str, mut begun: bool, mut taken: emit.Taken, mut iids: RtIids, mut page: emit.Page) {
+    let all = m.methods_of(part)
+    for n in 0..all.len() {
+        let x = all[n].clone()
+        let about = "$owner.${x.plain}"
+        let own = rt_method_name(x)
+        if w.by_hand.contains("$label.$own") { continue }
+        let place = from.replace("$$", "${n + 6}")
+        if !begun { page.section(title); begun = true }
+        if x.role == .Adder {
+            w.write_event(m, x, label, this, place, about, mut taken, mut iids, mut page)
+            continue
+        }
+        let free = taken.claim(own)
+        try {
+            let (code, _) = w.method(m, x, "$label.$free", place, this, about, "", mut iids)?
+            page.define(m.about(about, "", x.gone), code)
+            w.written += 1
+        } catch { Unsupported { why } => w.skipped.push(emit.Skipped { owner: last_part(owner), name: x.name.clone(), why }) }
+    }
+}
+
+fn rt_method_name(x: RtMethod) -> str {
+    let name = snake(x.name)
+    match x.role {
+        .Setter => "set_$name"
+        .Remover => "remove_$name"
+        .Getter => not_reserved(name)
+        _ => {
+            if !name.starts_with("get_") || name.len() < 5 || emit.is_digit(name.byte(4)) { return not_reserved(name) }
+            let short = name[4..name.len()].clone()
+            if not_reserved(short) == short { short } else { name }
+        }
+    }
+}
+
+/// How the class makes objects.
+fn RtWriter.write_makers(mut w: RtWriter, m: RtModel, k: RtKind, label: str, is_object: bool, mut taken: emit.Taken, mut iids: RtIids, mut page: emit.Page) {
+    if !is_object { return }
+    let begun = false
+    for maker in k.makers {
+        if maker.is_empty() {
+            if !begun { page.section("Making one"); begun = true }
+            let free = taken.claim("new")
+            page.define([], "pub fn $label.$free() -> win32.Owned<$label> needs { ${w.rt("Runtime")} } fails { win32.Error } {\n    ${w.rt("activated")}<$label>(c\"${k.name}\")?\n}")
+            w.written += 1
+            continue
+        }
+        w.write_maker(m, k, maker, label, "", mut begun, mut taken, mut iids, mut page)
+    }
+    for (maker, open) in k.composers { if open { w.write_maker(m, k, maker, label, "new", mut begun, mut taken, mut iids, mut page) } }
+    for (maker, _) in k.composers { w.write_maker(m, k, maker, label, "compose", mut begun, mut taken, mut iids, mut page) }
+}
+
+fn RtWriter.write_maker(mut w: RtWriter, m: RtModel, k: RtKind, maker: str, label: str, composes: str, mut begun: bool, mut taken: emit.Taken, mut iids: RtIids, mut page: emit.Page) {
+    let of = m.kinds.lookup(maker) ?? return
+    let all = m.methods_of(rt_plain(maker))
+    for n in 0..all.len() {
+        let x = all[n].clone()
+        if !begun { page.section("Making one"); begun = true }
+        let plain = maker_name(x.name, k.name)
+        let free = taken.claim(if composes != "compose" { plain } else if plain == "new" { "compose" } else { "compose_$plain" })
+        try {
+            let from = "${w.rt("statics")}(c\"${k.name}\", ${iids.name(last_part(maker), of.iid)}, ${n + 6})"
+            let (code, _) = w.method(m, x, "$label.$free", from, "", "${k.name}.${x.plain}", composes, mut iids)?
+            let doc: Vec<str> = []
+            if composes == "compose" {
+                for l in emit.wrapped("One with methods of your own: `made` is a class that answers some of the interfaces whose names end with `Overrides`. The others do what they do in `$label`.") { doc.push(l.clone()) }
+                doc.push("")
+            }
+            doc.push("`${last_part(maker)}.${x.name}`")
+            page.define(doc, code)
+            w.written += 1
+        } catch { Unsupported { why } => w.skipped.push(emit.Skipped { owner: last_part(k.name), name: x.name.clone(), why }) }
+    }
+}
+
+/// `CreateInstance` and `CreateUri` are `new`, `CreateWithRelativeUri` is `with_relative_uri`.
+fn maker_name(name: str, class: str) -> str {
+    let rest = if name.starts_with("CreateInstance") { name[14..name.len()].clone() } else if name.starts_with("Create") { name[6..name.len()].clone() } else { return snake(name) }
+    let short = last_part(class)
+    if rest.is_empty() || short.ends_with(rest) { return "new" }
+    if rest.starts_with("With") || rest.starts_with("From") { return snake(rest) }
+    snake(name)
+}
+
+/// The calls that all methods are made with.
+fn RtWriter.write_calls(mut w: RtWriter) {
+    let page = w.page("The calls that all methods are made with: one for each shape, by the address of the method.")
+    let names = w.calls.keys_view().to_vec()
+    names.sort()
+    let code = "pub ${w.package.anywhere()}extern service ${w.service} {\n"
+    for n in names { code.push("${w.calls.lookup(n) ?? ""}\n") }
+    code.push("}")
+    page.define([], code)
+    w.file("calls", page.text())
+}
+
+fn RtWriter.uses(w: RtWriter, package: str, by_hand: emit.ByHand) -> bool {
+    if package == "win32" || package == "winrt" { return true }
+    for f in w.files { if mentions(f.text, package) { return true } }
+    mentions(by_hand.code, package)
+}
+
+/// The packages it may use: those of Win32, and those before it.
+fn RtWriter.known(w: RtWriter, m: RtModel, others: [Package]) -> Vec<Package> {
+    let out: Vec<Package> = []
+    for p in others { out.push(p.clone()) }
+    for i in 0..w.at { out.push(m.packages[i].clone()) }
+    out
+}
+
+fn RtWriter.write_bundle(mut w: RtWriter, m: RtModel, by_hand: emit.ByHand, others: [Package]) {
+    let names: Vec<str> = []
+    for s in by_hand.services { names.push(s.clone()) }
+    names.push(w.service.clone())
+    names.sort()
+    let code = "pub bundle ${w.package.bundle} = {\n"
+    for p in w.known(m, others) { if w.uses(p.name, by_hand) { code.push("    ${p.name}.${p.bundle},\n") } }
+    for n in names { code.push("    $n,\n") }
+    code.push("}")
+    let page = w.page("The whole of the package.")
+    page.define(["Provide this to call anything in the package, inside of `provide { std.Unsafe }`: objects are called by address. Write `needs { ${w.package.name}.${w.package.bundle} }` in functions of your own that do."], code)
+    w.files.push(emit.File { name: "${w.package.name}.blood", text: page.text() })
+}
+
+fn RtWriter.manifest(w: RtWriter, m: RtModel, by_hand: emit.ByHand, others: [Package]) -> str {
+    let deps: Vec<str> = []
+    let test_deps: Vec<str> = []
+    for p in w.known(m, others) { if w.uses(p.name, by_hand) { deps.push(p.name.clone()) } else if mentions(by_hand.test_code, p.name) { test_deps.push(p.name.clone()) } }
+    let with_c = if by_hand.c_sources.is_empty() { "" } else { ", c_sources: [${std.text.join(["\"$c\"" for c in by_hand.c_sources], ", ")}]" }
+    let links = "        windows: Link { libs: [${if w.at == 0 { "\"ole32\", \"runtimeobject\"" } else { "\"ole32\"" }}]$with_c }\n"
+    emit.Manifest { by: "gen/windows/bindgen", home: "bindings/windows", package: w.package.name.clone(), deps, test_deps, symbols: w.symbols.clone(), links }.text(by_hand)
+}

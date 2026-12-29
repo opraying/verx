@@ -1,0 +1,166 @@
+/// What the background work of an app does as its model changes.
+namespace ui_work
+
+struct Missing { what: str }
+
+shareable service Search { fn find(text: str) -> str fails { Missing }; fn asked() -> u64; }
+layer Search.Fake: Search {
+    let count: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+    fn asked() -> u64 { count.with(|mut n: u64| -> u64 { n }) }
+    fn find(text: str) -> str fails { Missing } {
+        count.with(|mut n: u64| -> () { n += 1 })
+        if text == "zzz" { fail Missing { what: text.clone() } }
+        "about $text"
+    }
+}
+
+enum Cmd { Find(str), Nap(i64), Save }
+
+fn perform(c: Cmd) -> Option<str> needs { Search, std.tasks.Tasks } {
+    match c {
+        .Find(text) => .Some(try { Search.find(text)? } catch { Missing { what } => "no $what" })
+        .Nap(s) => { try { std.tasks.sleep(std.time.seconds(s))? } catch { std.tasks.Cancelled { .. } => return .None }; .Some("slept") }
+        .Save => { nap(std.time.millis(200)); let _ = Search.find("saved") catch { Missing { .. } => "" }; .None }
+    }
+}
+
+fn nap(d: std.time.Duration) needs { std.tasks.Tasks } { try { std.tasks.sleep(d)? } catch { std.tasks.Cancelled { .. } => () } }
+
+fn find(text: str) -> Vec<Job<Cmd>> { [Job { key: "find:$text", cmd: Cmd.Find(text.clone()), after: std.time.millis(300) }] }
+
+test "typing asks once, for the last text" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Search.Fake } {
+        let line: Line<Cmd, str> = Line.new()
+        let got: Vec<str> = []
+        scope {
+            let crew = fork { line.serve(4, { c => perform(c) }, { => () }) }
+            let d = line.desk()
+            for q in ["a", "ab", "abc", "zzz"] { d.want(find(q)); nap(std.time.millis(50)) }
+            nap(std.time.seconds(1))
+            while d.answer() is .Some(m) { got.push(move m) }
+            // Still wanted, but it has been done.
+            d.want(find("zzz"))
+            nap(std.time.seconds(1))
+            assert d.answer().is_none()
+            assert d.leave(Patience {}) == .All
+            crew.join_ok()
+        }
+        line.close()
+        assert got == ["no zzz"]
+        assert Search.asked() == 1
+    }
+}
+
+fn naps(from: i64, to: i64) -> Vec<Job<Cmd>> {
+    let out: Vec<Job<Cmd>> = []
+    for i in from..to { out.push(Job { key: "nap:$i", cmd: Cmd.Nap(3600) }) }
+    out
+}
+
+fn drain(d: Desk<Cmd, str>) -> Vec<str> {
+    let got: Vec<str> = []
+    while d.answer() is .Some(m) { got.push(move m) }
+    got
+}
+
+test "leaving stops jobs but finishes what was sent once" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Search.Fake } {
+        let line: Line<Cmd, str> = Line.new()
+        let t0 = std.sys.Clock.now()
+        scope {
+            let crew = fork { line.serve(4, { c => perform(c) }, { => () }) }
+            let d = line.desk()
+            d.want(naps(0, 2))
+            assert !d.owes()
+            d.once(.Save)
+            nap(std.time.millis(10))
+            assert d.owes()
+            assert d.leave(Patience {}) == .All
+            crew.join_ok()
+        }
+        line.close()
+        assert Search.asked() == 1
+        assert std.sys.Clock.now() - t0 < 1_000_000_000
+    }
+}
+
+test "more jobs than runners wait in line, and those let go there never begin" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Search.Fake } {
+        let line: Line<Cmd, str> = Line.new()
+        scope {
+            let crew = fork { line.serve(2, { c => perform(c) }, { => () }) }
+            let d = line.desk()
+            // Two fill the runners, the searches wait behind them.
+            let jobs = naps(0, 2)
+            for i in 0..5 { jobs.push(Job { key: "q$i", cmd: Cmd.Find("$i") }) }
+            d.want(move jobs)
+            nap(std.time.seconds(1))
+            assert Search.asked() == 0
+            d.want(find("last"))
+            nap(std.time.seconds(1))
+            assert drain(d) == ["about last"] && Search.asked() == 1
+            assert d.leave(Patience {}) == .All
+            crew.join_ok()
+        }
+        line.close()
+    }
+}
+
+test "the same key goes on, a key that comes back starts again" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, Search.Fake } {
+        let line: Line<Cmd, str> = Line.new()
+        scope {
+            let crew = fork { line.serve(4, { c => perform(c) }, { => () }) }
+            let d = line.desk()
+            for _ in 0..5 { d.want([Job { key: "k", cmd: Cmd.Find("a") }]); nap(std.time.millis(10)) }
+            assert drain(d) == ["about a"]
+            d.want([])
+            d.want([Job { key: "k", cmd: Cmd.Find("b") }, Job { key: "k", cmd: Cmd.Find("twice") }])
+            nap(std.time.millis(10))
+            assert drain(d) == ["about b"]
+            assert d.leave(Patience {}) == .All
+            crew.join_ok()
+        }
+        line.close()
+    }
+}
+
+test "work tells how far it is, also when it is no longer wanted" {
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let line: Line<u64, str> = Line.new()
+        let wakes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        scope {
+            let crew = fork { line.serve(2, { n =>
+                for i in 1u64..n + 1 {
+                    line.post("$i of $n", { => let _ = wakes.fetch_add(1u64, .AcqRel) })
+                    nap(std.time.millis(100))
+                }
+                .Some("done")
+            }, { => let _ = wakes.fetch_add(1u64, .AcqRel) }) }
+            let d = line.desk()
+            d.want([Job { key: "load", cmd: 3u64 }])
+            nap(std.time.millis(150))
+            assert drain_all(d) == ["1 of 3", "2 of 3"]
+            // Both before anybody looked: one wake.
+            assert wakes.load(.Acquire) == 1u64
+            nap(std.time.millis(50))
+            d.want([])
+            nap(std.time.seconds(1))
+            // What it said until it heard its stop arrives, its answer does not.
+            let rest = drain_all(d)
+            assert rest == ["3 of 3"]
+            assert d.leave(Patience {}) == .All
+            crew.join_ok()
+        }
+        line.close()
+    }
+}
+
+fn drain_all(d: Desk<u64, str>) -> Vec<str> {
+    let got: Vec<str> = []
+    while d.answer() is .Some(m) { got.push(move m) }
+    got
+}

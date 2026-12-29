@@ -1,0 +1,124 @@
+namespace serving
+
+@derive(http.Api)
+shareable service Memos {
+    @http.get(path: "/notes")
+    fn notes() -> str
+}
+layer Real: Memos { fn notes() -> str { "all" } }
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+
+/// A page with a script, and beside its folder what nobody is to have.
+fn laid(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = "$dir/pages"
+    std.sys.Fs.make_dir_all("$folder/assets")?
+    put("$folder/index.html", "the page")?
+    put("$folder/app.js", "script")?
+    put("$folder/app.js.br", "packed")?
+    put("$folder/assets/a b.txt", "words")?
+    put("$folder/.env", "secret")?
+    put("$dir/secret.txt", "secret")?
+    std.sys.Fs.make_dir_all("$dir/other")?
+    put("$dir/other/secret.txt", "secret")?
+    std.sys.Fs.symlink("$dir/secret.txt", "$folder/link.txt")?
+    std.sys.Fs.symlink("$dir/other", "$folder/out")?
+    folder
+}
+fn page(p: Pages, req: http.TestReq) -> http.TestRes needs { std.sys.Fs } { provide { Real, Memos.Http.App, http.Exchange.FromApp, WithPages(.Some(p.clone())) } { http.call_exchange(req) } }
+fn why_not(folder: str, away: [str]) -> str needs { std.sys.Fs } { match try Pages.open(folder, [], away) { .Ok(_) => "", .Err(e) => e.why } }
+
+test "the app's own addresses, the page at those it draws, files, and 404 for the rest" {
+    provide { std.sys.Host } { std.test.with_temp_dir<()>("pages", |dir: str| {
+        let p = Pages.open(laid(dir)?, ["/notes/{id}", "/settings"], ["$dir/notes.db"])?
+        let api = page(p, http.TestReq.get("/notes"))
+        assert api.status == 200 && api.header("Cache-Control") == .Some("no-store") && api.header("Content-Security-Policy") is .None
+        for at in ["/", "/notes/7", "/settings", "/settings?a=b"] {
+            let r = page(p, http.TestReq.get(at))
+            assert r.status == 200 && r.body_text()? == "the page" && r.header("Cache-Control") == .Some("no-cache")
+            assert r.header("Content-Security-Policy") == .Some(POLICY) && r.header("X-Content-Type-Options") == .Some("nosniff")
+        }
+        assert page(p, http.TestReq.get("/assets/a%20b.txt")).body_text()? == "words"
+        for at in ["/nothing", "/nothing.js", "/notes/7/8", "/assets", "/assets/", "//app.js"] {
+            let r = page(p, http.TestReq.get(at))
+            assert r.status == 404 && r.header("Cache-Control") == .Some("no-store")
+        }
+        assert page(p, http.TestReq.post("/settings")).status == 405
+        let head = page(p, http.TestReq.head("/app.js"))
+        assert head.status == 200 && head.body_text()? == ""
+    })? }
+}
+
+test "every answer has the heads that keep others out: the page, a file, what the app says, and what is not there" {
+    provide { std.sys.Host } { std.test.with_temp_dir<()>("pages", |dir: str| {
+        let p = Pages.open(laid(dir)?, ["/settings"], [])?
+        for at in ["/", "/settings", "/app.js", "/notes", "/nothing"] {
+            let r = page(p, http.TestReq.get(at))
+            assert r.headers_all("X-Content-Type-Options") == ["nosniff"] && r.headers_all("Referrer-Policy") == ["strict-origin-when-cross-origin"]
+        }
+        for at in ["/", "/settings", "/app.js", "/nothing"] { assert (page(p, http.TestReq.get(at)).header("Content-Security-Policy") ?? "").contains("frame-ancestors 'none'") }
+    })? }
+}
+
+test "nothing outside the folder is served, whatever the address looks like, nor what begins with a point" {
+    provide { std.sys.Host } { std.test.with_temp_dir<()>("pages", |dir: str| {
+        let p = Pages.open(laid(dir)?, [], [])?
+        for at in ["/../secret.txt", "/assets/../../secret.txt", "/%2e%2e/secret.txt", "/..%2fsecret.txt", "/%2e%2e%2fsecret.txt", "/%252e%252e/secret.txt", "/..%5csecret.txt", "/..\\secret.txt",
+            "/$dir/secret.txt", "/%2f$dir/secret.txt", "/link.txt", "/out/secret.txt", "/out", "/.env", "/%2eenv", "/app.js%00.txt", "/%zz"] {
+            let r = page(p, http.TestReq.get(at))
+            assert r.status >= 400 && r.status < 500 && !(r.body_text() ?? "").contains("secret")
+        }
+    })? }
+}
+
+test "a file is kept for good only under the mark of what is in it" {
+    provide { std.sys.Host } { std.test.with_temp_dir<()>("pages", |dir: str| {
+        let folder = laid(dir)?
+        let p = Pages.open(folder, [], [])?
+        let mark = std.enc.hex_32(std.crypto.sha256("script"))[0..16].clone()
+        let kept = page(p, http.TestReq.get("/app.js?v=$mark"))
+        assert kept.header("Cache-Control") == .Some("public, max-age=31536000, immutable") && kept.body_text()? == "script"
+        // The mark is that of the script, and not of how it is packed.
+        let small = page(p, http.TestReq.get("/app.js?v=$mark").header("Accept-Encoding", "gzip, br"))
+        assert small.header("Cache-Control") == .Some("public, max-age=31536000, immutable") && small.body_text()? == "packed" && small.header("Content-Encoding") == .Some("br")
+        assert (small.content_type() ?? "").contains("javascript") && small.header("Vary") == .Some("Accept-Encoding")
+        for q in ["", "?v=", "?v=0123456789abcdef", "?w=$mark", "?v=$mark&a"] { assert page(p, http.TestReq.get("/app.js$q")).header("Cache-Control") == .Some("no-cache") }
+        assert page(p, http.TestReq.get("/gone.js?v=$mark")).status == 404
+        // Without a mark it is asked for each time, and not sent again.
+        let first = page(p, http.TestReq.get("/app.js"))
+        let tag = "${first.header("ETag") ?? ""}"
+        assert !tag.is_empty() && page(p, http.TestReq.get("/app.js").header("If-None-Match", tag)).status == 304
+        // Something else is put in its place while the server runs: neither the old mark nor the new one means anything until it starts again.
+        put("$folder/app.js.br", "packed anew")?
+        assert page(p, http.TestReq.get("/app.js?v=$mark").header("Accept-Encoding", "br")).header("Cache-Control") == .Some("no-cache")
+        assert page(p, http.TestReq.get("/app.js?v=$mark")).header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+        put("$folder/app.js", "another script")?
+        let anew = std.enc.hex_32(std.crypto.sha256("another script"))[0..16].clone()
+        for m in [mark.clone(), anew.clone()] { assert page(p, http.TestReq.get("/app.js?v=$m")).header("Cache-Control") == .Some("no-cache") }
+        let q = Pages.open(folder, [], [])?
+        assert page(q, http.TestReq.get("/app.js?v=$anew")).header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+    })? }
+}
+
+test "a database in the folder of the pages is refused before anybody can ask, also behind a link and before it is there" {
+    provide { std.sys.Host } { std.test.with_temp_dir<()>("pages", |dir: str| {
+        let folder = laid(dir)?
+        put("$folder/assets/notes.db", "")?
+        std.sys.Fs.symlink("$folder/assets/notes.db", "$dir/linked.db")?
+        std.sys.Fs.symlink(folder, "$dir/current")?
+        for one in ["$folder/new.db", "$folder/assets/notes.db", "$folder/assets/../new.db", "$dir/linked.db", "$dir/current/new.db", "$folder/assets/./notes.db"] {
+            let db = one.clone()
+            assert why_not(folder, [db.clone()]).contains("everybody could load it")
+            assert why_not("$dir/current", ["$dir/fine.db", db]).contains("everybody could load it")
+        }
+        assert why_not(folder, ["$dir/fine.db"]) == "" && why_not("$dir/current", ["$dir/pages.db"]) == ""
+        assert why_not("$dir/nowhere", []).contains("nowhere") && why_not("$dir/other", []).contains("index.html")
+    })? }
+}
+
+test "without a folder nothing is added" {
+    provide { std.sys.Host } { provide { Real, Memos.Http.App, http.Exchange.FromApp, WithPages(.None) } {
+        assert http.call_exchange(http.TestReq.get("/")).status == 404
+        assert http.call_exchange(http.TestReq.get("/notes")).header("Cache-Control") is .None
+    } }
+}

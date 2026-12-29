@@ -1,0 +1,123 @@
+/// The same on real threads.
+namespace ui_work
+
+enum Real { Nap, Deaf, Quick(u64) }
+
+fn real(c: Real) -> Option<u64> needs { std.tasks.Tasks } {
+    match c {
+        .Nap => { try { std.tasks.sleep(std.time.seconds(3600))? } catch { std.tasks.Cancelled { .. } => return .None }; .Some(0u64) }
+        // Does not hear its stop.
+        .Deaf => { let until = std.perf.now_ns() + 50_000_000u64; while std.perf.now_ns() < until {}; .Some(1u64) }
+        .Quick(n) => .Some(n)
+    }
+}
+
+fn ms_since(t: u64) -> u64 { (std.perf.now_ns() - t) / 1_000_000u64 }
+
+test "two hundred jobs that wait do not hold up the desk, and all stop" {
+    provide { std.tasks.PoolTasks } {
+        let line: Line<Real, u64> = Line.new()
+        let (sent, stopped) = scope {
+            let crew = fork { line.serve(32, { c => real(c) }, { => () }) }
+            let d = line.desk()
+            let jobs: Vec<Job<Real>> = []
+            for i in 0..200 { jobs.push(Job { key: "nap:$i", cmd: Real.Nap }) }
+            let t = std.perf.now_ns()
+            d.want(move jobs)
+            let sent = ms_since(t)
+            nap(std.time.millis(50))
+            t = std.perf.now_ns()
+            assert d.leave(Patience {}) == .All
+            crew.join_ok()
+            (sent, ms_since(t))
+        }
+        line.close()
+        // Milliseconds, with a wide margin for a busy machine; an hour if a stop were missed.
+        assert sent < 500u64 && stopped < 2000u64
+    }
+}
+
+test "every answer arrives, and wakes are fewer than answers or as many" {
+    provide { std.tasks.PoolTasks } {
+        let line: Line<Real, u64> = Line.new()
+        let bell = std.sync.WaitFlag.new()
+        let wakes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+        scope {
+            let crew = fork { line.serve(8, { c => real(c) }, { => let _ = wakes.fetch_add(1u64, .AcqRel); bell.notify_all() }) }
+            let d = line.desk()
+            for i in 1u64..1001u64 { d.once(.Quick(i)) }
+            let (count, sum) = (0u64, 0u64)
+            let t = std.perf.now_ns()
+            while count < 1000u64 && ms_since(t) < 10_000u64 {
+                while d.answer() is .Some(n) { count += 1u64; sum += n }
+            }
+            assert count == 1000u64 && sum == 500_500u64
+            assert d.leave(Patience {}) == .All
+            crew.join_ok()
+        }
+        assert bell.is_set() && wakes.load(.Acquire) <= 1000u64
+        std.sync.WaitFlag.close(move bell)
+        line.close()
+    }
+}
+
+test "the answer of a job that did not hear its stop is dropped" {
+    provide { std.tasks.PoolTasks } {
+        let line: Line<Real, u64> = Line.new()
+        scope {
+            let crew = fork { line.serve(4, { c => real(c) }, { => () }) }
+            let d = line.desk()
+            d.want([Job { key: "deaf", cmd: Real.Deaf }])
+            nap(std.time.millis(10))
+            d.want([])
+            nap(std.time.millis(200))
+            assert d.answer().is_none()
+            assert d.leave(Patience {}) == .All
+            crew.join_ok()
+        }
+        line.close()
+    }
+}
+
+enum Slow { Deaf(u64), Save(u64) }
+
+fn slow(c: Slow) -> Option<u64> needs { std.tasks.Tasks } {
+    match c {
+        .Deaf(ms) => { let t = std.perf.now_ns(); while ms_since(t) < ms {} }
+        .Save(ms) => nap(std.time.millis(ms.to_i64()))
+    }
+    .None
+}
+
+/// What `leave` answers with 50 ms for jobs and 400 ms for the rest, and after how many milliseconds.
+fn left_after(deaf: u64, save: u64) -> (Left, u64) needs { std.tasks.Tasks } {
+    let line: Line<Slow, u64> = Line.new()
+    let out = scope {
+        let crew = fork { line.serve(4, { c => slow(c) }, { => () }) }
+        let d = line.desk()
+        d.want([Job { key: "deaf", cmd: Slow.Deaf(deaf) }])
+        if save > 0u64 { d.once(.Save(save)) }
+        nap(std.time.millis(20))
+        let t = std.perf.now_ns()
+        let left = d.leave(Patience { jobs: std.time.millis(50), once: std.time.millis(400) })
+        let took = ms_since(t)
+        crew.join_ok()
+        (left, took)
+    }
+    line.close()
+    out
+}
+
+test "leaving waits a little for jobs and longer for what was sent once" {
+    provide { std.tasks.PoolTasks } {
+        let (left, took) = left_after(1000u64, 0u64)
+        assert left == .Jobs && took >= 50u64 && took < 700u64
+        // The save is done in time, the job is not.
+        let (left, took) = left_after(1500u64, 250u64)
+        assert left == .Jobs && took >= 200u64 && took < 1200u64
+        let (left, took) = left_after(1u64, 250u64)
+        assert left == .All && took >= 200u64
+        let (left, took) = left_after(1u64, 1500u64)
+        assert left == .Once(1u64) && took >= 400u64 && took < 1200u64
+    }
+}

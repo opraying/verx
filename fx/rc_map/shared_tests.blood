@@ -1,0 +1,81 @@
+namespace fx.rc_map
+
+/// What is marked `linear` can't be used by several threads.
+priv struct Db { name: str, n: i64 }
+priv fn db(name: str, n: i64) -> Db { Db { name: name.clone(), n } }
+priv struct Log { made: std.sync.Atomic<i64>, closed: std.sync.Atomic<i64>, used: std.sync.Atomic<i64> }
+priv fn log() -> Log { Log { made: std.sync.Atomic.new(0), closed: std.sync.Atomic.new(0), used: std.sync.Atomic.new(0) } }
+priv fn slow_file(k: str, l: Log) -> Db needs { std.sys.Clock } { let n = l.made.fetch_add(1, .AcqRel) + 1; std.sys.Clock.sleep(std.time.millis(20)); db(k, n) }
+priv fn shut_file(move f: Db, l: Log) { let Db { .. } = move f; let _ = l.closed.fetch_add(1, .AcqRel) }
+/// Uses the file for some time. -1: it was cancelled, or could not be made.
+priv fn user(m: SharedRcMap<str, Db>, l: Log, k: str, ms: i64) -> i64 needs { std.sys.Clock, std.tasks.Tasks } {
+    let r = m.use_(k, |x: str| -> Db { slow_file(x, l) }, |move f: Db| { shut_file(move f, l) }, |f: Db| -> i64 { let _ = l.used.fetch_add(1, .AcqRel); std.sys.Clock.sleep(std.time.millis(ms)); f.n }) ?? -1
+    r
+}
+priv fn finish(move m: SharedRcMap<str, Db>, l: Log) { Vec.drain_with(m.release()) { move f => shut_file(move f, l) } }
+
+test "threads share one, and the last one closes it" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let m = shared<str, Db>()
+        let l = log()
+        scope {
+            let a = fork { user(m, l, "a", 60) }
+            let b = fork { user(m, l, "a", 60) }
+            let c = fork { user(m, l, "a", 60) }
+            let all = [std.tasks.Task.join_ok(move a), std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move c)]
+            assert all == [1, 1, 1]
+        }
+        assert l.made.load(.Acquire) == 1 && l.closed.load(.Acquire) == 1 && l.used.load(.Acquire) == 3 && !m.has("a")
+        // It is gone, so it is made again.
+        assert user(m, l, "a", 0) == 2
+        finish(move m, l)
+        assert l.closed.load(.Acquire) == 2
+    }
+}
+test "threads that come and go" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let m = shared<str, Db>()
+        let l = log()
+        scope {
+            let a = fork { for _ in 0..200 { let _ = many(m, l, "a") } }
+            let b = fork { for _ in 0..200 { let _ = many(m, l, "a") } }
+            let c = fork { for _ in 0..200 { let _ = many(m, l, "b"); m.forget("a", |move f: Db| { shut_file(move f, l) }) } }
+            std.tasks.Task.join_ok(move a)
+            std.tasks.Task.join_ok(move b)
+            std.tasks.Task.join_ok(move c)
+        }
+        assert l.used.load(.Acquire) == 600
+        assert l.made.load(.Acquire) == l.closed.load(.Acquire)
+        finish(move m, l)
+        assert l.made.load(.Acquire) == l.closed.load(.Acquire)
+    }
+}
+priv fn many(m: SharedRcMap<str, Db>, l: Log, k: str) -> i64 needs { std.sys.Clock, std.tasks.Tasks } {
+    m.use_(k, |x: str| -> Db { db(x, l.made.fetch_add(1, .AcqRel)) }, |move f: Db| { shut_file(move f, l) }, |f: Db| -> i64 { let _ = l.used.fetch_add(1, .AcqRel); f.n }) ?? -1
+}
+test "kept for a while between threads" {
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let m = shared<str, Db>(.Some(std.time.nanos(1000)))
+        let l = log()
+        assert many(m, l, "a") == 0 && many(m, l, "a") == 0 && m.has("a")
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000 })
+        // Who uses another one closes it.
+        assert many(m, l, "b") == 1 && !m.has("a") && l.closed.load(.Acquire) == 1
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1000 })
+        m.expire(|move f: Db| { shut_file(move f, l) })
+        assert !m.has("b") && l.closed.load(.Acquire) == 2
+        assert many(m, l, "c") == 2
+        finish(move m, l)
+        assert l.closed.load(.Acquire) == 3
+    }
+}
+test "a resource that can't be made is tried again" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let m = shared<str, Db>()
+        let l = log()
+        defer finish(move m, l)
+        let r = m.try_use("a", |_k: str| -> Result<Db, str> { .Err("no") }, |move f: Db| { shut_file(move f, l) }, |f: Db| -> i64 { f.n })?
+        assert r == .Err("no") && !m.has("a")
+        assert user(m, l, "a", 0) == 1
+    }
+}

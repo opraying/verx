@@ -1,0 +1,166 @@
+namespace ui_reader
+
+test "the shelf of a web page does all that a shelf does" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory } { provide { Shelf.InStore(Room {}) } { shelf_suite({ => std.sys.Clock.sleep(std.time.seconds(1)) })? } }
+}
+
+enum What { Never, Other, Closed }
+/// Before the `nth` time that the store is asked, something happens: the other tab does all it can, or this one is closed and nothing after it reaches the store.
+layer Meanwhile(nth: u64, what: What): fx.store.Store needs { fx.store.Store, std.sys.Clock } {
+    let asked: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)
+    fn read(key: str) -> Option<Vec<u8>> fails { fx.store.StoreError } { turn(asked, nth, what)?; fx.store.Store.read(key)? }
+    fn write(key: str, bytes: [u8]) fails { fx.store.StoreError } { turn(asked, nth, what)?; fx.store.Store.write(key, bytes)? }
+    fn remove(key: str) fails { fx.store.StoreError } { turn(asked, nth, what)?; fx.store.Store.remove(key)? }
+    fn keys(prefix: str) -> Vec<str> fails { fx.store.StoreError } { turn(asked, nth, what)?; fx.store.Store.keys(prefix)? }
+}
+fn turn(asked: std.sync.Shared<std.sync.Mutex<u64>>, nth: u64, what: What) needs { fx.store.Store, std.sys.Clock } fails { fx.store.StoreError } {
+    let n = std.sync.Shared.with_mutex(asked) { mut a => { a += 1; a } }
+    match what {
+        .Closed => if n >= nth { fail fx.store.StoreError { doing: .Write, key: "", why: .Other { text: "closed" } } }
+        .Other => if n == nth { provide { Shelf.InStore(SMALL) } { other_tab() ?? () } }
+        .Never => ()
+    }
+}
+/// So that much is taken away.
+const SMALL: Room = Room { stories: 1, seen: 1 }
+fn other_tab() needs { Shelf } fails { NotKept } {
+    Shelf.keep(30, true)?
+    Shelf.keep(6, false)?
+    Shelf.see(30)?
+    Shelf.set("dark", "dark")?
+    Shelf.put_list("ask", [a_story(8), a_story(9)])?
+}
+fn thread_of(id: i64) -> reader_api.Thread { reader_api.Thread { story: a_story(id), comments: [reader_api.Comment { id: 1, depth: 0, by: "bo", at: 6, words: "one" }] } }
+fn before_both() needs { Shelf } fails { NotKept } {
+    Shelf.put_list("top", [a_story(1), a_story(2)])?
+    for id in [2i64, 6, 7, 20, 30] { Shelf.put_thread(thread_of(id))? }
+    for id in [6i64, 7] { Shelf.keep(id, true)? }
+}
+fn this_tab() needs { Shelf } fails { NotKept } {
+    Shelf.put_list("top", [a_story(2), a_story(3)])?
+    Shelf.keep(3, true)?
+}
+
+test "two tabs at once: whenever the other one comes in between, nothing breaks and nothing that is kept is lost" {
+    let came_in = 0u64
+    for nth in 1u64..60 {
+        provide { std.sys.Clock.Test, fx.store.Store.Memory } {
+            provide { Shelf.InStore(SMALL) } { before_both()? }
+            provide { Meanwhile(nth, .Other) } { provide { Shelf.InStore(SMALL) } { this_tab()? } }
+            if fx.store.Store.has("kept/30")? { came_in += 1 }
+            let other = fx.store.Store.has("kept/30")?
+            provide { Shelf.InStore(SMALL) } {
+                let begun = Shelf.begin()?
+                begun.kept.sort()
+                assert begun.kept == (if other { [3i64, 7, 30].to_vec() } else { [3i64, 6, 7].to_vec() })
+                assert begun.dark == (if other { "dark" } else { "system" })
+                // What a list points to may be gone, and is passed over. What is there is whole.
+                for name in ["top", "ask"] { for s in Shelf.list(name)? { assert s == a_story(s.id) } }
+                // Whatever is kept can be read, or is said to be gone and can be put back.
+                let gone = Shelf.gone()?
+                for id in gone { Shelf.put_thread(thread_of(id))? }
+                assert Shelf.gone()?.is_empty() && Shelf.list("kept")?.len() == begun.kept.len()
+                assert Shelf.thread(7)? == .Some(thread_of(7))
+            }
+        }
+    }
+    // It did come in between, and at the end no more.
+    assert came_in > 10 && came_in < 59
+}
+
+test "a tab that is closed in the middle of it leaves what can be read" {
+    for nth in 1u64..60 {
+        provide { std.sys.Clock.Test, fx.store.Store.Memory } {
+            provide { Shelf.InStore(SMALL) } { before_both()? }
+            provide { Meanwhile(nth, .Closed) } { provide { Shelf.InStore(SMALL) } { this_tab() ?? () } }
+            provide { Shelf.InStore(SMALL) } {
+                let kept = Shelf.begin()?.kept
+                assert kept.contains(6) && kept.contains(7) && Shelf.gone()?.is_empty()
+                assert Shelf.thread(6)? == .Some(thread_of(6))
+                // The list of before, or the one of now.
+                let top = [s.id for s in Shelf.list("top")?]
+                assert top == [1, 2] || top == [2, 3]
+            }
+        }
+    }
+}
+
+test "a web page keeps no more than its room, and all that the user keeps" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory } { provide { Shelf.InStore(Room { stories: 3, seen: 2 }) } {
+        for id in 1i64..11 { Shelf.put_thread(thread_of(id))?; Shelf.see(id)? }
+        for id in [1i64, 2] { Shelf.keep(id, true)? }
+        Shelf.put_list("top", [reader_api.Story { words: "words", ..a_story(3) }])?
+        assert fx.store.Store.count("story/")? == 6 && fx.store.Store.count("thread/")? == 3
+        for id in [1i64, 2, 3, 8, 9, 10] { assert Shelf.thread(id)? is .Some(_) }
+        for id in [4i64, 5, 6, 7] { assert Shelf.thread(id)? is .None }
+        assert Shelf.begin()?.seen.len() == 5
+        // The words go with their story.
+        Shelf.put_list("top", [a_story(11), a_story(12)])?
+        assert fx.store.Store.count("words/")? == 0 && Shelf.list("kept")?.len() == 2
+    } }
+}
+
+test "what another version wrote there is as if it were not there, but what is kept stays kept" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory } { provide { Shelf.InStore(Room {}) } {
+        Shelf.put_thread(thread_of(7))?
+        Shelf.keep(7, true)?
+        for key in ["story/7", "thread/7", "kept/7", "list/top"] { fx.store.Store.write(key, [123u8, 255])? }
+        assert Shelf.list("top")?.is_empty() && Shelf.thread(7)? is .None && Shelf.begin()?.kept == [7]
+        Shelf.put_thread(thread_of(7))?
+        assert Shelf.list("kept")? == [a_story(7)]
+    } }
+}
+
+/// As a web page has it: the news come from where the page came from.
+test "what is kept and is gone is read again when the kept ones are looked at" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Shelf.InStore(Room {}), reader_api.FromServer("") } {
+        Shelf.keep(7, true)?
+        http.ClientStubCtrl.set_default_reply(.Some(.Ok { status: 200, headers: http.ClientHeaders.new(), body: std.bytes.of_str(std.json.encode(reader_api.Threaded { thread: thread_of(7), at: 5, old: false })) }))
+        let msg = work_with(.Read(answers.Ask { key: "kept", at: 1 }))
+        assert msg is .Some(.List(_, _, t)) && t.value == .Some([a_story(7)])
+    } }
+}
+
+test "what is kept and is there is shown before what is gone is read again" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, reader_api.FromServer(""), http.Client.Stub(http.ClientStubConfig.empty()) } { provide { Shelf.InStore(Room {}) } {
+        Shelf.put_thread(thread_of(7))?
+        for id in [7i64, 8] { Shelf.keep(id, true)? }
+        provide { ui_host.Platform.Fake } {
+            let w = page_at("/stories")
+            w.send(.Begun(Shelf.begin()?))
+            w.send(.Pick("kept"))
+            w.render()
+            // Both at the same time, and the first needs no server.
+            let jobs = asks_for(w.app.model)
+            assert jobs.contains("known kept") && jobs.any({ k => k.starts_with("list kept@") })
+            if work_with(.Known("kept")) is .Some(msg) { w.send(msg) }
+            w.render()
+            assert w.app.model.lists.value("kept") == .Some([a_story(7)]) && w.app.model.lists.reads("kept")
+            assert !asks_for(w.app.model).contains("known kept")
+        }
+    } }
+}
+
+/// Has the threads up to `last`, and is away for the others.
+layer Upto(last: i64, asked: std.sync.Shared<std.sync.Mutex<u64>>): reader_api.News {
+    fn list(_name: str) -> reader_api.Listed fails { reader_api.Wrong } { fail .Away }
+    fn thread(id: i64) -> reader_api.Threaded fails { reader_api.Wrong } {
+        std.sync.Shared.with_mutex(asked) { mut n => n += 1 }
+        if id > last { fail .Slow }
+        reader_api.Threaded { thread: thread_of(id), at: 5, old: false }
+    }
+}
+
+test "when one that is gone cannot be read again the others wait for the next time" {
+    let asked = std.sync.Shared.new_mutex<u64>(0)
+    defer std.sync.Shared.release_mutex(move asked)
+    provide { std.sys.Clock.Test, fx.store.Store.Memory } { provide { Shelf.InStore(Room {}), Upto(12, asked) } {
+        for id in 11i64..21 { Shelf.keep(id, true)? }
+        // Two are there, the third fails, and nobody asks for the seven after it.
+        let msg = work_with(.Read(answers.Ask { key: "kept", at: 1 }))
+        assert msg is .Some(.List(_, _, t)) && t.value == .Some([a_story(12), a_story(11)]) && t.wrong.is_empty()
+        assert std.sync.Shared.with_mutex(asked) { n => n } == 3
+        // All are kept still.
+        assert Shelf.gone()?.len() == 8 && Shelf.begin()?.kept.len() == 10
+    } }
+}

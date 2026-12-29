@@ -1,0 +1,212 @@
+/// Steps that look at more than one item at a time.
+namespace fx.stream
+
+/// The last `size` items. `from_` is where the oldest lies once it is full.
+priv struct Ring<M> { held: Vec<M>, from_: u64, size: u64 }
+/// Puts one in; gives the oldest back when there is no more room.
+priv fn ring_put<M: std.Storable>(mut r: Ring<M>, move x: M) -> Option<M> {
+    if r.held.len() < r.size { r.held.push(move x); return .None }
+    let at = r.from_
+    r.from_ = (at + 1) % r.size
+    own<M>(.Some(std.mem.replace<M>(mut r.held[at], move x)))
+}
+/// All of them, the newest first, to be popped in their order.
+priv fn ring_turned<M: std.Storable>(mut r: Ring<M>) -> Vec<M> {
+    let all = std.mem.replace<Vec<M>>(mut r.held, [])
+    let n = all.len()
+    // Turned as a whole, then each of the two parts: the oldest is last.
+    all.reverse()
+    let older = if n == 0 { 0 } else { n - r.from_ }
+    let out: Vec<M> = []
+    let rest: Vec<M> = []
+    let i: u64 = 0
+    // `all` is: newer part turned (from_ items lie after `older` ones).
+    for x in move all { if i < older { rest.push(move x) } else { out.push(move x) }; i += 1 }
+    for x in move rest { out.push(move x) }
+    r.from_ = 0
+    out
+}
+
+pub struct TakeRight<P, M> { priv before: P, priv ring: Ring<M>, priv last: Vec<M>, priv over: bool }
+impl<P: Pipe<A, M, X>, A, M: std.Storable, X> Pipe<A, M, X> for TakeRight<P, M> {
+    @inline fn pull(mut s: TakeRight<P, M>, mut from_: Inlet<A>) -> Step<M, X> {
+        if s.ring.size == 0 { return .End }
+        loop {
+            if s.over { break match own<M>(s.last.try_pop()) { .Some(value) => .Item { value }, .None => .End } }
+            match s.before.pull(mut from_) {
+                .Item { value } => { let _ = ring_put<M>(mut s.ring, move value) }
+                .End => { s.last = ring_turned<M>(mut s.ring); s.over = true }
+                .Wait => break .Wait, .Failed { error } => break .Failed { error }
+            }
+        }
+    }
+}
+/// The last `count` items, once the stream has ended. For 0 the source is not asked at all.
+pub fn Stream.take_right<S: ?Discard, P, A, M, X>(move s: Stream<S, P, A, M, X>, count: u64) -> Stream<S, TakeRight<P, M>, A, M, X> {
+    let Stream { src, pipe, inlet, out: _, error: _ } = move s
+    chain(move src, TakeRight { before: move pipe, ring: Ring { held: [], from_: 0, size: count }, last: [], over: false }, move inlet)
+}
+
+pub struct DropRight<P, M> { priv before: P, priv ring: Ring<M> }
+impl<P: Pipe<A, M, X>, A, M: std.Storable, X> Pipe<A, M, X> for DropRight<P, M> {
+    @inline fn pull(mut s: DropRight<P, M>, mut from_: Inlet<A>) -> Step<M, X> {
+        loop { match s.before.pull(mut from_) {
+            .Item { value } => {
+                if s.ring.size == 0 { break .Item { value } }
+                if ring_put<M>(mut s.ring, move value) is .Some(value) { break .Item { value } }
+            }
+            .Wait => break .Wait, .End => break .End, .Failed { error } => break .Failed { error }
+        } }
+    }
+}
+/// All but the last `count` items. An item comes through once `count` others have followed it.
+pub fn Stream.drop_right<S: ?Discard, P, A, M, X>(move s: Stream<S, P, A, M, X>, count: u64) -> Stream<S, DropRight<P, M>, A, M, X> {
+    let Stream { src, pipe, inlet, out: _, error: _ } = move s
+    chain(move src, DropRight { before: move pipe, ring: Ring { held: [], from_: 0, size: count } }, move inlet)
+}
+
+pub struct Split<P, M> { priv before: P, priv f: fn(M) -> bool, priv held: Vec<M> }
+impl<P: Pipe<A, M, X>, A, M: std.Storable, X> Pipe<A, Vec<M>, X> for Split<P, M> {
+    @inline fn pull(mut s: Split<P, M>, mut from_: Inlet<A>) -> Step<Vec<M>, X> {
+        let f = s.f
+        loop { match s.before.pull(mut from_) {
+            .Item { value } => if f(value) { if s.held.len() > 0 { break .Item { value: std.mem.replace<Vec<M>>(mut s.held, []) } } } else { s.held.push(move value) }
+            .End => if s.held.len() == 0 { break .End } else { break .Item { value: std.mem.replace<Vec<M>>(mut s.held, []) } }
+            .Wait => break .Wait, .Failed { error } => break .Failed { error }
+        } }
+    }
+}
+/// The items between those that pass, as lists. The ones that pass are left out, and so are empty lists.
+pub fn Stream.split<S: ?Discard, P, A, M, X>(move s: Stream<S, P, A, M, X>, f: fn(M) -> bool) -> Stream<S, Split<P, M>, A, Vec<M>, X> {
+    let Stream { src, pipe, inlet, out: _, error: _ } = move s
+    chain(move src, Split { before: move pipe, f, held: [] }, move inlet)
+}
+
+/// A copy that borrows nothing, which the checker believes only of what comes out of a slot.
+priv fn mine<T: std.Clone + std.Storable>(x: T) -> T { must<T>(.Some(x.clone())) }
+
+pub struct Runs<P, M, K> { priv before: P, priv by: fn(M) -> K, priv key: Option<K>, priv held: Vec<M> }
+impl<P: Pipe<A, M, X>, A, M: std.Storable, K: std.Clone + std.Eq + std.Storable, X> Pipe<A, (K, Vec<M>), X> for Runs<P, M, K> {
+    fn pull(mut s: Runs<P, M, K>, mut from_: Inlet<A>) -> Step<(K, Vec<M>), X> {
+        let by = s.by
+        loop {
+            match s.before.pull(mut from_) {
+                .Item { value } => {
+                    let key = mine<K>(by(value))
+                    if s.key is .Some(now) { if now == key { s.held.push(move value); continue } }
+                    let all = std.mem.replace<Vec<M>>(mut s.held, [])
+                    s.held.push(move value)
+                    match own<K>(std.mem.replace<Option<K>>(mut s.key, .Some(move key))) { .Some(old) => break .Item { value: (old, all) }, .None => () }
+                }
+                .Wait => break .Wait
+                .End => match own<K>(std.mem.replace<Option<K>>(mut s.key, .None)) { .Some(old) => break .Item { value: (old, std.mem.replace<Vec<M>>(mut s.held, [])) }, .None => break .End }
+                .Failed { error } => break .Failed { error }
+            }
+        }
+    }
+}
+/// Lists of items that follow each other and have the same key, with that key: messages by day, say. A list is given
+/// once an item with another key comes, or the stream ends. As with `group`, a failure comes through at once, without the
+/// list that was not full yet.
+pub fn Stream.group_adjacent<S: ?Discard, P, A, M, K, X>(move s: Stream<S, P, A, M, X>, by: fn(M) -> K) -> Stream<S, Runs<P, M, K>, A, (K, Vec<M>), X> {
+    let Stream { src, pipe, inlet, out: _, error: _ } = move s
+    chain(move src, Runs { before: move pipe, by, key: .None, held: [] }, move inlet)
+}
+
+pub struct Scan<P, M, T> { priv before: P, priv state: T, priv f: fn(move T, move M) -> T, priv begun: bool }
+impl<P: Pipe<A, M, X>, A, M: std.Storable, T: std.Clone + std.Storable, X> Pipe<A, T, X> for Scan<P, M, T> {
+    @inline fn pull(mut s: Scan<P, M, T>, mut from_: Inlet<A>) -> Step<T, X> {
+        if !s.begun { s.begun = true; return .Item { value: must<T>(.Some(s.state.clone())) } }
+        let f = s.f
+        match s.before.pull(mut from_) {
+            .Item { value } => { s.state = must<T>(.Some(f(s.state.clone(), move value))); .Item { value: must<T>(.Some(s.state.clone())) } }
+            .Wait => .Wait, .End => .End, .Failed { error } => .Failed { error }
+        }
+    }
+}
+/// `start`, and then what each item makes of it. Where the state and what comes out differ, use `map_state`.
+pub fn Stream.scan<S: ?Discard, P, A, M, T, X>(move s: Stream<S, P, A, M, X>, move start: T, f: fn(move T, move M) -> T) -> Stream<S, Scan<P, M, T>, A, T, X> {
+    let Stream { src, pipe, inlet, out: _, error: _ } = move s
+    chain(move src, Scan { before: move pipe, state: move start, f, begun: false }, move inlet)
+}
+
+pub struct Previous<P, M> { priv before: P, priv last: Option<M> }
+impl<P: Pipe<A, M, X>, A, M: std.Clone + std.Storable, X> Pipe<A, (Option<M>, M), X> for Previous<P, M> {
+    @inline fn pull(mut s: Previous<P, M>, mut from_: Inlet<A>) -> Step<(Option<M>, M), X> {
+        match s.before.pull(mut from_) {
+            .Item { value } => .Item { value: (own<M>(std.mem.replace<Option<M>>(mut s.last, .Some(value.clone()))), value) }
+            .Wait => .Wait, .End => .End, .Failed { error } => .Failed { error }
+        }
+    }
+}
+/// Each item with the one before it: what it was, and what it is now.
+pub fn Stream.with_previous<S: ?Discard, P, A, M, X>(move s: Stream<S, P, A, M, X>) -> Stream<S, Previous<P, M>, A, (Option<M>, M), X> {
+    let Stream { src, pipe, inlet, out: _, error: _ } = move s
+    chain(move src, Previous { before: move pipe, last: .None }, move inlet)
+}
+
+priv fn ended<K: Taker<M, R>, M, R>(move sink: Sink<K, M, R>) -> R from {} { let Sink { by, a: _, r: _ } = move sink; Taker.done(move by) }
+/// `by` is a list of one at most: what an `Option` holds cannot be changed in place. This is a source around the stream and
+/// not a step, as a step has to be of a kind that can be thrown away, and a sink is not.
+pub linear struct Transduce<S, K, M, R> { priv src: S, priv make: fn() -> Sink<K, M, R>, priv by: Vec<Sink<K, M, R>>, priv side: Inlet<M>, priv begun: bool }
+impl<S: ?Discard + Source<M, X>, K: Taker<M, R>, M: std.Storable, R: std.Storable, X> Source<R, X> for Transduce<S, K, M, R> {
+    fn fetch(mut s: Transduce<S, K, M, R>, mut t: Time) -> Step<R, X> {
+        let make = s.make
+        loop {
+            if s.side.held is .None {
+                match s.src.fetch(mut t) {
+                    .Item { value } => s.side.held = own<M>(.Some(value))
+                    .Wait => break .Wait
+                    .End => { if !s.begun { break .End }; s.begun = false; match s.by.try_pop() { .Some(k) => break .Item { value: ended<K, M, R>(move k) }, .None => break .End } }
+                    .Failed { error } => break .Failed { error }
+                }
+            }
+            if s.by.len() == 0 { Vec.push_linear<Sink<K, M, R>>(mut s.by, make()); s.begun = false }
+            let more = s.by[0].by.take(mut s.side)
+            // One that is new and wants nothing would go on for ever.
+            if s.side.held is .Some(_) && !s.begun { break .End }
+            s.begun = true
+            if !more { s.begun = false; match s.by.try_pop() { .Some(k) => break .Item { value: ended<K, M, R>(move k) }, .None => () } }
+        }
+    }
+    fn close(move s: Transduce<S, K, M, R>) {
+        let Transduce { src, make: _, by, side: _, begun: _ } = move s
+        Vec.drain_with(move by) { move k => let _ = own<R>(.Some(ended<K, M, R>(move k))) }
+        Source.close(move src)
+    }
+}
+impl<S: ?Discard + Whole, K, M, R> Whole for Transduce<S, K, M, R> {}
+impl<S: ?Discard + Timeless, K, M, R> Timeless for Transduce<S, K, M, R> {}
+impl<S: ?Discard + Rest, K, M, R> Rest for Transduce<S, K, M, R> {
+    fn rest(mut s: Transduce<S, K, M, R>, ns: u64) -> bool { s.src.rest(ns) }
+    fn has_rest(s: Transduce<S, K, M, R>) -> bool { s.src.has_rest() }
+}
+/// Runs a sink over and over: a new one from `make` each time the last one has enough. What a sink leaves over goes to
+/// the next one. `transduce(three)`, where `three` makes a `first_items<i64>(3)`, is `group(3)`. A sink that wants nothing
+/// ends the stream.
+pub fn Stream.transduce<S: ?Discard + Source<A, X>, P: Pipe<A, M, X>, A: std.Storable, M: std.Storable, K: Taker<M, R>, R: std.Storable, X>(move s: Stream<S, P, A, M, X>, make: fn() -> Sink<K, M, R>) -> Stream<Transduce<Stream<S, P, A, M, X>, K, M, R>, Start<R, X>, R, R, X> {
+    joined<Transduce<Stream<S, P, A, M, X>, K, M, R>, R, X>(Transduce { src: move s, make, by: Vec.new_linear(), side: Inlet { held: .None, over: false }, begun: false })
+}
+
+pub struct Json<P, T> { priv before: P, priv t: Option<T> }
+impl<P: Pipe<A, str, fx.schema.SchemaError>, A, T: fx.schema.Schema + std.Storable> Pipe<A, T, fx.schema.SchemaError> for Json<P, T> {
+    fn pull(mut s: Json<P, T>, mut from_: Inlet<A>) -> Step<T, fx.schema.SchemaError> {
+        loop { match s.before.pull(mut from_) {
+            .Item { value } => {
+                if value.trim() == "" { continue }
+                break try { .Item { value: must<T>(.Some(fx.schema.from_json<T>(value)?)) } } catch { fx.schema.SchemaError { issues } => .Failed { error: fx.schema.SchemaError { issues } } }
+            }
+            .Wait => break .Wait, .End => break .End, .Failed { error } => break .Failed { error }
+        } }
+    }
+}
+/// Names the type for `read_as`.
+pub struct JsonOf<T> { priv t: Option<T> }
+pub fn json<T: fx.schema.Schema>() -> JsonOf<T> { JsonOf { t: .None } }
+/// Reads each text as the JSON of a `T`, held to its schema. Empty texts are left out, so after `lines()` it reads files and
+/// answers with one JSON value on each line:
+/// `pieces.decode_utf8().lines().may_fail(failure<fx.schema.SchemaError>()).read_as(json<Event>())`.
+pub fn Stream.read_as<S: ?Discard, P, A, T: fx.schema.Schema + std.Storable>(move s: Stream<S, P, A, str, fx.schema.SchemaError>, _kind: JsonOf<T>) -> Stream<S, Json<P, T>, A, T, fx.schema.SchemaError> {
+    let Stream { src, pipe, inlet, out: _, error: _ } = move s
+    chain(move src, Json { before: move pipe, t: .None }, move inlet)
+}

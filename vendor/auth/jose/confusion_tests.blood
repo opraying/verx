@@ -1,0 +1,97 @@
+/// Ours, not of blood-jwt: ES256 and RS256 with the tokens and keys of RFC 7515, A.2 and A.3, and everything that must not pass for them.
+namespace jose
+
+/// Only what a server has: the public half.
+priv fn public_of(text: str) -> jose.Jwk fails { jose.Error } { jose.parse_jwk(jose.public_jwk(jose.parse_jwk(text)?)?)? }
+priv fn said(token: str, k: jose.Jwk, algs: Vec<jose.Alg>) -> str { err_of(try jose.verify(token, [k.clone()], policy(algs), RFC7515_NOW)) }
+priv fn part(token: str, i: u64) -> str { token.split(".")[i].clone() }
+priv fn text64(s: str) -> str { b64(std.bytes.of_str(s)) }
+/// The token with one bit of byte `at` of part `i` turned over.
+priv fn bent(token: str, i: u64, at: u64) -> str fails { jose.Error } {
+    let bytes = unb64(part(token, i))?
+    bytes[at] = bytes[at] ^ 1
+    let parts: Vec<str> = []
+    for n in 0..3u64 { parts.push(if n == i { b64(bytes) } else { part(token, n) }) }
+    std.text.join(parts, ".")
+}
+
+test "ours: the tokens of RFC 7515 pass with the public key alone, and tell their claims" {
+    for (token, k, alg) in [(RFC7515_RS256, public_of(RFC7515_RS256_KEY)?, jose.Alg.RS256), (RFC7515_ES256, public_of(RFC7515_ES256_KEY)?, jose.Alg.ES256)] {
+        assert !k.is_private()
+        let t = jose.verify(token, [k.clone()], policy([alg]), RFC7515_NOW)?
+        assert t.header.alg == alg.name() && t.claims.iss == .Some("joe") && t.claims.exp == .Some(1300819380)
+        assert t.payload_json.contains("http://example.com/is_root")
+    }
+}
+test "ours: one bit changed anywhere in the signature or the payload is refused" {
+    let ec = public_of(RFC7515_ES256_KEY)?
+    for at in 0..64u64 { assert said(bent(RFC7515_ES256, 2, at)?, ec, [.ES256]) == "Error.InvalidSignature" }
+    let rsa = public_of(RFC7515_RS256_KEY)?
+    for at in 0..256u64 { assert said(bent(RFC7515_RS256, 2, at)?, rsa, [.RS256]) == "Error.InvalidSignature" }
+    // The signature is looked at before the payload, so it says that also when what is left is no JSON.
+    for at in 0..unb64(part(RFC7515_ES256, 1))?.len() {
+        assert said(bent(RFC7515_ES256, 1, at)?, ec, [.ES256]) == "Error.InvalidSignature"
+        assert said(bent(RFC7515_RS256, 1, at)?, rsa, [.RS256]) == "Error.InvalidSignature"
+    }
+}
+test "ours: a signature of another length or of zeros is refused" {
+    let ec = public_of(RFC7515_ES256_KEY)?
+    let rsa = public_of(RFC7515_RS256_KEY)?
+    for (token, k, alg) in [(RFC7515_ES256, ec, jose.Alg.ES256), (RFC7515_RS256, rsa, jose.Alg.RS256)] {
+        let whole = unb64(part(token, 2))?
+        let longer = whole.clone()
+        longer.push(0)
+        let zeros: Vec<u8> = []
+        for _ in 0..whole.len() { zeros.push(0) }
+        for sig in [longer, std.slice.to_vec(whole[0..whole.len() - 1]), zeros, std.slice.to_vec(whole[0..1])] {
+            assert said("${part(token, 0)}.${part(token, 1)}.${b64(sig)}", k, [alg]) == "Error.InvalidSignature"
+        }
+        assert said("${part(token, 0)}.${part(token, 1)}.", k, [alg]) == "Error.MalformedToken"
+    }
+}
+test "ours: the algorithm must be allowed, and be that of the key" {
+    let ec = public_of(RFC7515_ES256_KEY)?
+    let rsa = public_of(RFC7515_RS256_KEY)?
+    assert said(RFC7515_RS256, rsa, [.ES256]) == "Error.UnsupportedAlgorithm" && said(RFC7515_ES256, ec, [.RS256]) == "Error.UnsupportedAlgorithm"
+    assert said(RFC7515_RS256, ec, [.RS256, .ES256]).starts_with("Error.NoKey") && said(RFC7515_ES256, rsa, [.RS256, .ES256]).starts_with("Error.NoKey")
+    // The header names the other one, or another way to pad.
+    for (token, k, names) in [(RFC7515_RS256, rsa.clone(), ["ES256", "PS256", "RS512", "HS256"]), (RFC7515_ES256, ec, ["RS256", "ES384", "HS256", "EdDSA"])] {
+        for name in names {
+            let other = "${text64("{\"alg\":\"${name}\"}")}.${part(token, 1)}.${part(token, 2)}"
+            assert said(other, k, jose.Alg.all()) != "ok"
+        }
+    }
+    // A key that is only for one of them.
+    let only = jose.Jwk { alg: .Some(.PS256), ..rsa.clone() }
+    assert said(RFC7515_RS256, only, [.RS256, .PS256]).starts_with("Error.NoKey")
+}
+test "ours: none is refused however it is written, whatever is allowed" {
+    let ec = public_of(RFC7515_ES256_KEY)?
+    for name in ["none", "None", "NONE", "nOnE", ""] {
+        let head = text64("{\"alg\":\"${name}\"}")
+        assert said("${head}.${part(RFC7515_ES256, 1)}.", ec, jose.Alg.all()) == "Error.MalformedToken"
+        assert said("${head}.${part(RFC7515_ES256, 1)}.${part(RFC7515_ES256, 2)}", ec, jose.Alg.all()) == "Error.UnsupportedAlgorithm"
+    }
+    assert said("${text64("{}")}.${part(RFC7515_ES256, 1)}.${part(RFC7515_ES256, 2)}", ec, jose.Alg.all()) != "ok"
+}
+test "ours: a public key is never the secret of an HMAC" {
+    let ec = public_of(RFC7515_ES256_KEY)?
+    let rsa = public_of(RFC7515_RS256_KEY)?
+    let claims = std.bytes.of_str("{\"iss\":\"joe\",\"exp\":1300819380}")
+    for k in [ec, rsa] {
+        // Every form in which somebody may have the key: its numbers, its JWK, its point.
+        let secrets: Vec<Vec<u8>> = [std.bytes.of_str(jose.public_jwk(k)?)]
+        match k.material {
+            .Rsa { n, .. } => secrets.push(n.clone())
+            .Ec { x, y, .. } => { secrets.push(ec_point(x, y)); secrets.push(x.clone()) }
+            _ => assert false
+        }
+        for s in secrets {
+            let forged = jwt.sign_raw_payload(jwt.Header.new(.HS256), claims, jwt.SigningKey.hs256(s)?)?
+            // It is a good token for whoever has that as a secret…
+            assert said(forged, jose.Jwk { material: .Oct { k: s.clone() } }, [.HS256]) == "ok"
+            // …and none for us, also where HS256 is allowed.
+            assert said(forged, k, jose.Alg.all()).starts_with("Error.NoKey") && said(forged, k, [.RS256, .ES256]) == "Error.UnsupportedAlgorithm"
+        }
+    }
+}

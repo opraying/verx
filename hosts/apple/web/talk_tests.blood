@@ -1,0 +1,537 @@
+/// Pages that talk with the app. What `ui_host.Mouth` decides is tested there; here is what WebKit has to tell it.
+namespace ui_web_wk.talk_tests
+
+bundle Live = { ui_web_wk.Web, objc.DarwinAutoreleasePool }
+
+@derive(Eq, crossing.Wire) enum Word { Text(str) }
+const TALK: ui_host.Talk<Word, Word> = ui_host.Talk.named("dev.blood.echo")
+
+/// Says everything back, and its title is how often it heard something.
+fn echo(more: str) -> str {
+    "<title>0</title><body><script>const key = [...crypto.getRandomValues(new Uint8Array(16))].map(b => b.toString(16).padStart(2, '0')).join(''), post = t => webkit.messageHandlers.blood.postMessage(t); let n = 0; globalThis.bloodApp = { key, heard(t) { document.title = ++n; post('say ' + key + ' ' + t) } }; post('open ${TALK.kind()} ' + key); $more</script>"
+}
+
+/// What came, and what `Page.tell` calls the document that it is from.
+struct Got { what: ui_host.Talked<Word>, from: str }
+
+fn spin(seconds: f64) needs { Live } {
+    let end = foundation.NsDate.date_with_time_interval_since_now(seconds)
+    let here = foundation.NsRunLoop.current_run_loop()
+    here.get().run_until_date(end.get())
+    here.release()
+    end.release()
+}
+fn heard(mut p: ui_web_wk.Page) -> Vec<Got> needs { Live } { let out: Vec<Got> = []; hear_in(mut p, mut out); out }
+fn hear_in(mut p: ui_web_wk.Page, mut out: Vec<Got>) needs { Live } {
+    for e in p.talked() {
+        if TALK.heard(e) is .Some(what) && e is .Custom(_, a) && a[1] is .Num(number) && a[2] is .Str(key) { out.push(Got { what, from: "${number.to_u64()} $key" }) }
+    }
+}
+/// So many, or those that came in a minute.
+fn wait(mut p: ui_web_wk.Page, many: u64) -> Vec<Got> needs { Live } {
+    let out: Vec<Got> = []
+    for _ in 0..6000 {
+        hear_in(mut p, mut out)
+        if out.len() >= many { break }
+        spin(0.01)
+    }
+    out
+}
+fn telling(from: str, text: str) -> str { "$from ${std.enc.base64_str(ui_host.own_bytes(Word.Text(text.clone())), .Standard)}" }
+fn title_is(p: ui_web_wk.Page, title: str) -> bool needs { Live } { for _ in 0..6000 { if p.now().title == title && !p.now().loading { return true }; spin(0.01) }; false }
+fn new_page() -> (objc.Ref, ui_web_wk.Page) needs { Live, std.Unsafe } {
+    let target = foundation.SysO.ns_object_new(objc.Objects.alloc(ui_web_wk.page_tests.listener_class()))
+    (target, ui_web_wk.Page.new(target))
+}
+
+test "a page of the app's own talks, its frames do not, and after it was loaded again nothing for the old one arrives" {
+    provide { std.Unsafe, Live } {
+        objc.with_autorelease_pool() {
+            let (target, p) = new_page()
+            p.talk(TALK.written([ui_host.OWN_PAGE]))
+            let frame = "<script>webkit.messageHandlers.blood.postMessage('open ${TALK.kind()} 0123456789abcdef')</script>"
+            p.load(.Html("${echo("")}<iframe srcdoc=\"$frame\"></iframe><iframe sandbox='allow-scripts' srcdoc=\"$frame\"></iframe>"))
+            let all = wait(mut p, 1)
+            assert all.len() == 1 && all[0].what is .Opened(_)
+            let first = all[0].from.clone()
+            spin(0.3)
+            assert heard(mut p).is_empty()
+            let odd = "\"'</script>\\\n\u{2028}\u{0}${"$"}{1}"
+            p.tell(telling(first, odd))
+            let all = wait(mut p, 1)
+            assert all.len() == 1 && all[0].what is .Said(_, .Text(t)) && t == odd
+            p.run(.Reload)
+            let all = wait(mut p, 2)
+            assert all.len() == 2 && all[0].what is .Closed("") && all[1].what is .Opened(_) && all[1].from != first
+            p.tell(telling(first, "late"))
+            p.tell(telling(all[1].from, "now"))
+            let all = wait(mut p, 1)
+            assert all.len() == 1 && all[0].what is .Said(_, .Text(t)) && t == "now" && title_is(p, "1")
+            // One that the app did not name, though it has the same text.
+            p.talk(TALK.written(["https://a.example"]))
+            p.load(.Html(echo("")))
+            assert title_is(p, "0")
+            spin(0.3)
+            assert !heard(mut p).any({ g => !(g.what is .Closed("")) })
+            p.end()
+            objc.Objects.release(target)
+        }
+    }
+}
+
+test "a page that floods the app is heard no more, and one that is taken away while it talks is silent" {
+    provide { std.Unsafe, Live } {
+        objc.with_autorelease_pool() {
+            let (target, p) = new_page()
+            p.talk(TALK.written([ui_host.OWN_PAGE]))
+            p.load(.Html(echo("for (let i = 0; i < 10000; i++) post('say ' + key + ' x'); document.title = 'Done'")))
+            assert title_is(p, "Done")
+            spin(0.3)
+            let all = heard(mut p)
+            assert all.len() <= ui_host.MOST_A_SECOND + 1 && all[all.len() - 1].what is .Closed(why) && why.contains("too much")
+            p.load(.Html(echo("post('x'.repeat(2000000)); document.title = 'Long'")))
+            assert title_is(p, "Long")
+            spin(0.3)
+            let all = heard(mut p)
+            assert !all.is_empty() && all[all.len() - 1].what is .Closed(why) && why.contains("too much")
+            p.load(.Html(echo("setInterval(() => post('say ' + key + ' x'), 1)")))
+            spin(0.3)
+            p.end()
+            spin(0.2)
+            objc.Objects.release(target)
+        }
+    }
+}
+
+/// How many wait for the app, and whether as much is counted as there is.
+fn waits(p: ui_web_wk.Page) -> (u64, bool) needs { Live } {
+    let mail = p.mail.to<foundation.NsMutableArray>()
+    let all = ui_web_wk.list_in(mail, ui_web_wk.SAID)
+    let (count, there) = (all.as_ns_array().count(), 0u64)
+    for i in 0..count { there += ui_web_wk.length_at(all, i) }
+    (count, ui_web_wk.waiting(mail) == there)
+}
+
+/// As `waits`, once there are so many, or after a minute.
+fn waits_for(p: ui_web_wk.Page, many: u64) -> (u64, bool) needs { Live } {
+    for _ in 0..6000 { if waits(p).0 == many { break }; spin(0.01) }
+    waits(p)
+}
+
+test "what a page said before it went is heard, but one that floods a busy app does not take the room of the next one" {
+    provide { std.Unsafe, Live } {
+        objc.with_autorelease_pool() {
+            let (target, p) = new_page()
+            p.talk(TALK.written([ui_host.OWN_PAGE]))
+            p.load(.Html(echo("")))
+            let all = wait(mut p, 1)
+            p.tell(telling(all[0].from, "last"))
+            assert waits_for(p, 1) == (1, true)
+            let floods = "bloodApp.heard = () => { for (let i = 0; i < 10000; i++) post('say ' + key + ' x'); document.title = 'Done' }"
+            p.load(.Html(echo(floods)))
+            assert waits_for(p, 3) == (3, true)
+            let all = heard(mut p)
+            assert waits(p) == (0, true)
+            assert all.len() == 3 && all[0].what is .Said(_, .Text(t)) && t == "last" && all[1].what is .Closed("") && all[2].what is .Opened(_)
+            // The app takes nothing until the next page is there.
+            p.tell(telling(all[2].from, ""))
+            assert title_is(p, "Done")
+            // More than there is room for, and so all of the page before goes.
+            assert waits_for(p, ui_web_wk.MOST_WAITING + 1) == (ui_web_wk.MOST_WAITING + 1, true)
+            p.load(.Html(echo("")))
+            assert waits_for(p, 2) == (2, true)
+            let all = heard(mut p)
+            assert waits(p) == (0, true)
+            assert all.len() == 2 && all[0].what is .Closed(_) && all[1].what is .Opened(_)
+            p.end()
+            objc.Objects.release(target)
+        }
+    }
+}
+
+test "an app that is busy for some seconds does not lose a page that goes on talking" {
+    provide { std.Unsafe, Live } {
+        objc.with_autorelease_pool() {
+            let (target, p) = new_page()
+            p.talk(TALK.written([ui_host.OWN_PAGE]))
+            // Every 10 milliseconds, without a timer: those are slower in a page that nobody sees.
+            p.load(.Html(echo("const from = Date.now(); for (let i = 0; i < 300;) if (Date.now() - from >= i * 10) { post('say ' + key + ' x'); i++ }")))
+            let all = wait(mut p, 1)
+            foundation.NsThread.sleep_for_time_interval(3.5)
+            for _ in 0..6000 { hear_in(mut p, mut all); if all.len() >= 301 { break }; spin(0.01) }
+            assert all.len() == 301 && !all.any({ g => g.what is .Closed(_) })
+            p.end()
+            objc.Objects.release(target)
+        }
+    }
+}
+
+test "a page that is heard no more does not wake the app, and the next one does" {
+    provide { std.Unsafe, Live } {
+        objc.with_autorelease_pool() {
+            let (target, p) = new_page()
+            p.talk(TALK.written([ui_host.OWN_PAGE]))
+            p.load(.Html(echo("post('open other#1 ' + key); setInterval(() => post('say ' + key + ' x'), 5)")))
+            let all = wait(mut p, 2)
+            assert all.len() == 2 && all[1].what is .Closed(why) && why.contains("older")
+            assert ui_web_wk.page_tests.unrest(target) == ""
+            assert heard(mut p).len() == 0
+            p.load(.Html(echo("")))
+            let all = wait(mut p, 1)
+            assert all.len() == 1 && all[0].what is .Opened(_)
+            p.end()
+            objc.Objects.release(target)
+        }
+    }
+}
+
+test "a page of a site that the app does not name does not wake it" {
+    provide { std.Unsafe, Live } {
+        objc.with_autorelease_pool() {
+            let (target, p) = new_page()
+            p.talk(TALK.written([ui_host.OWN_PAGE]))
+            p.load(.Html(echo("setInterval(() => post('open ${TALK.kind()} ' + key), 20)")))
+            // It is there, and it does talk.
+            assert wait(mut p, 3).len() >= 3 && title_is(p, "0")
+            p.talk(TALK.written(["https://a.example"]))
+            let _ = heard(mut p)
+            assert ui_web_wk.page_tests.unrest(target) == ""
+            assert heard(mut p).len() == 0
+            // Named again, the same page is heard.
+            p.talk(TALK.written([ui_host.OWN_PAGE]))
+            let all = wait(mut p, 1)
+            let first = if all.is_empty() { "nothing" } else { match all[0].what { .Opened(_) => "opened", .Said(_, _) => "said", .Closed(why) => "closed $why", .Damaged(_) => "damaged" } }
+            assert "$first, title ${p.now().title}, problem ${p.now().problem}" == "opened, title 0, problem "
+            p.end()
+            objc.Objects.release(target)
+        }
+    }
+}
+
+test "an app that names other sites while a page is there hears at once that it is closed" {
+    provide { std.Unsafe, Live } {
+        objc.with_autorelease_pool() {
+            let (target, p) = new_page()
+            p.talk(TALK.written([ui_host.OWN_PAGE]))
+            p.load(.Html(echo("")))
+            assert wait(mut p, 1).len() == 1 && title_is(p, "0")
+            assert ui_web_wk.page_tests.unrest(target) == ""
+            let told = target.tag()
+            p.talk(TALK.written(["https://a.example"]))
+            for _ in 0..100 { if target.tag() > told { break }; spin(0.01) }
+            assert target.tag() > told
+            let all = heard(mut p)
+            assert all.len() == 1 && all[0].what is .Closed("")
+            p.end()
+            objc.Objects.release(target)
+        }
+    }
+}
+
+test "a page that comes back as it was talks again, by another key" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer { std.sys.Net.close(move l) ?? () }
+        let at = "http://127.0.0.1:${std.sys.Net.local_port(l)?}"
+        let page = echo("addEventListener('pageshow', e => { if (e.persisted) setTimeout(() => { bloodApp.key = 'b'.repeat(32); document.title = 'Back'; post('open ${TALK.kind()} ' + bloodApp.key) }, 0) })")
+        let whole = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: ${page.len()}\r\n\r\n$page"
+        let answers: Vec<str> = [whole.clone(), whole.clone(), whole.clone()]
+        scope {
+            let server = fork { ui_web_wk.page_tests.served(l, answers)? }
+            objc.with_autorelease_pool() {
+                let (target, p) = new_page()
+                p.talk(TALK.written([at.clone()]))
+                p.load(.Address("$at/"))
+                assert wait(mut p, 1).len() == 1
+                p.run(.Open("$at/next"))
+                assert wait(mut p, 2).len() == 2
+                p.run(.Back)
+                let all = wait(mut p, 2)
+                assert all.len() == 2 && all[0].what is .Closed("") && all[1].what is .Opened(_)
+                spin(0.3)
+                assert heard(mut p).len() == 0
+                // WebKit need not have kept it. If it did, the server still waits for the third.
+                if p.now().title == "Back" { p.run(.Open("$at/last")); assert wait(mut p, 2).len() == 2 }
+                p.end()
+                objc.Objects.release(target)
+            }
+            assert server.join()? == 3
+        }
+    }
+}
+
+/// What there is to see of it once a page has opened, or after a minute.
+fn state(mut p: ui_web_wk.Page) -> str needs { Live } {
+    let opened = 0u64
+    for _ in 0..6000 {
+        for g in heard(mut p) { if g.what is .Opened(_) { opened += 1 } }
+        if opened > 0 && !p.now().loading && !p.now().title.is_empty() { break }
+        spin(0.01)
+    }
+    let b = p.now()
+    "${b.address}, title ${b.title}, opened $opened, problem ${b.problem}"
+}
+
+test "a page of the app's own that loads itself again is there again" {
+    provide { std.Unsafe, Live } {
+        objc.with_autorelease_pool() {
+            let (target, p) = new_page()
+            p.talk(TALK.written([ui_host.OWN_PAGE]))
+            p.load(.Html(echo("bloodApp.heard = () => location.reload()")))
+            let all = wait(mut p, 1)
+            assert all.len() == 1 && title_is(p, "0")
+            p.tell(telling(all[0].from, ""))
+            assert state(mut p) == "${ui_host.OWN_PAGE}/, title 0, opened 1, problem "
+            p.end()
+            objc.Objects.release(target)
+        }
+    }
+}
+
+test "back from a page of the web, the app's own is there again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer { std.sys.Net.close(move l) ?? () }
+        let at = "http://127.0.0.1:${std.sys.Net.local_port(l)?}"
+        let answers: Vec<str> = ["HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: 17\r\n\r\n<title>1</title>."]
+        scope {
+            let server = fork { ui_web_wk.page_tests.served(l, answers)? }
+            objc.with_autorelease_pool() {
+                let (target, p) = new_page()
+                p.talk(TALK.written([ui_host.OWN_PAGE]))
+                p.load(.Html(echo("addEventListener('pageshow', e => { if (e.persisted) setTimeout(() => { bloodApp.key = 'b'.repeat(32); post('open ${TALK.kind()} ' + bloodApp.key) }, 0) })")))
+                assert wait(mut p, 1).len() == 1
+                p.run(.Open("$at/"))
+                assert title_is(p, "1")
+                let _ = heard(mut p)
+                let could = p.now().back
+                p.run(.Back)
+                assert "back $could, ${state(mut p)}" == "back true, ${ui_host.OWN_PAGE}/, title 0, opened 1, problem "
+                p.end()
+                objc.Objects.release(target)
+            }
+            assert server.join()? == 1
+        }
+    }
+}
+
+test "no page of the web leads to the app's own, nor has it in a frame" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer { std.sys.Net.close(move l) ?? () }
+        let at = "http://127.0.0.1:${std.sys.Net.local_port(l)?}"
+        let end = "Connection: close\r\nContent-Type: text/html\r\nContent-Length:"
+        let own = "${ui_host.OWN_PAGE}/"
+        // Where each goes, and whether it is a server that leads there.
+        let ways: Vec<(str, bool)> = [(own.clone(), false), ("$own#evil", false), ("$own?evil", false), (own.clone(), true), ("$own#evil", true)]
+        let answers: Vec<str> = []
+        for (to, by_server) in ways {
+            let page = "<title>Web</title><script>location.href = '$to'</script>"
+            answers.push(if by_server { "HTTP/1.1 302 Found\r\nLocation: $to\r\n$end 0\r\n\r\n" } else { "HTTP/1.1 200 OK\r\n$end ${page.len()}\r\n\r\n$page" })
+        }
+        let framed = "<title>Web</title><iframe src='$own'></iframe>"
+        answers.push("HTTP/1.1 200 OK\r\n$end ${framed.len()}\r\n\r\n$framed")
+        // The app's own page may go to a site, and that leads back to it, with something behind it.
+        answers.push("HTTP/1.1 302 Found\r\nLocation: $own#evil\r\n$end 0\r\n\r\n")
+        scope {
+            let server = fork { ui_web_wk.page_tests.served(l, answers)? }
+            objc.with_autorelease_pool() {
+                let (target, p) = new_page()
+                p.talk(TALK.written([ui_host.OWN_PAGE]))
+                p.load(.Html(echo("")))
+                assert wait(mut p, 1).len() == 1
+                for (to, _) in ways {
+                    p.run(.Open("$at/"))
+                    let all = ui_web_wk.page_tests.denials(p)
+                    assert all.len() == 1 && all[0].wish == .Elsewhere && all[0].address == to
+                }
+                p.run(.Open("$at/"))
+                let all = ui_web_wk.page_tests.denials(p)
+                assert all.len() == 1 && all[0].wish == .Elsewhere && all[0].address == own
+                spin(0.3)
+                assert p.now().address == "$at/" && !heard(mut p).any({ g => g.what is .Opened(_) })
+                p.load(.Html(echo("bloodApp.heard = () => { location.href = '$at/leads' }")))
+                let all = wait(mut p, 1)
+                assert all.len() == 1 && all[0].what is .Opened(_)
+                p.tell(telling(all[0].from, ""))
+                let all = ui_web_wk.page_tests.denials(p)
+                assert all.len() == 1 && all[0].wish == .Elsewhere && all[0].address == "$own#evil"
+                p.end()
+                objc.Objects.release(target)
+            }
+            assert server.join()? == 7
+        }
+    }
+}
+
+/// Answers until it is asked for `/end`, and says how often for `/first`: from the second time on that leads to `to`. Each may be asked for or not, as WebKit keeps some pages.
+fn leads_later(l: std.os.Fd, to: str) -> u64 needs { std.sys.Net } fails { std.sys.IoError } {
+    let firsts = 0u64
+    loop {
+        let c = std.sys.Net.accept(l)?
+        defer { std.sys.Net.close(move c) ?? () }
+        let got = std.bytes.Bytes.new()
+        while !(got.to_str() ?? "").contains("\r\n\r\n") { if std.sys.Net.recv_upto(c, mut got, 65536)? == 0 { break } }
+        let asked = (got.to_str() ?? "").clone()
+        if asked.starts_with("GET /first ") { firsts += 1 }
+        let end = "Connection: close\r\nCache-Control: no-store\r\nContent-Type: text/html\r\nContent-Length:"
+        let page = "<title>Web</title>"
+        std.sys.Net.send(c, if asked.starts_with("GET /first ") && firsts > 1 { "HTTP/1.1 302 Found\r\nLocation: $to\r\n$end 0\r\n\r\n" } else { "HTTP/1.1 200 OK\r\n$end ${page.len()}\r\n\r\n$page" }) ?? ()
+        if asked.starts_with("GET /end ") { return firsts }
+    }
+}
+fn is_at(p: ui_web_wk.Page, address: str) -> bool needs { Live } { for _ in 0..6000 { if p.now().address == address && !p.now().loading { return true }; spin(0.01) }; false }
+
+test "back to a site that leads to the app's own page by now, the app does not go there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer { std.sys.Net.close(move l) ?? () }
+        let (at, evil) = ("http://127.0.0.1:${std.sys.Net.local_port(l)?}", "${ui_host.OWN_PAGE}/#evil")
+        scope {
+            let server = fork { leads_later(l, evil)? }
+            objc.with_autorelease_pool() {
+                let (target, p) = new_page()
+                p.talk(TALK.written([ui_host.OWN_PAGE]))
+                p.load(.Html(echo("")))
+                assert wait(mut p, 1).len() == 1
+                // WebKit keeps the last two or so as they were, and asks for those before them again.
+                let ways = ["$at/first", "$at/2", "$at/3", "$at/4", "$at/5"]
+                for to in ways { p.run(.Open(to.clone())); assert is_at(p, to) }
+                for i in 1..4u64 { p.run(.Back); assert is_at(p, ways[4 - i]) }
+                assert p.denied().is_empty()
+                let _ = heard(mut p)
+                p.run(.Back)
+                let all = ui_web_wk.page_tests.denials(p)
+                spin(0.3)
+                let opened = heard(mut p).any({ g => g.what is .Opened(_) })
+                p.run(.Open("$at/end"))
+                assert is_at(p, "$at/end")
+                assert all.len() == 1 && all[0].wish == .Elsewhere && all[0].address == evil && !opened
+                p.end()
+                objc.Objects.release(target)
+            }
+            // Otherwise it came back as it was, and nobody led anywhere.
+            assert server.join()? == 2
+        }
+    }
+}
+
+test "a page of the web gets nothing of the app's own page, whatever it takes it for" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer { std.sys.Net.close(move l) ?? () }
+        let at = "http://127.0.0.1:${std.sys.Net.local_port(l)?}"
+        // A script would be loaded though it is none, and what is fetched blindly would be there though nobody can read it.
+        let page = "<body><script>const own = '${ui_host.OWN_PAGE}/', as = kind => new Promise(done => { const e = document.createElement(kind); e.onload = () => done(kind + ' got'); e.onerror = () => done(kind + ' none'); e.src = own; document.body.append(e) }), fetched = mode => fetch(own, { mode }).then(() => mode + ' got', () => mode + ' none'); Promise.all([as('script'), as('img'), fetched('cors'), fetched('no-cors')]).then(all => { document.title = all.join(', ') })</script>"
+        let answers: Vec<str> = ["HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/html\r\nContent-Length: ${page.len()}\r\n\r\n$page"]
+        scope {
+            let server = fork { ui_web_wk.page_tests.served(l, answers)? }
+            objc.with_autorelease_pool() {
+                let (target, p) = new_page()
+                p.talk(TALK.written([ui_host.OWN_PAGE]))
+                p.load(.Html(echo("")))
+                assert wait(mut p, 1).len() == 1 && title_is(p, "0")
+                p.run(.Open("$at/"))
+                for _ in 0..6000 { if p.now().title.contains(",") { break }; spin(0.01) }
+                assert p.now().title == "script none, img none, cors none, no-cors none"
+                p.end()
+                objc.Objects.release(target)
+            }
+            assert server.join()? == 1
+        }
+    }
+}
+
+test "a page of the app's own goes about in itself, and there is nothing beside it" {
+    provide { std.Unsafe, Live } {
+        objc.with_autorelease_pool() {
+            let (target, p) = new_page()
+            p.talk(TALK.written([ui_host.OWN_PAGE]))
+            let steps = "const steps = [() => { location.hash = 'x' }, () => { location.href = '?x' }, () => { location.href = '/other' }, () => fetch('/other').then(() => post('got'), () => { document.title = 'None' })]; bloodApp.heard = () => steps.shift()()"
+            p.load(.Html(echo(steps)))
+            let all = wait(mut p, 1)
+            assert all.len() == 1 && all[0].what is .Opened(_)
+            let first = all[0].from.clone()
+            let own = "${ui_host.OWN_PAGE}/"
+            assert p.now().address == own
+            p.tell(telling(first, ""))
+            for _ in 0..6000 { if p.now().address != own { break }; spin(0.01) }
+            let refused = std.text.join([d.address.clone() for d in p.denied()], " ")
+            assert "${p.now().address}, title ${p.now().title}, refused $refused" == "$own#x, title 0, refused "
+            for to in ["$own?x", "${own}other"] {
+                p.tell(telling(first, ""))
+                let all = ui_web_wk.page_tests.denials(p)
+                assert all.len() == 1 && all[0].wish == .Elsewhere && all[0].address == to
+            }
+            p.tell(telling(first, ""))
+            assert title_is(p, "None")
+            // It was the same document all the time.
+            assert p.denied().is_empty() && heard(mut p).len() == 0
+            p.run(.Reload)
+            let all = wait(mut p, 2)
+            assert all.len() == 2 && all[0].what is .Closed("") && all[1].what is .Opened(_) && all[1].from != first
+            assert title_is(p, "0") && p.now().address == "$own#x" && p.now().problem == ""
+            p.end()
+            objc.Objects.release(target)
+        }
+    }
+}
+
+test "what a page of the app's own is for WebKit, and one that does not talk has no address" {
+    provide { std.Unsafe, Live } {
+        objc.with_autorelease_pool() {
+            let (target, p) = new_page()
+            p.talk(TALK.written([ui_host.OWN_PAGE]))
+            p.load(.Html(echo("try { localStorage.setItem('blood', 'ü'); document.title = [location.origin, isSecureContext, typeof crypto.subtle, localStorage.getItem('blood'), document.characterSet].join(' '); localStorage.removeItem('blood') } catch (e) { document.title = e }")))
+            // WebKit tells of a title when it likes, and of the first one before.
+            for _ in 0..6000 { if p.now().title.len() > 1 { break }; spin(0.01) }
+            assert p.now().title == "${ui_host.OWN_PAGE} true object ü UTF-8"
+            p.talk("")
+            p.load(.Html("<title>Mute</title>"))
+            assert title_is(p, "Mute") && p.now().address == "about:blank"
+            p.end()
+            objc.Objects.release(target)
+        }
+    }
+}
+
+test "from another site nobody is heard, however the page got there" {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.Unsafe, Live } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+        defer { std.sys.Net.close(move l) ?? () }
+        let port = std.sys.Net.local_port(l)?
+        // One server, and two origins for a browser.
+        let (at, other) = ("http://127.0.0.1:$port", "http://localhost:$port")
+        let page = echo("")
+        let end = "Connection: close\r\nContent-Type: text/html\r\nContent-Length:"
+        let whole = "HTTP/1.1 200 OK\r\n$end ${page.len()}\r\n\r\n$page"
+        let answers: Vec<str> = [whole.clone(), whole.clone(), "HTTP/1.1 302 Found\r\nLocation: $other/there\r\n$end 0\r\n\r\n", whole.clone(), whole.clone()]
+        scope {
+            let server = fork { ui_web_wk.page_tests.served(l, answers)? }
+            objc.with_autorelease_pool() {
+                let (target, p) = new_page()
+                p.talk(TALK.written([at.clone()]))
+                p.load(.Address("$at/"))
+                let all = wait(mut p, 1)
+                assert all.len() == 1 && all[0].what is .Opened(_)
+                let first = all[0].from.clone()
+                for (address, end) in [("$other/", "$other/"), ("$at/leads", "$other/there")] {
+                    p.run(.Open(address.clone()))
+                    // It may be on its way out while the app speaks.
+                    p.tell(telling(first, "late"))
+                    for _ in 0..6000 { if p.now().address == end && !p.now().loading { break }; spin(0.01) }
+                    p.tell(telling(first, "later"))
+                    spin(0.3)
+                    assert p.now().address == end && title_is(p, "0")
+                    assert !heard(mut p).any({ g => g.what is .Opened(_) })
+                }
+                p.run(.Open("$at/again"))
+                let all = wait(mut p, 1)
+                assert all.len() == 1 && all[0].what is .Opened(_) && all[0].from != first
+                p.end()
+                objc.Objects.release(target)
+            }
+            assert server.join()? == 5
+        }
+    }
+}

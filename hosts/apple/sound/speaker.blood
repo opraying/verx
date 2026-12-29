@@ -1,0 +1,116 @@
+/// Tones on the loudspeaker.
+namespace sound
+
+/// Pitch of the tone that goes round; the speed at which it is played makes the others.
+const BASE: f64 = 441.0
+/// Notes that can sound at once.
+const VOICES: u64 = 8
+
+/// There is no sound output, or the system does not give it; `why` in its words.
+@derive(Eq, Show)
+pub struct Silent { pub why: str }
+
+/// What the tone is like. `level` goes from 0 to 1.
+@derive(Copy, Eq)
+pub struct Tone { pub wave: sounds.Wave = .Sine, pub hertz: f64 = 440.0, pub level: f64 = 0.2 }
+
+/// The sound output of the app. It holds the output while it is open and keeps the computer awake with it: `rest` when nothing
+/// sounds, and `close` at the end.
+pub struct Speaker {
+    engine: objc.Owned<avfaudio.AvAudioEngine>
+    format: objc.Owned<avfaudio.AvAudioFormat>
+    /// The tone, and what sets its pitch.
+    line: objc.Owned<avfaudio.AvAudioPlayerNode>
+    speed: objc.Owned<avfaudio.AvAudioUnitVarispeed>
+    voices: Vec<objc.Owned<avfaudio.AvAudioPlayerNode>>
+    next: u64
+    /// The wave that goes round in the line, and how many partials it has.
+    round: Option<(sounds.Wave, u64)>
+}
+
+pub fn Speaker.open() -> Speaker needs { avfaudio.AVFAudio, objc.NotWatchOs } fails { Silent } { Speaker.on(avfaudio.AvAudioEngine.new())? }
+
+fn Speaker.on(move engine: objc.Owned<avfaudio.AvAudioEngine>) -> Speaker needs { avfaudio.AVFAudio, objc.NotWatchOs } fails { Silent } {
+    let format = avfaudio.AvAudioFormat.standard_format_with_sample_rate_channels(sounds.RATE, 2u32) ?? { engine.release(); fail Silent { why: "no format" } }
+    let (line, speed) = (avfaudio.AvAudioPlayerNode.new(), avfaudio.AvAudioUnitVarispeed.new())
+    let mixer = engine.get().main_mixer_node()
+    engine.get().attach_node(line.get())
+    engine.get().attach_node(speed.get())
+    engine.get().connect(line.get(), speed.get(), .Some(format.get()))
+    engine.get().connect(speed.get(), mixer.get(), .Some(format.get()))
+    let voices: Vec<objc.Owned<avfaudio.AvAudioPlayerNode>> = []
+    for _ in 0..VOICES {
+        let v = avfaudio.AvAudioPlayerNode.new()
+        engine.get().attach_node(v.get())
+        engine.get().connect(v.get(), mixer.get(), .Some(format.get()))
+        voices.push(v)
+    }
+    mixer.release()
+    Speaker { engine, format, line, speed, voices, next: 0, round: .None }
+}
+
+/// The system stops the output when headphones are put in, for example.
+fn Speaker.wake(mut s: Speaker) needs { avfaudio.AVFAudio } fails { Silent } {
+    if s.engine.get().is_running() { return }
+    s.round = .None
+    try { s.engine.get().start()? } catch { objc.CocoaError { message, .. } => fail Silent { why: message } }
+}
+
+/// Let the tone sound, or change the one that does. It changes without a click.
+pub fn Speaker.play(mut s: Speaker, t: Tone) needs { avfaudio.AVFAudio } fails { Silent } {
+    s.wake()?
+    // The higher it is, the fewer partials there is room for.
+    let partials = if t.hertz > BASE { 25u64 } else if t.hertz > BASE / 2.0 { 50 } else { 100 }
+    if s.round != .Some((t.wave, partials)) {
+        let one = sounds.cycle(t.wave, partials)
+        // Whole cycles, so that the end goes on into the start.
+        let some: Vec<f32> = [one[(i % 100) * one.len() / 100] for i in 0..4400]
+        let b = s.filled(some)?
+        s.line.get().schedule_buffer_at_time(b.get(), .None, std.Flags.of(avfaudio.AvAudioPlayerNodeBufferOptions.Loops).with(.InterruptsAtLoop), .None)
+        b.release()
+        s.round = .Some((t.wave, partials))
+    }
+    s.speed.get().set_rate((t.hertz / BASE).to_f32())
+    s.line.get().set_volume(t.level.to_f32())
+    if !s.line.get().is_playing() { s.line.get().play() }
+}
+
+/// The tone is not heard any more. The output stays open until `rest`.
+pub fn Speaker.hush(s: Speaker) needs { avfaudio.AVFAudio } { s.line.get().set_volume(0.0f32) }
+
+/// A short note, over the tone and over the notes before.
+pub fn Speaker.pluck(mut s: Speaker, t: Tone) needs { avfaudio.AVFAudio } fails { Silent } {
+    s.wake()?
+    let b = s.filled(sounds.note(t.wave, t.hertz, t.level))?
+    let v = s.next % VOICES
+    s.next += 1
+    s.voices[v].get().schedule_buffer_at_time(b.get(), .None, std.Flags.of(avfaudio.AvAudioPlayerNodeBufferOptions.Interrupts), .None)
+    s.voices[v].get().play()
+    b.release()
+}
+
+/// Give the output back. The next sound takes it again.
+pub fn Speaker.rest(mut s: Speaker) needs { avfaudio.AVFAudio } {
+    s.line.get().stop()
+    for v in s.voices { v.get().stop() }
+    s.engine.get().stop()
+    s.round = .None
+}
+
+pub fn Speaker.close(move s: Speaker) needs { avfaudio.AVFAudio } {
+    s.rest()
+    let Speaker { engine, format, line, speed, voices, .. } = move s
+    engine.release()
+    format.release()
+    line.release()
+    speed.release()
+    std.Vec.drain_with(move voices) { move v => v.release() }
+}
+
+/// The same in both channels: the mixer would make a single one quieter.
+fn Speaker.filled(s: Speaker, samples: [f32]) -> objc.Owned<avfaudio.AvAudioPcmBuffer> needs { avfaudio.AVFAudio } fails { Silent } {
+    let b = avfaudio.AvAudioPcmBuffer.with_pcm_format(s.format.get(), samples.len.to_u32()) ?? fail Silent { why: "no room" }
+    for side in 0u32..2u32 { let _ = b.get().write_f32(side, 0, samples) }
+    b.get().set_frame_length(samples.len.to_u32())
+    b
+}

@@ -1,0 +1,426 @@
+/// The network of the system behind `http.Client`.
+///
+/// ```blood
+/// provide { std.tasks.PoolTasks, http_apple.Keeping, http.Client.Redirects(http.RedirectConfig {}) } { app() }
+/// // In a job, never on the thread of the windows: it waits.
+/// let repo = http.Client.get("https://api.github.com/repos/$name")?.filter_status_ok()?.json<Repo>()?
+/// ```
+///
+/// What Blood's own `http.Client.Host` cannot do yet goes through here: servers without TLS 1.3, IPv6, proxies, the certificates of a company.
+/// It takes one step at a time, so `http.Client.Redirects` and `http.Client.Retry` go around it, and `http.Client.Cookies` for one that
+/// signs in. A job that is told to stop ends its request within a moment. Tests take `http.Client.Stub`.
+///
+/// An answer that does not name its `Content-Type` is held back by the system until half a kilobyte of it is there, or all: a server that
+/// writes bit by bit should name it.
+///
+/// An app from a bundle reaches `http://` only at `localhost`, unless its `Info.plist` allows more: `RequestError.Insecure`.
+namespace http_apple
+
+/// So long a wait goes on before it looks whether anybody still wants the answer.
+const SLICE: f64 = 0.05
+
+/// A request that is open. Its task and its ear belong to it.
+@derive(Copy)
+struct Open { task: objc.Ref, ear: Ear, how: http.Method, idle: u64, total: u64, began: u64 }
+
+struct Place { gen: u32 = 0, open: Option<Open> = .None, url: str = "" }
+
+/// The session begins with the first request.
+struct Desk { keeps: bool, cap: http.BodyMintCap, session: Option<(objc.Ref, objc.Made)> = .None, places: Vec<Place> = [] }
+
+/// Answers are kept on disk as their server allows, and are given again without the network or after asking whether they still hold.
+pub layer Keeping: http.Client needs { foundation.Foundation, objc.AutoreleasePool, std.tasks.Tasks } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(new_desk(true))
+    defer close(desk)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { opened(desk, req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { more(desk, handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { shut(desk, move handle) }
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { every(desk, reqs) }
+}
+/// Nothing of it stays.
+pub layer Forgetting: http.Client needs { foundation.Foundation, objc.AutoreleasePool, std.tasks.Tasks } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(new_desk(false))
+    defer close(desk)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { opened(desk, req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { more(desk, handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { shut(desk, move handle) }
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { every(desk, reqs) }
+}
+
+fn new_desk(keeps: bool) -> Desk { Desk { keeps, cap: http.next_client_issuer() } }
+
+
+fn close(desk: std.sync.Mutex<Desk>) needs { foundation.Foundation } {
+    {
+        desk.with { mut d =>
+            for p in d.places { if p.open is .Some(o) { o.end() } }
+            d.places.clear()
+            if d.session is .Some(s) {
+                let session: objc.Owned<foundation.NsUrlSession> = objc.adopted(s.0)
+                session.get().invalidate_and_cancel()
+                session.release()
+            }
+            d.session = .None
+        }
+    }
+}
+
+fn refused(how: http.Method, url: str, move kind: http.RequestError) -> http.ClientError { .Request { method: how, url: url.clone(), kind } }
+
+fn is_told_to_stop() -> bool needs { std.tasks.Tasks } { scope { std.tasks.scope_token().is_cancelled() } }
+
+/// To get through and to be answered; 0 for as long as it takes.
+fn both(connect: u64, headers: u64) -> u64 { if connect == 0 || headers == 0 { 0 } else { connect + headers } }
+
+// -- Asking --------------------------------------------------------------------------
+
+fn opened(desk: std.sync.Mutex<Desk>, req: http.ClientRequest) -> http.OpenedResponse needs { foundation.Foundation, objc.AutoreleasePool, std.tasks.Tasks } fails { http.ClientError } {
+    objc.with_autorelease_pool() {
+        let .Some(q) = written(req) else { fail refused(req.method, req.url, .InvalidUrl { detail: "not an address" }) }
+        let o = desk.with { mut d => d.begin(q.get(), req) }
+        q.release()
+        errdefer o.end()
+        let within = both(req.timeout.connect_ms, req.timeout.headers_ms)
+        while !o.ear.waits_for(HEAD | DONE) {
+            if is_told_to_stop() { fail refused(req.method, req.url, .Cancelled) }
+            let age = now() - o.began
+            if o.total != 0 && age >= o.total { fail refused(req.method, req.url, .Timeout { phase: .Total }) }
+            if within != 0 && age >= within { fail refused(req.method, req.url, .Timeout { phase: .Header }) }
+        }
+        let .Some((status, heads)) = o.head() else { fail refused(req.method, req.url, wrong(o.task, req.url, false)) }
+        let (cap, slot, gen) = desk.with { mut d => d.seat(o, req.url) }
+        http.OpenedResponse.new(status, move heads, http.BodyHandle.mint(cap, slot, gen))
+    }
+}
+
+/// The request in the words of the system. None if it goes nowhere the system could ask.
+fn written(req: http.ClientRequest) -> Option<objc.Owned<foundation.NsMutableUrlRequest>> needs { foundation.Foundation } {
+    let text = foundation.NsString.from_str(req.url)
+    defer text.release()
+    let url = foundation.NsUrl.url_with_string(text.get()) ?? return .None
+    defer url.release()
+    let scheme = std.text.lower(read(url.get().scheme()))
+    if read(url.get().host()).is_empty() || !(scheme == "https" || scheme == "http") { return .None }
+    let q = foundation.NsMutableUrlRequest.request_with_url(url.get())
+    let how = foundation.NsString.from_str(http.method_name(req.method))
+    q.get().set_http_method(how.get())
+    how.release()
+    // How long it may take is watched here, with the phases that `http` has.
+    q.get().set_timeout_interval(604800.0)
+    for h in req.headers.entries() { add(q.get(), h.name, std.bytes.to_str(h.value.view_of()) ?? "") }
+    if !req.headers.contains("Content-Type") && req.body.default_content_type() is .Some(t) { add(q.get(), "Content-Type", t) }
+    match req.body {
+        .Empty => {}
+        .Bytes { data } => fill(q.get(), data.view_of())
+        .Text { data } | .Json { data } => fill(q.get(), data)
+    }
+    .Some(q)
+}
+
+fn add(q: foundation.NsMutableUrlRequest, name: str, value: str) needs { foundation.Foundation } {
+    let (n, v) = (foundation.NsString.from_str(name), foundation.NsString.from_str(value))
+    q.add_value(v.get(), n.get())
+    n.release()
+    v.release()
+}
+
+fn fill(q: foundation.NsMutableUrlRequest, bytes: [u8]) needs { foundation.Foundation } {
+    if bytes.len == 0 { return }
+    let d = foundation.NsData.from_bytes(bytes)
+    q.set_http_body(.Some(d.get()))
+    d.release()
+}
+
+fn read(move s: Option<objc.Owned<foundation.NsString>>) -> str needs { foundation.Foundation } {
+    let it = s ?? return ""
+    let out = it.get().to_str()
+    it.release()
+    out
+}
+
+fn Desk.begin(mut d: Desk, q: foundation.NsMutableUrlRequest, req: http.ClientRequest) -> Open needs { foundation.Foundation } {
+    let (at, kind) = d.session ?? (session(d.keeps), ears())
+    d.session = .Some((at, kind))
+    let ear = kind.make<foundation.NsObject>()
+    let (news, parts, both) = (foundation.NsCondition.new(), foundation.NsMutableArray.new(), foundation.NsMutableArray.new())
+    both.get().add_object(news.get())
+    both.get().add_object(parts.get())
+    ear.get().handle().set_kept(.Some(both.get().handle()))
+    news.release()
+    parts.release()
+    both.release()
+    let began = now()
+    ear.get().handle().set_tag(began << 4)
+    let task = foundation.NsUrlSessionTask.upcast(at.to<foundation.NsUrlSession>().data_task_with_request(q))
+    task.get().set_delegate(.Some(ear.get()))
+    task.get().resume()
+    Open { task: task.into_ref(), ear: Ear { at: ear.into_ref() }, how: req.method, idle: req.timeout.idle_ms, total: req.timeout.total_ms, began }
+}
+
+fn session(keeps: bool) -> objc.Ref needs { foundation.Foundation } {
+    let c = if keeps { foundation.NsUrlSessionConfiguration.default_session_configuration() } else { foundation.NsUrlSessionConfiguration.ephemeral_session_configuration() }
+    if !keeps { c.get().set_url_cache(.None) }
+    // Cookies are the business of a layer around this one, if of anybody.
+    c.get().set_http_cookie_storage(.None)
+    c.get().set_http_should_set_cookies(false)
+    let s = foundation.NsUrlSession.session_with_configuration(c.get())
+    c.release()
+    s.into_ref()
+}
+
+fn Desk.seat(mut d: Desk, o: Open, url: str) -> (http.BodyMintCap, u32, u32) {
+    let free = d.places.len()
+    for i in 0..d.places.len() { if d.places[i].open is .None { free = i; break } }
+    if free == d.places.len() { d.places.push(Place {}) }
+    let gen = d.places[free].gen + 1
+    d.places[free] = Place { gen, open: .Some(o), url: url.clone() }
+    (d.cap, free.to_u32(), gen)
+}
+
+// -- Hearing -------------------------------------------------------------------------
+
+// What the tag of an ear holds: these, and from the fifth bit on when the server was last heard, in milliseconds.
+const HEAD: u64 = 1
+const DONE: u64 = 2
+/// The server is held up, because nobody reads.
+const HELD: u64 = 4
+
+/// What hears for one task, see `ears`.
+@derive(Copy)
+struct Ear { at: objc.Ref }
+
+/// So much is kept for a slow reader, and from here on the server may send again.
+const FULL: u64 = 1 << 20
+const ROOM: u64 = 1 << 18
+
+/// The class of what hears for one task. The system calls it on a thread of its own. It keeps a condition, which guards all of it, and the
+/// parts of the body that nobody has read.
+fn ears() -> objc.Made needs { foundation.Foundation } {
+    // A name is taken for good, also by a layer that has ended.
+    let n: u64 = 0
+    loop {
+        n += 1
+        let c = objc.Subclass.new("BloodHttpEar$n", foundation.SysO.ns_object_class())
+        foundation.NsUrlSessionDataDelegate.on_url_session_data_task_did_receive_response(mut c, foundation.Bodies.of_object_object_object_handler_of_i64 { this, _, _, _, go =>
+            Ear { at: this }.hears(HEAD) { _ => }
+            foundation.Calls.of_i64(go, foundation.NsUrlSessionResponseDisposition.Allow.to_raw())
+        })
+        foundation.NsUrlSessionDataDelegate.on_url_session_data_task_did_receive_data(mut c, foundation.Bodies.of_object_object_object { this, _, task, data =>
+            Ear { at: this }.hears(0) { parts =>
+                parts.add_object(data.to<foundation.NsData>())
+                if this.tag() & HELD == 0 && size(parts) > FULL { this.set_tag(this.tag() | HELD); task.to<foundation.NsUrlSessionTask>().suspend() }
+            }
+        })
+        // One step at a time: where it leads is for the caller to follow.
+        foundation.NsUrlSessionTaskDelegate.on_url_session_task_will_perform_http_redirection(mut c, foundation.Bodies.of_object_object_object_object_handler_of_optional { _, _, _, _, _, go => foundation.Calls.of_optional(go, .None) })
+        foundation.NsUrlSessionTaskDelegate.on_url_session_task_did_complete_with_error(mut c, foundation.Bodies.of_object_object_optional { this, _, _, _ => Ear { at: this }.hears(DONE) { _ => } })
+        try { return c.finish()? } catch { objc.SubclassError { .. } => {} }
+    }
+}
+
+fn now() -> u64 needs { foundation.Foundation } {
+    let p = foundation.NsProcessInfo.process_info()
+    let s = p.get().system_uptime()
+    p.release()
+    (s * 1000.0).to_u64()
+}
+
+fn size(parts: foundation.NsMutableArray) -> u64 needs { foundation.Foundation } {
+    let all: u64 = 0
+    for i in 0..parts.as_ns_array().count() { let d = parts.as_ns_array().object_at_index(i); all += d.get().handle().to<foundation.NsData>().length(); d.release() }
+    all
+}
+
+/// With the condition held.
+fn Ear.locked<R>(e: Ear, body: |foundation.NsCondition, foundation.NsMutableArray| -> R) -> R needs { foundation.Foundation } {
+    // It has had them since it was made.
+    let both = (e.at.kept() ?? e.at).to<foundation.NsArray>()
+    let (n, p) = (both.object_at_index(0), both.object_at_index(1))
+    let news = n.get().handle().to<foundation.NsCondition>()
+    news.lock()
+    let out = body(news, p.get().handle().to<foundation.NsMutableArray>())
+    news.unlock()
+    n.release()
+    p.release()
+    out
+}
+
+/// Something came: `what` is so from now on.
+fn Ear.hears(e: Ear, what: u64, body: |foundation.NsMutableArray| -> ()) needs { foundation.Foundation } {
+    e.locked { news, parts =>
+        e.at.set_tag(now() << 4 | (e.at.tag() & 15) | what)
+        body(parts)
+        news.broadcast()
+    }
+}
+
+/// Whether one of these is so, or there is something to read if it is 0, after a moment at most.
+fn Ear.waits_for(e: Ear, what: u64) -> bool needs { foundation.Foundation } {
+    let until = foundation.NsDate.date_with_time_interval_since_now(SLICE)
+    let out = e.locked { news, parts =>
+        loop {
+            if e.at.tag() & what != 0 || what & HEAD == 0 && parts.as_ns_array().count() > 0 { break true }
+            if !news.wait_until_date(until.get()) { break false }
+        }
+    }
+    until.release()
+    out
+}
+
+fn Open.end(o: Open) needs { foundation.Foundation } {
+    let task: objc.Owned<foundation.NsUrlSessionTask> = objc.adopted(o.task)
+    let ear: objc.Owned<foundation.NsObject> = objc.adopted(o.ear.at)
+    task.get().cancel()
+    task.release()
+    ear.release()
+}
+
+// -- The answer ----------------------------------------------------------------------
+
+fn Open.head(o: Open) -> Option<(u16, http.ClientHeaders)> needs { foundation.Foundation } {
+    let r = o.task.to<foundation.NsUrlSessionTask>().response() ?? return .None
+    defer r.release()
+    let h = foundation.NsHttpUrlResponse.downcast(r.get()) ?? return .None
+    defer h.release()
+    let all = h.get().all_header_fields()
+    defer all.release()
+    let names = all.get().all_keys()
+    defer names.release()
+    let out = http.ClientHeaders.new()
+    // The system has unpacked it already, and then its length was another one.
+    let packed = all.get().str_at("Content-Encoding") is .Some(_)
+    for i in 0..names.get().count() {
+        let key = names.get().object_at_index(i)
+        let name = key.get().handle().to<foundation.NsString>().to_str()
+        key.release()
+        let low = std.text.lower(name)
+        if packed && (low == "content-encoding" || low == "content-length") { continue }
+        let value = all.get().str_at(name) ?? ""
+        // One that nobody may send is left out.
+        let values: Vec<str> = if low == "set-cookie" { cookies(value) } else { [value.clone()] }
+        for v in values { try { out.append(name, v)? } catch { _ => {} } }
+    }
+    .Some((h.get().status_code().to_u16(), out))
+}
+
+/// Several cookies come as one header. A comma is between two of them if a name and "=" come after it, which is not so in a date.
+fn cookies(all: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in std.text.split(all, ",") {
+        let name = std.text.split(piece, ";")[0]
+        let first = name.contains("=") && !std.text.trim(std.text.split(name, "=")[0]).contains(" ")
+        if first || out.is_empty() { out.push(std.text.trim(piece).clone()) } else { let n = out.len() - 1; out[n].push(","); out[n].push(piece) }
+    }
+    out
+}
+
+test "a comma in a date is not between two cookies" {
+    assert cookies("a=1; Expires=Wed, 21 Oct 2099 07:28:00 GMT, b=2, c=x=y; Path=/") == ["a=1; Expires=Wed, 21 Oct 2099 07:28:00 GMT", "b=2", "c=x=y; Path=/"]
+    assert cookies("a=1") == ["a=1"]
+}
+
+fn Desk.place(d: Desk, who: Option<(u32, u32)>) -> Option<(Open, str)> {
+    let .Some((slot, gen)) = who else { return .None }
+    let i = slot.to_u64()
+    if i >= d.places.len() || d.places[i].gen != gen { return .None }
+    if d.places[i].open is .Some(o) { .Some((o, d.places[i].url.clone())) } else { .None }
+}
+
+fn more(desk: std.sync.Mutex<Desk>, handle: http.BodyHandle, most: u64) -> http.ClientBodyChunk needs { foundation.Foundation, objc.AutoreleasePool, std.tasks.Tasks } fails { http.ClientError } {
+    let .Some((o, url)) = desk.with { mut d => d.place(http.BodyHandle.parts(d.cap, handle)) } else { fail http.invalid_body_handle_error(.Get, "", "this is not open here") }
+    objc.with_autorelease_pool() {
+        while !o.ear.waits_for(DONE) {
+            if is_told_to_stop() { fail refused(o.how, url, .Cancelled) }
+            let t = now()
+            if o.total != 0 && t - o.began >= o.total { fail refused(o.how, url, .Timeout { phase: .Total }) }
+            if o.idle != 0 && t - (o.ear.at.tag() >> 4) >= o.idle { fail refused(o.how, url, .Timeout { phase: .Idle }) }
+        }
+        let data = o.part(std.num.max(most, 1))
+        if !data.is_empty() { return http.ClientBodyChunk { data } }
+        let e = o.task.to<foundation.NsUrlSessionTask>().error()
+        if objc.release_some(move e) { fail refused(o.how, url, wrong(o.task, url, true)) }
+        http.ClientBodyChunk { done: true }
+    }
+}
+
+/// The next of what is kept, empty if there is nothing.
+fn Open.part(o: Open, most: u64) -> Vec<u8> needs { foundation.Foundation } {
+    o.ear.locked { _, parts =>
+        if parts.as_ns_array().count() == 0 { return [] }
+        let first = parts.as_ns_array().object_at_index(0)
+        let d = first.get().handle().to<foundation.NsData>()
+        let n = d.length()
+        let out: Vec<u8> = if n <= most { parts.remove_object_at_index(0); d.to_vec() } else {
+            let (now, rest) = (d.subdata_with_range(foundation.NsRange { location: 0, length: most }), d.subdata_with_range(foundation.NsRange { location: most, length: n - most }))
+            parts.replace_object_at_index(0, rest.get())
+            let v = now.get().to_vec()
+            now.release()
+            rest.release()
+            v
+        }
+        first.release()
+        if o.ear.at.tag() & HELD != 0 && size(parts) < ROOM {
+            // It could not be heard while it was held up.
+            o.ear.at.set_tag(now() << 4 | (o.ear.at.tag() & 15 & ~HELD))
+            o.task.to<foundation.NsUrlSessionTask>().resume()
+        }
+        out
+    }
+}
+
+fn shut(desk: std.sync.Mutex<Desk>, move handle: http.BodyHandle) needs { foundation.Foundation } {
+    let o: Option<Open> = desk.with { mut d =>
+        let who = http.BodyHandle.unpack(d.cap, move handle)
+        let .Some((o, _)) = d.place(who) else { return .None }
+        if who is .Some((slot, gen)) { d.places[slot.to_u64()] = Place { gen } }
+        .Some(o)
+    }
+    if o is .Some(o) { o.end() }
+}
+
+/// What the system says went wrong, in the words of `http`: `is_retryable` and `http.Client.Retry` go by them.
+fn wrong(task: objc.Ref, url: str, reading: bool) -> http.RequestError needs { foundation.Foundation } {
+    let e = task.to<foundation.NsUrlSessionTask>().error() ?? return .Transport { detail: "no answer" }
+    let (code, detail) = (e.get().code(), read(.Some(e.get().localized_description())))
+    e.release()
+    match code {
+        -999 => .Cancelled
+        -1000 | -1002 => .InvalidUrl { detail }
+        -1001 => .Timeout { phase: if reading { .Idle } else { .Header } }
+        -1003 | -1006 => .Dns { host: host_of(url), detail }
+        // Not in the network at all, or not wanted there.
+        -1004 | -1009 | -1018 | -1019 | -1020 => .Connect { detail }
+        -1022 => .Insecure
+        -1200 => .Tls { kind: .Handshake, detail }
+        -1201 | -1204 => .Tls { kind: .Expired, detail }
+        -1202 => .Tls { kind: .BadCert, detail }
+        -1203 => .Tls { kind: .UnknownCa, detail }
+        _ => if reading { .BodyRead { detail } } else { .Transport { detail } }
+    }
+}
+
+fn host_of(url: str) -> str { try { http.parse_url(url)?.host } catch { _ => "" } }
+
+/// One after the other. For several at once use several jobs, or `fork`.
+fn every(desk: std.sync.Mutex<Desk>, reqs: [http.ClientRequest]) -> Vec<Result<http.ClientResponse, http.ClientError>> needs { foundation.Foundation, objc.AutoreleasePool, std.tasks.Tasks } {
+    let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+    let kept: u64 = 0
+    for r in reqs {
+        let one = try whole(desk, r, kept)
+        if one is .Ok(a) { kept += a.body.len() }
+        out.push(move one)
+    }
+    out
+}
+
+fn whole(desk: std.sync.Mutex<Desk>, req: http.ClientRequest, kept: u64) -> http.ClientResponse needs { foundation.Foundation, objc.AutoreleasePool, std.tasks.Tasks } fails { http.ClientError } {
+    let (status, headers, handle) = http.OpenedResponse.into_parts(opened(desk, req)?)
+    defer shut(desk, move handle)
+    let body: Vec<u8> = []
+    loop {
+        let c = more(desk, handle, http.client_batch_next_read(http.client_batch_budget(req, body.len(), kept)))?
+        http.client_batch_append(req, status, headers, kept, mut body, c.data.view_of())?
+        if c.done { break }
+    }
+    http.ClientResponse { status, headers, body, method: req.method, url: req.url.clone() }
+}

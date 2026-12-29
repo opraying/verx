@@ -1,0 +1,224 @@
+namespace serving
+
+/// One operation that waits, and one that does not.
+@derive(http.Api)
+shareable service Shop {
+    @http.get(path: "/slow", body_plan: .Worker)
+    fn slow() -> str
+    @http.get(path: "/refused", body_plan: .Worker)
+    fn refused() -> str fails { std.Malformed }
+    @http.get(path: "/quick")
+    fn quick() -> str
+}
+
+layer Nothing: http.App {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut _req: http.Request) -> http.Response { http.Response.status(404u16) }
+}
+
+fn tell(begun: std.sync.Shared<std.sync.WaitFlag>) { begun.with() { f => f.notify_all() } }
+layer Two(begun: std.sync.Shared<std.sync.WaitFlag>, takes: std.time.Duration): Shop needs { std.sys.Clock } {
+    fn slow() -> str { tell(begun); std.sys.Clock.sleep(takes); "slow" }
+    fn refused() -> str fails { std.Malformed } { fail std.Malformed { at: 0 } }
+    fn quick() -> str { "quick" }
+}
+layer Hands: http.WorkerHandler needs { Shop } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { provide { Shop.Http.App } { .Reply(http.App.handle(mut req)) } }
+}
+
+const NEAR: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+/// What a caller got, and after how many ms.
+struct Got { text: str, ms: u64 }
+
+fn asked(port: u16, path: str) -> Got needs { http.Client, std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    let text = match try http.Client.get("http://127.0.0.1:$port$path") { .Ok(r) => "${r.status} ${r.text() ?? ""}", .Err(e) => "$e" }
+    Got { text, ms: (std.sys.Clock.now() - from) / 1_000_000 }
+}
+
+/// Asks for `/slow`, and once that is being answered five times for `/quick`.
+fn both(port: u16, begun: std.sync.Shared<std.sync.WaitFlag>) -> (Got, Vec<Got>) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let slow = fork { asked(port, "/slow") }
+        let _ = begun.with() { f => f.wait_timeout(20_000_000_000) }
+        let quick: Vec<Got> = []
+        for _ in 0..5 { quick.push(asked(port, "/quick")) }
+        (slow.join_ok(), quick)
+    }
+}
+fn alone(l: std.os.Fd, begun: std.sync.Shared<std.sync.WaitFlag>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    provide { Two(begun, std.time.seconds(2)), Shop.Http.App } { http.serve_on(l, http.ServeOptions {}, { _ => .Continue }) catch { _ => {} } }
+}
+fn handed(move server: http.BoundServer, begun: std.sync.Shared<std.sync.WaitFlag>, o: Options = Options {}) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    provide { Two(begun, std.time.seconds(2)), Shop.Http.App, http.Exchange.FromApp, Hands, Always } { serve(move server, o)? }
+}
+fn total(all: Vec<Got>) -> u64 { let n = 0u64; for g in all { n += g.ms }; n }
+fn fastest(all: Vec<Got>) -> u64 { let n = std.u64.MAX; for g in all { n = std.num.min(n, g.ms) }; n }
+
+test "as Blood serves an Api by itself, one that waits keeps the others waiting" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { http.DnsLookup, http.ClientFetch(NEAR) } {
+        let begun = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move begun)
+        let l = http.listen(0)?
+        defer { std.sys.Net.close(move l) ?? () }
+        let port = std.sys.Net.local_port(l)?
+        let (slow, quick) = scope {
+            let server = fork { alone(l, begun) }
+            let got = both(port, begun)
+            std.tasks.Task.cancel(move server)
+            got
+        }
+        assert slow.text == "200 slow"
+        assert quick[0].text == "200 quick"
+        assert quick[0].ms > 1000
+    } }
+}
+
+test "with hands for the slow ones, the others are answered meanwhile" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { http.DnsLookup, http.ClientFetch(NEAR) } {
+        let begun = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move begun)
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        let ((slow, quick), refused) = scope {
+            let asking = fork { let got = (both(handle.port(), begun), asked(handle.port(), "/refused")); handle.shutdown(); got }
+            handed(move server, begun) catch { _ => {} }
+            asking.join_ok()
+        }
+        assert slow.text == "200 slow"
+        assert slow.ms >= 2000
+        assert [q.text.clone() for q in quick] == ["200 quick", "200 quick", "200 quick", "200 quick", "200 quick"]
+        // All five while the slow one was still waiting: had the first waited with it, only that one would be late.
+        assert total(quick) < 1500
+        assert fastest(quick) < 100
+        // What an operation fails with is said as it is without hands.
+        assert refused.text.starts_with("400")
+    } }
+}
+test "what is under way when it is told to stop is finished first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { http.DnsLookup, http.ClientFetch(NEAR) } {
+        let begun = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move begun)
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        let slow = scope {
+            let stopping = fork { let _ = begun.with() { f => f.wait_timeout(20_000_000_000) }; handle.shutdown() }
+            let asking = fork { asked(handle.port(), "/slow") }
+            handed(move server, begun) catch { _ => {} }
+            stopping.join_ok()
+            asking.join_ok()
+        }
+        assert slow.text == "200 slow"
+    } }
+}
+
+test "a signal ends it" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, std.sys.Process.Test, std.tasks.PoolTasks, http.Exchange.FromApp, Nothing, http.WorkerHandler.None, Always } {
+        let signals = std.sys.Signals.open([.Term])?
+        defer { signals.close() ?? () }
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        std.sys.Signals.Test.inject(.Term)
+        serve_on_signals(move server, signals)?
+        assert handle.is_done()
+    }
+}
+test "when all hands are taken and the places to wait too, the next is told 503, and only the slow ones hear that" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { http.DnsLookup, http.ClientFetch(NEAR) } {
+        let begun = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move begun)
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        let (slow, meanwhile) = scope {
+            let asking = fork { let got = crowded(handle.port(), begun); handle.shutdown(); got }
+            handed(move server, begun, Options { hands: 1, at_once: 1 }) catch { _ => {} }
+            asking.join_ok()
+        }
+        assert slow.text == "200 slow"
+        assert meanwhile[0].text.starts_with("503")
+        assert meanwhile[1].text == "200 quick"
+        assert meanwhile[2].text == "200 ok"
+        assert total(meanwhile) < 1500
+    } }
+}
+fn crowded(port: u16, begun: std.sync.Shared<std.sync.WaitFlag>) -> (Got, Vec<Got>) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let slow = fork { asked(port, "/slow") }
+        let _ = begun.with() { f => f.wait_timeout(20_000_000_000) }
+        let meanwhile: Vec<Got> = [asked(port, "/refused"), asked(port, "/quick"), asked(port, "/readyz")]
+        (slow.join_ok(), meanwhile)
+    }
+}
+
+/// Well the first time; the second time it hangs until it is let go.
+layer Hangs(let_go: std.sync.Shared<std.sync.WaitFlag>): Ready {
+    let asked: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn ready() -> bool { if asked.fetch_add(1, .AcqRel) > 0 { wait_for(let_go) }; true }
+}
+fn wait_for(f: std.sync.Shared<std.sync.WaitFlag>) { let _ = f.with() { f => f.wait_timeout(60_000_000_000) } }
+
+/// Asks for `/readyz` until it says `text`, for ten seconds: how long the slowest answer took, or nothing if it never said that.
+fn until(port: u16, text: str) -> Option<u64> needs { http.Client, std.sys.Clock } {
+    let slowest = 0u64
+    let from = std.sys.Clock.now()
+    while std.sys.Clock.now() < from + 10_000_000_000 {
+        let got = asked(port, "/readyz")
+        slowest = std.num.max(slowest, got.ms)
+        if got.text == text { return .Some(slowest) }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    .None
+}
+
+test "a Ready that hangs makes /readyz 503 after a while and holds up nobody, and once it answers all is well again" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { http.DnsLookup, http.ClientFetch(NEAR) } {
+        let let_go = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move let_go)
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        let (well, hung, quick, again) = scope {
+            let asking = fork {
+                let port = handle.port()
+                let well = until(port, "200 ok")
+                let hung = until(port, "503 not ready")
+                let quick: Vec<Got> = [asked(port, "/quick"), asked(port, "/healthz"), asked(port, "/readyz")]
+                tell(let_go)
+                let again = until(port, "200 ok")
+                handle.shutdown()
+                (well, hung, quick, again)
+            }
+            hanging(move server, let_go) catch { _ => {} }
+            asking.join_ok()
+        }
+        assert well is .Some(_)
+        assert hung is .Some(ms) && ms < 1000
+        assert [q.text.clone() for q in quick] == ["200 quick", "200 ok", "503 not ready"]
+        assert total(quick) < 1000
+        assert again is .Some(_)
+    } }
+}
+fn hanging(move server: http.BoundServer, let_go: std.sync.Shared<std.sync.WaitFlag>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    provide { Two(let_go, std.time.millis(0)), Shop.Http.App, http.Exchange.FromApp, Hands, Hangs(let_go) } { serve(move server, Options { ready_every: std.time.millis(50), ready_limit: std.time.millis(300) })? }
+}
+
+/// So long an answer from hands.
+layer Long(slow: u64, refused: u64): http.WorkerHandler { fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { .Reply(http.Response.text(200, "a".repeat(if (std.bytes.to_str(req.path()) ?? "") == "/slow" { slow } else { refused }))) } }
+
+test "an answer of just as much as there may be is sent, and one byte more is said to be wrong and not broken off" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { http.DnsLookup, http.ClientFetch(NEAR) } {
+        let begun = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move begun)
+        for most in [1000u64, 200_000] {
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+            defer handle.release()
+            let (fits, over) = scope {
+                let asking = fork { let got = (asked(handle.port(), "/slow"), asked(handle.port(), "/refused")); handle.shutdown(); got }
+                provide { Two(begun, std.time.seconds(0)), Shop.Http.App, http.Exchange.FromApp, Long(most, most + 1), Always } { serve(move server, Options { most }) catch { _ => {} } }
+                asking.join_ok()
+            }
+            assert fits.text.len() == most + 4 && fits.text.starts_with("200 a")
+            assert over.text.starts_with("500")
+        }
+    } }
+}

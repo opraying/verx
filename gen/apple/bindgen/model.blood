@@ -1,0 +1,576 @@
+/// All frameworks together, and what a C or Objective-C type is in Blood.
+namespace apple_bindgen
+
+pub struct Enum {
+    pub group: str,
+    pub package: str,
+    pub encode: str,
+    /// `NS_OPTIONS`: its values are combined.
+    pub is_option: bool,
+    pub names: Vec<str>,
+    pub values: Vec<i64>,
+}
+
+pub struct Record { pub c_name: str, pub package: str, pub fields: Vec<str>, pub bytes: u64, pub align: u64 }
+
+pub struct Known {
+    pub package: str,
+    pub parent: Option<str>,
+    pub is_protocol: bool,
+    /// An object of C: `CGPathRef`, called through functions.
+    pub is_c: bool,
+}
+
+pub struct Model {
+    pub frameworks: Vec<Framework>,
+    pub classes: Map<str, Known>,
+    pub enums: Map<str, Enum>,
+    /// Class or protocol to the protocols it adopts itself.
+    pub adopts: Map<str, Vec<str>>,
+    /// Structs by Blood name, with the package that writes them.
+    pub records: Map<str, Record>,
+    /// Structs by Apple's name, as functions whose arguments are the fields.
+    pub structs: Map<str, Function>,
+    /// Packages from the bottom up. One may use those before it.
+    pub order: Vec<str>,
+    /// Classes that another package has too, one that these cannot see.
+    pub twins: Set<str>,
+    /// Classes with parents that these packages cannot see, to the class methods of those parents.
+    pub on_parents: Map<str, Vec<str>>,
+}
+
+@derive(Eq) pub enum Type {
+    Unit,
+    /// The same in the call and in Blood.
+    Plain(str),
+    /// An enum or a set of flags, by Apple's name.
+    Enum(str),
+    Record(str),
+    /// `const CGAffineTransform *`, where null is the transform that changes nothing.
+    Transform(str),
+    Class(str),
+    Protocol(str),
+    /// `id`, and classes of frameworks without a package.
+    AnyObject,
+    /// A block: what it is given, then what it returns.
+    Block(Vec<Mapped>),
+    /// Where the method writes one value of this type.
+    Pointer(Vec<Mapped>),
+    /// A pointer to a struct that is only read.
+    Given(str),
+    /// An array that is read, as long as the one at that place in the arguments.
+    Many(Vec<Mapped>, u64),
+    /// An array to write in, likewise.
+    Room(Vec<Mapped>, u64),
+    /// An array that is read and always this long.
+    Fixed(Vec<Mapped>, u64),
+    /// How long the array at that place is, as this type of number.
+    Count(u64, str),
+    /// A range, this struct, that is as long as the array at that place.
+    Span(str, u64),
+}
+
+@derive(Eq) pub struct Mapped { pub ty: Type, pub optional: bool }
+
+@derive(Show) pub struct Unsupported { pub why: str }
+
+pub fn package_of(framework: str) -> str { emit.lowercase(framework) }
+
+pub fn Model.build(move frameworks: Vec<Framework>) -> Model {
+    let m = Model { frameworks: [], classes: Map.new(), enums: Map.new(), adopts: Map.new(), records: Map.new(), structs: Map.new(), order: [], twins: Set.new(), on_parents: Map.new() }
+    for f in frameworks {
+        let package = package_of(f.name)
+        m.order.push(package.clone())
+        for c in f.classes {
+            if Class.extends(c) is .Some(_) || m.classes.contains(c.name) { continue }
+            let is_protocol = c.parent.is_none() && c.name != "NSObject" && c.name != "NSProxy"
+            m.classes.insert(c.name.clone(), Known { package: package.clone(), parent: c.parent.clone(), is_protocol, is_c: false })
+        }
+        for g in f.functions {
+            if !g.name.starts_with("@struct:") { continue }
+            let name = g.name[8..g.name.len()].clone()
+            let other = m.structs.lookup(name)
+            if other is .Some(o) && plain_encode(o.result.encode) != plain_encode(g.result.encode) {
+                // Not the same everywhere, so nothing is known of its fields.
+                m.structs.insert(name, Function { name: g.name.clone(), result: no_type(), args: [] })
+            } else if other is .None {
+                m.structs.insert(name, g.clone())
+            }
+        }
+        // What has a type of its own in Core Foundation can be retained like any object. CGPDFScanner has none.
+        for g in f.functions {
+            if g.name.ends_with("GetTypeID") && g.args.is_empty() {
+                let name = g.name[0..g.name.len() - 9].clone()
+                if !m.classes.contains(name) { m.classes.insert(name, Known { package: package.clone(), parent: .None, is_protocol: false, is_c: true }) }
+            }
+        }
+        for c in f.conformances {
+            let have = m.adopts.lookup(c.class) ?? []
+            have.push(c.protocol.clone())
+            m.adopts.insert(c.class.clone(), move have)
+        }
+        for k in f.constants {
+            if !emit.is_identifier(k.group) || int_type(k.encode).is_none() || !emit.is_identifier(k.name) { continue }
+            let e = m.enums.lookup(k.group) ?? Enum {
+                group: k.group.clone(), package: package.clone(), encode: k.encode.clone(), is_option: k.is_option, names: [], values: []
+            }
+            if e.package != package { continue }
+            e.names.push(k.name.clone())
+            e.values.push(k.value)
+            m.enums.insert(k.group.clone(), move e)
+        }
+    }
+    for f in mut frameworks { for c in mut f.classes { settle_names(mut c.methods) } }
+    m.frameworks = move frameworks
+    m
+}
+
+/// The front end gives a short name to one of several methods that begin alike, and not always to the shortest:
+/// here `initWithContentRect:styleMask:backing:defer:` takes it back from the one that goes on with `screen:`.
+fn settle_names(mut methods: Vec<Method>) {
+    for i in 0..methods.len() {
+        let long = methods[i].clone()
+        // The one without `error:` is the older one, and the newer one deserves the short name.
+        if long.selector.ends_with(":error:") { continue }
+        let found: Option<u64> = .None
+        for j in 0..methods.len() {
+            let short = methods[j].clone()
+            let is_start = short.on_class == long.on_class && short.selector.ends_with(":")
+                && short.selector.len() < long.selector.len() && long.selector.starts_with(short.selector)
+            if !is_start || !short.name.starts_with("${long.name}_") { continue }
+            if found is .Some(k) && methods[k].selector.len() < short.selector.len() { continue }
+            found = .Some(j)
+        }
+        let .Some(j) = found else { continue }
+        let rest = long.selector[methods[j].selector.len()..long.selector.len()].clone().replace(":", "_")
+        methods[i].name = "${methods[j].name}_${snake(rest[0..rest.len() - 1])}"
+        methods[j].name = long.name.clone()
+    }
+}
+
+/// The call that gives an object as its class `apple`. Blood looks for such a name in all packages of the workspace, so
+/// `NSTextStorage` of UIKit is `as_uikit_ns_text_storage` beside the one of AppKit.
+fn Model.cast(m: Model, apple: str) -> str {
+    let package = if m.classes.lookup(apple) is .Some(k) { k.package } else { "" }
+    if m.twins.contains(apple) { "as_${package}_${snake(apple)}" } else { "as_${snake(apple)}" }
+}
+
+/// Whether `package` may name what `owner` declares.
+fn Model.sees(m: Model, package: str, owner: str) -> bool {
+    for p in m.order {
+        if p == owner { return true }
+        if p == package { return false }
+    }
+    false
+}
+
+/// From the nearest parent up. A parent without a package ends the chain.
+pub fn Model.ancestors(m: Model, class: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = class.clone()
+    loop {
+        let .Some(k) = m.classes.lookup(at) else { break }
+        let .Some(p) = k.parent else { break }
+        if !m.classes.contains(p) || out.contains(p) { break }
+        out.push(p.clone())
+        at = move p
+    }
+    out
+}
+
+/// The protocols `name` adopts, and those they adopt in turn.
+pub fn Model.protocols_of(m: Model, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let todo = m.adopts.lookup(name) ?? []
+    while !todo.is_empty() {
+        let p = todo.pop() ?? break
+        if out.contains(p) || p == name { continue }
+        let .Some(k) = m.classes.lookup(p) else { continue }
+        if !k.is_protocol { continue }
+        for q in m.adopts.lookup(p) ?? [] { todo.push(q.clone()) }
+        out.push(move p)
+    }
+    out.sort()
+    out
+}
+
+/// The protocols that a `MTLBuffer` is too, from the nearest up: `MTLResource`, `MTLAllocation`. Where one adopts two of
+/// them, the first one goes, as there is one place for a parent.
+fn Model.protocol_line(m: Model, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = name.clone()
+    while m.is_made_by_apple(at) {
+        let next: Option<str> = .None
+        for p in m.adopts.lookup(at) ?? [] {
+            if next.is_none() && m.is_made_by_apple(p) && p != name && !out.contains(p) { next = .Some(p.clone()) }
+        }
+        let .Some(p) = next else { break }
+        out.push(p.clone())
+        at = move p
+    }
+    out
+}
+
+fn int_type(encode: str) -> Option<str> {
+    match encode {
+        "c" => .Some("i8")
+        "C" => .Some("u8")
+        "s" => .Some("i16")
+        "S" => .Some("u16")
+        "i" => .Some("i32")
+        "I" => .Some("u32")
+        "q" | "l" => .Some("i64")
+        "Q" | "L" => .Some("u64")
+        _ => .None
+    }
+}
+
+/// `const __kindof NSArray<NSString *> *` is `NSArray`.
+fn head(spelling: str) -> str {
+    let s = std.text.trim(spelling)
+    loop {
+        if s.starts_with("const ") { s = std.text.trim(s[6..s.len()]) }
+        else if s.starts_with("__kindof ") { s = std.text.trim(s[9..s.len()]) }
+        else { break }
+    }
+    let end: u64 = 0
+    while end < s.len() && (emit.is_upper(s.byte(end)) || emit.is_lower(s.byte(end)) || emit.is_digit(s.byte(end)) || s.byte(end) == 95) { end = end + 1 }
+    s[0..end].clone()
+}
+
+/// The first protocol with a package in `id<A, B>`.
+fn named_protocol(m: Model, spelling: str) -> Option<str> {
+    let from = spelling.find("<") ?? return .None
+    let to = spelling.find(">") ?? return .None
+    if to < from { return .None }
+    let inside = spelling[from + 1..to].clone()
+    for p in inside.split(",") {
+        let name = std.text.trim(p)
+        // Everything adopts these; naming one would only refuse good arguments.
+        if name == "NSObject" || name == "NSCopying" || name == "NSMutableCopying" || name == "NSCoding" || name == "NSSecureCoding" { continue }
+        if m.classes.lookup(name) is .Some(k) && k.is_protocol { return .Some(name) }
+    }
+    .None
+}
+
+/// `receiver` stands for `instancetype`.
+pub fn Model.map(mut m: Model, ty: TypeRef, receiver: str, package: str) -> Mapped fails { Unsupported } {
+    let nullable = ty.null == Nullability.Nullable
+    let encode = if ty.encode.starts_with("r") { ty.encode[1..ty.encode.len()].clone() } else { ty.encode.clone() }
+    let name = head(ty.spelling)
+    match encode {
+        "v" => return Mapped { ty: .Unit, optional: false }
+        "B" => return Mapped { ty: .Plain("bool"), optional: false }
+        "f" => return Mapped { ty: .Plain("f32"), optional: false }
+        "d" => return Mapped { ty: .Plain("f64"), optional: false }
+        "#" => return Mapped { ty: .Plain("objc.ObjcClass"), optional: nullable }
+        ":" => return Mapped { ty: .Plain("objc.ObjcSel"), optional: nullable }
+        "*" => {
+            // `unsigned char *bitmapData` has no end that could be found.
+            if !ty.encode.starts_with("r") || !is_text(ty.spelling) { fail Unsupported { why: "pointer to several C" } }
+            return Mapped { ty: .Plain("std.ffi.CStr"), optional: nullable }
+        }
+        "@" => {
+            // Headers without annotations say nothing, so nil has to be expected.
+            let optional = ty.null != Nullability.NonNull
+            if name == "instancetype" && !receiver.is_empty() { return Mapped { ty: .Class(receiver.clone()), optional } }
+            if name == "id" {
+                if named_protocol(m, ty.spelling) is .Some(p) && m.classes.lookup(p) is .Some(k) && m.sees(package, k.package) {
+                    return Mapped { ty: .Protocol(p.clone()), optional }
+                }
+                return Mapped { ty: .AnyObject, optional }
+            }
+            if m.classes.lookup(name) is .Some(k) && !k.is_protocol && m.sees(package, k.package) { return Mapped { ty: .Class(name), optional } }
+            return Mapped { ty: .AnyObject, optional }
+        }
+        _ => {}
+    }
+    if int_type(encode) is .Some(number) {
+        if name == "BOOL" || name == "Boolean" { return Mapped { ty: .Plain("bool"), optional: false } }
+        if m.enums.lookup(name) is .Some(e) && int_type(e.encode) == int_type(encode) && m.sees(package, e.package) {
+            return Mapped { ty: .Enum(name), optional: false }
+        }
+        return Mapped { ty: .Plain(number), optional: false }
+    }
+    if encode.starts_with("{") { return Mapped { ty: .Record(m.record(encode, name, package)?), optional: false } }
+    if encode.starts_with("@?") { return Mapped { ty: .Block(m.block(encode, package)?), optional: ty.null != Nullability.NonNull } }
+    if encode.starts_with("^{") && encode.ends_with("=}") {
+        let optional = ty.null != Nullability.NonNull
+        let class = m.c_class(name, encode)
+        if m.classes.lookup(class) is .Some(k) && m.sees(package, k.package) { return Mapped { ty: .Class(class), optional } }
+        // A struct nobody outside the framework sees into.
+        return Mapped { ty: .Plain("std.ffi.Ptr<u8>"), optional }
+    }
+    if encode == "^v" && (name == "CFTypeRef" || name == "CFPropertyListRef") { return Mapped { ty: .AnyObject, optional: ty.null != Nullability.NonNull } }
+    if ty.encode.starts_with("r^{CGAffineTransform=") { return Mapped { ty: .Transform(m.record(encode[1..encode.len()], "CGAffineTransform", package)?), optional: false } }
+    if encode.starts_with("^") { fail Unsupported { why: "pointer to ${encode[1..encode.len()]}" } }
+    fail Unsupported { why: "encoding $encode" }
+}
+
+/// The type of an argument. A pointer is to one value unless its name or type tells of more: how many, only the
+/// documentation says, and one too few would be written past.
+pub fn Model.map_argument(mut m: Model, a: Arg, receiver: str, package: str) -> Mapped fails { Unsupported } {
+    let encode = a.ty.encode.clone()
+    // Its encoding is that of a string.
+    if a.ty.spelling == "va_list" { fail Unsupported { why: "va_list" } }
+    // The same letter for text and for room to write in. Only `const char *` is text; bytes need not end in 0.
+    if encode.ends_with("*") && encode.len() <= 2 && (!encode.starts_with("r") || !is_text(a.ty.spelling)) {
+        fail Unsupported { why: "pointer to several C" }
+    }
+    if receiver.is_empty() && is_c_slot(a.ty) {
+        let bare = if encode.starts_with("r") { encode[2..encode.len()].clone() } else { encode[1..encode.len()].clone() }
+        let inner = if bare == "^v" { bare.clone() } else { "${bare[0..bare.len() - 1]}=}" }
+        let to = m.map(TypeRef { spelling: a.ty.spelling[0..a.ty.spelling.len() - 1].clone(), encode: inner, null: .Nullable }, receiver, package)?
+        if to.ty is .Class(_) | .AnyObject && !a.name.starts_with("io") { return Mapped { ty: .Pointer([to]), optional: false } }
+        fail Unsupported { why: "pointer to $bare" }
+    }
+    let is_pointer = encode.starts_with("^") && !encode.ends_with("=}") && encode != "^v" && encode != "^?" && !encode.starts_with("^^")
+    if !is_pointer { return m.map(a.ty, receiver, package)? }
+    // An object with several things in it is still one object: `NSArray **tokenRanges`.
+    let many = if encode == "^@" { a.ty.spelling.contains("[") } else { is_many(a) }
+    if encode == "^C" || encode == "^S" || many { fail Unsupported { why: "pointer to several ${encode[1..encode.len()]}" } }
+    let s = a.ty.spelling.clone()
+    let spelling = if s.ends_with("*") { s[0..s.len() - 1].clone() } else { s }
+    // What is found there may always be nil.
+    let to = m.map(TypeRef { spelling, encode: encode[1..encode.len()].clone(), null: .Nullable }, receiver, package)?
+    let is_fit = match to.ty {
+        .Plain(t) => !t.contains(".")
+        .Enum(group) => !Enum.is_flags(m.enums.get(group) ?? fail Unsupported { why: "pointer to an unknown enum" })
+        .Record(_) | .Class(_) | .AnyObject | .Protocol(_) => true
+        _ => false
+    }
+    if !is_fit { fail Unsupported { why: "pointer to ${encode[1..encode.len()]}" } }
+    // These have an object in them already, which the method may replace. One that is only written may be left out,
+    // so there it is `NSColor * _Nonnull * _Nullable`.
+    let has_object = to.ty is .Class(_) | .AnyObject | .Protocol(_) && (a.name.starts_with("io") || a.name.starts_with("proposed") || s.contains("* _Nonnull") && a.ty.null is .NonNull)
+    if has_object { fail Unsupported { why: "object that is replaced" } }
+    Mapped { ty: .Pointer([to]), optional: false }
+}
+
+/// `CVPixelBufferRef *`, where a C function puts what it makes. With `const` or `[]` it is an array to read.
+fn is_c_slot(ty: TypeRef) -> bool {
+    let encode = if ty.encode.starts_with("r") { ty.encode[1..ty.encode.len()].clone() } else { ty.encode.clone() }
+    let s = ty.spelling.clone()
+    if s.starts_with("const ") || s.contains("[") || std.text.count(s, "*") != 1 || !s.ends_with("*") { return false }
+    if encode == "^^v" { return head(s) == "CFTypeRef" || head(s) == "CFPropertyListRef" }
+    encode.starts_with("^^{") && encode.ends_with("}") && !encode.contains("=") && head(s).ends_with("Ref")
+}
+
+fn is_text(spelling: str) -> bool { spelling.contains("char") && !spelling.contains("unsigned") || spelling.contains("CString") }
+
+fn is_many(a: Arg) -> bool {
+    if tells_count(a.name) { return false }
+    let name = emit.lowercase(a.name)
+    let ty = a.ty.spelling.clone()
+    // By words: there is no table in `writableFlag`.
+    for part in words(a.name) {
+        for word in ["buf", "array", "table", "list", "string", "pattern", "matrix", "bytes"] {
+            if emit.lowercase(part).starts_with(word) { return true }
+        }
+    }
+    // `status` and `radius` are one, and so is what is not a word: `arg_2` is refused.
+    let is_plural = name.ends_with("s") && !name.ends_with("ss") && !name.ends_with("us") && !name.ends_with("is")
+    is_plural || name.is_empty() || name.starts_with("arg") || ty.contains("[") || ty.contains("Array")
+}
+
+/// `@?¦v¦@¦NSError * _Nullable` is a block that gets an error: the encoding of the result, then encoding and
+/// spelling of each argument, then the spelling of a result that is not void.
+fn Model.block(mut m: Model, encode: str, package: str) -> Vec<Mapped> fails { Unsupported } {
+    let cells = encode.split("¦")
+    if cells.len() < 2 { fail Unsupported { why: "block of unknown type" } }
+    if cells[1].starts_with("@?") { fail Unsupported { why: "block that gives a block" } }
+    let is_void = cells[1] == "v"
+    if (cells.len() % 2 == 0) != is_void { fail Unsupported { why: "block of unknown type" } }
+    let end = if is_void { cells.len() } else { cells.len() - 1 }
+    let out: Vec<Mapped> = []
+    let at = 2u64
+    while at + 1 < end {
+        out.push(m.block_part(cells[at], cells[at + 1], package)?)
+        at = at + 2
+    }
+    out.push(m.block_part(cells[1], if is_void { "void" } else { cells[end].clone() }, package)?)
+    out
+}
+
+fn Model.block_part(mut m: Model, encode: str, spelling: str, package: str) -> Mapped fails { Unsupported } {
+    // The headers' text is all there is about a block inside a block, and only this one can be told from it.
+    if encode == "@?" {
+        let start = spelling.find(")(") ?? fail Unsupported { why: "block that gets a block" }
+        if !spelling.starts_with("void (^") || !spelling.ends_with(")") { fail Unsupported { why: "block that gets a block" } }
+        let parts: Vec<Mapped> = []
+        for one in outer_parts(spelling[start + 2..spelling.len() - 1]) {
+            if one == "void" { continue }
+            let known = encode_of(one) ?? fail Unsupported { why: "block that gets a block" }
+            parts.push(m.block_part(known, one, package)?)
+        }
+        parts.push(Mapped { ty: .Unit, optional: false })
+        return Mapped { ty: .Block(parts), optional: !spelling[0..start].contains("_Nonnull") }
+    }
+    // The only use of a pointer to BOOL here is to say that the block has seen enough.
+    if (encode == "^B" || encode == "^c") && spelling.starts_with("BOOL *") { return Mapped { ty: .Plain("objc.Stop"), optional: false } }
+    let null = if spelling.ends_with("_Nonnull") { Nullability.NonNull } else { Nullability.Nullable }
+    m.map(TypeRef { spelling: spelling.clone(), encode: encode.clone(), null }, "", package)?
+}
+
+/// `NSArray<A, B> *, BOOL` at its outer commas.
+fn outer_parts(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth = 0u64
+    let from = 0u64
+    for i in 0..text.len() {
+        match text.byte(i) {
+            40 | 60 => depth += 1
+            41 | 62 => depth -= 1
+            44 => if depth == 0 { out.push(std.text.trim(text[from..i])); from = i + 1 }
+            _ => {}
+        }
+    }
+    out.push(std.text.trim(text[from..text.len()]))
+    out
+}
+
+/// The encoding of a type that is only known by its text. `None` where the text does not tell.
+fn encode_of(spelling: str) -> Option<str> {
+    let bare = std.text.trim(spelling.replace("_Nonnull", "").replace("_Nullable", ""))
+    match bare {
+        "BOOL" => return .Some("B")
+        "NSInteger" => return .Some("q")
+        "NSUInteger" => return .Some("Q")
+        "CGFloat" | "double" => return .Some("d")
+        "id" => return .Some("@")
+        _ => {}
+    }
+    // `NSError *`, but not `const char *`, `BOOL *` or `NSError **`.
+    let stars = std.text.count(bare, "*") - std.text.count(bare, " *>") - std.text.count(bare, " *,")
+    if bare.ends_with(" *") && stars == 1 && bare != "BOOL *" && emit.is_upper(bare.byte(0)) { .Some("@") } else { .None }
+}
+
+/// The class of a `CVMetalTextureRef`: by that name if there is one, else by the struct, which `CVPixelBufferRef` has too.
+fn Model.c_class(m: Model, name: str, encode: str) -> str {
+    if !name.ends_with("Ref") { return c_object(encode) }
+    let own = name[0..name.len() - 3].clone()
+    // What all kinds of buffers have in common. Those that come by this name are pixel buffers.
+    if own == "CVBuffer" || own == "CVImageBuffer" { return "CVPixelBuffer" }
+    if m.classes.lookup(own) is .Some(k) && k.is_c { own } else { c_object(encode) }
+}
+
+/// `^{CGColor=}` is a CGColor, and `^{__CFString=}` an NSString: Foundation's classes and Core Foundation's are one.
+fn c_object(encode: str) -> str {
+    let tag = encode[2..encode.len() - 2].clone()
+    while tag.starts_with("_") { tag = tag[1..tag.len()].clone() }
+    // opaqueCMSampleBuffer, OpaqueCMBlockBuffer
+    if (tag.starts_with("opaque") || tag.starts_with("Opaque")) && tag.len() > 7 && emit.is_upper(tag.byte(6)) { tag = tag[6..tag.len()].clone() }
+    match tag {
+        "CFString" => "NSString"
+        "CFData" => "NSData"
+        "CFArray" => "NSArray"
+        "CFDictionary" => "NSDictionary"
+        "CFSet" => "NSSet"
+        "CFURL" => "NSURL"
+        "CFDate" => "NSDate"
+        "CFNumber" => "NSNumber"
+        "CFError" => "NSError"
+        "CFLocale" => "NSLocale"
+        "CFAttributedString" => "NSAttributedString"
+        "CFRunLoop" => "CFRunLoop"
+        _ => tag
+    }
+}
+
+pub fn qualified(owner: str, name: str, package: str) -> str { if owner == package { name.clone() } else { "$owner.$name" } }
+
+/// The front end puts the spelling of the fields behind some structs.
+fn plain_encode(encode: str) -> str { encode[0..encode.find("¦") ?? encode.len()].clone() }
+
+fn number_in_struct(letter: str) -> Option<str> {
+    match letter {
+        "d" => .Some("f64")
+        "f" => .Some("f32")
+        "B" => .Some("bool")
+        _ => int_type(letter)
+    }
+}
+
+/// The fields of a struct as the header has them, one after the other making up exactly `body`. Empty if they do not:
+/// a field may be an array, a union or a few bits.
+fn Model.fields_in(m: Model, c_name: str, body: str) -> Vec<Arg> {
+    let .Some(s) = m.structs.lookup(c_name) else { return [] }
+    let all = ""
+    for a in s.args { all.push(plain_encode(a.ty.encode)) }
+    if all == body { s.args.clone() } else { [] }
+}
+
+/// How large a field is, and what its place must be a multiple of.
+fn Model.room_of(m: Model, ty: str) -> (u64, u64) {
+    match ty {
+        "u8" | "i8" | "bool" => (1, 1)
+        "u16" | "i16" => (2, 2)
+        "u32" | "i32" | "f32" => (4, 4)
+        "objc.CgPoint" | "objc.CgSize" => (16, 8)
+        "objc.CgRect" => (32, 8)
+        _ => {
+            let parts = ty.split(".")
+            match m.records.lookup(parts[parts.len() - 1]) { .Some(r) => (r.bytes, r.align), .None => (8, 8) }
+        }
+    }
+}
+
+fn rounded_up(n: u64, align: u64) -> u64 { (n + align - 1) / align * align }
+
+/// The struct in `{CGRect={CGPoint=dd}{CGSize=dd}}`, declared on first use by `package`.
+fn Model.record(mut m: Model, whole: str, spelled: str, package: str) -> str fails { Unsupported } {
+    let encode = plain_encode(whole)
+    let eq = encode.find("=") ?? fail Unsupported { why: "struct without fields" }
+    let c_name = if emit.is_identifier(encode[1..eq]) { encode[1..eq].clone() } else { spelled.clone() }
+    while c_name.starts_with("_") { c_name = c_name[1..c_name.len()].clone() }
+    if !emit.is_identifier(c_name) { fail Unsupported { why: "struct without a name" } }
+    match c_name {
+        "CGPoint" => return "objc.CgPoint"
+        "CGSize" => return "objc.CgSize"
+        "CGRect" => return "objc.CgRect"
+        _ => {}
+    }
+    let name = type_name(c_name)
+    if m.records.lookup(name) is .Some(r) { return qualified(r.package, name, package) }
+    let body = encode[eq + 1..encode.len() - 1].clone()
+    let known = m.fields_in(c_name, body)
+    if known.is_empty() {
+        for i in 0..body.len() { known.push(Arg { name: "field_$i", ty: TypeRef { spelling: "", encode: body[i..i + 1].clone(), null: .Unspecified } }) }
+    }
+    let names = field_names(c_name)
+    // Core Audio: mSampleRate, mFormatID.
+    let with_m = true
+    for a in known { if a.name.len() < 2 || !a.name.starts_with("m") || !emit.is_upper(a.name.byte(1)) { with_m = false } }
+    let fields: Vec<str> = []
+    let bytes: u64 = 0
+    let align: u64 = 1
+    for n in 0..known.len() {
+        let a = known[n].clone()
+        let label = if n < names.len() { names[n].clone() } else { emit.not_reserved(snake(if with_m { a.name[1..a.name.len()].clone() } else { a.name.clone() })) }
+        let ty = if a.ty.encode.starts_with("{") {
+            m.record(a.ty.encode, head(a.ty.spelling), package)?
+        } else {
+            number_in_struct(plain_encode(a.ty.encode)) ?? fail Unsupported { why: "struct $c_name" }
+        }
+        fields.push("$label: $ty")
+        let (size, own) = m.room_of(ty)
+        bytes = rounded_up(bytes, own) + size
+        if own > align { align = own }
+    }
+    if fields.is_empty() { fail Unsupported { why: "struct $c_name" } }
+    bytes = rounded_up(bytes, align)
+    // A header may pack its fields closer than Blood would.
+    if m.structs.lookup(c_name) is .Some(s) && s.result.spelling != "$bytes" && !s.args.is_empty() { fail Unsupported { why: "packed struct $c_name" } }
+    m.records.insert(name.clone(), Record { c_name, package: package.clone(), fields, bytes, align })
+    name
+}
+
+/// Where the names in the header read badly.
+fn field_names(c_name: str) -> Vec<str> {
+    match c_name {
+        "NSAffineTransformStruct" => ["m11", "m12", "m21", "m22", "tx", "ty"]
+        "NSOperatingSystemVersion" => ["major", "minor", "patch"]
+        "CGScreenUpdateMoveDelta" => ["dx", "dy"]
+        _ => []
+    }
+}

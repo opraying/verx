@@ -1,0 +1,219 @@
+/// Tests of the class parser, the variants, the stylesheet and the native style, by behavior.
+/// The outputs were compared with `opraying/tailwind` over 33,622 classes and 11,700 class lists.
+namespace tailwind
+
+priv fn css_of(classes: str) -> str {
+    let d = default_design_system()
+    let compiled = parse_tw_classes(classes, d)
+    if !compiled.unknown.is_empty() { return "unknown: ${std.text.join(compiled.unknown, " ")}" }
+    std.text.join(compiled.to_css_rules(d), "\n")
+}
+
+priv fn native(classes: str, ctx: TwContext) -> ResolvedStyle {
+    let d = default_design_system()
+    parse_tw_classes(classes, d).resolve(ctx, d)
+}
+
+test "a class prints the declarations of Tailwind" {
+    assert css_of("items-center") == ".items-center { align-items: center; }"
+    assert css_of("truncate") == ".truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }"
+    assert css_of("h-screen") == ".h-screen { height: 100vh; }"
+    assert css_of("w-0") == ".w-0 { width: 0px; }"
+    assert css_of("overflow-x-auto") == ".overflow-x-auto { overflow-x: auto; }"
+    assert css_of("overscroll-none") == ".overscroll-none { overscroll-behavior: none; }"
+    assert css_of("p-2!") == ".p-2\\! { padding-top: 8px !important; padding-right: 8px !important; padding-bottom: 8px !important; padding-left: 8px !important; }"
+    assert css_of("[translate:var(--x)_var(--y)]").contains("translate: var(--x) var(--y);")
+}
+
+test "a color keeps its side and its opacity" {
+    assert css_of("bg-current/40").contains("color-mix(in oklab, currentColor 40%, transparent)")
+    let mixed = "bg-[color-mix(in_srgb,var(--color-primary)_75%,black)]"
+    assert css_of(mixed).contains("color-mix(in srgb, var(--color-primary) 75%, ")
+    // Half of a red and a blue that hides half of what is behind it: the blue counts for half as much.
+    let d = default_design_system().extend("", [], |mut t: DesignTokens| -> () { put_all(mut t.light, [("primary", 0xFF0000FFu32)]) })
+    assert Paint.Mixed("primary", 0.5, 0x0000FF80u32).resolve(PaintScope { dark: false, rtl: false, current: 0u32, text_scale: 1.0 }, d, 0u32) == .Some(0xAA0055C0u32)
+    assert css_of("border-t-current") == ".border-t-current { border-top-color: currentColor; }"
+    assert css_of("divide-(--x)").contains("border-color: var(--x);")
+    assert css_of("mask-linear-from-[10px]").contains("--tw-mask-linear-from-position: 10px;")
+}
+
+test "a custom property is read by what the utility takes" {
+    // A whole shadow, unless the hint says color.
+    assert css_of("shadow-(--lift)").contains("--tw-shadow: var(--lift);")
+    assert css_of("shadow-(color:--lift)") == ".shadow-\\(color\\:--lift\\) { --tw-shadow-color: var(--lift); }"
+    assert css_of("text-shadow-[var(--glow)]").contains("text-shadow: var(--glow);")
+    assert css_of("font-(--heavy)").contains("font-weight: var(--heavy);")
+    assert css_of("font-(family-name:--brand)").contains("font-family: var(--brand);")
+}
+
+test "what is no class is unknown" {
+    let refused = [
+        "arbitrary", "p-", "-p-2", "p-[foo]", "ring-[-3px]", "shadow-lg/tight", "bg-linear-to-r/foo", "size-screen",
+        "hover:", "nope:flex", ":flex", "[foo]", "[color:]", "group/", "mask-linear-from-", "grid-cols-0", "!",
+    ]
+    let d = default_design_system()
+    for c in refused {
+        let compiled = parse_tw_classes(c, d)
+        assert compiled.unknown.len() == 1
+        assert compiled.rules.is_empty()
+    }
+}
+
+test "variants print their selector and at-rules" {
+    assert css_of("group-hover/card:flex") == ".group\\/card:hover .group-hover\\/card\\:flex { display: flex; }"
+    assert css_of("peer-checked:flex") == ".peer:checked ~ .peer-checked\\:flex { display: flex; }"
+    assert css_of("md:max-lg:flex").starts_with("@media (max-width: 1024px) { @media (min-width: 768px) { ")
+    assert css_of("data-[state=open]:flex").contains("[data-state=\"open\"] { display: flex; }")
+    assert css_of("space-x-2").starts_with(":where(.space-x-2 > :not(:last-child)) { ")
+    // One rule cannot ask two groups.
+    assert css_of("group-hover/a:group-hover/b:flex").starts_with("unknown")
+}
+
+test "a variant a native host cannot evaluate never holds" {
+    let ctx = TwContext.default()
+    for c in ["nth-3:flex", "has-checked:flex", "print:flex", "visited:flex", "*:flex", "[&_p]:flex"] {
+        assert native(c, ctx).display == .None
+    }
+    ctx.position = TW_POS_FIRST
+    assert native("first:flex", ctx).display == .Some(.Flex)
+    assert native("not-first:flex", ctx).display == .None
+    assert native("not-last:flex", ctx).display == .Some(.Flex)
+    let state: std.Map<str, str> = std.Map.new()
+    std.Map.insert_str_view(mut state, "state", "open")
+    std.Map.insert_str_view(mut ctx.group_attrs, "", state)
+    assert native("group-data-[state=open]:flex", ctx).display == .Some(.Flex)
+    assert native("group-data-[state=closed]:flex", ctx).display == .None
+    ctx.states = TW_STATE_HOVERED
+    assert native("hover:flex", ctx).display == .Some(.Flex)
+    // A disabled control does not react to the pointer.
+    ctx.states = TW_STATE_HOVERED | TW_STATE_DISABLED
+    assert native("hover:flex", ctx).display == .None
+}
+
+test "later rules win by importance, then by variant" {
+    let ctx = TwContext.default()
+    assert native("md:p-4 p-2", ctx).padding_top == .Some(.Points(16.0))
+    assert native("p-2! md:p-4", ctx).padding_top == .Some(.Points(8.0))
+    assert native("lg:p-6 md:p-4", ctx).padding_top == .Some(.Points(24.0))
+}
+
+test "text and line height" {
+    let ctx = TwContext.default()
+    // The explicit line height wins in either order.
+    assert native("leading-6 text-sm", ctx).line_height_points == .Some(24.0)
+    assert native("text-sm", ctx).line_height_points == .Some(20.0)
+    let one_line = native("truncate", ctx)
+    assert one_line.truncate && one_line.overflow_hidden
+    assert one_line.white_space == .Some(.NoWrap) && one_line.number_of_lines == .Some(1)
+    assert native("tracking-[0.1em] text-[20px]", ctx).letter_spacing == .Some(2.0)
+    assert native("flex", ctx).flex_direction == .Some(.Row)
+}
+
+test "a border, ring or outline without a color takes the text color" {
+    let ctx = TwContext.default()
+    let s = native("border-2 border-b-0 outline-2 ring-2 text-[#ff0000]", ctx)
+    let sides = s.border_sides ?? BorderSides.empty()
+    assert sides.top_width == 2.0 && sides.bottom_width == 0.0
+    assert sides.top_color == 0xFF0000FFu32
+    assert s.outline_color.raw == 0xFF0000FFu32
+    assert s.box_shadows.len() == 1 && s.box_shadows[0].color == 0xFF0000FFu32
+    // The offset pushes the ring out and paints the gap white.
+    let ring = native("ring-2 ring-offset-4", ctx).box_shadows.clone()
+    assert ring.len() == 2
+    assert ring[0].spread == 4.0 && ring[0].color == 0xFFFFFFFFu32
+    assert ring[1].spread == 6.0
+}
+
+test "gradients, filters and transforms are built from their parts" {
+    let ctx = TwContext.default()
+    let g = native("bg-linear-to-r from-[#ff0000]", ctx).gradient ?? GradientSpec { kind: .Conic, stops: Vec.new() }
+    assert g.kind == .Linear(90.0)
+    assert g.stops.len() == 2 && g.stops[1].color == 0xFF000000u32
+    assert g.to_css() == "linear-gradient(90deg, rgb(255, 0, 0) 0%, rgba(255, 0, 0, 0) 100%)"
+    let shadow = native("drop-shadow-sm drop-shadow-[#00ff00]", ctx).filter.clone()
+    assert shadow.len() == 1
+    assert shadow[0].to_css() == "drop-shadow(0px 1px 2px rgb(0, 255, 0))"
+    assert filters_to_css(native("grayscale drop-shadow-[0_1px_2px_#00ff00,0_4px_8px_#ff0000] drop-shadow-none drop-shadow-[0_1px_2px_#00ff00,0_4px_8px_#ff0000]", ctx).filter)
+        == "grayscale(1) drop-shadow(0px 1px 2px rgb(0, 255, 0)) drop-shadow(0px 4px 8px rgb(255, 0, 0))"
+    assert native("blur-sm brightness-50 blur-none", ctx).filter == [FilterOp.Brightness(0.5)]
+    // In the order of Tailwind, not of the classes.
+    assert filters_to_css(native("invert drop-shadow-sm brightness-50 blur-[2px]", ctx).filter).starts_with("blur(2px) brightness(0.5) invert(1) drop-shadow(")
+    let expected: Vec<TransformOp> = [.Rotate(12.0), .TranslateXPercent(-50.0)]
+    assert native("rotate-6 -translate-x-1/2 rotate-12", ctx).transforms == expected
+    let by_hand: Vec<TransformOp> = [.TranslateX(4.0), .Rotate(90.0)]
+    assert native("[transform:translateX(4px)_rotate(0.25turn)]", ctx).transforms == by_hand
+}
+
+fn moves(classes: str, channel: ui_motion.Channel) -> ui_motion.Curve {
+    let .Some(t) = native(classes, TwContext.default()).transition else { return .Instant }
+    t.on(channel)
+}
+
+test "a duration wins over the default of the transition class" {
+    assert moves("duration-300 transition", .Opacity) == ui_motion.Curve.timing(0.3, ease: DEFAULT_EASE)
+    assert moves("transition duration-300 ease-linear delay-100", .Opacity) == ui_motion.Curve.timing(0.3, ease: .Linear, delay: 0.1)
+    assert moves("transition ease-[cubic-bezier(0.1,0.2,0.3,1.5)]", .Opacity)
+        == ui_motion.Curve.timing(0.15, ease: .Bezier { x1: 0.1, y1: 0.2, x2: 0.3, y2: 1.5 })
+}
+
+test "a transition moves only the properties it names" {
+    assert moves("transition-opacity", .Opacity) != .Instant && moves("transition-opacity", .Transform) == .Instant
+    assert moves("transition-colors", .Background) != .Instant && moves("transition-colors", .Opacity) == .Instant
+    assert moves("transition-[width,filter]", .Size) != .Instant && moves("transition-[width,filter]", .DropShadow(1u8, .Softness)) != .Instant
+    assert moves("transition-[filter]", .Filter(.Sepia, 0u8)) != .Instant && moves("transition-[filter]", .Backdrop(.Blur, 0u8)) == .Instant
+    assert moves("transition", .Backdrop(.Blur, 0u8)) != .Instant && moves("transition-shadow", .DropShadow(0u8, .Softness)) == .Instant
+    assert moves("transition-shadow", .BoxShadow(96u8, .Spread)) != .Instant && moves("transition", .BoxShadow(0u8, .Color)) != .Instant && moves("transition-colors", .BoxShadow(0u8, .Color)) == .Instant
+    assert moves("transition", .Size) == .Instant && moves("transition-all", .Size) != .Instant
+    // Alone, a duration times everything, a delay or an easing nothing worth showing.
+    assert moves("duration-200", .Size) != .Instant && moves("ease-linear", .Size) == .Instant
+    assert moves("transition transition-none", .Opacity) == .Instant
+}
+
+test "a spring runs its own time unless a duration says otherwise" {
+    let bouncy = ui_motion.Spring { stiffness: 157.9, damping: 17.6, mass: 1.0 }
+    assert moves("transition ease-spring-bouncy", .Transform) == .Spring { spring: bouncy, play_in: .None, delay: 0.0 }
+    assert moves("transition ease-spring-bouncy duration-500", .Transform) == .Spring { spring: bouncy, play_in: .Some(0.5), delay: 0.0 }
+}
+
+test "a stylesheet has each rule once, the wide ones first" {
+    let sheet = TailwindSheet.default()
+    sheet.add_classes("pt-1 px-4 p-2 md:p-1 p-2 group nope")
+    assert sheet.rule_count() == 4
+    let css = sheet.to_css()
+    let at: Vec<i64> = Vec.new()
+    for sel in [".p-2 {", ".px-4 {", ".pt-1 {", ".md\\:p-1 {"] { at.push(find_sub_str(css, sel)) }
+    assert at[0] >= 0i64 && at[0] < at[1] && at[1] < at[2] && at[2] < at[3]
+}
+
+test "a class list reports what its host has to track" {
+    let c = parse_tw_classes("group/row hover:bg-red-500 dark:p-2 @container/card border", default_design_system())
+    assert c.groups.len() == 1 && c.groups[0] == "row"
+    assert c.containers.len() == 1 && c.containers[0] == "card"
+    assert (c.tracked_states & TW_STATE_HOVERED) != 0u32
+    assert (c.deps & TW_DEP_DARK) != 0u32 && (c.deps & TW_DEP_CURRENT_COLOR) != 0u32
+    assert c.has_decoration
+}
+
+test "a node may come from one look and leave to another" {
+    let design = default_design_system()
+    let classes = "opacity-50 starting:opacity-0 leaving:opacity-10"
+    let ctx = TwContext.default()
+    assert native(classes, ctx).opacity == 0.5
+    ctx.states = TW_STATE_STARTING
+    assert native(classes, ctx).opacity == 0.0
+    ctx.states = TW_STATE_LEAVING
+    assert native(classes, ctx).opacity == 0.1
+
+    let coming = TwContext.default()
+    coming.states = TW_STATE_STARTING
+    assert TwContext.diff_deps(TwContext.default(), coming) == TW_DEP_STARTING
+    let list = parse_tw_classes("starting:opacity-0 leaving:opacity-10", design)
+    assert list.rules[0].cond.deps() == TW_DEP_STARTING && list.rules[1].cond.deps() == TW_DEP_LEAVING
+    // CSS knows the first and has nothing for the second.
+    let css = list.to_css_rules(design)
+    assert css.len() == 1 && css[0].starts_with("@starting-style")
+}
+
+test "text of any script can stand in brackets" {
+    assert unwrap_bracket("[你_好]") == .Some("你 好") && unwrap_bracket("[é_url(a_b)_ü]") == .Some("é url(a_b) ü")
+}

@@ -1,0 +1,337 @@
+namespace guest_updates
+
+const FIRST: [u8; 32] = [7u8; 32]
+const SECOND: [u8; 32] = [8u8; 32]
+const STOLEN: [u8; 32] = [9u8; 32]
+
+fn app() -> App { App { id: "notes", version: "1.4.0", key: updates.first_key(FIRST).key, number: 1 } }
+fn place() -> Place { Place.new("/data/guests", app()) }
+
+fn section(mut out: Vec<u8>, id: u8, bytes: [u8]) { assert bytes.len() < 128; out.push(id); out.push(bytes.len().to_u8()); out.push_bytes(bytes) }
+fn named(name: str, rest: [u8]) -> Vec<u8> { let out: Vec<u8> = [name.len().to_u8()]; out.push_bytes(std.bytes.of_str(name)); out.push_bytes(rest); out }
+
+/// A guest that answers everything with its number, or one that crashes at once. `import`: the function of the host that it calls.
+fn guest(number: u64, crashes: bool = false, import: str = "host_give") -> Vec<u8> {
+    let w = crossing.Writer {}
+    crossing.put(number, mut w)
+    let said = crossing.done(move w)
+    let n = said.len().to_u8()
+    let out: Vec<u8> = [0, 97, 115, 109, 1, 0, 0, 0]
+    section(mut out, 1, [2, 0x60, 1, 0x7f, 0, 0x60, 2, 0x7f, 0x7f, 0])
+    let call: Vec<u8> = [1, 1, 104]
+    call.push_bytes(named(import, [0, 1]))
+    section(mut out, 2, call)
+    section(mut out, 3, [1, 0])
+    section(mut out, 5, [1, 0, 1])
+    let gives: Vec<u8> = [1]
+    gives.push_bytes(named("guest_call", [0, 1]))
+    section(mut out, 7, gives)
+    let code: Vec<u8> = if crashes { [1, 3, 0, 0, 0x0b] } else { [1, 8, 0, 0x41, 0, 0x41, n, 0x10, 0, 0x0b] }
+    section(mut out, 10, code)
+    let data: Vec<u8> = [1, 0, 0x41, 0, 0x0b, n]
+    data.push_bytes(said)
+    section(mut out, 11, data)
+    // The number is in the file also when it only crashes, so that no two are the same.
+    section(mut out, 0, named("blood.needs", crossing.bytes_of_ops([])))
+    out
+}
+
+fn about(number: u64, file: [u8]) -> guest_release.Release {
+    let hash = [0u8; 32]
+    std.crypto.sha256_into(file, mut hash)
+    guest_release.Release { number, version: "1.4.$number", url: "https://example.com/notes.wasm", sha256: std.enc.hex_str(hash), size: file.len() }
+}
+fn signed(number: u64, file: [u8]) -> str { guest_release.publish(FIRST, [updates.first_key(FIRST)], "notes", about(number, file)) }
+
+fn why(p: Place, text: str, file: Vec<u8>) -> Option<guest_release.Refused> needs { guest_vm.Kernel, std.sys.Fs } { (try install(p, text, file, [], guest_host.Limits {})).err() }
+fn takes(p: Place, number: u64, crashes: bool = false) needs { guest_vm.Kernel, std.sys.Fs } { let g = guest(number, crashes); assert why(p, signed(number, g), g) is .None }
+
+/// A start of the app: which guest runs, whether it is on trial, and whether it answers.
+fn begins(p: Place) -> (u64, bool, bool) needs { guest_vm.Kernel, std.sys.Fs } {
+    let (r, t) = open(p, guest(1), .None, [], guest_host.Limits {}) catch { _ => return (0, false, false) }
+    let said: Result<u64, guest_host.End> = try r.tell_here(0u64, 1000) { _, mut _r, _ => [] }
+    if said is .Ok(n) { assert n == t.number }
+    assert t.is_on() == (t.number != 1)
+    (t.number, t.is_new, said is .Ok(_))
+}
+
+/// A start after which the app runs on.
+fn lives(p: Place) -> (u64, bool, bool) needs { guest_vm.Kernel, std.sys.Fs } { let out = begins(p); p.well(out.0) ?? (); out }
+
+test "a version that crashes is tried twice, and the one before comes back by itself" {
+    provide { std.sys.MemFs, guest_vm.Kernel } {
+        let p = place()
+        assert begins(p) == (1, false, true)
+        takes(p, 2)
+        assert begins(p) == (2, true, true)
+        p.well(2)?
+        assert begins(p) == (2, false, true)
+        takes(p, 3, true)
+        assert begins(p) == (3, true, false) && begins(p) == (3, true, false)
+        for _ in 0..3 { assert lives(p) == (2, false, true) }
+        // The same one is not taken a second time, and a later one is.
+        let bad = guest(3, true)
+        assert why(p, signed(3, bad), bad) == .Some(.Old) && p.offered(signed(3, bad))? is .None
+        takes(p, 4)
+        assert begins(p) == (4, true, true)
+        // Word of the one that failed says nothing about this one.
+        p.well(3)?
+        assert begins(p) == (4, true, true) && begins(p) == (2, false, true)
+    }
+}
+
+fn good(p: Place, number: u64) needs { guest_vm.Kernel, std.sys.Fs } { takes(p, number); assert lives(p) == (number, true, true) }
+
+test "a good version that then fails at every start gives way to the one before, and that to the one in the app" {
+    provide { std.sys.MemFs, guest_vm.Kernel } {
+        let p = place()
+        good(p, 2)
+        good(p, 3)
+        // Once is no reason, nor twice with a good start between them.
+        assert begins(p) == (3, false, true) && lives(p) == (3, false, true)
+        assert begins(p) == (3, false, true) && begins(p) == (3, false, true)
+        for _ in 0..3 { assert lives(p) == (2, false, true) }
+        let three = guest(3)
+        assert why(p, signed(3, three), three) == .Some(.Old)
+        assert begins(p) == (2, false, true) && begins(p) == (2, false, true)
+        for _ in 0..3 { assert begins(p) == (1, false, true) }
+        // The place of the one before is taken by a new one.
+        good(p, 4)
+        good(p, 5)
+        takes(p, 6, true)
+        for n in [6u64, 6, 5, 5, 1, 1] { assert begins(p).0 == n }
+    }
+}
+
+fn closes(p: Place, shown: bool, ended: bool) -> u64 needs { guest_vm.Kernel, std.sys.Fs } {
+    let (_, t) = open(p, guest(1), .None, [], guest_host.Limits {}) catch { _ => return 0 }
+    if shown { t.shown() }
+    if ended { t.ended() }
+    t.leaves(p)
+    t.leaves(p)
+    t.number
+}
+test "an app that is closed soon is none that crashed, unless it had shown nothing" {
+    provide { std.sys.MemFs, guest_vm.Kernel } {
+        let p = place()
+        good(p, 2)
+        takes(p, 3)
+        for _ in 0..5 { assert closes(p, true, false) == 3 }
+        assert closes(p, false, false) == 3 && closes(p, true, true) == 3
+        for _ in 0..5 { assert closes(p, true, false) == 2 }
+        assert closes(p, false, false) == 2 && closes(p, true, true) == 2 && closes(p, true, false) == 1
+    }
+}
+
+test "nothing older comes back, not even one that was good" {
+    provide { std.sys.MemFs, guest_vm.Kernel } {
+        let p = place()
+        let old = guest(2)
+        for n in 2u64..5 { takes(p, n); let _ = begins(p); p.well(n)? }
+        assert why(p, signed(2, old), old) == .Some(.Old)
+        // Put there by hand, in both places: what `state` names is another one.
+        for at in ["a", "b"] {
+            std.sys.Fs.write("/data/guests/$at.wasm", old)?
+            std.sys.Fs.write("/data/guests/$at.release", std.bytes.of_str(signed(2, old)))?
+        }
+        assert begins(p) == (1, false, true)
+        // A version of the app that has a later guest in it does not go back to an update from before.
+        takes(p, 5)
+        let _ = begins(p)
+        p.well(5)?
+        let renewed = Place.new("/data/guests", App { number: 6, ..app() })
+        assert renewed.start() is .None
+        let six = guest(6)
+        assert why(renewed, signed(6, six), six) == .Some(.Old)
+    }
+}
+
+test "a file that is cut off, changed or not ours is refused, and again at every start" {
+    provide { std.sys.MemFs, guest_vm.Kernel } {
+        let p = place()
+        let g = guest(2)
+        let text = signed(2, g)
+        let changed = g.clone()
+        changed[g.len() - 20] = changed[g.len() - 20] ^ 1
+        assert why(p, text, g[0..g.len() - 1].to_vec()) == .Some(.Damaged) && why(p, text, changed) == .Some(.Damaged) && why(p, text, []) == .Some(.Damaged)
+        assert why(p, guest_release.publish(STOLEN, [updates.first_key(STOLEN)], "notes", about(2, g)), g) == .Some(.Unsigned)
+        assert why(p, guest_release.publish(STOLEN, [updates.first_key(FIRST)], "notes", about(2, g)), g) == .Some(.Unsigned)
+        assert why(p, guest_release.publish(FIRST, [updates.first_key(FIRST)], "mail", about(2, g)), g) == .Some(.Unreadable)
+        assert why(p, text.replace("1.4.2", "1.4.3"), g) == .Some(.Unsigned)
+        assert why(p, guest_release.publish(FIRST, [updates.first_key(FIRST)], "notes", guest_release.Release { app: "1.5.0", ..about(2, g) }), g) == .Some(.Later("1.5.0"))
+        // Signed, but not for this app: it asks for a function that no host has.
+        let strange = guest(2, false, "host_grab")
+        assert why(p, signed(2, strange), strange) is .Some(.NotForUs(_))
+        // None of these counts as had.
+        assert why(p, text, g) is .None
+        let _ = begins(p)
+        p.well(2)?
+        // Changed on the disk after it was good.
+        let at = if std.sys.Fs.exists("/data/guests/a.wasm")? { "/data/guests/a.wasm" } else { "/data/guests/b.wasm" }
+        std.sys.Fs.write(at, changed)?
+        assert begins(p) == (1, false, true)
+        // And not trusted again when it looks well once more.
+        std.sys.Fs.write(at, g)?
+        assert begins(p) == (1, false, true)
+    }
+}
+
+test "a new key counts when the one before it says so, and then the old one does not any more" {
+    provide { std.sys.MemFs, guest_vm.Kernel } {
+        let p = place()
+        takes(p, 2)
+        let _ = begins(p)
+        p.well(2)?
+        let second = updates.public_key(SECOND)
+        let keys = [updates.first_key(FIRST), updates.hand_over(FIRST, "notes", second)]
+        let g = guest(3)
+        // Announced by itself, or for another app.
+        assert why(p, guest_release.publish(SECOND, [updates.first_key(FIRST), updates.hand_over(SECOND, "notes", second)], "notes", about(3, g)), g) == .Some(.Unsigned)
+        assert why(p, guest_release.publish(SECOND, [updates.first_key(FIRST), updates.hand_over(FIRST, "mail", second)], "notes", about(3, g)), g) == .Some(.Unsigned)
+        assert why(p, guest_release.publish(SECOND, keys, "notes", about(3, g)), g) is .None
+        // What the old key signed and was found good still runs.
+        assert begins(p) == (3, true, true) && begins(p) == (3, true, true) && begins(p) == (2, false, true)
+        // The old key, alone, with a successor of its own, and with the second one put before it as if it had been first.
+        let four = guest(4)
+        let thief = updates.hand_over(FIRST, "notes", updates.public_key(STOLEN))
+        assert why(p, signed(4, four), four) == .Some(.Unsigned)
+        assert why(p, guest_release.publish(STOLEN, [updates.first_key(FIRST), thief.clone()], "notes", about(4, four)), four) == .Some(.Unsigned)
+        assert why(p, guest_release.publish(FIRST, [updates.first_key(SECOND), updates.first_key(FIRST)], "notes", about(4, four)), four) == .Some(.Unsigned)
+        assert why(p, guest_release.publish(SECOND, keys, "notes", about(4, four)), four) is .None
+        // An app that was built with the second key takes the same text.
+        let later = Place.new("/data/later", App { key: std.enc.hex_32(second), ..app() })
+        assert why(later, guest_release.publish(SECOND, keys, "notes", about(4, four)), four) is .None
+    }
+}
+
+/// The power goes at step `at` of all that changes the disk: before it, in the middle of it, or right after it. Then nothing works any more.
+struct Power { at: u64, how: u64, n: std.sync.Atomic<u64> }
+/// 0: it is done; 1: it is not; 2: half of it is; 3: it is done, and nobody hears of it.
+fn Power.step(p: Power) -> u64 { let n = p.n.fetch_add(1, .AcqRel) + 1; if n < p.at { 0 } else if n > p.at { 1 } else { p.how } }
+fn gone() -> std.sys.IoError { std.sys.io(.Invalid, "the power is gone") }
+
+layer Cut(p: Power): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { if p.step() != 0 { fail gone() }; std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let k = p.step()
+        if k == 1 { fail gone() }
+        std.sys.Fs.write_all(fd, if k == 2 { bytes[0..bytes.len() / 2] } else { bytes })?
+        if k != 0 { fail gone() }
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { if p.step() != 0 { fail gone() }; std.sys.Fs.sync(fd, how)? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { let k = p.step(); if k == 1 || k == 2 { fail gone() }; std.sys.Fs.rename_os(from, to)?; if k == 3 { fail gone() } }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { if p.step() != 0 { fail gone() }; std.sys.Fs.remove_os(path)? }
+    fn remove(path: str) fails { std.sys.IoError } { if p.step() != 0 { fail gone() }; std.sys.Fs.remove(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { if p.step() != 0 { fail gone() }; std.sys.Fs.make_dir_all(path)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { if p.step() != 0 { fail gone() }; std.sys.Fs.sync_dir_os(dir)? }
+    ..
+}
+
+/// What the power interrupts.
+@derive(Copy, Eq, Show)
+enum Work { First, Install, Replace, Start, Well, Good, Fall, Excuse }
+
+/// How often the new one was tried by then.
+fn struck(p: Place, work: Work, text: str, new: Vec<u8>, power: Power) -> u64 needs { guest_vm.Kernel, std.sys.Fs } {
+    provide { Cut(power) } {
+        match work {
+            .First | .Install | .Replace => { let _ = why(p, text, new); 0 }
+            .Start => if begins(p) == (4, true, true) { 1 } else { 0 }
+            .Good | .Fall => { let _ = begins(p); 0 }
+            .Excuse => { let _ = try p.excuse(4); 0 }
+            .Well => { let _ = try p.well(4); 1 }
+        }
+    }
+}
+fn begins_without_power(p: Place, power: Power) -> (u64, bool, bool) needs { guest_vm.Kernel, std.sys.Fs } { provide { Cut(power) } { begins(p) } }
+
+/// One interruption and the life after it. False when the work was done before the power went.
+fn interrupted(work: Work, at: u64, how: u64) -> bool needs { guest_vm.Kernel, std.sys.Fs } {
+    let p = place()
+    let new = guest(4)
+    let text = signed(4, new)
+    // The good one before it, or that of the app.
+    let safe: u64 = if work == .First { 1 } else { 2 }
+    if work != .First { takes(p, 2); let _ = begins(p); assert (try p.well(2)) is .Ok(_) }
+    if work == .Replace { takes(p, 3) }
+    let is_late = work == .Good || work == .Fall || work == .Excuse
+    if work == .Start || work == .Well { takes(p, 4) }
+    if work == .Well { assert begins(p) == (4, true, true) }
+    if is_late { good(p, 4); assert begins(p) == (4, false, true) }
+    if work == .Fall { assert begins(p) == (4, false, true) }
+    let power = Power { at, how, n: std.sync.Atomic.new(0u64) }
+    let tries = struck(p, work, text, new, power)
+    let cut = power.n.load(.Acquire) >= at
+    let came = work == .Start || work == .Well || is_late
+    // The power is back. Something whole starts, every time, and what is on trial not too often.
+    for _ in 0..4 {
+        let (number, on, well) = begins(p)
+        // The good one that failed twice does not come back, and one that did not is not thrown away.
+        assert well && (number == safe && work != .Excuse || number == 4 && work != .Fall || work == .Replace && number == 3)
+        if !on && number != 1 { assert (try p.well(number)) is .Ok(_) }
+        if on && number == 4 { tries += 1 }
+        if number == 4 { came = true }
+    }
+    // One that did not get there can be fetched again.
+    if !came { assert why(p, text, new) is .None && begins(p) == (4, true, true) }
+    assert tries <= TRIES
+    // Whatever was left lying about, the next version goes in and is tried.
+    let later = guest(5)
+    assert why(p, signed(5, later), later) is .None && begins(p) == (5, true, true)
+    let left = std.sys.Fs.list("/data/guests") ?? []
+    assert left.len() > 0 && left.all({ e => !e.name.contains(".blood-tmp-") })
+    cut
+}
+
+test "the power may go at any step, and something that starts is there" {
+    provide { guest_vm.Kernel } {
+        for work in [Work.First, Work.Install, Work.Replace, Work.Start, Work.Well, Work.Good, Work.Fall, Work.Excuse] {
+            for how in 1u64..4 {
+                let at: u64 = 1
+                while provide { std.sys.MemFs } { interrupted(work, at, how) } { at += 1 }
+                // Every file takes at least: open, write, flush, rename, flush the folder.
+                assert at > (if work == .First || work == .Install || work == .Replace { 15 } else { 5 })
+            }
+        }
+    }
+}
+
+test "a version is not tried when that cannot be written down, and a state that is torn starts what is in the app" {
+    provide { std.sys.MemFs, guest_vm.Kernel } {
+        let p = place()
+        takes(p, 2)
+        let full = Power { at: 1, how: 1, n: std.sync.Atomic.new(0u64) }
+        for _ in 0..3 { assert begins_without_power(p, full) == (1, false, true) }
+        assert begins(p) == (2, true, true)
+        std.sys.Fs.write("/data/guests/state", std.bytes.of_str("{\"format\":1,\"hi"))?
+        assert begins(p) == (1, false, true)
+        // The numbers of what lies there still count.
+        let g = guest(2)
+        assert why(p, signed(2, g), g) == .Some(.Old)
+        takes(p, 3)
+        assert begins(p) == (3, true, true)
+    }
+}
+
+fn looked_after(p: Place, crash: bool) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let t = Trial.new(2, false, true)
+    scope {
+        let looks = fork { t.serve(p, 100) }
+        t.shown()
+        if crash { t.ended() }
+        looks.join_ok()
+    }
+}
+test "it is good once it has shown its page and lived on, and not when it ended meanwhile" {
+    // On a real disk.
+    provide { std.sys.Host, std.tasks.PoolTasks, guest_vm.Kernel } {
+        let folder = "tmp/guest_updates_tests"
+        std.sys.Fs.remove_tree(folder)?
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let p = Place.new(folder, app())
+        takes(p, 2)
+        assert begins(p) == (2, true, true) && !looked_after(p, true)
+        assert begins(p) == (2, true, true) && looked_after(p, false)
+        assert begins(p) == (2, false, true)
+    }
+}

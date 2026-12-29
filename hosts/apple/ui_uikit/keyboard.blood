@@ -1,0 +1,121 @@
+/// The keyboard on the screen: what it covers, and the field it is for.
+namespace ui_uikit
+
+/// A field with the focus stays this far from the edge of what it scrolls in.
+const AIR: f64 = 16.0
+
+const STIRS: std.ffi.CStr = c"bloodUiStirs:"
+
+/// Wake the loop when the keyboard comes, changes or goes, when the user wants less motion or more contrast, and when they come to the app
+/// or leave it, or plug in a screen: that announces no input.
+fn watch_system(target: objc.Ref, on_now: bool) needs { Kit } {
+    let center = kept(foundation.NsNotificationCenter.default_center())
+    if !on_now { center.remove_observer(target.to<foundation.NsObject>()); return }
+    for name in ["UIKeyboardWillChangeFrameNotification", "UIKeyboardDidChangeFrameNotification", "UIAccessibilityDarkerSystemColorsStatusDidChangeNotification", "UIAccessibilityReduceMotionStatusDidChangeNotification", "UISceneDidActivateNotification", "UISceneWillDeactivateNotification", "UISceneDidEnterBackgroundNotification", "UISceneWillEnterForegroundNotification", "UIApplicationDidReceiveMemoryWarningNotification", "UIScreenDidConnectNotification", "UIScreenDidDisconnectNotification", "UIScreenModeDidChangeNotification", "NSUndoManagerDidUndoChangeNotification", "NSUndoManagerDidRedoChangeNotification"] {
+        let n = foundation.NsString.from_str(name)
+        let undo = name.starts_with("NSUndoManager")
+        center.add_observer(target.to<foundation.NsObject>(), objc.Objects.selector(if undo { UNDONE } else if name == "UIKeyboardWillChangeFrameNotification" || name == "UIApplicationDidReceiveMemoryWarningNotification" { KEYBOARD } else { STIRS }), .Some(n.get()), .None)
+        n.release()
+    }
+}
+
+/// How much of the height of `root` the keyboard covers. It is laid out for that only if something happened since: UIKit follows every
+/// call of `layout_if_needed` with another frame, also one that finds nothing to do, and the frame wakes the loop, which asks again, for ever.
+/// What moves without telling, as the keyboard under a finger, UIKit has laid out itself by the next turn.
+fn UIKitHost.covered(mut h: UIKitHost, root: uikit.UiView) -> f64 needs { Kit } {
+    let size = root.bounds().size
+    let now = Laid { root: root.handle().address(), stirs: h.stirs, width: size.width, height: size.height }
+    // What is in the queue happened, but was not taken yet.
+    if h.queue.to<foundation.NsArray>().count() > 0 || !h.laid.contains(now) {
+        h.page_times.covers.add(lay_out_now(root))
+        h.laid.retain({ l => l.stirs == now.stirs && l.root != now.root })
+        h.laid.push(now)
+    }
+    covers(root)
+}
+
+/// How large a window was, and how much had happened, when it was laid out last.
+@derive(Copy, Eq)
+struct Laid { root: u64, stirs: u64, width: f64, height: f64 }
+
+/// The same as UIKit has it now.
+fn covers(root: uikit.UiView) -> f64 needs { Kit } {
+    let keys = root.keyboard_layout_guide()
+    let free = keys.get().as_ui_layout_guide().layout_frame()
+    keys.release()
+    if free.size.height > 0.0 { (root.bounds().size.height - free.origin.y).max(0.0) } else { 0.0 }
+}
+
+/// Scroll the field with the focus to where the keyboard does not cover it. Once for a field and a
+/// keyboard: afterwards the user may scroll it away, until they write on. What scrolls keeps `cleared` clear by itself.
+fn UIKitHost.keep_seen(mut h: UIKitHost, cleared: f64) needs { Kit } {
+    let wrote = std.mem.replace(mut h.writes, false)
+    let root = h.ground_of(h.focused ?? ui_host.ROOT)
+    let free = root.bounds().size.height - h.covered(root)
+    if h.shown_for == (h.focused, free) { if wrote { h.keep_caret(root, free) }; return }
+    h.shown_for = (h.focused, free)
+    // What a finger is on is seen.
+    let wanted: Option<u32> = if h.typed_into() is .None && !h.sought { .None } else { h.focused }
+    let .Some(node) = wanted else { h.let_down(); return }
+    let .Some(scroll) = h.scroller_of(node) else { h.let_down(); return }
+    let (v, pane) = (h.views[node.to_u64()], h.views[scroll.to_u64()].raw.to<uikit.UiView>())
+    let p = pane.convert_rect_to_view(pane.bounds(), .Some(root))
+    let over = p.origin.y + p.size.height - free - cleared
+    if over <= 0.0 || h.lifted is .Some(l) && l != scroll { h.let_down() }
+    // The room is there also when the field is seen: the user can scroll to all that comes after it.
+    if over > 0.0 {
+        pane.handle().to<uikit.UiScrollView>().set_content_inset(uikit.UiEdgeInsets { top: 0.0, left: 0.0, bottom: over, right: 0.0 })
+        h.lifted = .Some(scroll)
+    }
+    let field = v.raw.to<uikit.UiView>()
+    let f = field.convert_rect_to_view(field.bounds(), .Some(root))
+    let room = p.size.height.min(free - p.origin.y) - AIR * 2.0
+    // Of a text with no room the line that is written.
+    if v.role == .Area && f.size.height > room && caret_line(v.control, root) is .Some(l) { f = l }
+    h.bring(scroll, p, f, free, true)
+}
+
+/// What is written stays above the keyboard, also in a text that is higher than the room there.
+fn UIKitHost.keep_caret(h: UIKitHost, root: uikit.UiView, free: f64) needs { Kit } {
+    let .Some(node) = h.focused else { return }
+    let v = h.views[node.to_u64()]
+    if v.role != .Area { return }
+    let .Some(scroll) = h.scroller_of(node) else { return }
+    let pane = h.views[scroll.to_u64()].raw.to<uikit.UiView>()
+    let .Some(line) = caret_line(v.control, root) else { return }
+    h.bring(scroll, pane.convert_rect_to_view(pane.bounds(), .Some(root)), line, free, false)
+}
+
+/// Scroll so that `f` is in what is seen of `scroll`, which is at `p`, above `free`.
+fn UIKitHost.bring(h: UIKitHost, scroll: u32, p: objc.CgRect, f: objc.CgRect, free: f64, glides: bool) needs { Kit } {
+    let (top, bottom) = (p.origin.y + AIR, (p.origin.y + p.size.height).min(free) - AIR)
+    let below = f.origin.y + f.size.height - bottom
+    // Of one that has no room its beginning is seen.
+    let by = if f.origin.y < top { f.origin.y - top } else if below > 0.0 { below.min(f.origin.y - top) } else { return }
+    let s = h.views[scroll.to_u64()].raw.to<uikit.UiScrollView>()
+    let most = (h.views[scroll.to_u64()].body.to<uikit.UiView>().bounds().size.height + s.content_inset().bottom - p.size.height).max(0.0)
+    let to = objc.CgPoint.new(s.content_offset().x, (s.content_offset().y + by).max(0.0).min(most))
+    if glides && h.paced() is .Some(p) { p.departs(); s.set_content_offset(to); arrives() } else { s.set_content_offset_animated(to, glides) }
+}
+
+/// Take back the room below the content that a keyboard needed.
+fn UIKitHost.let_down(mut h: UIKitHost) needs { Kit } {
+    let .Some(scroll) = h.lifted else { return }
+    h.lifted = .None
+    let v = h.views[scroll.to_u64()]
+    if !v.live || v.role != .Scroll { return }
+    let s = v.raw.to<uikit.UiScrollView>()
+    s.set_content_inset(uikit.UiEdgeInsets { top: 0.0, left: 0.0, bottom: 0.0, right: 0.0 })
+    let most = (v.body.to<uikit.UiView>().bounds().size.height - v.frame.height).max(0.0)
+    if s.content_offset().y > most { s.set_content_offset_animated(objc.CgPoint.new(s.content_offset().x, most), true) }
+}
+
+/// The scroll view `node` is in.
+fn UIKitHost.scroller_of(h: UIKitHost, node: u32) -> Option<u32> needs { Kit } {
+    let at = h.views[node.to_u64()].top
+    while kept_some(at.to<uikit.UiView>().superview()) is .Some(up) {
+        at = up.handle()
+        if std.Map.lookup(h.nodes, at.address()) is .Some(n) && h.views[n.to_u64()].role == .Scroll { return .Some(n) }
+    }
+    .None
+}

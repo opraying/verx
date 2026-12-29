@@ -1,0 +1,220 @@
+/// The clipboard, panels for files and messages, for guests in the background. What a guest left open there is closed when it has gone, however it went.
+namespace field_host
+
+/// What the user does with the panels of `Picks`.
+fn script() -> Vec<file_panel.Does> {
+    [
+        .Chooses(["/in/名 1.json", "/in/b.你好"]), .Chooses(["/out.bin"]), .Chooses(["/no/where/out.bin"]), .Leaves, .HasNone(trouble.missing("there is no panel here")), .Chooses(["/in"]), .Chooses(["/new"]),
+        .Thinks, .Chooses(["/gone"]),
+    ]
+}
+fn seeded() needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all("/in/Old")?
+        std.sys.Fs.write("/in/名 1.json", std.bytes.of_str("{\"n\": 1}").view_of().to_vec())?
+        std.sys.Fs.write("/in/b.你好", Vec.filled(100_000, 7u8))?
+    } catch { _ => () }
+}
+
+/// As long as a job lasts, this thread answers.
+fn wait_over(over: std.sync.Atomic<bool>, front: guest_host.Front, desk: Desk) needs { There, std.tasks.Tasks } {
+    while !over.load(.Acquire) { if desk.turn(front) == 0 { let _ = try std.tasks.sleep(std.time.nanos(20_000)) } }
+    let _ = desk.turn(front)
+}
+/// One job in the background, a guest unless `first` is missing, and this thread answers it.
+fn served(first: Option<guest_host.Runner>, job: field_common.Job, front: guest_host.Front, desk: Desk, open: std.sync.Atomic<i64>, board: events.Board) -> Result<field_common.Report, guest_host.End>
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, file_panel.Files, guest_host.Waking, There, std.tasks.Tasks } {
+    let over = std.sync.Atomic.new(false)
+    scope {
+        let one = fork { let got = if first is .Some(r) { fronted(r, job, front, open, board) } else { behind(job, front, open, board) }; over.store(true, .Release); got }
+        wait_over(over, front, desk)
+        one.join_ok()
+    }
+}
+
+/// Everything an app does with them, natively on this thread, in the background, and in guests in both loops.
+fn same(first: guest_host.Runner, plain: guest_host.Runner, open: std.sync.Atomic<i64>, board: events.Board) -> str needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, guest_host.Waking, field_common.Screen, std.tasks.Tasks } {
+    for job in [field_common.Job.Copies { len: 3_000_000 }, .Copies { len: 0 }, .Picks, .Tells { name: "one", count: 50 }] {
+        let wanted = natively(job, open, board)
+        if !wanted.why.is_empty() { return "natively: $job: ${wanted.why}" }
+        for i in 0..3 {
+            let got = fresh(if i == 0 { .None } else if i == 1 { .Some(first.again() catch { e => return "$e" }) } else { .Some(plain.again() catch { e => return "$e" }) }, job, open, board)
+            if got != .Ok(wanted.clone()) { return "$i: $job: $got, not $wanted" }
+        }
+    }
+    ""
+}
+fn fresh(move first: Option<guest_host.Runner>, job: field_common.Job, open: std.sync.Atomic<i64>, board: events.Board) -> Result<field_common.Report, guest_host.End>
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, guest_host.Waking, field_common.Screen, std.tasks.Tasks } {
+    let (front, desk) = (guest_host.Front.new(), Desk.new())
+    let got = provide { std.sys.MemFs } { seeded(); provide { clipboard.Clipboard.Memory, file_panel.FilePanels.Scripted(script()), file_panel.Files.ByPath, notices.Notices.Memory } { served(first, job, front, desk, open, board) } }
+    front.release()
+    desk.release()
+    got
+}
+
+/// Eight guests and two native jobs post at once, and each hears of its own.
+fn many(first: guest_host.Runner, front: guest_host.Front, desk: Desk, open: std.sync.Atomic<i64>, board: events.Board) -> str
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, file_panel.Files, guest_host.Waking, There, std.tasks.Tasks } {
+    let left = std.sync.Atomic.new(10u64)
+    scope {
+        let crew: Vec<std.tasks.Task<Result<field_common.Report, guest_host.End>, std.tasks.NoError>> = []
+        for i in 0..10 {
+            crew.push(fork {
+                let job = field_common.Job.Tells { name: "from $i", count: 60 }
+                let got = if i < 8 { fronted(first, job, front, open, board) } else { behind(job, front, open, board) }
+                let _ = left.fetch_sub(1, .AcqRel)
+                got
+            })
+        }
+        while left.load(.Acquire) > 0 { if desk.turn(front) == 0 { let _ = try std.tasks.sleep(std.time.nanos(20_000)) } }
+        let _ = desk.turn(front)
+        let why = ""
+        for c in move crew { let got = c.join_ok(); if got != .Ok(field_common.Report { count: 60, sum: 0, why: "" }) { why = "$got" } }
+        why
+    }
+}
+
+/// How a guest goes that has a panel open and has not heard of its message. Afterwards the panel is closed, the message is there, and the app hears of it.
+enum Goes { Ends, Crashes, Stopped, Waiting, Late }
+fn holding(file: Vec<u8>, first: guest_host.Runner, goes: Goes, front: guest_host.Front, desk: Desk, open: std.sync.Atomic<i64>, board: events.Board) -> str
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, file_panel.Files, guest_host.Waking, There, std.tasks.Tasks } {
+    let r = try { if goes is .Late { strict(file, 100, 0)? } else { first.again()? } } catch { e => return "$e" }
+    let job = field_common.Job.Holds { note: if goes is .Late { "" } else { "left" }, then: match goes { .Ends => .Ends, .Crashes => .Crashes, .Stopped => .Spins, _ => .Waits } }
+    let (over, stop) = (std.sync.Atomic.new(false), std.sync.Atomic.new(false))
+    let (panel, was) = (0u64, file_panel.Answer.Over)
+    let got = scope {
+        let one = fork { let got = halted(r, job, front, stop, open, board); over.store(true, .Release); got }
+        let asked = 0u64
+        let until = std.perf.now_ns() + 10_000_000_000
+        while (!over.load(.Acquire) || panel == 0) && std.perf.now_ns() < until {
+            // The number of the panel is in no answer that this thread can read, so it asks for the last one.
+            asked += front.answer({ who, id, mut ask, beside => { if goes is .Late { nap(400) }; desk.reply(who, id, mut ask, beside) } }, { who =>
+                panel = newest()
+                was = file_panel.FilePanels.answer(panel)
+                desk.left(who)
+            })
+            if asked >= 2 && goes is (.Stopped | .Waiting) { stop.store(true, .Release) }
+            nap(1)
+        }
+        stop.store(true, .Release)
+        one.join_ok()
+    }
+    if panel == 0 { return "nobody said that it had gone" }
+    let well = match goes { .Ends => got is .Ok(_), .Crashes => got is .Err(.Crashed { .. }), .Late => got is .Err(.TooLong { .. }), _ => got == .Err(.Stopped) }
+    if !well { return "$got" }
+    if was != .Waiting { return "the panel was not open: $was" }
+    if file_panel.FilePanels.answer(panel) != .Over { return "the panel is still open" }
+    let news = provide { notices.Notices.For(0, desk.mail) } { notices.Notices.news() }
+    if goes is .Late { return if news.is_empty() { "" } else { "$news" } }
+    if news == [notices.News.Shown("left")] { "" } else { "the app heard $news" }
+}
+/// The last panel that is open; they count from 1.
+fn newest() -> u64 needs { file_panel.FilePanels } { for n in 1u64..MANY { if file_panel.FilePanels.answer(n) != .Over { return n } }; 0 }
+const MANY: u64 = 1000
+fn halted(r: guest_host.Runner, job: field_common.Job, front: guest_host.Front, stop: std.sync.Atomic<bool>, open: std.sync.Atomic<i64>, board: events.Board) -> Result<field_common.Report, guest_host.End>
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, file_panel.Files, guest_host.Waking, std.tasks.Tasks } {
+    scope {
+        let token = std.tasks.scope_token()
+        let watch = fork { while !stop.load(.Acquire) && !token.is_cancelled() { nap(1) }; if stop.load(.Acquire) { token.cancel() } }
+        let got = fronted(r, job, front, open, board)
+        stop.store(true, .Release)
+        watch.join_ok()
+        got
+    }
+}
+
+/// Whoever comes next gets a panel, though the one before has only just gone.
+fn after_another(first: guest_host.Runner, front: guest_host.Front, desk: Desk, open: std.sync.Atomic<i64>, board: events.Board) -> str
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, file_panel.Files, guest_host.Waking, There, std.tasks.Tasks } {
+    let over = std.sync.Atomic.new(false)
+    scope {
+        let one = fork {
+            let why = ""
+            for i in 0..300 {
+                let got = fronted(first, .Holds { note: "", then: if i % 2 == 0 { .Ends } else { .Crashes } }, front, open, board)
+                if !(got is .Ok(r) && r.why.is_empty() || got is .Err(.Crashed { .. }) && i % 2 == 1) { why = "$i: $got" }
+            }
+            over.store(true, .Release)
+            why
+        }
+        while !over.load(.Acquire) {
+            let _ = desk.turn(front)
+            // A slow turn now and then: then one leaves and the next one asks in the same.
+            nap(1)
+        }
+        let _ = desk.turn(front)
+        let why = one.join_ok()
+        if !why.is_empty() { why } else if newest() != 0 { "a panel is still open" } else { "" }
+    }
+}
+
+/// A guest cannot touch the panel of another one that is still there.
+fn apart(first: guest_host.Runner, front: guest_host.Front, desk: Desk, open: std.sync.Atomic<i64>, board: events.Board) -> str
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, file_panel.Files, guest_host.Waking, There, std.tasks.Tasks } {
+    let other = first.again() catch { e => return "$e" }
+    let stop = std.sync.Atomic.new(false)
+    let over = std.sync.Atomic.new(false)
+    scope {
+        let one = fork { let got = halted(first, .Holds { note: "", then: .Waits }, front, stop, open, board); over.store(true, .Release); got }
+        while newest() == 0 { let _ = desk.turn(front); nap(1) }
+        let panel = newest()
+        let got = served(.Some(other), .Meddles { panel }, front, desk, open, board)
+        let still = file_panel.FilePanels.answer(panel)
+        stop.store(true, .Release)
+        wait_over(over, front, desk)
+        let _ = one.join_ok()
+        if got != .Ok(field_common.Report { count: 3, sum: 0, why: "" }) { "$got" } else if still != .Waiting { "the panel was $still" } else if newest() != 0 { "the panel is still open" } else { "" }
+    }
+}
+
+/// Another app has copied the largest picture that is handed on, or one byte more.
+fn pasted(file: Vec<u8>, size: u64, wanted: u64, front: guest_host.Front, desk: Desk, open: std.sync.Atomic<i64>, board: events.Board) -> str
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, file_panel.Files, guest_host.Waking, There, std.tasks.Tasks } {
+    let picture: Vec<u8> = Vec.filled(size, 1u8)
+    let _ = clipboard.Clipboard.write(clipboard.Clip { text: .Some("text"), picture: .Some(picture) }, false)
+    let r = guest_host.Runner.open(file.clone(), has().view_of(), guest_host.Limits { pages: 1024 }) catch { e => return "$e" }
+    let got = served(.Some(r), .Pastes, front, desk, open, board)
+    if got is .Ok(x) && x.why == "[Kind.Text, Kind.Picture]: text 4, picture $wanted, files 0" { "" } else { "$got" }
+}
+
+fn read_all(file: Vec<u8>, front: guest_host.Front, desk: Desk, open: std.sync.Atomic<i64>, board: events.Board) -> str
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, file_panel.Files, guest_host.Waking, There, std.tasks.Tasks } {
+    let r = guest_host.Runner.open(file.clone(), has().view_of(), guest_host.Limits { pages: 1024 }) catch { e => return "$e" }
+    for (size, wanted) in [(MOST, "large.bin, $MOST bytes"), (MOST + 1, "can't read large.bin: it has more than $MOST bytes")] {
+        if (try std.sys.Fs.write("/large.bin", Vec.filled(size, 1u8))) is .Err(e) { return "$e" }
+        let other = r.again() catch { e => return "$e" }
+        let got = provide { file_panel.FilePanels.Scripted([.Chooses(["/large.bin"])]) } { served(.Some(other), .Asks, front, desk, open, board) }
+        if !(got is .Ok(x) && x.why == wanted) { return "$got" }
+    }
+    ""
+}
+
+fn systems(file: Vec<u8>, first: guest_host.Runner, plain: guest_host.Runner, open: std.sync.Atomic<i64>, board: events.Board, tell: |Line| -> ()) needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    provide { Awake, Sheet(std.perf.thread_id()), std.sys.MemFs } {
+        let t = std.perf.now_ns()
+        tell(line("clipboard, panels, files and messages: the same as natively, in both loops", t, same(first, plain, open, board)))
+        // The user never decides.
+        let does: Vec<file_panel.Does> = [file_panel.Does.Thinks for _ in 0..MANY]
+        provide { clipboard.Clipboard.Memory, file_panel.FilePanels.Scripted(does), file_panel.Files.ByPath, notices.Notices.Memory } {
+            let (front, desk) = (guest_host.Front.new(), Desk.new())
+            t = std.perf.now_ns()
+            tell(line("eight guests and two native jobs post messages", t, many(first, front, desk, open, board)))
+            for (goes, how) in [(Goes.Ends, "ends"), (.Crashes, "crashes"), (.Stopped, "is stopped while it works"), (.Waiting, "is stopped while it waits"), (.Late, "is out of time while it opens")] {
+                t = std.perf.now_ns()
+                tell(line("a panel is closed when its guest $how", t, holding(file, first, goes, front, desk, open, board)))
+            }
+            t = std.perf.now_ns()
+            tell(line("three hundred guests, one right after the other, leave a panel open", t, after_another(first, front, desk, open, board)))
+            t = std.perf.now_ns()
+            tell(line("a guest and the panel of another one", t, apart(first, front, desk, open, board)))
+            t = std.perf.now_ns()
+            let full = pasted(file, MOST - 4, MOST - 4, front, desk, open, board)
+            tell(line("the largest picture on the clipboard, and one byte more", t, if full.is_empty() { pasted(file, MOST - 3, 0, front, desk, open, board) } else { full }))
+            t = std.perf.now_ns()
+            tell(line("the largest file, and one byte more", t, read_all(file, front, desk, open, board)))
+            front.release()
+            desk.release()
+        }
+    }
+}

@@ -1,0 +1,1100 @@
+/// Distributed trace waterfall model, `ui_host.Drawing` renderer, and interactive view.
+/// Ported from `opraying/o11y/O11y/waterfall.mbt` + `waterfall_view.mbt` + `O11yUi/shell.mbt`.
+/// Includes O(N) tree construction, run-length compressed overview strip (brush, drag window,
+/// click-to-center, swipe, zoom), virtualized vertical scrolling via `u.scroll`,
+/// 2-layer canvas caching, critical path, and inline labels.
+namespace ui_o11y
+
+@derive(Eq)
+pub struct SpanEvent {
+    pub offset_ms: f64,
+    pub name: str,
+    pub is_error: bool = false,
+}
+
+@derive(Eq)
+pub struct Span {
+    pub span_id: str,
+    pub trace_id: str,
+    pub parent_id: Option<str> = .None,
+    pub name: str,
+    pub service: str,
+    pub start_ms: f64,
+    pub duration_ms: f64,
+    pub is_error: bool = false,
+    pub events: Vec<SpanEvent> = [],
+}
+
+@derive(Eq)
+pub struct WaterfallRow {
+    pub span_id: str,
+    pub trace_id: str,
+    pub has_children: bool,
+    pub ancestor_lines: Vec<bool>,
+    pub name: str,
+    pub service: str,
+    pub depth: u64,
+    pub start_ms: f64,
+    pub duration_ms: f64,
+    pub self_ms: f64,
+    pub is_error: bool,
+    pub on_critical_path: bool,
+    pub events: Vec<SpanEvent>,
+}
+
+pub struct TraceModel {
+    pub rows: Vec<WaterfallRow>,
+    pub start_ms: f64,
+    pub end_ms: f64,
+}
+
+fn find_span_idx(spans: [Span], id: str) -> Option<u64> {
+    for i in 0..spans.len() {
+        if spans[i].span_id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// From the longest root, greedily follow the longest-duration child (matches `mbt-o11y`).
+fn mark_critical(
+    idx: u64,
+    spans: [Span],
+    children: [Vec<u64>],
+    mut critical: Vec<bool>,
+) {
+    critical[idx] = true
+    let best: Option<u64> = .None
+    let best_dur = -1.0f64
+    for ch in children[idx] {
+        let d = spans[ch].duration_ms.max(0.0)
+        if d > best_dur { best_dur = d; best = .Some(ch) }
+    }
+    if best is .Some(b) {
+        mark_critical(b, spans, children, mut critical)
+    }
+}
+
+fn is_collapsed(collapsed: [str], id: str) -> bool {
+    for c in collapsed { if c == id { return true } }
+    false
+}
+
+fn waterfall_dfs(
+    idx: u64,
+    depth: u64,
+    mut lines_stack: Vec<bool>,
+    spans: [Span],
+    children: [Vec<u64>],
+    critical: [bool],
+    collapsed: [str],
+    mut rows: Vec<WaterfallRow>,
+) {
+    let sp = spans[idx]
+    let child_sum = 0.0
+    for ch in children[idx] { child_sum += spans[ch].duration_ms.max(0.0) }
+    let dur = sp.duration_ms.max(0.0)
+    rows.push(WaterfallRow {
+        span_id: sp.span_id.clone(),
+        trace_id: sp.trace_id.clone(),
+        has_children: !children[idx].is_empty(),
+        ancestor_lines: lines_stack.clone(),
+        name: sp.name.clone(),
+        service: sp.service.clone(),
+        depth,
+        start_ms: sp.start_ms,
+        duration_ms: dur,
+        self_ms: (dur - child_sum).max(0.0),
+        is_error: sp.is_error,
+        on_critical_path: critical[idx],
+        events: sp.events.clone(),
+    })
+    if is_collapsed(collapsed, sp.span_id) { return }
+    let chs = children[idx]
+    for i in 0..chs.len() {
+        lines_stack.push(i + 1 < chs.len())
+        waterfall_dfs(chs[i], depth + 1, mut lines_stack, spans, children, critical, collapsed, mut rows)
+        let _ = lines_stack.pop() ?? false
+    }
+}
+
+fn sort_child_indices(mut idxs: Vec<u64>, spans: [Span]) {
+    let i: u64 = 1
+    while i < idxs.len() {
+        let j = i
+        while j > 0 && spans[idxs[j - 1]].start_ms > spans[idxs[j]].start_ms {
+            let tmp = idxs[j - 1]
+            idxs[j - 1] = idxs[j]
+            idxs[j] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fn TraceModel.from_spans(spans: [Span], collapsed: [str]) -> TraceModel {
+    let n = spans.len()
+    if n == 0 {
+        return TraceModel { rows: [], start_ms: 0.0, end_ms: 0.0 }
+    }
+    let id_map: std.Map<str, u64> = std.Map.new()
+    for i in 0..n {
+        let _ = id_map.insert(spans[i].span_id.clone(), i)
+    }
+    let children: Vec<Vec<u64>> = [[] for _i in 0..n]
+    let roots: Vec<u64> = []
+    let s0 = spans[0].start_ms
+    let s1 = spans[0].start_ms + spans[0].duration_ms.max(0.0)
+    for i in 0..n {
+        let sp = spans[i]
+        if sp.start_ms < s0 { s0 = sp.start_ms }
+        let e = sp.start_ms + sp.duration_ms.max(0.0)
+        if e > s1 { s1 = e }
+        let attached = false
+        if sp.parent_id is .Some(pid) {
+            if !pid.is_empty() && std.Map.lookup(id_map, pid) is .Some(pidx) && pidx != i {
+                children[pidx].push(i)
+                attached = true
+            }
+        }
+        if !attached { roots.push(i) }
+    }
+    for i in 0..n { sort_child_indices(mut children[i], spans) }
+    sort_child_indices(mut roots, spans)
+
+    let critical: Vec<bool> = [false for _i in 0..n]
+    if !roots.is_empty() {
+        let best = roots[0]
+        let best_dur = spans[best].duration_ms.max(0.0)
+        for r in roots {
+            let d = spans[r].duration_ms.max(0.0)
+            if d > best_dur { best_dur = d; best = r }
+        }
+        mark_critical(best, spans, children, mut critical)
+    }
+
+    let rows: Vec<WaterfallRow> = []
+    let stack: Vec<bool> = []
+    for r in roots {
+        waterfall_dfs(r, 0, mut stack, spans, children, critical, collapsed, mut rows)
+    }
+    TraceModel { rows, start_ms: s0, end_ms: if s1 <= s0 { s0 + 1.0 } else { s1 } }
+}
+
+pub fn TraceModel.row_count(m: TraceModel) -> u64 { m.rows.len() }
+
+pub fn TraceModel.row(m: TraceModel, idx: u64) -> Option<WaterfallRow> {
+    if idx < m.rows.len() { .Some(m.rows[idx].clone()) } else { .None }
+}
+
+pub fn TraceModel.find_row(m: TraceModel, span_id: str) -> Option<WaterfallRow> {
+    for r in m.rows {
+        if r.span_id == span_id { return .Some(r.clone()) }
+    }
+    .None
+}
+
+/// Find the deepest error span `(row_index, span_id)`, matching `opraying/o11y-playground`.
+pub fn TraceModel.deepest_error_row(m: TraceModel) -> Option<(u64, str)> {
+    let best_idx: Option<u64> = .None
+    let best_depth: i64 = -1i64
+    let best_id = ""
+    for i in 0..m.rows.len() {
+        let r = m.rows[i]
+        if r.is_error && r.depth.to_i64() > best_depth {
+            best_idx = .Some(i)
+            best_depth = r.depth.to_i64()
+            best_id = r.span_id.clone()
+        }
+    }
+    match best_idx { .Some(i) => .Some((i, best_id)), .None => .None }
+}
+
+pub fn TraceModel.extent(m: TraceModel) -> (f64, f64) { (m.start_ms, m.end_ms) }
+
+@derive(Eq)
+pub struct TraceSummary {
+    pub trace_id: str,
+    pub root_name: str,
+    pub root_service: str,
+    pub services: Vec<str>,
+    pub span_count: u64,
+    pub duration_ms: f64,
+    pub start_ms: f64,
+    pub is_error: bool,
+}
+
+fn contains_str(list: [str], s: str) -> bool {
+    for item in list { if item == s { return true } }
+    false
+}
+
+/// Group spans by `trace_id` and produce one summary per trace.
+pub fn summarize_traces(spans: [Span]) -> Vec<TraceSummary> {
+    let order: Vec<str> = []
+    for sp in spans {
+        if !contains_str(order, sp.trace_id) { order.push(sp.trace_id.clone()) }
+    }
+    let out: Vec<TraceSummary> = []
+    for tid in order {
+        let group: Vec<Span> = []
+        for sp in spans {
+            if sp.trace_id == tid { group.push(sp.clone()) }
+        }
+        if group.is_empty() { continue }
+        let services: Vec<str> = []
+        let is_error = false
+        let s0 = group[0].start_ms
+        let s1 = group[0].start_ms + group[0].duration_ms.max(0.0)
+        for sp in group {
+            if !contains_str(services, sp.service) { services.push(sp.service.clone()) }
+            if sp.is_error { is_error = true }
+            if sp.start_ms < s0 { s0 = sp.start_ms }
+            let e = sp.start_ms + sp.duration_ms.max(0.0)
+            if e > s1 { s1 = e }
+        }
+        let root_idx: u64 = 0
+        for i in 0..group.len() {
+            let has_parent = match group[i].parent_id {
+                .Some(pid) => !pid.is_empty() && find_span_idx(group, pid) is .Some(_)
+                .None => false
+            }
+            if !has_parent { root_idx = i; break }
+        }
+        out.push(TraceSummary {
+            trace_id: tid.clone(),
+            root_name: group[root_idx].name.clone(),
+            root_service: group[root_idx].service.clone(),
+            services,
+            span_count: group.len(),
+            duration_ms: (s1 - s0).max(0.0),
+            start_ms: s0,
+            is_error,
+        })
+    }
+    out
+}
+
+/// The color of a service. `clear` are the colors out of `calm`: red is for what has failed.
+fn service_color(service: str, clear: ui_charts.Colors) -> u32 { clear.nth(hash_str(service).to_u64()) }
+
+/// Static span lanes for the overview minimap. Uses pixel-column run-length compression
+/// (errors win) when a trace has more rows than pixel lanes.
+pub fn draw_waterfall_overview_lanes(
+    mut c: ui_host.Drawing,
+    model: TraceModel,
+    plot: ui_charts.Plot,
+    colors: ui_charts.Colors,
+) {
+    let (t0, t1) = model.extent()
+    let span = (t1 - t0).max(0.001)
+    round_box(mut c, plot.x, plot.y, plot.width, plot.height, 4.0, ui_charts.faded(colors.text, 0.04))
+    let n = model.rows.len()
+    if n == 0 { return }
+    let clear = calm(colors)
+    let inner_h = (plot.height - 6.0).max(4.0)
+    let max_lanes = std.num.max(std.f64.floor(inner_h / 0.75).to_u64(), 1)
+
+    if n <= max_lanes {
+        let row_h = inner_h / n.to_f64()
+        for i in 0..n {
+            let r = model.rows[i]
+            let x0 = plot.x + std.num.clamp((r.start_ms - t0) / span, 0.0, 1.0) * plot.width
+            let x1 = plot.x + std.num.clamp((r.start_ms + r.duration_ms - t0) / span, 0.0, 1.0) * plot.width
+            let y = plot.y + 3.0 + i.to_f64() * row_h
+            let col = if r.is_error { colors.down } else { service_color(r.service, clear) }
+            c.fill(.Rect { x: x0, y, width: (x1 - x0).max(2.0), height: row_h.min(3.5).max(1.2) }, .Color(col))
+        }
+        return
+    }
+
+    // Dense trace: paint lane x col coverage buffer (errors win), then emit RLE rects.
+    let lanes = std.num.max(std.f64.floor(inner_h).to_u64(), 1)
+    let cols = std.num.max(std.f64.ceil(plot.width).to_u64(), 1)
+    let total_cells = lanes * cols
+    let cover: Vec<i32> = Vec.with_capacity(total_cells)
+    for _k in 0..total_cells { cover.push(-1) }
+    let pal_n = colors.series.len().to_i32()
+    let svc_map: std.Map<str, i32> = std.Map.new()
+    for i in 0..n {
+        let r = model.rows[i]
+        let lane = std.num.min(i * lanes / n, lanes - 1)
+        let code = if r.is_error {
+            pal_n
+        } else if std.Map.lookup(svc_map, r.service) is .Some(cc) {
+            cc
+        } else {
+            let cc = (hash_str(r.service) % colors.series.len().to_u32()).to_i32()
+            let _ = svc_map.insert(r.service.clone(), cc)
+            cc
+        }
+        let a = std.num.clamp(std.f64.floor((r.start_ms - t0) / span * cols.to_f64()).to_i64(), 0, cols.to_i64() - 1).to_u64()
+        let b_raw = std.f64.ceil((r.start_ms + r.duration_ms - t0) / span * cols.to_f64()).to_i64()
+        let b = std.num.min(std.num.max(b_raw, a.to_i64() + 1).to_u64(), cols)
+        let row_off = lane * cols
+        for px in a..b {
+            let k = row_off + px
+            if cover[k] < pal_n { cover[k] = code }
+        }
+    }
+    let lane_h = inner_h / lanes.to_f64()
+    for lane in 0..lanes {
+        let y = plot.y + 3.0 + lane.to_f64() * lane_h
+        let row_off = lane * cols
+        let px: u64 = 0
+        while px < cols {
+            let code = cover[row_off + px]
+            let end = px + 1
+            while end < cols && cover[row_off + end] == code { end += 1 }
+            if code >= 0 {
+                let col = if code >= pal_n { colors.down } else { clear.nth(code.to_u64()) }
+                c.fill(.Rect { x: plot.x + px.to_f64(), y, width: (end - px).to_f64(), height: lane_h.max(1.0) }, .Color(ui_charts.faded(col, 0.9)))
+            }
+            px = end
+        }
+    }
+}
+
+/// Active window + brush overlay for the overview minimap.
+pub fn draw_waterfall_overview_window(
+    mut c: ui_host.Drawing,
+    model: TraceModel,
+    plot: ui_charts.Plot,
+    window: (f64, f64),
+    brush: Option<(f64, f64)>,
+    colors: ui_charts.Colors,
+) {
+    let (t0, t1) = model.extent()
+    let span = (t1 - t0).max(0.001)
+    let wx0 = plot.x + std.num.clamp((window.0 - t0) / span, 0.0, 1.0) * plot.width
+    let wx1 = plot.x + std.num.clamp((window.1 - t0) / span, 0.0, 1.0) * plot.width
+    if wx0 > plot.x + 0.5 {
+        c.fill(.Rect { x: plot.x, y: plot.y, width: wx0 - plot.x, height: plot.height }, .Color(ui_charts.faded(colors.ground, 0.55)))
+    }
+    if wx1 < plot.x + plot.width - 0.5 {
+        c.fill(.Rect { x: wx1, y: plot.y, width: plot.x + plot.width - wx1, height: plot.height }, .Color(ui_charts.faded(colors.ground, 0.55)))
+    }
+    let zoomed = wx0 > plot.x + 1.0 || wx1 < plot.x + plot.width - 1.0
+    if zoomed {
+        c.fill(.Rect { x: wx0, y: plot.y, width: (wx1 - wx0).max(4.0), height: plot.height }, .Color(ui_charts.faded(colors.selection, 0.14)))
+        c.stroke(.Round { x: wx0, y: plot.y, width: (wx1 - wx0).max(4.0), height: plot.height, radius: 4.0 }, ui_host.Pen { width: 1.5, paint: .Color(colors.selection) })
+    } else {
+        c.stroke(.Round { x: plot.x + 0.5, y: plot.y + 0.5, width: plot.width - 1.0, height: plot.height - 1.0, radius: 4.0 }, thin(colors.border))
+    }
+    if brush is .Some((a, b)) {
+        let bx0 = plot.x + a * plot.width
+        let bx1 = plot.x + b * plot.width
+        c.fill(.Rect { x: bx0, y: plot.y, width: (bx1 - bx0).max(2.0), height: plot.height }, .Color(ui_charts.faded(colors.selection, 0.28)))
+        c.stroke(.Rect { x: bx0, y: plot.y, width: (bx1 - bx0).max(2.0), height: plot.height }, ui_host.Pen { width: 1.0, paint: .Color(colors.selection) })
+    }
+}
+
+/// Combined overview renderer (kept for tests).
+pub fn draw_waterfall_overview(
+    mut c: ui_host.Drawing,
+    model: TraceModel,
+    plot: ui_charts.Plot,
+    window: (f64, f64),
+    brush: Option<(f64, f64)>,
+    colors: ui_charts.Colors,
+) {
+    draw_waterfall_overview_lanes(mut c, model, plot, colors)
+    draw_waterfall_overview_window(mut c, model, plot, window, brush, colors)
+}
+
+/// Draw fixed top time-axis header for the waterfall.
+pub fn draw_waterfall_header(
+    mut c: ui_host.Drawing,
+    model: TraceModel,
+    width: f64,
+    axis_h: f64,
+    window: (f64, f64),
+    colors: ui_charts.Colors,
+    label_w: f64,
+    right_gutter: f64,
+) {
+    let bars_x = label_w
+    let bars_w = (width - label_w - right_gutter).max(24.0)
+    let (v0, v1) = window
+    let vspan = (v1 - v0).max(0.001)
+    let t0 = model.start_ms
+    c.line(0.0, axis_h - 0.5, width, axis_h - 0.5, thin(colors.border))
+    says(mut c, "SPAN", 10.0, axis_h - 6.0, 9.5, .Start, colors.muted)
+    let ticks_n: u64 = 4
+    for i in 0..ticks_n + 1 {
+        let f = i.to_f64() / ticks_n.to_f64()
+        let x = bars_x + f * bars_w
+        let rel = (v0 - t0) + f * vspan
+        let anchor: ui_host.Anchor = if i == 0 { .Start } else if i == ticks_n { .End } else { .Middle }
+        says(mut c, format_ms(rel), x, axis_h - 6.0, 10.0, anchor, colors.muted)
+    }
+}
+
+/// Draw visible waterfall rows (without hover highlight or brush).
+pub fn draw_waterfall_rows(
+    mut c: ui_host.Drawing,
+    model: TraceModel,
+    plot: ui_charts.Plot,
+    window: (f64, f64),
+    colors: ui_charts.Colors,
+    label_w: f64,
+    row_h: f64,
+    axis_h: f64,
+    right_gutter: f64,
+    selected_id: str,
+    collapsed: [str],
+    first_row: u64 = 0,
+    max_rows: u64 = 0,
+) {
+    let bars_x = plot.x + label_w
+    let bars_w = (plot.width - label_w - right_gutter).max(24.0)
+    let (v0, v1) = window
+    let vspan = (v1 - v0).max(0.001)
+
+    let ticks_n: u64 = 4
+    for i in 0..ticks_n + 1 {
+        let f = i.to_f64() / ticks_n.to_f64()
+        let x = (bars_x + f * bars_w).round() + 0.5
+        c.stroke(
+            .Path([.Move(x, plot.y + axis_h), .Line(x, plot.y + plot.height)]),
+            ui_host.Pen { paint: .Color(ui_charts.faded(colors.text, 0.06)), dash: [2.0, 4.0] },
+        )
+    }
+
+    let clear = calm(colors)
+    let total_rows = model.rows.len()
+    let end_row = if max_rows > 0 { std.num.min(first_row + max_rows, total_rows) } else { total_rows }
+
+    for i in first_row..end_row {
+        let r = model.rows[i]
+        let vis_idx = i - first_row
+        let y = plot.y + axis_h + vis_idx.to_f64() * row_h
+        if y > plot.y + plot.height { break }
+
+        if r.span_id == selected_id && !selected_id.is_empty() {
+            c.fill(.Rect { x: plot.x, y, width: plot.width, height: row_h }, .Color(ui_charts.faded(colors.selection, 0.14)))
+        } else if i % 2 == 1 {
+            c.fill(.Rect { x: plot.x, y, width: plot.width, height: row_h }, .Color(ui_charts.faded(colors.text, 0.02)))
+        }
+
+        let indent = 12.0
+        for d in 0..r.ancestor_lines.len() {
+            if r.ancestor_lines[d] {
+                let gx = (plot.x + 8.0 + d.to_f64() * indent).round() + 0.5
+                c.line(gx, y, gx, y + row_h, thin(ui_charts.faded(colors.text, 0.15)))
+            }
+        }
+        let lx = plot.x + 8.0 + r.depth.to_f64() * indent
+        if r.has_children {
+            let chev = if is_collapsed(collapsed, r.span_id) { "▸" } else { "▾" }
+            says(mut c, chev, lx - 3.0, y + row_h / 2.0 + 3.5, 10.0, .Start, colors.muted)
+        }
+        let name_x = lx + (if r.has_children { 9.0 } else { 3.0 })
+        let max_ch = std.num.max(std.f64.floor((label_w - (name_x - plot.x) - 6.0) / 6.0).to_u64(), 4)
+        says(mut c, cut(r.name, max_ch), name_x, y + row_h / 2.0 + 3.5, 11.0, .Start, colors.text)
+
+        let bx0 = bars_x + ((r.start_ms - v0) / vspan) * bars_w
+        let bx1 = bars_x + ((r.start_ms + r.duration_ms - v0) / vspan) * bars_w
+        let cx0 = bx0.max(bars_x)
+        let cx1 = bx1.min(bars_x + bars_w)
+        if cx1 > cx0 || (bx0 >= bars_x && bx0 <= bars_x + bars_w) {
+            let bw = (cx1 - cx0).max(3.0)
+            let bar_col = if r.is_error { colors.down } else { service_color(r.service, clear) }
+            let by = y + 4.0
+            let bh = (row_h - 8.0).max(6.0)
+            round_box(mut c, cx0, by, bw, bh, 3.0, bar_col)
+            if r.on_critical_path {
+                c.stroke(
+                    .Round { x: cx0, y: by, width: bw, height: bh, radius: 3.0 },
+                    ui_host.Pen { width: 1.5, paint: .Color(colors.text) },
+                )
+            }
+            // Only draw inline label when the full label (or service name) fits cleanly
+            let full_lbl = "${r.service} · ${format_ms(r.duration_ms)}"
+            if ui_charts.wide(full_lbl, 9.5) + 12.0 <= bw {
+                says(mut c, full_lbl, cx0 + 5.0, by + bh - 3.5, 9.5, .Start, ink_over(bar_col, colors))
+            } else if ui_charts.wide(r.service, 9.5) + 10.0 <= bw {
+                says(mut c, r.service, cx0 + 5.0, by + bh - 3.5, 9.5, .Start, ink_over(bar_col, colors))
+            }
+            for ev in r.events {
+                let ex = bars_x + ((r.start_ms + ev.offset_ms - v0) / vspan) * bars_w
+                if ex >= bars_x && ex <= bars_x + bars_w {
+                    // What failed is a full dot in a rim, the rest a hollow one: a red bar is under both.
+                    c.fill(.Circle { x: ex, y: by + bh / 2.0, radius: 2.8 }, .Color(if ev.is_error { colors.down } else { colors.ground }))
+                    c.stroke(.Circle { x: ex, y: by + bh / 2.0, radius: 2.8 }, ui_host.Pen { width: 1.2, paint: .Color(if ev.is_error { colors.ground } else { colors.text }) })
+                }
+            }
+        }
+
+        says(mut c, format_ms(r.duration_ms), plot.x + plot.width - 8.0, y + row_h / 2.0 + 3.5, 10.5, .End, if r.is_error { colors.down } else { colors.muted })
+    }
+}
+
+/// Interactive overlay layer for waterfall rows (hover tint + horizontal brush range).
+pub fn draw_waterfall_overlay(
+    mut c: ui_host.Drawing,
+    plot: ui_charts.Plot,
+    colors: ui_charts.Colors,
+    label_w: f64,
+    row_h: f64,
+    axis_h: f64,
+    right_gutter: f64,
+    hover_row: Option<u64>,
+    first_row: u64,
+    brush: Option<(f64, f64)>,
+) {
+    if hover_row is .Some(i) && i >= first_row {
+        let y = plot.y + axis_h + (i - first_row).to_f64() * row_h
+        if y >= plot.y + axis_h && y < plot.y + plot.height {
+            c.fill(.Rect { x: plot.x, y, width: plot.width, height: row_h }, .Color(ui_charts.faded(colors.text, 0.06)))
+        }
+    }
+    if brush is .Some((a, b)) {
+        let bars_x = plot.x + label_w
+        let bars_w = (plot.width - label_w - right_gutter).max(24.0)
+        let bx0 = bars_x + a * bars_w
+        let bx1 = bars_x + b * bars_w
+        c.fill(.Rect { x: bx0, y: plot.y + axis_h, width: (bx1 - bx0).max(2.0), height: plot.height - axis_h }, .Color(ui_charts.faded(colors.selection, 0.14)))
+        c.line(bx0, plot.y + axis_h, bx0, plot.y + plot.height, thin(colors.selection))
+        c.line(bx1, plot.y + axis_h, bx1, plot.y + plot.height, thin(colors.selection))
+    }
+}
+
+/// Combined waterfall renderer (kept for tests).
+pub fn draw_waterfall(
+    mut c: ui_host.Drawing,
+    model: TraceModel,
+    plot: ui_charts.Plot,
+    window: (f64, f64),
+    colors: ui_charts.Colors,
+    label_w: f64,
+    row_h: f64,
+    axis_h: f64,
+    right_gutter: f64,
+    hover_row: Option<u64>,
+    selected_id: str,
+    collapsed: [str],
+    first_row: u64 = 0,
+    max_rows: u64 = 0,
+    brush: Option<(f64, f64)> = .None,
+) {
+    draw_waterfall_header(mut c, model, plot.width, axis_h, window, colors, label_w, right_gutter)
+    draw_waterfall_rows(mut c, model, plot, window, colors, label_w, row_h, axis_h, right_gutter, selected_id, collapsed, first_row, max_rows)
+    draw_waterfall_overlay(mut c, plot, colors, label_w, row_h, axis_h, right_gutter, hover_row, first_row, brush)
+}
+
+/// Result returned by one frame of `trace_waterfall_model_chart`.
+pub struct WaterfallResult {
+    pub selected_span: Option<str> = .None,
+    pub toggle_span: Option<str> = .None,
+}
+
+@derive(bind.Pack)
+struct WaterfallState {
+    hover: Option<u64> = .None,
+    ptr: Option<(f64, f64)> = .None,
+    view: Viewport1D = Viewport1D {},
+    brush: Option<(f64, f64)> = .None,
+    ov_brush: Option<(f64, f64)> = .None,
+    ov_mode: i32 = 0, // 0 = idle, 1 = brush, 2 = drag window
+    ov_start_lo: f64 = 0.0,
+    drag_from: f64 = 0.0,
+    swipe_from: f64 = 0.0,
+    drag_pan: bool = false,
+    first_row: u64 = 0,
+    rolls: bool = false,
+    /// Whether it is the keys that read a row, and what they have led to, on the rows and on the strip over them.
+    keyed: bool = false,
+    said: str = "",
+    strip_said: str = "",
+}
+
+/// The row that is read. There may be fewer than before, when some were folded.
+fn WaterfallState.read(st: WaterfallState, total: u64) -> Option<u64> {
+    match st.hover { .Some(i) if i < total => .Some(i), _ => .None }
+}
+
+/// The keys for the part of the time in sight. False for one that has nothing to do here.
+fn WaterfallState.window_key(mut st: WaterfallState, key: str) -> bool {
+    match key {
+        "+" | "=" => { st.view.keep(); st.view.zoom_at(0.5, 1.5); true }
+        "-" => { st.view.keep(); st.view.zoom_at(0.5, 1.0 / 1.5); true }
+        "Backspace" => st.view.undo()
+        "0" | "Escape" => if st.view.is_full() { false } else { st.view.reset(); true }
+        _ => false
+    }
+}
+
+/// What a screen reader says of the part of the time in sight.
+fn WaterfallState.window_reading(st: WaterfallState, t0: f64, t1: f64) -> str {
+    if st.view.is_full() { return "All ${format_ms(t1 - t0)}" }
+    let (from, to) = st.view.project(t0, t1)
+    "${format_ms(from - t0)} to ${format_ms(to - t0)} of ${format_ms(t1 - t0)}"
+}
+
+/// What a screen reader says of a row.
+fn row_reading(r: WaterfallRow, folded: bool) -> str {
+    let fold = if !r.has_children { "" } else if folded { ", folded" } else { ", unfolded" }
+    "${r.name}, ${r.service}, ${format_ms(r.duration_ms)}${if r.is_error { ", failed" } else { "" }}, level ${r.depth + 1}$fold"
+}
+
+@derive(Copy)
+struct WfGeom {
+    w: f64,
+    label_w: f64,
+    row_h: f64,
+    right_gutter: f64,
+    bars_w: f64,
+    total_rows: u64,
+    vis_rows: u64,
+    scrollable: bool,
+    max_first: u64,
+    cur_first: u64,
+    draw_rows: u64,
+    body_h: f64,
+    t0: f64,
+    win_0: f64,
+    win_1: f64,
+}
+
+fn waterfall_row_body(
+    mut u: ui.Ui,
+    mut st: WaterfallState,
+    mut result: WaterfallResult,
+    name: str,
+    trace_id: str,
+    model: TraceModel,
+    selected_id: str,
+    collapsed: [str],
+    colors: ui_charts.Colors,
+    gm: WfGeom,
+) {
+    let body_plot = ui_charts.Plot { width: gm.w, height: gm.body_h }
+    let win = (gm.win_0, gm.win_1)
+    let _ = u.pressable("relative shrink-0 w-[${gm.w}px] h-[${gm.body_h}px] cursor-pointer focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring") { mut u =>
+        if u.focus_within() == .Some(false) && st.keyed { st.keyed = false; st.hover = .None; st.said = "" }
+        if u.pointed() is .Some(p) {
+            if st.keyed { st.keyed = false; st.said = "" }
+            let next_hover: Option<u64> = match p {
+                .Some((_, y)) => {
+                    let i = gm.cur_first + std.f64.floor(y / gm.row_h).to_u64()
+                    if i < gm.total_rows { .Some(i) } else { .None }
+                }
+                .None => .None
+            }
+            if next_hover is .Some(_) || st.hover is .Some(_) {
+                st.ptr = match p {
+                    .Some((x, y)) => .Some((x.round(), y.round()))
+                    .None => .None
+                }
+            }
+            st.hover = next_hover
+        }
+        let held = u.held()
+        if u.drag(ui_host.Grip { axis: .Horizontal }) is .Some(d) {
+            let g = d.gesture
+            if d.phase == .Start {
+                st.drag_pan = held.shift || !st.view.is_full()
+                st.drag_from = 0.0
+                if st.drag_pan { st.view.keep() }
+            }
+            if st.drag_pan {
+                st.view.pan_by((st.drag_from - g.dx) / gm.bars_w)
+                st.drag_from = g.dx
+                if d.phase == .End || d.phase == .Cancel { st.drag_pan = false }
+            } else {
+                let a = std.num.clamp((g.x0 - gm.label_w) / gm.bars_w, 0.0, 1.0)
+                let b = std.num.clamp((g.x0 + g.dx - gm.label_w) / gm.bars_w, 0.0, 1.0)
+                st.brush = if d.phase == .Start || d.phase == .Move { .Some((a.min(b), a.max(b))) } else { .None }
+                if d.phase == .End && (b - a).abs() * gm.bars_w >= 6.0 {
+                    let span = st.view.span()
+                    let lo = st.view.lo + a.min(b) * span
+                    let hi = st.view.lo + a.max(b) * span
+                    st.view.keep()
+                    st.view.set_clamped(lo, hi)
+                }
+            }
+        }
+        if u.swipe(.Rolling) is .Some(s) {
+            if s.phase == .Start { st.swipe_from = 0.0; st.view.keep() }
+            st.view.pan_by((st.swipe_from - s.gesture.dx) / gm.bars_w)
+            st.swipe_from = s.gesture.dx
+        }
+        if u.zoom() is .Some(z) {
+            if z.phase == .Start { st.rolls = false; st.view.keep() } else if z.source == .Wheel && !st.rolls { st.rolls = true; st.view.keep() }
+            if z.phase == .Move {
+                st.view.zoom_at(std.num.clamp((z.x - gm.label_w) / gm.bars_w, 0.0, 1.0), z.scale)
+            }
+        }
+        if u.double_pressed() {
+            st.view.reset()
+        } else if u.pressed() {
+            if st.read(gm.total_rows) is .Some(i) {
+                let r = model.rows[i]
+                let indent_x = 8.0 + r.depth.to_f64() * 12.0 + 14.0
+                let px = match st.ptr { .Some((x, _)) => x, .None => 999.0 }
+                if r.has_children && px <= indent_x {
+                    result.toggle_span = .Some(r.span_id.clone())
+                } else {
+                    result.selected_span = .Some(r.span_id.clone())
+                }
+            }
+            // The one that is chosen already may be pressed again.
+            u.take()
+        }
+        if u.key() is .Some(k) {
+            let walks = k == "ArrowUp" || k == "ArrowDown" || k == "ArrowLeft" || k == "ArrowRight" || k == "PageUp" || k == "PageDown" || k == "Home" || k == "End"
+            if held.shift && (k == "ArrowLeft" || k == "ArrowRight") {
+                st.view.keep()
+                st.view.pan_by(if k == "ArrowLeft" { -0.15 } else { 0.15 })
+                st.said = st.window_reading(gm.t0, model.end_ms)
+                u.take()
+            } else if walks && gm.total_rows > 0 {
+                // From the row that is read, or else from the one that is chosen.
+                let from = st.read(gm.total_rows)
+                if from is .None && !selected_id.is_empty() {
+                    for i in 0..gm.total_rows { if model.rows[i].span_id == selected_id { from = .Some(i); break } }
+                }
+                let (to, folds) = waterfall_step(model, collapsed, from, k, gm)
+                let r = model.rows[to]
+                st.hover = .Some(to)
+                st.ptr = .None
+                st.keyed = true
+                if folds { result.toggle_span = .Some(r.span_id.clone()) }
+                st.said = row_reading(r, is_collapsed(collapsed, r.span_id) != folds)
+                // The rows come into sight as far as it takes.
+                if gm.scrollable {
+                    if to < gm.cur_first { st.first_row = to } else if to >= gm.cur_first + gm.vis_rows { st.first_row = to + 1 - gm.vis_rows }
+                }
+                u.take()
+            } else if st.window_key(k) {
+                st.said = st.window_reading(gm.t0, model.end_ms)
+                u.take()
+            } else if k == "Escape" && st.keyed {
+                st.keyed = false
+                st.hover = .None
+                st.said = ""
+                u.take()
+            }
+        }
+        let read = st.read(gm.total_rows)
+        let rows_stamp = "wf-rows:$trace_id:${model.rows.len()}:$selected_id:${collapsed.len()}:${gm.cur_first}:${gm.draw_rows}:${gm.w.round().to_i64()}:${win.0}:${win.1}:${colors.stamp()}"
+        u.canvas_kept("absolute inset-0 w-full h-full", rows_stamp) { mut c =>
+            draw_waterfall_rows(mut c, model, body_plot, win, colors, gm.label_w, gm.row_h, 0.0, gm.right_gutter, selected_id, collapsed, gm.cur_first, gm.draw_rows)
+        }
+        let wf_hov = match read { .Some(i) => i.to_i64(), .None => -1i64 }
+        let (wf_b0, wf_b1): (i64, i64) = match st.brush {
+            .Some((a, b)) => ((a * gm.w).round().to_i64(), (b * gm.w).round().to_i64())
+            .None => (-1i64, -1i64)
+        }
+        let wf_ov_stamp = "wf-ov-hi:${gm.cur_first}:${gm.draw_rows}:${gm.w.round().to_i64()}:$wf_hov:$wf_b0:$wf_b1:${colors.stamp()}"
+        u.canvas_kept("absolute inset-0 w-full h-full pointer-events-none", wf_ov_stamp) { mut c =>
+            draw_waterfall_overlay(mut c, body_plot, colors, gm.label_w, gm.row_h, 0.0, gm.right_gutter, read, gm.cur_first, st.brush)
+        }
+        if st.brush is .None && read is .Some(i) {
+            let r = model.rows[i]
+            let rows: Vec<TipRow> = [
+                TipRow { label: "Service", value: r.service.clone() },
+                TipRow { label: "Duration", value: format_ms(r.duration_ms) },
+                TipRow { label: "Self", value: format_ms(r.self_ms) },
+                TipRow { label: "Starts at", value: "+${format_ms(r.start_ms - gm.t0)}" },
+            ]
+            if r.on_critical_path {
+                rows.push(TipRow { label: "Path", value: "critical" })
+            }
+            if r.is_error {
+                rows.push(TipRow { color: .Some(colors.down), label: "Status", value: "error" })
+            }
+            let (px, py) = st.ptr ?? (gm.w / 2.0, (i.to_f64() - gm.cur_first.to_f64() + 1.0) * gm.row_h)
+            tip_card(mut u, Tip { at: (px, .Some(py)), head: r.name.clone(), rows }, body_plot)
+        }
+    }
+    u.label(name)
+    u.announces(st.said)
+}
+
+/// The row a key leads to from `from`, as in a tree, and whether it folds or unfolds that one instead of leaving it.
+fn waterfall_step(model: TraceModel, collapsed: [str], from: Option<u64>, key: str, gm: WfGeom) -> (u64, bool) {
+    let last = gm.total_rows - 1
+    let page = std.num.max(gm.vis_rows, 2) - 1
+    if key == "Home" { return (0u64, false) }
+    if key == "End" { return (last, false) }
+    let .Some(i) = from else { return (std.num.min(gm.cur_first, last), false) }
+    let r = model.rows[i]
+    let folded = is_collapsed(collapsed, r.span_id)
+    match key {
+        "ArrowDown" => (std.num.min(i + 1, last), false)
+        "ArrowUp" => (if i > 0 { i - 1 } else { 0u64 }, false)
+        "PageDown" => (std.num.min(i + page, last), false)
+        "PageUp" => (if i > page { i - page } else { 0u64 }, false)
+        "ArrowRight" => if !r.has_children { (i, false) } else if folded { (i, true) } else { (std.num.min(i + 1, last), false) }
+        _ => {
+            if r.has_children && !folded { return (i, true) }
+            // To the one it belongs to.
+            let up = i
+            while up > 0 && model.rows[up].depth >= r.depth { up -= 1 }
+            (if model.rows[up].depth < r.depth { up } else { i }, false)
+        }
+    }
+}
+
+/// Interactive trace waterfall over a prebuilt `TraceModel`. With the keys the rows are a tree: up and down go through them, left and
+/// right fold and unfold, Return chooses the one that is read. + and - zoom, with Shift the arrows move what is in sight.
+/// Wrapping state inside `u.item("wf-${trace_id}")` automatically resets zoom, overview,
+/// hover, and scroll when switching traces while preserving zoom when refolding the same trace.
+pub fn trace_waterfall_model_chart(
+    mut u: ui.Ui,
+    name: str,
+    trace_id: str,
+    model: TraceModel,
+    selected_id: str,
+    collapsed: [str],
+    colors: ui_charts.Colors,
+    width: f64,
+    label_w: f64 = 210.0,
+    row_h: f64 = 24.0,
+    max_rows: u64 = 30,
+    initial_first_row: u64 = 0,
+) -> WaterfallResult {
+    let result = WaterfallResult {}
+    let axis_h: f64 = 20.0
+    let right_gutter: f64 = 62.0
+    let overview_h: f64 = 34.0
+    let w = width.max(160.0)
+    let bars_w = (w - label_w - right_gutter).max(24.0)
+    let total_rows = model.rows.len()
+    let scrollable = max_rows > 0 && total_rows > max_rows
+    let vis_rows = if max_rows > 0 { std.num.min(total_rows, max_rows) } else { total_rows }
+    let vis_h = (vis_rows.to_f64() * row_h).max(row_h)
+    let (t0, t1) = model.extent()
+    let ov_plot = ui_charts.Plot { width: w, height: overview_h }
+
+    u.item("wf-$trace_id") { mut u =>
+        u.with_state(WaterfallState { first_row: initial_first_row }) { mut u, mut st =>
+            let max_first = if total_rows > vis_rows { total_rows - vis_rows } else { 0u64 }
+            let cur_first = std.num.min(st.first_row, max_first)
+            let win = st.view.project(t0, t1)
+
+            u.col("w-full gap-2") { mut u =>
+                if !st.view.is_full() {
+                    let shown_ms = win.1 - win.0
+                    u.row("w-full items-center justify-between px-1 transition-[opacity/hover] starting:opacity-0") { mut u =>
+                        u.text("Window: ${format_ms(win.0 - t0)} – ${format_ms(win.1 - t0)} (${format_ms(shown_ms)})", "text-[11px] font-mono text-muted-foreground tabular-nums")
+                        u.row("items-center gap-1.5") { mut u =>
+                            if ui_kit.button(mut u, ui_kit.Button { label: "Undo", kind: .Ghost, size: .Sm }) {
+                                let _ = st.view.undo()
+                            }
+                            if ui_kit.button(mut u, ui_kit.Button { label: "Reset Zoom", kind: .Ghost, size: .Sm }) {
+                                st.view.reset()
+                            }
+                        }
+                    }
+                }
+
+                // Overview strip: drag inside window pans it, drag outside brushes, click centers, double-click resets
+                // It and the rows have keys of their own, so that they keep the focus when the bar over them comes and goes.
+                u.item("strip") { mut u =>
+                    let _ = u.pressable("relative shrink-0 w-full h-[${overview_h}px] rounded-md cursor-ew-resize focus-visible:ring-2 focus-visible:ring-ring") { mut u =>
+                        if u.focus_within() == .Some(false) && !st.strip_said.is_empty() { st.strip_said = "" }
+                        if u.pointed() is .Some(p) && !st.view.is_full() {
+                            st.ptr = match p {
+                                .Some((x, y)) => .Some((x.round(), y.round()))
+                                .None => .None
+                            }
+                        }
+                        if u.drag(ui_host.Grip { axis: .Horizontal }) is .Some(d) {
+                            let g = d.gesture
+                            let f0 = std.num.clamp(g.x0 / w, 0.0, 1.0)
+                            if d.phase == .Start {
+                                if !st.view.is_full() && f0 >= st.view.lo && f0 <= st.view.hi {
+                                    st.ov_mode = 2
+                                    st.ov_start_lo = st.view.lo
+                                    st.view.keep()
+                                } else {
+                                    st.ov_mode = 1
+                                }
+                            }
+                            if st.ov_mode == 2 {
+                                let span = st.view.span()
+                                let next_lo = std.num.clamp(st.ov_start_lo + g.dx / w, 0.0, 1.0 - span)
+                                st.view.lo = next_lo
+                                st.view.hi = next_lo + span
+                                if d.phase == .End || d.phase == .Cancel { st.ov_mode = 0 }
+                            } else if st.ov_mode == 1 {
+                                let f1 = std.num.clamp((g.x0 + g.dx) / w, 0.0, 1.0)
+                                st.ov_brush = if d.phase == .Start || d.phase == .Move { .Some((f0.min(f1), f0.max(f1))) } else { .None }
+                                if d.phase == .End {
+                                    if (f1 - f0).abs() * w >= 4.0 {
+                                        st.view.keep()
+                                        st.view.set_clamped(f0, f1)
+                                    }
+                                    st.ov_mode = 0
+                                } else if d.phase == .Cancel {
+                                    st.ov_mode = 0
+                                }
+                            }
+                        }
+                        if u.swipe(.Rolling) is .Some(s) {
+                            if s.phase == .Start { st.swipe_from = 0.0; st.view.keep() }
+                            let span = st.view.span()
+                            let next_lo = std.num.clamp(st.view.lo - (s.gesture.dx - st.swipe_from) / w, 0.0, 1.0 - span)
+                            st.view.lo = next_lo
+                            st.view.hi = next_lo + span
+                            st.swipe_from = s.gesture.dx
+                        }
+                        if u.zoom() is .Some(z) {
+                            if z.phase == .Start { st.rolls = false; st.view.keep() } else if z.source == .Wheel && !st.rolls { st.rolls = true; st.view.keep() }
+                            if z.phase == .Move {
+                                let f = std.num.clamp(z.x / w, 0.0, 1.0)
+                                let anchor = std.num.clamp((f - st.view.lo) / st.view.span(), 0.0, 1.0)
+                                st.view.zoom_at(anchor, z.scale)
+                            }
+                        }
+                        if u.double_pressed() {
+                            st.view.reset()
+                        } else if u.pressed() {
+                            // Return has no place to lead to, and with everything in sight there is none either.
+                            if !st.view.is_full() && st.ptr is .Some((px, _)) {
+                                let c = std.num.clamp(px / w, 0.0, 1.0)
+                                let span = st.view.span()
+                                st.view.keep()
+                                st.view.set_clamped(c - span / 2.0, c + span / 2.0)
+                            }
+                            u.take()
+                        }
+                        if u.key() is .Some(k) {
+                            let moved = match k {
+                                "ArrowLeft" | "ArrowRight" => {
+                                    if !st.view.is_full() {
+                                        st.view.keep()
+                                        st.view.pan_by(if k == "ArrowLeft" { -0.15 } else { 0.15 })
+                                    }
+                                    true
+                                }
+                                "ArrowUp" => st.window_key("+")
+                                "ArrowDown" => st.window_key("-")
+                                _ => st.window_key(k)
+                            }
+                            if moved {
+                                st.strip_said = st.window_reading(t0, t1)
+                                u.take()
+                            }
+                        }
+                        let ov_stamp = "wf-ov:$trace_id:${model.rows.len()}:${w.round().to_i64()}:${colors.stamp()}"
+                        u.canvas_kept("absolute inset-0 w-full h-full", ov_stamp) { mut c =>
+                            draw_waterfall_overview_lanes(mut c, model, ov_plot, colors)
+                        }
+                        let (ovb0, ovb1): (i64, i64) = match st.ov_brush {
+                            .Some((a, b)) => ((a * w).round().to_i64(), (b * w).round().to_i64())
+                            .None => (-1i64, -1i64)
+                        }
+                        let ov_win_stamp = "wf-ov-win:$trace_id:${w.round().to_i64()}:${win.0}:${win.1}:$ovb0:$ovb1:${colors.stamp()}"
+                        u.canvas_kept("absolute inset-0 w-full h-full pointer-events-none", ov_win_stamp) { mut c =>
+                            draw_waterfall_overview_window(mut c, model, ov_plot, win, st.ov_brush, colors)
+                        }
+                    }
+                    u.label("$name, overview")
+                    u.announces(st.strip_said)
+                }
+
+                // Main waterfall frame (fixed header + virtualized scrollable rows)
+                u.item("rows") { mut u =>
+                    u.col("w-[${w}px] rounded-md border border-border overflow-hidden bg-background") { mut u =>
+                        let hd_stamp = "wf-hd:$trace_id:${w.round().to_i64()}:${win.0}:${win.1}:${colors.stamp()}"
+                        u.canvas_kept("w-[${w}px] h-[${axis_h}px] shrink-0", hd_stamp) { mut c =>
+                            draw_waterfall_header(mut c, model, w, axis_h, win, colors, label_w, right_gutter)
+                        }
+                        let draw_rows = if scrollable { std.num.min(vis_rows + 1, total_rows - cur_first) } else { total_rows }
+                        let body_h = (draw_rows.to_f64() * row_h).max(row_h)
+                        let gm = WfGeom {
+                            w, label_w, row_h, right_gutter, bars_w,
+                            total_rows, vis_rows, scrollable, max_first, cur_first, draw_rows, body_h,
+                            t0, win_0: win.0, win_1: win.1,
+                        }
+
+                        if scrollable {
+                            let top_pad = cur_first.to_f64() * row_h
+                            let tail_pad = ((total_rows - std.num.min(cur_first + draw_rows, total_rows)).to_f64() * row_h).max(0.0)
+                            u.scroll("relative w-[${w}px] h-[${vis_h}px]") { mut u =>
+                                // Each by a key: the marks come and go, and the rows are to keep the focus.
+                                if initial_first_row > 0 {
+                                    u.item("first") { mut u =>
+                                        u.col("absolute left-0 w-1 h-[${row_h}px] top-[${initial_first_row.to_f64() * row_h}px] pointer-events-none") { _u => () }
+                                        u.reveal(true)
+                                    }
+                                }
+                                if st.keyed && st.read(total_rows) is .Some(i) {
+                                    u.item("read $i") { mut u =>
+                                        u.col("absolute left-0 w-1 h-[${row_h}px] top-[${i.to_f64() * row_h}px] pointer-events-none") { _u => () }
+                                        u.reveal(true)
+                                    }
+                                }
+                                u.item("above") { mut u => u.col("w-full shrink-0 h-[${top_pad}px]") { _u => () } }
+                                u.item("body") { mut u => waterfall_row_body(mut u, mut st, mut result, name, trace_id, model, selected_id, collapsed, colors, gm) }
+                                u.item("below") { mut u => u.col("w-full shrink-0 h-[${tail_pad}px]") { _u => () } }
+                            }
+                            if u.scrolled() is .Some(sc) {
+                                let next_first = std.num.clamp(std.f64.floor(sc.y.max(0.0) / row_h).to_i64(), 0, max_first.to_i64()).to_u64()
+                                if next_first != st.first_row { st.first_row = next_first }
+                            }
+                        } else {
+                            waterfall_row_body(mut u, mut st, mut result, name, trace_id, model, selected_id, collapsed, colors, gm)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    result
+}
+
+/// Convenience wrapper for callers that pass raw spans directly.
+pub fn trace_waterfall_chart(
+    mut u: ui.Ui,
+    name: str,
+    spans: [Span],
+    colors: ui_charts.Colors,
+    width: f64,
+    label_w: f64 = 200.0,
+    row_h: f64 = 24.0,
+    max_rows: u64 = 0,
+) -> Option<str> {
+    let tid = if spans.len() > 0 { spans[0].trace_id.clone() } else { "empty" }
+    let model = TraceModel.from_spans(spans, [])
+    let r = trace_waterfall_model_chart(mut u, name, tid, model, "", [], colors, width, label_w, row_h, max_rows, 0)
+    r.selected_span
+}
+
+/// Trace summary list. Returns the selected `trace_id` when a row is clicked.
+/// It is one stop for Tab, and the arrows go through it. `name` is read aloud.
+pub fn trace_list(mut u: ui.Ui, summaries: [TraceSummary], selected_id: str, name: str = "Traces") -> Option<str> {
+    let picked: Option<str> = .None
+    u.col("w-full rounded-(--radius-card) border border-border overflow-hidden bg-background") { mut u =>
+        u.role("radiogroup")
+        u.label(name)
+        u.walks("y")
+        for s in summaries {
+            let active = s.trace_id == selected_id
+            let cls = if active {
+                "w-full flex flex-row items-center gap-3 px-3 py-2 border-b border-border/50 bg-primary/10 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            } else {
+                "w-full flex flex-row items-center gap-3 px-3 py-2 border-b border-border/50 hover:bg-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
+            }
+            let clicked = u.pressable(cls) { mut u =>
+                u.row("shrink-0 ${if s.is_error { "text-destructive" } else { "text-success" }}") { mut u => ui_kit.icon(mut u, if s.is_error { "x-circle" } else { "check-circle" }, 14.0) }
+                u.col("flex-1 gap-0.5") { mut u =>
+                    u.row("items-center gap-2") { mut u =>
+                        u.text(s.root_name, "text-[12px] font-medium text-foreground truncate")
+                        u.text(cut(s.trace_id, 16), "text-[10px] font-mono text-muted-foreground")
+                    }
+                    u.text("${s.root_service} · ${s.span_count} spans · ${s.services.len()} svc", "text-[11px] text-muted-foreground")
+                }
+                u.text(format_ms(s.duration_ms), "shrink-0 text-[12px] font-mono font-medium tabular-nums ${if s.is_error { "text-destructive" } else { "text-foreground" }}")
+            }
+            u.label("${s.root_name}, ${s.root_service}, ${if s.is_error { "failed" } else { "ok" }}, ${format_ms(s.duration_ms)}, ${s.span_count} spans")
+            u.role("radio")
+            u.checked(active)
+            if clicked { picked = .Some(s.trace_id.clone()) }
+        }
+    }
+    picked
+}

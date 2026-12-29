@@ -1,0 +1,321 @@
+/// Canvases, drawn with Cairo. Ported from `HostGtk` of mbt-ui-host; what the marks mean is the same on every system.
+namespace ui_gtk
+
+/// What of a canvas is not kept by Cairo. `place` is where its points are, from the corner of the room it has.
+@derive(Copy)
+struct Held { fade: f64 = 1.0, mix: ui_host.Mix = .SourceOver, shade: ui_host.Shade = ui_host.Shade {}, place: ui_host.Bend }
+
+/// What a mark is painted with. `all` is the room of the canvas as the mark counts, and `fine` how many pixels are in one of its units.
+struct Sheeting { text: u32, family: str, all: Area, fine: f64 }
+
+/// The fonts of a drawing, and how its last stroke was drawn.
+struct GtkCanvasCache {
+    fonts: std.Map<u64, glib.Ref> = std.Map.new(),
+    held_fonts: Vec<glib.Ref> = [],
+    stroke_ready: bool = false,
+    last_lw: f64 = -1.0,
+    last_cap: ui_host.Cap = .Butt,
+    last_join: ui_host.Join = .Miter,
+    last_dashed: bool = false,
+    last_miter: f64 = -1.0,
+}
+
+fn GtkCanvasCache.font(mut cache: GtkCanvasCache, s: fabric.NodeVisuals, family: str) -> pango.FontDescription needs { Kit } {
+    let size_q = std.f64.round((s.font_size ?? fabric.DEFAULT_FONT_SIZE).max(0.0).min(4000.0) * 64.0).to_u64()
+    let weight = (s.font_weight ?? 400).to_u64() & 1023u64
+    let key = (s.look.font.raw.to_u64() << 32) | (size_q << 12) | (weight << 2) | (if s.look.italic { 2u64 } else { 0u64 }) | (if s.look.tabular { 1u64 } else { 0u64 })
+    if std.Map.lookup(cache.fonts, key) is .Some(r) { return glib.Handle.wrap<pango.FontDescription>(r) }
+    let made = font_of(s, family).into_ref()
+    cache.held_fonts.push(made)
+    let _ = std.Map.insert(mut cache.fonts, key, made)
+    glib.Handle.wrap<pango.FontDescription>(made)
+}
+
+fn GtkCanvasCache.release(cache: GtkCanvasCache) needs { Kit } {
+    for r in cache.held_fonts { drop_ref<pango.FontDescription>(r) }
+}
+
+fn GtkHost.draw_canvas(h: GtkHost, node: u32, on: gtk.Snapshot, s: fabric.NodeVisuals) needs { Kit } {
+    let n = h.nodes[node.to_u64()]
+    let room = n.box().within(n.insets)
+    if n.drawing.marks.is_empty() || room.width < 1.0 || room.height < 1.0 { return }
+    let made = on.append_cairo(room.rect())
+    made.get().translate(room.x, room.y)
+    h.paint_canvas(made.get(), n.drawing, room.width, room.height, h.scale(), s)
+    made.release()
+}
+
+/// Draws from the corner of the room, with `fine` pixels to a point.
+fn GtkHost.paint_canvas(h: GtkHost, c: cairo.Context, drawing: ui_host.Drawing, width: f64, height: f64, fine: f64, s: fabric.NodeVisuals) needs { Kit } {
+    let (x, y, times) = ui_host.fitted(drawing.box, width, height)
+    c.save()
+    c.translate(x, y)
+    c.scale(times, times)
+    let cache = GtkCanvasCache {}
+    let held: Vec<Held> = [Held { place: ui_host.Bend { a: times, d: times, e: x, f: y } }]
+    let family = h.families(s.look.font)
+    for m in drawing.marks {
+        let last = held.len() - 1
+        held[last].place = held[last].place.then(m)
+        let now = held[last]
+        match m {
+            .Save => { c.save(); held.push(now); cache.stroke_ready = false }
+            .Restore => if last > 0 { c.restore(); held.truncate(last); cache.stroke_ready = false }
+            .Shift(dx, dy) => c.translate(dx, dy)
+            .Scale(by_x, by_y) => if by_x != 0.0 && by_y != 0.0 { c.scale(by_x, by_y) }
+            .Turn(angle) => c.rotate(angle)
+            // One that makes everything flat would end the drawing.
+            .Transform(b) => if b.back() is .Some(_) { c.transform(b.a, b.b, b.c, b.d, b.e, b.f) }
+            .Fade(opacity) => held[last].fade = opacity
+            .Mix(mix) => { held[last].mix = mix; c.set_operator(operator_of(mix)) }
+            // It does not turn or grow with what casts it, but with the canvas.
+            .Shade(d) => held[last].shade = ui_host.Shade { dx: d.dx * times, dy: d.dy * times, blur: d.blur * times, color: d.color }
+            .Clip(shape) => { trace(c, shape); c.set_fill_rule(.Winding); c.clip() }
+            _ => {
+                let .Some(back) = now.place.back() else { continue }
+                let paper = Sheeting { text: s.text_color, family: family.clone(), all: area_in(back, width, height), fine: fine * now.place.times() }
+                if now.shade.is_seen() && !now.mix.clears() { h.cast(c, mut cache, m, s, now, back, width, height, fine, paper) }
+                if now.mix.clears() && (m is .Text(_) || now.mix == .Copy) {
+                    // Each run of letters would clear what the one before it left, and `Source` of Cairo stops at the shape.
+                    c.push_group()
+                    c.set_operator(.Over)
+                    h.put_mark(c, mut cache, m, s, now.fade, paper)
+                    c.pop_group_to_source()
+                    c.paint(1.0)
+                } else { h.put_mark(c, mut cache, m, s, now.fade, paper) }
+            }
+        }
+    }
+    for _ in 0..held.len() { c.restore() }
+    cache.release()
+}
+
+/// The room of the canvas where a mark counts.
+fn area_in(back: ui_host.Bend, width: f64, height: f64) -> Area {
+    let p = [back.of(0.0, 0.0), back.of(width, 0.0), back.of(width, height), back.of(0.0, height)]
+    let (x0, y0) = (p[0].0.min(p[1].0).min(p[2].0).min(p[3].0), p[0].1.min(p[1].1).min(p[2].1).min(p[3].1))
+    let (x1, y1) = (p[0].0.max(p[1].0).max(p[2].0).max(p[3].0), p[0].1.max(p[1].1).max(p[2].1).max(p[3].1))
+    Area { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }
+}
+
+fn operator_of(m: ui_host.Mix) -> cairo.Operator {
+    match m {
+        .SourceOver => .Over
+        .SourceIn => .In
+        .SourceOut => .Out
+        .SourceAtop => .Atop
+        .DestinationOver => .DestOver
+        .DestinationIn => .DestIn
+        .DestinationOut => .DestOut
+        .DestinationAtop => .DestAtop
+        .Lighter => .Add
+        .Copy => .Source
+        .Xor => .Xor
+        .Multiply => .Multiply
+        .Screen => .Screen
+        .Overlay => .Overlay
+        .Darken => .Darken
+        .Lighten => .Lighten
+        .ColorDodge => .ColorDodge
+        .ColorBurn => .ColorBurn
+        .HardLight => .HardLight
+        .SoftLight => .SoftLight
+        .Difference => .Difference
+        .Exclusion => .Exclusion
+        .Hue => .HslHue
+        .Saturation => .HslSaturation
+        .Color => .HslColor
+        .Luminosity => .HslLuminosity
+    }
+}
+
+fn GtkHost.put_mark(h: GtkHost, c: cairo.Context, mut cache: GtkCanvasCache, m: ui_host.Mark, s: fabric.NodeVisuals, by: f64, paper: Sheeting) needs { Kit } {
+    match m {
+        .Fill { shape, paint, even_odd } => {
+            trace(c, shape)
+            c.set_fill_rule(if even_odd { .EvenOdd } else { .Winding })
+            paper.pour(c, paint, by)
+            c.fill()
+        }
+        .Stroke { shape, pen } => { trace(c, shape); paper.draw_along(c, mut cache, pen, by) }
+        .Text(t) => h.letter(c, mut cache, t, s, by, paper)
+        .Pixels { x, y, width, height, columns, rows, rgba, part, smooth } => put_pixels(c, Area { x, y, width, height }, columns, rows, rgba, part, smooth, by)
+        _ => {}
+    }
+}
+
+/// The shadow of a mark: the mark in a picture of its own, where the shadow falls, blurred, and then its color through that.
+fn GtkHost.cast(h: GtkHost, c: cairo.Context, mut cache: GtkCanvasCache, m: ui_host.Mark, s: fabric.NodeVisuals, now: Held, back: ui_host.Bend, width: f64, height: f64, fine: f64, paper: Sheeting) needs { Kit } {
+    let shade = now.shade
+    let edge = std.f64.ceil(shade.blur * 1.5 * fine) + 1.0
+    let (columns, rows) = (std.f64.ceil(width * fine + edge * 2.0).min(8192.0), std.f64.ceil(height * fine + edge * 2.0).min(8192.0))
+    let made = cairo.Surface.image(.A8, columns.to_i32(), rows.to_i32())
+    let on = cairo.Context.new(made.get())
+    let p = ui_host.Bend { a: fine, d: fine, e: edge + shade.dx * fine, f: edge + shade.dy * fine }.after(now.place)
+    on.get().transform(p.a, p.b, p.c, p.d, p.e, p.f)
+    cache.stroke_ready = false
+    h.put_mark(on.get(), mut cache, m, s, now.fade, paper)
+    cache.stroke_ready = false
+    on.release()
+    made.get().soften(shade.blur / 2.0 * fine)
+    c.save()
+    c.transform(back.a, back.b, back.c, back.d, back.e, back.f)
+    c.scale(1.0 / fine, 1.0 / fine)
+    ink(c, shade.color)
+    c.mask_surface(made.get(), -edge, -edge)
+    c.restore()
+    made.release()
+}
+
+/// `rgba` with its opacity times `by`.
+fn faded(rgba: u32, by: f64) -> u32 {
+    let a = std.f64.round((rgba & 255u32).to_f64() * by.max(0.0).min(1.0)).to_u32()
+    (rgba & 0xFFFFFF00u32) | a
+}
+
+/// Make `shape` the path of `c`.
+fn trace(c: cairo.Context, shape: ui_host.Shape) needs { Kit } {
+    c.new_path()
+    match shape {
+        .Rect { x, y, width, height } => c.rectangle(x, y, width, height)
+        .Round { x, y, width, height, radius } => {
+            let r = radius.min(width / 2.0).min(height / 2.0).max(0.0)
+            trace_box(c, Area { x, y, width, height }, Corners { tl: r, tr: r, br: r, bl: r })
+        }
+        .Circle { x, y, radius } => { c.arc(x, y, radius, 0.0, std.f64.PI * 2.0); c.close_path() }
+        .Arc { x, y, radius, from, to } => if to < from { c.arc_negative(x, y, radius, from, to) } else { c.arc(x, y, radius, from, to) }
+        .Path(verbs) => {
+            // Nothing can begin without a place.
+            let begun = false
+            let (px, py): (f64, f64) = (0.0, 0.0)
+            for v in verbs {
+                if !begun && !(v is .Move(_, _)) { continue }
+                begun = true
+                match v {
+                    .Move(x, y) => { c.move_to(x, y); px = x; py = y }
+                    .Line(x, y) => { c.line_to(x, y); px = x; py = y }
+                    // Cairo has only curves with two handles.
+                    .Quad(ax, ay, x, y) => {
+                        c.curve_to(px + (ax - px) * 2.0 / 3.0, py + (ay - py) * 2.0 / 3.0, x + (ax - x) * 2.0 / 3.0, y + (ay - y) * 2.0 / 3.0, x, y)
+                        px = x
+                        py = y
+                    }
+                    .Cubic(ax, ay, bx, by, x, y) => { c.curve_to(ax, ay, bx, by, x, y); px = x; py = y }
+                    .Close => c.close_path()
+                }
+            }
+        }
+    }
+}
+
+/// What `c` fills and strokes with from here on.
+fn Sheeting.pour(p: Sheeting, c: cairo.Context, paint: ui_host.Paint, by: f64) needs { Kit } {
+    let (pattern, stops) = match paint {
+        .Color(rgba) => { ink(c, faded(rgba, by)); return }
+        .Ink(part) => { ink(c, faded(p.text, part * by)); return }
+        .Conic { x, y, from, stops } => { p.pour_around(c, x, y, from, stops, by); return }
+        .Linear { x0, y0, x1, y1, stops } => (cairo.Pattern.linear(x0, y0, x1, y1), stops.clone())
+        .Radial { x, y, radius, stops } => (cairo.Pattern.radial(x, y, 0.0, x, y, radius), stops.clone())
+        .Rings { x0, y0, r0, x1, y1, r1, stops } => (cairo.Pattern.radial(x0, y0, r0, x1, y1, r1), stops.clone())
+    }
+    for s in stops {
+        let v = fabric.ColorRGBA.from_u32(s.color)
+        pattern.get().add_color_stop(s.at, v.r, v.g, v.b, v.a * by)
+    }
+    c.set_source(pattern.get())
+    pattern.release()
+}
+
+/// Cairo has no gradient around a point. This one is a picture of all the canvas.
+fn Sheeting.pour_around(p: Sheeting, c: cairo.Context, x: f64, y: f64, from: f64, stops: [ui_host.Stop], by: f64) needs { Kit } {
+    if p.all.width <= 0.0 || p.all.height <= 0.0 { return }
+    let part = p.fine.min(1024.0 / p.all.width.max(p.all.height))
+    let (columns, rows) = (std.f64.ceil(p.all.width * part).max(1.0), std.f64.ceil(p.all.height * part).max(1.0))
+    let picture = cairo.Surface.image(.Argb32, columns.to_i32(), rows.to_i32())
+    let _ = picture.get().put(ui_host.around_pixels(stops, from, (x - p.all.x) * part, (y - p.all.y) * part, columns.to_u64(), rows.to_u64()), by)
+    let pattern = cairo.Pattern.of_surface(picture.get())
+    pattern.get().set_extend(.Pad)
+    pattern.get().set_matrix(part, 0.0, 0.0, part, -p.all.x * part, -p.all.y * part)
+    c.set_source(pattern.get())
+    pattern.release()
+    picture.release()
+}
+
+/// A stroke along the path of `c`. What the last one set and nothing undid is not set again.
+fn Sheeting.draw_along(p: Sheeting, c: cairo.Context, mut cache: GtkCanvasCache, pen: ui_host.Pen, by: f64) needs { Kit } {
+    if !cache.stroke_ready || cache.last_lw != pen.width {
+        c.set_line_width(pen.width)
+        cache.last_lw = pen.width
+    }
+    if !cache.stroke_ready || cache.last_cap != pen.cap {
+        c.set_line_cap(match pen.cap { .Butt => .Butt, .Round => .Round, .Square => .Square })
+        cache.last_cap = pen.cap
+    }
+    if !cache.stroke_ready || cache.last_join != pen.join {
+        c.set_line_join(match pen.join { .Miter => .Miter, .Round => .Round, .Bevel => .Bevel })
+        cache.last_join = pen.join
+    }
+    if !cache.stroke_ready || cache.last_miter != pen.miter { c.set_miter_limit(pen.miter); cache.last_miter = pen.miter }
+    // Lengths that are all 0 are none.
+    let dashed = pen.dash.any({ d => d > 0.0 })
+    if dashed {
+        c.set_dash(pen.dash.clone(), pen.shift)
+        cache.last_dashed = true
+    } else if !cache.stroke_ready || cache.last_dashed {
+        c.set_dash([], 0.0)
+        cache.last_dashed = false
+    }
+    cache.stroke_ready = true
+    p.pour(c, pen.paint, by)
+    c.stroke()
+}
+
+/// One line of text, with `y` at the foot of its letters.
+fn GtkHost.letter(h: GtkHost, c: cairo.Context, mut cache: GtkCanvasCache, t: ui_host.Lettering, around: fabric.NodeVisuals, by: f64, paper: Sheeting) needs { Kit } {
+    let s = around.clone()
+    s.font_size = .Some(t.size)
+    s.font_weight = .Some(t.weight)
+    if t.italic { s.look.italic = true }
+    let made = widget(h.nodes[0].raw).create_pango_layout(.Some(t.text.clone()))
+    let l = made.get()
+    let font = cache.font(s, paper.family)
+    l.set_font_description(.Some(font))
+    let (width, _) = l.size()
+    let w = width.to_f64() / FINE
+    let left = match t.anchor { .Start => t.x, .Middle => t.x - w / 2.0, .End => t.x - w }
+    c.move_to(left, t.y - l.baseline().to_f64() / FINE)
+    if t.line is .Some(wide) {
+        pangocairo.layout_path(c, l)
+        paper.draw_along(c, mut cache, ui_host.Pen { width: wide, paint: t.paint.clone() }, by)
+    } else {
+        paper.pour(c, t.paint, by)
+        pangocairo.show_layout(c, l)
+    }
+    c.new_path()
+    made.release()
+}
+
+fn put_pixels(c: cairo.Context, to: Area, columns: u64, rows: u64, rgba: [u8], part: Option<(f64, f64, f64, f64)>, smooth: bool, by: f64) needs { Kit } {
+    if to.width == 0.0 || to.height == 0.0 { return }
+    if part is .Some(p) && (p.2 < columns.to_f64() || p.3 < rows.to_f64()) {
+        let (w, h, own, at) = ui_host.pixels_within(columns, rows, rgba, p)
+        if w < columns || h < rows { put_pixels(c, to, w, h, own, .Some(at), smooth, by); return }
+    }
+    let picture = cairo.Surface.image(.Argb32, columns.to_i32(), rows.to_i32())
+    if picture.get().put(rgba, by) {
+        let (x, y, width, height) = part ?? (0.0, 0.0, columns.to_f64(), rows.to_f64())
+        let pattern = cairo.Pattern.of_surface(picture.get())
+        // Beyond its edges it goes on, or they would fade.
+        pattern.get().set_extend(.Pad)
+        pattern.get().set_filter(if smooth { .Good } else { .Nearest })
+        let (by_x, by_y) = (width / to.width, height / to.height)
+        pattern.get().set_matrix(by_x, 0.0, 0.0, by_y, x - to.x * by_x, y - to.y * by_y)
+        c.set_source(pattern.get())
+        pattern.release()
+        c.new_path()
+        c.set_fill_rule(.Winding)
+        c.rectangle(to.x, to.y, to.width, to.height)
+        c.fill()
+    }
+    picture.release()
+}

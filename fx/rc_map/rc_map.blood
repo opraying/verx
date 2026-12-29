@@ -1,0 +1,124 @@
+/// Resources by key that several share: the first one who asks makes it, the others get the same one, and it is closed when
+/// nobody has it any more, at once or after a while. For connections, open files, decoders, textures.
+///
+/// Pkg `pool` lends each resource to one at a time, and has several for a key. This has one for each key, and lends it to all.
+/// The `RcMap` here is a plain value for one thread; `SharedRcMap` is for several.
+namespace fx.rc_map
+
+/// It never closes anything itself, as it doesn't know how: what is to be closed comes back from `give_back`, `expire`,
+/// `forget` and `close`. A resource that is `linear` makes the compiler see to it that you do.
+///
+/// It looks through all of its entries, so it is meant for hundreds of them, not for many thousands.
+pub struct RcMap<K, T> { priv id: u64, priv entries: Vec<Entry<K, T>>, priv idle_ns: Option<u64>, priv capacity: u64, priv count: u64 }
+/// `until`: when it may go, if nobody has it. `gone`: forgotten, but somebody still has it.
+priv struct Entry<K, T> { id: u64, key: K, value: T, uses: u64, until: Option<u64>, gone: bool }
+/// Says that you have the resource. It must go back with `RcMap.give_back`.
+pub linear struct Lease { priv map: u64, priv entry: u64 }
+
+/// `idle`: how long a resource is kept once nobody has it; zero: it goes at once; None: until `forget` or `close`.
+/// `capacity`: how many it holds at most, with those that are kept; 0: any number.
+pub fn new<K: std.Storable, T: ?Discard>(idle: Option<std.time.Duration> = .Some(std.time.nanos(0)), capacity: u64 = 0) -> RcMap<K, T> {
+    let idle_ns: Option<u64> = match idle { .Some(d) => .Some(std.num.max<i64>(d.ns, 0).to_u64()), .None => .None }
+    RcMap { id: std.sync.next_unique_id(), entries: Vec.new_linear<Entry<K, T>>(), idle_ns, capacity, count: 0 }
+}
+priv fn RcMap.find<K: std.Eq + std.Storable, T: ?Discard>(m: RcMap<K, T>, k: K) -> Option<u64> {
+    for i in 0..m.entries.len() { if !m.entries[i].gone && m.entries[i].key == k { return .Some(i) } }
+    .None
+}
+priv fn RcMap.place<K, T: ?Discard>(m: RcMap<K, T>, lease: Lease) -> u64 {
+    let at = m.entries.len()
+    if lease.map == m.id { for i in 0..m.entries.len() { if m.entries[i].id == lease.entry { at = i } } }
+    ours(at < m.entries.len())
+    at
+}
+// A lease goes back to the map it came from, and a map is closed when all have. These stop the program otherwise.
+priv fn ours(is_ours: bool) requires is_ours {}
+priv fn unused(is_unused: bool) requires is_unused {}
+
+/// The resource for `k` if there is one.
+pub fn RcMap.get<K: std.Eq + std.Storable, T: ?Discard>(mut m: RcMap<K, T>, k: K) -> Option<Lease> {
+    match m.find(k) {
+        .Some(i) => { m.entries[i].uses += 1; m.entries[i].until = .None; .Some(Lease { map: m.id, entry: m.entries[i].id }) }
+        .None => .None
+    }
+}
+/// Whether one more fits.
+pub fn RcMap.has_room<K, T: ?Discard>(m: RcMap<K, T>) -> bool { m.capacity == 0 || m.entries.len() < m.capacity }
+/// Puts a resource in that you have made. It takes the place of the one there was, as after `forget`: that one comes
+/// back if nobody has it. This does not look at the capacity: ask `has_room` before you make one.
+pub fn RcMap.put<K: std.Eq + std.Clone + std.Storable, T: ?Discard>(mut m: RcMap<K, T>, k: K, move value: T) -> (Lease, Option<T>) {
+    let old = m.forget(k)
+    m.count += 1
+    let id = m.count
+    m.entries.push_linear(Entry { id, key: k.clone(), value: move value, uses: 1, until: .None, gone: false })
+    (Lease { map: m.id, entry: id }, move old)
+}
+/// The resource for `k`, from `make` if there is none. None: it is full. If `make` fails, nothing is kept.
+pub fn RcMap.get_or<K: std.Eq + std.Clone + std.Storable, T: ?Discard>(mut m: RcMap<K, T>, k: K, make: |K| -> T fails E) -> Option<Lease> fails E {
+    match m.get(k) { .Some(lease) => return .Some(move lease), .None => () }
+    if !m.has_room() { return .None }
+    let value = make(k)?
+    m.count += 1
+    let id = m.count
+    m.entries.push_linear(Entry { id, key: k.clone(), value: move value, uses: 1, until: .None, gone: false })
+    .Some(Lease { map: m.id, entry: id })
+}
+/// Uses the resource.
+pub fn RcMap.with<K, T: ?Discard, R: ?Discard>(m: RcMap<K, T>, lease: Lease, f: |T| -> R from {} fails E) -> R fails E { f(m.entries[m.place(lease)].value)? }
+/// Uses the resource, and may change it.
+pub fn RcMap.with_mut<K, T: ?Discard, R>(mut m: RcMap<K, T>, lease: Lease, f: |mut T| -> R from {} fails E) -> R fails E { let i = m.place(lease); f(mut m.entries[i].value)? }
+
+/// You don't need the resource any more. Close what comes back: nobody else has it, and it is not to be kept.
+/// `now` is in nanoseconds, on the clock that you also give to `expire`.
+pub fn RcMap.give_back<K: std.Storable, T: ?Discard>(mut m: RcMap<K, T>, move lease: Lease, now: u64) -> Option<T> {
+    let i = m.place(lease)
+    let Lease { map: _, entry: _ } = move lease
+    m.entries[i].uses -= 1
+    if m.entries[i].uses > 0 { return .None }
+    if m.entries[i].gone || m.idle_ns is .Some(0) { return m.take_out(i) }
+    m.entries[i].until = m.idle_end(now)
+    .None
+}
+priv fn RcMap.idle_end<K, T: ?Discard>(m: RcMap<K, T>, now: u64) -> Option<u64> { match m.idle_ns { .Some(ns) => .Some(std.u64.saturating_add(now, ns)), .None => .None } }
+priv fn RcMap.take_out<K: std.Storable, T: ?Discard>(mut m: RcMap<K, T>, i: u64) -> Option<T> {
+    m.entries.swap(i, m.entries.len() - 1)
+    match m.entries.try_pop() { .Some(e) => { let Entry { value, .. } = move e; .Some(move value) }, .None => .None }
+}
+/// Those that nobody has had for as long as they are kept. Close them.
+pub fn RcMap.expire<K: std.Storable, T: ?Discard>(mut m: RcMap<K, T>, now: u64) -> Vec<T> {
+    let out: Vec<T> = Vec.new_linear()
+    let i: u64 = 0
+    while i < m.entries.len() {
+        if m.entries[i].until is .Some(t) && t <= now { match m.take_out(i) { .Some(x) => out.push_linear(move x), .None => () } } else { i += 1 }
+    }
+    out
+}
+/// When to call `expire` next; None: there is nothing to wait for.
+pub fn RcMap.wakes<K, T: ?Discard>(m: RcMap<K, T>) -> Option<u64> {
+    let first: Option<u64> = .None
+    for i in 0..m.entries.len() { if m.entries[i].until is .Some(t) { first = .Some(match first { .Some(f) => std.num.min<u64>(f, t), .None => t }) } }
+    first
+}
+/// The next one who asks for `k` gets a new resource. The old one comes back if nobody has it, or else from the last `give_back`.
+pub fn RcMap.forget<K: std.Eq + std.Storable, T: ?Discard>(mut m: RcMap<K, T>, k: K) -> Option<T> {
+    match m.find(k) {
+        .Some(i) => { if m.entries[i].uses == 0 { return m.take_out(i) }; m.entries[i].gone = true; .None }
+        .None => .None
+    }
+}
+/// Keeps an unused resource for the whole time again.
+pub fn RcMap.touch<K: std.Eq + std.Storable, T: ?Discard>(mut m: RcMap<K, T>, k: K, now: u64) { match m.find(k) { .Some(i) => { if m.entries[i].uses == 0 { m.entries[i].until = m.idle_end(now) } }, .None => () } }
+pub fn RcMap.has<K: std.Eq + std.Storable, T: ?Discard>(m: RcMap<K, T>, k: K) -> bool { m.find(k) is .Some(_) }
+pub fn RcMap.keys<K: std.Clone + std.Storable, T: ?Discard>(m: RcMap<K, T>) -> Vec<K> { let out: Vec<K> = []; for i in 0..m.entries.len() { if !m.entries[i].gone { out.push(m.entries[i].key.clone()) } }; out }
+/// How many resources there are, with those that are forgotten but still in use.
+pub fn RcMap.len<K, T: ?Discard>(m: RcMap<K, T>) -> u64 { m.entries.len() }
+/// All that are left, to be closed. Every lease must be back.
+pub fn RcMap.close<K: std.Storable, T: ?Discard>(move m: RcMap<K, T>) -> Vec<T> {
+    let m = move m
+    let out: Vec<T> = Vec.new_linear()
+    while m.entries.len() > 0 { unused(m.entries[0].uses == 0); match m.take_out(0) { .Some(x) => out.push_linear(move x), .None => () } }
+    let RcMap { entries, .. } = move m
+    Vec.drain_with(move entries) { move e => left<K, T>(move e) }
+    out
+}
+priv fn left<K: std.Storable, T: ?Discard>(move e: Entry<K, T>) { unused(false); left<K, T>(move e) }

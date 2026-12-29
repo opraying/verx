@@ -1,0 +1,192 @@
+/// Pictures that move: GIF, WebP and PNG. Each frame changes a part of the one before, so all are drawn into one bitmap, one after the
+/// other. They rest while the user has turned the animations of Windows off, or the window is not seen.
+namespace ui_winui
+
+@derive(Copy)
+struct MovingPicture {
+    node: u32,
+    kind: FramesOf,
+    /// The `IWICBitmapDecoder`, but for PNG, whose frames are in `Host.strips`; what is seen, which the item owns, and what was there before a frame that leaves nothing behind.
+    reader: win32.Ref,
+    canvas: win32.Ref,
+    before: win32.Ref = win32.Ref.NONE,
+    count: u32,
+    /// The frame that is seen, where it is, what becomes of it, and for how many milliseconds it stays.
+    at: u32 = 0,
+    part: Area = Area { x: 0.0, y: 0.0, width: 0.0, height: 0.0 },
+    leaves: u64 = 0,
+    lasts: u64 = 100,
+    /// When the next one is due, on the clock of the window. 0 until somebody asks.
+    due: u64 = 0,
+    /// How often it begins anew, or for ever.
+    again: Option<u64> = .None,
+}
+
+/// Who knows of the frames: Windows, or we do.
+@derive(Copy, Eq)
+enum FramesOf { One, Gif, Webp, Png }
+
+/// What becomes of a frame before the next: its part is empty again, or as it was before.
+const EMPTIED: u64 = 2
+const PUT_BACK: u64 = 3
+
+/// A picture that has more than one frame. Those of a PNG are in `strip`, and `again` is how often it begins anew.
+fn Host.begin_reel(mut h: Host, node: u32, source: ui_core.ImageSource, c: Cover, move strip: Vec<Still>, again: Option<u64>) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let .Some(t) = h.tools else { return }
+    let canvas = t.sheet(c.width, c.height)?
+    defer canvas.release()
+    let reel = MovingPicture { node, kind: c.moves, reader: win32.Ref.NONE, canvas: canvas.get().handle(), count: strip.len().to_u32(), again }
+    if c.moves == .Png { h.strips.insert(node, strip) } else {
+        let r = reader_of(source, true)?
+        defer r.release()
+        reel.count = r.get().frame_count()?
+        reel.again = rounds_in(r.get(), c.moves)
+        reel.reader = r.share().into_ref()
+    }
+    // From here on `end_reel` lets go of it.
+    h.reels.push(reel)
+    let shown = try { h.turn_to(mut reel, 0)? }
+    h.reels[h.reels.len() - 1] = reel
+    if shown is .Err(e) { h.end_reel(node); fail e }
+    let at = node.to_u64()
+    h.items[at].picture = canvas.share().into_ref()
+    h.items[at].dots = Room { width: c.width, height: c.height }
+}
+
+fn Host.end_reel(mut h: Host, node: u32) needs { Kit } {
+    for r in h.reels { if r.node == node { let_go(r.reader); let_go(r.before) } }
+    h.reels.retain({ r => r.node != node })
+    let _ = h.strips.remove(node)
+}
+
+/// Shows what is due by `now`, and says when there is more. Nothing moves unless it `may`.
+fn Host.turn_reels(mut h: Host, now: u64, may: bool) -> Option<u64> needs { Kit, std.Unsafe } {
+    if h.reels.is_empty() || !may { return .None }
+    let next: Option<u64> = .None
+    for i in 0..h.reels.len() {
+        let r = h.reels[i]
+        let over = r.at + 1 >= r.count && r.again == .Some(0)
+        if over { continue }
+        if r.due == 0 || (r.due <= now && h.is_far(r.node)) { r.due = now + r.lasts } else if r.due <= now {
+            if r.at + 1 >= r.count && r.again is .Some(n) { r.again = .Some(n - 1) }
+            // One that cannot be read stops where it is.
+            if try { h.turn_to(mut r, (r.at + 1) % r.count)? } is .Err(_) { r.again = .Some(0); r.count = r.at + 1 }
+            r.due = now + r.lasts
+            h.outdate(r.node)
+        }
+        h.reels[i] = r
+        next = .Some(std.num.min(next ?? r.due, r.due))
+    }
+    h.draw_stale()
+    next
+}
+
+/// An empty bitmap to draw on, which can be drawn itself.
+fn Tools.sheet(t: Tools, width: f64, height: f64) -> win32.Owned<direct2d.ID2D1Bitmap1> needs { Kit, std.Unsafe } fails { win32.Error } {
+    let how = direct2d.BitmapProperties1.ZERO
+    how.pixel_format = graphics.D2d1PixelFormat { format: graphics.DxgiFormat.B8G8R8A8Unorm.to_raw(), alpha_mode: graphics.D2d1AlphaMode.Premultiplied.to_raw() }
+    how.dpi_x = 96.0f32
+    how.dpi_y = 96.0f32
+    how.bitmap_options = 1
+    let made = as_a<direct2d.ID2D1DeviceContext>(t.aside).create_bitmap(graphics.D2dSizeU { width: width.to_u32(), height: height.to_u32() }, 0, 0, how)?
+    if try { t.on_sheet(made.get()) { _ => }? } is .Err(e) { made.release(); fail e }
+    made
+}
+
+/// Draws on a sheet: only what `paint` says, on what is there.
+fn Tools.on_sheet(t: Tools, sheet: direct2d.ID2D1Bitmap1, paint: |direct2d.ID2D1RenderTarget| -> ()) needs { Kit } fails { win32.Error } {
+    let aside = as_a<direct2d.ID2D1DeviceContext>(t.aside)
+    aside.set_target(.Some(sheet.as_d2d1_image()))
+    let on = aside.as_d2d1_render_target()
+    on.set_dpi(96.0f32, 96.0f32)
+    on.set_transform(Turn.IDENTITY.raw())
+    on.begin_draw()
+    paint(on)
+    let ended = try { let _ = on.end_draw()? }
+    aside.set_target(.None)
+    if ended is .Err(e) { fail e }
+}
+
+const NOTHING: graphics.D2d1ColorF = graphics.D2d1ColorF { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }
+
+/// Frame `n`, on the ones before.
+fn Host.turn_to(h: Host, mut r: MovingPicture, n: u32) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let .Some(t) = h.tools else { return }
+    if r.kind == .Png {
+        let .Some(strip) = std.Map.lookup(h.strips, r.node) else { return }
+        let one = reader_of(.RawBytes(strip[n.to_u64()].bytes.clone()), false)?
+        defer one.release()
+        let frame = one.get().frame(0)?
+        defer frame.release()
+        t.show_frame(mut r, n, frame.get(), strip[n.to_u64()].step)?
+        return
+    }
+    let frame = as_a<imaging.IWICBitmapDecoder>(r.reader).frame(n)?
+    defer frame.release()
+    t.show_frame(mut r, n, frame.get(), step_of(frame.get(), r.kind)?)?
+}
+
+fn step_of(frame: imaging.IWICBitmapFrameDecode, kind: FramesOf) -> Step needs { Kit, std.Unsafe } fails { win32.Error } {
+    let about = frame.metadata_query_reader()?
+    defer about.release()
+    let (width, height) = frame.as_wic_bitmap_source().size()?
+    let part = Area { x: 0.0, y: 0.0, width: width.to_f64(), height: height.to_f64() }
+    // Windows gives each as it is seen, with what the ones before left there.
+    if kind == .Webp { return Step { part, lasts: seen_for(number_in(about.get(), "/ANMF/FrameDuration") ?? 0), replaces: true } }
+    part.x = (number_in(about.get(), "/imgdesc/Left") ?? 0).to_f64()
+    part.y = (number_in(about.get(), "/imgdesc/Top") ?? 0).to_f64()
+    Step { part, leaves: number_in(about.get(), "/grctlext/Disposal") ?? 0, lasts: seen_for((number_in(about.get(), "/grctlext/Delay") ?? 0) * 10) }
+}
+
+/// Puts a frame on the canvas, after what the one before asks for.
+fn Tools.show_frame(t: Tools, mut r: MovingPicture, n: u32, frame: imaging.IWICBitmapFrameDecode, s: Step) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let flat = imaging.convert_bitmap_source(imaging.GUID_WICPixelFormat32bppPBGRA, frame.as_wic_bitmap_source())?
+    defer flat.release()
+    let (made, _) = t.keep(flat.get())?
+    defer let_go(made)
+    let canvas = as_a<direct2d.ID2D1Bitmap1>(r.canvas)
+    if n > 0 && r.leaves == PUT_BACK && r.before != win32.Ref.NONE { canvas.as_d2d1_bitmap().copy_from_bitmap(.None, as_a<direct2d.ID2D1Bitmap>(r.before), .None)? }
+    if n == 0 { t.on_sheet(canvas) { on => on.clear(.Some(NOTHING)) }? } else if r.leaves == EMPTIED { t.empty(canvas, r.part)? }
+    if s.leaves == PUT_BACK {
+        if r.before == win32.Ref.NONE { let whole = canvas.as_d2d1_bitmap().pixel_size(); r.before = t.sheet(whole.width.to_f64(), whole.height.to_f64())?.into_ref() }
+        as_a<direct2d.ID2D1Bitmap>(r.before).copy_from_bitmap(.None, canvas.as_d2d1_bitmap(), .None)?
+    }
+    if s.replaces { t.empty(canvas, s.part)? }
+    t.on_sheet(canvas) { on => on.draw_bitmap(as_a<direct2d.ID2D1Bitmap>(made), .Some(rect_of(s.part)), 1.0f32, .NearestNeighbor, .None) }?
+    r.at = n
+    r.part = s.part
+    r.leaves = s.leaves
+    r.lasts = s.lasts
+}
+
+fn Tools.empty(t: Tools, sheet: direct2d.ID2D1Bitmap1, part: Area) needs { Kit } fails { win32.Error } {
+    t.on_sheet(sheet) { on =>
+        on.push_axis_aligned_clip(rect_of(part), .Aliased)
+        on.clear(.Some(NOTHING))
+        on.pop_axis_aligned_clip()
+    }?
+}
+
+/// As browsers do: what asks for next to no time is made for programs that were slower.
+fn seen_for(ms: u64) -> u64 { if ms <= 10 { 100 } else { ms } }
+
+/// How often it begins anew. A GIF that says nothing is played once.
+fn rounds_in(r: imaging.IWICBitmapDecoder, kind: FramesOf) -> Option<u64> needs { Kit, std.Unsafe } {
+    if kind == .Webp { return try {
+        let about = r.metadata_query_reader()?
+        defer about.release()
+        match number_in(about.get(), "/ANIM/LoopCount") { .Some(n) if n > 0 => .Some(n - 1), _ => .None }
+    } catch { win32.Error { .. } => .None } }
+    let said = try {
+        let about = r.metadata_query_reader()?
+        defer about.release()
+        let v = com.PropVariant.zero()
+        about.get().metadata_by_name("/appext/Data", mut v)?
+        let all: Vec<u8> = [0u8 for _ in 0..4]
+        let read = try { com.prop_variant_to_buffer(v, mut all)? }
+        let _ = try { com.prop_variant_clear(mut v)? }
+        if read is .Err(e) { fail e }
+        all
+    }
+    match said { .Ok(b) if b[0] == 3 && b[1] == 1 => { let n = b[2].to_u64() + b[3].to_u64() * 256; if n == 0 { .None } else { .Some(n) } }, _ => .Some(0) }
+}

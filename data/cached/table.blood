@@ -1,0 +1,51 @@
+namespace cached
+
+/// What `Cached.Table` needs, for the migrations of the app. The same table is used by `server/guest/hosts/cached.ts`.
+pub const TABLE: str = "create table if not exists cached (key text primary key not null, until integer not null, size integer not null, bytes blob not null); create index if not exists cached_until on cached (until, size)"
+
+/// How much there may be at once. Whoever asks for other words each time, as in a search, would otherwise fill the disk.
+pub struct Room {
+    pub entries: u64 = 10_000
+    /// With the names. A value that is larger than this alone is `TooLarge`.
+    pub bytes: u64 = 134_217_728
+}
+
+/// In a table of the `database.Database` there is, so that a server of one's own needs nothing else.
+///
+/// What is over is not read any more. Each `put` takes up to 100 of those away, so there are never more of them than there were once in use. If there is still more than there is room
+/// for, what would be over first goes first, and that may be what was just put. For this, each `put` goes through the times and sizes of all that is there, though not the values.
+pub layer Cached.Table(room: Room): Cached needs { database.Database, std.sys.Clock } {
+    fn get(key: str) -> Option<Vec<u8>> fails { Error } {
+        good(key)?
+        read(key, now()) catch { e => fail refused(e) }
+    }
+    fn put(key: str, seconds: u64, bytes: [u8]) fails { Error } {
+        good_to_keep(key, seconds, bytes)?
+        // Else it would drive out all others, and then itself.
+        if key.len + bytes.len > room.bytes { fail .TooLarge { most: room.bytes } }
+        write(key, until(seconds), bytes, now(), room) catch { e => fail refused(e) }
+    }
+    fn forget(key: str) fails { Error } {
+        good(key)?
+        remove(key) catch { e => fail refused(e) }
+    }
+}
+fn read(key: str, at: i64) -> Option<Vec<u8>> needs { database.Database } fails { sql.Error } {
+    match database.Database.run(.Auto, .Query, "select bytes from cached where key = ? and until > ?", [.Text(key.clone()), .Int(at)], 0)? {
+        .Rows { rows } => {
+            if rows.items.is_empty() { return .None }
+            if rows.items[0].vals[0] is .Bytes(b) { .Some(b.clone()) } else { fail .Decode }
+        }
+        .Exec { .. } => fail .Internal
+    }
+}
+fn write(key: str, until: i64, bytes: [u8], at: i64, room: Room) needs { database.Database } fails { sql.Error } {
+    let _ = database.Database.together([
+        sql.BatchOp { kind: .Exec, sql: "insert into cached (key, until, size, bytes) values (?, ?, ?, ?) on conflict (key) do update set until = excluded.until, size = excluded.size, bytes = excluded.bytes", params: [.Text(key.clone()), .Int(until), .Int((key.len + bytes.len).to_i64()), .Bytes(bytes.to_vec())] }
+        sql.BatchOp { kind: .Exec, sql: "delete from cached where key in (select key from cached where until <= ? limit 100)", params: [.Int(at)] }
+        // In the order of the index, from its end.
+        sql.BatchOp { kind: .Exec, sql: "delete from cached where rowid in (select rowid from (select rowid, row_number() over w as n, sum(size) over w as total from cached window w as (order by until desc, size desc, rowid desc rows unbounded preceding)) where n > ? or total > ?)", params: [.Int(room.entries.to_i64()), .Int(room.bytes.to_i64())] }
+    ])?
+}
+fn remove(key: str) needs { database.Database } fails { sql.Error } { let _ = database.Database.run(.Auto, .Exec, "delete from cached where key = ?", [.Text(key.clone())], 0)? }
+fn refused(e: sql.Error) -> Error needs { database.Database } { if e is .Busy { .Busy } else { .Other { text: "${e}: ${database.Database.why()}" } } }

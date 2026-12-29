@@ -1,0 +1,175 @@
+/// The panels of iPhone and iPad for files: the app "Files" in a sheet.
+///
+/// ```blood
+/// provide { uikit.UIKit, objc.Ios, objc.Runtime, bell.Ringing, std.sys.SystemFs, file_panel_uikit.UIKit, file_panel.Files.ByPath } { app() }
+/// ```
+namespace file_panel_uikit
+
+/// Everything the layer asks of the system.
+pub bundle Parts = { uikit.UIKit, objc.Ios, objc.Runtime, bell.Ringing }
+
+/// A file the user chose is a copy, at a path in the temporary folder of the app. A folder is the one they chose, and the app may
+/// read it until it ends. To save, the bytes go to a file of the app first, and the user says where a copy of it goes.
+pub layer UIKit: file_panel.FilePanels needs { Parts } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {});
+    defer closed(move desk);
+    fn choose(w: file_panel.Wanted) -> u64 fails { trouble.Trouble } { put(desk, move chooser(w), false)? }
+    fn save(name: str, bytes: [u8]) -> u64 fails { trouble.Trouble } { put(desk, move (move saver(name, bytes) ?? fail trouble.failed("There may be no room for the file")), true)? }
+    fn place(_name: str) -> u64 fails { trouble.Trouble } { fail trouble.missing(file_panel.NO_PATHS) }
+    fn has_paths() -> bool { false }
+    fn answer(panel: u64) -> file_panel.Answer { desk.with { mut d => d.answer(panel) } }
+    fn end(panel: u64) { drop_sheet(move desk.with { mut d => d.taken(panel) }) }
+}
+
+/// The sheet that is open, or has an answer nobody has ended yet. `ear` hears what the user did, and keeps the list of it.
+priv linear struct Sheet { panel: objc.Owned<uikit.UiDocumentPickerViewController>, ear: objc.Owned<foundation.NsObject>, letters: objc.Owned<foundation.NsMutableArray>, saves: bool, wait: Option<objc.Owned<foundation.NsTimer>> }
+priv linear struct Desk { sheet: Option<Sheet> = .None, last: u64 = 0, folders: Vec<objc.Owned<foundation.NsUrl>> = [] }
+
+priv fn pooled<T>(f: || -> T) -> T needs { Parts } {
+    let pool = foundation.NsAutoreleasePool.new()
+    defer pool.release()
+    f()
+}
+priv fn kept<T: objc.Object>(move o: objc.Owned<T>) -> T needs { Parts } { o.autorelease().to<T>() }
+priv fn kept_some<T: objc.Object>(move o: Option<objc.Owned<T>>) -> Option<T> needs { Parts } { match move o { .Some(it) => .Some(kept<T>(move it)), .None => .None } }
+priv fn text(s: str) -> foundation.NsString needs { Parts } { kept(foundation.NsString.from_str(s)) }
+
+priv fn chooser(w: file_panel.Wanted) -> objc.Owned<uikit.UiDocumentPickerViewController> needs { Parts } {
+    let pool = foundation.NsAutoreleasePool.new()
+    defer pool.release()
+    let types = kept(foundation.NsMutableArray.new())
+    if w.folder { if kept_some(uniformtypeidentifiers.ut_type_folder()) is .Some(t) { types.add_object(t.handle().to<foundation.NsObject>()) } } else {
+        for e in w.endings { if kept_some(uniformtypeidentifiers.UtType.type_with_filename_extension(text(e))) is .Some(t) { types.add_object(t.handle().to<foundation.NsObject>()) } }
+        if types.as_ns_array().count() == 0 { if kept_some(uniformtypeidentifiers.ut_type_item()) is .Some(t) { types.add_object(t.handle().to<foundation.NsObject>()) } }
+    }
+    let panel = uikit.UiDocumentPickerViewController.for_opening_content_types_as_copy(types.as_ns_array(), !w.folder)
+    panel.get().set_allows_multiple_selection(w.many)
+    panel.get().set_should_show_file_extensions(true)
+    if !w.from.is_empty() { panel.get().set_directory_url(.Some(kept(foundation.NsUrl.file_url_with_path(text(w.from))))) }
+    panel
+}
+
+priv fn saver(name: str, bytes: [u8]) -> Option<objc.Owned<uikit.UiDocumentPickerViewController>> needs { Parts } {
+    let pool = foundation.NsAutoreleasePool.new()
+    defer pool.release()
+    let manager = kept(foundation.NsFileManager.new())
+    let folder = kept_some(kept(manager.temporary_directory()).url_by_appending_path_component(text("saving/${kept(kept(foundation.NsUuid.uuid()).uuid_string()).to_str()}")))?
+    let file = kept_some(folder.url_by_appending_path_component(text(name)))?
+    let made = try { manager.create_directory_at_url(folder, true, .None)?; true } catch { objc.CocoaError { .. } => false }
+    if !made || !kept(foundation.NsData.from_bytes(bytes)).write_to_url(file, true) { return .None }
+    let all = kept(foundation.NsMutableArray.new())
+    all.add_object(file.as_ns_object())
+    let panel = uikit.UiDocumentPickerViewController.for_exporting_urls_as_copy(all.as_ns_array(), true)
+    panel.get().set_should_show_file_extensions(true)
+    .Some(panel)
+}
+
+/// Shows it, in place of the one before.
+priv fn put(desk: std.sync.Mutex<Desk>, move panel: objc.Owned<uikit.UiDocumentPickerViewController>, saves: bool) -> u64 needs { Parts } fails { trouble.Trouble } {
+    drop_sheet(move desk.with { mut d => d.taken(d.last) })
+    let made = pooled({ => listener() })
+    let .Some(cls) = made else { panel.release(); fail trouble.failed("The device cannot tell the app what was chosen") }
+    let ear = objc.adopted<foundation.NsObject>(foundation.SysO.ns_object_new(objc.Objects.alloc(cls)))
+    let letters = foundation.NsMutableArray.new()
+    ear.handle().set_kept(.Some(letters.handle()))
+    panel.get().set_delegate(.Some(ear.get()))
+    let there = pooled({ => in_front() is .Some(_) })
+    let wait: Option<objc.Owned<foundation.NsTimer>> = if there && !pooled({ => show_now(panel.get()) }) {
+        // UIKit forgets a sheet that comes while another one still goes away, or before the app is there. `drop_sheet` ends the timer, and until then the panel lives.
+        let it = panel.get()
+        .Some(later(it))
+    } else { .None }
+    let sheet: Option<Sheet> = .Some(Sheet { panel, ear, letters, saves, wait })
+    if !there { drop_sheet(move sheet); fail trouble.not_now("There is no window to ask in") }
+    let n = desk.with { mut d =>
+        std.mem.swap(mut d.sheet, mut sheet)
+        d.last += 1
+        d.last
+    }
+    drop_sheet(move sheet)
+    n
+}
+
+priv fn later(panel: uikit.UiDocumentPickerViewController) -> objc.Owned<foundation.NsTimer> needs { Parts } { foundation.NsTimer.scheduled_timer_with_time_interval_repeats(0.3, true, foundation.Blocks.of_object({ timer => once_more(panel, timer) })) }
+priv fn once_more(panel: uikit.UiDocumentPickerViewController, timer: objc.Ref) needs { Parts } { if pooled({ => show_now(panel) }) { timer.to<foundation.NsTimer>().invalidate() } }
+/// Whether the panel is over the window now, and asks UIKit for it if not. It is not while something else comes or goes; and UIKit takes seconds for the first one.
+priv fn show_now(panel: uikit.UiDocumentPickerViewController) -> bool needs { Parts } {
+    if kept_some(panel.as_ui_view_controller().presenting_view_controller()) is .Some(_) { return true }
+    let .Some(over) = in_front() else { return false }
+    if !is_active() || over.is_being_presented() || over.is_being_dismissed() || over.as_ns_object().is_kind_of_class(uikit.SysD.ui_document_picker_view_controller_class()) { return false }
+    over.present_view_controller(panel, true, .None)
+    kept_some(panel.as_ui_view_controller().presenting_view_controller()) is .Some(_)
+}
+
+priv fn is_active() -> bool needs { Parts } { kept_some(uikit.UiApplication.shared_application()) is .Some(app) && app.application_state() == .Active }
+
+/// What the user sees: the last that was put over the window with the keyboard.
+priv fn in_front() -> Option<uikit.UiViewController> needs { Parts } {
+    let app = kept_some(uikit.UiApplication.shared_application())?
+    let scenes = kept(kept(app.connected_scenes()).all_objects())
+    let window: Option<uikit.UiWindow> = .None
+    for i in 0..scenes.count() {
+        let .Some(s) = kept_some(uikit.UiWindowScene.downcast(kept(scenes.object_at_index(i)))) else { continue }
+        if kept_some(s.key_window()) is .Some(w) { window = .Some(w); if s.as_ui_scene().activation_state() == .ForegroundActive { break } }
+    }
+    let at = kept_some((window?).root_view_controller())?
+    while kept_some(at.presented_view_controller()) is .Some(over) { at = over }
+    .Some(at)
+}
+
+priv fn listener() -> Option<objc.ObjcClass> needs { Parts } {
+    if objc.Runtime.get_class(c"BloodFilePanel") is .Some(cls) { return .Some(cls) }
+    let c = objc.Subclass.new("BloodFilePanel", foundation.SysO.ns_object_class())
+    let _ = uikit.UiDocumentPickerDelegate.adopt(mut c)
+    uikit.UiDocumentPickerDelegate.on_document_picker_did_pick_documents_at_urls(mut c, uikit.Bodies.of_object_object(|this, _, urls| note(this, urls)))
+    uikit.UiDocumentPickerDelegate.on_document_picker_was_cancelled(mut c, uikit.Bodies.of_object(|this, _| { let none = foundation.NsArray.new(); note(this, none.handle()); none.release() }))
+    try { .Some(c.finish()?.class()) } catch { objc.SubclassError { .. } => .None }
+}
+
+/// UIKit calls on the thread of the windows.
+priv fn note(this: objc.Ref, urls: objc.Ref) needs { uikit.UIKit, objc.Subclasses, bell.Ringing } {
+    if this.kept() is .Some(list) { list.to<foundation.NsMutableArray>().add_object(urls.to<foundation.NsObject>()) }
+    bell.Bell.named(file_panel.ANSWERED).ring()
+}
+
+fn Desk.taken(mut d: Desk, panel: u64) -> Option<Sheet> {
+    if panel == 0 || panel != d.last { return .None }
+    std.mem.replace<Option<Sheet>>(mut d.sheet, .None)
+}
+
+fn Desk.answer(mut d: Desk, panel: u64) -> file_panel.Answer needs { Parts } {
+    if panel == 0 || panel != d.last { return .Over }
+    let pool = foundation.NsAutoreleasePool.new()
+    defer pool.release()
+    let .Some(s) = d.sheet else { return .Over }
+    let told = s.letters.get().as_ns_array()
+    if told.count() == 0 { return .Waiting }
+    let urls = kept(told.object_at_index(0)).handle().to<foundation.NsArray>()
+    let files: Vec<file_panel.File> = []
+    for i in 0..urls.count() {
+        let url = kept(urls.object_at_index(i)).handle().to<foundation.NsUrl>()
+        // Only a folder needs that; for a copy it says no.
+        if !s.saves && !d.folders.any({ f => f.handle() == url.handle() }) && url.start_accessing_security_scoped_resource() { d.folders.push(objc.retained<foundation.NsUrl>(url.handle())) }
+        if kept_some(url.path()) is .Some(p) { files.push(file_panel.File.at(p.to_str())) }
+    }
+    if files.is_empty() { .Not(trouble.cancelled()) } else if s.saves { .Saved(files[0].clone()) } else { .Files(files) }
+}
+
+priv fn drop_sheet(move s: Option<Sheet>) needs { Parts } {
+    if move s is .Some(it) {
+        let Sheet { panel, ear, letters, wait, .. } = it
+        if move wait is .Some(t) { t.get().invalidate(); t.release() }
+        // Whoever closes one for the user.
+        if letters.get().as_ns_array().count() == 0 { panel.get().as_ui_view_controller().dismiss_view_controller_animated(true, .None) }
+        panel.get().set_delegate(.None)
+        panel.release()
+        ear.release()
+        letters.release()
+    }
+}
+
+priv fn closed(move desk: std.sync.Mutex<Desk>) needs { Parts } {
+    let Desk { sheet, folders, .. } = std.sync.Mutex.into_inner(move desk)
+    drop_sheet(move sheet)
+    std.Vec.drain_with(move folders) { move f => f.get().stop_accessing_security_scoped_resource(); f.release() }
+}

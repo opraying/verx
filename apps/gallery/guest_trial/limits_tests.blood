@@ -1,0 +1,115 @@
+// Those of `guest_host`: a package that others depend on cannot run a guest in its own tests unless every one of them allows it C.
+namespace guest_trial
+
+fn section(mut out: Vec<u8>, id: u8, body: [u8]) { out.push(id); number(mut out, body.len()); out.push_bytes(body) }
+/// Three bytes each, for any size.
+fn number(mut out: Vec<u8>, n: u64) { out.push((n & 127 | 128).to_u8()); out.push((n >> 7 & 127 | 128).to_u8()); out.push((n >> 14).to_u8()) }
+
+/// A guest that asks for nothing: `body` is what guest_call does, `start` what happens when it is opened; both without their end.
+fn guest_of(pages: u64, body: [u8], start: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0, 97, 115, 109, 1, 0, 0, 0]
+    section(mut out, 1, [2, 0x60, 1, 0x7f, 0, 0x60, 0, 0])
+    section(mut out, 3, [2, 0, 1])
+    let memory: Vec<u8> = [1, 1]
+    number(mut memory, pages)
+    number(mut memory, 4096)
+    section(mut out, 5, memory.view_of())
+    let name: Vec<u8> = [1, 10]
+    name.push_bytes(std.bytes.of_str("guest_call").view_of())
+    name.push_bytes([0, 0])
+    section(mut out, 7, name.view_of())
+    section(mut out, 8, [1])
+    let code: Vec<u8> = [2]
+    for b in [body, start] { number(mut code, b.len() + 2); code.push(0); code.push_bytes(b); code.push(0x0b) }
+    section(mut out, 10, code.view_of())
+    let needs: Vec<u8> = [11]
+    needs.push_bytes(std.bytes.of_str("blood.needs").view_of())
+    needs.push_bytes(crossing.bytes_of_ops([]).view_of())
+    section(mut out, 0, needs.view_of())
+    out
+}
+/// Asks for 16 pages more, and does not mind if there are none.
+const MORE: [u8; 5] = [0x41, 16, 0x40, 0, 0x1a]
+fn again_and_again(what: [u8]) -> Vec<u8> { let out: Vec<u8> = [0x03, 0x40]; out.push_bytes(what); out.push_bytes([0x0c, 0, 0x0b]); out }
+
+test "the memory that an app allows holds from the beginning" {
+    provide { guest_vm.Kernel } {
+        let limits = guest_host.Limits { pages: 64 }
+        assert guest_host.Runner.open(guest_of(64, [], []), [], limits)?.size() == 64 << 16
+        let got = try guest_host.Runner.open(guest_of(65, [], []), [], limits)
+        assert got is .Err(.NotForUs(_))
+        // What it does before anybody calls it counts too.
+        let four: Vec<u8> = []
+        for _ in 0..4 { four.push_bytes(MORE) }
+        let r = guest_host.Runner.open(guest_of(40, [], four.view_of()), [], limits)?
+        assert r.size() == 56 << 16 && r.again()?.size() == 56 << 16
+    }
+}
+test "a job in the background has less memory than the page, and an end" {
+    provide { guest_vm.Kernel, std.tasks.PoolTasks } {
+        let limits = guest_host.Limits { pages: 400, work_pages: 100, work_ms: 100 }
+        let first = guest_host.Runner.open(guest_of(1, again_and_again(MORE), []), [], limits)?
+        let r = first.again_for_work()?
+        let how: Result<u64, guest_host.End> = try r.tell(1u64, { => true }, { _, mut _a, _ => [] })
+        assert how is .Err(.TooBusy { ms }) && ms >= 100 && ms < 10_000
+        assert r.size() == 97 << 16 && r.is_over()
+        // The one with the page has what it had, and only its caller says when it ends.
+        let page = first.again()?
+        let until = std.perf.now_ns() + 300_000_000
+        let how: Result<u64, guest_host.End> = try page.tell(1u64, { => std.perf.now_ns() < until }, { _, mut _a, _ => [] })
+        assert how == .Err(.Stopped) && page.size() == 385 << 16
+        // One that begins with more than a job may have is no use for jobs.
+        assert (try guest_host.Runner.open(guest_of(101, [], []), [], limits)?.again_for_work()) is .Err(_)
+    }
+}
+
+test "filling memory again and again ends in time" {
+    provide { guest_vm.Kernel, std.tasks.PoolTasks } {
+        // 256 MiB each time.
+        let fill: Vec<u8> = [0x41, 0, 0x41, 7, 0x41, 0x80, 0x80, 0x80, 0x80, 1, 0xfc, 11, 0]
+        let r = guest_host.Runner.open(guest_of(4096, again_and_again(fill.view_of()), []), [], guest_host.Limits {})?
+        let looked = 0u64
+        let how: Result<u64, guest_host.End> = try r.tell(1u64, { => { looked += 1; looked < 3 } }, { _, mut _a, _ => [] })
+        assert how == .Err(.Stopped) && looked == 3
+    }
+}
+
+test "a file that is too large is not looked at" {
+    provide { guest_vm.Kernel } {
+        let file = guest_of(1, [], [])
+        assert (try guest_host.Runner.open(file.clone(), [], guest_host.Limits { file_bytes: file.len() - 1 })) is .Err(.NotForUs(_))
+        assert (try guest_host.Runner.open(file.clone(), [], guest_host.Limits { file_bytes: file.len() })) is .Ok(_)
+    }
+}
+
+test "the file in the app is not checked again, and takes over what was kept" {
+    provide { guest_vm.Kernel } {
+        let limits = guest_host.Limits {}
+        // It takes a value away where there is none.
+        let wrong = guest_of(1, [0x1a], [])
+        assert (try guest_host.Runner.open_kept(wrong.clone(), .None, [], limits)) is .Err(.NotForUs(_))
+        assert (try guest_host.Runner.open_installed(move wrong, .None, [], limits)) is .Ok(_)
+        let file = guest_of(1, MORE, [])
+        let r = guest_host.Runner.open_installed(file.clone(), .None, [], limits)?
+        let before = r.translated()
+        let _: Result<u64, guest_host.End> = try r.tell_here(0u64, 1000) { _, mut _ask, _ => [] }
+        assert r.translated() > before
+        assert guest_host.Runner.open_installed(file.clone(), .Some(r.kept()), [], limits)?.translated() == r.translated()
+    }
+}
+
+test "a report says which build of a guest ended, and where" {
+    provide { guest_vm.Kernel } {
+        let file = guest_of(1, [0x00], [])
+        let nameless = guest_host.Runner.open(file.clone(), [], guest_host.Limits {})?
+        let how: Result<u64, guest_host.End> = try nameless.tell_here(0u64, 1000) { _, mut _ask, _ => [] }
+        assert how is .Err(e) && nameless.report(e) == "Unreachable in function 0"
+        let id: Vec<u8> = [8]
+        id.push_bytes(std.bytes.of_str("blood.id").view_of())
+        id.push_bytes([1, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef])
+        section(mut file, 0, id.view_of())
+        let r = guest_host.Runner.open(move file, [], guest_host.Limits {})?
+        let how: Result<u64, guest_host.End> = try r.tell_here(0u64, 1000) { _, mut _ask, _ => [] }
+        assert how is .Err(e) && r.report(e) == "guest 0123456789abcdef: Unreachable in function 0"
+    }
+}

@@ -1,0 +1,115 @@
+/// Around the `http.App` that Blood makes of an `@derive(http.Api)` service. A server with an operation that may take long:
+///
+/// ```blood
+/// @derive(http.Api) pub shareable service Notes { @http.get(path: "/notes", body_plan: .Worker) fn all() -> Vec<Note> }
+/// layer Hands: http.WorkerHandler needs { Notes } {
+///     fn handle(_m: http.RequestMeta, mut req: http.Request, _b: http.CompletedBody) -> http.Outcome { provide { Notes.Http.App } { .Reply(http.App.handle(mut req)) } }
+/// }
+/// provide { Real, Notes.Http.App, http.Exchange.FromApp, serving.Access, Hands, serving.Always } { serving.serve_on_signals(move server, signals)? }
+/// ```
+///
+/// The service has to be `shareable`. `Hands` cannot be written once for all here: `http.App` stays on one thread, so it has to be made where the request is.
+/// A server without such an operation takes `http.WorkerHandler.None` for `Hands`.
+///
+/// `/healthz` and `/readyz` are there without being asked for; what `/readyz` says is up to `Ready`.
+namespace serving
+
+pub struct Options {
+    /// How many slow requests are worked on at once; no more than the machine lets one pool have.
+    pub hands: u64 = 8
+    /// How many may be there at once, those that wait for a hand too. The next is told 503.
+    pub at_once: u64 = 256
+    /// So many bytes the body of an answer may have that was made by `http.WorkerHandler`. Blood breaks the connection off instead of sending a larger one, which nobody can tell from a failing network. Here the caller gets 500 instead,
+    /// and that is what `Access` writes: a 500 of a route that never fails is one that answers too much. What may be large is to be sent in pieces (`Outcome.Pull`), which has no such limit.
+    pub most: u64 = 16_777_216
+    /// How long after one answer `Ready` is asked again. `/readyz` tells the last one, so it is at most this old, and `ready_limit`.
+    pub ready_every: std.time.Duration = std.time.seconds(2)
+    /// When `Ready` has not answered for so long, `/readyz` is 503 until it does.
+    pub ready_limit: std.time.Duration = std.time.seconds(2)
+}
+
+/// Answers until `http.ServerHandle.shutdown`. What is under way is finished first, for `drain_ms` of the server.
+///
+/// Operations with `body_plan: .Worker` are answered by `http.WorkerHandler`, on threads of their own. All others are answered by `http.Exchange` on the thread of the
+/// network: while one of these waits, nobody else hears anything.
+///
+/// It returns only when every operation and `Ready` have: one that never does has to be ended from outside.
+pub fn serve(move server: http.BoundServer, o: Options = Options {}) needs { http.Exchange, http.WorkerHandler, Ready, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    let pool = pool_of(o) catch { e => { server.close(); fail e } }
+    defer pool.release()
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release(move stop)
+    let pulse = Pulse.new()
+    defer std.sync.Shared.release_mutex(move pulse)
+    provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None } { scope {
+        let working = fork { provide { Within(o.most) } { pool.run() } }
+        let watching = fork { watch(pulse, stop, ns(o.ready_every)) }
+        defer { pool.close(); stop.with() { f => f.notify_all() }; working.join_ok(); watching.join_ok() }
+        provide { http.WorkerLane.FromPool(pool), Health(pulse, ns(o.ready_limit)) } { server.run()? }
+    } }
+}
+
+/// The same, and `signals` stop it too: the first one as `shutdown` does, Ctrl-C no other than SIGTERM. Another one after that ends the process on the spot, with 130 or 143.
+///
+/// Open `signals` before the program has another thread, and that is before any `fork`: on Linux a thread that was there before does not know of them, and the first signal kills the process.
+pub fn serve_on_signals(move server: http.BoundServer, signals: std.sys.SignalWatcher, o: Options = Options {}) needs { http.Exchange, http.WorkerHandler, Ready, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    let pool = pool_of(o) catch { e => { server.close(); fail e } }
+    defer pool.release()
+    let stop = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release(move stop)
+    let pulse = Pulse.new()
+    defer std.sync.Shared.release_mutex(move pulse)
+    let told = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release(move told)
+    let over = std.sync.Shared.new(std.sync.WaitFlag.new())
+    defer std.sync.Shared.release(move over)
+    provide { http.SseHub.None, http.Ticker.None, http.PipeLane.None } { scope {
+        let working = fork { provide { Within(o.most) } { pool.run() } }
+        let watching = fork { watch(pulse, stop, ns(o.ready_every)) }
+        let ending = fork { end_at_once(told, over) }
+        defer { pool.close(); stop.with() { f => f.notify_all() }; working.join_ok(); watching.join_ok(); over.with() { f => f.notify_all() }; told.with() { f => f.notify_all() }; ending.join_ok() }
+        provide { http.WorkerLane.FromPool(pool), Health(pulse, ns(o.ready_limit)), Telling(told) } { server.run_on_signals(signals)? }
+    } }
+}
+
+/// Says `told` when a signal that ends the server was read.
+layer Telling(told: std.sync.Shared<std.sync.WaitFlag>): std.sys.Signals needs { std.sys.Signals } {
+    fn try_recv(w: std.sys.SignalWatcher) -> Option<std.sys.Signal> fails { std.sys.IoError } {
+        let came = std.sys.Signals.try_recv(w)?
+        if came is .Some(s) && !(s is .Hup) { told.with() { f => f.notify_all() } }
+        came
+    }
+    ..
+}
+/// The server hears no signal any more once it was told to stop. From then on this does, also while one works that takes longer than the server waits for.
+fn end_at_once(told: std.sync.Shared<std.sync.WaitFlag>, over: std.sync.Shared<std.sync.WaitFlag>) needs { std.sys.Process, std.sys.Signals } {
+    if !(told.with() { f => f.wait_cancel(.None) }) { return }
+    // One of its own: that of the server cannot leave its thread. The one that was read already does not come here again.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { _ => return }
+    defer { signals.close() ?? () }
+    while !(over.with() { f => f.wait_timeout(50_000_000) }) {
+        if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(s) { std.sys.Process.exit((128 + s.number()).to_u8()) }
+    }
+}
+
+/// The hands, with `most` kept.
+layer Within(most: u64): http.WorkerHandler needs { http.WorkerHandler } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        match http.WorkerHandler.handle(meta, mut req, body) {
+            .Reply(r) => if r.body.as_bytes().len() > most { .Reply(http.Response.status(500u16)) } else { .Reply(r) }
+            other => other
+        }
+    }
+}
+/// For the head of an answer, which Blood counts as well.
+const HEADS_ROOM: u64 = 65_536
+
+fn ns(d: std.time.Duration) -> u64 { std.num.max(d.ns, 0).to_u64() }
+
+/// Two threads less than there may be are left for `watch` and `end_at_once`.
+fn pool_of(o: Options) -> http.WorkerPool needs { std.tasks.Tasks } fails { std.sys.IoError } {
+    let most = http.WorkerPool.max_workers()
+    if most < 3 { fail std.sys.io(.Invalid, "there are not enough threads") }
+    let hands = std.num.max(std.num.min(o.hands, most - 2), 1)
+    http.WorkerPool.new(http.WorkerConfig { workers: hands, offload: http.OffloadOptions { max_in_flight: o.at_once }, max_response_bytes: o.most + HEADS_ROOM }) catch { _ => fail std.sys.io(.Invalid, "there are not enough threads") }
+}

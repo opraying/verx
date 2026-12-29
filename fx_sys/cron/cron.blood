@@ -1,0 +1,358 @@
+/// Cron expressions with seconds, zones and both directions.
+///
+/// Pkg `schedule` has `CronSchedule` with five fields and the next time. This one also reads a field for
+/// seconds, builds from lists, goes back in time, writes itself short, and says what happens to a time
+/// that comes twice when the clocks go back. A time the clocks skip runs as much later as they were moved.
+///
+/// It does not hold a zone; the functions that need one take a `fx.datetime.Zone`:
+/// `Cron.parse("0 9 * * MON-FRI")?.next(now, berlin)`.
+namespace fx.cron
+
+/// When to run. Compare it with `==`; `"${cron}"` is its text.
+@derive(Eq, Hash, Copy)
+pub struct Cron {
+    // one bit for each value, none at all for `*`
+    priv seconds: u64, priv minutes: u64, priv hours: u64, priv days: u64, priv months: u64, priv weekdays: u64
+    // whether day and weekday both have to fit, instead of one of them
+    priv both: bool
+}
+/// What is wrong with an expression, and which part of it.
+@derive(Eq, Show)
+pub struct CronError { pub why: str, pub input: str }
+
+/// The values for each field; an empty list is `*`. Weekdays start with 0 for Sunday, and 7 is Sunday too.
+pub struct Fields {
+    pub seconds: Vec<i64> = [0]
+    pub minutes: Vec<i64> = []
+    pub hours: Vec<i64> = []
+    pub days: Vec<i64> = []
+    pub months: Vec<i64> = []
+    pub weekdays: Vec<i64> = []
+    /// Given days and weekdays, run only when both fit. Otherwise one is enough, as cron has always done.
+    pub both: bool = false
+}
+priv struct Field { least: i64, most: i64, names: str }
+priv const SECOND: Field = Field { least: 0, most: 59, names: "" }
+priv const HOUR: Field = Field { least: 0, most: 23, names: "" }
+priv const DAY: Field = Field { least: 1, most: 31, names: "" }
+priv const MONTH: Field = Field { least: 1, most: 12, names: "janfebmaraprmayjunjulaugsepoctnovdec" }
+priv const WEEKDAY: Field = Field { least: 0, most: 7, names: "sunmontuewedthufrisat" }
+
+pub fn Cron.of(f: Fields) -> Cron fails { CronError } {
+    made(set_of(f.seconds, SECOND)?, set_of(f.minutes, SECOND)?, set_of(f.hours, HOUR)?, set_of(f.days, DAY)?, set_of(f.months, MONTH)?, set_of(f.weekdays, WEEKDAY)?, f.both)
+}
+priv fn made(seconds: u64, minutes: u64, hours: u64, days: u64, months: u64, weekdays: u64, both: bool) -> Cron { Cron { seconds, minutes, hours, days, months, weekdays, both: both && days != 0 && weekdays != 0 } }
+priv fn set_of(values: [i64], f: Field) -> u64 fails { CronError } {
+    let set: u64 = 0
+    for n in values {
+        if n < f.least || n > f.most { fail outside(f, "${n}") }
+        set = set | bit(n, f)
+    }
+    set
+}
+priv fn outside(f: Field, input: str) -> CronError { CronError { why: "Expected a value between ${f.least} and ${f.most}", input: input.clone() } }
+/// Weekday 7 is 0.
+priv fn bit(n: i64, f: Field) -> u64 { 1u64 << (if f.most == 7 { n % 7 } else { n }).to_u64() }
+
+/// `minute hour day month weekday`, with `second` in front if there are six, or `@daily` and its like.
+/// A field is `*`, `5`, `1-5`, `*/15`, `10-20/2` or `5/15`, or some of them with commas. Months and weekdays
+/// also go by their first three letters.
+pub fn Cron.parse(text: str) -> Cron fails { CronError } {
+    let whole = match text.trim() {
+        "@yearly" | "@annually" => "0 0 1 1 *"
+        "@monthly" => "0 0 1 * *"
+        "@weekly" => "0 0 * * 0"
+        "@daily" | "@midnight" => "0 0 * * *"
+        "@hourly" => "0 * * * *"
+        _ => text
+    }
+    let f: Vec<str> = []
+    for part in whole.split_whitespace() { f.push(part.clone()) }
+    if f.len() != 5 && f.len() != 6 { fail CronError { why: "Invalid number of segments in cron expression", input: text.clone() } }
+    let at = f.len() - 5
+    let (seconds, _) = if at == 1 { field(f[0], SECOND)? } else { (1u64, false) }
+    let (minutes, _) = field(f[at], SECOND)?
+    let (hours, _) = field(f[at + 1], HOUR)?
+    let (days, any_day) = field(f[at + 2], DAY)?
+    let (months, _) = field(f[at + 3], MONTH)?
+    let (weekdays, any_weekday) = field(f[at + 4], WEEKDAY)?
+    // a field that starts with `*` narrows the other one down, also `*/2`; that is how cron has always read it
+    made(seconds, minutes, hours, days, months, weekdays, any_day || any_weekday)
+}
+/// The values, none for all of them, and whether it starts with `*`.
+priv fn field(text: str, f: Field) -> (u64, bool) fails { CronError } {
+    let parts = text.split(",")
+    let set: u64 = 0
+    let star = false
+    // after a plain `*` in front the rest can't add anything
+    let all = false
+    for i in 0..parts.len() {
+        let halves = parts[i].split("/")
+        if halves.len() > 2 { fail CronError { why: "Expected step value to be a positive integer", input: text.clone() } }
+        let stepped = halves.len() == 2
+        let step = if stepped { number(halves[1]) ?? -1 } else { 1 }
+        if step < 0 { fail CronError { why: "Expected step value to be a positive integer", input: text.clone() } }
+        if step == 0 { fail CronError { why: "Expected step value to be greater than 0", input: text.clone() } }
+        if step > f.most { fail CronError { why: "Expected step value to be less than or equal to ${f.most}", input: text.clone() } }
+        let raw = halves[0]
+        let from = f.least
+        let to = f.most
+        if raw == "*" {
+            if i == 0 { star = true; all = step == 1 }
+        } else {
+            let ends = raw.split("-")
+            from = value(ends[0], f, text)?
+            to = if ends.len() == 1 { if stepped { f.most } else { from } } else if ends.len() == 2 { value(ends[1], f, text)? } else { fail CronError { why: "Expected a positive integer", input: text.clone() } }
+            if from > to { fail CronError { why: "Invalid value range", input: text.clone() } }
+        }
+        let n = from
+        while n <= to { set = set | bit(n, f); n += step }
+    }
+    (if all { 0u64 } else { set }, star)
+}
+priv fn number(s: str) -> Option<i64> {
+    let b: [u8] = s
+    if b.len == 0 || b.len > 9 { return .None }
+    let n: i64 = 0
+    for c in b { if c < 48 || c > 57 { return .None }; n = n * 10 + (c - 48).to_i64() }
+    .Some(n)
+}
+/// `b` in any case; `a` is small letters.
+priv fn same(a: str, b: str) -> bool {
+    let x: [u8] = a
+    let y: [u8] = b
+    for i in 0..x.len { if x[i] != std.text.ascii_lower(y[i]) { return false } }
+    true
+}
+priv fn value(s: str, f: Field, text: str) -> i64 fails { CronError } {
+    if s.len() == 3 {
+        let i: u64 = 0
+        while i < f.names.len() { if same(f.names[i..i + 3], s) { return f.least + (i / 3).to_i64() }; i += 3 }
+    }
+    let .Some(n) = number(s) else { fail CronError { why: "Expected a positive integer", input: text.clone() } }
+    if n < f.least || n > f.most { fail outside(f, text) }
+    n
+}
+/// One of pkg `schedule`'s.
+pub fn Cron.from_schedule(s: schedule.CronSchedule) -> Cron fails { CronError } { Cron.parse("${s}")? }
+
+// text
+
+/// Short: `23 0-20/2 * * 0`. The seconds are in front if they are not just 0, or if asked for. It reads
+/// back the same, but for `both` with days or weekdays that no `*/n` gives: cron has no words for that.
+pub fn Cron.text(c: Cron, seconds: bool = false) -> str {
+    let s = if seconds || c.seconds != 1 { "${short(c.seconds)} " } else { "" }
+    let days = if c.both { starred(c.days, 1, 31) ?? short(c.days) } else { short(c.days) }
+    let weekdays = if c.both && !days.starts_with("*") { starred(c.weekdays, 0, 6) ?? short(c.weekdays) } else { short(c.weekdays) }
+    "${s}${short(c.minutes)} ${short(c.hours)} ${days} ${short(c.months)} ${weekdays}"
+}
+impl std.Show for Cron { fn show(x: Self, mut s: str) { s.push(x.text()) } }
+/// `*/n`, if that is what the values are.
+priv fn starred(set: u64, least: i64, most: i64) -> Option<str> {
+    for step in 2..=most {
+        let all: u64 = 0
+        let n = least
+        while n <= most { all = all | (1u64 << n.to_u64()); n += step }
+        if all == set { return .Some("*/${step}") }
+    }
+    .None
+}
+priv fn short(set: u64) -> str {
+    if set == 0 { return "*" }
+    let all: Vec<i64> = []
+    for n in 0..60i64 { if has(set, n) { all.push(n) } }
+    let out = ""
+    let i: u64 = 0
+    while i < all.len() {
+        if i > 0 { out.push(",") }
+        let end = i + 1
+        let step = if end < all.len() { all[end] - all[i] } else { 0 }
+        while end + 1 < all.len() && all[end + 1] - all[end] == step { end += 1 }
+        if end < all.len() && end - i >= 2 {
+            out.push("${all[i]}-${all[end]}")
+            if step > 1 { out.push("/${step}") }
+            i = end + 1
+        } else { out.push("${all[i]}"); i += 1 }
+    }
+    out
+}
+
+// the wall: a date and time without a zone, as seconds since 1970
+
+priv const DAY_SECS: i64 = 86400
+/// The days a `Timestamp` reaches, and one more for the zones.
+priv const LAST_DAY: i64 = 106753
+priv fn has(set: u64, n: i64) -> bool { (set >> n.to_u64()) & 1 == 1 }
+priv fn fits(set: u64, n: i64) -> bool { set == 0 || has(set, n) }
+priv fn full(set: u64, most: i64) -> u64 { if set == 0 { (1u64 << (most + 1).to_u64()) - 1 } else { set } }
+priv fn at_least(set: u64, n: i64) -> Option<i64> { if n > 63 { return .None }; let rest = set >> n.to_u64(); if rest == 0 { .None } else { .Some(n + rest.trailing_zeros().to_i64()) } }
+priv fn at_most(set: u64, n: i64) -> Option<i64> { if n < 0 { return .None }; let rest = set << (63 - n).to_u64(); if rest == 0 { .None } else { .Some(n - rest.leading_zeros().to_i64()) } }
+priv fn on_day(c: Cron, day: i64, d: std.time.Date) -> bool {
+    // 1970-01-01 was a Thursday
+    let weekday = std.i64.rem_floor(day + 4, 7)
+    if c.days == 0 || c.weekdays == 0 || c.both { fits(c.days, d.day.to_i64()) && fits(c.weekdays, weekday) } else { has(c.days, d.day.to_i64()) || has(c.weekdays, weekday) }
+}
+/// The first time of the day from `from` on, in seconds.
+priv fn time_from(c: Cron, from: i64) -> Option<i64> {
+    let (hours, minutes, seconds) = (full(c.hours, 23), full(c.minutes, 59), full(c.seconds, 59))
+    let (h, m, s) = (from / 3600, from / 60 % 60, from % 60)
+    let first_second = at_least(seconds, 0) ?? 0
+    if has(hours, h) {
+        if has(minutes, m) && at_least(seconds, s) is .Some(second) { return .Some(h * 3600 + m * 60 + second) }
+        if at_least(minutes, m + 1) is .Some(minute) { return .Some(h * 3600 + minute * 60 + first_second) }
+    }
+    let .Some(hour) = at_least(hours, h + 1) else { return .None }
+    .Some(hour * 3600 + (at_least(minutes, 0) ?? 0) * 60 + first_second)
+}
+/// The last one up to `to`.
+priv fn time_to(c: Cron, to: i64) -> Option<i64> {
+    let (hours, minutes, seconds) = (full(c.hours, 23), full(c.minutes, 59), full(c.seconds, 59))
+    let (h, m, s) = (to / 3600, to / 60 % 60, to % 60)
+    let last_second = at_most(seconds, 59) ?? 0
+    if has(hours, h) {
+        if has(minutes, m) && at_most(seconds, s) is .Some(second) { return .Some(h * 3600 + m * 60 + second) }
+        if at_most(minutes, m - 1) is .Some(minute) { return .Some(h * 3600 + minute * 60 + last_second) }
+    }
+    let .Some(hour) = at_most(hours, h - 1) else { return .None }
+    .Some(hour * 3600 + (at_most(minutes, 59) ?? 0) * 60 + last_second)
+}
+priv fn wall_from(c: Cron, w: i64) -> Option<i64> {
+    let day = std.i64.div_floor(w, DAY_SECS)
+    let from = std.i64.rem_floor(w, DAY_SECS)
+    while day <= LAST_DAY {
+        let d = std.time.civil_from_days(day)
+        if !fits(c.months, d.month.to_i64()) {
+            day = std.time.days_from_civil(std.time.add_months(std.time.Date { year: d.year, month: d.month, day: 1 }, 1))
+        } else {
+            if on_day(c, day, d) && time_from(c, from) is .Some(t) { return .Some(day * DAY_SECS + t) }
+            day += 1
+        }
+        from = 0
+    }
+    .None
+}
+priv fn wall_to(c: Cron, w: i64) -> Option<i64> {
+    let day = std.i64.div_floor(w, DAY_SECS)
+    let to = std.i64.rem_floor(w, DAY_SECS)
+    while day >= -LAST_DAY {
+        let d = std.time.civil_from_days(day)
+        if !fits(c.months, d.month.to_i64()) {
+            day = std.time.days_from_civil(std.time.Date { year: d.year, month: d.month, day: 1 }) - 1
+        } else {
+            if on_day(c, day, d) && time_to(c, to) is .Some(t) { return .Some(day * DAY_SECS + t) }
+            day -= 1
+        }
+        to = DAY_SECS - 1
+    }
+    .None
+}
+
+// from the wall to moments
+
+/// When the clocks go back, some times come twice. Which of them run.
+@derive(Eq, Copy, Show)
+pub enum Twice { First, Second, Both }
+
+/// Whether calendar and clock there fit at `t`; what is less than a second doesn't count.
+pub fn Cron.matches(c: Cron, t: std.time.Timestamp, z: fx.datetime.Zone) -> bool {
+    let dt = z.read(t)
+    fits(c.months, dt.date.month.to_i64()) && on_day(c, std.time.days_from_civil(dt.date), dt.date) && fits(c.hours, dt.time.hour.to_i64()) && fits(c.minutes, dt.time.minute.to_i64()) && fits(c.seconds, dt.time.second.to_i64())
+}
+
+/// The first or the last moment within `lo..hi`, which is at most a day or two. Between two changes of the
+/// clocks the wall and the moments run in step, so each such stretch is looked at on its own.
+priv fn within(c: Cron, z: fx.datetime.Zone, lo: i64, hi: i64, twice: Twice, last: bool) -> Option<i64> {
+    let shifts = fx.datetime.shifts_in(z, lo - DAY_SECS, hi + DAY_SECS)
+    let best: Option<i64> = .None
+    let n = shifts.len()
+    for i in 0..=n {
+        let from = lo
+        let to = hi
+        let ahead = if i < n { shifts[i].before } else if n > 0 { shifts[n - 1].after } else { offset(z, lo) }
+        if i > 0 {
+            let s = shifts[i - 1]
+            // the clocks went back: this much comes for the second time
+            let again = if twice == .First { std.num.max<i64>(s.before - s.after, 0) } else { 0 }
+            from = std.num.max<i64>(from, s.at + again)
+            // they went forward: what they skipped runs as if they had not
+            if s.after > s.before { best = better(best, stretch(c, std.num.max<i64>(lo, s.at), std.num.min<i64>(hi, s.at + s.after - s.before), s.before, last), last) }
+        }
+        if i < n {
+            let s = shifts[i]
+            let again = if twice == .Second { std.num.max<i64>(s.before - s.after, 0) } else { 0 }
+            to = std.num.min<i64>(to, s.at - again)
+        }
+        best = better(best, stretch(c, from, to, ahead, last), last)
+    }
+    best
+}
+priv fn offset(z: fx.datetime.Zone, secs: i64) -> i64 { z.rules.offset_at(secs).offset_secs.to_i64() }
+priv fn better(a: Option<i64>, b: Option<i64>, last: bool) -> Option<i64> {
+    let .Some(x) = a else { return b }
+    let .Some(y) = b else { return a }
+    .Some(if last { std.num.max<i64>(x, y) } else { std.num.min<i64>(x, y) })
+}
+priv fn stretch(c: Cron, from: i64, to: i64, ahead: i64, last: bool) -> Option<i64> {
+    if from >= to { return .None }
+    let found = if last { wall_to(c, to - 1 + ahead) } else { wall_from(c, from + ahead) }
+    let .Some(w) = found else { return .None }
+    if w - ahead >= from && w - ahead < to { .Some(w - ahead) } else { .None }
+}
+priv const BILLION: i64 = 1000000000
+/// The whole seconds of a `Timestamp`.
+priv const EDGE: i64 = 9223372036
+
+/// The first time after `t`. None if there is none until 2262, such as for February 30th.
+pub fn Cron.next(c: Cron, t: std.time.Timestamp, z: fx.datetime.Zone, twice: Twice = .First) -> Option<std.time.Timestamp> {
+    let x = std.i64.div_floor(t.ns, BILLION) + 1
+    while x <= EDGE {
+        if within(c, z, x, x + DAY_SECS, twice, false) is .Some(s) { return if s <= EDGE { .Some(std.time.Timestamp { ns: s * BILLION }) } else { .None } }
+        x += DAY_SECS
+        // On to shortly before the wall fits again. No clock is moved by much more than a day.
+        let ahead = offset(z, x)
+        let .Some(w) = wall_from(c, x + ahead - DAY_SECS) else { return .None }
+        x = std.num.max<i64>(x, w - ahead - 2 * DAY_SECS)
+    }
+    .None
+}
+/// The last time before `t`.
+pub fn Cron.prev(c: Cron, t: std.time.Timestamp, z: fx.datetime.Zone, twice: Twice = .First) -> Option<std.time.Timestamp> {
+    let x = std.i64.div_floor(t.ns, BILLION) + (if t.ns % BILLION == 0 { 0 } else { 1 })
+    while x >= -EDGE {
+        if within(c, z, x - DAY_SECS, x, twice, true) is .Some(s) { return if s >= -EDGE { .Some(std.time.Timestamp { ns: s * BILLION }) } else { .None } }
+        x -= DAY_SECS
+        let ahead = offset(z, x)
+        let .Some(w) = wall_to(c, x + ahead + DAY_SECS) else { return .None }
+        x = std.num.min<i64>(x, w - ahead + 2 * DAY_SECS)
+    }
+    .None
+}
+/// The next `n` after `t`, or fewer if there are no more.
+pub fn Cron.upcoming(c: Cron, t: std.time.Timestamp, z: fx.datetime.Zone, n: u64, twice: Twice = .First) -> Vec<std.time.Timestamp> {
+    let all: Vec<std.time.Timestamp> = []
+    let at = t
+    while all.len() < n { let .Some(x) = c.next(at, z, twice) else { break }; all.push(x); at = x }
+    all
+}
+/// The last `n` before `t`, the latest first.
+pub fn Cron.recent(c: Cron, t: std.time.Timestamp, z: fx.datetime.Zone, n: u64, twice: Twice = .First) -> Vec<std.time.Timestamp> {
+    let all: Vec<std.time.Timestamp> = []
+    let at = t
+    while all.len() < n { let .Some(x) = c.prev(at, z, twice) else { break }; all.push(x); at = x }
+    all
+}
+
+/// Sleeps until the next time and gives it; None if there is none. Fails when the scope around it is cancelled. It looks at the clock at least every
+/// minute, so a clock that is set or a machine that slept doesn't put it off. What comes due during
+/// your own work is not made up for. Give the time you got as `after`, and a clock that is set back
+/// doesn't run it again.
+pub fn Cron.wait(c: Cron, z: fx.datetime.Zone, after: Option<std.time.Timestamp> = .None, twice: Twice = .First) -> Option<std.time.Timestamp> needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let now = std.sys.Clock.wall()
+    let from = if after is .Some(a) && a > now { a } else { now }
+    let .Some(due) = c.next(from, z, twice) else { return .None }
+    loop {
+        let left = std.time.between(std.sys.Clock.wall(), due)
+        if left.ns <= 0 { return .Some(due) }
+        std.tasks.sleep(std.num.min<std.time.Duration>(left, fx.duration.minutes(1)))?
+    }
+}

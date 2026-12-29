@@ -1,0 +1,218 @@
+/// `backdrop-filter` and `mix-blend-mode`. GTK has neither, but whoever draws a child can draw what is behind it once more: the box
+/// around it puts that together, which is cheap, for GTK keeps what each widget drew. So there is glass within a window; what is
+/// behind the window is not to be had.
+namespace ui_gtk
+
+/// Draw only the box of a node, without filters, for what is behind another.
+const BACK: u64 = 50
+/// Begin and end the shape and the filters of a glass, on its parent.
+const GLAZE: u64 = 51
+const UNGLAZE: u64 = 52
+
+fn blend_named(css: str) -> gsk.BlendMode {
+    match css {
+        "multiply" => .Multiply, "screen" => .Screen, "overlay" => .Overlay, "darken" => .Darken, "lighten" => .Lighten, "color-dodge" => .ColorDodge
+        "color-burn" => .ColorBurn, "hard-light" => .HardLight, "soft-light" => .SoftLight, "difference" => .Difference, "exclusion" => .Exclusion
+        "hue" => .Hue, "saturation" => .Saturation, "color" => .Color, "luminosity" => .Luminosity
+        _ => .Default
+    }
+}
+
+/// What GSK has no name for: the sum, and what is left of the sum above white.
+const ADDS: i32 = 100
+const TAKES: i32 = 101
+
+fn mode_of(css: str) -> i32 { match css { "plus-lighter" => ADDS, "plus-darker" => TAKES, _ => blend_named(css).to_raw() } }
+
+/// What is drawn until `end_mask` is not to be seen where neither of the two is. Not before GTK 4.10.
+fn cut_to_both(this: gtk.Widget, child: gtk.Widget, behind: [glib.Ref], on: gtk.Snapshot) -> bool needs { Kit } {
+    if !begin_mask(on) { return false }
+    append_all(on, behind)
+    this.snapshot_child(child, on)
+    on.pop()
+    true
+}
+
+/// The color that changes nothing. GTK's drawing with a graphics card mixes wrong what is seen through, such as a soft edge or a shadow;
+/// on this color it is not, and comes to the same. The other modes have no such color.
+fn ground_of(css: gsk.BlendMode) -> Option<u32> {
+    .Some(match css {
+        .Multiply => 0xFFFFFFFFu32
+        .Screen => 0x000000FFu32
+        .Exclusion => 0x000000FFu32
+        .Overlay => 0x808080FFu32
+        .HardLight => 0x808080FFu32
+        .SoftLight => 0x808080FFu32
+        _ => return .None
+    })
+}
+
+/// `child` added to what is behind: half of each, and twice that. On black, or on white where light is taken away, for that counts in
+/// half as well.
+fn draw_added(this: gtk.Widget, child: gtk.Widget, room: Area, takes: bool, behind: [glib.Ref], on: gtk.Snapshot) needs { Kit } {
+    let cut = cut_to_both(this, child, behind, on)
+    let less: f32 = if takes { -1.0f32 } else { 0.0f32 }
+    on.push_color_matrix(graphene.Matrix.init_from_float([if i == 15 { 1.0f32 } else if i % 5 == 0 { 2.0f32 } else { 0.0f32 } for i in 0u64..16]), graphene.Vec4.init(less, less, less, 0.0f32))
+    on.push_cross_fade(0.5)
+    on.append_color(rgba(0x000000FFu32), room.rect())
+    append_all(on, behind)
+    on.pop()
+    on.append_color(rgba(if takes { 0xFFFFFFFFu32 } else { 0x000000FFu32 }), room.rect())
+    this.snapshot_child(child, on)
+    on.pop()
+    on.pop()
+    if cut { end_mask(on) }
+}
+
+fn Spot.is_mixed(s: Spot) -> bool { s.glazed || s.mode != 0 }
+
+/// Where it is in its parent. One that is turned gets the room it would have if it were not.
+fn Spot.area(s: Spot) -> Area { Area { x: s.x + s.e, y: s.y + s.f, width: s.width * s.a.abs(), height: s.height * s.d.abs() } }
+
+fn any_mixed(this: gtk.Widget) -> bool needs { Kit } {
+    let next = kept_some(this.first_child())
+    while next is .Some(child) {
+        if spot_of(child).is_mixed() { return true }
+        next = kept_some(child.next_sibling())
+    }
+    false
+}
+
+/// Draw the children, some of which are mixed. What was drawn is kept until the last one, so that a glass sees another one below it.
+fn draw_mixing(this: gtk.Widget, on: gtk.Snapshot) needs { Kit } {
+    let drawn: Vec<glib.Ref> = []
+    let ground = gtk.Snapshot.new()
+    add_ground(this, this, ground.get())
+    let made = ground.get().to_node()
+    ground.release()
+    if move made is .Some(g) { drawn.push(g.into_ref()) }
+    let next = kept_some(this.first_child())
+    while next is .Some(child) {
+        next = kept_some(child.next_sibling())
+        if !child.mapped() { continue }
+        let own = gtk.Snapshot.new()
+        let s = spot_of(child)
+        if s.is_mixed() { draw_mixed(this, child, s, drawn, own.get()) } else { this.snapshot_child(child, own.get()) }
+        let node = own.get().to_node()
+        own.release()
+        if move node is .Some(n) { on.append_node(n.get()); drawn.push(n.into_ref()) }
+    }
+    for r in drawn { drop_ref<gsk.RenderNode>(r) }
+}
+
+fn append_all(on: gtk.Snapshot, nodes: [glib.Ref]) needs { Kit } { for r in nodes { on.append_node(glib.Handle.wrap<gsk.RenderNode>(r)) } }
+
+fn draw_mixed(this: gtk.Widget, child: gtk.Widget, s: Spot, behind: [glib.Ref], on: gtk.Snapshot) needs { Kit } {
+    if s.glazed {
+        this.snapshot_by(on, s.node * KINDS + GLAZE)
+        append_all(on, behind)
+        this.snapshot_by(on, s.node * KINDS + UNGLAZE)
+    }
+    if s.mode == 0 { this.snapshot_child(child, on); return }
+    // Its shadow is outside of it.
+    let room = s.area().grown(48.0)
+    on.push_clip(room.rect())
+    if s.faded < 1.0 { on.push_opacity(s.faded) }
+    if s.mode >= ADDS {
+        draw_added(this, child, room, s.mode == TAKES, behind, on)
+    } else {
+        let mode = gsk.BlendMode.from_raw(s.mode)
+        let ground = ground_of(mode)
+        let cut = ground is .Some(_) && cut_to_both(this, child, behind, on)
+        on.push_blend(mode)
+        append_all(on, behind)
+        on.pop()
+        if cut && ground is .Some(color) { on.append_color(rgba(color), room.rect()) }
+        this.snapshot_child(child, on)
+        on.pop()
+        if cut { end_mask(on) }
+    }
+    if s.faded < 1.0 { on.pop() }
+    on.pop()
+}
+
+/// What is behind the children of `at`, as `base` sees it: what is behind `at` itself, unless that is a picture of its own, and its box.
+/// Glass outside of it is not seen by glass inside.
+fn add_ground(base: gtk.Widget, at: gtk.Widget, under: gtk.Snapshot) needs { Kit } {
+    let own = spot_of(at)
+    let above = if own.alone { Option<gtk.Widget>.None } else { kept_some(at.parent()) }
+    if above is .Some(p) {
+        if !is_native(p) {
+            add_ground(base, p, under)
+            if as_seen_by(base, p, under) {
+                let next = kept_some(p.first_child())
+                while next is .Some(child) {
+                    if child.handle() == at.handle() { break }
+                    next = kept_some(child.next_sibling())
+                    p.snapshot_child(child, under)
+                }
+                under.restore()
+            }
+        }
+    }
+    if own.node == NOBODY || !as_seen_by(base, at, under) { return }
+    at.snapshot_by(under, own.node * KINDS + BACK)
+    under.restore()
+}
+
+/// Draw as `at` does; to be restored if it says so.
+fn as_seen_by(base: gtk.Widget, at: gtk.Widget, under: gtk.Snapshot) -> bool needs { Kit } {
+    let .Some(zero) = at.compute_point(base, point(0.0, 0.0)) else { return false }
+    let .Some(one) = at.compute_point(base, point(1.0, 1.0)) else { return false }
+    under.save()
+    under.translate(zero)
+    if one.x - zero.x != 1.0f32 || one.y - zero.y != 1.0f32 { under.scale(one.x - zero.x, one.y - zero.y) }
+    true
+}
+
+fn is_native(w: gtk.Widget) -> bool needs { Kit } { gtk.Native.downcast(w) is .Some(n) && { n.release(); true } }
+
+/// GTK does not draw a box again whose neighbour changed; but it asks the one around everything whenever anything changed. Then all
+/// boxes with a glass in them have to draw. It does not ask again for that, as that one is being drawn.
+fn GtkHost.wake_glass(h: GtkHost) needs { Kit } {
+    for node in h.mixed { if kept_some(widget(h.nodes[node.to_u64()].raw).parent()) is .Some(p) { p.queue_draw() } }
+}
+
+fn GtkHost.note_mixed(mut h: GtkHost, node: u32) {
+    h.mixed.retain { n => n != node }
+    let n = h.nodes[node.to_u64()]
+    if n.live && n.spot.is_mixed() { h.mixed.push(node) }
+}
+
+/// What the window has where the app paints nothing.
+fn window_color(dark: bool) -> u32 { if dark { 0x222226FFu32 } else { 0xFAFAFBFFu32 } }
+
+fn GtkHost.draw_back(h: GtkHost, node: u32, on: gtk.Snapshot) needs { Kit } {
+    let s = h.look_now(node)
+    let box = h.drawn_area(node)
+    if node == ui_host.ROOT { on.append_color(rgba(window_color(kept(adw.StyleManager.default()).dark())), box.rect()) }
+    h.paint_own(node, on, s, box)
+}
+
+fn GtkHost.begin_glass(mut h: GtkHost, node: u32, on: gtk.Snapshot) needs { Kit } {
+    let at = node.to_u64()
+    let s = h.look_now(node)
+    let n = h.nodes[at]
+    let box = n.spot.area()
+    if box.width <= 0.0 || box.height <= 0.0 { box = Area { x: box.x, y: box.y, width: 0.0, height: 0.0 } }
+    on.push_opacity(if n.spot.mode != 0 { n.spot.faded } else { widget(n.raw).opacity() })
+    let sharp = Corners.of(s, n.spot.width, n.spot.height)
+    on.push_rounded_clip(rounded(box, sharp.scaled(if n.spot.width > 0.0 { box.width / n.spot.width } else { 1.0 })))
+    let ops = glass_of(n.role, s)
+    let reach = 0.0
+    for o in ops { if o is .Blur(b) { reach += b * 3.0 } }
+    let count = push_filters(on, ops)
+    // Less to blur than the whole window.
+    on.push_clip(box.grown(reach).rect())
+    h.nodes[at].glazed = count + 3
+}
+
+/// The glass of the system, which there is none of here, is a soft one.
+fn glass_of(role: Role, s: fabric.NodeVisuals) -> Vec<tailwind.FilterOp> {
+    if role == .Glass && s.backdrop_filter.is_empty() { [.Blur(12.0), .Saturate(1.4)] } else { s.backdrop_filter.clone() }
+}
+
+fn GtkHost.end_glass(mut h: GtkHost, node: u32, on: gtk.Snapshot) needs { Kit } {
+    for _ in 0..h.nodes[node.to_u64()].glazed { on.pop() }
+    h.nodes[node.to_u64()].glazed = 0
+}

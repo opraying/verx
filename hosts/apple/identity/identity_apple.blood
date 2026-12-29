@@ -1,0 +1,108 @@
+/// Whether it is the owner who holds the device: Touch ID, Face ID, or the password.
+///
+/// ```blood
+/// provide { ui_appkit.AppKit, identity_apple.Mac } { app() }
+/// provide { ui_uikit.UIKit, identity_apple.Phone } { app() }
+/// ```
+///
+/// For Face ID the app has to say what for, in its Info.plist: `NSFaceIDUsageDescription`. Without it an iPhone goes on to the passcode.
+namespace identity_apple
+
+pub bundle Parts = { localauthentication.LocalAuthentication, objc.NotWatchOs, objc.Replies, bell.Ringing }
+
+/// A Mac puts it as "“App” is trying to …", so the first letter becomes a small one.
+pub layer Mac: identity.Identity needs { Parts } {
+    let door: std.sync.Mutex<Door> = std.sync.Mutex.new(Door {});
+    defer closed(move door);
+    fn way() -> Option<identity.By> { way_in() }
+    fn ask(why: str) { door.with { mut d => d.ask(small(why)) } }
+    fn answer() -> identity.Answer { door.with { mut d => d.answer() } }
+    fn end() { door.with { mut d => d.end() } }
+}
+
+/// An iPhone and an iPad show it as it is.
+pub layer Phone: identity.Identity needs { Parts } {
+    let door: std.sync.Mutex<Door> = std.sync.Mutex.new(Door {});
+    defer closed(move door);
+    fn way() -> Option<identity.By> { way_in() }
+    fn ask(why: str) { door.with { mut d => d.ask(why) } }
+    fn answer() -> identity.Answer { door.with { mut d => d.answer() } }
+    fn end() { door.with { mut d => d.end() } }
+}
+
+/// The question that was asked last, if there is one.
+struct Door { asked: Vec<Question> = [] }
+
+fn closed(move door: std.sync.Mutex<Door>) needs { Parts } { std.sync.Mutex.into_inner(move door).close() }
+
+fn Door.ask(mut d: Door, why: str) needs { Parts } { d.end(); d.asked.push(put(why)) }
+fn Door.answer(mut d: Door) -> identity.Answer needs { Parts } { if d.asked.is_empty() { .Waiting } else { d.asked[0].answer_within(0) } }
+fn Door.close(move d: Door) needs { Parts } { let Door { asked } = d; std.Vec.drain_with(move asked) { move q => q.end() } }
+fn Door.end(mut d: Door) needs { Parts } { std.Vec.drain_with(std.mem.take(mut d.asked)) { move q => q.end() } }
+
+/// Not for "PIN" and other words in capitals.
+fn small(why: str) -> str {
+    if why.len() < 2 { return why.clone() }
+    let (a, b) = (why.byte(0), why.byte(1))
+    if a >= 65 && a <= 90 && !(b >= 65 && b <= 90) { "${why[0..1].lower()}${why[1..why.len()]}" } else { why.clone() }
+}
+
+fn way_in() -> Option<identity.By> needs { localauthentication.LocalAuthentication } {
+    let c = localauthentication.LaContext.new()
+    defer c.release()
+    let finger = try { c.get().can_evaluate_policy(.WithBiometrics)?; true } catch { objc.CocoaError { .. } => false }
+    if finger { return .Some(match c.get().biometry_type() { .FaceId | .OpticId => .Face, _ => .Finger }) }
+    let any = try { c.get().can_evaluate_policy(.Authentication)?; true } catch { objc.CocoaError { .. } => false }
+    if any { .Some(.Password) } else { .None }
+}
+
+/// One that is on the screen. `end` takes it back.
+linear struct Question { context: objc.Owned<localauthentication.LaContext>, reply: objc.Reply, known: identity.Answer }
+
+/// With the finger or the face; whoever cannot types the password.
+fn put(why: str) -> Question needs { Parts } {
+    let context = localauthentication.LaContext.new()
+    let reply = objc.Reply.new()
+    put_to(context.get(), why, reply)
+    Question { context, reply, known: .Waiting }
+}
+
+fn put_to(c: localauthentication.LaContext, why: str, reply: objc.Reply) needs { localauthentication.LocalAuthentication, bell.Ringing } {
+    let text = foundation.NsString.from_str(why)
+    let to = reply.to()
+    c.evaluate_policy(.Authentication, text.get(), localauthentication.Blocks.of_bool_optional { yes, wrong =>
+        // 0 is yes, and otherwise it is the number of what went wrong.
+        to.put_i64(0, if yes { 0 } else if wrong is .Some(e) { e.to<foundation.NsError>().code() } else { -1 })
+        to.finish()
+        bell.Bell.named(identity.ANSWERED).ring()
+    })
+    text.release()
+}
+
+/// The reply can be waited for only once, so what it was is kept.
+fn Question.answer_within(mut q: Question, ms: i64) -> identity.Answer needs { objc.Replies } {
+    if q.known == .Waiting {
+        try { q.reply.wait(std.time.millis(ms))? } catch { objc.NoAnswer { .. } => return .Waiting }
+        q.known = answer_of(q.reply.i64_at(0))
+    }
+    q.known.clone()
+}
+
+fn answer_of(code: i64) -> identity.Answer {
+    match code {
+        0 => .Yes
+        // The user left it, another app came in front, or this one took it back.
+        -2 | -4 | -9 => .Not(trouble.cancelled())
+        -1 => .Not(trouble.failed("It was not recognized"))
+        -5 => .Not(trouble.missing("This device has no password"))
+        -8 => .Not(trouble.not_now("Too many tries; the password is needed first"))
+        _ => .Not(trouble.failed("It could not be found out ($code)"))
+    }
+}
+
+fn Question.end(move q: Question) needs { localauthentication.LocalAuthentication, objc.Replies } {
+    let Question { context, reply, .. } = q
+    context.get().invalidate()
+    context.release()
+    reply.end()
+}

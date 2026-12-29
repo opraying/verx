@@ -1,0 +1,281 @@
+namespace fx.jobs
+
+@derive(Eq, Show, fx.schema.Schema)
+struct Item { n: i64 }
+@derive(Eq, Show, fx.schema.Schema)
+struct Named { name: str }
+
+priv fn secs(n: i64) -> std.time.Duration { std.time.seconds(n) }
+priv fn spaced(n: i64) -> Config { Config { wait: secs(n), longest_wait: secs(n) } }
+priv fn items(name: str = "items", config: Config = Config {}) -> Jobs<Item> needs { fx.store.Store } fails { fx.store.StoreError } { open<Item>(name, config)? }
+/// The number of the next job that is due, 0 if there is none.
+priv fn next(j: Jobs<Item>) -> i64 needs { fx.store.Store, std.sys.Clock, std.tasks.Tasks } fails { fx.store.StoreError, std.tasks.Cancelled } {
+    match j.try_take_now(|x: Item, _job: Job| -> Result<i64, str> { .Ok(x.n) })? { .Some(.Ok(n)) => n, .Some(.Err(_)) => -1, .None => 0 }
+}
+/// The next job, which fails; how often it was tried, 0 if none is due.
+priv fn spoil(j: Jobs<Item>, why: str = "boom") -> i64 needs { fx.store.Store, std.sys.Clock, std.tasks.Tasks } fails { fx.store.StoreError, std.tasks.Cancelled } {
+    let tries: i64 = 0
+    let _ = j.try_take_now(|_x: Item, job: Job| -> Result<i64, str> { tries = job.tries.to_i64(); .Err(why.clone()) })?
+    tries
+}
+
+// From the tests of Effect's PersistedQueue.
+test "jobs: in the order they were put in, each once" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let j = items()?
+        defer (move j).release()
+        let a = j.add(Item { n: 1 })?
+        let b = j.add(Item { n: 2 })?
+        assert a != "" && a != b
+        assert j.counts() == Counts { waiting: 2 }
+        assert [next(j)?, next(j)?, next(j)?] == [1, 2, 0]
+        assert j.counts() == Counts {} && fx.store.Store.is_empty()?
+    }
+}
+test "jobs: the work is told the id and how often it was tried, and its failure is given back" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let j = items("items", spaced(2))?
+        defer (move j).release()
+        let id = j.add(Item { n: 42 })?
+        assert j.try_take(|_x: Item, job: Job| -> Result<i64, str> { if job.id == id && job.tries == 1 { .Err("boom") } else { .Ok(0) } })? == .Err("boom")
+        // delays retries
+        assert spoil(j)? == 0
+        std.sys.Clock.sleep(secs(1))
+        assert spoil(j)? == 0
+        std.sys.Clock.sleep(secs(1))
+        assert spoil(j)? == 2
+        std.sys.Clock.sleep(secs(2))
+        assert next(j)? == 42
+    }
+}
+test "jobs: written down first, begun later" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        {
+            let j = items()?
+            defer (move j).release()
+            let a = j.prepare(Item { n: 1 })?
+            let b = j.prepare(Item { n: 2 }, New { id: "two" })?
+            let lost = j.prepare(Item { n: 3 }, New { id: "three" })?
+            assert a.id != "" && fx.store.Store.count()? == 3 && next(j)? == 0 && j.counts() == Counts {}
+            assert j.start(a) == a.id && j.start(b) == "two" && j.start(b) == "two" && next(j)? != 0
+            // One that is there is not written again, and those put in later come later.
+            assert j.start(j.prepare(Item { n: 9 }, New { id: "two" })?) == "two"
+            let _ = j.add(Item { n: 4 })?
+            assert next(j)? != 4 && next(j)? == 4 && next(j)? == 0
+            assert lost.id == "three"
+        }
+        // Nobody began it, but it stands in the store.
+        let j = items()?
+        defer (move j).release()
+        assert next(j)? == 3 && next(j)? == 0
+    }
+}
+test "jobs: how long to wait" {
+    assert [pause(Config {}, n).ns / 1000000000 for n in [1u64, 2, 3, 9, 10, 1000]] == [1, 2, 4, 256, 300, 300]
+    assert [pause(spaced(2), n).ns / 1000000000 for n in [1u64, 2, 50]] == [2, 2, 2] && pause(Config { wait: secs(0) }, 1000).ns == 0
+}
+test "jobs: a delay is not a try, and a negative one is none" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let j = items()?
+        defer (move j).release()
+        let _ = j.add(Item { n: 1 }, New { after: secs(3) })?
+        let _ = j.add(Item { n: 2 }, New { after: secs(-5) })?
+        assert [next(j)?, next(j)?] == [2, 0]
+        std.sys.Clock.sleep(secs(3))
+        assert spoil(j)? == 1
+    }
+}
+test "jobs: an id is taken once, whatever the delay of the second" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let j = items()?
+        defer (move j).release()
+        assert j.add(Item { n: 1 }, New { id: "order/1", after: secs(3) })? == "order/1"
+        assert j.add(Item { n: 2 }, New { id: "order/1" })? == "order/1"
+        assert next(j)? == 0
+        std.sys.Clock.sleep(secs(3))
+        assert next(j)? == 1
+        // also when it is done, unless it was put in with `reuse_id`
+        let _ = j.add(Item { n: 3 }, New { id: "order/1" })?
+        assert next(j)? == 0 && j.counts() == Counts { done: 1 }
+        for n in [4i64, 5] {
+            let _ = j.add(Item { n }, New { id: "again", reuse_id: true })?
+            let _ = j.add(Item { n: 9 }, New { id: "again", reuse_id: true })?
+            assert [next(j)?, next(j)?] == [n, 0]
+        }
+    }
+}
+test "jobs: queues know nothing of each other" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = items("mail")?
+        defer (move a).release()
+        let b = items("mail/old")?
+        defer (move b).release()
+        let _ = a.add(Item { n: 1 }, New { id: "old/x" })?
+        let _ = b.add(Item { n: 2 }, New { id: "x" })?
+        let c = items("mail")?
+        defer (move c).release()
+        assert c.counts() == Counts { waiting: 1 }
+        assert [next(a)?, next(a)?, next(b)?, next(b)?] == [1, 0, 2, 0]
+    }
+}
+test "jobs: given up after the last try, and put back" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let j = items("items", Config { most_tries: 2, wait: secs(0) })?
+        defer (move j).release()
+        let _ = j.add(Item { n: 7 }, New { id: "seven" })?
+        assert [spoil(j)?, spoil(j, "no line")?, spoil(j)?] == [1, 2, 0]
+        let lost = j.failed()
+        assert lost.len() == 1 && lost[0].id == "seven" && lost[0].tries == 2 && lost[0].why == "no line"
+        assert j.read("seven")? == .Some(Item { n: 7 }) && j.read("eight")? is .None
+        // it is still there for the next program
+        let k = items("items", Config { most_tries: 2 })?
+        defer (move k).release()
+        assert k.failed() == lost && next(k)? == 0
+        assert k.retry("seven")? && !k.retry("seven")? && !k.retry("eight")?
+        assert next(k)? == 7 && k.counts() == Counts { done: 1 } && k.read("seven")? is .None
+    }
+}
+test "jobs: what doesn't fit is given up, and the next one is taken" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        { let old = open<Named>("items")?; defer (move old).release(); let _ = old.add(Named { name: "x" }, New { id: "poison" })? }
+        let _ = fx.store.Store.set("jobs/items/broken", "{")?
+        let j = items()?
+        defer (move j).release()
+        let _ = j.add(Item { n: 42 })?
+        assert [next(j)?, next(j)?] == [42, 0]
+        let lost = j.failed()
+        assert [x.id.clone() for x in lost] == ["broken", "poison"] || [x.id.clone() for x in lost] == ["poison", "broken"]
+        assert lost.any({ x => x.why == "Missing key\n  at [\"n\"]" }) && fx.store.Store.has("jobs/items/broken")?
+    }
+}
+/// Opens the queue, takes a job if one is due, and is never heard of again.
+priv fn crash(config: Config) -> Option<Job> needs { fx.store.Store, std.sys.Clock } fails { fx.store.StoreError } {
+    let j = items("items", config)?
+    defer (move j).release()
+    match claimed(j.book, j.room, config)? { .Ready { job, .. } => .Some(job), .Later { .. } => .None }
+}
+test "jobs: a program that stopped during the work" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let config = Config { most_tries: 2, wait: secs(2) }
+        { let j = items()?; defer (move j).release(); let _ = j.add(Item { n: 5 }, New { id: "five" })? }
+        assert crash(config)? == .Some(Job { id: "five", tries: 1 })
+        // it waits first, as after a failure, so that a job that breaks the program doesn't do so at once again
+        assert crash(config)? is .None
+        std.sys.Clock.sleep(secs(2))
+        assert crash(config)? == .Some(Job { id: "five", tries: 2 })
+        std.sys.Clock.sleep(secs(10))
+        assert crash(config)? is .None
+        let j = items("items", config)?
+        defer (move j).release()
+        assert j.counts() == Counts { failed: 1 } && j.failed()[0].why == "the program stopped during the work"
+        assert j.retry("five")? && next(j)? == 5
+    }
+}
+test "jobs: remove and tidy" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let j = items("items", Config { most_tries: 1 })?
+        defer (move j).release()
+        for (n, id) in [(1i64, "done"), (2, "failed"), (3, "waiting")] { let _ = j.add(Item { n }, New { id: id.clone() })? }
+        assert next(j)? == 1 && spoil(j)? == 1
+        std.sys.Clock.sleep(secs(10))
+        // within the time the ids are still known; one that was never done stays however old it is
+        assert j.tidy(secs(30))? == 0 && j.tidy(secs(1))? == 1 && j.counts() == Counts { waiting: 1, failed: 1 }
+        let _ = j.add(Item { n: 4 }, New { id: "failed" })?
+        assert j.tidy(secs(30), .Some(secs(1)))? == 1 && j.counts() == Counts { waiting: 1 }
+        assert j.remove("waiting")? && !j.remove("waiting")? && fx.store.Store.is_empty()?
+        // one that is being done stays
+        let _ = j.add(Item { n: 5 }, New { id: "now" })?
+        assert j.try_take_now(|_x: Item, job: Job| -> Result<bool, fx.store.StoreError> { try { .Ok(j.remove(job.id)?) } catch { e => .Err(e) } })? == .Some(.Ok(false))
+    }
+}
+
+// With threads.
+test "jobs: whoever waits is woken by a new one, and by one that is due" {
+    provide { std.sys.Clock.Live, fx.store.Store.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let j = items()?
+        defer (move j).release()
+        let got = scope {
+            let a = fork { waited(j) }
+            std.sys.Clock.sleep(std.time.millis(20))
+            let _ = j.add(Item { n: 3 }, New { after: std.time.millis(30) }) catch { _ => "" }
+            std.tasks.Task.join_ok(move a)
+        }
+        assert got == 3
+    }
+}
+priv fn waited(j: Jobs<Item>) -> i64 needs { fx.store.Store, std.sys.Clock, std.tasks.Tasks } {
+    let r = try { j.try_take(|x: Item, _job: Job| -> Result<i64, str> { .Ok(x.n) })? } catch { _ => .Err("stopped") }
+    match r { .Ok(n) => n, .Err(_) => -1 }
+}
+test "jobs: work that is stopped gives the job back, without a try" {
+    provide { std.sys.Clock.Live, fx.store.Store.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let j = items()?
+        defer (move j).release()
+        let _ = j.add(Item { n: 42 })?
+        assert stopped(j) && j.counts() == Counts { waiting: 1 }
+        let tries = j.try_take(|_x: Item, job: Job| -> Result<u64, str> { .Ok(job.tries) })?
+        assert tries == .Ok(1)
+        // nor is one begun in a scope that is stopped already
+        let _ = j.add(Item { n: 1 })?
+        assert not_begun(j) && j.counts() == Counts { waiting: 1 }
+    }
+}
+priv fn stopped(j: Jobs<Item>) -> bool needs { fx.store.Store, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let token = std.tasks.scope_token()
+        try { let _ = j.try_take(|_x: Item, _job: Job| -> Result<i64, str> { token.cancel(); .Err("gave up") })?; false } catch { std.tasks.Cancelled { .. } => true, fx.store.StoreError { .. } => false }
+    }
+}
+priv fn not_begun(j: Jobs<Item>) -> bool needs { fx.store.Store, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        std.tasks.scope_token().cancel()
+        try { let _ = j.try_take(|_x: Item, _job: Job| -> Result<i64, str> { .Ok(1) })?; false } catch { std.tasks.Cancelled { .. } => true, fx.store.StoreError { .. } => false }
+    }
+}
+test "jobs: several workers do each job once" {
+    provide { std.sys.Clock.Live, fx.store.Store.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let j = items()?
+        defer (move j).release()
+        let sum: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
+        for n in 1i64..41 { let _ = j.add(Item { n })? }
+        scope {
+            let a = fork { worker(j, sum) }
+            let b = fork { worker(j, sum) }
+            let c = fork { worker(j, sum) }
+            for _ in 0..500 { if fx.store.Store.is_empty() ?? false { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+            std.tasks.scope_token().cancel()
+            let _ = std.tasks.Task.join(move a)
+            let _ = std.tasks.Task.join(move b)
+            let _ = std.tasks.Task.join(move c)
+        }
+        assert sum.load(.Acquire) == 820 && j.counts() == Counts {} && fx.store.Store.is_empty()?
+    }
+}
+priv fn worker(j: Jobs<Item>, sum: std.sync.Atomic<i64>) needs { fx.store.Store, std.sys.Clock, std.tasks.Tasks } {
+    try { j.try_run(|x: Item, _job: Job| -> Result<(), str> { let _ = sum.fetch_add(x.n, .AcqRel); .Ok(()) })? } catch { _ => () }
+}
+
+/// Can't write while `broken` is there.
+priv layer FullDisk(): fx.store.Store needs { fx.store.Store } {
+    fn read(key: str) -> Option<Vec<u8>> fails { fx.store.StoreError } { fx.store.Store.read(key)? }
+    fn write(key: str, bytes: [u8]) fails { fx.store.StoreError } { if fx.store.Store.has("broken")? && key != "broken" { fail fx.store.StoreError { doing: .Write, key: "${key}", why: .Other { text: "full" } } }; fx.store.Store.write(key, bytes)? }
+    fn remove(key: str) fails { fx.store.StoreError } { fx.store.Store.remove(key)? }
+    fn keys(prefix: str) -> Vec<str> fails { fx.store.StoreError } { fx.store.Store.keys(prefix)? }
+}
+test "jobs: a store that can't write" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, std.tasks.Tasks = std.tasks.PoolTasks } {
+        provide { FullDisk } {
+            let j = items()?
+            defer (move j).release()
+            let _ = j.add(Item { n: 1 }, New { id: "a" })?
+            fx.store.Store.set("broken", "")?
+            // not taken in, not begun
+            assert refused(j) && j.counts() == Counts { waiting: 1 }
+            assert try { let _ = next(j)?; false } catch { fx.store.StoreError { .. } => true, std.tasks.Cancelled { .. } => false }
+            assert j.counts() == Counts { waiting: 1 }
+            fx.store.Store.remove("broken")?
+            assert [next(j)?, next(j)?] == [1, 0]
+        }
+    }
+}
+priv fn refused(j: Jobs<Item>) -> bool needs { fx.store.Store, std.sys.Clock } { try { let _ = j.add(Item { n: 2 })?; false } catch { fx.store.StoreError { .. } => true, fx.schema.SchemaError { .. } => false } }

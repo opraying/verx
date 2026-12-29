@@ -1,0 +1,146 @@
+/// The notifications of Android.
+///
+/// ```blood
+/// provide { ui_android.Android, notices_android.System } { app() }
+/// ```
+///
+/// Since Android 13 the user is asked with the first message, and what was sent waits for that. A click brings the app to the front; a button does not,
+/// and starts the app if it does not run any more. There are two channels, one of them silent: the user can change what they do in the settings.
+namespace notices_android
+
+const LEAVE: str = "android.permission.POST_NOTIFICATIONS"
+const LOUD: str = "notices"
+const SILENT: str = "notices.silent"
+/// What a click and a swipe are called beside the names of the buttons.
+const CLICK: str = "open"
+const SWIPE: str = "close"
+const BUTTON: str = "do "
+/// `android.R.drawable.ic_dialog_info`, for an app that has no `ui_android.NOTICE_PICTURE`.
+const PICTURE: i32 = 17301659
+
+pub layer System: notices.Notices needs { ui_android.Kit, ui_android.Views } {
+    let board: std.sync.Mutex<Board> = std.sync.Mutex.new(Board {});
+    fn post(n: notices.Notice) { board.with { mut b => b.post(n) } }
+    fn news() -> Vec<notices.News> { board.with { mut b => b.news() } }
+    fn remove(id: str) { board.with { mut b => b.remove(id) } }
+    fn remove_all() { board.with { mut b => b.remove_all() } }
+}
+
+struct Board {
+    out: Vec<notices.News> = []
+    /// Until the user has said whether they want any.
+    waiting: Vec<notices.Notice> = []
+    asked: bool = false
+    /// The channels are there.
+    ready: bool = false
+}
+
+fn manager() -> Option<jni.Owned<android.app.NotificationManager>> needs { ui_android.Kit, ui_android.Views } { ui_android.here().service<android.app.NotificationManager>() }
+
+/// Android 12 and older ask nobody.
+fn must_ask() -> bool needs { ui_android.Kit, ui_android.Views } {
+    try { provide { jni.Api33.Checked } { !ui_android.has_leave(LEAVE) } } catch { jni.TooOld { .. } => false }
+}
+
+fn Board.post(mut b: Board, n: notices.Notice) needs { ui_android.Kit, ui_android.Views } {
+    if !b.asked && !must_ask() { b.show(n); return }
+    b.waiting.retain { w => w.id != n.id }
+    b.waiting.push(n.clone())
+    if b.asked { return }
+    b.asked = ui_android.ask_leave(notices.NEWS, [LEAVE])
+    if !b.asked { b.give_up(trouble.not_now("there is no window to ask the user in")) }
+}
+
+fn Board.give_up(mut b: Board, why: trouble.Trouble) needs { ui_android.Kit, ui_android.Views } {
+    for n in b.waiting { b.out.push(.Not(n.id.clone(), why.clone())) }
+    b.waiting.clear()
+    ui_android.ring(notices.NEWS)
+}
+
+fn Board.show(mut b: Board, n: notices.Notice) needs { ui_android.Kit, ui_android.Views } {
+    let m = manager()
+    if m is .Some(all) {
+        if !b.ready { make_channels(all.get()); b.ready = true }
+        if all.get().are_notifications_enabled() {
+            let made = made_of(n)
+            all.get().notify_with_tag(.Some(n.id.clone()), 1, made.get())
+            made.release()
+            b.out.push(.Shown(n.id.clone()))
+        } else { b.out.push(.Not(n.id.clone(), trouble.refused("the user wants none from this app"))) }
+    }
+    let _ = jni.release_some(move m)
+    ui_android.ring(notices.NEWS)
+}
+
+/// `IMPORTANCE_DEFAULT` makes a sound, `IMPORTANCE_LOW` does not.
+fn make_channels(m: android.app.NotificationManager) needs { ui_android.Kit, ui_android.Views } {
+    let label = ui_android.app_name()
+    for (id, name, weight) in [(LOUD, label.clone(), 3i32), (SILENT, "$label 🔕", 2i32)] {
+        let one = android.app.NotificationChannel.new(id, name, weight)
+        m.create_notification_channel(one.get())
+        one.release()
+    }
+}
+
+fn made_of(n: notices.Notice) -> jni.Owned<android.app.Notification> needs { ui_android.Kit, ui_android.Views } {
+    let it = android.app.NotificationBuilder.new_with_channel_id(ui_android.here(), if n.sound { LOUD } else { SILENT })
+    defer it.release()
+    let o = it.get()
+    o.set_small_icon_with_int(ui_android.picture_named(ui_android.NOTICE_PICTURE) ?? PICTURE)
+    o.set_content_title(n.title)
+    o.set_content_text(n.body)
+    // All of a long one, when it is pulled open.
+    let long = android.app.NotificationBigTextStyle.new()
+    let _ = jni.release_some(long.get().big_text(n.body))
+    o.set_style(long.get())
+    long.release()
+    o.set_auto_cancel(true)
+    let click = ui_android.later(notices.NEWS, n.id, CLICK, true)
+    o.set_content_intent(click.get())
+    click.release()
+    let swipe = ui_android.later(notices.NEWS, n.id, SWIPE, false)
+    o.set_delete_intent(swipe.get())
+    swipe.release()
+    for (id, words) in n.actions {
+        let press = ui_android.later(notices.NEWS, n.id, "$BUTTON$id", false)
+        o.add_action_with_icon_title_intent(0, words, press.get())
+        press.release()
+    }
+    o.build()
+}
+
+fn Board.news(mut b: Board) -> Vec<notices.News> needs { ui_android.Kit, ui_android.Views } {
+    for s in ui_android.Views.said(notices.NEWS) {
+        if s.intent is .Some(raw) {
+            let i = jni.Handle.wrap<android.content.Intent>(raw)
+            b.hear(i.string_extra(ui_android.ABOUT) ?? "", i.string_extra(ui_android.DO) ?? "")
+            jni.release_ref(raw)
+        } else {
+            b.asked = false
+            if s.allowed { for n in move std.mem.take(mut b.waiting) { b.show(n) } } else { b.give_up(trouble.refused("the user does not allow it")) }
+        }
+    }
+    std.mem.take(mut b.out)
+}
+
+fn Board.hear(mut b: Board, id: str, what: str) needs { ui_android.Kit, ui_android.Views } {
+    if what == CLICK { b.out.push(.Opened(id.clone())); return }
+    if what == SWIPE { b.out.push(.Dismissed(id.clone())); return }
+    // It stays there for a button, unlike elsewhere.
+    b.remove(id)
+    b.out.push(.Chosen(id.clone(), what[BUTTON.len()..].clone()))
+}
+
+fn Board.remove(mut b: Board, id: str) needs { ui_android.Kit, ui_android.Views } {
+    b.waiting.retain { w => w.id != id }
+    let m = manager()
+    if m is .Some(all) { all.get().cancel_with_tag(.Some(id.clone()), 1) }
+    let _ = jni.release_some(move m)
+}
+
+fn Board.remove_all(mut b: Board) needs { ui_android.Kit, ui_android.Views } {
+    b.waiting.clear()
+    let m = manager()
+    if m is .Some(all) { all.get().cancel_all() }
+    let _ = jni.release_some(move m)
+}

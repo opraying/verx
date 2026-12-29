@@ -1,0 +1,295 @@
+/// What Java's compiler wrote about a class: chapter 4 of the Java Virtual Machine Specification.
+namespace android_bindgen
+
+const PUBLIC: u64 = 0x1
+const PROTECTED: u64 = 0x4
+const STATIC: u64 = 0x8
+const FINAL: u64 = 0x10
+const INTERFACE: u64 = 0x200
+const ABSTRACT: u64 = 0x400
+/// Made by the compiler, not by the programmer.
+const SYNTHETIC: u64 = 0x1000
+const ANNOTATION: u64 = 0x2000
+const ENUM: u64 = 0x4000
+
+/// Whether there may be no object, as Android's annotations have it.
+@derive(Copy, Eq) enum Null { Never, Maybe, Unsaid }
+
+enum Constant { None, Int(i64), Float(f32), Double(f64), Text(str) }
+
+struct Field { name: str, type_: str, access: u64, value: Constant, marks: Marks }
+
+/// `names` has those that its own code gives the parameters, or nothing.
+struct Method { name: str, signature: str, access: u64, throws: Vec<str>, gives: Null, takes: Vec<Null>, names: Vec<str> = [], marks: Marks = Marks {} }
+
+struct Class { name: str, parent: str, interfaces: Vec<str>, access: u64, fields: Vec<Field>, methods: Vec<Method>, marks: Marks }
+
+/// What annotations say: whether there may be no object, whether it is only for the library itself, and since which Android there is what it needs.
+@derive(Copy) struct Marks { null: Null = .Unsaid, hidden: bool = false, since: i32 = 0 }
+
+fn Class.is(c: Class, access: u64) -> bool { c.access & access != 0 }
+fn Method.is(m: Method, access: u64) -> bool { m.access & access != 0 }
+fn Field.is(f: Field, access: u64) -> bool { f.access & access != 0 }
+
+struct Cursor { b: Vec<u8>, at: u64 }
+
+fn Cursor.u8(mut c: Cursor) -> u64 {
+    c.at += 1
+    c.b[c.at - 1].to_u64()
+}
+fn Cursor.u16(mut c: Cursor) -> u64 {
+    let high = c.u8()
+    high * 256 + c.u8()
+}
+fn Cursor.u32(mut c: Cursor) -> u64 {
+    let high = c.u16()
+    high * 65536 + c.u16()
+}
+
+/// Names, texts and numbers that the rest of the file refers to.
+struct Pool { texts: Vec<str>, refers: Vec<u64>, numbers: Vec<u64>, tags: Vec<u64> }
+
+fn Pool.text(p: Pool, i: u64) -> str { p.texts[i].clone() }
+fn Pool.name(p: Pool, i: u64) -> str { p.texts[p.refers[i]].clone() }
+
+fn read_pool(mut c: Cursor) -> Pool {
+    let p = Pool { texts: [""], refers: [0], numbers: [0], tags: [0] }
+    let count = c.u16()
+    while p.tags.len() < count {
+        let tag = c.u8()
+        let (text, refers, number) = ("", 0u64, 0u64)
+        match tag {
+            1 => {
+                let n = c.u16()
+                text = std.text.from_utf8_lossy(c.b[c.at..c.at + n])
+                c.at += n
+            }
+            3 | 4 => number = c.u32()
+            5 | 6 => {
+                let high = c.u32()
+                number = high * 4294967296 + c.u32()
+            }
+            7 | 8 | 16 | 19 | 20 => refers = c.u16()
+            15 => c.at += 3
+            _ => c.at += 4
+        }
+        p.texts.push(text)
+        p.refers.push(refers)
+        p.numbers.push(number)
+        p.tags.push(tag)
+        // These count twice.
+        if tag == 5 || tag == 6 {
+            p.texts.push("")
+            p.refers.push(0)
+            p.numbers.push(0)
+            p.tags.push(0)
+        }
+    }
+    p
+}
+
+fn Pool.constant(p: Pool, i: u64) -> Constant {
+    match p.tags[i] {
+        3 => .Int(signed(p.numbers[i]))
+        4 => .Float(f32.from_bits(p.numbers[i].to_u32()))
+        5 => .Int(p.numbers[i].cast_signed())
+        6 => .Double(f64.from_bits(p.numbers[i]))
+        8 => .Text(p.name(i))
+        _ => .None
+    }
+}
+
+fn signed(n: u64) -> i64 { if n >= 0x80000000 { n.cast_signed() - 0x100000000 } else { n.cast_signed() } }
+
+fn read_class(move bytes: Vec<u8>) -> Class {
+    let c = Cursor { b: bytes, at: 8 }
+    let p = read_pool(mut c)
+    let out = Class { name: "", parent: "", interfaces: [], access: c.u16(), fields: [], methods: [], marks: Marks {} }
+    out.name = p.name(c.u16())
+    let parent = c.u16()
+    if parent != 0 { out.parent = p.name(parent) }
+    for _ in 0..c.u16() { out.interfaces.push(p.name(c.u16())) }
+    for _ in 0..c.u16() { out.fields.push(read_field(mut c, p)) }
+    for _ in 0..c.u16() { out.methods.push(read_method(mut c, p)) }
+    for _ in 0..c.u16() {
+        let what = p.text(c.u16())
+        let end = c.u32() + c.at
+        if what == "RuntimeInvisibleAnnotations" { out.marks = read_marks(mut c, p) }
+        if what == "InnerClasses" {
+            for _ in 0..c.u16() {
+                let inner = p.name(c.u16())
+                c.at += 4
+                let access = c.u16()
+                // Only this says whether a class within another is static or protected.
+                if inner == out.name { out.access = out.access | access }
+            }
+        }
+        c.at = end
+    }
+    out
+}
+
+fn read_field(mut c: Cursor, p: Pool) -> Field {
+    let access = c.u16()
+    let name = p.text(c.u16())
+    let out = Field { name, type_: p.text(c.u16()), access, value: .None, marks: Marks {} }
+    for _ in 0..c.u16() {
+        let what = p.text(c.u16())
+        let end = c.u32() + c.at
+        if what == "ConstantValue" { out.value = p.constant(c.u16()) }
+        if what == "RuntimeInvisibleAnnotations" { out.marks = read_marks(mut c, p) }
+        c.at = end
+    }
+    out
+}
+
+fn read_method(mut c: Cursor, p: Pool) -> Method {
+    let access = c.u16()
+    let name = p.text(c.u16())
+    let signature = p.text(c.u16())
+    let n = types_of(signature).len()
+    let out = Method { name, signature, access, throws: [], gives: .Unsaid, takes: [Null.Unsaid for _ in 0..n], names: [], marks: Marks {} }
+    for _ in 0..c.u16() {
+        let what = p.text(c.u16())
+        let end = c.u32() + c.at
+        match what {
+            "Exceptions" => for _ in 0..c.u16() { out.throws.push(p.name(c.u16())) }
+            "RuntimeInvisibleAnnotations" => {
+                out.marks = read_marks(mut c, p)
+                if out.marks.null != .Unsaid { out.gives = out.marks.null }
+            }
+            "RuntimeVisibleTypeAnnotations" | "RuntimeInvisibleTypeAnnotations" => read_type_marks(mut c, p, mut out)
+            "Code" => out.names = read_names(mut c, p, out.signature, access & STATIC != 0)
+            "RuntimeInvisibleParameterAnnotations" => {
+                let count = c.u8()
+                // What the compiler adds in front has none.
+                let first = n - std.num.min(count, n)
+                for i in 0..count {
+                    let null = read_marks(mut c, p).null
+                    if first + i < n && null != .Unsaid { out.takes[first + i] = null }
+                }
+            }
+            _ => {}
+        }
+        c.at = end
+    }
+    out
+}
+
+fn read_marks(mut c: Cursor, p: Pool) -> Marks {
+    let out = Marks {}
+    for _ in 0..c.u16() { read_mark(mut c, p, mut out) }
+    out
+}
+
+fn read_mark(mut c: Cursor, p: Pool, mut out: Marks) {
+    let what = p.text(c.u16())
+    if what.ends_with("/NonNull;") || what.ends_with("/NotNull;") { out.null = .Never }
+    if what.ends_with("/Nullable;") { out.null = .Maybe }
+    // The last is what `media3` may still change.
+    if what.ends_with("/RestrictTo;") || what.ends_with("/UnstableApi;") { out.hidden = true }
+    for _ in 0..c.u16() {
+        c.at += 2
+        // The letter I.
+        if what.ends_with("/RequiresApi;") && c.b[c.at].to_u64() == 73 {
+            c.at += 1
+            out.since = std.num.max(out.since, p.numbers[c.u16()].to_i32())
+        } else { skip_value(mut c) }
+    }
+}
+
+/// The newer annotations belong to a type, and may say something of what is within it. Only what they say of all of it is of use.
+fn read_type_marks(mut c: Cursor, p: Pool, mut x: Method) {
+    for _ in 0..c.u16() {
+        let target = c.u8()
+        let param = 0u64
+        match target {
+            0x00 | 0x01 => c.at += 1
+            0x16 => param = c.u8()
+            0x10 | 0x11 | 0x12 | 0x17 => c.at += 2
+            _ => {}
+        }
+        let whole = true
+        for _ in 0..c.u8() {
+            // 1 is a class within another, which is still the type itself.
+            if c.u8() != 1 { whole = false }
+            c.at += 1
+        }
+        let said = Marks {}
+        read_mark(mut c, p, mut said)
+        if !whole || said.null == .Unsaid { continue }
+        if target == 0x14 { x.gives = said.null }
+        if target == 0x16 && param < x.takes.len() { x.takes[param] = said.null }
+    }
+}
+
+/// The names of the parameters, where the code of the method still has them.
+fn read_names(mut c: Cursor, p: Pool, signature: str, is_static: bool) -> Vec<str> {
+    let types = types_of(signature)
+    let slots: Vec<u64> = []
+    let slot = if is_static { 0u64 } else { 1u64 }
+    for t in types {
+        slots.push(slot)
+        slot += if t == "J" || t == "D" { 2 } else { 1 }
+    }
+    let out: Vec<str> = ["" for _ in 0..types.len()]
+    c.at += 4
+    c.at = c.u32() + c.at
+    c.at = c.u16() * 8 + c.at
+    for _ in 0..c.u16() {
+        let what = p.text(c.u16())
+        let end = c.u32() + c.at
+        if what == "LocalVariableTable" {
+            for _ in 0..c.u16() {
+                let start = c.u16()
+                c.at += 2
+                let name = p.text(c.u16())
+                c.at += 2
+                let at = c.u16()
+                if start != 0 { continue }
+                for i in 0..slots.len() { if slots[i] == at { out[i] = name.clone() } }
+            }
+        }
+        c.at = end
+    }
+    for n in out { if !emit.is_identifier(n) || n.starts_with("_") { return [] } }
+    out
+}
+
+fn skip_value(mut c: Cursor) {
+    match c.u8() {
+        // An enum's, another annotation and a list, by the letters e, @ and [.
+        101 => c.at += 4
+        64 => {
+            c.at += 2
+            for _ in 0..c.u16() {
+                c.at += 2
+                skip_value(mut c)
+            }
+        }
+        91 => for _ in 0..c.u16() { skip_value(mut c) }
+        _ => c.at += 2
+    }
+}
+
+/// The types of what a method takes: `(I[JLjava/lang/String;)V` has `I`, `[J` and `Ljava/lang/String;`.
+fn types_of(signature: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i = 1u64
+    while i < signature.len() && signature.byte(i) != 41 {
+        let start = i
+        while signature.byte(i) == 91 { i += 1 }
+        if signature.byte(i) == 76 { i = signature.find_from(";", i) ?? signature.len() - 1 }
+        i += 1
+        out.push(signature[start..i].clone())
+    }
+    out
+}
+
+fn result_of(signature: str) -> str {
+    let at = signature.find(")") ?? 0
+    signature[at + 1..signature.len()].clone()
+}
+
+/// `Landroid/view/View;` is `android/view/View`.
+fn class_in(type_: str) -> str { if type_.starts_with("L") { type_[1..type_.len() - 1].clone() } else { "" } }

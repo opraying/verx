@@ -1,0 +1,184 @@
+/// What a guest has on the GPU. It is not trusted: the numbers of its own things are its business, but it is not to use up the machine, nor to touch what belongs to somebody else.
+namespace guest_ui
+
+/// All that one page may have on the GPU at once. A phone with 4 GB ends an app at something over 1 GB, and the app around the guest needs most of that; the largest picture that a page has a use for,
+/// 4096 by 4096 with 16 bits a color and all its smaller ones, takes 170 MB.
+const MOST_BYTES: f64 = 268435456.0
+/// Buffers, textures, pipelines and so on, of all views of a page. The gallery has less than 30 for a view.
+const MOST_THINGS: u64 = 4096
+/// Of all views of a page: one for depth and one for its samples is what a view takes. They are as large as the view, which nobody knows before it is laid out and which may be another size later, so they
+/// are counted and not in `MOST_BYTES`.
+const MOST_ATTACHMENTS: u64 = 16
+/// Of all views of a page. They are done with every frame of the display, and the guest is not asked again; what is done once when things are made counts too.
+const MOST_COMMANDS: u64 = 20000
+/// Corners and groups of work in one frame, of all views of a page. A million points of four corners each are 4 million, and a picture of 4096 by 4096 worked out in groups of 8 by 8 takes 262144. A number
+/// that came out wrong is mostly far beyond. This keeps no one out who means harm: how much there is to do for each corner, dot and group is in the shader, and for that there is only `SOON`.
+const MOST_CORNERS: f64 = 16777216.0
+const MOST_GROUPS: f64 = 1048576.0
+/// Milliseconds. If everything on the GPU was lost twice within that time, what the guest draws is the likely reason: a shader without an end.
+const SOON: u64 = 60000
+
+/// For one canvas: what was made, and how large it is.
+struct Purse {
+    owner: u64
+    held: Vec<(webgpu.Id, f64)> = []
+    rooms: Vec<webgpu.Id> = []
+    /// How many commands are repeated.
+    commands: u64 = 0
+    toil: Toil = Toil {}
+    /// What it has is to be dropped before anything else: whoever made it is not there any more, or makes all of it again under other numbers, or the same.
+    anew: bool = false
+}
+
+/// What commands make the GPU do.
+@derive(Copy)
+struct Toil {
+    corners: f64 = 0.0
+    groups: f64 = 0.0
+    /// How much is in a buffer, and a shader may have written it there.
+    unknown: bool = false
+}
+fn Toil.add(mut t: Toil, o: Toil) { t.corners += o.corners; t.groups += o.groups; t.unknown = t.unknown || o.unknown }
+fn toil_of(commands: [webgpu.Command]) -> Toil {
+    let t = Toil {}
+    for c in commands {
+        match c {
+            .Draw { vertex_count, instance_count, .. } => t.corners += vertex_count.to_f64() * instance_count.to_f64()
+            .DrawIndexed { index_count, instance_count, .. } => t.corners += index_count.to_f64() * instance_count.to_f64()
+            .Dispatch { x, y, z } => t.groups += x.to_f64() * y.to_f64() * z.to_f64()
+            .DrawIndirect { .. } | .DrawIndexedIndirect { .. } | .DispatchIndirect { .. } => t.unknown = true
+            _ => {}
+        }
+    }
+    t
+}
+
+/// What the page has on the GPU, and what the guest is to hear of it.
+struct Till {
+    purses: Vec<Purse> = []
+    told: Vec<(u64, Option<str>)> = []
+    bare: Vec<u64> = []
+    /// Those that were told of a problem last. That all is well is said to these only: a turn for each time that something was drawn would be one for nothing.
+    sorry: Vec<u64> = []
+    here: Option<ui_host.GpuHere> = .None
+    /// When everything was lost last.
+    lost: Option<u64> = .None
+    /// It was twice in a short time: nothing more is drawn until the user does something.
+    stopped: bool = false
+}
+
+const STOPPED: str = "The GPU gave up twice on what this page draws. Press anything to try again"
+
+fn Till.at(mut t: Till, owner: u64) -> u64 {
+    for i in 0..t.purses.len() { if t.purses[i].owner == owner { return i } }
+    t.purses.push(Purse { owner })
+    t.purses.len() - 1
+}
+
+/// Whether there is something to tell the guest.
+fn Till.is_full(t: Till) -> bool { !t.told.is_empty() || !t.bare.is_empty() }
+fn Till.hear(mut t: Till, owner: u64, what: Option<str>) {
+    let was = t.sorry.contains(owner)
+    if what is .None && !was { return }
+    t.sorry.retain({ o => o != owner })
+    if what is .Some(_) { t.sorry.push(owner) }
+    // Only the last word counts.
+    t.told.retain({ one => one.0 != owner })
+    t.told.push((owner, what.clone()))
+}
+
+/// The view shows nothing, and all is to be made again. Not if that is so because it was refused: the guest knows, and would be asked for the same for ever.
+fn Till.lacks(mut t: Till, owner: u64) { if !t.bare.contains(owner) && !t.purses.any({ p => p.owner == owner && p.anew }) { t.bare.push(owner) } }
+
+/// Another guest, from the beginning: its numbers are the same as those of the one before.
+fn Till.begin(mut t: Till) {
+    for p in mut t.purses { p.anew = true }
+    t.told = []
+    t.bare = []
+    t.sorry = []
+}
+
+/// Check what is to be drawn, and count it. If it is refused, the guest hears why and makes everything again the next time.
+fn Till.pay(mut t: Till, move f: webgpu.Frame) -> Option<webgpu.Frame> {
+    let owner = f.owner
+    let i = t.at(owner)
+    let why: Option<str> = if t.stopped { .Some(STOPPED) } else { t.refusal(i, f) }
+    if why is .Some(_) {
+        t.purses[i].anew = true
+        t.hear(owner, why)
+        return .None
+    }
+    if !t.purses[i].anew { t.purses[i].count(f); return .Some(move f) }
+    let away: Vec<webgpu.Op> = [webgpu.Op.Drop(h.0) for h in t.purses[i].held]
+    for id in t.purses[i].rooms { away.push(.Drop(id)) }
+    t.purses[i] = Purse { owner }
+    t.purses[i].count(f)
+    let first = webgpu.Frame { owner, setup: move away, commands: [], going: false, opaque: false }
+    .Some(webgpu.Frame.then(move first, move f))
+}
+
+fn Till.refusal(t: Till, i: u64, f: webgpu.Frame) -> Option<str> {
+    if !f.is_own() { return .Some("A view for the GPU uses what is not its own") }
+    let next = if t.purses[i].anew { Purse { owner: f.owner } } else { t.purses[i].clone() }
+    if !next.count(f) { return .Some("A view for the GPU makes the same thing twice") }
+    let (bytes, things, rooms, commands, toil) = (next.bytes(), next.held.len(), next.rooms.len(), next.commands, next.toil)
+    for op in f.setup { if op is .Submit(once) { commands += once.len(); toil.add(toil_of(once.view_of())) } }
+    for j in 0..t.purses.len() {
+        if j == i { continue }
+        let p = t.purses[j]
+        bytes += p.bytes()
+        things += p.held.len()
+        rooms += p.rooms.len()
+        commands += p.commands
+        toil.add(p.toil)
+    }
+    if toil.unknown { return .Some("A view for the GPU draws or works by numbers that are in a buffer (indirect), and nobody can say how much that is. Give the numbers in the command") }
+    if toil.corners > MOST_CORNERS { return .Some("This page draws too much: ${count_of(toil.corners)} corners in a frame, and ${count_of(MOST_CORNERS)} are allowed") }
+    if toil.groups > MOST_GROUPS { return .Some("This page works too much: ${count_of(toil.groups)} groups in a frame, and ${count_of(MOST_GROUPS)} are allowed") }
+    if commands > MOST_COMMANDS { return .Some("This page draws too much: $commands commands, and $MOST_COMMANDS are allowed") }
+    if rooms > MOST_ATTACHMENTS { return .Some("This page has more than $MOST_ATTACHMENTS attachments") }
+    // Written so that what is no number is refused too.
+    if !(bytes <= MOST_BYTES) { return .Some("This page wants more memory of the GPU than ${(MOST_BYTES / 1048576.0).to_u64()} MB") }
+    if things > MOST_THINGS { return .Some("This page has more than $MOST_THINGS things on the GPU") }
+    .None
+}
+
+fn count_of(x: f64) -> str { if x < 1e15 { "${x.to_u64()}" } else { "more than 1000000000000000" } }
+
+fn Purse.bytes(p: Purse) -> f64 { let all = 0.0; for h in p.held { all += h.1 }; all }
+
+/// False: something is made that is there already.
+fn Purse.count(mut p: Purse, f: webgpu.Frame) -> bool {
+    p.commands = f.commands.len()
+    p.toil = toil_of(f.commands.view_of())
+    for op in f.setup {
+        if op.lets_go() is .Some(id) { p.held.retain({ h => h.0 != id }); p.rooms.retain({ r => r != id }) }
+        let .Some(id) = op.makes() else { continue }
+        if p.rooms.contains(id) || p.held.any({ h => h.0 == id }) { return false }
+        if op is .CreateAttachment { .. } { p.rooms.push(id) } else { p.held.push((id, match op.room() { .Some((_, n)) => n, .None => 0.0 })) }
+    }
+    true
+}
+
+/// How the GPU is now.
+fn Till.look(mut t: Till, here: Option<ui_host.GpuHere>, now: u64) {
+    if here == t.here { return }
+    let was = t.here
+    t.here = here
+    if was is .None { return }
+    // It went, with all that was there.
+    let drew = t.purses.any({ p => !p.held.is_empty() })
+    for p in mut t.purses { p.held = []; p.rooms = []; p.commands = 0; p.toil = Toil {} }
+    if !drew { return }
+    if t.lost is .Some(at) && now - std.num.min(at, now) < SOON { t.stopped = true }
+    t.lost = .Some(now)
+}
+
+/// The user did something: what was stopped may try again.
+fn Till.again(mut t: Till) -> bool {
+    if !t.stopped { return false }
+    t.stopped = false
+    t.lost = .None
+    t.bare = [p.owner for p in t.purses]
+    true
+}

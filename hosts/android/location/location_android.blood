@@ -1,0 +1,138 @@
+/// Where the phone is.
+///
+/// ```blood
+/// provide { ui_android.Android, location_android.Rough } { app() }
+/// ```
+///
+/// `Rough` knows it within a few kilometers and asks for no more; with `Exact` the user is asked for the exact place, and may still
+/// give only the rough one. Which of the two the program has is also what its manifest says to the user and to the store.
+/// While the app is not in front it hears nothing.
+namespace location_android
+
+const EXACT: str = "android.permission.ACCESS_FINE_LOCATION"
+const ROUGH: str = "android.permission.ACCESS_COARSE_LOCATION"
+
+pub layer Rough: location.Locator needs { ui_android.Kit, ui_android.Views } {
+    let trail: std.sync.Mutex<Trail> = std.sync.Mutex.new(Trail {});
+    defer left(trail);
+    fn follow(meters: f64) { trail.with { mut t => t.follow(meters, [ROUGH]) } }
+    fn now() -> location.Found { trail.with { mut t => t.now() } }
+    fn end() { trail.with { mut t => t.end() } }
+}
+
+pub layer Exact: location.Locator needs { ui_android.Kit, ui_android.Views } {
+    let trail: std.sync.Mutex<Trail> = std.sync.Mutex.new(Trail {});
+    defer left(trail);
+    // Android 12 asks for nothing when only the exact one is asked for.
+    fn follow(meters: f64) { trail.with { mut t => t.follow(meters, [EXACT, ROUGH]) } }
+    fn now() -> location.Found { trail.with { mut t => t.now() } }
+    fn end() { trail.with { mut t => t.end() } }
+}
+
+struct Trail {
+    /// Owned.
+    ear: Option<jni.Ref> = .None
+    meters: f64 = 0.0
+    found: location.Found = .Looking
+    /// The user is being asked.
+    asks: bool = false
+}
+
+fn left(trail: std.sync.Mutex<Trail>) needs { ui_android.Kit, ui_android.Views } { trail.with { mut t => t.end() } }
+
+fn Trail.follow(mut t: Trail, meters: f64, mays: [str]) needs { ui_android.Kit, ui_android.Views } {
+    t.end()
+    // An answer to a question before this one.
+    t.hear()
+    t.found = .Looking
+    t.meters = std.f64.max(meters, 0.0)
+    if ui_android.has_leave(ROUGH) { t.begin(); return }
+    t.asks = ui_android.ask_leave(location.MOVED, mays)
+    if !t.asks { t.found = .Not(trouble.not_now("There is no window to ask in")) }
+}
+
+fn Trail.end(mut t: Trail) needs { ui_android.Kit, ui_android.Views } {
+    t.asks = false
+    t.found = .Looking
+    let .Some(e) = t.ear else { return }
+    let m = ui_android.here().service<android.location.LocationManager>()
+    if m is .Some(all) {
+        let listener: android.location.LocationListener = jni.Handle.wrap(e)
+        all.get().remove_updates(listener)
+    }
+    let _ = jni.release_some(move m)
+    jni.release_ref(e)
+    t.ear = .None
+}
+
+/// The user has allowed it, at least the rough one.
+fn Trail.begin(mut t: Trail) needs { ui_android.Kit, ui_android.Views } {
+    let m = ui_android.here().service<android.location.LocationManager>()
+    t.found = if m is .Some(all) { t.begin_with(all.get()) } else { .Not(trouble.missing("This phone does not know where it is")) }
+    let _ = jni.release_some(move m)
+}
+
+fn Trail.begin_with(mut t: Trail, all: android.location.LocationManager) -> location.Found needs { ui_android.Kit, ui_android.Views } {
+    let has = all.all_providers()
+    let names: Vec<str> = []
+    for i in 0..has.get().as_collection().size() {
+        let one = has.get().get(i)
+        if one is .Some(o) { names.push(ui_android.words_of(jni.Handle.handle(o.get()))) }
+        let _ = jni.release_some(move one)
+    }
+    has.release()
+    // The first one is all of them together, since Android 12.
+    let way = ""
+    for w in [android.location.LocationManager.FUSED_PROVIDER, android.location.LocationManager.NETWORK_PROVIDER, android.location.LocationManager.GPS_PROVIDER] { if way.is_empty() && names.contains(w) { way = w.clone() } }
+    if way.is_empty() { return .Not(trouble.missing("This phone does not know where it is")) }
+    let ear = android.location.LocationListener.hearing(android.location.LocationListenerHears { on_location_changed: ui_android.rings_with(location.MOVED, "at"), on_provider_enabled: ui_android.rings_for(location.MOVED, "on"), on_provider_disabled: ui_android.rings_for(location.MOVED, "off") })
+    let wrong = try { provide { jni.Api31.Checked } { t.request(all, way, ear.get()) } } catch {
+        jni.TooOld { .. } => {
+            // They have no way to say how close it is to be, but by where it comes from.
+            if t.is_close() && names.contains(android.location.LocationManager.GPS_PROVIDER) { way = "${android.location.LocationManager.GPS_PROVIDER}" }
+            try { jni.attempt() { all.request_location_updates(way, 1000, t.meters.to_f32(), ear.get()) }?; "" } catch { jni.Thrown { what } => ui_android.plain_words(what) }
+        }
+    }
+    if !wrong.is_empty() { ear.release(); return .Not(trouble.failed(wrong)) }
+    t.ear = .Some(ear.into_ref())
+    if !all.is_location_enabled() { return .Not(trouble.refused(OFF)) }
+    // What is known already, if it is of the last two minutes; the next one takes a while.
+    let last = all.last_known_location(way)
+    let out: location.Found = if last is .Some(l) && android.os.SystemClock.elapsed_realtime_nanos() - l.get().elapsed_realtime_nanos() < 120_000_000_000 { .At(spot_of(l.get())) } else { .Looking }
+    let _ = jni.release_some(move last)
+    out
+}
+
+/// Within that it takes satellites; without being told so Android asks only the networks around, which know it within a street or two.
+fn Trail.is_close(t: Trail) -> bool { t.meters < 100.0 }
+
+fn Trail.request(t: Trail, all: android.location.LocationManager, way: str, ear: android.location.LocationListener) -> str needs { ui_android.Kit, ui_android.Views, jni.Api31 } {
+    let b = android.location.LocationRequestBuilder.new_with_interval_millis(1000)
+    b.get().set_quality(if t.is_close() { android.location.LocationRequest.QUALITY_HIGH_ACCURACY } else if t.meters < 1000.0 { android.location.LocationRequest.QUALITY_BALANCED_POWER_ACCURACY } else { android.location.LocationRequest.QUALITY_LOW_POWER })
+    b.get().set_min_update_distance_meters(t.meters.to_f32())
+    let wish = b.get().build()
+    b.release()
+    let runs = ui_android.here().main_executor()
+    let wrong = if runs is .Some(r) { try { jni.attempt() { all.request_location_updates_with_location_request_executor(way, wish.get(), r.get(), ear) }?; "" } catch { jni.Thrown { what } => ui_android.plain_words(what) } } else { "This phone does not know where it is" }
+    let _ = jni.release_some(move runs)
+    wish.release()
+    wrong
+}
+
+const OFF: str = "Knowing the place is turned off on this phone"
+
+fn spot_of(l: android.location.Location) -> location.Spot needs { ui_android.Kit } { location.Spot { north: l.latitude(), east: l.longitude(), within: if l.has_accuracy() { l.accuracy().to_f64() } else { 0.0 } } }
+
+fn Trail.hear(mut t: Trail) needs { ui_android.Kit, ui_android.Views } {
+    for s in ui_android.Views.said(location.MOVED) {
+        let spot: Option<location.Spot> = if s.object is .Some(o) { let at = spot_of(jni.Handle.wrap(o)); jni.release_ref(o); .Some(at) } else { .None }
+        if s.what.is_empty() {
+            // Of two questions one yes is enough.
+            if t.asks { t.asks = false; if ui_android.has_leave(ROUGH) { t.begin() } else { t.found = .Not(trouble.refused("The app may not know where the phone is")) } }
+        } else if t.ear is .Some(_) {
+            match s.what { "at" => if spot is .Some(at) { t.found = .At(at) }, "off" => t.found = .Not(trouble.refused(OFF)), _ => if !(t.found is .At(_)) { t.found = .Looking } }
+        }
+    }
+}
+
+fn Trail.now(mut t: Trail) -> location.Found needs { ui_android.Kit, ui_android.Views } { t.hear(); t.found.clone() }

@@ -1,0 +1,179 @@
+/// The dialogs for files, by the Windows App SDK, which shows them while the window goes on.
+///
+/// ```blood
+/// provide { ui_winui.WinUi3, std.sys.Host, file_panel_win.Windows, file_panel.Files.ByPath } { app() }
+/// ```
+///
+/// They begin in the folder the user had open last: this version of the SDK takes no other, so `Wanted.from` is not heard.
+namespace file_panel_win
+
+pub layer Windows: file_panel.FilePanels needs { ui_winui.Kit, ui_winui.Views, std.Unsafe, std.sys.Fs } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {});
+    defer closed(desk);
+    fn choose(w: file_panel.Wanted) -> u64 fails { trouble.Trouble } { let n = desk.with { mut d => d.choose(w) }; n? }
+    fn save(name: str, bytes: [u8]) -> u64 fails { trouble.Trouble } { let b = bytes.to_vec(); let n = desk.with { mut d => d.place(name, .Some(b)) }; n? }
+    fn place(name: str) -> u64 fails { trouble.Trouble } { let n = desk.with { mut d => d.place(name, .None) }; n? }
+    fn has_paths() -> bool { true }
+    fn answer(panel: u64) -> file_panel.Answer { desk.with { mut d => d.answer(panel) } }
+    fn end(panel: u64) { desk.with { mut d => if panel == d.last { d.clear() } } }
+}
+
+/// What is asked, and who knows the answer. It owns a reference.
+@derive(Copy)
+enum Asked { File(win32.Ref), Files(win32.Ref), Folder(win32.Ref) }
+fn Asked.handle(a: Asked) -> win32.Ref { match a { .File(r) | .Files(r) | .Folder(r) => r } }
+
+struct Desk {
+    asked: Option<Asked> = .None
+    /// The window that waits for it.
+    window: win32.Hwnd = win32.Hwnd.NONE
+    last: u64 = 0
+    /// What `save` is to write.
+    bytes: Option<Vec<u8>> = .None
+    said: Option<file_panel.Answer> = .None
+}
+
+fn closed(desk: std.sync.Mutex<Desk>) needs { ui_winui.Kit } { desk.with { mut d => d.clear() } }
+
+fn Desk.clear(mut d: Desk) needs { ui_winui.Kit } {
+    if d.asked is .Some(a) {
+        // The SDK has no way to take it back. It is closed as if the user had left it.
+        if d.said is .None { try {
+            let dialog = windowing.get_window(d.window, .EnabledPopup)?
+            if dialog != d.window { windowing.post_message(dialog, windowing.WM_CLOSE, 0, 0)? }
+        } catch { win32.Error { .. } => {} } }
+        win32.adopted<win32.IUnknown>(a.handle()).release()
+    }
+    d.asked = .None
+    d.bytes = .None
+    d.said = .None
+}
+
+fn Desk.choose(mut d: Desk, w: file_panel.Wanted) -> Result<u64, trouble.Trouble> needs { ui_winui.Kit, ui_winui.Views } {
+    let (window, token) = d.begin() ?? return .Err(trouble.not_now("There is no window to ask in"))
+    d.waits(try { ask(w, window, token)? }, .None)
+}
+
+fn Desk.place(mut d: Desk, name: str, bytes: Option<Vec<u8>>) -> Result<u64, trouble.Trouble> needs { ui_winui.Kit, ui_winui.Views } {
+    let (window, token) = d.begin() ?? return .Err(trouble.not_now("There is no window to ask in"))
+    d.waits(try { ask_place(name, window, token)? }, bytes)
+}
+
+/// In place of the one before.
+fn Desk.begin(mut d: Desk) -> Option<(win32.Hwnd, u64)> needs { ui_winui.Kit, ui_winui.Views } {
+    d.clear()
+    d.window = ui_winui.front_window()
+    d.last += 1
+    if d.window.is_some() { .Some((d.window, ui_winui.rings(file_panel.ANSWERED, d.last.to_u32()))) } else { .None }
+}
+
+fn Desk.waits(mut d: Desk, asked: Result<Asked, win32.Error>, bytes: Option<Vec<u8>>) -> Result<u64, trouble.Trouble> needs { ui_winui.Kit } {
+    let a = match asked { .Ok(a) => a, .Err(e) => return .Err(ui_winui.trouble_of(e)) }
+    d.asked = .Some(a)
+    d.bytes = bytes.clone()
+    .Ok(d.last)
+}
+
+fn Desk.answer(mut d: Desk, panel: u64) -> file_panel.Answer needs { ui_winui.Kit, ui_winui.Views, std.sys.Fs } {
+    let heard = false
+    for s in ui_winui.Views.said(file_panel.ANSWERED) {
+        if s.number.to_u64() == d.last { heard = true }
+        if s.with is .Some(r) { win32.adopted<win32.IUnknown>(r).release() }
+    }
+    if panel == 0 || panel != d.last { return .Over }
+    if d.said is .Some(a) { return a.clone() }
+    let .Some(asked) = d.asked else { return .Over }
+    if !heard { return .Waiting }
+    // It has no result if the user left it.
+    let paths = try { paths_of(asked)? } catch { win32.Error { .. } => [] }
+    let a: file_panel.Answer = if paths.is_empty() { .Not(trouble.cancelled()) } else if d.bytes is .Some(b) { written(paths[0], b) } else { .Files([file_at(p) for p in paths]) }
+    d.bytes = .None
+    d.said = .Some(a.clone())
+    a
+}
+
+fn written(path: str, bytes: [u8]) -> file_panel.Answer needs { std.sys.Fs } {
+    match file_panel.written(path, bytes) { .Saved(_) => .Saved(file_at(path)), other => other }
+}
+
+/// `file_panel.File.at` knows the other slash only.
+fn file_at(path: str) -> file_panel.File {
+    let name = path.clone()
+    for part in path.split("\\") { if part != "" { name = part.clone() } }
+    file_panel.File { name, address: path.clone() }
+}
+
+fn as_a<T: win32.Interface>(r: win32.Ref) -> T { win32.Interface.wrap<T>(r) }
+
+fn paths_of(a: Asked) -> Vec<str> needs { ui_winui.Kit } fails { win32.Error } {
+    match a {
+        .File(r) => {
+            let one = as_a<windows_app.PickFileResultOperation>(r).results()?
+            defer one.release()
+            [one.get().path()?]
+        }
+        .Folder(r) => {
+            let one = as_a<windows_app.PickFolderResultOperation>(r).results()?
+            defer one.release()
+            [one.get().path()?]
+        }
+        .Files(r) => {
+            let all = as_a<windows_app.PickFileResultVectorViewOperation>(r).results()?
+            defer all.release()
+            let out: Vec<str> = []
+            for i in 0..all.get().size()? {
+                let one = all.get().at(i)?
+                defer one.release()
+                out.push(one.get().path()?)
+            }
+            out
+        }
+    }
+}
+
+/// The SDK calls a window by the number of its handle.
+fn id_of(window: win32.Hwnd) -> winui.WindowId { winui.WindowId { value: window.raw } }
+
+fn ask(w: file_panel.Wanted, window: win32.Hwnd, token: u64) -> Asked needs { ui_winui.Kit } fails { win32.Error } {
+    if w.folder {
+        let p = windows_app.FolderPicker.new(id_of(window))?
+        defer p.release()
+        if !w.button.is_empty() { p.get().set_commit_button_text(w.button)? }
+        let asked = p.get().pick_single_folder_async()?.into_ref()
+        as_a<windows_app.PickFolderResultOperation>(asked).tell(token)?
+        return .Folder(asked)
+    }
+    let p = windows_app.FileOpenPicker.new(id_of(window))?
+    defer p.release()
+    if !w.button.is_empty() { p.get().set_commit_button_text(w.button)? }
+    let endings = p.get().file_type_filter()?
+    let named = try { if w.endings.is_empty() { endings.get().append("*")? }; for e in w.endings { endings.get().append(".$e")? } }
+    endings.release()
+    if named is .Err(e) { fail e }
+    if w.many {
+        let asked = p.get().pick_multiple_files_async()?.into_ref()
+        as_a<windows_app.PickFileResultVectorViewOperation>(asked).tell(token)?
+        return .Files(asked)
+    }
+    let asked = p.get().pick_single_file_async()?.into_ref()
+    as_a<windows_app.PickFileResultOperation>(asked).tell(token)?
+    .File(asked)
+}
+
+fn ending_of(name: str) -> str {
+    let out = ""
+    let parts = [p.clone() for p in name.split(".")]
+    if parts.len() > 1 { out = ".${parts[parts.len() - 1]}" }
+    out
+}
+
+fn ask_place(name: str, window: win32.Hwnd, token: u64) -> Asked needs { ui_winui.Kit } fails { win32.Error } {
+    let p = windows_app.FileSavePicker.new(id_of(window))?
+    defer p.release()
+    p.get().set_suggested_file_name(name)?
+    let ending = ending_of(name)
+    if !ending.is_empty() { p.get().set_default_file_extension(ending)? }
+    let asked = p.get().pick_save_file_async()?.into_ref()
+    as_a<windows_app.PickFileResultOperation>(asked).tell(token)?
+    .File(asked)
+}

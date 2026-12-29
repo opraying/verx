@@ -1,0 +1,716 @@
+/// A window and what goes on in it. WinUI has the loop: it calls for each event, and the app is shown again after each.
+namespace ui_winui
+
+const MOVED: u64 = 0xB100_D000_0000_0002
+const DOWN: u64 = 0xB100_D000_0000_0003
+const UP: u64 = 0xB100_D000_0000_0004
+const LEFT: u64 = 0xB100_D000_0000_0005
+const LOST: u64 = 0xB100_D000_0000_0006
+const SIZED: u64 = 0xB100_D000_0000_0007
+const SCALED: u64 = 0xB100_D000_0000_0008
+const THEMED: u64 = 0xB100_D000_0000_0009
+const RANG: u64 = 0xB100_D000_0000_000A
+const CLOSED: u64 = 0xB100_D000_0000_000B
+const KEY: u64 = 0xB100_D000_0000_000C
+const KEY_UP: u64 = 0xB100_D000_0000_000D
+const ACTIVATED: u64 = 0xB100_D000_0000_000E
+const SHIFTED: u64 = 0xB100_D000_0000_000F
+/// A popover is on the screen. What waits for that comes with the loop.
+const OPENED: u64 = 0xB100_D000_0000_0010
+/// The user closed a further window, and WinUI is done with telling so.
+const DISMISSED: u64 = 0xB100_D000_0000_002E
+/// The user chose other colors or a larger text for all of Windows.
+const TASTE: u64 = 0xB100_D000_0000_0048
+/// What was drawn on surfaces is gone.
+const WIPED: u64 = 0xB100_D000_0000_005C
+/// Another one of this app was started and ended again, or Windows has something for it to open.
+const ARRIVED: u64 = 0xB100_D000_0000_002F
+/// Work in the background has an answer.
+const WOKEN: u64 = 0xB100_D000_0000_0056
+/// WinUI is about to show a frame.
+const FRAME: u64 = 0xB100_D000_0000_0011
+
+/// The window of an app that is open, and its clock. It owns a reference to each.
+struct Stage {
+    /// WinUI has given the root a size.
+    laid_out: bool = false
+    window: win32.Ref = win32.Ref.NONE,
+    clock: win32.Ref = win32.Ref.NONE,
+    /// What the user set for all of Windows.
+    settings: win32.Ref = win32.Ref.NONE,
+    /// What the app knows of whether the user is there.
+    presence: ui_host.Presence = .Front,
+    /// The session of the user is at its end.
+    ending: bool = false,
+    resuming: Resuming = Resuming {},
+    /// The `ThemeSettings`, which knows of the contrast themes.
+    themes: win32.Ref = win32.Ref.NONE,
+    /// Whether the content goes up to the upper edge.
+    bare: bool = false,
+    /// The app may draw the bar, and does so now. What the window is called otherwise, and whether it is bare anyway.
+    by_app: bool = false,
+    headed: bool = false,
+    plain_title: str = "",
+    always_bare: bool = false,
+    /// The three buttons of Windows are as high as a high bar.
+    tall: bool = false,
+    /// The parts that move it, which Windows knows, and how much the app had changed then.
+    grips: Vec<taffy.Rect> = [],
+    /// Files that were let go here.
+    falling: Option<Falling> = .None,
+    seen: Option<u64> = .None,
+    /// Told of each frame, while something moves.
+    ticking: Option<winrt.EventRegistrationToken> = .None,
+    /// The element all others are in, which the layer keeps.
+    root: win32.Ref = win32.Ref.NONE,
+    open: bool = false,
+    /// Whether the screens are to be read again, how often they were, and which the window was on then.
+    screens_old: bool = true,
+    screens_read: u64 = 0,
+    screen: gdi.Hmonitor = gdi.Hmonitor.NONE,
+    /// Addresses the app is to hear of.
+    arrived: Vec<str> = [],
+    /// From the list of the taskbar.
+    chosen: Vec<str> = [],
+    told: u64 = 0,
+    clicks: Clicks = Clicks {},
+    touch: Touch = Touch {},
+    cursor: fabric.CursorMode = .Auto,
+    /// The surface whose element shows it.
+    cursor_on: u32 = 0,
+    /// What went to standard error.
+    troubles: Vec<str> = [],
+    wrong: Option<win32.Error> = .None,
+}
+
+/// Presses in quick succession at one place.
+@derive(Copy)
+struct Clicks { count: i64 = 0, at: u64 = 0, x: f64 = 0.0, y: f64 = 0.0 }
+
+fn Clicks.press(mut c: Clicks, now: u64, x: f64, y: f64) needs { Kit } {
+    let again = now - c.at <= windowing.get_double_click_time().to_u64() && std.f64.abs(x - c.x) <= 4.0 && std.f64.abs(y - c.y) <= 4.0
+    c = Clicks { count: if again { c.count + 1 } else { 1 }, at: now, x, y }
+}
+
+/// Milliseconds since the machine started.
+fn clock() -> u64 needs { Kit } { kernel.get_tick_count64() }
+
+/// Show `app` in a window until it is closed. Call it on the main thread, once in a process. `perform` carries out one command and may
+/// answer with a message. `shell` is a title or a `ui_host.Shell`. Mistakes in the view, and what WinUI is not asked for yet, are
+/// written to standard error.
+pub fn run<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work, S: ui_host.AsShell>(mut app: ui_host.Window<A, Msg, Cmd, Work>, shell: S, perform: |Cmd| -> Option<Msg> from {})
+    needs { Kit, std.Unsafe, ui_host.Platform, Views, std.sys.Stdio } fails { win32.Error } {
+    let look = shell.as_shell()
+    run_watched(mut app, look, perform, { _, _ => })?
+}
+
+/// `run` for an app that works in the background, as `ui_appkit.run_with`: `wake` goes to the line that does the work.
+pub fn run_with<A: ui_host.App<Msg, Cmd, Work>, Msg: std.Portable + std.Shareable, Cmd, Work: std.Portable + std.Shareable, S: ui_host.AsShell>(
+    mut app: ui_host.Window<A, Msg, Cmd, Work>, shell: S, mut desk: ui_work.Desk<Work, Msg>, perform: |Cmd| -> Option<Msg> from {},
+) needs { Kit, std.Unsafe, ui_host.Platform, Views, std.sys.Stdio } fails { win32.Error } {
+    let look = shell.as_shell()
+    let .Some(at) = set_up(look)? else { return }
+    let ended = try { winui.run { m =>
+        turn(mut app, mut at, m, look, perform)
+        while at.open && at.wrong is .None {
+            app.hand_over(mut desk)
+            app.collect(desk)
+            // Some answers are here already.
+            if !app.has_mail() { break }
+            show_again(mut app, mut at, perform)
+        }
+        if at.ending { finish(desk) }
+        tell(app, mut at)
+    }? }
+    // What was asked for just before the window closed, a save for example.
+    app.hand_over(mut desk)
+    clear_up(mut at)
+    if ended is .Err(e) { fail e }
+    if at.wrong is .Some(e) { fail e }
+}
+
+/// Ends the wait of `run_with`. For any thread.
+pub fn wake() needs { windowing.Bell } { windowing.ring(WOKEN, 0) }
+
+/// The same as `run`, with somebody who is told of each message once the app has dealt with it, as the tests are.
+fn run_watched<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, shell: ui_host.Shell, perform: |Cmd| -> Option<Msg> from {}, watch: |windowing.Message, Stage| -> ())
+    needs { Kit, std.Unsafe, ui_host.Platform, Views, std.sys.Stdio } fails { win32.Error } {
+    let .Some(at) = set_up(shell)? else { return }
+    let ended = try { winui.run { m =>
+        turn(mut app, mut at, m, shell, perform)
+        tell(app, mut at)
+        watch(m, at)
+    }? }
+    clear_up(mut at)
+    if ended is .Err(e) { fail e }
+    if at.wrong is .Some(e) { fail e }
+}
+
+/// None if another one of this app is open, which hears of it.
+fn set_up(shell: ui_host.Shell) -> Option<Stage> needs { Kit, std.Unsafe } fails { win32.Error } {
+    let _ = winrt.use_app_runtime(1, 8, true)?
+    let .Some(arrived) = move_in(shell.id)? else { return .None }
+    windowing.draw_at_density_of_screen()?
+    if shell.shelves_pictures { ui_pictures.shelve(shell.id) }
+    .Some(Stage { arrived })
+}
+
+fn clear_up(mut at: Stage) needs { Kit } {
+    let_fall(at.falling)
+    for r in [at.clock, at.themes, at.settings, at.window] { let_go(r) }
+}
+
+/// Deals with one message. After what goes wrong here the loop ends.
+fn turn<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, m: windowing.Message, shell: ui_host.Shell, perform: |Cmd| -> Option<Msg> from {})
+    needs { Kit, std.Unsafe, ui_host.Platform, Views } {
+    try {
+        hear(mut app, mut at, m, shell)?
+        if at.open { present(mut app, mut at, perform)? }
+    } catch { win32.Error { code } => at.give_up(code) }
+}
+
+fn show_again<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, perform: |Cmd| -> Option<Msg> from {}) needs { Kit, std.Unsafe, ui_host.Platform, Views } {
+    try { present(mut app, mut at, perform)? } catch { win32.Error { code } => at.give_up(code) }
+}
+
+fn Stage.give_up(mut at: Stage, code: i32) needs { Kit, Views } {
+    at.wrong = .Some(win32.Error { code })
+    // One that belongs to this window must not be left behind: WinUI would crash.
+    try { Views.close_further()? } catch { win32.Error { .. } => {} }
+    try { winui.quit()? } catch { win32.Error { .. } => {} }
+}
+
+fn hear<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, m: windowing.Message, shell: ui_host.Shell)
+    needs { Kit, std.Unsafe, ui_host.Platform, Views } fails { win32.Error } {
+    if winrt.is_told(m, winui.LAUNCHED) {
+        if shell.bar == .App { app.scene.leaves_window_head() } else { app.scene.draws_window_bar() }
+        open(app, mut at, shell)?
+        // Before the app is shown, so that nothing else is seen.
+        if take_kept() is .Some(text) { app.hear(.Resumed(text)) }
+        return
+    }
+    if Views.is_abroad(m.hwnd) && m.id == windowing.WM_ENDSESSION {
+        // Another app may still have said no.
+        if m.wparam != 0 && at.open { session_ends(mut app, mut at)? }
+        return
+    }
+    if Views.is_abroad(m.hwnd) && is_about_screens(m) { at.screens_old = true }
+    if Views.is_abroad(m.hwnd) { if Views.hear_abroad(m) is .Some(asking) { ask_beside_clock(asking)? }; return }
+    if m.id != windowing.TOLD || !at.open { return }
+    if winrt.is_told(m, SHARED) {
+        let args = win32.needed(m.told_with<windows_core.DataRequestedEventArgs>())?
+        defer args.release()
+        hand_over(args.get(), Views.offered())?
+        Views.taken()
+        return
+    }
+    if winrt.is_told(m, ARRIVED) {
+        let given = win32.needed(m.told_with<windows_app.AppActivationArguments>())?
+        defer given.release()
+        for a in addresses_in(given.get())? { at.arrived.push(a.clone()) }
+        bring_up(at.window)?
+        return
+    }
+    if winrt.is_told(m, WIPED) { Views.surfaces_lost(); return }
+    if is_bell(m.wparam) {
+        let (name, said) = bell_in(m)
+        Views.hear_bell(name, said)
+        return
+    }
+    let (what, node) = parts_of(m.wparam)
+    match what {
+        PAGE_GROWS | PAGE_CHANGED | FILM_OPEN | FILM_SOUGHT | FILM_ENDED | GOT | GONE | TYPED | SHOWN | SELECTED | COMPOSING | COMPOSED | FOLDED | DONE | HELD | ACTED => Views.told(what, node)
+        CLOSING | ANSWERED | ENDED | TIPPED | PROPOSED | SETTLED | BY_LETTER => hear_extra(m, what, node)?
+        PAGE_READY | PAGE_BEGINS | PAGE_ENDED | PAGE_BRANCHES | PAGE_FAILED | FILM_FAILED => hear_embedded(m, what, node)?
+        FETCHED => Views.fetched(node)
+        CHOSEN => Views.chosen(node)
+        TOOL_HIT => Views.tool_hit(node)
+        WENT_BACK => Views.way_back_hit(node)
+        BAR_SIZED => Views.bar_sized(node)
+        BAR_KEY => hear_bar_key(mut app, m)?
+        STRAYED => {
+            let args = win32.needed(m.told_with<winui.RoutedEventArgs>())?
+            defer args.release()
+            let from = args.get().original_source()?
+            defer from.release()
+            Views.bring_back(node, from.get().handle())
+        }
+        LOADED => if Views.was_early(node) { app.scene.measure_again(node) }
+        SET => Views.number(node, unwire(m.lparam))
+        KEY | KEY_UP => hear_key(mut app, m, what == KEY_UP)?
+        HELD_OVER | HELD_OFF | LET_GO | NAMED => hear_drop(mut app, mut at, m, what, node)?
+        VIEW | GRIPPED | UNGRIPPED | MOVES_ON => hear_grip(mut app, mut at.touch, m, what, node)?
+        WHEELED_IN => {
+            let args = win32.needed(m.told_with<winui.PointerRoutedEventArgs>())?
+            defer args.release()
+            wheel_in(app, mut at.touch, node, args.get())?
+        }
+        MOVED | DOWN | UP | LEFT | LOST | WHEELED => hear_pointer(mut app, mut at, m, what, node)?
+        ACTIVATED => {
+            let args = win32.needed(m.told_with<winui.WindowActivatedEventArgs>())?
+            defer args.release()
+            let left = args.get().window_activation_state()? is .Deactivated
+            app.holds(if left { ui_host.Held {} } else { holding_now() })
+            if left { let _ = app.cancel(); app.dismiss_all() } else if node == ui_host.ROOT || Views.is_further(node) {
+                app.scene.brought_up(node)
+                Views.brought_up(node)
+            }
+            look_who(mut app, mut at)?
+        }
+        // How large everything is to be on the screen the window is on. `fit` asks for the new one.
+        SCALED => at.screens_old = true
+        // A popover does not come along.
+        SHIFTED => {
+            let args = win32.needed(m.told_with<winui.AppWindowChangedEventArgs>())?
+            defer args.release()
+            if args.get().did_position_change()? || args.get().did_size_change()? { app.dismiss_all() }
+            if node == ui_host.ROOT && args.get().did_presenter_change()? { app.hear(.FullScreen(Views.is_full())) }
+            Views.limit_again(node, .None)
+            // It is told of every step of the way, and seldom on another screen.
+            if node == ui_host.ROOT && !at.screens_old && screen_of(as_a<winui.Window>(at.window).hwnd()?) != at.screen { at.screens_old = true }
+            look_who(mut app, mut at)?
+        }
+        FRAME => {
+            let args = win32.needed(m.told_with<winui.RenderingEventArgs>())?
+            defer args.release()
+            let now = args.get().rendering_time()?.duration.to_f64() / 1.0e7
+            Views.play(now)
+            if ui_host.Platform.gpu_plays() { app.play_gpu(now) }
+        }
+        PRESSED => { let _ = app.event(m.lparam.to_u32(), .Press) }
+        ENDS => as_a<winui.Window>(at.window).close()?
+        DISMISSED => if Views.is_further(node) { let _ = app.event(node, .Dismiss) }
+        CLOSED => {
+            if node != ui_host.ROOT {
+                // Whether it closes is up to the app. One that the app closed is no longer known here.
+                if !Views.is_further(node) { return }
+                let args = win32.needed(m.told_with<winui.WindowEventArgs>())?
+                defer args.release()
+                args.get().set_handled(true)?
+                // One that is closed in the middle of this counts as open for good, and WinUI does not end.
+                let queue = winui.DispatcherQueue.for_current_thread()?
+                defer queue.release()
+                let later = winui.DispatcherQueueHandler.telling(about(DISMISSED, node))
+                defer later.release()
+                let _ = queue.get().try_enqueue(later.get())?
+                return
+            }
+            if Views.holds_open() {
+                let args = win32.needed(m.told_with<winui.WindowEventArgs>())?
+                defer args.release()
+                args.get().set_handled(true)?
+                app.hear(.Leaving(.Window))
+                return
+            }
+            at.open = false
+            Views.keep_places()
+            Views.close_further()?
+            app.stop()
+        }
+        _ => {}
+    }
+}
+
+/// Opens the window at the size the app was made with.
+fn open<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, shell: ui_host.Shell) needs { Kit, std.Unsafe, Views } fails { win32.Error } {
+    let window = winui.Window.new()?
+    defer window.release()
+    window.get().set_title(shell.title)?
+    let root = as_a<winui.FrameworkElement>(Views.begin()?)
+    let e = root.as_ui_element()
+    listen(e, ui_host.ROOT)?
+    let _ = root.on_size_changed(SIZED)?
+    let _ = root.on_actual_theme_changed(THEMED)?
+    window.get().set_content(e)?
+    let _ = window.get().on_closed(CLOSED)?
+    let _ = window.get().on_activated(ACTIVATED)?
+    let scale = windowing.get_dpi_for_window(window.get().hwnd()?).to_f64() / 96.0
+    let env = app.scene.env()
+    let own = window.get().app_window()?
+    defer own.release()
+    let (wide, high) = ui_host.in_proportion(env.window_width, env.window_height, shell.ratio, (shell.least_width, shell.least_height), (shell.most_width, shell.most_height), .Width)
+    own.get().resize_client(in_pixels(wide, high, scale))?
+    keep_within(own.get(), (shell.least_width, shell.least_height), (shell.most_width, shell.most_height), 0.0, scale)?
+    if shell.bare { bare(own.get())? }
+    let full = put_back(window.get().hwnd()?, shell.remembered)
+    bring_into_sight(own.get())?
+    let _ = own.get().on_changed(SHIFTED)?
+    window.get().activate()?
+    if full { let _ = windowing.show_window(window.get().hwnd()?, .ShowMaximized) }
+    // There is one only once it is shown.
+    if move e.xaml_root()? is .Some(x) {
+        let heard = try { x.get().on_changed(SCALED)? }
+        x.release()
+        if heard is .Err(wrong) { fail wrong }
+    }
+    let queue = winui.DispatcherQueue.for_current_thread()?
+    defer queue.release()
+    let clock = queue.get().create_timer()?
+    defer clock.release()
+    clock.get().set_is_repeating(false)?
+    let _ = clock.get().on_tick(RANG)?
+    at.root = root.handle()
+    at.window = window.share().into_ref()
+    at.bare = shell.bare
+    at.always_bare = shell.bare
+    at.by_app = shell.bar == .App
+    at.plain_title = shell.title.clone()
+    let framed = win32.needed(own.get().presenter()?)?
+    Views.opened(at.window, framed.into_ref(), shell.remembered)
+    Views.limit((shell.least_width, shell.least_height), (shell.most_width, shell.most_height), shell.ratio)?
+    at.clock = clock.share().into_ref()
+    at.settings = windows_core.UiSettings.new()?.into_ref()
+    let _ = as_a<windows_core.UiSettings>(at.settings).on_color_values_changed(TASTE)?
+    let _ = as_a<windows_core.UiSettings>(at.settings).on_text_scale_factor_changed(TASTE)?
+    let _ = as_a<windows_core.UiSettings>(at.settings).on_animations_enabled_changed(TASTE)?
+    let shown = window.get().app_window()?
+    defer shown.release()
+    at.themes = winui.ThemeSettings.create_for_window_id(shown.get().id()?)?.into_ref()
+    let _ = as_a<winui.ThemeSettings>(at.themes).on_changed(TASTE)?
+    let _ = winui.CompositionTarget.on_surface_contents_lost(WIPED)?
+    hear_others(shell.id)?
+    at.open = true
+}
+
+/// The outermost element of a surface hears of the pointer and the keys, whatever they are for.
+fn listen(e: winui.UiElement, surface: u32) needs { Kit } fails { win32.Error } {
+    take_drops(e, surface)?
+    // A field keeps these to itself.
+    let (moved, pressed, released) = (winui.UiElement.pointer_moved_event()?.into_ref(), winui.UiElement.pointer_pressed_event()?.into_ref(), winui.UiElement.pointer_released_event()?.into_ref())
+    let wheeled = winui.UiElement.pointer_wheel_changed_event()?.into_ref()
+    let every = try { for (event, token) in [(moved, MOVED), (pressed, DOWN), (released, UP), (wheeled, WHEELED)] { e.on_every(as_a<winui.RoutedEvent>(event), about(token, surface))? } }
+    for r in [moved, pressed, released, wheeled] { let_go(r) }
+    if every is .Err(wrong) { fail wrong }
+    let _ = e.on_preview_key_down(about(KEY, surface))?
+    let _ = e.on_preview_key_up(about(KEY_UP, surface))?
+    let _ = e.on_pointer_exited(about(LEFT, surface))?
+    let _ = e.on_pointer_capture_lost(about(LOST, surface))?
+    let _ = e.on_pointer_canceled(about(LOST, surface))?
+}
+
+/// The user cannot make the window smaller or larger than the app wants it; 0 is as they like. `bar` is what a `Toolbar` has of the
+/// content. WinUI asks for whole pixels, with the frame around them.
+fn keep_within(own: winui.AppWindow, least: (f64, f64), most: (f64, f64), bar: f64, scale: f64) needs { Kit } fails { win32.Error } {
+    let .Some(p) = move own.presenter()? else { return }
+    defer p.release()
+    let (all, inner) = (own.size()?, own.client_size()?)
+    let how = as_a<winui.OverlappedPresenter>(p.get().handle())
+    let (beside, above) = (all.width - inner.width, all.height - inner.height)
+    how.set_preferred_minimum_width(with_frame(least.0, 0.0, scale, beside))?
+    how.set_preferred_minimum_height(with_frame(least.1, bar, scale, above))?
+    how.set_preferred_maximum_width(with_frame(most.0, 0.0, scale, beside))?
+    how.set_preferred_maximum_height(with_frame(most.1, bar, scale, above))?
+}
+
+fn with_frame(room: f64, bar: f64, scale: f64, frame: i32) -> Option<i32> { if room > 0.0 { .Some(std.f64.ceil((room + bar) * scale).to_i32() + frame) } else { .None } }
+
+fn pen_of(how: winui.PointerPointProperties) -> ui_host.Stylus needs { Kit } fails { win32.Error } {
+    ui_host.Stylus { pressure: how.pressure()?.to_f64(), tilt_x: how.x_tilt()?.to_f64(), tilt_y: how.y_tilt()?.to_f64(), eraser: how.is_eraser()? || how.is_inverted()? }
+}
+
+/// The element of the surface `by` told of the pointer, which may be over another surface.
+fn hear_pointer<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, m: windowing.Message, what: u64, by: u32)
+    needs { Kit, ui_host.Platform, Views } fails { win32.Error } {
+    let args = win32.needed(m.told_with<winui.PointerRoutedEventArgs>())?
+    defer args.release()
+    let hearer = Views.hearer_of(by)
+    if hearer == win32.Ref.NONE { return }
+    let element = as_a<winui.UiElement>(hearer)
+    let point = win32.needed(args.get().current_point(element)?)?
+    defer point.release()
+    let how = point.get().properties()?
+    defer how.release()
+    let p = point.get().position()?
+    let (surface, x, y) = Views.spot(by, p.x.to_f64(), p.y.to_f64(), app.drags_on())
+    let kind = how.get().pointer_update_kind()?
+    let keys = args.get().key_modifiers()?
+    // A finger is nowhere before and after.
+    let device = point.get().pointer_device_type()?
+    app.scene.by_touch = device is .Touch
+    let pen: Option<ui_host.Stylus> = if device is .Pen { .Some(pen_of(how.get())?) } else { .None }
+    // A text that can be selected lets go of the mouse before we hear that the button is up, and that is still to come.
+    if what == LOST && !app.scene.by_touch { if !(kind is .LeftButtonReleased) { let _ = app.cancel() }; return }
+    if what == WHEELED {
+        at.touch.ungrips(mut app)
+        app.note(clock().to_f64(), ui_host.Held { cmd: keys.contains(.Control), ctrl: false, alt: keys.contains(.Menu), shift: keys.contains(.Shift), clicks: 0 })
+        let scrolled = args.get().handled()? && !std.mem.replace(mut at.touch.kept_back, false)
+        let used = wheel_turned(mut app, mut at.touch, surface, x, y, how.get().mouse_wheel_delta()?, how.get().is_horizontal_mouse_wheel()?, (keys.contains(.Control), keys.contains(.Shift)), scrolled)
+        if used { args.get().set_handled(true)? }
+        return
+    }
+    let left_down = what == DOWN && kind is .LeftButtonPressed
+    if what == DOWN { Views.leave_bar() }
+    let taken = what == DOWN && Views.took_press()
+    let left_up = what == UP && kind is .LeftButtonReleased
+    if left_down { at.clicks.press(clock(), x, y) }
+    // What is Command on a Mac is Control here.
+    app.note(clock().to_f64(), ui_host.Held { cmd: keys.contains(.Control), ctrl: false, alt: keys.contains(.Menu), shift: keys.contains(.Shift), clicks: if left_down || left_up { at.clicks.count } else { 0 }, pen })
+    // Nobody said that the last one is up, or it was a control that took it, such as a slider.
+    if what == DOWN || what == UP { at.touch.ungrips(mut app) }
+    if app.scene.by_touch {
+        let finger = args.get().pointer()?
+        defer finger.release()
+        let tip = Tip { id: finger.get().pointer_id()?, x, y }
+        match what {
+            DOWN => {
+                finger_down(mut app, mut at.touch, surface, tip)
+                if !taken && !args.get().handled()? { let _ = element.capture_pointer(finger.get())? }
+            }
+            MOVED => {
+                finger_moved(mut app, mut at.touch, tip)
+                if at.touch.gives() {
+                    // Not before everything around the finger may scroll again.
+                    Views.keep_fingers([])
+                    let _ = winui.UiElement.try_start_direct_manipulation(finger.get())?
+                }
+            }
+            UP | LOST => {
+                finger_up(mut app, mut at.touch, tip, what == LOST)
+                if what == UP { element.release_pointer_capture(finger.get())?; args.get().set_handled(true)? }
+            }
+            _ => {}
+        }
+        return
+    }
+    if what == LEFT {
+        if app.is_pressing() { return }
+        if !app.scene.by_touch && Views.spot_of_mouse() is .Some((over, ox, oy)) { app.moved_on(over, ox, oy) } else { app.moved_on(ui_host.ROOT, -1.0, -1.0) }
+        return
+    }
+    if what == DOWN && kind is .RightButtonPressed { let _ = app.ask_on(surface, x, y); return }
+    // The buttons at the side for the thumb.
+    if what == DOWN && kind is .XButton1Pressed { let _ = app.back(.Done); return }
+    if what == DOWN && kind is .XButton2Pressed { let _ = app.forward(); return }
+    app.moved_on(surface, x, y)
+    let finger = args.get().pointer()?
+    defer finger.release()
+    if left_down {
+        let _ = app.down_on(surface, x, y)
+        // A control that took it follows the pointer itself. Otherwise the element is told of the end, wherever that is.
+        if !taken && !args.get().handled()? {
+            let _ = element.capture_pointer(finger.get())?
+            if !app.is_pressing() { Views.blur() }
+        }
+    }
+    if left_up {
+        app.up_on(surface, x, y)
+        element.release_pointer_capture(finger.get())?
+        // Otherwise WinUI looks for something to focus now, after the app gave the focus to what the click opened.
+        args.get().set_handled(true)?
+    }
+    show_cursor(app, mut at, element, by)?
+}
+
+/// The cursor a class asks for, or the arrow. A field has its own.
+fn show_cursor<A, Msg, Cmd, Work>(app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, element: winui.UiElement, by: u32) needs { Kit } fails { win32.Error } {
+    let now = app.cursor() ?? .Auto
+    if at.cursor == now && at.cursor_on == by { return }
+    at.cursor = now
+    at.cursor_on = by
+    let made = winui.InputSystemCursor.create(shape_of(now))?
+    defer made.release()
+    element.set_protected_cursor(.Some(as_a<winui.InputCursor>(made.get().handle())))?
+}
+
+fn shape_of(c: fabric.CursorMode) -> winui.InputSystemCursorShape {
+    match c {
+        .Pointer | .Grab | .Grabbing => .Hand
+        .Text => .IBeam
+        .NotAllowed => .UniversalNo
+        .Move => .SizeAll
+        .ColResize => .SizeWestEast
+        .RowResize => .SizeNorthSouth
+        .NwseResize => .SizeNorthwestSoutheast
+        .NeswResize => .SizeNortheastSouthwest
+        .Crosshair | .ZoomIn | .ZoomOut => .Cross
+        .Wait => .Wait
+        .Progress => .AppStarting
+        .Help => .Help
+        .Auto | .Default | .None => .Arrow
+    }
+}
+
+/// Shows the app, and again after the commands it asked for, and says when to come back.
+fn present<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, perform: |Cmd| -> Option<Msg> from {})
+    needs { Kit, std.Unsafe, ui_host.Platform, Views } fails { win32.Error } {
+    app.scene.keycaps = .Words
+    app.scene.fades_ink = true
+    if app.scene.env().platform.os != .Windows { app.scene.run_on(here()?) }
+    app.tick(clock())
+    hands_wait(mut app, mut at.touch)
+    let films = Views.watch_films()
+    let _ = Views.land()
+    loop {
+        for node in Views.take_resized() { app.scene.measure_again(node) }
+        for name in Views.take_rung() { app.hear(.Rang(name.clone())) }
+        for n in Views.take_news() { app.hear(n) }
+        for a in std.mem.take(mut at.arrived) {
+            // Who chose from the list of the taskbar may be here before the list is.
+            match chosen_in(a) { .Some(id) => at.chosen.push(id), .None => app.hear(.Opened(a.clone())) }
+        }
+        if Views.listed() is .Some(list) { for id in std.mem.take(mut at.chosen) { app.hear(.Chosen(list, id.clone())) } }
+        fit(mut app, mut at)?
+        let _ = look_at_screens(mut app, mut at)?
+        // Most moves of the mouse change nothing.
+        if app.needs_render() {
+            app.render()
+            Views.keep_fingers(app.scene.takes_fingers())
+            // What is covered at the top is another part of the window now.
+            if at.by_app && head_window(app, mut at)? { continue }
+            // It asks for the first time.
+            if look_at_screens(mut app, mut at)? { continue }
+        }
+        Views.settle()
+        let cmds = move app.todo.cmds
+        app.todo.cmds = []
+        for c in cmds { if perform(c) is .Some(msg) { app.send(move msg) } }
+        let events = Views.take_events()
+        for e in events { let _ = app.event(e.0, e.1) }
+        // An event may change how a node looks and nothing else.
+        if cmds.is_empty() && events.is_empty() && !app.has_mail() && (at.chosen.is_empty() || Views.listed() is .None) { break }
+    }
+    at.resuming.say(mut app.scene, at.ending)
+    if at.bare && !Views.has_bar(ui_host.ROOT) { grip(app, mut at)? }
+    // What glides or is flung on in the scene goes a step with every frame too.
+    let moves = Views.is_playing() || app.scene.is_going() || ui_host.Platform.gpu_plays()
+    if moves && at.ticking is .None { at.ticking = .Some(winui.CompositionTarget.on_rendering(FRAME)?) }
+    if !moves && at.ticking is .Some(t) { at.ticking = .None; winui.CompositionTarget.remove_rendering(t)? }
+    let c = as_a<winui.DispatcherQueueTimer>(at.clock)
+    c.stop()?
+    let soon: Option<u64> = match (app.due(), at.touch.due()) { (.Some(a), .Some(b)) => .Some(std.num.min(a, b)), (.None, b) => b, (a, .None) => a }
+    if Views.land() is .Some(s) { let end = clock() + (s * 1000.0).to_u64() + 1; soon = .Some(std.num.min(soon ?? end, end)) }
+    // Those that begin now have their first frame, and are due after it.
+    if Views.turn_reels(clock(), at.presence != .Away && !app.scene.env().reduce_motion) is .Some(due) { soon = .Some(std.num.min(soon ?? due, due)) }
+    if Views.draw_ahead() is .Some(due) { soon = .Some(std.num.min(soon ?? due, due)) }
+    if films { let beat = clock() + 100; soon = .Some(std.num.min(soon ?? beat, beat)) }
+    if soon is .Some(due) {
+        let now = clock()
+        c.set_interval(winrt.TimeSpan { duration: (if due > now { due - now } else { 0 }).to_i64() * 10_000 })?
+        c.start()?
+    }
+}
+
+/// The window goes without the bar of Windows as long as the app draws one, and is called what the page that is seen is. Whether that
+/// changed.
+fn head_window<A, Msg, Cmd, Work>(app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) -> bool needs { Kit, Views } fails { win32.Error } {
+    let now = Views.head()
+    let window = as_a<winui.Window>(at.window)
+    let title = match now { .Some(t) if !t.is_empty() => t.clone(), _ => at.plain_title.clone() }
+    if window.title()? != title { window.set_title(title)? }
+    let own = window.app_window()?
+    defer own.release()
+    let changed = at.headed != (now is .Some(_))
+    at.headed = now is .Some(_)
+    if changed {
+        at.bare = at.headed || at.always_bare
+        at.grips = []
+        at.seen = .None
+        if at.headed && !at.always_bare { bare(own.get())? } else if !at.bare { covered_again(own.get())? }
+    }
+    let tall = at.headed && app.scene.top_bar() >= 40.0
+    if tall == at.tall && !changed { return false }
+    at.tall = tall
+    if at.bare {
+        let bar = own.get().title_bar()?
+        defer bar.release()
+        bar.get().set_preferred_height_option(if tall { .Tall } else { .Standard })?
+    }
+    true
+}
+
+/// Says which parts of the content move the window, as a title bar does. The rest Windows does by itself.
+fn grip<A, Msg, Cmd, Work>(app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { Kit } fails { win32.Error } {
+    if at.seen == .Some(app.scene.sent) { return }
+    at.seen = .Some(app.scene.sent)
+    let now = app.scene.grips(app.scene.env().safe_area_top)
+    if now == at.grips { return }
+    at.grips = now.clone()
+    let own = as_a<winui.Window>(at.window).app_window()?
+    defer own.release()
+    let scale = windowing.get_dpi_for_window(as_a<winui.Window>(at.window).hwnd()?).to_f64() / 96.0
+    let bar = own.get().title_bar()?
+    defer bar.release()
+    let rects: Vec<windows_core.RectInt32> = []
+    for r in now {
+        let size = in_pixels(r.w, r.h, scale)
+        rects.push(windows_core.RectInt32 { x: std.f64.round(r.x * scale).to_i32(), y: std.f64.round(r.y * scale).to_i32(), width: size.width, height: size.height })
+    }
+    // Without any WinUI takes the whole bar.
+    if rects.is_empty() { rects.push(CORNER) }
+    bar.get().set_drag_rectangles(rects)?
+}
+
+/// The Windows it runs on. 11 calls itself 10 as well; its builds begin at 22000.
+pub fn here() -> platform.Platform needs { Kit } fails { win32.Error } {
+    let about = windows_core.AnalyticsInfo.version_info()?
+    defer about.release()
+    let packed = std.num.parse_u64(about.get().device_family_version()?) ?? 0u64
+    let build = (packed / 65536 % 65536).to_i64()
+    let major = (packed / 281474976710656).to_i64()
+    platform.Platform { build, ..platform.Platform.of(.Windows, platform.Version { major: if build >= 22000 { 11 } else { major } }) }
+}
+
+/// Whether things move by themselves in this app: always, never, or, as at first, if the user has the animations of Windows on. Those are off by
+/// themselves in most sessions of Remote Desktop.
+pub fn prefer_motion(on: Option<bool>) needs { Views } { Views.prefer_motion(on) }
+
+/// Whether this app shows more contrast: always, never, or, as at first, if the user has a contrast theme of Windows on.
+pub fn prefer_contrast(on: Option<bool>) needs { Views } { Views.prefer_contrast(on) }
+
+/// Match the layout to the window, and the classes to how the system looks.
+fn fit<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { Kit, Views } fails { win32.Error } {
+    let root = as_a<winui.FrameworkElement>(at.root)
+    let dark = root.actual_theme()? is .Dark
+    let env = app.scene.env()
+    let settings = as_a<windows_core.UiSettings>(at.settings)
+    let calm = !(Views.preferred_motion() ?? settings.animations_enabled()?)
+    let larger = std.f64.round(settings.text_scale_factor()? * 100.0) / 100.0
+    let strong = Views.preferred_contrast() ?? as_a<winui.ThemeSettings>(at.themes).high_contrast()?
+    if env.dark != dark || env.reduce_motion != calm || env.text_scale != larger || env.high_contrast != strong {
+        env.dark = dark
+        env.reduce_motion = calm
+        env.high_contrast = strong
+        env.text_scale = larger
+        app.scene.set_env(move env)
+    }
+    // The shades that the controls of WinUI are filled with.
+    let hue = settings.color_value(if dark { .AccentLight2 } else { .AccentDark1 })?
+    app.scene.set_accent(.Some((hue.r.to_u32() << 24) | (hue.g.to_u32() << 16) | (hue.b.to_u32() << 8) | 0xFFu32))
+    let (width, height) = (root.actual_width()?, root.actual_height()?)
+    // Nothing is laid out before the window is on the screen. It may be smaller there than was asked for, and what is to be scrolled into
+    // sight is worked out at the first render: so its own size, for now.
+    if width <= 0.0 || height <= 0.0 {
+        // Once more so when the window closes, and then there is none to ask.
+        if at.laid_out { return }
+        let window = as_a<winui.Window>(at.window)
+        let own = window.app_window()?
+        defer own.release()
+        let (room, scale) = (own.get().client_size()?, windowing.get_dpi_for_window(window.hwnd()?).to_f64() / 96.0)
+        if room.width > 0 && room.height > 0 { app.scene.resize(room.width.to_f64() / scale, room.height.to_f64() / scale, scale) }
+        return
+    }
+    at.laid_out = true
+    let .Some(x) = move root.as_ui_element().xaml_root()? else { return }
+    defer x.release()
+    app.scene.resize(width, height, x.get().rasterization_scale()?)
+    for (node, wide, high) in Views.rooms() { app.scene.resize_window(node, wide, high) }
+    if at.bare && Views.has_bar(ui_host.ROOT) { app.scene.keep_clear(0.0, 0.0, 0.0, 0.0, 0.0, 0.0) } else if at.bare {
+        let own = as_a<winui.Window>(at.window).app_window()?
+        defer own.release()
+        let (bar, left, right) = covered(own.get(), x.get().rasterization_scale()?)?
+        let rtl = app.scene.env().rtl
+        app.scene.keep_clear(bar, 0.0, 0.0, 0.0, if rtl { right } else { left }, if rtl { left } else { right })
+    } else if at.by_app { app.scene.keep_clear(0.0, 0.0, 0.0, 0.0, 0.0, 0.0) }
+}
+
+/// Write the mistakes found since the last call.
+fn tell<A, Msg, Cmd, Work>(app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { Views, std.sys.Stdio } {
+    for what in app.scene.problems.view_of()[at.told..] { at.complain("ui: $what") }
+    at.told = app.scene.problems.len()
+    for what in Views.take_problems() { at.complain("ui_winui: $what") }
+}
+
+fn Stage.complain(mut at: Stage, what: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(what)
+    at.troubles.push(what.clone())
+}

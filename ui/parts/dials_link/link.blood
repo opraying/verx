@@ -1,0 +1,161 @@
+/// A port on this computer where the dials can be turned.
+///
+/// ```blood
+/// let link = dials_link.open(4747, [])?
+/// // about twenty times a second; it never waits
+/// if link.serve(mut desk) { … }
+/// ```
+///
+/// Where the desk is not at hand, as in the model of an app, `hear` gives what was asked and `say` takes the answers.
+namespace dials_link
+
+/// A message of one of those who are connected, in CBOR.
+pub struct Heard { pub from: u64, pub asked: Vec<u8> }
+
+struct Guest {
+    id: u64
+    fd: std.os.Fd
+    /// What came and is not read yet, and what is still to go out.
+    came: Vec<u8> = []
+    goes: std.bytes.Bytes
+    gone: u64 = 0
+    /// The parts of a message that came in several.
+    parts: Vec<u8> = []
+    kind: u8 = 0
+    greeted: bool = false
+    /// Nothing more is read; it is closed when all is out.
+    leaves: bool = false
+}
+
+pub struct Link {
+    listener: std.os.Fd
+    pub port: u16
+    guests: Vec<Guest>
+    next: u64 = 1
+    origins: Vec<str>
+    /// The change that was told last.
+    told: Option<u64> = .None
+}
+
+/// Listens at `port`, or at any that is free for 0, for programs on this computer. `origins` are the pages besides those of
+/// this computer that may call, as in `https://example.org`.
+pub fn open(port: u16, origins: [str]) -> Link needs { std.sys.Net } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 8 })?
+    let own = try { std.sys.Net.set_nonblocking(listener, true)?; std.sys.Net.local_port(listener)? } catch { e => { std.sys.Net.close_quiet(move listener); fail e } }
+    Link { listener: move listener, port: own, guests: [], origins: origins.to_vec() }
+}
+
+/// How many are connected.
+pub fn Link.count(l: Link) -> u64 {
+    let n = 0u64
+    for g in l.guests { if g.greeted && !g.leaves { n += 1 } }
+    n
+}
+
+/// What was asked since the last time. Each wants an answer, which `say` sends.
+pub fn Link.hear(mut l: Link) -> Vec<Heard> needs { std.sys.Net } {
+    while l.guests.len() < 16 {
+        let fd = std.sys.Net.accept_nonblocking(l.listener) catch { _ => break }
+        l.guests.push(Guest { id: l.next, fd: move fd, goes: std.bytes.Bytes.new() })
+        l.next += 1
+    }
+    let all: Vec<Heard> = []
+    for i in 0..l.guests.len() { l.guests[i].read(l.origins, mut all) }
+    l.flush()
+    all
+}
+
+/// Sends a message to one of them.
+pub fn Link.say(mut l: Link, to: u64, word: [u8]) needs { std.sys.Net } {
+    for i in 0..l.guests.len() { if l.guests[i].id == to { l.guests[i].put(word) } }
+    l.flush()
+}
+
+/// Tells all of them, such as that something changed.
+pub fn Link.tell(mut l: Link, news: [u8]) needs { std.sys.Net } {
+    for i in 0..l.guests.len() { if l.guests[i].greeted { l.guests[i].put(news) } }
+    l.flush()
+}
+
+/// Hears, answers and tells the news. Whether anything was turned.
+pub fn Link.serve(mut l: Link, mut desk: dials.Desk) -> bool needs { std.sys.Net } {
+    let was = desk.revision
+    for h in l.hear() { l.say(h.from, desk.answer(h.asked)) }
+    if l.count() > 0 { if desk.news(l.told ?? was) is .Some(news) { l.tell(news) } }
+    l.told = .Some(desk.revision)
+    desk.revision != was
+}
+
+pub fn Link.close(move l: Link) needs { std.sys.Net } {
+    let Link { listener, guests, .. } = move l
+    std.sys.Net.close_quiet(move listener)
+    for g in move guests { std.sys.Net.close_quiet(move g.fd) }
+}
+
+fn Guest.put(mut g: Guest, word: [u8]) { if !g.leaves { g.goes.push_bytes(framed(PACKED, word)) } }
+
+/// Reads all there is, without waiting for more.
+fn Guest.read(mut g: Guest, origins: [str], mut all: Vec<Heard>) needs { std.sys.Net } {
+    if g.leaves { return }
+    let into = std.bytes.Bytes.new()
+    while g.came.len() + into.len() <= MOST {
+        let n = std.sys.Net.recv(g.fd, mut into) catch { e => { if !(e.kind is .WouldBlock) { g.leaves = true }; break } }
+        if n == 0 { g.leaves = true; break }
+    }
+    for b in into.view_of() { g.came.push(b) }
+    let at = 0u64
+    while true {
+        let rest = g.came[at..g.came.len()]
+        if !g.greeted {
+            match greeted(rest, origins) {
+                .More => break
+                .Broken(_) => { g.leaves = true; break }
+                .Whole((text, on), size) => { g.goes.push_bytes(std.bytes.of_str(text)); at += size; if on { g.greeted = true } else { g.leaves = true; break } }
+            }
+            continue
+        }
+        match frame_of(rest, true) {
+            .More => break
+            .Broken(_) => { g.goes.push_bytes(framed(CLOSE, [3u8, 234u8])); g.leaves = true; break }
+            .Whole(f, size) => { at += size; g.take(f, mut all); if g.leaves { break } }
+        }
+    }
+    g.came = [g.came[i] for i in at..g.came.len()]
+}
+
+fn Guest.take(mut g: Guest, f: Frame, mut all: Vec<Heard>) {
+    match f.kind {
+        CLOSE => { g.goes.push_bytes(framed(CLOSE, f.body)); g.leaves = true }
+        PING => g.goes.push_bytes(framed(PONG, f.body))
+        PONG => ()
+        _ => {
+            // 1003: what it says is of no kind we take.
+            if f.kind == 1u8 { g.goes.push_bytes(framed(CLOSE, [3u8, 235u8])); g.leaves = true; return }
+            // The first part says what it is, those after it say nothing.
+            if (f.kind == 0u8) == (g.kind == 0u8) || f.kind > 2u8 || g.parts.len() + f.body.len() > MOST { g.goes.push_bytes(framed(CLOSE, [3u8, 234u8])); g.leaves = true; return }
+            if f.kind != 0u8 { g.kind = f.kind }
+            for b in f.body { g.parts.push(b) }
+            if !f.last { return }
+            g.kind = 0u8
+            all.push(Heard { from: g.id, asked: std.mem.take(mut g.parts) })
+        }
+    }
+}
+
+/// Sends as much as the system takes now, and lets those go that are done.
+fn Link.flush(mut l: Link) needs { std.sys.Net } {
+    let i = 0u64
+    while i < l.guests.len() {
+        let over = false
+        while l.guests[i].gone < l.guests[i].goes.len() {
+            let n = std.sys.Net.send_from(l.guests[i].fd, l.guests[i].goes, l.guests[i].gone) catch { e => { if !(e.kind is .WouldBlock) { over = true }; break } }
+            if n == 0 { break }
+            l.guests[i].gone += n
+        }
+        let out = l.guests[i].gone >= l.guests[i].goes.len()
+        if out { l.guests[i].goes = std.bytes.Bytes.new(); l.guests[i].gone = 0 }
+        if over || (out && l.guests[i].leaves) || l.guests[i].goes.len() > MOST * 4 {
+            try { let g = l.guests.remove(i)?; std.sys.Net.close_quiet(move g.fd) } catch { std.NotFound { .. } => return }
+        } else { i += 1 }
+    }
+}

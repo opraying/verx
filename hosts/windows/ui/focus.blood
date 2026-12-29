@@ -1,0 +1,183 @@
+/// Who has the keyboard. When no control does the root has it, so that the app hears the keys in any case.
+namespace ui_winui
+
+/// What the elements tell. The number of the node goes in between: see `about`.
+const GOT: u64 = 0xB100_D000_0000_0020
+const GONE: u64 = 0xB100_D000_0000_0021
+const VIEW: u64 = 0xB100_D000_0000_0022
+const TYPED: u64 = 0xB100_D000_0000_0023
+const COMPOSING: u64 = 0xB100_D000_0000_0024
+const COMPOSED: u64 = 0xB100_D000_0000_0025
+const SELECTED: u64 = 0xB100_D000_0000_0026
+const SHOWN: u64 = 0xB100_D000_0000_0055
+
+fn about(what: u64, node: u32) -> u64 { what | (node.to_u64() << 8) }
+/// The token without the node, and the node.
+fn parts_of(token: u64) -> (u64, u32) { (token & 0xFFFF_FFFF_0000_00FF, ((token >> 8) & 0xFF_FFFF).to_u32()) }
+
+fn listen_for_focus(e: winui.UiElement, node: u32) needs { Kit } fails { win32.Error } {
+    let _ = e.on_got_focus(about(GOT, node))?
+    let _ = e.on_lost_focus(about(GONE, node))?
+}
+
+fn Host.told(mut h: Host, what: u64, node: u32) needs { Kit, std.Unsafe } {
+    // Its number may be that of another one by now.
+    if !h.has(node) { return }
+    let role = h.items[node.to_u64()].role
+    try {
+        match what {
+            GOT | GONE => {
+                // The template may have come after the last layout, and the cross comes with the focus.
+                if what == GOT && role == .Field { no_cross(h.items[node.to_u64()].control)? }
+                if h.keys_of(node) != win32.Ref.NONE { h.hear_focus(node)? }
+            }
+            VIEW => if role == .Scroll { h.hear_scroll(node)? }
+            TYPED => if role.is_typed_into() { h.hear_text(node)? } else if h.items[node.to_u64()].fluent == .Suggest { h.hear_proposal(node)? }
+            ACTED => h.events.push((node, .Press))
+            HELD => h.held = true
+            DONE => if role == .Fluent { h.hear_fluent(node)? }
+            FOLDED => h.unfold(node, false)?
+            // WinUI gives all the text the color of the control then.
+            SHOWN => if role == .Area { let _ = h.worn.remove(node); h.outdate_tones(node) }
+            SELECTED => if role == .Area { h.hear_selection(node)? }
+            PAGE_GROWS => h.page_grows(node)
+            PAGE_CHANGED => h.hear_page(node)
+            FILM_OPEN => h.with_film(node) { mut f => try { f.opened()? } }
+            FILM_SOUGHT => h.with_film(node) { mut f => f.going = .None; .Ok(()) }
+            FILM_ENDED => h.with_film(node) { mut f => if f.open && f.plays { f.plays = false; f.ended = true }; .Ok(()) }
+            COMPOSING => h.items[node.to_u64()].composing = true
+            COMPOSED => { h.items[node.to_u64()].composing = false; if role.is_typed_into() { h.hear_text(node)? } }
+            _ => {}
+        }
+    } catch { win32.Error { code } => h.report("an event: ${win32.Error { code }.message()} ${winrt.why()}") }
+}
+
+/// The element of a node that takes keys, if there is one.
+fn Host.keys_of(h: Host, node: u32) -> win32.Ref {
+    let i = h.items[node.to_u64()]
+    if i.role.is_button() { i.raw } else if i.role.is_typed_into() || i.role == .Fluent || i.role == .Page { i.control } else { win32.Ref.NONE }
+}
+
+/// An event says that the focus came or went, here or in something inside: where it is now is asked.
+fn Host.hear_focus(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    let has = holds_focus(as_a<winui.UiElement>(h.keys_of(node)))?
+    if has == (h.focused == .Some(node)) { return }
+    if !has {
+        h.focused = .None
+        h.events.push((node, .Focus(false)))
+        return
+    }
+    if h.focused is .Some(old) { h.events.push((old, .Focus(false))) }
+    h.events.push((node, if h.quiet == .Some(node) { .QuietFocus } else { .Focus(true) }))
+    h.quiet = .None
+    h.focused = .Some(node)
+}
+
+/// Whether `e` has the focus, or something it is made of, as the text of a number does.
+fn holds_focus(e: winui.UiElement) -> bool needs { Kit } fails { win32.Error } {
+    if !(e.focus_state()? is .Unfocused) { return true }
+    let .Some(root) = move e.xaml_root()? else { return false }
+    defer root.release()
+    // Nothing has it.
+    let found = try { winui.FocusManager.focused_element_with_root(root.get())? }
+    let at = match move found { .Ok(f) => as_a<winui.DependencyObject>(f.into_ref()), .Err(_) => return false }
+    loop {
+        if is_same(at, e) { let_go(at.handle()); return true }
+        let above = try { winui.VisualTreeHelper.parent(at)? }
+        let_go(at.handle())
+        match move above { .Ok(up) => at = as_a<winui.DependencyObject>(up.into_ref()), .Err(_) => return false }
+    }
+}
+
+/// Whether what has the focus is in something Windows opened by itself, such as a menu, and not in a window or a popover of the app.
+fn Host.focus_is_away(h: Host) -> bool needs { Kit } {
+    let ours: Vec<win32.Ref> = [h.items[0].raw]
+    for p in h.panes { ours.push(p.holder) }
+    for f in h.further { ours.push(f.holder) }
+    let .Ok(root) = try { as_a<winui.UiElement>(h.items[0].raw).xaml_root()? } else { return false }
+    let .Some(root) = move root else { return false }
+    defer root.release()
+    // A window of its own has a root of its own. There is nothing of Windows in front then.
+    let found = try { winui.FocusManager.focused_element_with_root(root.get())? }
+    let at = match move found { .Ok(f) => as_a<winui.DependencyObject>(f.into_ref()), .Err(_) => return false }
+    if at.handle() == win32.Ref.NONE { return false }
+    loop {
+        for o in ours { if is_same(at, as_a<winui.UiElement>(o)) { let_go(at.handle()); return false } }
+        let above = try { winui.VisualTreeHelper.parent(at)? }
+        let_go(at.handle())
+        match move above { .Ok(up) => { at = as_a<winui.DependencyObject>(up.into_ref()); if at.handle() == win32.Ref.NONE { return true } }, .Err(_) => return true }
+    }
+}
+
+/// An object may be at another address for each of its interfaces, but is at one as `IUnknown`.
+fn is_same<A: win32.Interface, B: win32.Interface>(a: A, b: B) -> bool needs { Kit } {
+    let (one, other) = (win32.cast<win32.IUnknown, A>(a), win32.cast<win32.IUnknown, B>(b))
+    let same = one is .Some(x) && other is .Some(y) && win32.same(x.get(), y.get())
+    let _ = win32.release_some(move one)
+    let _ = win32.release_some(move other)
+    same
+}
+
+/// Our Tab goes from node to node; some of these have two things in them that take the focus.
+fn Host.tab_within(mut h: Host, back: bool) -> bool needs { Kit } {
+    let .Some(node) = h.focused else { return false }
+    let i = h.items[node.to_u64()]
+    if i.fluent != .Strip && i.fluent != .Date { return false }
+    let whole = as_a<winui.UiElement>(i.frame_of_control())
+    let at = try { if back { winui.FocusManager.find_first_focusable_element(whole)? } else { winui.FocusManager.find_last_focusable_element(whole)? } }
+    let to = match move at { .Ok(e) => e, .Err(_) => return false }
+    defer to.release()
+    let e = as_a<winui.UiElement>(to.get().handle())
+    match try { if holds_focus(e)? { false } else { e.focus(.Keyboard)? } } { .Ok(moved) => moved, .Err(_) => false }
+}
+
+/// Whoever has the focus in `node`, or `node` itself.
+fn Host.focus_in(h: Host, node: u32) -> Option<u32> {
+    let .Some(f) = h.focused else { return .None }
+    let at = f
+    loop {
+        if at == node { return .Some(f) }
+        let .Some(up) = h.items[at.to_u64()].parent else { return .None }
+        at = up
+    }
+}
+
+/// An element that is not laid out yet refuses the focus, so it is asked again after that. What is in a field is selected, unless
+/// the user pressed there: as on a Mac, one types a new name over the old one.
+fn Host.focus(mut h: Host, node: u32, how: winui.FocusState) needs { Kit } fails { win32.Error } {
+    let e = h.keys_of(node)
+    if e == win32.Ref.NONE { return }
+    let i = h.items[node.to_u64()]
+    let new = i.role == .Field && how != .Pointer && !holds_focus(as_a<winui.UiElement>(e))?
+    h.waiting = if as_a<winui.UiElement>(e).focus(how)? { .None } else { .Some(node) }
+    if !new || h.waiting is .Some(_) { return }
+    if i.secret { as_a<winui.PasswordBox>(e).select_all()? } else { as_a<winui.TextBox>(e).select_all()? }
+}
+
+fn Host.give_up_focus(mut h: Host) needs { Kit } {
+    h.waiting = .None
+    try { let _ = as_a<winui.UiElement>(h.items[h.front.to_u64()].raw).focus(.Programmatic)? } catch { win32.Error { code } => h.report("Blur: ${win32.Error { code }.message()}") }
+}
+
+/// Tab came to it.
+fn Host.tab_to(mut h: Host, node: u32) needs { Kit } {
+    h.quiet = .None
+    try { h.focus(node, .Keyboard)? } catch { win32.Error { code } => h.report("Tab: ${win32.Error { code }.message()}") }
+}
+
+/// What was too early for WinUI, tried again.
+fn Host.settle(mut h: Host) needs { Kit, std.Unsafe } {
+    if h.bar_waits { try { h.color_bar()? } catch { win32.Error { code } => h.report("the bar: ${win32.Error { code }.message()}") } }
+    h.settle_bars()
+    if h.new_bar { h.leave_bar() }
+    try { h.show_declared()? } catch { win32.Error { code } => h.report("to show: ${win32.Error { code }.message()} ${winrt.why()}") }
+    for f in std.mem.take(mut h.unplaced) { try { h.float(f)? } catch { win32.Error { code } => h.report("Float: ${win32.Error { code }.message()} ${winrt.why()}") } }
+    let late = [i.to_u32() for i in 0..h.items.len() if h.items[i].live && h.items[i].wanted is .Some(_)]
+    if late.is_empty() && h.waiting is .None { return }
+    try {
+        as_a<winui.UiElement>(h.items[0].raw).update_layout()?
+        for f in h.further { as_a<winui.UiElement>(f.holder).update_layout()? }
+        for node in late { if h.items[node.to_u64()].wanted is .Some(to) { h.scroll_to(node, to)? } }
+        if h.waiting is .Some(node) { h.focus(node, .Programmatic)? }
+    } catch { win32.Error { code } => h.report("settle: ${win32.Error { code }.message()} ${winrt.why()}") }
+}

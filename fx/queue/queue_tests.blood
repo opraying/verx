@@ -1,0 +1,149 @@
+namespace fx.queue
+
+priv fn nums(n: i64) -> Vec<i64> { let v: Vec<i64> = []; for i: i64 in 1..n + 1 { v.push(i) }; v }
+priv fn item<X>(move s: fx.stream.Step<i64, X>) -> i64 { match s { .Item { value } => value, .Wait => -1, .End => -2, .Failed { error: _ } => -3 } }
+
+test "items come out in the order they went in" {
+    let q = unbounded<i64, str>()
+    assert q.take() is .Wait
+    assert q.offer_all([1, 2, 3]) == []
+    assert item(q.take()) == 1
+    assert q.offer(4) is .Taken
+    assert q.len() == 3
+    assert q.peek() == .Some(2)
+    assert q.take_up_to(2) == [2, 3]
+    assert q.offer_all([5, 6]) == []
+    assert q.peek() == .Some(4)
+    assert q.clear() == [4, 5, 6]
+    assert q.is_empty() && q.peek() == .None
+    assert q.offer(7) is .Taken
+    assert item(q.take()) == 7
+}
+test "a bounded queue gives back what it has no room for" {
+    let q = bounded<i64, str>(2)
+    assert q.offer_all(nums(4)) == [3, 4]
+    assert q.is_full()
+    match q.offer(5) { .Full { value } => assert value == 5, .Taken | .Ended { .. } => assert false }
+    assert item(q.take()) == 1
+    assert q.offer(5) is .Taken
+    assert q.clear() == [2, 5]
+    let none = bounded<i64, str>(0)
+    assert none.offer(1) is .Full { .. }
+}
+test "a sliding queue drops the oldest" {
+    let q = sliding<i64, str>(2)
+    assert q.offer_all(nums(4)) == []
+    assert q.clear() == [3, 4]
+    let none = sliding<i64, str>(0)
+    assert none.offer(1) is .Full { .. } && none.is_empty()
+}
+test "batches wait until there is enough or the end" {
+    let q = unbounded<i64, str>()
+    let _ = q.offer_all(nums(3))
+    assert q.take_between(4, 9) == .None && q.len() == 3
+    assert q.take_between(2, 2) == .Some([1, 2])
+    assert q.take_between(2, 2) == .None
+    assert q.end()
+    assert q.take_between(2, 2) == .Some([3])
+    assert q.take_between(2, 2) == .Some([])
+}
+test "an end and a failure come after the items" {
+    let q = unbounded<i64, str>()
+    let _ = q.offer_all(nums(2))
+    assert q.fail("boom")
+    assert !q.fail("later") && !q.end()
+    match q.offer(3) { .Ended { value } => assert value == 3, .Taken | .Full { .. } => assert false }
+    assert item(q.take()) == 1 && item(q.take()) == 2
+    match q.take() { .Failed { error } => assert error == "boom", .Item { .. } | .Wait | .End => assert false }
+    assert q.take() is .End
+    let e = unbounded<i64, str>()
+    let _ = e.offer(1)
+    assert e.end() && !e.end()
+    assert item(e.take()) == 1 && e.take() is .End
+    let s = unbounded<i64, str>()
+    let _ = s.offer(1)
+    assert s.shutdown() && !s.shutdown()
+    assert s.take() is .End
+}
+test "many items through a queue that is never empty" {
+    let q = unbounded<i64, str>()
+    let _ = q.offer_all(nums(10))
+    let sum: i64 = 0
+    for i: i64 in 11..5001 { let _ = q.offer(i); sum = sum + item(q.take()) }
+    assert q.len() == 10
+    for x in q.clear() { sum = sum + x }
+    assert sum == 12502500
+}
+test "strings are owned" {
+    let q = sliding<str, str>(2)
+    for i in 0..5 { let _ = q.offer("item ${i}") }
+    assert q.peek() == .Some("item 3")
+    assert q.take_up_to(1) == ["item 3"]
+}
+
+priv fn tenfold(move x: i64) -> i64 { x * 10 }
+test "a queue as a stream, filled while it is read" {
+    let q = unbounded<i64, str>()
+    let s = stream(move q).map(tenfold).group(2)
+    let got: Vec<Vec<i64>> = []
+    assert s.ready(mut got, 100) is .Wait
+    s.with_source({ mut q => let _ = q.offer_all(nums(3)) })
+    assert s.ready(mut got, 100) is .Wait
+    assert got == [[10, 20]]
+    s.with_source({ mut q => let _ = q.fail("boom") })
+    match s.ready(mut got, 100) { .Failed { error } => assert error == "boom", .Wait | .End => assert false }
+    s.close()
+}
+
+test "channels: sliding, dropping and batches" {
+    let ch = std.sync.Channel.new<i64>(2)
+    for i: i64 in 1..5 { assert send_sliding<i64>(ch, i) }
+    assert !send_dropping<i64>(ch, 9)
+    assert receive_between<i64>(ch, 1, 1) == [3]
+    assert send_dropping<i64>(ch, 5)
+    assert receive_all<i64>(ch) == [4, 5]
+    assert send_all<i64>(ch, [6]) == []
+    ch.close()
+    assert !send_sliding<i64>(ch, 7)
+    assert send_all<i64>(ch, [7, 8]) == [7, 8]
+    assert receive_between<i64>(ch, 2, 5) == [6]
+    assert receive_all<i64>(ch) == []
+    std.sync.Channel.release(move ch)
+}
+
+priv fn send_and_fail(ch: std.sync.Channel<Result<i64, str>>) {
+    for i: i64 in 1..101 { let _ = ch.send(.Ok(i)) }
+    let _ = send_failure<i64, str>(ch, "boom")
+}
+priv fn across(ch: std.sync.Channel<Result<i64, str>>) -> Result<Vec<i64>, str> needs { std.tasks.Tasks } {
+    let got: Result<Vec<i64>, str> = .Ok([])
+    scope {
+        let t = fork { send_and_fail(ch) }
+        got = fx.stream.receive<Result<i64, str>>(ch).raise().try_collect()
+        std.tasks.Task.join_ok(move t)
+    }
+    got
+}
+priv fn batches(ch: std.sync.Channel<i64>) -> u64 needs { std.tasks.Tasks } {
+    let total: u64 = 0
+    scope {
+        let t = fork { let left = send_all<i64>(ch, nums(1000)); ch.close(); left.len() }
+        loop {
+            let some = receive_between<i64>(ch, 7, 7)
+            total = total + some.len()
+            if some.len() < 7 { break }
+        }
+        assert std.tasks.Task.join_ok(move t) == 0
+    }
+    total
+}
+test "channels: a failure and batches between threads" {
+    provide { std.tasks.PoolTasks } {
+        let ch = std.sync.Channel.new<Result<i64, str>>(4)
+        assert across(ch) == .Err("boom")
+        std.sync.Channel.release(move ch)
+        let c = std.sync.Channel.new<i64>(16)
+        assert batches(c) == 1000
+        std.sync.Channel.release(move c)
+    }
+}

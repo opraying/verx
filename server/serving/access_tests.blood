@@ -1,0 +1,136 @@
+namespace serving
+
+@derive(std.Json)
+struct Note { text: str }
+
+@derive(http.Api)
+shareable service Notes {
+    @http.get(path: "/notes/{id}")
+    fn note(id: u64) -> str fails { std.NotFound }
+    @http.post(path: "/notes", status: 201, body_plan: .Worker)
+    @http.body(note)
+    fn add(note: Note) -> str
+}
+layer Some: Notes {
+    fn note(id: u64) -> str fails { std.NotFound } { if id == 7 { "found" } else { fail std.NotFound {} } }
+    fn add(note: Note) -> str { note.text.clone() }
+}
+layer NoteHands: http.WorkerHandler needs { Notes } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { provide { Notes.Http.App } { .Reply(http.App.handle(mut req)) } }
+}
+layer Never: Ready { fn ready() -> bool { false } }
+
+fn told(port: u16, move r: http.ClientRequest) -> str needs { http.Client } {
+    r.url = "http://127.0.0.1:$port${r.url}"
+    match try http.Client.execute(r) { .Ok(r) => "${r.status} ${r.text() ?? ""}", .Err(e) => "$e" }
+}
+fn broken_off(port: u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+    defer std.sys.Net.close_quiet(move c)
+    std.sys.Net.send(c, "POST /notes HTTP/1.1\r\nHost: localhost\r\nContent-Length: 90\r\n\r\nsecret")?
+}
+/// Three requests in one go on one connection, the second for a hand: the status of each.
+fn at_once(port: u16) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+    defer std.sys.Net.close_quiet(move c)
+    std.sys.Net.send(c, "GET /notes/7 HTTP/1.1\r\nHost: h\r\n\r\nPOST /notes HTTP/1.1\r\nHost: h\r\nContent-Type: application/json\r\nContent-Length: 17\r\n\r\n{\"text\":\"secret\"}GET /notes/8 HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n")?
+    let got = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(c, mut got, 4096)? > 0 {}
+    let all = std.text.from_utf8_lossy(got.view_of())
+    std.text.join([p[0..3].clone() for p in all.split("HTTP/1.1 ") if !p.is_empty()], " ")
+}
+/// All of these hold the word "secret", which must be in no line.
+fn callers(port: u16) -> Vec<str> needs { http.Client, std.sys.Net } {
+    let all: Vec<str> = []
+    // Goes away in the middle of its body: it is not in the log, and does not end up in the line of another.
+    broken_off(port) ?? ()
+    all.push(told(port, http.ClientRequest.get("/notes/7?token=secret").with_bearer("secret") ?? http.ClientRequest.get("/")))
+    all.push(told(port, http.ClientRequest.get("/notes/8").with_header("Cookie", "sid=secret") ?? http.ClientRequest.get("/")))
+    all.push(told(port, http.ClientRequest.post("/notes").with_json(Note { text: "secret" })))
+    all.push(told(port, http.ClientRequest.get("/secret")))
+    all.push(told(port, http.ClientRequest.get("/healthz")))
+    all.push(told(port, http.ClientRequest.get("/readyz")))
+    all.push(at_once(port) ?? "")
+    all
+}
+
+test "each request is one line that tells nothing it should not, and the health of the server is none" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks } { provide { http.DnsLookup, http.ClientFetch(NEAR) } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        let from = std.sys.Clock.wall()
+        let got = scope {
+            let asking = fork { let got = callers(handle.port()); handle.shutdown(); got }
+            provide { Some, Notes.Http.App, http.Exchange.FromApp, Access, NoteHands, Never } { serve(move server) catch { _ => {} } }
+            asking.join_ok()
+        }
+        assert got[0] == "200 found"
+        assert got[1].starts_with("404")
+        assert got[2] == "201 secret"
+        assert got[3].starts_with("404")
+        assert got[4..6] == ["200 ok", "503 not ready"]
+        assert got[6] == "200 201 404"
+
+        let text = std.sys.Stdio.Capture.stderr_text()?
+        assert !text.contains("secret")
+        let lines: Vec<Line> = []
+        for l in text.trim().split("\n") { lines.push(std.json.decode<Line>(l)?) }
+        assert ["${l.method} ${l.route} ${l.status}" for l in lines] == ["GET /notes/{id} 200", "GET /notes/{id} 404", "POST /notes 201", "GET  404", "GET /notes/{id} 200", "POST /notes 201", "GET /notes/{id} 404"]
+        for i in 0..lines.len() {
+            assert i == 0 || lines[i].id > lines[i - 1].id
+            assert lines[i].ms < 20_000
+            let at = std.time.parse_rfc3339(lines[i].time)?
+            assert at.ns >= from.ns - 1_000_000 && at.ns <= std.sys.Clock.wall().ns
+        }
+    } }
+}
+fn held(open: std.sync.Shared<std.sync.Mutex<std.Map<u32, Vec<Asked>>>>, slot: u32) -> u64 { std.sync.Shared.with_mutex(open) { all => if all.get_view(slot) is .Some(v) { v.len() } else { 0 } } }
+fn meta(id: u64, slot: u32, gen: u32) -> http.RequestMeta { http.RequestMeta { request_id: id, conn_id: http.ConnId { slot, gen } } }
+
+test "a place that is given to another connection keeps the last request of the one before until it is over, and none that broke off for good" {
+    let open = std.sync.Shared.new_mutex<std.Map<u32, Vec<Asked>>>(std.Map.new<u32, Vec<Asked>>())
+    defer std.sync.Shared.release_mutex(move open)
+    begin(open, meta(1, 5, 1), "GET", "/a", 0)
+    begin(open, meta(2, 5, 2), "GET", "/b", 0)
+    answered(open, meta(2, 5, 2), 200)
+    answered(open, meta(1, 5, 1), 404)
+    assert over(open, meta(1, 5, 1)) is .Some(a) && a.route == "/a" && a.status == 404
+    assert over(open, meta(2, 5, 2)) is .Some(b) && b.route == "/b" && b.status == 200
+    assert over(open, meta(2, 5, 2)) is .None
+    for i in 10..20 { begin(open, meta(i, 5, i.to_u32()), "GET", "/c", 0) }
+    assert held(open, 5) == 2
+}
+
+/// Asks for `/slow` and goes away while it is worked on; then somebody else comes, who may get the same place.
+fn leaves(port: u16, begun: std.sync.Shared<std.sync.WaitFlag>) -> str needs { http.Client, std.sys.Clock, std.sys.Net } {
+    gone(port, begun) ?? ()
+    std.sys.Clock.sleep(std.time.millis(300))
+    asked(port, "/quick").text
+}
+fn gone(port: u16, begun: std.sync.Shared<std.sync.WaitFlag>) needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.connect(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), port), .None)?
+    defer std.sys.Net.close_quiet(move c)
+    std.sys.Net.send(c, "GET /slow HTTP/1.1\r\nHost: h\r\n\r\n")?
+    let _ = begun.with() { f => f.wait_timeout(20_000_000_000) }
+}
+fn logged(move server: http.BoundServer, begun: std.sync.Shared<std.sync.WaitFlag>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, http.RouteConflict } {
+    provide { Two(begun, std.time.seconds(2)), Shop.Http.App, http.Exchange.FromApp, Access, Hands, Always } { serve(move server)? }
+}
+
+test "a caller that goes away before the answer is a line with status 0" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks } { provide { http.DnsLookup, http.ClientFetch(NEAR) } {
+        let begun = std.sync.Shared.new(std.sync.WaitFlag.new())
+        defer std.sync.Shared.release(move begun)
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        let quick = scope {
+            let asking = fork { let got = leaves(handle.port(), begun); handle.shutdown(); got }
+            logged(move server, begun) catch { _ => {} }
+            asking.join_ok()
+        }
+        assert quick == "200 quick"
+        let lines: Vec<Line> = []
+        for l in std.sys.Stdio.Capture.stderr_text()?.trim().split("\n") { lines.push(std.json.decode<Line>(l)?) }
+        assert ["${l.method} ${l.route} ${l.status}" for l in lines] == ["GET /slow 0", "GET /quick 200"]
+    } }
+}

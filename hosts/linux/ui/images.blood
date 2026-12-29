@@ -1,0 +1,161 @@
+/// Pictures, and the pieces of backgrounds that repeat.
+namespace ui_gtk
+
+fn load(source: ui_core.ImageSource) -> Option<glib.Owned<gdk.Texture>> needs { Kit } {
+    match source {
+        .FilePath(path) => if path.is_empty() { .None } else { match try gdk.Texture.from_filename(path) { .Ok(t) => .Some(t), .Err(_) => .None } }
+        .RawBytes(bytes) => {
+            if bytes.is_empty() { return .None }
+            let data = glib.Bytes.new(bytes)
+            let made = try gdk.Texture.from_bytes(data.get())
+            data.release()
+            match move made { .Ok(t) => .Some(t), .Err(_) => .None }
+        }
+        .Symbol(_) => .None
+    }
+}
+
+/// On the thread that read it.
+@c_fn("blood_gtk_picture_there") fn picture_there() needs { WakeSys } { wake() }
+
+pub extern service PictureSys {
+    @c_symbol("blood_gtk_picture_there")
+    priv fn there() -> std.ffi.CFn<fn() -> ()>
+}
+
+fn GtkHost.set_image(mut h: GtkHost, node: u32, source: ui_core.ImageSource) needs { Kit } {
+    h.drop_picture(node)
+    match h.loader.seat(node, source) {
+        .Nothing => if !source.is_nothing() { h.came(node, .Failed) }
+        .Foreign => h.let_system_read(node, source)
+        .Ours(width, height) => {
+            let at = node.to_u64()
+            h.nodes[at].ours = true
+            h.nodes[at].picture_width = width
+            h.nodes[at].picture_height = height
+            h.want_pixels(node)
+        }
+    }
+    widget(h.nodes[node.to_u64()].raw).queue_draw()
+}
+
+fn GtkHost.drop_picture(mut h: GtkHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    h.arrivals.forget(node)
+    h.loader.leave(node)
+    // One of ours is the loader's.
+    if !h.nodes[at].ours && h.nodes[at].picture is .Some(p) { drop_ref<gdk.Texture>(p) }
+    h.nodes[at].picture = .None
+    h.nodes[at].ours = false
+    h.nodes[at].picture_width = 0.0
+    h.nodes[at].picture_height = 0.0
+    h.let_pictures_go()
+}
+
+/// What only the system can read. All of it, and now.
+fn GtkHost.let_system_read(mut h: GtkHost, node: u32, source: ui_core.ImageSource) needs { Kit } {
+    h.drop_picture(node)
+    let at = node.to_u64()
+    if move load(source) is .Some(t) {
+        h.nodes[at].picture_width = t.get().width().to_f64()
+        h.nodes[at].picture_height = t.get().height().to_f64()
+        h.nodes[at].picture = .Some(t.into_ref())
+        h.came(node, .Shown(h.nodes[at].picture_width, h.nodes[at].picture_height))
+    } else { h.came(node, .Failed) }
+}
+
+/// Asks for one of ours as fine as it is shown. Until that is there the box is empty, or shows a coarser one.
+fn GtkHost.want_pixels(mut h: GtkHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    if !h.nodes[at].ours { return }
+    let fit = match h.nodes[at].look { .Some(s) => s.fit, .None => fabric.ObjectFit.Fill }
+    let room = h.nodes[at].box().within(h.nodes[at].insets)
+    let fine = h.scale()
+    let shown = ui_pictures.shown_in((h.nodes[at].picture_width, h.nodes[at].picture_height), (room.width, room.height), fit)
+    for _ in 0..2 {
+        match h.loader.want(node, shown.0 * fine, shown.1 * fine) {
+            .Here(made, _, _) => {
+                if h.nodes[at].picture == .Some(made) { return }
+                if h.nodes[at].picture is .None { h.came(node, .Shown(h.nodes[at].picture_width, h.nodes[at].picture_height)) }
+                h.nodes[at].picture = .Some(made)
+                widget(h.nodes[at].raw).queue_draw()
+                return
+            }
+            .Make(key, p) => { let _ = h.make_picture(key, p) }
+            .Wait => return
+            .Broken => break
+        }
+    }
+    let source = h.loader.source_of(node) ?? ui_core.ImageSource.FilePath("")
+    h.let_system_read(node, source)
+    widget(h.nodes[at].raw).queue_draw()
+}
+
+fn GtkHost.make_picture(mut h: GtkHost, key: u64, p: pixels.Pixels) -> Vec<u32> needs { Kit } {
+    let bytes = glib.Bytes.new(p.dots)
+    let made = gdk.MemoryTexture.new(p.wide.to_i32(), p.high.to_i32(), .R8g8b8a8Premultiplied, bytes.get(), p.wide * 4)
+    bytes.release()
+    h.loader.keep(key, made.into_ref(), p.wide, p.high)
+}
+
+/// What the threads have read since the last call.
+fn GtkHost.land_pictures(mut h: GtkHost) needs { Kit } {
+    while h.loader.landed() is .Some(a) {
+        let nodes = if a.dots is .Some(p) { h.make_picture(a.key, p) } else { h.loader.give_up(a.key) }
+        for n in nodes { h.want_pixels(n) }
+    }
+    h.let_pictures_go()
+}
+
+fn GtkHost.let_pictures_go(mut h: GtkHost) needs { Kit } { for r in h.loader.take_gone() { drop_ref<gdk.Texture>(r) } }
+
+/// The app hears of it with the next turn of the loop.
+fn GtkHost.came(mut h: GtkHost, node: u32, what: ui_host.Arrival) needs { Kit } {
+    if h.arrivals.is_empty() { let _ = glib.Loop.after(0u32, token(ui_host.ROOT, WOKEN)) }
+    h.arrivals.tell(node, what)
+}
+
+/// Where something of this size goes inside border and padding.
+fn Node.fitted(n: Node, size: (f64, f64), fit: fabric.ObjectFit) -> Option<graphene.Rect> {
+    let room = n.box().within(n.insets)
+    let (w, t) = size
+    if room.width <= 0.0 || room.height <= 0.0 || w <= 0.0 || t <= 0.0 { return .None }
+    let (inside, over) = ((room.width / w).min(room.height / t), (room.width / w).max(room.height / t))
+    let (kx, ky): (f64, f64) = match fit { .Fill => (room.width / w, room.height / t), .Contain => (inside, inside), .Cover => (over, over), .None => (1.0, 1.0), .ScaleDown => (inside.min(1.0), inside.min(1.0)) }
+    .Some(rect(room.x + (room.width - w * kx) / 2.0, room.y + (room.height - t * ky) / 2.0, w * kx, t * ky))
+}
+
+/// Put the image into its box: inside border and padding, and cut off there.
+fn GtkHost.draw_picture(h: GtkHost, node: u32, on: gtk.Snapshot, s: fabric.NodeVisuals) needs { Kit } {
+    let n = h.nodes[node.to_u64()]
+    let .Some(p) = n.picture else { return }
+    let .Some(place) = n.fitted((n.picture_width, n.picture_height), s.fit) else { return }
+    let room = n.box().within(n.insets)
+    on.push_rounded_clip(rounded(room, Corners.of(s, n.spot.width, n.spot.height).within(n.insets)))
+    lay_down(on, glib.Handle.wrap<gdk.Texture>(p), place, place.size.width.to_f64() < n.picture_width)
+    on.pop()
+}
+
+/// Smaller than it is, a picture is read from smaller copies of it, or it would glitter. Since GNOME 44.
+fn lay_down(on: gtk.Snapshot, picture: gdk.Texture, at: graphene.Rect, smaller: bool) needs { Kit } {
+    if !smaller { on.append_texture(picture, at); return }
+    try { provide { glib.Gnome44.Checked } { on.append_scaled_texture(picture, .Trilinear, at) } } catch { glib.TooOld { .. } => on.append_texture(picture, at) }
+}
+
+/// The piece of a background that repeats, made once for each background.
+fn GtkHost.cut_tile(mut h: GtkHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let paint: Option<fabric.BackgroundPaint> = match h.nodes[at].look { .Some(s) => s.paint.clone(), .None => .None }
+    if paint == h.nodes[at].tiled { return }
+    h.nodes[at].tiled = paint.clone()
+    if h.nodes[at].tile is .Some(t) { drop_ref<gdk.Texture>(t) }
+    h.nodes[at].tile = .None
+    let .Some(p) = paint else { return }
+    let .Some((width, height)) = p.tile_size() else { return }
+    let scale = h.scale()
+    let (columns, rows) = (std.f64.ceil(width * scale).to_u64(), std.f64.ceil(height * scale).to_u64())
+    let bytes = glib.Bytes.new(p.rasterize(columns, rows, scale))
+    let made = gdk.MemoryTexture.new(columns.to_i32(), rows.to_i32(), .R8g8b8a8Premultiplied, bytes.get(), columns * 4)
+    bytes.release()
+    h.nodes[at].tile = .Some(made.into_ref())
+}

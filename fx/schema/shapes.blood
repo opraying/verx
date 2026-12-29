@@ -1,0 +1,636 @@
+/// Schemas put together by hand, and made out of others. Everything here gives a `Doc`.
+///
+///     Doc.struct([
+///         .key("name", .string([.min_length(1)])),
+///         .optional("age", .int([.greater_than_or_equal_to(zero)])),
+///         .default("role", .literals(["admin", "user"]), .Str { value: "user" }),
+///     ])
+///
+/// The short form `.string()` works where a `Doc` is expected; before another call it has to be
+/// `Doc.string()`. That is why rules can be given right away.
+///
+/// A schema is moved into the one made of it. What can go wrong when the shape doesn't allow it,
+/// fails with `BadShape`.
+namespace fx.schema
+
+/// The shape doesn't allow it: no such key, the same key twice, not an object.
+@derive(Eq)
+pub struct BadShape { pub message: str }
+impl std.Show for BadShape { fn show(e: Self, mut s: str) { s.push(e.message) } }
+
+/// A key of an object, with the schema of its value.
+pub struct Entry { pub field: Field, pub doc: Doc }
+
+/// What is told about a key; `missing` is said when it isn't there.
+pub struct About { pub description: str = "", pub missing: str = "" }
+
+/// `.key("id", .string(), missing: "this field is required")`
+pub fn Entry.key(name: str, move doc: Doc, move about: About = About {}) -> Entry { Entry { field: Field { name: name.clone(), node: 0, description: about.description, missing: about.missing }, doc } }
+/// The key may be missing.
+pub fn Entry.optional(name: str, move doc: Doc, move about: About = About {}) -> Entry { let e = Entry.key(name, move doc, move about); e.field.optional = true; e }
+/// Reads `value` when the key is missing. It is what would stand in the data, not what is made of it.
+pub fn Entry.default(name: str, move doc: Doc, move value: std.json.Value, move about: About = About {}) -> Entry { let e = Entry.key(name, move doc, move about); e.field.fallback = .Some(value); e }
+
+priv fn Doc.one(move kind: Kind, move checks: Vec<Check> = []) -> Doc { let d = Doc {}; d.root = d.add(move kind); let _ = d.check(d.root, move checks); d }
+pub fn Doc.any(move checks: Vec<Check> = []) -> Doc { Doc.one(.Any, move checks) }
+pub fn Doc.never() -> Doc { Doc.one(.Never) }
+pub fn Doc.null() -> Doc { Doc.one(.Null) }
+pub fn Doc.boolean() -> Doc { Doc.one(.Bool) }
+pub fn Doc.number(move checks: Vec<Check> = []) -> Doc { Doc.one(.Number, move checks) }
+pub fn Doc.int(move checks: Vec<Check> = []) -> Doc { Doc.number([Check.integer()]).checked(move checks) }
+pub fn Doc.string(move checks: Vec<Check> = []) -> Doc { Doc.one(.Text, move checks) }
+/// This value and no other.
+pub fn Doc.exactly(move value: std.json.Value) -> Doc { Doc.one(.Literal { value }) }
+/// One of these texts.
+pub fn Doc.literals(texts: Vec<str>) -> Doc {
+    if texts.len() == 1 { return Doc.exactly(.Str { value: texts[0].clone() }) }
+    Doc.any_of([Doc.exactly(.Str { value: t.clone() }) for t in texts])
+}
+
+/// The first member that fits.
+pub fn Doc.any_of(move members: Vec<Doc>) -> Doc { Doc.members(move members, false) }
+/// Exactly one member must fit.
+pub fn Doc.one_of(move members: Vec<Doc>) -> Doc { Doc.members(move members, true) }
+priv fn Doc.members(move members: Vec<Doc>, one: bool) -> Doc {
+    let d = Doc {}
+    let at: Vec<u64> = []
+    for m in move members { at.push(d.include(move m)) }
+    d.root = d.add(.Union { members: at, one })
+    d
+}
+pub fn Doc.null_or(move d: Doc) -> Doc { Doc.any_of([d, Doc.null()]) }
+
+pub fn Doc.array(move item: Doc, move checks: Vec<Check> = []) -> Doc { Doc.tuple_with_rest([], move item).checked(move checks) }
+/// First `items`, of which the last `optional` may be missing, and nothing else.
+pub fn Doc.tuple(move items: Vec<Doc>, optional: u64 = 0) -> Doc {
+    let d = Doc {}
+    let at: Vec<u64> = []
+    for i in move items { at.push(d.include(move i)) }
+    d.root = d.add(.Array { items: at, optional, rest: .None })
+    d
+}
+/// First `items`, then any number of `rest`, then `after`.
+pub fn Doc.tuple_with_rest(move items: Vec<Doc>, move rest: Doc, move after: Vec<Doc> = []) -> Doc {
+    let d = Doc {}
+    let at: Vec<u64> = []
+    for i in move items { at.push(d.include(move i)) }
+    let more = d.include(move rest)
+    let last: Vec<u64> = []
+    for i in move after { last.push(d.include(move i)) }
+    d.root = d.add(.Array { items: at, optional: 0, rest: .Some(more), after: last })
+    d
+}
+
+/// Any keys, all with values of one kind.
+pub fn Doc.record(move item: Doc, move checks: Vec<Check> = []) -> Doc { Doc.struct_with_rest([], move item).checked(move checks) }
+pub fn Doc.struct(move entries: Vec<Entry>, move checks: Vec<Check> = []) -> Doc {
+    let d = Doc {}
+    let fields = d.take_in(move entries)
+    d.root = d.object(move fields)
+    d.checked(move checks)
+}
+/// The keys named, and any others as `rest`.
+pub fn Doc.struct_with_rest(move entries: Vec<Entry>, move rest: Doc) -> Doc {
+    let d = Doc {}
+    let fields = d.take_in(move entries)
+    let more = d.include(move rest)
+    d.root = d.add(.Object { fields, rest: .Some(more) })
+    d
+}
+/// An object whose keys are chosen, or converted, by a schema: Effect's `Record(key, value)`.
+///
+///     Doc.record_by(.literals(["a", "b"]), .number())?           // both keys, and no others
+///     Doc.record_by(.string([.pattern("^x-", "")]), .string())?  // the keys that begin with x-
+///     Doc.record_by(.int(), .string())?                          // {"1":"one"}
+///
+/// Keys that are not of this kind are like the ones a struct doesn't know: left out, or refused with `excess: .Error`.
+/// Of two keys that become the same, the later one gives the value.
+pub fn Doc.record_by(move key: Doc, move value: Doc, move checks: Vec<Check> = []) -> Doc fails { BadShape } {
+    if any_text(key, key.root) { return Doc.record(move value, move checks) }
+    Doc.struct([]).and_keys(move key, move value)?.checked(move checks)
+}
+/// The object at the root with more keys, all those of one kind. It can be given several: Effect's `StructWithRest`.
+///
+///     Doc.struct([.key("id", .int())]).and_keys(.string([.pattern("^x-", "")]), .string())?
+///
+/// A key that fits several is held to all of them; a key with a schema of its own keeps the value that one reads.
+/// The rules of the object stay.
+pub fn Doc.and_keys(move d: Doc, move key: Doc, move value: Doc) -> Doc fails { BadShape } {
+    for side in [false, true] {
+        if cannot_be_key(key, key.root, side, 0) is .Some(why) { fail BadShape { message: "A key is text or a number, not ${why}" } }
+    }
+    let o = d.open()?
+    let k = d.include(move key)
+    let v = d.include(move value)
+    let names: Vec<std.json.Value> = []
+    spread_keys(d, k, v, false, mut o.fields, mut o.keyed, mut names)
+    d.close(o, true)?
+}
+priv fn Doc.take_in(mut d: Doc, move entries: Vec<Entry>) -> Vec<Field> {
+    let out: Vec<Field> = []
+    for e in move entries {
+        let f = move e.field
+        f.node = d.include(move e.doc)
+        out.push(f)
+    }
+    out
+}
+
+/// Objects told apart by `tag`: `Doc.tagged_union([("Card", .struct([..])), ("Cash", .struct([..]))])`.
+/// A case that has the key itself keeps it.
+pub fn Doc.tagged_union(move cases: Vec<(str, Doc)>, tag: str = "_tag") -> Doc fails { BadShape } {
+    let members: Vec<Doc> = []
+    for (name, d) in move cases {
+        let o = d.open()?
+        if d.field(tag) is .None {
+            let all: Vec<Field> = [Field { name: tag.clone(), node: d.literal(name) }]
+            for f in o.fields { all.push(f.clone()) }
+            o.fields = all
+        }
+        members.push(d.close(o, true)?)
+    }
+    Doc.any_of(move members)
+}
+
+/// Stands for the schema that will be `named` so: `.struct([.key("kids", .array(.itself("Tree")))]).named("Tree")`.
+pub fn Doc.itself(name: str) -> Doc { Doc.one(.Pending).annotate(identifier: name.clone()) }
+pub fn Doc.named(move d: Doc, name: str) -> Doc {
+    let root = d.root
+    for i in 0..d.nodes.len() {
+        if i != root && d.nodes[i].kind is .Pending && d.nodes[i].note.identifier == name { d.nodes[i].kind = .Ref { to: root }; d.nodes[i].note.identifier = "" }
+    }
+    d.nodes[root].note.identifier = name.clone()
+    d
+}
+
+/// With more rules, tried in order.
+pub fn Doc.checked(move d: Doc, move checks: Vec<Check>) -> Doc { let _ = d.check(d.root, move checks); d }
+/// Written as `link` says: `.number().encode_to(Link.text().then(Step.number_from_string()))`.
+pub fn Doc.encode_to(move d: Doc, move link: Link) -> Doc {
+    // on top of what is already there, if it is written in some way already
+    if d.nodes[d.root].link is .Some(_) { d.root = d.add(.Ref { to: d.root }) }
+    let _ = d.via(d.root, move link)
+    d
+}
+/// Read first as `d`, then as `to`, with `steps` between them.
+pub fn Doc.decode_to(move d: Doc, move to: Doc, move steps: Vec<Step> = []) -> Doc { to.encode_to(Link { from: .Of { doc: d }, steps }) }
+
+/// Sets what `note` has to say and leaves the rest: `.annotate(title: "Age")`.
+pub fn Doc.annotate(move d: Doc, move note: Note) -> Doc {
+    d.nodes[d.root].note.add(move note)
+    d
+}
+/// Notes for this place only, such as an element of a tuple: `.tuple([Doc.number().annotate_here(description: "The latitude"), ..])`.
+/// What the schema says of itself stays beside them.
+pub fn Doc.annotate_here(move d: Doc, move note: Note) -> Doc {
+    d.root = d.add(.Ref { to: d.root })
+    d.nodes[d.root].note = note
+    d
+}
+
+// ---- keys and members ----
+
+/// The object at the root, past every `Ref`.
+priv fn Doc.object_at(d: Doc) -> u64 fails { BadShape } {
+    let at = d.root
+    for _ in 0..d.nodes.len() { if d.nodes[at].kind is .Ref { to } { at = to } }
+    if d.nodes[at].kind is .Object { .. } { at } else { fail BadShape { message: "Not an object" } }
+}
+/// The place of the schema of a key.
+pub fn Doc.field(d: Doc, name: str) -> Option<u64> {
+    let at = d.object_at() catch { BadShape { .. } => return .None }
+    if d.nodes[at].kind is .Object { fields, .. } { for f in fields { if f.name == name { return .Some(f.node) } } }
+    .None
+}
+/// Another object, with the keys that `f` leaves in the list. New schemas come in with
+/// `d.include(..)`. Rules about the whole object are left out, since they may speak of keys that are
+/// gone, unless `keep_checks`.
+///
+///     d.map_fields({ d, fields => for i in 0..fields.len() { fields[i].name = fields[i].name.to_upper() } })
+pub fn Doc.map_fields(move d: Doc, f: |mut Doc, mut Vec<Field>| -> () from {}, options: Remake = Remake {}) -> Doc fails { BadShape } {
+    let o = d.open()?
+    f(mut d, mut o.fields)
+    d.close(o, options.keep_checks)?
+}
+pub struct Remake { pub keep_checks: bool = false }
+
+/// The object at the root while its keys are changed.
+priv struct Opened { at: u64, fields: Vec<Field>, rest: Option<u64>, keyed: Vec<Keyed> }
+priv fn Doc.open(d: Doc) -> Opened fails { BadShape } {
+    let at = d.object_at()?
+    let .Object { fields, rest, keyed } = d.nodes[at].kind.clone() else { fail BadShape { message: "Not an object" } }
+    Opened { at, fields, rest, keyed }
+}
+priv fn Doc.close(move d: Doc, o: Opened, keep_checks: bool) -> Doc fails { BadShape } {
+    for i in 0..o.fields.len() { for j in 0..i { if o.fields[i].name == o.fields[j].name { fail BadShape { message: "Duplicate key: ${std.json.encode(o.fields[i].name)}" } } } }
+    let kind = Kind.Object { fields: o.fields.clone(), rest: o.rest, keyed: o.keyed.clone() }
+    if keep_checks { d.nodes[o.at].kind = kind } else { d.root = d.add(move kind) }
+    d
+}
+
+priv fn Doc.has_keys(d: Doc, names: Vec<str>) fails { BadShape } {
+    for n in names { if d.field(n) is .None { fail BadShape { message: "No such key: ${std.json.encode(n)}" } } }
+}
+pub fn Doc.pick(move d: Doc, names: Vec<str>) -> Doc fails { BadShape } {
+    d.has_keys(names)?
+    let o = d.open()?
+    o.fields = [f.clone() for f in o.fields if names.contains(f.name)]
+    d.close(o, false)?
+}
+pub fn Doc.omit(move d: Doc, names: Vec<str>) -> Doc fails { BadShape } {
+    d.has_keys(names)?
+    let o = d.open()?
+    o.fields = [f.clone() for f in o.fields if !names.contains(f.name)]
+    d.close(o, false)?
+}
+/// These keys may be missing; all of them if none is named.
+pub fn Doc.partial(move d: Doc, names: Vec<str> = []) -> Doc fails { BadShape } {
+    d.has_keys(names)?
+    let o = d.open()?
+    for i in 0..o.fields.len() { if names.len() == 0 || names.contains(o.fields[i].name) { o.fields[i].optional = true } }
+    d.close(o, false)?
+}
+/// These keys must be there; all of them if none is named.
+pub fn Doc.required(move d: Doc, names: Vec<str> = []) -> Doc fails { BadShape } {
+    d.has_keys(names)?
+    let o = d.open()?
+    for i in 0..o.fields.len() { if names.len() == 0 || names.contains(o.fields[i].name) { o.fields[i].optional = false; o.fields[i].fallback = .None } }
+    d.close(o, false)?
+}
+/// Other names for keys, in the data and in the value.
+pub fn Doc.rename(move d: Doc, names: Vec<(str, str)>) -> Doc fails { BadShape } {
+    d.has_keys([n.0.clone() for n in names])?
+    let o = d.open()?
+    for i in 0..o.fields.len() { for n in names { if o.fields[i].name == n.0 { o.fields[i].name = n.1.clone(); break } } }
+    d.close(o, false)?
+}
+/// With more keys; one that is there already is replaced.
+pub fn Doc.extend(move d: Doc, move entries: Vec<Entry>, options: Remake = Remake {}) -> Doc fails { BadShape } {
+    let more = d.take_in(move entries)
+    let o = d.open()?
+    put_fields(mut o.fields, more)
+    d.close(o, options.keep_checks)?
+}
+/// With the keys of another object.
+pub fn Doc.merge(move d: Doc, move other: Doc) -> Doc fails { BadShape } {
+    let base = d.nodes.len()
+    let more = other.open()?.fields
+    for i in 0..more.len() { more[i].node = more[i].node + base }
+    let _ = d.include(move other)
+    let o = d.open()?
+    put_fields(mut o.fields, more)
+    d.close(o, false)?
+}
+priv fn put_fields(mut fields: Vec<Field>, more: Vec<Field>) {
+    for m in more {
+        let at: Option<u64> = for i in 0..fields.len() { if fields[i].name == m.name { break .Some(i) } } else { .None }
+        match at { .Some(i) => { fields[i] = m.clone() }, .None => fields.push(m.clone()) }
+    }
+}
+
+/// Another list with the places `f` leaves: `d.map_elements({ d, items => items.push(d.include(.number())) })`.
+pub fn Doc.map_elements(move d: Doc, f: |mut Doc, mut Vec<u64>| -> () from {}, optional: u64 = 0) -> Doc fails { BadShape } {
+    let .Array { items, rest, after, .. } = d.nodes[d.root].kind.clone() else { fail BadShape { message: "Not a list" } }
+    f(mut d, mut items)
+    if optional > items.len() || optional > 0 && after.len() > 0 { fail BadShape { message: "A required element cannot follow an optional element" } }
+    d.root = d.add(.Array { items, optional, rest, after })
+    d
+}
+/// Another union with the members `f` leaves.
+pub fn Doc.map_members(move d: Doc, f: |mut Doc, mut Vec<u64>| -> () from {}) -> Doc fails { BadShape } {
+    let .Union { members, one } = d.nodes[d.root].kind.clone() else { fail BadShape { message: "Not a union" } }
+    f(mut d, mut members)
+    d.root = d.add(.Union { members, one })
+    d
+}
+
+// ---- the two sides of a schema ----
+
+/// What is left of a kind on one side: a default belongs to reading.
+priv fn Kind.bare(move k: Kind, encoded: bool) -> Kind {
+    match move k {
+        .Object { fields, rest, keyed } => {
+            let all = move fields
+            for i in 0..all.len() { if !encoded { all[i].null_is_missing = false }; if all[i].fallback is .Some(_) { all[i].fallback = .None; all[i].optional = all[i].optional || encoded } }
+            .Object { fields: all, rest, keyed }
+        }
+        same => same
+    }
+}
+/// Nothing writes the null that `Field.null_is_missing` reads.
+priv fn Kind.without_null(move k: Kind) -> Kind {
+    match move k {
+        .Object { fields, rest, keyed } => { let all = move fields; for i in 0..all.len() { all[i].null_is_missing = false }; .Object { fields: all, rest, keyed } }
+        same => same
+    }
+}
+/// Whether data and value are the same here, so that a rule holds for both.
+priv fn Doc.plain(d: Doc, at: u64) -> bool {
+    let now = at
+    for _ in 0..d.nodes.len() {
+        if d.nodes[now].link is .Some(_) { return false }
+        match d.nodes[now].kind {
+            .Ref { to } => { now = to }
+            .Array { .. } => return false
+            .Object { .. } => return false
+            .Union { .. } => return false
+            _ => return true
+        }
+    }
+    false
+}
+
+/// Whether the side of the node that is kept has to be a secret because the other side holds one.
+priv fn Doc.secret_side(d: Doc, at: u64, encoded: bool) -> bool {
+    if d.nodes[at].note.secret { return true }
+    let .Some(l) = d.nodes[at].link else { return false }
+    let from = d.has_secret(l.from)
+    if encoded { !from && d.has_secret(at) } else { from }
+}
+
+/// The schema of the values alone: they are checked, but not converted.
+pub fn Doc.to_type(move d: Doc) -> Doc {
+    let secret = [d.secret_side(i, false) for i in 0..d.nodes.len()]
+    let nodes: Vec<Node> = []
+    for n in move d.nodes {
+        let note = move n.note
+        note.secret = secret[nodes.len()]
+        nodes.push(Node { kind: n.kind.bare(false), note, checks: n.checks })
+    }
+    Doc { nodes, root: d.root }
+}
+/// For every node, whether its data and values are the same all the way down. One that contains itself is not looked into.
+priv fn Doc.unconverted(d: Doc) -> Vec<bool> {
+    let same = [false for _ in 0..d.nodes.len()]
+    let more = true
+    while more {
+        more = false
+        for i in 0..d.nodes.len() {
+            if same[i] || d.nodes[i].link is .Some(_) { continue }
+            let now = true
+            match d.nodes[i].kind {
+                .Object { fields, .. } => for f in fields { now = now && f.fallback is .None && !f.null_is_missing }
+                _ => {}
+            }
+            for k in d.parts(i) { now = now && same[k] }
+            if now { same[i] = true; more = true }
+        }
+    }
+    same
+}
+/// The schema of the data alone. Rules are about values, so where something is converted only those on the shape stay:
+/// how many elements or keys there are.
+pub fn Doc.to_encoded(move d: Doc) -> Doc {
+    let same = d.unconverted()
+    let secret = [d.secret_side(i, true) for i in 0..d.nodes.len()]
+    let root = d.root
+    let nodes: Vec<Node> = []
+    let i: u64 = 0
+    for n in move d.nodes {
+        match move n.link {
+            .Some(l) => nodes.push(Node { kind: .Ref { to: l.from }, note: Note { secret: secret[i] } })
+            .None => {
+                let kept: Vec<Check> = []
+                for c in move n.checks { if same[i] || c.structural { kept.push(c) } }
+                nodes.push(Node { kind: n.kind.bare(true), note: n.note, checks: kept })
+            }
+        }
+        i = i + 1
+    }
+    Doc { nodes, root }
+}
+
+/// Reads what the schema writes, and writes what it reads. A default is lost: the key may be missing.
+pub fn Doc.flip(move d: Doc) -> Doc {
+    let plain = [d.plain(i) for i in 0..d.nodes.len()]
+    let root = d.root
+    let count = d.nodes.len()
+    let nodes: Vec<Node> = []
+    let added: Vec<Node> = []
+    let i: u64 = 0
+    for n in move d.nodes {
+        // the rules are about what is now the data, so they come before the parts are read
+        let kind = n.kind.bare(true).without_null()
+        let before: Option<NodeLink> = if plain[i] || n.checks.len() == 0 { .None } else {
+            added.push(Node { kind: .Any, note: Note { secret: n.note.secret }, checks: move n.checks })
+            n.checks = []
+            .Some(NodeLink { from: count + added.len() - 1, steps: [] })
+        }
+        let turned = Node { kind, note: n.note, checks: n.checks, link: before }
+        match move n.link {
+            .None => nodes.push(turned)
+            .Some(l) => {
+                added.push(turned)
+                let steps: Vec<Step> = []
+                let old = move l.steps
+                old.reverse()
+                for s in move old { steps.push(s.flip()) }
+                nodes.push(Node { kind: .Ref { to: l.from }, link: .Some(NodeLink { from: count + added.len() - 1, steps }) })
+            }
+        }
+        i = i + 1
+    }
+    for n in move added { nodes.push(n) }
+    Doc { nodes, root }
+}
+/// To start `Doc.side` with: what is the same on both sides stands for itself, with its name and its rules. Not the node `top`,
+/// which is about to be changed, nor what contains it.
+priv fn Doc.shared_sides(d: Doc, top: u64) -> Map<u64, u64> {
+    let same = [i != top && d.nodes[i].link is .None for i in 0..d.nodes.len()]
+    let more = true
+    while more {
+        more = false
+        for i in 0..d.nodes.len() {
+            if !same[i] { continue }
+            let kept = d.parts(i).all({ k => same[k] })
+            if d.nodes[i].kind is .Object { fields, .. } { for f in fields { if f.fallback is .Some(_) || f.null_is_missing { kept = false } } }
+            if !kept { same[i] = false; more = true }
+        }
+    }
+    let seen: Map<u64, u64> = Map.new()
+    for i in 0..same.len() { if same[i] { seen.insert(i, i) } }
+    seen
+}
+/// A copy of one side of the node `at`, for a schema that needs both. It has the shape, not the rules.
+pub fn Doc.side(mut d: Doc, at: u64, encoded: bool, mut seen: Map<u64, u64>) -> u64 {
+    if seen.get_view(at) is .Some(there) { return there.to_owned() }
+    let secret = d.secret_side(at, encoded)
+    if encoded { if d.nodes[at].link is .Some(l) { let from = l.from; let there = d.side(from, true, mut seen); if secret { d.nodes[there].note.secret = true }; return there } }
+    let here = d.add(.Pending)
+    seen.insert(at, here)
+    let kind: Kind = match d.nodes[at].kind.clone() {
+        .Array { items, optional, rest, after } => {
+            let all: Vec<u64> = []
+            for i in items { all.push(d.side(i, encoded, mut seen)) }
+            let last: Vec<u64> = []
+            for i in after { last.push(d.side(i, encoded, mut seen)) }
+            let more: Option<u64> = if rest is .Some(r) { .Some(d.side(r, encoded, mut seen)) } else { .None }
+            .Array { items: all, optional, rest: more, after: last }
+        }
+        .Object { fields, rest, keyed } => {
+            let all = move fields
+            let pairs: Vec<Keyed> = []
+            // the rules of a key say which keys are meant, so they come along
+            for p in keyed { pairs.push(Keyed { key: key_side(mut d, p.key, encoded), value: d.side(p.value, encoded, mut seen) }) }
+            for i in 0..all.len() { all[i].node = d.side(all[i].node, encoded, mut seen) }
+            let more: Option<u64> = if rest is .Some(r) { .Some(d.side(r, encoded, mut seen)) } else { .None }
+            Kind.Object { fields: all, rest: more, keyed: pairs }.bare(encoded)
+        }
+        .Union { members, one } => {
+            let all: Vec<u64> = []
+            for i in members { all.push(d.side(i, encoded, mut seen)) }
+            .Union { members: all, one }
+        }
+        .Ref { to } => .Ref { to: d.side(to, encoded, mut seen) }
+        same => same
+    }
+    d.nodes[here].kind = kind
+    d.nodes[here].note.expected = d.nodes[at].note.expected.clone()
+    d.nodes[here].note.secret = secret
+    here
+}
+
+/// Other names for keys, in the data only: `d.encode_keys([("userName", "user_name")])`.
+pub fn Doc.encode_keys(move d: Doc, names: Vec<(str, str)>) -> Doc fails { BadShape } {
+    d.has_keys([n.0.clone() for n in names])?
+    let top = d.object_at()?
+    let seen = d.shared_sides(top)
+    let data = d.side(top, true, mut seen)
+    let .Object { fields, rest, keyed } = d.nodes[data].kind.clone() else { fail BadShape { message: "Not an object" } }
+    let args = Obj.new()
+    for i in 0..fields.len() {
+        for n in names { if fields[i].name == n.0 { args.put(n.0, .Str { value: n.1.clone() }); fields[i].name = n.1.clone(); break } }
+        for j in 0..i { if fields[i].name == fields[j].name { fail BadShape { message: "Duplicate encoded keys: ${std.json.encode(fields[i].name)}" } } }
+    }
+    d.nodes[data].kind = .Object { fields, rest, keyed }
+    d.root = d.add(.Ref { to: d.root })
+    d.nodes[d.root].link = .Some(NodeLink { from: data, steps: [Step { id: "encodeKeys", args: args.finish(), decode: keys_in, encode: keys_out }] })
+    d
+}
+priv fn keys_out(v: std.json.Value, names: std.json.Value) -> Result<std.json.Value, str> {
+    let .Object { keys, values } = v else { return .Err("object") }
+    let out = Obj.new()
+    for i in 0..keys.len() { match names.get_view(keys[i]) { .Some(n) => out.put(n.as_str() ?? "", values[i].clone()), .None => out.put(keys[i], values[i].clone()) } }
+    .Ok(out.finish())
+}
+priv fn keys_in(v: std.json.Value, names: std.json.Value) -> Result<std.json.Value, str> {
+    let .Object { keys: olds, values: news } = names else { return .Err("object") }
+    let back = Obj.new()
+    for i in 0..olds.len() { back.put(news[i].as_str() ?? "", .Str { value: olds[i].clone() }) }
+    keys_out(v, back.finish())
+}
+
+/// With keys that aren't in the data. `derive` is given the value read so far and gives it back with
+/// the new keys, for which there is `with_key`; they are left out again when it is written.
+pub fn Doc.extend_to(move d: Doc, move entries: Vec<Entry>, derive: fn(std.json.Value, std.json.Value) -> Result<std.json.Value, str>) -> Doc fails { BadShape } {
+    let names = std.buf.new<std.json.Value>()
+    for e in entries { names.push(.Str { value: e.field.name.clone() }) }
+    d.grow(move entries, Step { id: "extendTo", args: .List { items: names }, decode: derive, encode: without_keys })?
+}
+priv fn Doc.grow(move d: Doc, move entries: Vec<Entry>, move step: Step) -> Doc fails { BadShape } {
+    let top = d.object_at()?
+    let seen = d.shared_sides(top)
+    let value = d.side(top, false, mut seen)
+    let .Object { fields, rest, keyed } = d.nodes[value].kind.clone() else { fail BadShape { message: "Not an object" } }
+    let plain: Vec<Entry> = []
+    for e in move entries { plain.push(Entry { field: e.field, doc: e.doc.to_type() }) }
+    put_fields(mut fields, d.take_in(move plain))
+    d.nodes[value].kind = .Object { fields, rest, keyed }
+    d.nodes[value].link = .Some(NodeLink { from: d.root, steps: [step] })
+    d.root = value
+    d
+}
+/// The value with one more key.
+priv fn with_key(v: std.json.Value, key: str, move x: std.json.Value) -> std.json.Value {
+    let out = Obj.new()
+    if v is .Object { keys, values } { for i in 0..keys.len() { if keys[i] != key { out.put(keys[i], values[i].clone()) } } }
+    out.put(key, move x)
+    out.finish()
+}
+priv fn without_keys(v: std.json.Value, names: std.json.Value) -> Result<std.json.Value, str> {
+    let .Object { keys, values } = v else { return .Err("object") }
+    let out = Obj.new()
+    for i in 0..keys.len() {
+        let gone = for k in 0..names.len() { if names.at_view(k) is .Some(n) { if n.as_str_view() is .Some(s) { if s == keys[i] { break true } } } } else { false }
+        if !gone { out.put(keys[i], values[i].clone()) }
+    }
+    .Ok(out.finish())
+}
+/// With a constant key that isn't in the data, to tell the members of a union apart.
+pub fn Doc.with_tag(move d: Doc, key: str, text: str) -> Doc fails { BadShape } {
+    let args = Obj.new()
+    args.put(key, .Str { value: text.clone() })
+    d.grow([Entry.key(key, Doc.exactly(.Str { value: text.clone() }))], Step { id: "withTag", args: args.finish(), decode: constant_key, encode: without_tag })?
+}
+priv fn constant_key(v: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> {
+    let .Object { keys, values } = args else { return .Err("object") }
+    .Ok(with_key(v, keys[0], values[0].clone()))
+}
+priv fn without_tag(v: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> {
+    let .Object { keys, .. } = args else { return .Err("object") }
+    let names = std.buf.new<std.json.Value>()
+    names.push(.Str { value: keys[0].clone() })
+    without_keys(v, .List { items: names })
+}
+
+/// Reads `value` when the data doesn't fit. Nothing says that it happened.
+pub fn Doc.catch_decoding(move d: Doc, move value: std.json.Value) -> Doc {
+    let expected = d.expected(d.root)
+    let raw = d.add(.Any)
+    let other = d.add(.Any)
+    d.nodes[other].link = .Some(NodeLink { from: raw, steps: [Step { id: "constant", args: value, decode: always, encode: never_fits }] })
+    d.root = d.union([d.root, other])
+    d.nodes[d.root].note.expected = expected
+    d
+}
+/// Writes `value` when what is to be written doesn't fit.
+pub fn Doc.catch_encoding(move d: Doc, move value: std.json.Value) -> Doc { d.flip().catch_decoding(move value).flip() }
+priv fn always(_v: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> { .Ok(args.clone()) }
+/// Without words, so that a union doesn't repeat it.
+priv fn never_fits(_v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> { .Err("") }
+
+// ---- cases ----
+
+/// The members of a union by the text of their tag.
+pub struct Cases { pub tag: str, pub all: Vec<Case> }
+@derive(Eq)
+pub struct Case { pub name: str, pub value: std.json.Value, pub node: u64 }
+
+/// The cases of a union, also of the unions in it, told apart by `tag`.
+pub fn Doc.to_tagged_union(d: Doc, tag: str = "_tag") -> Cases fails { BadShape } {
+    let c = Cases { tag: tag.clone(), all: [] }
+    d.collect_cases(d.root, true, mut c)?
+    c
+}
+priv fn Doc.collect_cases(d: Doc, at: u64, top: bool, mut c: Cases) fails { BadShape } {
+    match d.nodes[at].kind {
+        .Ref { to } => d.collect_cases(to, top, mut c)?
+        .Union { members, .. } => for m in members { d.collect_cases(m, false, mut c)? }
+        .Object { fields, .. } => {
+            for f in fields {
+                if f.name != c.tag { continue }
+                let .Literal { value } = d.nodes[f.node].kind else { continue }
+                let name = value.as_str() ?? value.encode()
+                if c.all.any({ x => x.name == name }) { fail BadShape { message: "Duplicate discriminant: ${name}" } }
+                c.all.push(Case { name, value: value.clone(), node: at })
+                return
+            }
+            fail BadShape { message: "No literal found" }
+        }
+        _ => fail BadShape { message: if top { "Not a union" } else { "No literal found" } }
+    }
+}
+pub fn Cases.names(c: Cases) -> Vec<str> { [x.name.clone() for x in c.all] }
+/// The place of the schema of a case.
+pub fn Cases.at(c: Cases, name: str) -> Option<u64> { for x in c.all { if x.name == name { return .Some(x.node) } }; .None }
+/// The case the tag of `v` names.
+pub fn Cases.of(c: Cases, v: std.json.Value) -> Option<Case> {
+    let .Some(t) = v.get_view(c.tag) else { return .None }
+    for x in c.all { if same_json(x.value, t) { return .Some(x.clone()) } }
+    .None
+}
+pub fn Cases.is_any_of(c: Cases, v: std.json.Value, names: Vec<str>) -> bool { c.of(v) is .Some(x) && names.contains(x.name) }
+/// Whether `v` is a value of the case `name`.
+pub fn Doc.guard(d: Doc, c: Cases, name: str, v: std.json.Value) -> bool { c.at(name) is .Some(at) && d.fits_at(at, v) }
+/// The schema of one of its nodes.
+pub fn Doc.part(move d: Doc, at: u64) -> Doc { d.root = at; d }

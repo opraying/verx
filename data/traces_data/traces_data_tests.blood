@@ -1,0 +1,62 @@
+namespace traces_data
+
+/// Knows one statement.
+layer One: database.Database {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        if s != KNOWN { fail .Syntax { at: 0 } }
+        .Exec { changes: 1 }
+    }
+    fn exec_script(_s: str) fails { sql.Error } { fail .Usage }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail .Usage }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail .Usage }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail .Usage }
+    fn about() -> database.About { database.About { engine: "one", version: "", can: [], added: [] } }
+    fn why() -> str { "" }
+}
+const KNOWN: str = "delete from notes where name = ?"
+
+@derive(http.Api)
+shareable service Notes {
+    /// On a thread of its own, and on that of the network.
+    @http.get(path: "/slow/{name}", body_plan: .Worker)
+    fn slow(name: str) -> str
+    @http.get(path: "/quick/{name}")
+    fn quick(name: str) -> str
+}
+fn dropped(name: str, s: str) -> str needs { database.Database } { match try database.Database.run(.Auto, .Exec, s, [.Text(name.clone())], 0) { .Ok(_) => "well", .Err(_) => "wrong" } }
+layer Real: Notes needs { database.Database } {
+    fn slow(name: str) -> str { dropped(name, KNOWN) }
+    fn quick(name: str) -> str { dropped(name, "nonsense ?") }
+}
+layer Hands: http.WorkerHandler needs { Notes } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { provide { Notes.Http.App } { .Reply(http.App.handle(mut req)) } }
+}
+
+const NEAR: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+fn ask(port: u16, path: str) needs { http.Client } { let _ = try http.Client.get("http://127.0.0.1:$port$path") }
+fn named(all: [otel.SpanData], name: str) -> otel.SpanData fails { std.NotFound } {
+    for s in all { if s.name == name { return s.clone() } }
+    fail std.NotFound {}
+}
+
+test "what the database was asked for a request is under it, without the values, and what was for none is not there" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { http.DnsLookup, http.ClientFetch(NEAR), One, traces.Kept("server", traces.Limits {}) } { provide { Queries } {
+        let _ = dropped("secret", KNOWN)
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        scope {
+            let asking = fork { ask(handle.port(), "/slow/secret"); ask(handle.port(), "/quick/secret"); handle.shutdown() }
+            provide { Real, Notes.Http.App, http.Exchange.FromApp, traces.Answering, Hands, traces.Working, serving.Always } { serving.serve(move server) catch { _ => {} } }
+            asking.join_ok()
+        }
+        let all = traces.Traces.all()
+        assert all.len() == 4
+        for (query, request, code) in [(KNOWN, "GET /slow/{name}", otel.StatusCode.Unset), ("nonsense ?", "GET /quick/{name}", otel.StatusCode.Error)] {
+            let (q, r) = (named(all, query)?, named(all, request)?)
+            assert q.parent_span_id == .Some(r.context.span.span_id) && q.context.span.trace_id == r.context.span.trace_id && q.status.code == code
+        }
+        assert !"$all".contains("secret")
+    } } }
+}

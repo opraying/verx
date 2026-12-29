@@ -1,0 +1,133 @@
+/// What not every supported system has. A function says so in what it needs, and none of it may keep the program from
+/// starting: no symbol of what is newer is linked for good.
+namespace apple_bindgen
+
+/// `objc.Os26_1` for 260100. The services are written by hand in `bloodobjc/system.blood`, where a new release needs
+/// a line.
+fn release_service(release: u64) -> str {
+    let minor = release / 100 % 100
+    "objc.Os${release / 10000}${if minor == 0 { "" } else { "_$minor" }}"
+}
+
+/// `objc.NotWatchOs`, for what watchOS does not have.
+fn lacking(platform: str) -> str {
+    match platform { "macos" => "objc.NotMacOs", "ios" => "objc.NotIos", "tvos" => "objc.NotTvOs", "watchos" => "objc.NotWatchOs", _ => "objc.NotVisionOs" }
+}
+
+/// Whether some supported system is too old for it.
+fn Writer.is_newer(w: Writer, key: str) -> bool {
+    match w.on.lookup(key) { .Some(a) => a.newest() > 0, .None => false }
+}
+
+/// Which of the framework's systems do not have it.
+fn Writer.lacks(w: Writer, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(a) = w.on.lookup(key) else { return out }
+    for p in w.platforms { if !a.has(p) { out.push(p.clone()) } }
+    out
+}
+
+/// The services that vouch for all of `keys`, to someone who has `within` already.
+fn Writer.asked_for(w: Writer, keys: [str], within: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let release = 0u64
+    let known = w.lacks(within)
+    for k in keys {
+        if w.on.lookup(k) is .Some(a) && a.release() > release { release = a.release() }
+        for p in w.lacks(k) {
+            let service = lacking(p)
+            if !known.contains(p) && !out.contains(service) { out.push(service) }
+        }
+    }
+    // There is a word for what only macOS or only iOS has.
+    if out.contains("objc.NotTvOs") && out.contains("objc.NotVisionOs") {
+        if out.contains("objc.NotIos") { out = ["objc.MacOs"] }
+        else if out.contains("objc.NotMacOs") || !w.platforms.contains("macos") { out = ["objc.Ios"] }
+    }
+    if release > 0 { out.push(release_service(release)) }
+    out
+}
+
+/// `code`, a function, with `services` among what it needs.
+fn asking(code: str, services: [str]) -> str {
+    if services.is_empty() { return code.clone() }
+    let known = emit.quoted_between(code, " needs { ", " }") ?? return code.clone()
+    let needs = known.split(", ")
+    for s in services { needs.push(s.clone()) }
+    needs.sort()
+    let at = code.find(" needs { ") ?? return code.clone()
+    "${code[0..at]} needs { ${std.text.join(needs, ", ")} }${code[at + 11 + known.len()..code.len()]}"
+}
+
+/// `, since macOS 15.4 and iOS 18.4`. From 26 on all systems have the same numbers.
+fn Writer.since_text(w: Writer, a: Availability) -> str {
+    let release = a.release()
+    let main: Vec<str> = []
+    let late: Vec<str> = []
+    for p in a.on {
+        let text = "${platform_name(p.platform)} ${version(number_on(p.platform, p.release))}"
+        if p.release > release { late.push(text) } else if p.release == release && release > 0 { main.push(text) }
+    }
+    let out = if release == 0 { "" } else if release >= 260000 && a.on.len() > 1 && main.len() == a.on.len() { ", since version ${version(release)}" } else { ", since ${std.text.join(main, ", ")}" }
+    if !late.is_empty() { out.push(if out.is_empty() { ", on ${std.text.join(late, ", ")} or newer" } else { ", ${std.text.join(late, ", ")}" }) }
+    out
+}
+
+/// `. Not on watchOS` or `. Only on macOS`, unless that is so for all of `within`.
+fn Writer.where_text(w: Writer, a: Availability, key: str, within: str) -> str {
+    let lacks = w.lacks(key)
+    let is_known = true
+    let known = w.lacks(within)
+    for p in lacks { if !known.contains(p) { is_known = false } }
+    if is_known { return "" }
+    let names: Vec<str> = []
+    if lacks.len() * 2 <= w.platforms.len() {
+        for p in lacks { names.push(platform_name(p)) }
+        return ". Not on ${std.text.join(names, ", ")}"
+    }
+    for p in a.on { names.push(platform_name(p.platform)) }
+    ". Only on ${std.text.join(names, ", ")}"
+}
+
+/// The symbol to call for the C function `name`: a jump in `newer.c` if an older system may lack it.
+fn Writer.linked(mut w: Writer, name: str) -> str {
+    if !w.is_newer("fn:$name") { return name.clone() }
+    if !w.jumps.contains(name) { w.jumps.push(name.clone()) }
+    "blood_${w.package}_newer_$name"
+}
+
+/// The condition in C that this is a system with the function `name`, or nothing if all have it.
+fn Writer.only_where(w: Writer, name: str) -> str {
+    let .Some(a) = w.on.lookup("fn:$name") else { return "" }
+    let out: Vec<str> = []
+    for p in PLATFORMS {
+        if a.has(p) { continue }
+        out.push("!TARGET_OS_${match p { "macos" => "OSX", "ios" => "IOS", "tvos" => "TV", "watchos" => "WATCH", _ => "VISION" }}")
+    }
+    std.text.join(out, " && ")
+}
+
+/// A weak reference is null where the function is missing. The jump leaves every argument in its place.
+fn Writer.write_jumps(mut w: Writer) {
+    if w.jumps.is_empty() { return }
+    let code = "// Generated by `gen/apple/bindgen`. Do not edit.
+// Functions that older systems lack. Called directly, each would keep the program from starting there.
+#include <TargetConditionals.h>
+#if defined(__aarch64__)
+#define JUMP(f) \"adrp x16, _\" #f \"@GOTPAGE\\nldr x16, [x16, _\" #f \"@GOTPAGEOFF]\\nbr x16\\n\"
+#else
+#define JUMP(f) \"jmpq *_\" #f \"@GOTPCREL(%rip)\\n\"
+#endif
+#define NEWER(f) \\
+  __asm__(\".text\\n.globl _blood_${w.package}_newer_\" #f \"\\n.p2align 2\\n_blood_${w.package}_newer_\" #f \":\\n\" \\
+          JUMP(f) \".weak_reference _\" #f \"\\n\");
+
+"
+    w.jumps.sort()
+    for name in w.jumps {
+        let condition = w.only_where(name)
+        // The linker looks for a weak reference too, in the headers of the system it links for.
+        code.push(if condition.is_empty() { "NEWER($name)\n" } else { "#if $condition\nNEWER($name)\n#endif\n" })
+    }
+    w.files.push(emit.File { name: "newer.c", text: code })
+}

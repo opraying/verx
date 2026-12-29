@@ -1,0 +1,496 @@
+/// The further windows of an app, which on Android are not windows of the system. One that belongs to another comes up from the lower
+/// edge, as the bottom sheet of Material does, and the rest of the app is behind a shade meanwhile. It goes when the user pulls it down,
+/// touches the shade or goes back, if the app agrees. Any other is a page of its own over the first, with its title and an arrow back.
+namespace ui_android
+
+/// One on the screen, or on its way out. Distances are in points.
+struct Drawer {
+    node: u32
+    look: ui_host.WindowLook
+    /// It is all of the window. `grip` is the arrow then.
+    whole: bool = false
+    shade: jni.Ref
+    /// As large as the window. What is in it moves with it: the card, and the content on that.
+    moves: jni.Ref
+    card: jni.Ref
+    grip: jni.Ref
+    title: jni.Ref
+    /// Where the content is, and how much of the card is above it.
+    left: f64 = 0.0
+    top: f64 = 0.0
+    width: f64 = 0.0
+    height: f64 = 0.0
+    head: f64 = 0.0
+    ink: u32 = 0u32
+    /// How far below its place it is, and where to it moves by itself.
+    down: f64 = 0.0
+    slide: Option<Slide> = .None
+    /// How high its content is at each of its stops, from low to high, and which it is at. While a finger has it, it is laid out for the
+    /// highest, and `base` is how far below its place it was when the finger came.
+    stands: Vec<f64> = []
+    stand: u64 = 0
+    held: bool = false
+    base: f64 = 0.0
+    /// The app has closed it. The view of its content is kept until it is out of sight, and what was in that stays there.
+    gone: bool = false
+    /// The user threw it away, so fast. What the app closes by itself is gone sooner.
+    thrown: Option<f64> = .None
+    last: Option<jni.Ref> = .None
+    along: Vec<u32> = []
+    /// How much further down it was before the keyboard moved: see `Ride`.
+    rides: f64 = 0.0
+}
+
+/// Since the first frame that has it.
+@derive(Copy)
+struct Slide { from: f64, to: f64, since: Option<f64> = .None, speed: f64 = 0.0, spring: ui_motion.Spring = SETTLES }
+
+/// Material has them no wider than this, and this far from the upper edge.
+const WIDEST: f64 = 640.0
+const NARROWEST: f64 = 400.0
+const ABOVE: f64 = 56.0
+const ROUND: f64 = 28.0
+/// The part with the line that says it can be pulled.
+const GRIPPED: f64 = 36.0
+/// The bar of a page, below that of the system.
+const TOP_BAR: f64 = 56.0
+/// The springs of `ModalBottomSheet` in Material 3: `defaultSpatialSpec` and `fastEffectsSpec` of its standard motion.
+const SETTLES: ui_motion.Spring = ui_motion.Spring { stiffness: 700.0, damping: 47.6235, mass: 1.0 }
+const LEAVES: ui_motion.Spring = ui_motion.Spring { stiffness: 3800.0, damping: 123.2883, mass: 1.0 }
+/// Let go faster than this, in points per millisecond, it goes on to the next stop; slower, if it is this far from the one it left.
+const FLUNG: f64 = 0.125
+const PASSES: f64 = 56.0
+/// It becomes so much narrower and lower under a finger that goes back.
+const LEAN_WIDE: f64 = 48.0
+const LEAN_HIGH: f64 = 24.0
+
+/// Where it is after so many seconds, or none once it stands still. It goes on as fast as the finger was.
+fn Slide.at(s: Slide, seconds: f64) -> Option<f64> {
+    let r = s.spring.release(s.from - s.to, s.speed)
+    if seconds >= r.settling(0.5) { .None } else { .Some(s.to + r.at(seconds).x) }
+}
+
+fn AndroidHost.drawer_at(h: AndroidHost, node: u32) -> Option<u64> {
+    for i in 0..h.drawers.len() { if h.drawers[i].node == node && !h.drawers[i].gone { return .Some(i) } }
+    .None
+}
+
+/// All of it that can be seen when it is in its place.
+fn Drawer.tall(d: Drawer, below: f64) -> f64 { d.head + d.height + below }
+
+/// So far down it can be without going away: at its lowest stop.
+fn Drawer.rest(d: Drawer) -> f64 { if d.stands.is_empty() { 0.0 } else { (d.height - d.stands[0]).max(0.0) } }
+
+fn AndroidHost.show_drawer(mut h: AndroidHost, node: u32, look: ui_host.WindowLook) needs { Kit } {
+    if h.drawer_at(node) is .Some(i) {
+        let was = h.drawers[i].tall(0.0)
+        h.drawers[i].look = look.clone()
+        h.dress_drawer(i)
+        h.place_drawer(i)
+        // Its upper edge goes from where it was to where it belongs now.
+        if !h.drawers[i].whole { h.glide_drawer(i, h.drawers[i].down + h.drawers[i].tall(0.0) - was, 0.0) }
+        return
+    }
+    let c: android.content.Context = jni.Handle.wrap(h.context)
+    let (shade, moves, card, grip) = (new_box(c, android.widget.FrameLayoutHears {}), new_box(c, android.widget.FrameLayoutHears {}), new_box(c, android.widget.FrameLayoutHears {}), new_box(c, if look.attached { android.widget.FrameLayoutHears {} } else { android.widget.FrameLayoutHears { on_draw: token(node, HEADED) } }))
+    let title = android.widget.TextView.new(c).into_ref()
+    // It is behind all of the card too, and lets no finger through. A screen reader does not stop at it: going back closes this.
+    view_of(shade).set_clickable(true)
+    view_of(shade).set_focusable(false)
+    view_of(shade).set_important_for_accessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO)
+    view_of(shade).set_background_color(argb(0x00000052u32))
+    for r in [shade, moves] { put(r, 0, 0, FILLS, FILLS); group_of(h.over).add_view(view_of(r)) }
+    group_of(moves).add_view(view_of(card))
+    group_of(card).add_view(view_of(grip))
+    group_of(card).add_view(view_of(title))
+    let raw = h.nodes[node.to_u64()].raw
+    take_out(raw)
+    group_of(moves).add_view(view_of(raw))
+    h.panes.push(Pane { node, beside: .None, hint: false })
+    h.drawers.push(Drawer { node, look: look.clone(), whole: !look.attached, shade, moves, card, grip, title })
+    let i = h.drawers.len() - 1
+    h.hush()
+    h.dress_drawer(i)
+    h.place_drawer(i)
+    let tall = h.drawers[i].tall(h.clear.bottom)
+    if !h.calm { h.drawers[i].down = tall; h.drawers[i].slide = .Some(Slide { from: tall, to: 0.0 }) }
+    h.move_drawer(i)
+}
+
+fn round_box(color: u32, radii: [f32]) -> jni.Owned<android.graphics.drawable.GradientDrawable> needs { Kit } {
+    let d = android.graphics.drawable.GradientDrawable.new()
+    d.get().set_corner_radii(.Some(radii))
+    d.get().set_color_with_argb(argb(color))
+    d
+}
+
+/// The card has the color of its content.
+fn AndroidHost.dress_drawer(mut h: AndroidHost, i: u64) needs { Kit } {
+    let (node, card, grip, title, said) = (h.drawers[i].node, h.drawers[i].card, h.drawers[i].grip, h.drawers[i].title, h.drawers[i].look.title.clone())
+    let own = h.look_of(node).background
+    let tone = if own & 0xFFu32 == 0xFFu32 { own } else if h.drawers[i].whole { if h.is_dark(node) { 0x121212FFu32 } else { 0xFFFFFFFFu32 } } else if h.is_dark(node) { 0x1D1B20FFu32 } else { 0xF7F2FAFFu32 }
+    let dark = ((tone >> 24u32) & 0xFFu32) * 3u32 + ((tone >> 16u32) & 0xFFu32) * 6u32 + ((tone >> 8u32) & 0xFFu32) < 1280u32
+    let whole = h.drawers[i].whole
+    let r = if whole { 0.0f32 } else { (ROUND * h.density).to_f32() }
+    let back = round_box(tone, [r, r, r, r, 0.0, 0.0, 0.0, 0.0])
+    view_of(card).set_background(.Some(back.get().as_drawable()))
+    back.release()
+    let ink = if dark { 0xE6E0E9FFu32 } else { 0x1D1B20FFu32 }
+    if whole {
+        h.drawers[i].ink = ink
+        view_of(grip).set_will_not_draw(false)
+        view_of(grip).invalidate()
+    } else {
+        let e = (2.0 * h.density).to_f32()
+        let line = round_box(if dark { 0xCAC4D066u32 } else { 0x49454F66u32 }, [e, e, e, e, e, e, e, e])
+        view_of(grip).set_background(.Some(line.get().as_drawable()))
+        line.release()
+    }
+    view_of(h.nodes[node.to_u64()].raw).set_background_color(argb(tone))
+    let t: android.widget.TextView = jni.Handle.wrap(title)
+    t.set_text(said)
+    t.set_text_size(22.0)
+    t.set_max_lines(1)
+    t.set_ellipsize(.End)
+    t.set_text_color_with_color(argb(ink))
+    // "Start" would go by the letters of the title and not by the language of the app.
+    let rtl = h.look_of(node).look.rtl
+    t.set_gravity(if rtl { android.view.Gravity.RIGHT } else { android.view.Gravity.LEFT } | if whole { android.view.Gravity.CENTER_VERTICAL } else { android.view.Gravity.TOP })
+    // What brings its own bar is only read by its title.
+    let bare = h.drawers[i].look.bare
+    view_of(title).set_visibility(if said.is_empty() || bare { android.view.View.GONE } else { android.view.View.VISIBLE })
+    view_of(grip).set_visibility(if whole && bare { android.view.View.GONE } else { android.view.View.VISIBLE })
+    view_of(card).set_accessibility_pane_title(if said.is_empty() { .None } else { .Some(said) })
+}
+
+/// Say where it goes: as high as the app wants it, if there is room above the keyboard.
+fn AndroidHost.place_drawer(mut h: AndroidHost, i: u64) needs { Kit } {
+    let d = h.drawers[i].clone()
+    if d.gone { return }
+    let (wide, high) = (h.nodes[0].width, h.nodes[0].height)
+    let head = GRIPPED
+    if d.whole {
+        head = h.clear.top + if d.look.bare { 0.0 } else { TOP_BAR }
+        let rtl = h.look_of(d.node).look.rtl
+        h.drawers[i].width = wide
+        h.drawers[i].height = (high - h.clear.bottom - head).max(0.0)
+        h.drawers[i].head = head
+        h.drawers[i].left = 0.0
+        h.drawers[i].top = head
+        put(d.card, 0, 0, h.width, h.height)
+        put(d.grip, h.px(if rtl { wide - 52.0 } else { 4.0 }), h.px(h.clear.top + 4.0), h.px(48.0), h.px(48.0))
+        put(d.title, h.px(if rtl { 16.0 } else { 60.0 }), h.px(h.clear.top), std.num.max(h.px(wide - 76.0), 0), h.px(TOP_BAR))
+        view_of(d.moves).set_pivot_x((wide * h.density / 2.0).to_f32())
+        view_of(d.moves).set_pivot_y((high * h.density / 2.0).to_f32())
+        h.nodes[d.node.to_u64()].pinned = .Some((0.0, head))
+        h.stale = true
+        h.settle(d.node)
+        return
+    }
+    if !d.look.title.is_empty() && !d.look.bare {
+        let v = view_of(d.title)
+        v.measure(0, 0)
+        head += v.measured_height().to_f64() / h.density + 8.0
+    }
+    let width = if wide <= WIDEST { wide } else { d.look.width.max(NARROWEST).min(WIDEST) }
+    let room = (high - h.clear.bottom - head - h.clear.top.max(if high > 480.0 { ABOVE } else { 0.0 })).max(0.0)
+    let stands = [(high * s - head).max(0.0).min(room) for s in d.look.stops]
+    let stand = std.num.min(d.stand, std.num.max(stands.len(), 1) - 1)
+    let height = if stands.is_empty() { d.look.height.min(room) } else if d.held { stands[stands.len() - 1] } else { stands[stand] }
+    h.drawers[i].stands = stands
+    h.drawers[i].stand = stand
+    let left = (wide - width) / 2.0
+    let top = high - h.clear.bottom - height
+    h.drawers[i].width = width
+    h.drawers[i].height = height
+    h.drawers[i].head = head
+    h.drawers[i].left = left
+    h.drawers[i].top = top
+    let y = h.px(top - head)
+    // It goes on below the screen, for when it is higher than its place on the way there.
+    put(d.card, h.px(left), y, h.px(width), h.height - y + h.height)
+    put(d.grip, h.px(width / 2.0 - 16.0), h.px(16.0), h.px(32.0), h.px(4.0))
+    // In line with what is below, which has 16 points on each side in `ui_kit` and in Material's lists.
+    put(d.title, h.px(16.0), h.px(GRIPPED), std.num.max(h.px(width - 32.0), 0), h.px(head - GRIPPED))
+    view_of(d.moves).set_pivot_x((wide * h.density / 2.0).to_f32())
+    view_of(d.moves).set_pivot_y((high * h.density).to_f32())
+    if h.ride is .Some(_) && d.width > 0.0 { h.drawers[i].rides += d.top - top; h.move_drawer(i) }
+    h.nodes[d.node.to_u64()].pinned = .Some((left, top))
+    h.stale = true
+    h.settle(d.node)
+}
+
+fn AndroidHost.move_drawer(h: AndroidHost, i: u64) needs { Kit } {
+    let d = h.drawers[i]
+    view_of(d.moves).set_translation_y(((d.down + d.rides * h.left()) * h.density).to_f32())
+    let rest = d.rest()
+    view_of(d.shade).set_alpha((1.0 - (d.down - rest) / (d.tall(h.clear.bottom) - rest).max(1.0)).max(0.0).min(1.0).to_f32())
+}
+
+/// The next step of those that move by themselves. One that is out of sight is let go of.
+fn AndroidHost.slide_drawers(mut h: AndroidHost) needs { Kit } {
+    let i = h.drawers.len()
+    while i > 0 {
+        i -= 1
+        let .Some(s) = h.drawers[i].slide else { continue }
+        let since = s.since ?? h.now
+        let next = s.at(h.now - since)
+        // One that leaves is out of sight before the spring stands still.
+        if h.drawers[i].gone && (next ?? s.to) >= s.to - 0.5 { h.forget_drawer(i); continue }
+        h.drawers[i].slide = if next is .None { .None } else { .Some(Slide { since: .Some(since), ..s }) }
+        h.drawers[i].down = next ?? s.to
+        h.move_drawer(i)
+    }
+}
+
+/// The app closes it. What was in it is still seen while it goes, though the app has nothing to do with that any more.
+fn AndroidHost.end_drawer(mut h: AndroidHost, node: u32) needs { Kit } {
+    let .Some(i) = h.drawer_at(node) else { return }
+    let raw = h.nodes[node.to_u64()].raw
+    h.drawers[i].gone = true
+    h.hush()
+    for k in 1..h.nodes.len() {
+        let at = k.to_u32()
+        if !h.nodes[k].live { continue }
+        while at != ui_host.ROOT && at != node { at = h.nodes[at.to_u64()].parent }
+        if at == node { h.drawers[i].along.push(k.to_u32()) }
+    }
+    if h.calm { h.forget_drawer(i); return }
+    h.drawers[i].last = .Some(jni.keep<android.view.View>(raw).into_ref())
+    // A view that was taken out is drawn on until this is ended.
+    group_of(h.drawers[i].moves).start_view_transition(view_of(raw))
+    h.drawers[i].slide = .Some(Slide { from: h.drawers[i].down, to: h.drawers[i].tall(h.clear.bottom), speed: h.drawers[i].thrown ?? 0.0, spring: if h.drawers[i].thrown is .Some(_) { SETTLES } else { LEAVES } })
+}
+
+fn AndroidHost.forget_drawer(mut h: AndroidHost, i: u64) needs { Kit } {
+    let d = h.drawers[i].clone()
+    let _ = try h.drawers.remove(i)
+    if d.last is .Some(r) { group_of(d.moves).end_view_transition(view_of(r)); jni.release_ref(r) }
+    take_out(d.moves)
+    take_out(d.shade)
+    for r in [d.title, d.grip, d.card, d.moves, d.shade] { jni.release_ref(r) }
+}
+
+/// Before the app takes them away, and what is in them.
+fn AndroidHost.end_drawers(mut h: AndroidHost, ops: [ui_host.HostOp]) needs { Kit } {
+    if h.drawers.is_empty() { return }
+    for op in ops { match op { .Detach(node) | .Destroy(node) => h.end_drawer(node), _ => {} } }
+}
+
+/// Whether the view of `node` stays where it is though the app is done with it.
+fn AndroidHost.goes_along(h: AndroidHost, node: u32) -> bool { h.drawers.any({ d => d.gone && d.along.contains(node) }) }
+
+/// The arrow of a page is drawn.
+fn AndroidHost.draw_arrow(h: AndroidHost, node: u32, on: android.graphics.Canvas) needs { Kit } {
+    let .Some(i) = h.drawer_at(node) else { return }
+    let _ = on.save()
+    on.scale(h.density.to_f32(), h.density.to_f32())
+    h.brush(on).draw_symbol(if h.look_of(node).look.rtl { "arrow.right" } else { "arrow.left" }, Area { x: 12.0, y: 12.0, width: 24.0, height: 24.0 }, h.drawers[i].ink)
+    on.restore()
+}
+
+/// The one that a touch at this point of the stage closes: that in front, if the point is not on its card, or on the arrow of a page.
+fn AndroidHost.shaded(h: AndroidHost, x: f64, y: f64) -> Option<u32> {
+    let i = h.drawer_at(h.over(x, y).0)?
+    let d = h.drawers[i]
+    if d.whole { return if y < d.head && (if h.look_of(d.node).look.rtl { x > d.width - 56.0 } else { x < 56.0 }) { .Some(d.node) } else { .None } }
+    if x >= d.left && x < d.left + d.width && y >= d.top - d.head + d.down { .None } else { .Some(d.node) }
+}
+
+/// The one that a finger at this point of the stage can pull, and what is under the finger.
+fn AndroidHost.grips(h: AndroidHost, x: f64, y: f64, under: Option<u32>) -> Option<Grasp> {
+    let node = h.over(x, y).0
+    let i = h.drawer_at(node)?
+    if h.drawers[i].whole || h.shaded(x, y) is .Some(_) { return .None }
+    let at = under ?? node
+    while at != ui_host.ROOT && at != node {
+        let n = h.nodes[at.to_u64()]
+        if n.role == .Slider || n.role == .Area { return .None }
+        at = n.parent
+    }
+    .Some(Grasp { node, under: under ?? node, y })
+}
+
+/// What scrolls around `under` in the sheet `node`: whether there is something, and whether all of it is at its top.
+fn AndroidHost.scrolled(h: AndroidHost, node: u32, under: u32) -> (bool, bool) {
+    let (any, top) = (false, true)
+    let at = under
+    while at != ui_host.ROOT && at != node && at.to_u64() < h.nodes.len() {
+        let n = h.nodes[at.to_u64()]
+        if n.role == .Scroll && n.way != .Across { any = true; top = top && n.seen_y <= 0.0 }
+        at = n.parent
+    }
+    (any, top)
+}
+
+/// Android's own views hear of the finger again, as if it came down here.
+fn AndroidHost.give_finger(h: AndroidHost, x: f64, y: f64) needs { Kit } {
+    let now = android.os.SystemClock.uptime_millis()
+    let e = android.view.MotionEvent.obtain_with_down_time_event_time_action_x_y_meta_state(now, now, android.view.MotionEvent.ACTION_DOWN, (x * h.density).to_f32(), (y * h.density).to_f32(), 0)
+    let _ = jni.Handle.wrap<android.widget.FrameLayout>(h.stage).super_dispatch_touch_event(e.get())
+    e.release()
+}
+
+/// While one is in front, a screen reader does not come to what is behind it.
+fn AndroidHost.hush(h: AndroidHost) needs { Kit } {
+    let front = h.drawers.len()
+    for i in 0..h.drawers.len() { if !h.drawers[i].gone { front = i } }
+    view_of(h.nodes[0].raw).set_important_for_accessibility(heard(front == h.drawers.len()))
+    for i in 0..h.drawers.len() { view_of(h.drawers[i].moves).set_important_for_accessibility(heard(i == front)) }
+}
+
+fn AndroidHost.is_hushed(h: AndroidHost, node: u32) -> bool needs { Kit } {
+    let raw = match h.drawer_at(node) { .Some(i) => h.drawers[i].moves, .None => h.nodes[node.to_u64()].raw }
+    view_of(raw).important_for_accessibility() == heard(false)
+}
+
+/// The box itself says nothing either way; what is in it may.
+fn heard(on: bool) -> i32 { if on { android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO } else { android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS } }
+
+/// Where the upper left corner of a surface is.
+fn AndroidHost.corner(h: AndroidHost, node: u32) -> (f64, f64) {
+    let (left, top) = h.nodes[node.to_u64()].pinned ?? (0.0, 0.0)
+    match h.drawer_at(node) { .Some(i) => (left, top + h.drawers[i].down), .None => (left, top) }
+}
+
+/// From here it goes to its place by itself.
+fn AndroidHost.glide_drawer(mut h: AndroidHost, i: u64, from: f64, speed: f64) needs { Kit } {
+    h.drawers[i].down = if h.calm { 0.0 } else { from }
+    h.drawers[i].slide = if h.calm || (from == 0.0 && speed == 0.0) { .None } else { .Some(Slide { from, to: 0.0, speed }) }
+    h.move_drawer(i)
+}
+
+/// Lay it out as high as it is to be now, without moving its upper edge.
+fn AndroidHost.stretch_drawer(mut h: AndroidHost, i: u64) needs { Kit } {
+    let was = h.drawers[i].height
+    h.place_drawer(i)
+    h.drawers[i].down += h.drawers[i].height - was
+}
+
+/// It follows the finger, which is `by` below where it took hold of it. Answers how far below its place that is: less than nothing where
+/// it cannot go further up.
+fn AndroidHost.pull_drawer(mut h: AndroidHost, node: u32, by: f64) -> f64 needs { Kit } {
+    let .Some(i) = h.drawer_at(node) else { return 0.0 }
+    if !h.drawers[i].held {
+        h.drawers[i].held = true
+        h.stretch_drawer(i)
+        h.drawers[i].base = h.drawers[i].down
+        h.drawers[i].slide = .None
+        h.drawers[i].thrown = .None
+    }
+    let to = h.drawers[i].base + by
+    h.drawers[i].down = to.max(0.0)
+    h.move_drawer(i)
+    to
+}
+
+/// The finger let go of it at this speed, in points per millisecond: it goes to one of its stops. True if the user wants it closed; it
+/// goes to the lowest then, for an app that does not agree.
+fn AndroidHost.set_drawer(mut h: AndroidHost, node: u32, speed: f64) -> bool needs { Kit } {
+    let .Some(i) = h.drawer_at(node) else { return false }
+    h.drawers[i].held = false
+    let d = h.drawers[i].clone()
+    let (to, closes) = d.lands(speed)
+    h.drawers[i].stand = to
+    h.stretch_drawer(i)
+    h.glide_drawer(i, h.drawers[i].down, speed * 1000.0)
+    h.drawers[i].thrown = if closes { .Some(speed * 1000.0) } else { .None }
+    closes
+}
+
+/// Which stop it goes to from here, and whether it is to be closed: as `AnchoredDraggable` has it. Thrown, to the next one that way; moved
+/// slowly, to that if it is well on its way; and held still, to the nearest.
+fn Drawer.lands(d: Drawer, speed: f64) -> (u64, bool) {
+    // How far down it is at each, from the highest, and out of sight.
+    let places: Vec<f64> = if d.stands.is_empty() { [0.0] } else { [d.height - d.stands[d.stands.len() - 1 - k] for k in 0..d.stands.len()] }
+    places.push(d.tall(0.0))
+    let below: u64 = 0
+    while below < places.len() - 1 && places[below] <= d.down + 0.5 { below += 1 }
+    let above = if below == 0 { 0u64 } else { below - 1 }
+    let (up, low) = (d.down - places[above], places[below] - d.down)
+    let to = if speed == 0.0 { if low < up { below } else { above } }
+        else if speed > 0.0 { if speed >= FLUNG || up >= PASSES { below } else { above } }
+        else if speed <= -FLUNG || low >= PASSES { above } else { below }
+    let stops = places.len() - 1
+    if to == stops { (0, true) } else { (stops - 1 - to, false) }
+}
+
+/// Whether a finger can pull it further up.
+fn AndroidHost.rises(h: AndroidHost, node: u32) -> bool { if h.drawer_at(node) is .Some(i) { let d = h.drawers[i]; !d.stands.is_empty() && d.stands[d.stands.len() - 1] > d.stands[d.stand] + 1.0 } else { false } }
+
+/// A finger on one, that may pull it. Where nothing scrolled yet it is `fresh`, and `y` is where it was last.
+@derive(Copy)
+struct Grasp { node: u32, under: u32, y: f64, fresh: bool = true }
+
+/// A finger that pulls one down, or up.
+@derive(Copy)
+struct Lug { node: u32, from: f64, by: f64 = 0.0, speed: f64 = 0.0, at: f64 }
+
+/// The finger moved: whether that is about one of these. As with Android's own, a sheet goes up as far as it can before what is in it
+/// scrolls, and down when that is at its top; one finger can go from one to the other.
+fn lugs<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Desk, x: f64, y: f64, now: f64) -> bool needs { Views } {
+    if at.lug is .None && !takes_hold(mut app, mut at, x, y) { return false }
+    if at.lug is .Some(l) {
+        let by = y - l.from
+        let speed = if now > l.at { (l.speed + (by - l.by) / (now - l.at)) / 2.0 } else { l.speed }
+        at.lug = .Some(Lug { node: l.node, from: l.from, by, speed, at: now })
+        if Views.pull_drawer(l.node, by) < 0.0 && at.gripped is .Some(g) && Views.scrolled(l.node, g.under).0 {
+            at.lug = .None
+            at.gripped = .Some(Grasp { y, fresh: false, ..g })
+            let _ = Views.set_drawer(l.node, 0.0)
+            at.finger.taken = false
+            Views.give_finger(x, y)
+        }
+    }
+    true
+}
+
+/// It begins to pull one. Where it came down counts, as a slow device tells of a quick finger in one step.
+fn takes_hold<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Desk, x: f64, y: f64) -> bool needs { Views } {
+    let .Some(g) = at.gripped else { return false }
+    if at.finger.taken { return false }
+    let (dx, dy) = (x - at.finger.from_x, if g.fresh { y - at.finger.from_y } else { y - g.y })
+    if g.fresh && dx.abs() > SLACK && dx.abs() > dy.abs() { at.gripped = .None; return false }
+    // Once something scrolls, a point is enough: it is on its way already.
+    if dy.abs() <= (if g.fresh { SLACK } else { 1.0 }) { return false }
+    if !(if dy < 0.0 { Views.rises(g.node) } else { Views.scrolled(g.node, g.under).1 }) { at.gripped = .Some(Grasp { y, fresh: false, ..g }); return false }
+    if !at.hand.stills(app).is_empty() { at.gripped = .None; return false }
+    at.finger.resting = .None
+    at.hand.gone(mut app)
+    at.finger.taken = true
+    Views.take_finger()
+    at.lug = .Some(if g.fresh { Lug { node: g.node, from: at.finger.from_y + (if dy < 0.0 { -SLACK } else { SLACK }), at: at.finger.last } } else { Lug { node: g.node, from: g.y, at: at.finger.last } })
+    true
+}
+
+/// It is closed, if the app agrees, or goes back.
+fn sets_down<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Desk, now: f64) needs { Views } {
+    let .Some(l) = at.lug else { return }
+    at.lug = .None
+    // A finger that has come to rest does not throw it.
+    if Views.set_drawer(l.node, if now - l.at > 100.0 { 0.0 } else { l.speed }) { let _ = app.event(l.node, .Dismiss) }
+}
+
+test "it goes to one of its stops" {
+    let d = Drawer { node: 1, look: ui_host.WindowLook {}, shade: jni.nothing(), moves: jni.nothing(), card: jni.nothing(), grip: jni.nothing(), title: jni.nothing(), head: 40.0, height: 700.0, stands: [400.0, 700.0] }
+    // Held still, it goes to the nearest: 0, 300 or out of sight at 740.
+    for (down, to) in [(120.0f64, (1u64, false)), (180.0, (0u64, false)), (500.0, (0u64, false)), (560.0, (0u64, true))] { assert Drawer { down, ..d.clone() }.lands(0.0) == to }
+    // Thrown, to the next, however far that is.
+    for (down, speed, to) in [(20.0f64, 1.0f64, (0u64, false)), (280.0, -1.0, (1u64, false)), (310.0, 0.2, (0u64, true)), (700.0, -0.2, (0u64, false))] { assert Drawer { down, ..d.clone() }.lands(speed) == to }
+    // Slowly, once it is well on its way.
+    for (down, speed, to) in [(40.0f64, 0.05f64, (1u64, false)), (60.0, 0.05, (0u64, false)), (340.0, 0.05, (0u64, false)), (360.0, 0.05, (0u64, true)), (250.0, -0.05, (0u64, false)), (240.0, -0.05, (1u64, false))] { assert Drawer { down, ..d.clone() }.lands(speed) == to }
+    // One without stops is open or closed.
+    let e = Drawer { stands: [], height: 300.0, ..d.clone() }
+    assert Drawer { down: 160.0, ..e.clone() }.lands(0.0) == (0, false) && Drawer { down: 180.0, ..e.clone() }.lands(0.0) == (0, true) && Drawer { down: 10.0, ..e.clone() }.lands(0.2) == (0, true)
+}
+
+test "it goes on as fast as the finger was, and comes to rest" {
+    let still = Slide { from: 300.0, to: 0.0 }
+    let thrown = Slide { from: 300.0, to: 0.0, speed: -2000.0 }
+    assert still.at(0.0) == .Some(300.0) && still.at(1.0) is .None
+    // After a frame it is where the finger would be, and not where it was.
+    let (a, b) = (still.at(0.016) ?? 0.0, thrown.at(0.016) ?? 0.0)
+    assert a > 275.0 && b < 260.0
+    // What the app closes is out of sight in a tenth of a second or so.
+    assert (Slide { from: 0.0, to: 300.0, spring: LEAVES }.at(0.12) ?? 300.0) > 295.0
+}

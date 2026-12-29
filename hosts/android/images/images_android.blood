@@ -1,0 +1,130 @@
+/// Pictures from files and into files, for Android. It writes no HEIC.
+///
+/// ```blood
+/// provide { jni.Android, images_android.System } { app() }
+/// ```
+namespace images_android
+
+pub layer System: images.Images needs { jni.Runtime } {
+    fn size_of(file: [u8]) -> Option<(u64, u64)> {
+        let bytes = signed(file)
+        let (wide, high, _) = bounds(bytes) ?? return .None
+        if lies(turned(bytes)) { .Some((high, wide)) } else { .Some((wide, high)) }
+    }
+    fn read(file: [u8], most: u64) -> pixels.Pixels fails { images.Wrong } { read_in(signed(file), most)? }
+    fn write(p: pixels.Pixels, form: images.Form) -> Vec<u8> fails { images.Wrong } { write_as(p, form)? }
+    fn frame(place: str, seconds: f64, most: u64) -> pixels.Pixels fails { images.Wrong } { frame_of(place, seconds, most)? }
+}
+
+/// Java's bytes go from -128 to 127.
+fn signed(b: [u8]) -> Vec<i8> { [(if x > 127 { x.to_i32() - 256 } else { x.to_i32() }).to_i8() for x in b] }
+fn unsigned(b: [i8]) -> Vec<u8> { [(if x < 0 { x.to_i32() + 256 } else { x.to_i32() }).to_u8() for x in b] }
+
+/// How large it is as it lies in the file, and what it is.
+fn bounds(file: [i8]) -> Option<(u64, u64, str)> needs { jni.Runtime } {
+    if file.len == 0 { return .None }
+    let o = android.graphics.BitmapFactoryOptions.new()
+    defer o.release()
+    o.get().set_in_just_decode_bounds(true)
+    let _ = jni.release_some(android.graphics.BitmapFactory.decode_byte_array_with_opts(file, 0, file.len.to_i32(), .Some(o.get())))
+    let (wide, high) = (o.get().out_width(), o.get().out_height())
+    if wide <= 0 || high <= 0 { .None } else { .Some((wide.to_u64(), high.to_u64(), o.get().out_mime_type() ?? "")) }
+}
+
+/// The number of EXIF for how the camera was held: 1 is upright, from 5 on it lies on its side.
+fn turned(file: [i8]) -> i32 needs { jni.Runtime } {
+    let in_ = android.java.io.ByteArrayInputStream.new(file)
+    defer in_.release()
+    try {
+        let e = android.media.ExifInterface.new_with_input_stream(in_.get())?
+        let n = e.get().attribute_int(android.media.ExifInterface.TAG_ORIENTATION, 1)
+        e.release()
+        n
+    } catch { jni.Thrown { .. } => 1i32 }
+}
+
+fn lies(n: i32) -> bool { n >= 5 && n <= 8 }
+
+/// How often `long` can be halved and still be no shorter than `most`: reading skips that many pixels, which is quick and takes no room.
+fn sample(long: u64, most: u64) -> i32 { let n: u64 = 1; while most > 0 && long / (n * 2) >= most { n *= 2 }; n.to_i32() }
+
+test "a large photo is read in a smaller size" { assert sample(4000, 500) == 8 && sample(4000, 512) == 4 && sample(100, 512) == 1 && sample(4000, 0) == 1 }
+
+fn read_in(file: [i8], most: u64) -> pixels.Pixels needs { jni.Runtime } fails { images.Wrong } {
+    let (wide, high, _) = bounds(file) ?? fail images.Wrong { why: "This is no picture that Android can read" }
+    let o = android.graphics.BitmapFactoryOptions.new()
+    defer o.release()
+    o.get().set_in_sample_size(sample(std.num.max(wide, high), most))
+    let plain = android.graphics.ColorSpace.get(.Srgb)
+    o.get().set_in_preferred_color_space(.Some(plain.get()))
+    plain.release()
+    // It gives nothing when it is damaged, and throws when there is no room.
+    let got: Option<jni.Ref> = .None
+    try { jni.attempt() { got = taken(android.graphics.BitmapFactory.decode_byte_array_with_opts(file, 0, file.len.to_i32(), .Some(o.get()))) }? } catch { jni.Thrown { what } => fail images.Wrong { why: ui_android.plain_words(what) } }
+    let .Some(raw) = got else { fail images.Wrong { why: "The picture is damaged" } }
+    let (w, h) = pixels.fitting(wide, high, most)
+    pixels_of(raw, w, h, turned(file))?
+}
+
+fn taken(move b: Option<jni.Owned<android.graphics.Bitmap>>) -> Option<jni.Ref> { if move b is .Some(x) { .Some(x.into_ref()) } else { .None } }
+
+/// In that size, upright. `raw` is let go of.
+fn pixels_of(raw: jni.Ref, wide: u64, high: u64, held: i32) -> pixels.Pixels needs { jni.Runtime } fails { images.Wrong } {
+    let first = jni.keep<android.graphics.Bitmap>(raw)
+    jni.release_ref(raw)
+    let sized = if first.get().width().to_u64() == wide && first.get().height().to_u64() == high { move first } else {
+        let s = android.graphics.Bitmap.create_scaled_bitmap(first.get(), wide.to_i32(), high.to_i32(), true)
+        first.release()
+        s
+    }
+    let bytes = sized.get().width() * sized.get().height() * 4
+    let (w, h) = (sized.get().width().to_u64(), sized.get().height().to_u64())
+    let room = android.java.nio.ByteBuffer.allocate(bytes)
+    // Red, green, blue and alpha, the colors multiplied, as `Pixels` has them.
+    sized.get().copy_pixels_to_buffer(room.get())
+    sized.release()
+    let dots = unsigned(room.get().array())
+    room.release()
+    let p = pixels.Pixels.of(w, h, move dots) ?? fail images.Wrong { why: "The picture is empty" }
+    if held == 2 || held == 5 || held == 7 { p.take(.Mirror) }
+    if held == 4 { p.take(.Flip) }
+    p.take(.Turn(match held { 3 => 2, 5 | 8 => 3, 6 | 7 => 1, _ => 0 }))
+    p
+}
+
+fn write_as(p: pixels.Pixels, form: images.Form) -> Vec<u8> needs { jni.Runtime } fails { images.Wrong } {
+    let (kind, good): (android.graphics.BitmapCompressFormat, f64) = match form { .Png => (.Png, 1.0), .Jpeg(q) => (.Jpeg, q), .Webp(q) => (.Webp, q), .Heic(_) => fail images.Wrong { why: "Android writes no such file" } }
+    if p.wide == 0 || p.high == 0 { fail images.Wrong { why: "There is nothing in the picture" } }
+    let bytes = if form is .Jpeg(_) { signed(p.on_ground(255, 255, 255).dots) } else { signed(p.dots) }
+    let b = android.graphics.Bitmap.create_bitmap_with_width_height_config(p.wide.to_i32(), p.high.to_i32(), .Argb8888)
+    defer b.release()
+    let room = android.java.nio.ByteBuffer.wrap(bytes)
+    b.get().copy_pixels_from_buffer(room.get())
+    room.release()
+    let out = android.java.io.ByteArrayOutputStream.new()
+    defer out.release()
+    if !b.get().compress(kind, std.f64.round(std.f64.clamp(good, 0.0, 1.0) * 100.0).to_i32(), out.get()) { fail images.Wrong { why: "The picture could not be written" } }
+    unsigned(out.get().to_byte_array())
+}
+
+fn frame_of(place: str, seconds: f64, most: u64) -> pixels.Pixels needs { jni.Runtime } fails { images.Wrong } {
+    let film = android.media.MediaMetadataRetriever.new()
+    let got: Option<jni.Ref> = .None
+    try { jni.attempt() {
+        if place.starts_with("content://") {
+            let app = jni.application()
+            let uri = android.net.Uri.parse(place)
+            film.get().set_data_source_with_context_uri(jni.Handle.wrap<android.content.Context>(jni.Handle.handle(app.get())), uri.get())
+            uri.release()
+            app.release()
+        } else { film.get().set_data_source(place) }
+        // `OPTION_CLOSEST`: the picture at that time, not the nearest one that is whole.
+        got = taken(film.get().frame_at_time_with_time_us_option((seconds.max(0.0) * 1.0e6).to_i64(), 3))
+    }? } catch { jni.Thrown { .. } => got = .None }
+    try { film.get().release()? } catch { jni.Thrown { .. } => {} }
+    film.release()
+    let .Some(raw) = got else { fail images.Wrong { why: "There is no picture at that time" } }
+    let b: android.graphics.Bitmap = jni.Handle.wrap(raw)
+    let (w, h) = pixels.fitting(b.width().to_u64(), b.height().to_u64(), most)
+    pixels_of(raw, w, h, 1)?
+}

@@ -1,0 +1,315 @@
+namespace ui_shelf
+
+/// A folder in the store of a test: "f/NAME" is a file, "down" is there while nothing can be read, nobody gets an answer while "held"
+/// is there, and "asked/…" counts.
+priv layer Drawer(): Folder needs { fx.store.Store, std.tasks.Tasks } {
+    fn list(after: Option<str>) -> answers.Page<Entry, str> fails { Unread } {
+        try {
+            reached("list")?
+            let page: answers.Page<Entry, str> = answers.Page { items: [] }
+            for name in all_names() {
+                if after is .Some(a) && name <= a { continue }
+                if fx.store.Store.get("f/$name")? is .Some(t) {
+                    if page.items.len() == PAGE { page.next = .Some(page.items[PAGE - 1].name.clone()); break }
+                    page.items.push(Entry { name: name.clone(), size: t.len() })
+                }
+            }
+            page
+        } catch { std.tasks.Cancelled { .. } => fail Unread { why: "stopped" }, fx.store.StoreError { .. } => fail Unread { why: "the store" }, Unread { why } => fail Unread { why: why.clone() } }
+    }
+    fn delete(name: str) fails { Unread } {
+        try {
+            reached("delete")?
+            fx.store.Store.remove("f/$name")?
+        } catch { std.tasks.Cancelled { .. } => fail Unread { why: "stopped" }, fx.store.StoreError { .. } => fail Unread { why: "the store" }, Unread { why } => fail Unread { why: why.clone() } }
+    }
+    fn read(name: str) -> str fails { Unread } {
+        try {
+            reached(name)?
+            let .Some(t) = fx.store.Store.get("f/$name")? else { fail Unread { why: "gone" } }
+            t
+        } catch { std.tasks.Cancelled { .. } => fail Unread { why: "stopped" }, fx.store.StoreError { .. } => fail Unread { why: "the store" }, Unread { why } => fail Unread { why: why.clone() } }
+    }
+}
+/// The names there can be: three, and 120 more.
+priv fn all_names() -> Vec<str> { let out: Vec<str> = ["a.txt", "b.txt", "c.txt"]; for i in 100..220 { out.push("n$i.txt") }; out }
+priv fn reached(what: str) needs { fx.store.Store, std.tasks.Tasks } fails { fx.store.StoreError, std.tasks.Cancelled, Unread } {
+    fx.store.Store.set("asked/$what", "${fx.store.Store.get("asked/$what")? ?? ""}x")?
+    while fx.store.Store.has("held")? { std.tasks.sleep(std.time.millis(1))? }
+    if fx.store.Store.has("down")? { fail Unread { why: "no folder" } }
+}
+priv fn asked(what: str) -> u64 needs { fx.store.Store } { try { (fx.store.Store.get("asked/$what")? ?? "").len() } catch { fx.store.StoreError { .. } => 99 } }
+priv fn put(name: str, text: str) needs { fx.store.Store } { try { fx.store.Store.set(name, text)? } catch { fx.store.StoreError { .. } => () } }
+priv fn drop(name: str) needs { fx.store.Store } { try { fx.store.Store.remove(name)? } catch { fx.store.StoreError { .. } => () } }
+
+priv struct Run { w: ui_host.Window<ui.Program<Model>, Msg, Act, Work>, desk: ui_work.Desk<Work, Msg>, kept: Kept, wrong: Vec<str> = [] }
+
+/// Once around, as the loop of a platform does it.
+priv fn Run.turn(mut r: Run) needs { ui_host.Platform, std.tasks.Tasks } {
+    r.w.render()
+    let acts = move r.w.todo.cmds
+    r.w.todo.cmds = []
+    for act in acts { if r.kept.perform(act) is .Some(msg) { r.w.send(move msg) } }
+    r.w.hand_over(mut r.desk)
+    r.w.collect(r.desk)
+    r.w.render()
+    try { std.tasks.sleep(std.time.millis(1))? } catch { std.tasks.Cancelled { .. } => () }
+}
+/// Until the screen shows this and nothing is read any more. A wrong one is told at the end: an `assert` in between would wait for the threads.
+priv fn Run.until(mut r: Run, what: str, seen: bool = true) needs { ui_host.Platform, ui_host.FakeScreen, std.tasks.Tasks } {
+    for _ in 0..4000 { r.turn(); if sees(what) == seen && !r.busy() { return } }
+    r.wrong.push("${if seen { "never seen" } else { "still seen" }}: $what")
+}
+priv fn Run.busy(r: Run) -> bool { let m = r.w.app.model; m.files.reads("") || m.files.waits("") || !m.texts.asks().is_empty() || !m.files.asks_more().is_empty() }
+priv fn Run.check(mut r: Run, what: str, ok: bool) { if !ok { r.wrong.push(what.clone()) } }
+/// For a while.
+priv fn Run.idle(mut r: Run, turns: u64 = 60) needs { ui_host.Platform, std.tasks.Tasks } { for _ in 0..turns { r.turn() } }
+priv fn Run.back(mut r: Run) { r.w.hear(.Presence(.Away)); r.w.hear(.Presence(.Front)) }
+priv fn sees(what: str) -> bool needs { ui_host.FakeScreen } { ui_host.FakeScreen.views().any({ v => v.live && !v.leaving && v.text == what }) }
+
+/// The app in a window, with a folder of two files, until `does` is done with it. What is read is new enough for so long.
+@inline
+priv fn with_shelf(good: std.time.Duration, does: |mut Run| -> ()) -> Vec<str> needs { ui_host.Platform, fx.store.Store, std.tasks.Tasks, std.sys.Clock, Folder } {
+    put("f/a.txt", "one")
+    put("f/b.txt", "two")
+    let kept = keep(good) catch { _ => return ["no room to keep anything"] }
+    let line: ui_work.Line<Work, Msg> = ui_work.Line.new()
+    let wrong = scope {
+        let crew = fork { line.serve(4, { w => work(w, kept) }, { => () }) }
+        let r = Run { w: ui.window(Model.start(), 390.0, 700.0, 3.0), desk: line.desk(), kept: kept.share() }
+        does(mut r)
+        drop("held")
+        let Run { w, desk, kept: own, wrong } = move r
+        own.release()
+        let _ = desk.leave(ui_work.Patience {})
+        crew.join_ok()
+        wrong
+    }
+    line.close()
+    kept.release()
+    wrong
+}
+
+/// Whether something over the list says that it is read.
+priv fn Run.turns(_r: Run) -> bool needs { ui_host.FakeScreen } { ui_host.FakeScreen.views().any({ v => v.live && !v.leaving && v.named == "Reading the folder…" }) }
+
+priv fn assert_all(wrong: Vec<str>) { if !wrong.is_empty() { let _ = dbg(std.text.join(wrong, "; ")) }; assert wrong.is_empty() }
+
+test "coming back shows what was there, reads again behind it, and then shows what is new" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui_host.Platform.Fake, fx.store.Store.Memory, Drawer } {
+        assert_all(with_shelf(std.time.millis(1)) { mut r =>
+            put("held", "x")
+            r.idle()
+            r.check("nothing is there yet", !sees("a.txt") && asked("list") == 1)
+            drop("held")
+            r.until("a.txt")
+            r.check("two files", sees("b.txt") && !sees("c.txt"))
+            r.w.hear(.Presence(.Away))
+            put("f/c.txt", "three")
+            r.idle()
+            r.check("nobody looks: nothing is read", asked("list") == 1)
+            put("held", "x")
+            r.w.hear(.Presence(.Front))
+            r.idle()
+            r.check("the old one is seen while it is read", asked("list") == 2 && sees("a.txt") && !sees("c.txt") && r.busy() && !r.turns())
+            drop("held")
+            r.until("c.txt")
+            put("held", "x")
+            r.w.send(.Pulled)
+            r.idle()
+            r.check("the user asked, and sees it", r.turns())
+            drop("held")
+            r.turn()
+            for _ in 0..2000 { if r.busy() { r.turn() } }
+            r.check("and that it is over", !r.turns())
+            r.check("nothing is lost", sees("a.txt") && asked("list") == 3)
+        })
+    }
+}
+
+test "what is new enough isn't read again, unless one asks" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui_host.Platform.Fake, fx.store.Store.Memory, Drawer } {
+        assert_all(with_shelf(std.time.seconds(600)) { mut r =>
+            r.until("a.txt")
+            for _ in 0..4 { r.back(); r.idle(5) }
+            r.until("a.txt")
+            r.check("once", asked("list") == 1)
+            r.w.send(.Again)
+            r.turn()
+            r.until("a.txt")
+            r.check("asked for", asked("list") == 2)
+        })
+    }
+}
+
+test "going to and fro while it is read asks no more often" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui_host.Platform.Fake, fx.store.Store.Memory, Drawer } {
+        assert_all(with_shelf(std.time.millis(1)) { mut r =>
+            r.until("a.txt")
+            put("held", "x")
+            for _ in 0..5 { r.back(); r.idle(10) }
+            r.check("asked ${asked("list")} times", asked("list") == 2)
+            put("f/c.txt", "three")
+            drop("held")
+            r.until("c.txt")
+        })
+    }
+}
+
+test "what goes wrong takes nothing away, and says so" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui_host.Platform.Fake, fx.store.Store.Memory, Drawer } {
+        assert_all(with_shelf(std.time.millis(1)) { mut r =>
+            r.until("a.txt")
+            put("down", "x")
+            r.idle(5)
+            r.back()
+            r.turn()
+            r.until("no folder")
+            r.check("it is still there", sees("a.txt") && sees("This is how it was before."))
+            drop("down")
+            r.w.send(.Again)
+            r.turn()
+            r.until("no folder", false)
+            r.check("and now", sees("a.txt"))
+        })
+    }
+}
+
+test "a text that was read before is there at once, and one of another file never covers it" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui_host.Platform.Fake, fx.store.Store.Memory, Drawer } {
+        assert_all(with_shelf(std.time.millis(1)) { mut r =>
+            r.w.send(.Go(.File { name: "a.txt" }))
+            r.until("one")
+            put("held", "x")
+            r.w.send(.Go(.File { name: "b.txt" }))
+            r.idle()
+            r.check("nothing of the other one", !sees("one") && !sees("two"))
+            drop("held")
+            r.until("two")
+            put("f/a.txt", "one and more")
+            put("held", "x")
+            r.w.send(.Go(.File { name: "a.txt" }))
+            r.idle()
+            r.check("from before, while it is read", sees("one") && !sees("one and more"))
+            r.w.send(.Go(.File { name: "b.txt" }))
+            r.idle()
+            drop("held")
+            r.until("two")
+            // A late word about what was there before is no news.
+            r.w.send(.Text("b.txt", answers.Told { value: .Some("old") }))
+            r.w.send(.Text("a.txt", answers.Told { value: .Some("other"), at: .Some(0) }))
+            r.idle(5)
+            r.check("late words", sees("two") && !sees("old") && !sees("other"))
+        })
+    }
+}
+
+/// The middle of what says this, in the window.
+priv fn Run.place(r: Run, what: str) -> (f64, f64) needs { ui_host.FakeScreen } {
+    let all = ui_host.FakeScreen.views()
+    for i in 0..all.len() {
+        if !all[i].live || all[i].leaving || all[i].text != what { continue }
+        let (_, f) = r.w.scene.seen_box(i.to_u32())
+        return (f.x + f.width / 2.0, f.y + f.height / 2.0)
+    }
+    (0.0, 0.0)
+}
+
+test "a finger that comes down on a file has it read, and it is there when it opens" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui_host.Platform.Fake, fx.store.Store.Memory, Drawer } {
+        assert_all(with_shelf(std.time.seconds(600)) { mut r =>
+            r.until("a.txt")
+            let (x, y) = r.place("a.txt")
+            let f = ui_host.Finger {}
+            f.down(mut r.w, ui_host.ROOT, x, y)
+            r.turn()
+            for _ in 0..2000 { if r.busy() { r.turn() } }
+            r.check("read, and not opened", asked("a.txt") == 1 && r.w.app.model.open() == "" && !sees("one"))
+            put("held", "x")
+            let _ = f.up(mut r.w, x, y)
+            r.w.render()
+            r.check("at once", sees("one"))
+            drop("held")
+            r.idle()
+            r.check("once", asked("a.txt") == 1)
+        })
+    }
+}
+
+test "a file is gone from the list at once, and back if it could not be deleted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui_host.Platform.Fake, fx.store.Store.Memory, Drawer } {
+        assert_all(with_shelf(std.time.seconds(600)) { mut r =>
+            r.until("a.txt")
+            put("held", "x")
+            r.w.send(.Delete("a.txt"))
+            r.w.render()
+            r.check("gone at once", !sees("a.txt") && sees("b.txt"))
+            r.idle()
+            put("down", "x")
+            drop("held")
+            r.until("a.txt is still there. no folder.")
+            r.check("back", sees("a.txt"))
+            drop("down")
+            r.w.send(.Again)
+            r.until("a.txt")
+            r.w.send(.Delete("a.txt"))
+            r.turn()
+            r.until("a.txt", false)
+            r.check("no word of it", !sees("a.txt is still there. no folder.") && asked("delete") == 2 && sees("b.txt"))
+        })
+    }
+}
+
+test "a file that is open closes when it is deleted" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui_host.Platform.Fake, fx.store.Store.Memory, Drawer } {
+        assert_all(with_shelf(std.time.seconds(600)) { mut r =>
+            r.w.send(.Go(.File { name: "a.txt" }))
+            r.until("one")
+            r.w.send(.Delete("a.txt"))
+            r.turn()
+            r.until("a.txt", false)
+            r.check("the list", r.w.app.model.open() == "" && sees("b.txt"))
+            r.w.send(.Go(.File { name: "a.txt" }))
+            r.turn()
+            r.until("gone")
+            r.check("nothing of what was in it", !sees("one"))
+        })
+    }
+}
+
+test "a long folder comes page by page as it is scrolled" {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui_host.Platform.Fake, fx.store.Store.Memory, Drawer } {
+        for i in 100..220 { put("f/n$i.txt", "x") }
+        assert_all(with_shelf(std.time.seconds(600)) { mut r =>
+            r.until("a.txt")
+            r.idle()
+            r.check("one page", asked("list") == 1 && sees("n147.txt") && !sees("n148.txt"))
+            r.w.send(.More)
+            r.turn()
+            r.until("n197.txt")
+            r.check("another", asked("list") == 2 && !sees("n198.txt"))
+            put("down", "x")
+            r.w.send(.More)
+            r.turn()
+            r.until("no folder")
+            r.check("the others stay", sees("n197.txt") && sees("a.txt"))
+            drop("down")
+            r.w.send(.More)
+            r.turn()
+            r.until("n219.txt")
+            r.check("the end ${r.w.app.model.files.beyond("")}", r.w.app.model.files.beyond("") == .End)
+        })
+    }
+}
+
+test "somebody who doesn't know the app finds nothing wrong with it" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    let wrong = ui_wander.wander(ui_wander.Trip { seed, widths: [390.0, 900.0] }) { width =>
+        let w = ui.window(Model.start(), width, 700.0, 2.0)
+        let at = w.app.model.files.asks()[0].at
+        w.send(.Files(answers.Told { value: .Some(answers.Pages { items: [Entry { name: "a.txt", size: 12 }, Entry { name: "b.txt", size: 2100 }], next: .Some("b.txt") }), at: .Some(at) }))
+        w
+    }
+    if wrong != "" { dbg(wrong.clone()) }
+    assert wrong == ""
+}

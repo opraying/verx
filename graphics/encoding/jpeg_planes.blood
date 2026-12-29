@@ -1,0 +1,153 @@
+namespace encoding
+
+// The planes of a JPEG and their blocks of 8x8, transformed.
+
+/// One plane: its samples in whole blocks, and then the coefficients.
+struct Component {
+    /// Blocks across and down that have something of the picture, and with those that fill up the last units.
+    wide: u64
+    high: u64
+    across: u64
+    down: u64
+    /// Blocks of a unit across and down: 2 for luma beside halved chroma.
+    each: u64
+    /// Eight times the coefficients, 64 for every block, by rows of blocks.
+    raw: Vec<i16> = []
+    /// Their levels, in zigzag order.
+    levels: Vec<i16> = []
+}
+
+/// Where the coefficients of the zigzag order are.
+const ZIGZAG: [u8; 64] = [
+    0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63
+]
+
+fn Component.of(w: u64, h: u64, units_wide: u64, units_high: u64, each: u64, half: u64) -> Component {
+    let (own_wide, own_high) = ((w + half - 1) / half, (h + half - 1) / half)
+    Component { wide: (own_wide + 7) / 8, high: (own_high + 7) / 8, across: units_wide * each, down: units_high * each, each }
+}
+
+/// Luma and chroma of rows of pixels, less 128. The colors are multiplied with the alpha and lie on white.
+@overflow(wrap)
+fn split_row(dots: [u8], mut y: [i16], mut u: [i16], mut v: [i16]) {
+    let n = y.len()
+    let from = dots[0..n * 4]
+    for i in 0..n {
+        let white = 255 - from[4 * i + 3].to_i32()
+        let r = from[4 * i].to_i32() + white
+        let g = from[4 * i + 1].to_i32() + white
+        let b = from[4 * i + 2].to_i32() + white
+        y[i] = (((19595 * r + 38470 * g + 7471 * b + 32768) >> 16) - 128).to_i16()
+        u[i] = ((-11059 * r - 21709 * g + 32768 * b + 32767) >> 16).to_i16()
+        v[i] = ((32768 * r - 27439 * g - 5329 * b + 32767) >> 16).to_i16()
+    }
+}
+
+/// The three planes, transformed. With `half` chroma has half the samples both ways.
+fn planes_of(dots: [u8], w: u64, h: u64, half: bool) -> Vec<Component> {
+    let each: u64 = if half { 2 } else { 1 }
+    let unit = each * 8
+    let (units_wide, units_high) = ((w + unit - 1) / unit, (h + unit - 1) / unit)
+    let out: Vec<Component> = [Component.of(w, h, units_wide, units_high, each, 1), Component.of(w, h, units_wide, units_high, 1, each), Component.of(w, h, units_wide, units_high, 1, each)]
+    for c in mut out { c.raw = Vec.filled<i16>(c.across * c.down * 64, 0) }
+    let wide = units_wide * unit
+    let y = Vec.filled<i16>(wide * unit, 0)
+    let u = Vec.filled<i16>(wide * unit, 0)
+    let v = Vec.filled<i16>(wide * unit, 0)
+    for k in 0..units_high {
+        for i in 0..unit {
+            let row = std.num.min(k * unit + i, h - 1)
+            let at = i * wide
+            split_row(dots[row * w * 4..row * w * 4 + w * 4], mut y[at..at + w], mut u[at..at + w], mut v[at..at + w])
+            fill_end(mut y[at..at + wide], w)
+            fill_end(mut u[at..at + wide], w)
+            fill_end(mut v[at..at + wide], w)
+        }
+        if half {
+            halve(mut u, wide)
+            halve(mut v, wide)
+        }
+        for i in 0..each { out[0].row(k * each + i, y[i * 8 * wide..(i + 1) * 8 * wide], wide) }
+        out[1].row(k, u[0..8 * wide], wide)
+        out[2].row(k, v[0..8 * wide], wide)
+    }
+    out
+}
+
+// Repeats the last sample up to the end of a row.
+fn fill_end(mut row: [i16], w: u64) {
+    let last = row[w - 1]
+    for i in w..row.len() { row[i] = last }
+}
+
+// Halves sixteen rows both ways, in place: each sample is the mean of four.
+@overflow(wrap)
+fn halve(mut p: [i16], stride: u64) {
+    let n = stride / 2
+    for y in 0u64..8 {
+        let room: [i16; 64] = [0; 64]
+        let x: u64 = 0
+        while x < n {
+            let many = std.num.min(n - x, 64)
+            let a = p[2 * y * stride + 2 * x..2 * y * stride + 2 * (x + many)]
+            let b = p[(2 * y + 1) * stride + 2 * x..(2 * y + 1) * stride + 2 * (x + many)]
+            // Up and down by turns, so that it stays even on the whole.
+            for i in 0..many { room[i] = (a[2 * i] + a[2 * i + 1] + b[2 * i] + b[2 * i + 1] + 1 + (i & 1).to_i16()) >> 2 }
+            let _ = std.slice.copy_from(mut p[y * stride + x..y * stride + x + many], room[0..many])
+            x += many
+        }
+    }
+}
+
+// Transforms a row of blocks. The samples lie in eight rows of `stride`.
+fn Component.row(mut c: Component, k: u64, from: [i16], stride: u64) {
+    let first = k * c.across * 64
+    for i in 0..c.across { transform(from, i * 8, stride, mut c.raw[first + i * 64..first + i * 64 + 64]) }
+}
+
+@inline(always)
+@overflow(wrap)
+fn eight(from: [i16], at: u64) -> simd<i32, 8> {
+    let v = from[at..at + 8]
+    std.simd.i32x8.from_array([v[0].to_i32(), v[1].to_i32(), v[2].to_i32(), v[3].to_i32(), v[4].to_i32(), v[5].to_i32(), v[6].to_i32(), v[7].to_i32()])
+}
+
+/// The cosine transform of a block, eight times as large as it is.
+@overflow(wrap)
+fn transform(from: [i16], at: u64, stride: u64, mut to: [i16]) {
+    let v = [eight(from, at), eight(from, at + stride), eight(from, at + 2 * stride), eight(from, at + 3 * stride),
+        eight(from, at + 4 * stride), eight(from, at + 5 * stride), eight(from, at + 6 * stride), eight(from, at + 7 * stride)]
+    let w = swap_sides(cosine(swap_sides(cosine(v, true)), false))
+    for i in 0u64..8 {
+        let x = w[i].to_array()
+        let _ = std.slice.copy_from(mut to[i * 8..i * 8 + 8], [x[0].to_i16(), x[1].to_i16(), x[2].to_i16(), x[3].to_i16(), x[4].to_i16(), x[5].to_i16(), x[6].to_i16(), x[7].to_i16()])
+    }
+}
+
+// The transform of Loeffler, Ligtenberg and Moschytz on eight columns at once, with factors in 1/8192. The first time around two
+// bits are kept, which go the second time.
+@inline(always)
+@overflow(wrap)
+fn cosine(v: [simd<i32, 8>; 8], first: bool) -> [simd<i32, 8>; 8] {
+    let (a0, a7) = (v[0] + v[7], v[0] - v[7])
+    let (a1, a6) = (v[1] + v[6], v[1] - v[6])
+    let (a2, a5) = (v[2] + v[5], v[2] - v[5])
+    let (a3, a4) = (v[3] + v[4], v[3] - v[4])
+    let (b0, b3) = (a0 + a3, a0 - a3)
+    let (b1, b2) = (a1 + a2, a1 - a2)
+    let down = all8(if first { 11 } else { 15 })
+    let half = all8(if first { 1024 } else { 16384 })
+    let turn = (b2 + b3) * all8(4433)
+    let (e0, e4) = if first { ((b0 + b1) << all8(2), (b0 - b1) << all8(2)) } else { ((b0 + b1 + all8(2)) >> all8(2), (b0 - b1 + all8(2)) >> all8(2)) }
+    let (c1, c2, c3, c4) = (a4 + a7, a5 + a6, a4 + a6, a5 + a7)
+    let c5 = (c3 + c4) * all8(9633)
+    let d1 = c1 * all8(-7373)
+    let d2 = c2 * all8(-20995)
+    let d3 = c3 * all8(-16069) + c5
+    let d4 = c4 * all8(-3196) + c5
+    [
+        e0, (a7 * all8(12299) + d1 + d4 + half) >> down, (turn + b3 * all8(6270) + half) >> down, (a6 * all8(25172) + d2 + d3 + half) >> down,
+        e4, (a5 * all8(16819) + d2 + d4 + half) >> down, (turn - b2 * all8(15137) + half) >> down, (a4 * all8(2446) + d1 + d3 + half) >> down
+    ]
+}

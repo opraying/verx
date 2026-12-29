@@ -1,0 +1,117 @@
+namespace reader_server
+
+/// Says back what it was asked for.
+layer Fake: reader_api.News {
+    fn list(name: str) -> reader_api.Listed fails { reader_api.Wrong } {
+        match name { "ask" => fail .Slow, "new" => fail .Said { status: 404 }, _ => reader_api.Listed { stories: [reader_api.Story { id: 1, title: name.clone(), by: "", points: 0, comments: 0, at: 5, url: "", words: "" }], at: 7, old: true } }
+    }
+    fn thread(id: i64) -> reader_api.Threaded fails { reader_api.Wrong } {
+        reader_api.Threaded { thread: reader_api.Thread { story: reader_api.Story { id, title: "", by: "", points: 0, comments: 0, at: 5, url: "", words: "" }, comments: [reader_api.Comment { id: 2, depth: 1, by: "bo", at: 6, words: "\"é\"\n" }] }, at: 7, old: false }
+    }
+}
+
+fn asked(name: str) -> str needs { reader_api.News } { match try reader_api.News.list(name) { .Ok(l) => "${l.stories[0].title} ${l.at} ${l.old}", .Err(w) => "$w" } }
+/// As the app does it: its user names the server, and a list is read. From then on what was heard is in the app's own database.
+fn in_app(port: u16) -> str needs { database.Database, http.Client } {
+    let base = "http://127.0.0.1:$port"
+    let _ = ui_reader.begin() catch { _ => return "no database" }
+    if !(ui_reader.work(.Use(base)) is .Some(.Used(_, wrong)) && wrong.is_empty()) { return "not kept" }
+    let shown = match ui_reader.work(.Read(answers.Ask { key: "top", at: 1 })) { .Some(.List(_, _, told)) => { let _ = ui_reader.work(.Put(.List("top", told.value.clone() ?? []))); "${if told.value is .Some(l) { l[0].title.clone() } else { "none" }}, ${told.wrong.starts_with("Hacker News last answered the server ")}" }, _ => "nothing" }
+    "$shown, ${(ui_reader.list("top") ?? []).len()}"
+}
+fn all(port: u16) -> Vec<str> needs { http.Client } {
+    provide { reader_api.FromServer("http://127.0.0.1:$port") } {
+        let out = [asked(n) for n in ["find:a&b=/../?#é +", "ask", "new"]]
+        out.push(match try reader_api.News.thread(9) { .Ok(t) => "${t.thread.story.id} ${t.thread.comments[0].words} ${t.old}", .Err(w) => "$w" })
+        out
+    }
+}
+
+test "the app hears what the server has, over a real socket" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { database_sqlite.Engine } { provide { database_sqlite.Memory(database_sqlite.Options {}), http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        let said = scope {
+            let asking = fork { let said = all(handle.port()); said.push(in_app(handle.port())); handle.shutdown(); said }
+            provide { Fake, reader_api.News.Http.App, http.Exchange.FromApp, Hands, serving.Always } { serving.serve(move server) catch { _ => {} } }
+            asking.join_ok()
+        }
+        assert said == ["find:a&b=/../?#é + 7 true", "${reader_api.Wrong.Behind}", "${reader_api.Wrong.Said { status: 404 }}", "9 \"é\"\n false", "top, true, 1"]
+    } } }
+}
+
+/// "who name < whose piece it is under", those of the app and of the server together, by name.
+fn told(all: [traces.Piece]) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in all {
+        let under = "nobody"
+        for o in all { if p.parent == .Some(o.id.clone()) { under = o.name.clone() } }
+        let name = if p.name.len() > 12 { p.name[0..6].clone() } else { p.name.clone() }
+        out.push("${p.who}: $name < $under${if p.wrong { ", wrong" } else { "" }}")
+    }
+    out.sort()
+    out
+}
+
+test "one list that the app reads is one trace, down to the queries and to Hacker News" {
+    provide { std.sys.Host, std.tasks.PoolTasks } { provide { database_sqlite.Engine } { provide { database_sqlite.Memory(database_sqlite.Options {}), http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }) } {
+        database.Database.exec_script(cached.TABLE)?
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer handle.release()
+        let base = "http://127.0.0.1:${handle.port()}"
+        let (first, second, all) = scope {
+            let asking = fork { provide { traces.Kept("app", traces.Limits {}) } { provide { traces.Asking(base) } { provide { reader_api.FromServer(base) } {
+                let _ = asked("top")
+                let first = traces.pieces(traces.Traces.all())
+                let _ = asked("top")
+                handle.shutdown()
+                (first, traces.pieces(traces.Traces.all()))
+            } } } }
+            let served = provide { traces.Kept("server", traces.Limits {}) } {
+                provide { traces_data.Queries, Fake } { provide { Told, cached.Cached.Table(cached.Room {}) } { provide { reader_cache.Keeping(reader_cache.Rules {}) } {
+                    provide { reader_api.News.Http.App, http.Exchange.FromApp, traces.Answering, Hands, traces.Working, serving.Always } { serving.serve(move server) catch { _ => {} } }
+                } } }
+                traces.pieces(traces.Traces.all())
+            }
+            let (first, both) = asking.join_ok()
+            let all = [p.clone() for p in both]
+            for p in served { all.push(p.clone()) }
+            (first[0].trace.clone(), both[1].trace.clone(), all)
+        }
+        let one = told([p.clone() for p in all if p.trace == first])
+        assert one.contains("app: GET < nobody") && one.contains("server: GET /lists < GET") && one.contains("server: Hacker News < GET /lists")
+        assert one.any({ s => s.starts_with("server: select <") }) && one.len() >= 5
+        // The second time Hacker News is not asked: what was heard is new.
+        let two = told([p.clone() for p in all if p.trace == second])
+        assert second != first && two.contains("server: GET /lists < GET") && !two.any({ s => s.contains("Hacker") })
+        assert all.all({ p => p.trace == first || p.trace == second })
+    } } }
+}
+
+test "a machine without root certificates is told so before anything is asked" {
+    provide { std.sys.TlsRoots.Test } {
+        std.sys.TlsRoots.Test.set_error(.NotFound, "/etc/ssl/certs/ca-certificates.crt")
+        assert (no_roots() ?? "").contains("install ca-certificates")
+        std.sys.TlsRoots.Test.set_pem(b"a root")
+        assert no_roots() is .None
+    }
+}
+
+test "with the pages of the Reader its own addresses are still answered as before" {
+    provide { std.sys.Host } { std.test.with_temp_dir<()>("reader-pages", |dir: str| {
+        std.sys.Fs.write("$dir/index.html", std.bytes.of_str("the page"))?
+        let pages = serving.Pages.open(dir, FRONTS, [])?
+        provide { Fake, reader_api.News.Http.App, http.Exchange.FromApp, serving.WithPages(.Some(pages)) } {
+            for at in ["/", "/stories", "/stories/9", "/settings"] { let r = http.call_exchange(http.TestReq.get(at)); assert r.status == 200 && r.body_text()? == "the page" }
+            for at in ["/threads/9", "/lists?name=top"] { let r = http.call_exchange(http.TestReq.get(at)); assert r.status == 200 && r.body_text()? != "the page" && r.header("Cache-Control") == .Some("no-store") }
+            for at in ["/lists/top", "/story", "/reader.wasm"] { assert http.call_exchange(http.TestReq.get(at)).status == 404 }
+        }
+    })? }
+}
+
+test "the shelf in a database does all that a shelf does" {
+    provide { std.sys.Host } { provide { database_sqlite.Engine } { provide { database_sqlite.Memory(database_sqlite.Options {}) } { provide { ui_reader.Shelf.InDatabase } {
+        // Its clock is that of the database, which goes by itself.
+        ui_reader.shelf_suite({ => std.sys.Clock.sleep(std.time.millis(1100)) })?
+    } } } }
+}

@@ -1,0 +1,722 @@
+/// CSS tables: rows and columns that size each other, with spans, captions, row groups and collapsed borders.
+/// After `opraying/taffy/Taffy/{table_plan,table_compute}.mbt`, with the column widths of CSS Tables 3.
+namespace taffy
+
+priv struct TableRowPlan {
+    /// The row and its group, where the tree has them.
+    row: Option<NodeId>,
+    group: Option<NodeId>,
+    cells: Vec<NodeId>,
+}
+
+priv struct TablePlan {
+    captions: Vec<NodeId>,
+    columns: Vec<NodeId>,
+    head: Vec<TableRowPlan>,
+    /// All rows from top to bottom, once `head` and `foot` are in.
+    rows: Vec<TableRowPlan>,
+    foot: Vec<TableRowPlan>,
+    floating: Vec<NodeId>,
+}
+
+/// A cell and the tracks it covers, the ends left out.
+@derive(Copy)
+priv struct TableCell {
+    node: NodeId,
+    row: u64,
+    row_end: u64,
+    col: u64,
+    col_end: u64,
+}
+
+/// What the cells of a column ask of its width.
+@derive(Copy)
+priv struct TableColumn {
+    least: f64 = 0.0,
+    most: f64 = 0.0,
+    /// Of the table's width, from 0 to 1.
+    percent: f64 = 0.0,
+    /// A length is set, so it takes extra room only when no other column does.
+    fixed: bool = false,
+}
+
+/// A row, and what says how it grows when the rows have to be higher than they are.
+@derive(Copy)
+priv struct TableRow {
+    high: f64 = 0.0,
+    /// Of the height of its group, from 0 to 1.
+    percent: f64 = 0.0,
+    /// A length is set, on it or on a cell: it grows only when no other row does.
+    fixed: bool = false,
+    /// A cell over several rows begins here.
+    begins: bool = false,
+}
+
+// ── What is in the table ─────────────────────────────────────────────────────
+
+/// Sorts the children of `parent` into `plan`, its rows into `rows`. Cells side by side without a row share one.
+priv fn collect_rows(t: LayoutTree, parent: NodeId, group: Option<NodeId>, mut rows: Vec<TableRowPlan>, mut plan: TablePlan) {
+    let after_cell = false
+    for kid in t.flow_kids(parent.index.to_u64()) {
+        let k = t.nodes[kid.index.to_u64()]
+        if k.style.display == .DisplayNone { continue }
+        if k.style.position.is_out_of_flow() {
+            plan.floating.push(kid)
+            continue
+        }
+        let follows = after_cell
+        after_cell = k.style.display == .TableCell
+        match k.style.display {
+            .TableCaption => plan.captions.push(kid)
+            .TableColumn => plan.columns.push(kid)
+            .TableColumnGroup => for col in t.flow_kids(kid.index.to_u64()) {
+                if t.nodes[col.index.to_u64()].style.display == .TableColumn { plan.columns.push(col) }
+            }
+            .TableHeaderGroup => {
+                let head = std.mem.replace(mut plan.head, [])
+                collect_rows(t, kid, .Some(kid), mut head, mut plan)
+                plan.head = move head
+            }
+            .TableRowGroup => collect_rows(t, kid, .Some(kid), mut rows, mut plan)
+            .TableFooterGroup => {
+                let foot = std.mem.replace(mut plan.foot, [])
+                collect_rows(t, kid, .Some(kid), mut foot, mut plan)
+                plan.foot = move foot
+            }
+            .TableRow => rows.push(TableRowPlan { row: .Some(kid), group, cells: row_cells(t, kid, mut plan.floating) })
+            .TableCell if follows => rows[rows.len() - 1].cells.push(kid)
+            _ => rows.push(TableRowPlan { row: .None, group, cells: [kid] })
+        }
+    }
+}
+
+priv fn row_cells(t: LayoutTree, row: NodeId, mut floating: Vec<NodeId>) -> Vec<NodeId> {
+    let cells: Vec<NodeId> = []
+    for cell in t.flow_kids(row.index.to_u64()) {
+        let style = t.nodes[cell.index.to_u64()].style
+        if style.display == .DisplayNone { continue }
+        if style.position.is_out_of_flow() { floating.push(cell) } else { cells.push(cell) }
+    }
+    cells
+}
+
+/// `nid` is a table, or a row or row group that stands alone. Headers come first and footers last wherever
+/// they stand.
+priv fn plan_table(t: LayoutTree, nid: NodeId) -> TablePlan {
+    let plan = TablePlan { captions: [], columns: [], head: [], rows: [], foot: [], floating: [] }
+    let body: Vec<TableRowPlan> = []
+    if t.nodes[nid.index.to_u64()].style.display == .TableRow {
+        body.push(TableRowPlan { row: .None, group: .None, cells: row_cells(t, nid, mut plan.floating) })
+    } else {
+        collect_rows(t, nid, .None, mut body, mut plan)
+    }
+    plan.rows = std.mem.replace(mut plan.head, [])
+    for row in move body { plan.rows.push(move row) }
+    let foot = std.mem.replace(mut plan.foot, [])
+    for row in move foot { plan.rows.push(move row) }
+    plan
+}
+
+/// Puts every cell in the first free place of its row, and counts the columns.
+priv fn place_cells(t: LayoutTree, rows: [TableRowPlan]) -> (Vec<TableCell>, u64) {
+    let cells: Vec<TableCell> = []
+    // The row from which a column is free again.
+    let free: Vec<u64> = []
+    for r in 0..rows.len() {
+        let c: u64 = 0
+        for node in rows[r].cells {
+            let span = t.nodes[node.index.to_u64()].style.table
+            while c < free.len() && free[c] > r { c += 1 }
+            let col_end = c + (if span.colspan > 1u32 { span.colspan.to_u64() } else { 1 })
+            let row_end = r + (if span.rowspan > 1u32 { span.rowspan.to_u64() } else { 1 })
+            for _ in free.len()..col_end { free.push(0) }
+            for i in c..col_end { if free[i] < row_end { free[i] = row_end } }
+            if row_end > rows.len() { row_end = rows.len() }
+            cells.push(TableCell { node, row: r, row_end, col: c, col_end })
+            c = col_end
+        }
+    }
+    (cells, free.len())
+}
+
+// ── Column widths ────────────────────────────────────────────────────────────
+
+/// The width of a cell or column set in the style, padding and border included.
+priv fn styled_width(s: LayoutStyle) -> Option<f64> {
+    let (_, _, _, inset_w, inset_h) = resolve_insets(s, .None)
+    opt_floor(sized_axes(s, .None, .None, inset_w, inset_h).0, inset_w)
+}
+
+/// The content width of `cell`, whatever width it asks for itself.
+priv fn cell_content_width(
+    mut t: LayoutTree,
+    cell: NodeId,
+    space: AvailableSpace,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> f64 {
+    compute_node(mut t, cell, LayoutInput {
+        run_mode: .ComputeSize
+        sizing_mode: .ContentSize
+        axis: .Horizontal
+        available: SizeSpace { width: space, height: .MaxContent }
+        known_width: .None
+        known_height: .None
+        parent_width: .None
+        parent_height: .None
+        collapsible_top: false
+        collapsible_bottom: false
+    }, measurer).width
+}
+
+/// Raises `tracks` so that together they hold `need`, in proportion to `weights`, or alike when all are 0.
+priv fn widen_tracks(mut tracks: Vec<f64>, weights: [f64], need: f64) {
+    let have = table_sum_used(tracks)
+    if need <= have { return }
+    let whole = table_sum_used(weights)
+    for i in 0..tracks.len() {
+        tracks[i] += (need - have) * (if whole > 0.0 { weights[i] / whole } else { 1.0 / tracks.len().to_f64() })
+    }
+}
+
+priv fn table_columns(
+    mut t: LayoutTree,
+    plan: TablePlan,
+    cells: [TableCell],
+    count: u64,
+    spacing: f64,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> Vec<TableColumn> {
+    let out: Vec<TableColumn> = []
+    for i in 0..count {
+        let col = TableColumn {}
+        if i < plan.columns.len() {
+            let s = t.nodes[plan.columns[i].index.to_u64()].style
+            if s.width is .Percent(p) { col.percent = p }
+            if styled_width(s) is .Some(w) {
+                col.most = w
+                col.fixed = true
+            }
+        }
+        out.push(col)
+    }
+    // Cells over one column first, then over more and more.
+    let order: Vec<(u64, u64)> = []
+    for i in 0..cells.len() { order.push((cells[i].col_end - cells[i].col, i)) }
+    order.sort()
+    for (span, i) in order {
+        let cell = cells[i]
+        let cs = LayoutStyle.clone_style(t.nodes[cell.node.index.to_u64()].style)
+        let (_, _, _, inset_w, _) = resolve_insets(cs, .None)
+        let (min_w, _) = style_min_max_w(cs, .None, inset_w)
+        let least = cell_content_width(mut t, cell.node, .MinContent, measurer).max(min_w ?? 0.0).max(inset_w)
+        let styled = styled_width(cs)
+        let most = least.max(styled ?? cell_content_width(mut t, cell.node, .MaxContent, measurer))
+        let percent = if cs.width is .Percent(p) { p } else { 0.0 }
+        if span == 1 {
+            let col = out[cell.col]
+            col.least = col.least.max(least)
+            col.most = col.most.max(most)
+            col.percent = col.percent.max(percent)
+            col.fixed = col.fixed || styled is .Some(_)
+            out[cell.col] = col
+            continue
+        }
+        let gaps = spacing * (span - 1).to_f64()
+        // What it needs goes to its columns as the room of a table does: those with a width get that and no more while there is one without.
+        let part: Vec<TableColumn> = []
+        let (asked, open) = (0.0f64, 0.0f64)
+        let free: u64 = 0
+        for c in cell.col..cell.col_end {
+            let col = out[c]
+            col.most = col.most.max(col.least)
+            part.push(col)
+            asked += col.percent
+            if col.percent == 0.0 { open += col.most; free += 1 }
+        }
+        let lows = share_columns(part, least - gaps)
+        let highs = share_columns(part, most - gaps)
+        for c in 0..span {
+            let col = part[c]
+            // Of its share of the table, what its columns do not ask for already.
+            if col.percent == 0.0 && percent > asked { col.percent = (percent - asked) * (if open > 0.0 { col.most / open } else { 1.0 / free.to_f64() }) }
+            col.least = col.least.max(lows[c])
+            col.most = col.most.max(highs[c]).max(col.least)
+            out[cell.col + c] = col
+        }
+    }
+    let left = 1.0
+    for i in 0..count {
+        out[i].most = out[i].most.max(out[i].least)
+        // More than the whole is not there to be had.
+        out[i].percent = out[i].percent.min(left)
+        left -= out[i].percent
+    }
+    out
+}
+
+/// The width at which every column has what it asks for.
+priv fn table_preferred(cols: [TableColumn]) -> f64 {
+    let sum: f64 = 0.0
+    let plain: f64 = 0.0
+    let percent: f64 = 0.0
+    let widest: f64 = 0.0
+    for c in cols {
+        sum += c.most
+        percent += c.percent
+        if c.percent > 0.0 { widest = widest.max(c.most / c.percent) } else { plain += c.most }
+    }
+    if percent > 0.0 && percent < 1.0 { widest = widest.max(plain / (1.0 - percent)) }
+    sum.max(widest)
+}
+
+/// The widths of a guess: percentages count from step 1, set lengths from 2, all content from 3.
+priv fn guess_columns(cols: [TableColumn], room: f64, step: u64) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for c in cols {
+        out.push(if c.percent > 0.0 {
+            if step >= 1 { c.least.max(c.percent * room) } else { c.least }
+        } else if step >= 3 || (c.fixed && step == 2) {
+            c.most
+        } else {
+            c.least
+        })
+    }
+    out
+}
+
+/// Shares `room` out among the columns (CSS Tables 3 §distribution-algorithm): between the two guesses it lies
+/// between, or, past the last one, to the columns that set no width first.
+priv fn share_columns(cols: [TableColumn], room: f64) -> Vec<f64> {
+    let low = guess_columns(cols, room, 0)
+    if room <= table_sum_used(low) { return low }
+    for step in 1..4 {
+        let high = guess_columns(cols, room, step)
+        let from = table_sum_used(low)
+        let to = table_sum_used(high)
+        if room <= to {
+            let part = if to > from { (room - from) / (to - from) } else { 0.0 }
+            for i in 0..low.len() { low[i] += (high[i] - low[i]) * part }
+            return low
+        }
+        low = move high
+    }
+    let open: Vec<f64> = []
+    let fixed: Vec<f64> = []
+    let percent: Vec<f64> = []
+    for c in cols {
+        open.push(if c.percent == 0.0 && !c.fixed { c.most } else { 0.0 })
+        fixed.push(if c.percent == 0.0 && c.fixed { c.most } else { 0.0 })
+        percent.push(c.percent)
+    }
+    let weights = if table_sum_used(open) > 0.0 { open } else if table_sum_used(fixed) > 0.0 { fixed } else { percent }
+    widen_tracks(mut low, weights, room)
+    low
+}
+
+/// What each of `span` columns gets of the width `s` sets.
+priv fn column_part(s: LayoutStyle, span: f64, spacing: f64) -> Dimension {
+    if s.width is .Percent(p) { return .Percent(p / span) }
+    match styled_width(s) { .Some(w) => .Length(((w - spacing * (span - 1.0)) / span).max(0.0)), .None => .Auto }
+}
+
+/// Widths for `table-layout: fixed`: the columns, else the first row, whatever is in the cells.
+priv fn fixed_columns(t: LayoutTree, plan: TablePlan, cells: [TableCell], count: u64, spacing: f64, room: f64) -> Vec<f64> {
+    let dims: Vec<Dimension> = []
+    let nothing: Vec<f64> = []
+    for i in 0..count {
+        dims.push(.Auto)
+        nothing.push(0.0)
+    }
+    for cell in cells {
+        if cell.row > 0 { break }
+        let dim = column_part(t.nodes[cell.node.index.to_u64()].style, (cell.col_end - cell.col).to_f64(), spacing)
+        for c in cell.col..cell.col_end { dims[c] = dim }
+    }
+    for i in 0..plan.columns.len() {
+        let dim = column_part(t.nodes[plan.columns[i].index.to_u64()].style, 1.0, spacing)
+        if dim != .Auto { dims[i] = dim }
+    }
+    table_fixed_assign_columns(dims, nothing, .Some(room))
+}
+
+// ── Row heights ──────────────────────────────────────────────────────────────
+
+/// Raises the rows `who` by `extra` together, as Chrome does: for a cell over all of them, or to fill `whole`, the height of their group, of
+/// which they may ask a percentage.
+priv fn raise_rows(mut rows: Vec<TableRow>, who: [u64], extra: f64, whole: Option<f64>) {
+    if who.is_empty() || extra <= 0.0 { return }
+    let rest = extra
+    if whole is .Some(high) {
+        let left = 1.0f64
+        let asks: Vec<f64> = []
+        for i in who {
+            // More than the whole is not there to be had.
+            let part = rows[i].percent.min(left)
+            left -= part
+            asks.push(if part > 0.0 { (part * high - rows[i].high).max(0.0) } else { 0.0 })
+        }
+        let asked = table_sum_used(asks)
+        if asked > 0.0 {
+            let given = rest.min(asked)
+            for n in 0..who.len() { rows[who[n]].high += given * asks[n] / asked }
+            rest -= given
+        }
+        if rest <= 1.0e-9 { return }
+    } else {
+        // Another cell that begins further down shows best where there is room to be had.
+        let inside = [i for i in who if i != who[0] && rows[i].begins]
+        if !inside.is_empty() {
+            for i in inside { rows[i].high += rest / inside.len().to_f64() }
+            return
+        }
+    }
+    let open = [i for i in who if !rows[i].fixed && (whole is .None || rows[i].percent == 0.0)]
+    let picked = [i for i in open if rows[i].high > 0.0]
+    if picked.is_empty() && whole is .Some(_) { picked = move open }
+    if picked.is_empty() { picked = [i for i in who if rows[i].high > 0.0] }
+    if picked.is_empty() { picked = if whole is .Some(_) { who.to_vec() } else { [who[who.len() - 1]] } }
+    let sum = 0.0f64
+    for i in picked { sum += rows[i].high }
+    for i in picked { rows[i].high += rest * (if sum > 0.0 { rows[i].high / sum } else { 1.0 / picked.len().to_f64() }) }
+}
+
+/// Fills a table that is `extra` higher than its rows, as Chrome does: first the groups grow by how high they are, then the rows in each.
+/// The header and the footer stay as they are when there is something between them. `lines` is where the rows are before.
+priv fn fill_rows(t: LayoutTree, plan: TablePlan, mut rows: Vec<TableRow>, gone: [bool], lines: TrackLines, extra: f64) {
+    // The rows of each group that grows. Those without one are a group of their own.
+    let groups: Vec<Vec<u64>> = []
+    let highs: Vec<TableRow> = []
+    let all: Vec<u64> = []
+    for only_between in [true, false] {
+        let r: u64 = 0
+        while r < rows.len() {
+            let from = r
+            let group = plan.rows[r].group
+            while r < rows.len() && plan.rows[r].group == group { r += 1 }
+            let apart = match group { .Some(g) => t.nodes[g.index.to_u64()].style.display is .TableHeaderGroup | .TableFooterGroup, .None => false }
+            let there = [i for i in from..r if !gone[i]]
+            if there.is_empty() || (only_between && apart) { continue }
+            all.push(groups.len())
+            highs.push(TableRow { high: lines.end_of(from, r, gone) - lines.starts[from] })
+            groups.push(there)
+        }
+        if !groups.is_empty() { break }
+    }
+    let before = [h.high for h in highs]
+    raise_rows(mut highs, all, extra, .Some(0.0))
+    for n in all { raise_rows(mut rows, groups[n], highs[n].high - before[n], .Some(highs[n].high)) }
+}
+
+/// Whether `a` gets its room before `b`, both over several rows: the inner one, then the upper one, then the higher one.
+priv fn goes_first(a: (TableCell, f64), b: (TableCell, f64)) -> bool {
+    if a.0.row_end != b.0.row_end { return a.0.row_end < b.0.row_end }
+    if a.0.row != b.0.row { a.0.row > b.0.row } else { a.1 > b.1 }
+}
+
+// ── Lines between tracks ─────────────────────────────────────────────────────
+
+/// How much the boxes on both sides of every line share when borders collapse: the narrower border.
+/// One entry before each track and one behind the last.
+priv fn shared_borders(t: LayoutTree, cells: [TableCell], count: u64, outer: (f64, f64), rows: bool) -> Vec<f64> {
+    let before: Vec<f64> = []
+    let after: Vec<f64> = []
+    for _ in 0..count + 1 {
+        before.push(0.0)
+        after.push(0.0)
+    }
+    before[0] = outer.0
+    after[count] = outer.1
+    for cell in cells {
+        let b = t.nodes[cell.node.index.to_u64()].style.border.resolve_or_zero(.None)
+        let (start, end, lead, trail) = if rows { (cell.row, cell.row_end, b.top, b.bottom) } else { (cell.col, cell.col_end, b.left, b.right) }
+        after[start] = after[start].max(lead)
+        before[end] = before[end].max(trail)
+    }
+    let out: Vec<f64> = []
+    for i in 0..count + 1 { out.push(before[i].min(after[i])) }
+    out
+}
+
+/// Where tracks begin and end, from the edge of the grid.
+priv struct TrackLines {
+    starts: Vec<f64>,
+    ends: Vec<f64>,
+    total: f64,
+}
+
+/// `shared`: see `shared_borders`; empty when every border stands for itself.
+priv fn track_lines(sizes: [f64], gone: [bool], spacing: f64, shared: [f64]) -> TrackLines {
+    let starts: Vec<f64> = []
+    let ends: Vec<f64> = []
+    let at = spacing - (if shared.is_empty() { 0.0 } else { shared[0] })
+    let end = 0.0
+    for i in 0..sizes.len() {
+        starts.push(at)
+        ends.push(if gone[i] { at } else { at + sizes[i] })
+        if gone[i] { continue }
+        at += sizes[i] + spacing - (if shared.is_empty() { 0.0 } else { shared[i + 1] })
+        end = at
+    }
+    TrackLines { starts, ends, total: end.max(0.0) }
+}
+
+/// The end of the last track in `from..to` that is there, or the start of the first.
+priv fn TrackLines.end_of(l: TrackLines, from: u64, to: u64, gone: [bool]) -> f64 {
+    let end = l.starts[from]
+    for i in from..to { if !gone[i] { end = l.ends[i] } }
+    end
+}
+
+// ── The table ────────────────────────────────────────────────────────────────
+
+priv fn compute_table(
+    mut t: LayoutTree,
+    nid: NodeId,
+    input: LayoutInput,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> LayoutOutput {
+    let idx = nid.index.to_u64()
+    let s = LayoutStyle.clone_style(t.nodes[idx].style)
+    let collapse = s.table.borders == .Collapse
+    // Collapsed borders leave no padding (CSS 2 §17.6.2).
+    if collapse { s.padding = DimEdges.zero() }
+    let parent_w = opt_or(input.parent_width, input.available.width.into_option())
+    let parent_h = opt_or(input.parent_height, input.available.height.into_option())
+    let (pad, brd, _, inset_w, inset_h) = resolve_insets(s, parent_w)
+    let known_w = input.known_width
+    let known_h = input.known_height
+    if input.sizing_mode == .InherentSize {
+        let (sw, sh) = sized_axes(s, parent_w, parent_h, inset_w, inset_h)
+        known_w = opt_or(known_w, sw)
+        known_h = opt_or(known_h, sh)
+    }
+
+    let plan = plan_table(t, nid)
+    let (cells, count) = place_cells(t, plan.rows)
+    if plan.columns.len() > count { count = plan.columns.len() }
+    let gap_x = if collapse { 0.0 } else { s.column_gap.resolve_or_zero(parent_w) }
+    let gap_y = if collapse { 0.0 } else { s.row_gap.resolve_or_zero(parent_h) }
+    let no_lines: Vec<f64> = []
+    let shared_x = if collapse && count > 0 { shared_borders(t, cells, count, (brd.left, brd.right), false) } else { no_lines.clone() }
+    let shared_y = if collapse && !plan.rows.is_empty() { shared_borders(t, cells, plan.rows.len(), (brd.top, brd.bottom), true) } else { no_lines }
+    // All that is as wide as it is whatever the columns are.
+    let around = inset_w + (if count > 0 { gap_x * (count + 1).to_f64() } else { 0.0 }) - table_sum_used(shared_x)
+
+    let caption_least: f64 = 0.0
+    for caption in plan.captions { caption_least = caption_least.max(measured_width(mut t, caption, .MinContent, measurer) + inset_w) }
+
+    let cols: Vec<TableColumn> = []
+    let widths: Vec<f64> = []
+    let width = 0.0
+    if s.table.layout == .Fixed && known_w is .Some(w) {
+        width = w.max(caption_least)
+        widths = fixed_columns(t, plan, cells, count, gap_x, (width - around).max(0.0))
+    } else {
+        cols = table_columns(mut t, plan, cells, count, gap_x, measurer)
+        let least = around
+        for c in cols { least += c.least }
+        let most = around + table_preferred(cols)
+        width = (known_w ?? match input.available.width {
+            .Definite(room) => most.min(room)
+            .MinContent => least
+            .MaxContent => most
+        }).max(least).max(caption_least)
+        let (min_w, max_w) = style_min_max_w(s, parent_w, inset_w)
+        if known_w is .None { width = clamp_opt(width, min_w, max_w).max(least) }
+        widths = share_columns(cols, width - around)
+    }
+    width = width.max(around + table_sum_used(widths)).max(inset_w)
+    if input.run_mode == .ComputeSize && input.axis == .Horizontal { return LayoutOutput.from_outer_size(width, known_h ?? 0.0) }
+
+    let col_gone: Vec<bool> = []
+    for i in 0..count { col_gone.push(i < plan.columns.len() && t.nodes[plan.columns[i].index.to_u64()].style.table.collapsed) }
+    // Rows are as high as if every column were there.
+    let all: Vec<bool> = []
+    for _ in 0..count { all.push(false) }
+    let whole = track_lines(widths, all, gap_x, shared_x)
+    let xs = track_lines(widths, col_gone, gap_x, shared_x)
+    width = (width - (whole.total - xs.total)).max(inset_w)
+    let grid_w = width - inset_w
+
+    let row_gone: Vec<bool> = []
+    let rows: Vec<TableRow> = []
+    for row in plan.rows {
+        let gone = false
+        let made = TableRow {}
+        if row.row is .Some(r) {
+            let rs = t.nodes[r.index.to_u64()].style
+            gone = rs.table.collapsed
+            made.high = (rs.height.resolve(.None) ?? 0.0).max(rs.min_height.resolve(.None) ?? 0.0)
+            made.fixed = rs.height is .Length(_)
+            if rs.height is .Percent(p) { made.percent = p }
+        }
+        row_gone.push(gone)
+        rows.push(made)
+    }
+    let tall: Vec<(TableCell, f64)> = []
+    let baseline: Option<f64> = .None
+    for cell in cells {
+        let ask = cell_input(.ComputeSize, whole.end_of(cell.col, cell.col_end, all) - whole.starts[cell.col], .None)
+        ask.wants_baseline = input.wants_baseline && cell.row == 0
+        let out = compute_node(mut t, cell.node, ask, measurer)
+        if cell.row == 0 && out.first_baseline is .Some(b) { baseline = .Some(b.max(baseline ?? b)) }
+        if cell.row_end - cell.row > 1 {
+            rows[cell.row].begins = true
+            let one = (cell, out.height)
+            let at = tall.len()
+            tall.push(one)
+            while at > 0 && goes_first(one, tall[at - 1]) {
+                tall[at] = tall[at - 1]
+                at -= 1
+            }
+            tall[at] = one
+            continue
+        }
+        rows[cell.row].high = rows[cell.row].high.max(out.height)
+        match t.nodes[cell.node.index.to_u64()].style.height {
+            .Length(_) => rows[cell.row].fixed = true
+            .Percent(p) => rows[cell.row].percent = rows[cell.row].percent.max(p)
+            _ => {}
+        }
+    }
+    for (cell, need) in tall {
+        let who: Vec<u64> = []
+        let have = gap_y * (cell.row_end - cell.row - 1).to_f64()
+        for r in cell.row..cell.row_end {
+            who.push(r)
+            have += rows[r].high
+        }
+        raise_rows(mut rows, who, need - have, .None)
+    }
+    let heights = [r.high for r in rows]
+
+    let caption_outs: Vec<LayoutOutput> = []
+    let above: f64 = 0.0
+    let below: f64 = 0.0
+    for caption in plan.captions {
+        let out = compute_node(mut t, caption, cell_input(input.run_mode, grid_w, .None), measurer)
+        if caption_below(t, s, caption) { below += out.height } else { above += out.height }
+        caption_outs.push(out)
+    }
+
+    let ys = track_lines(heights, row_gone, gap_y, shared_y)
+    let content_h = inset_h + above + ys.total + below
+    let (min_h, max_h) = style_min_max_h(s, parent_h, inset_h)
+    let height = clamp_opt(known_h ?? content_h, min_h, max_h).max(content_h)
+    if height > content_h {
+        fill_rows(t, plan, mut rows, row_gone, ys, height - content_h)
+        heights = [r.high for r in rows]
+        ys = track_lines(heights, row_gone, gap_y, shared_y)
+    }
+
+    let left = pad.left + brd.left
+    let top = pad.top + brd.top
+    if input.run_mode == .PerformLayout {
+        let up = top
+        let down = top + above + ys.total
+        for i in 0..plan.captions.len() {
+            let caption = plan.captions[i]
+            let out = caption_outs[i]
+            let at = Rect { x: left, y: up, w: grid_w, h: out.height }
+            if caption_below(t, s, caption) {
+                at.y = down
+                down += out.height
+            } else {
+                up += out.height
+            }
+            place_box(mut t.nodes[caption.index.to_u64()].layout, at, out, 0u32)
+        }
+        place_rows(mut t, plan, cells, Rect { x: left, y: top + above, w: grid_w, h: ys.total }, if count > 0 { gap_x } else { 0.0 }, xs, ys, (col_gone, row_gone), s.dir == .Rtl, measurer)
+        for child in plan.floating {
+            let at = StaticPosition { x: AxisStaticPosition.point(pad.left), y: AxisStaticPosition.point(pad.top + above) }
+            layout_oof_child(mut t, child, brd.left, brd.top, width - brd.horizontal(), height - brd.vertical(), at, measurer)
+        }
+    }
+    LayoutOutput {
+        width
+        height
+        content_width: width
+        content_height: height
+        first_baseline: opt_add(baseline, top + above + (if ys.starts.is_empty() { 0.0 } else { ys.starts[0] }))
+    }
+}
+
+priv fn caption_below(t: LayoutTree, table: LayoutStyle, caption: NodeId) -> bool {
+    table.table.caption_side == .Bottom || t.nodes[caption.index.to_u64()].style.table.caption_side == .Bottom
+}
+
+priv fn cell_input(run_mode: RunMode, width: f64, height: Option<f64>) -> LayoutInput {
+    LayoutInput {
+        run_mode
+        sizing_mode: .InherentSize
+        axis: .Both
+        available: SizeSpace { width: .Definite(width), height: match height { .Some(h) => .Definite(h), .None => .MaxContent } }
+        known_width: .Some(width)
+        known_height: height
+        parent_width: .Some(width)
+        parent_height: height
+        collapsible_top: false
+        collapsible_bottom: false
+    }
+}
+
+/// Places groups in the table, rows in their group or the table, and cells in their row.
+/// `side`: the room beside the rows, which begin where their first cell does. `gone`: the collapsed columns and rows.
+priv fn place_rows(
+    mut t: LayoutTree,
+    plan: TablePlan,
+    cells: [TableCell],
+    grid: Rect,
+    side: f64,
+    xs: TrackLines,
+    ys: TrackLines,
+    gone: (Vec<bool>, Vec<bool>),
+    is_rtl: bool,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) {
+    let (col_gone, row_gone) = gone
+    let group: Option<NodeId> = .None
+    let group_y = 0.0
+    let row_w = (grid.w - side * 2.0).max(0.0)
+    // The corner of what holds the cells of each row, in the grid.
+    let corners: Vec<Point> = []
+    for r in 0..plan.rows.len() {
+        let row = plan.rows[r]
+        if row.group is .Some(g) && row.group != group {
+            group_y = ys.starts[r]
+            settle(mut t, g, Rect { x: grid.x + side, y: grid.y + group_y, w: row_w, h: 0.0 })
+        }
+        group = row.group
+        if group is .Some(g) { t.nodes[g.index.to_u64()].layout.height = ys.ends[r] - group_y }
+        let holder = if group is .Some(_) { Point { x: side, y: group_y } } else { Point { x: -grid.x, y: -grid.y } }
+        if row.row is .Some(n) {
+            settle(mut t, n, Rect { x: side - holder.x, y: ys.starts[r] - holder.y, w: row_w, h: ys.ends[r] - ys.starts[r] })
+            holder = Point { x: side, y: ys.starts[r] }
+        }
+        corners.push(holder)
+    }
+    for cell in cells {
+        let end = ys.end_of(cell.row, cell.row_end, row_gone)
+        let w = xs.end_of(cell.col, cell.col_end, col_gone) - xs.starts[cell.col]
+        let h = if row_gone[cell.row] { 0.0 } else { end - ys.starts[cell.row] }
+        let x = if is_rtl { grid.w - xs.starts[cell.col] - w } else { xs.starts[cell.col] }
+        let at = Rect { x: x - corners[cell.row].x, y: ys.starts[cell.row] - corners[cell.row].y, w, h }
+        // One that is no wider than nothing is there all the same, and as high as its row.
+        let away = row_gone[cell.row] || [c for c in cell.col..cell.col_end if !col_gone[c]].is_empty()
+        if away {
+            hide_subtree(mut t, cell.node)
+            place_box(mut t.nodes[cell.node.index.to_u64()].layout, Rect { x: at.x, y: at.y, w: 0.0, h: 0.0 }, LayoutOutput.zero(), 0u32)
+            continue
+        }
+        let out = compute_node(mut t, cell.node, cell_input(.PerformLayout, w, .Some(h)), measurer)
+        place_box(mut t.nodes[cell.node.index.to_u64()].layout, at, out, 0u32)
+    }
+}
+
+/// A row or group, which has a box but no layout of its own.
+priv fn settle(mut t: LayoutTree, nid: NodeId, at: Rect) {
+    let idx = nid.index.to_u64()
+    place_box(mut t.nodes[idx].layout, at, LayoutOutput.from_outer_size(at.w, at.h), 0u32)
+    t.nodes[idx].layout.z_index = t.nodes[idx].style.z_index
+    t.nodes[idx].dirty = false
+}

@@ -1,0 +1,209 @@
+/// The Objective-C side: views of our own, and the target of every control. Ported from `HostUIKit` of mbt-ui-host.
+namespace ui_uikit
+
+/// What reports to a host has the address of the host's queue as its tag: an `NSMutableArray` of what happened, in order.
+/// A control or a view stands for itself, an array of numbers for a finger. Low bits hold label flags (0..1) and `THROUGH_BIT` (2).
+const LOW_BITS: u64 = 7
+const THROUGH_BIT: u64 = 4
+
+fn enqueue(this: objc.Ref, what: objc.Ref) needs { uikit.UIKit, std.Unsafe } {
+    // The host closes the queue after everything that has it in its tag.
+    let at = this.tag() - (this.tag() & LOW_BITS)
+    if at == 0 { return }
+    let queue = objc.Ref.from_address(at).to<foundation.NsMutableArray>()
+    if queue.as_ns_array().count() == 0 { ends_rest(this) }
+    queue.add_object(what.to<foundation.NsObject>())
+}
+
+/// Have the loop go on, whoever calls: it does so by itself after an input, but not after a timer, which is how UIKit tells of the end of what
+/// it moves. The same as `wake`.
+fn ends_rest(this: objc.Ref) needs { uikit.UIKit } {
+    this.to<foundation.NsObject>().perform_selector_on_main_thread(objc.Objects.selector(c"class"), .None, false)
+}
+
+/// Something that has another owner: the reference that came with the answer is not needed.
+fn kept<T: objc.Object>(move o: objc.Owned<T>) -> T needs { uikit.UIKit } {
+    let r = o.handle()
+    o.release()
+    r.to<T>()
+}
+
+fn kept_some<T: objc.Object>(move o: Option<objc.Owned<T>>) -> Option<T> needs { uikit.UIKit } {
+    match move o {
+        .Some(it) => .Some(kept<T>(move it))
+        .None => .None
+    }
+}
+
+fn finished(move c: objc.Subclass, base: objc.ObjcClass) -> objc.ObjcClass needs { uikit.UIKit } {
+    let made = try c.finish()
+    match made {
+        .Ok(made) => made.class()
+        .Err(_) => {
+            // A name somebody else took, or a method UIKit declares otherwise.
+            assert false
+            base
+        }
+    }
+}
+
+/// A touch on `this` is for what is behind it, if `let_through` says so. What is in it was asked first.
+fn unless_through(this: objc.Ref, found: Option<objc.Ref>) -> Option<objc.Ref> needs { uikit.UIKit } {
+    if found == .Some(this) && (this.tag() & THROUGH_BIT) != 0 { .None } else { found }
+}
+
+fn let_through(view: objc.Ref, on_now: bool) needs { uikit.UIKit } {
+    let t = view.tag()
+    let next = if on_now { t | THROUGH_BIT } else { t & (0xFFFFFFFFFFFFFFFFu64 ^ THROUGH_BIT) }
+    if next != t { view.set_tag(next) }
+}
+
+/// What scrolls, as UIKit has it, with room for a tag.
+fn reel_class() -> objc.ObjcClass needs { Kit } {
+    if objc.Runtime.get_class(c"BloodUiReel") is .Some(cls) { return cls }
+    let base = uikit.SysS.ui_scroll_view_class()
+    let c = objc.Subclass.new("BloodUiReel", base)
+    uikit.UiView.on_hit_test(mut c, uikit.Bodies.of_point_optional_to_optional(|this, move at, event| unless_through(this, uikit.UiView.super_hit_test(this, uikit.SysS.ui_scroll_view_class(), at, event))))
+    finished(move c, base)
+}
+
+/// Where the window of a view keeps when a button in it was pressed last.
+const PRESSED: str = "bloodUiPressed"
+/// How long after that a press may still reach the system as one on the status bar, in seconds.
+const PRESS_ENDS: f64 = 0.7
+
+fn note_press(view: uikit.UiView) needs { Kit } {
+    let .Some(w) = kept_some(view.window()) else { return }
+    let (key, now) = (foundation.NsString.from_str(PRESSED), foundation.NsNumber.with_double(quartzcore.ca_current_media_time()))
+    layer_of(w.handle()).handle().to<foundation.NsObject>().set_value_for_key(.Some(now.get().as_ns_object()), key.get())
+    key.release()
+    now.release()
+}
+
+/// The status bar of an iPad is higher than it looks. A press on a button right under it would also scroll the longest list to its
+/// top; the button has it alone.
+fn just_pressed(view: uikit.UiView) -> bool needs { Kit } {
+    let .Some(w) = kept_some(view.window()) else { return false }
+    let key = foundation.NsString.from_str(PRESSED)
+    let was = kept_some(layer_of(w.handle()).handle().to<foundation.NsObject>().value_for_key(key.get()))
+    key.release()
+    was is .Some(n) && quartzcore.ca_current_media_time() - n.handle().to<foundation.NsNumber>().double_value() < PRESS_ENDS
+}
+
+/// How UIKit slows down what has places to rest at, as quickly as it can, which is also how such a one is known.
+const CAUGHT: f64 = 0.99
+
+fn catches(reel: objc.Ref, on: bool) needs { uikit.UIKit } { reel.to<uikit.UiScrollView>().set_deceleration_rate(if on { CAUGHT } else { 0.998 }) }
+
+/// Whether it is one, and not beyond its ends, from where UIKit brings it back.
+fn caught(s: uikit.UiScrollView) -> bool needs { uikit.UIKit } {
+    if s.deceleration_rate() > 0.995 { return false }
+    let (at, all, seen) = (s.content_offset(), s.content_size(), s.handle().to<uikit.UiView>().bounds().size)
+    at.x >= 0.0 && at.y >= 0.0 && at.x <= (all.width - seen.width).max(0.0) + 0.5 && at.y <= (all.height - seen.height).max(0.0) + 0.5
+}
+
+/// The part of the target of everything that hears what scrolls. That of the gestures is made from it, as it says there.
+fn ear_class() -> objc.ObjcClass needs { Kit, std.Unsafe } {
+    if objc.Runtime.get_class(c"BloodUiEars") is .Some(cls) { return cls }
+    let base = foundation.SysO.ns_object_class()
+    let c = objc.Subclass.new("BloodUiEars", base)
+    uikit.UiScrollViewDelegate.on_scroll_view_should_scroll_to_top(mut c, uikit.Bodies.of_object_to_bool(|_, reel| !just_pressed(reel.to<uikit.UiView>())))
+    finished(move c, base)
+}
+
+/// The layer of a view, which keeps it.
+fn layer_of(view: objc.Ref) -> quartzcore.CaLayer needs { uikit.UIKit } { kept(view.to<uikit.UiView>().layer()) }
+
+@derive(Copy, Eq)
+enum Phase { Down, Move, Up, Cancel, Ask }
+
+/// Whether the button for menus is down, on a mouse or with two fingers on a trackpad.
+fn is_second(event: Option<objc.Ref>) -> bool needs { uikit.UIKit, objc.NotTvOs } { match event { .Some(e) => e.to<uikit.UiEvent>().button_mask().contains(.Secondary), .None => false } }
+
+/// Tell the queue of `this` what one of `touches` does: which finger it is, where it is on the screen, and when.
+fn touched(this: objc.Ref, touches: objc.Ref, event: Option<objc.Ref>, phase: Phase) needs { uikit.UIKit, std.Unsafe } {
+    let all = touches.to<foundation.NsSet>().all_objects()
+    let held = match event { .Some(e) => held_of(e.to<uikit.UiEvent>().modifier_flags()), .None => 0u32 }
+    for i in 0..all.get().count() {
+        let t = kept(all.get().object_at_index(i)).handle().to<uikit.UiTouch>()
+        let pen = pen_at(t)
+        let at = t.location_in_view(.None)
+        let list = foundation.NsMutableArray.new()
+        let number: f64 = match phase { .Down => 0.0, .Move => 1.0, .Up => 2.0, .Cancel => 3.0, .Ask => 4.0 }
+        for n in [number, (t.handle().address() & 0xFFFFFFFFFFFFu64).to_f64(), at.x, at.y, t.timestamp() * 1000.0, t.tap_count().to_f64(), if t.type_() == .IndirectPointer { 1.0 } else { 0.0 }, pen.0, pen.1, pen.2, pen.3, held.to_f64()] {
+            let boxed = foundation.NsNumber.with_double(n)
+            list.get().add_object(boxed.get().as_ns_object())
+            boxed.release()
+        }
+        // Whose finger it is.
+        list.get().add_object(this.to<foundation.NsObject>())
+        enqueue(this, list.handle())
+        list.release()
+    }
+    all.release()
+}
+
+fn told(this: objc.Ref, by: Option<f64>) needs { uikit.UIKit, std.Unsafe } { told_by(this, this, by) }
+
+/// Tell the queue of `this` more of `who` than that something happened: `asked_in` reads it.
+fn told_by(this: objc.Ref, who: objc.Ref, by: Option<f64>) needs { uikit.UIKit, std.Unsafe } {
+    let list = foundation.NsMutableArray.new()
+    list.get().add_object(who.to<foundation.NsObject>())
+    if by is .Some(n) {
+        let boxed = foundation.NsNumber.with_double(n)
+        list.get().add_object(boxed.get().as_ns_object())
+        boxed.release()
+    }
+    enqueue(this, list.handle())
+    list.release()
+}
+
+/// A plain view. It takes the touches on it itself: a scroll view around it takes them back when it begins to scroll.
+fn view_class() -> objc.ObjcClass needs { Kit, std.Unsafe } {
+    if objc.Runtime.get_class(c"BloodUiView") is .Some(cls) { return cls }
+    let base = uikit.SysV.ui_view_class()
+    let c = objc.Subclass.new("BloodUiView", base)
+    uikit.UiView.on_hit_test(mut c, uikit.Bodies.of_point_optional_to_optional(|this, move at, event| unless_through(this, uikit.UiView.super_hit_test(this, uikit.SysV.ui_view_class(), at, event))))
+    uikit.UiResponder.on_touches_began(mut c, uikit.Bodies.of_object_optional(|this, touches, event| touched(this, touches, event, if is_second(event) { .Ask } else { .Down })))
+    uikit.UiResponder.on_touches_moved(mut c, uikit.Bodies.of_object_optional(|this, touches, event| touched(this, touches, event, .Move)))
+    uikit.UiResponder.on_touches_ended(mut c, uikit.Bodies.of_object_optional(|this, touches, event| touched(this, touches, event, .Up)))
+    uikit.UiResponder.on_touches_cancelled(mut c, uikit.Bodies.of_object_optional(|this, touches, event| touched(this, touches, event, .Cancel)))
+    // A voice presses without a finger, and moves what stands for a number.
+    c.on(c"accessibilityActivate", uikit.Bodies.to_bool(|this| { enqueue(this, this); true }))
+    c.on(c"accessibilityIncrement", uikit.Bodies.plain(|this| told(this, .Some(1.0))))
+    c.on(c"accessibilityDecrement", uikit.Bodies.plain(|this| told(this, .Some(-1.0))))
+    finished(move c, base)
+}
+
+const FIRE: std.ffi.CStr = c"bloodUiFire:"
+
+/// The target of every control.
+fn target_class() -> objc.ObjcClass needs { Kit, std.Unsafe } {
+    if objc.Runtime.get_class(c"BloodUiTarget") is .Some(cls) { return cls }
+    // Made before, in `UIKitHost.new`: together they are more than the compiler takes in one function.
+    let base = objc.Runtime.get_class(c"BloodUiGestures") ?? foundation.SysO.ns_object_class()
+    let c = objc.Subclass.new("BloodUiTarget", base)
+    c.on(FIRE, uikit.Bodies.of_object(|this, sender| enqueue(this, sender)))
+    c.on(PINCH, uikit.Bodies.of_object(|this, by| pinched(this, by)))
+    c.on(TURN, uikit.Bodies.of_object(|this, by| turned_by(this, by)))
+    hears_drops(mut c)
+    hears_sheets(mut c)
+    hears_pointer(mut c)
+    c.on(c"bloodUiRung:", uikit.Bodies.of_object(|this, note| enqueue(this, note)))
+    // It would take the keyboard away, which a browser does not.
+    uikit.UiTextFieldDelegate.on_text_field_should_return(mut c, uikit.Bodies.of_object_to_bool(|this, field| { told_by(this, field, .None); false }))
+    uikit.UiTextFieldDelegate.on_text_field_did_change_selection(mut c, uikit.Bodies.of_object(|this, field| enqueue(this, field)))
+    uikit.UiTextViewDelegate.on_text_view_did_begin_editing(mut c, uikit.Bodies.of_object(|this, area| enqueue(this, area)))
+    uikit.UiTextViewDelegate.on_text_view_did_end_editing(mut c, uikit.Bodies.of_object(|this, area| enqueue(this, area)))
+    uikit.UiTextViewDelegate.on_text_view_did_change(mut c, uikit.Bodies.of_object(|this, area| enqueue(this, area)))
+    uikit.UiTextViewDelegate.on_text_view_did_change_selection(mut c, uikit.Bodies.of_object(|this, area| enqueue(this, area)))
+    c.on(ui_craft.SAID, uikit.Bodies.of_object(|this, list| enqueue(this, list)))
+    c.on(ui_web_wk.CHANGED, uikit.Bodies.of_object(|this, view| enqueue(this, view)))
+    c.on(ui_film_av.CHANGED, uikit.Bodies.of_object(|this, view| enqueue(this, view)))
+    // Nothing to do but to end the wait of the loop.
+    c.on(c"bloodUiBeat:", uikit.Bodies.of_object(|_, _| ()))
+    c.on(STIRS, uikit.Bodies.of_object(|this, _| ends_rest(this)))
+    // The target itself in the queue: see `UIKitHost.undone`.
+    c.on(UNDONE, uikit.Bodies.of_object(|this, _| enqueue(this, this)))
+    finished(move c, base)
+}

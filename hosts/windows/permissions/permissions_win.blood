@@ -1,0 +1,189 @@
+/// What the user of a computer with Windows lets the app do.
+///
+/// ```blood
+/// provide { ui_winui.WinUi3, permissions_win.Windows } { app() }
+/// ```
+///
+/// Most versions of Windows have one switch for all programs that are not from its store, and never ask about one: then nothing is `.Open`.
+/// Newer ones ask for each program, for the camera, the microphone and the place. Windows has no question of its own for the first two: it comes
+/// up when a program opens them, so `ask` opens the device for as long as the question is there. The rest is only in the settings.
+namespace permissions_win
+
+/// The settings changed; the questions count from there.
+const ALTERED: u32 = 1
+
+pub layer Windows: permissions.Permissions needs { ui_winui.Kit, ui_winui.Views } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {});
+    defer closed(desk);
+    fn standing(what: permissions.Permission) -> permissions.Standing {
+        // Windows may let other messages in while it looks, and those may get here again: nothing is held meanwhile.
+        let watched = desk.with { mut d => { d.go_on(); d.watch(what) } }
+        standing_of(what, watched)
+    }
+    fn ask(what: permissions.Permission) -> bool {
+        let watched = desk.with { mut d => { d.go_on(); d.watch(what) } }
+        if standing_of(what, watched) != .Open { return false }
+        desk.with { mut d => d.ask(what) }
+    }
+    fn open_settings(what: permissions.Permission) -> bool {
+        let page = page_of(what, may_send_speech())
+        !page.is_empty() && shell.shell_execute(ui_winui.front_window(), .Some("open"), page, .None, .None, .ShowNormal).raw > 32
+    }
+}
+
+fn closed(desk: std.sync.Mutex<Desk>) needs { ui_winui.Kit } { desk.with { mut d => d.close() } }
+
+fn let_go(r: win32.Ref) needs { ui_winui.Kit } { win32.adopted<win32.IUnknown>(r).release() }
+
+/// A question that is on the screen, and the device that is opened for it.
+@derive(Copy)
+struct Question { number: u32, what: permissions.Permission, waits: win32.Ref, device: Option<win32.Ref> }
+
+/// It owns a reference to each.
+struct Desk { watched: Vec<(str, win32.Ref, Option<winrt.EventRegistrationToken>)> = [], questions: Vec<Question> = [], last: u32 = ALTERED }
+
+// Looking
+
+/// As Windows calls it; "" for what it has no switch for.
+fn name_of(what: permissions.Permission) -> str {
+    match what { .Camera => "webcam", .Microphone | .Speech => "microphone", .Location => "location", .Photos => "picturesLibrary", .Screen => "graphicsCaptureProgrammatic", .Notices | .Control => "" }
+}
+
+fn as_capability(r: win32.Ref) -> windows_core.AppCapability { win32.Interface.wrap<windows_core.AppCapability>(r) }
+
+/// From the first look on the app hears of what changes there.
+fn Desk.watch(mut d: Desk, what: permissions.Permission) -> Option<win32.Ref> needs { ui_winui.Kit } {
+    let name = name_of(what)
+    if name.is_empty() { return .None }
+    for (n, r, _) in d.watched { if n == name { return .Some(r) } }
+    let made = try {
+        let c = windows_core.AppCapability.create(name)?
+        let heard: Option<winrt.EventRegistrationToken> = try { .Some(c.get().on_access_changed(ui_winui.rings(permissions.CHANGED, ALTERED))?) } catch { win32.Error { .. } => .None }
+        (c.into_ref(), heard)
+    }
+    match made {
+        .Ok((r, heard)) => { d.watched.push((name, r, heard)); .Some(r) }
+        .Err(_) => .None
+    }
+}
+
+fn standing_of(what: permissions.Permission, watched: Option<win32.Ref>) -> permissions.Standing needs { ui_winui.Kit } {
+    match what {
+        .Notices => standing_of_notices()
+        // Any program may use what others show; only those that run as administrator are closed to it.
+        .Control => .Given
+        // Dictation is done by Microsoft, and Windows asks for that only in its settings.
+        .Speech => if may_send_speech() { looked(watched) } else { .Refused }
+        _ => looked(watched)
+    }
+}
+
+fn looked(watched: Option<win32.Ref>) -> permissions.Standing needs { ui_winui.Kit } {
+    let .Some(r) = watched else { return .Open }
+    try { meant(as_capability(r).check_access()?) } catch { win32.Error { .. } => .Open }
+}
+
+/// By the system may mean the switch for the whole computer, which is in the settings as well.
+fn meant(s: windows_core.AppCapabilityAccessStatus) -> permissions.Standing {
+    match s { .Allowed => .Given, .UserPromptRequired => .Open, .DeniedByUser | .DeniedBySystem => .Refused, _ => .Barred }
+}
+
+fn standing_of_notices() -> permissions.Standing needs { ui_winui.Kit } {
+    let set = try {
+        let n = windows_core.ToastNotificationManager.create_toast_notifier_with_id(notices_toast.program())?
+        defer n.release()
+        n.get().setting()?
+    }
+    // Windows does not know a program that never sent one, and lets it.
+    match set { .Ok(.DisabledForApplication) | .Ok(.DisabledForUser) => .Refused, .Ok(.DisabledByGroupPolicy) | .Ok(.DisabledByManifest) => .Barred, _ => .Given }
+}
+
+/// "Online speech recognition" in the settings.
+fn may_send_speech() -> bool needs { ui_winui.Kit } {
+    let room: Vec<u8> = [0u8 for _ in 0..4]
+    try { let _ = kernel.reg_get_value(kernel.HKEY_CURRENT_USER, .Some("Software\\Microsoft\\Speech_OneCore\\Settings\\OnlineSpeechPrivacy"), .Some("HasAccepted"), std.Flags.of(.RtRegDword), mut room)?; room[0] != 0 } catch { win32.Error { .. } => false }
+}
+
+// The settings
+
+/// With `sends`, dictation lacks only the microphone.
+fn page_of(what: permissions.Permission, sends: bool) -> str {
+    match what {
+        .Camera => "ms-settings:privacy-webcam"
+        .Microphone => "ms-settings:privacy-microphone"
+        .Speech => if sends { "ms-settings:privacy-microphone" } else { "ms-settings:privacy-speech" }
+        .Location => "ms-settings:privacy-location"
+        .Notices => "ms-settings:notifications"
+        .Photos => "ms-settings:privacy-pictures"
+        .Screen => "ms-settings:privacy-graphicscaptureprogrammatic"
+        .Control => ""
+    }
+}
+
+// Asking
+
+/// Whether the question is there.
+fn Desk.ask(mut d: Desk, what: permissions.Permission) -> bool needs { ui_winui.Kit } {
+    let about = if what == .Speech { permissions.Permission.Microphone } else { what }
+    if d.questions.any({ q => q.what == about }) { return true }
+    d.last += 1
+    let bell = ui_winui.rings(permissions.CHANGED, d.last)
+    let asked = match about {
+        .Location => try { (ask_for_place(bell)?, Option<win32.Ref>.None) }
+        .Camera => try { opened(.Video, bell)? }
+        .Microphone => try { opened(.Audio, bell)? }
+        _ => return false
+    }
+    match asked {
+        .Ok((waits, device)) => { d.questions.push(Question { number: d.last, what: about, waits, device }); true }
+        .Err(_) => false
+    }
+}
+
+fn ask_for_place(bell: u64) -> win32.Ref needs { ui_winui.Kit } fails { win32.Error } {
+    let o = windows_devices.Geolocator.request_access_async()?
+    let told = try { o.get().tell(bell)? }
+    if told is .Err(e) { o.release(); fail e }
+    o.into_ref()
+}
+
+fn opened(mode: windows_media.StreamingCaptureMode, bell: u64) -> (win32.Ref, Option<win32.Ref>) needs { ui_winui.Kit } fails { win32.Error } {
+    let how = windows_media.MediaCaptureInitializationSettings.new()?
+    defer how.release()
+    how.get().set_streaming_capture_mode(mode)?
+    let c = windows_media.MediaCapture.new()?
+    let begun = try {
+        let o = c.get().initialize_with_settings_async(how.get())?
+        let told = try { o.get().tell(bell)? }
+        if told is .Err(e) { o.release(); fail e }
+        o.into_ref()
+    }
+    match begun {
+        .Ok(o) => (o, .Some(c.into_ref()))
+        .Err(e) => { c.release(); fail e }
+    }
+}
+
+/// What was answered is looked up, for the settings know it now.
+fn Desk.go_on(mut d: Desk) needs { ui_winui.Kit, ui_winui.Views } {
+    for s in ui_winui.Views.said(permissions.CHANGED) {
+        if s.with is .Some(r) { let_go(r) }
+        for q in d.questions { if q.number == s.number { q.end() } }
+        d.questions.retain { q => q.number != s.number }
+    }
+}
+
+/// The device is free again.
+fn Question.end(q: Question) needs { ui_winui.Kit } {
+    let_go(q.waits)
+    if q.device is .Some(r) { let _ = try winrt.AsIClosable.as_closable(win32.Interface.wrap<windows_media.MediaCapture>(r)).close(); let_go(r) }
+}
+
+fn Desk.close(mut d: Desk) needs { ui_winui.Kit } {
+    for q in d.questions { q.end() }
+    for (_, r, heard) in d.watched {
+        if heard is .Some(h) { let _ = try as_capability(r).remove_access_changed(h) }
+        let_go(r)
+    }
+    d = Desk {}
+}

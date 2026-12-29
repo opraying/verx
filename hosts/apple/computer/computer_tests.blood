@@ -1,0 +1,251 @@
+namespace computer
+
+bundle Live = { servicemanagement.ServiceManagement, objc.Runtime, objc.DarwinAutoreleasePool, appkit.AppKit, Machine, network.Network, bell.Ringing, Printers }
+
+test "the computer says what it is" {
+    provide { Live } {
+        let f = objc.with_autorelease_pool() { facts() }
+        assert f.version.contains(".") && f.cores > 0 && !f.name.is_empty() && !f.locale.is_empty()
+        assert f.processor == "arm64" || f.processor == "x86_64"
+    }
+}
+
+test "a way to the network becomes words" {
+    let none = network.Path { status: .Unsatisfied, is_expensive: false, is_constrained: false, uses_wifi: false, uses_cellular: false, uses_cable: false }
+    let open = none
+    open.status = .Satisfied
+    assert network_of(none) == .Off && network_of(open) == .On { by: .Other, metered: false, saving: false }
+    open.uses_wifi = true
+    assert network_of(open) == .On { by: .WiFi, metered: false, saving: false }
+    let phone = network.Path { status: .Satisfied, is_expensive: true, is_constrained: true, uses_wifi: false, uses_cellular: true, uses_cable: false }
+    assert network_of(phone) == .On { by: .Phone, metered: true, saving: true }
+}
+
+test "the system soon says how it is connected" {
+    provide { Live } {
+        let c = follow_network()
+        for _ in 0..200 { if c.now() != .Unknown { break } else { let _ = asked_in_vain() } }
+        let known = c.now() != .Unknown
+        c.end()
+        assert known
+    }
+}
+
+/// Takes about ten milliseconds.
+fn asked_in_vain() -> bool needs { objc.Replies } {
+    let r = objc.Reply.new()
+    let none = try { r.wait(std.time.millis(10))?; false } catch { objc.NoAnswer { .. } => true }
+    r.end()
+    none
+}
+
+test "the screen is let go" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let a = stay_awake(.Screen, "a test")
+            a.end()
+            let c = stay_awake(.Computer, "a test")
+            c.end()
+        }
+    }
+}
+fn seen(r: f64, g: f64, b: f64) -> Picked needs { appkit.AppKit } { let c = appkit.NsColor.color_with_srgb_red(r, g, b, 1.0); let got = in_srgb(c.get()); c.release(); got }
+
+test "a picked colour stays within sRGB, and nothing is opened or shared in vain" {
+    provide { Live } {
+        let (one, far, opened, shared) = objc.with_autorelease_pool() {
+            let shared = if move share("x") is .Some(s) { s.end(); true } else { false }
+            (seen(0.25, 0.5, 1.0), seen(1.5, -0.2, 0.0), open_address("no address at all"), shared)
+        }
+        assert one == .Colour(0.25, 0.5, 1.0) && far == .Colour(1.0, 0.0, 0.0) && !opened && !shared
+    }
+}
+
+test "the paths of files are read, and what is no file is left out" {
+    provide { Live } {
+        let paths = objc.with_autorelease_pool() {
+            let all = foundation.NsMutableArray.new()
+            for p in ["/tmp/a b.json", "/tmp/é"] { let u = file_url(p); all.get().add_object(u.get()); u.release() }
+            let web = foundation.NsString.from_str("no address")
+            all.get().add_object(web.get())
+            web.release()
+            let out = paths_of(all.get().as_ns_array())
+            all.release()
+            out
+        }
+        assert paths.len() == 2 && paths[0] == "/tmp/a b.json" && paths[1].starts_with("/tmp/")
+    }
+}
+
+test "the power is within its bounds, and somebody was here once" {
+    provide { Live } {
+        let (p, idle) = objc.with_autorelease_pool() { (power(), idle_seconds()) }
+        assert idle >= 0.0
+        if p.battery is .Some(b) { assert b.level >= 0.0 && b.level <= 1.0 && (b.plugged || !b.charging) }
+    }
+}
+
+test "a battery is read from what the system says, and one beside the desk is none" {
+    provide { Live } {
+        let (inside, beside, empty) = objc.with_autorelease_pool() { (said("InternalBattery", 100.0), said("UPS", 100.0), said("InternalBattery", 0.0)) }
+        assert inside == .Some(Battery { level: 0.25, charging: true, plugged: true }) && beside == .None && empty == .None
+    }
+}
+
+fn said(kind: str, most: f64) -> Option<Battery> needs { Live } {
+    let d = foundation.NsMutableDictionary.new()
+    let words = foundation.NsDictionary.of_strs([("Type", kind.clone()), ("Power Source State", "AC Power")])
+    d.get().add_entries_from_dictionary(words.get())
+    words.release()
+    let numbers: Vec<(str, f64)> = [("Current Capacity", 25.0), ("Max Capacity", most), ("Is Charging", 1.0)]
+    for (key, v) in numbers {
+        let (k, n) = (foundation.NsString.from_str(key), foundation.NsNumber.number_with_double(v))
+        d.get().set_object_for_key(n.get(), k.get())
+        n.release()
+        k.release()
+    }
+    let out = battery_of(d.get().as_ns_dictionary())
+    d.release()
+    out
+}
+
+test "a program without a bundle is not opened at login" {
+    provide { Live } { assert objc.with_autorelease_pool() { at_login() } == .Never }
+}
+
+/// Hears any bell. It may ring more than once, so nothing is finished here.
+linear struct Listener { told: Told, reply: objc.Reply }
+
+fn listen() -> Listener needs { Live } {
+    let reply = objc.Reply.new()
+    let to = reply.to()
+    let center = foundation.NsNotificationCenter.default_center()
+    let name = foundation.NsString.from_str(bell.RANG)
+    let token = center.get().add_observer_for_name(.Some(name.get()), .None, .None, foundation.Blocks.of_object(|_| to.put_i64(0, 1)))
+    name.release()
+    Listener { told: Told { center, token }, reply }
+}
+
+fn Listener.heard(move l: Listener) -> bool needs { Live } {
+    let Listener { told, reply } = l
+    for _ in 0..300 { if reply.i64_at(0) != 0 { break } else { let _ = asked_in_vain() } }
+    let rang = reply.i64_at(0) != 0
+    told.end()
+    // The handler's end of it, which nobody uses any more.
+    reply.to().finish()
+    reply.end()
+    rang
+}
+
+/// Whether one more could begin in this folder; false if it could not be asked either.
+fn begins(folder: str, words: [str]) -> bool needs { Live, std.sys.Fs } {
+    let got = try { only_one(folder, "test.only", words)? } catch { std.sys.IoError { .. } => .None }
+    if move got is .Some(o) { o.end(); true } else { false }
+}
+
+/// What the first one hears while two others try.
+struct Heard { alone: u64, others: Vec<bool>, rang: bool, calls: Vec<Vec<str>>, again: u64 }
+
+fn two_more(folder: str) -> Option<Heard> needs { Live, std.sys.Fs } {
+    let got = try { only_one(folder, "test.only", ["one"])? } catch { std.sys.IoError { .. } => .None }
+    let first = move got ?? return .None
+    let alone = first.calls().len()
+    let ear = listen()
+    let others: Vec<bool> = [begins(folder, ["app", "a b.txt", ""]), begins(folder, ["app", "--late", "é"])]
+    let rang = ear.heard()
+    let calls = first.calls()
+    let again = first.calls().len()
+    first.end()
+    .Some(Heard { alone, others, rang, calls, again })
+}
+
+test "what is thrown away lies in the trash, whole, and can be taken back" {
+    provide { Live, std.sys.Host, std.os.Libc } {
+        let folder = std.os.temp_dir("tmp", "thrown")?
+        // A name nobody has in their trash.
+        let path = "$folder/${std.text.replace(folder, "/", "-")} tea.txt"
+        std.sys.Fs.write(path, [116u8, 101u8])?
+        let there = objc.with_autorelease_pool() { try { throw_away(path)? } catch { objc.CocoaError { .. } => "" } }
+        let left = std.sys.Fs.exists(path)?
+        let whole = !there.is_empty() && (try std.sys.Fs.read(there)).ok() == .Some([116u8, 101u8])
+        // Before anything is said about it: nothing of a test stays in the trash of whoever runs it.
+        if !there.is_empty() { std.sys.Fs.rename(there, path)? }
+        let back = std.sys.Fs.exists(path)? && !std.sys.Fs.exists(there)?
+        std.os.remove_all(folder)?
+        assert !left && whole && back && there != path
+    }
+}
+
+test "a second one gives its words to the first, which hears of it, and then there is room again" {
+    provide { Live, std.sys.Host, std.os.Libc } {
+        let folder = "${std.os.temp_dir("tmp", "only")?}/mine"
+        // A call that nobody heard, long ago, is not for the one that starts now.
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write("$folder/1000000000000000-1$CALL", [120u8, 0u8])?
+        let h = objc.with_autorelease_pool() { two_more(folder) }
+        assert h is .Some(h) && h.alone == 0 && h.others == [false, false] && h.rang && h.again == 0
+        assert h is .Some(h) && h.calls.len() == 2 && h.calls[0] == ["app", "a b.txt", ""] && h.calls[1] == ["app", "--late", "é"]
+        assert objc.with_autorelease_pool() { begins(folder, []) } && calls_in(folder).is_empty()
+        std.os.remove_all(folder)?
+    }
+}
+
+/// How many pages a PDF has, and how large the first is.
+fn pages_in(bytes: Vec<u8>) -> (i64, f64, f64) needs { appkit.AppKit } {
+    let data = foundation.NsData.from_bytes(bytes)
+    defer data.release()
+    let rep = move appkit.NsPdfImageRep.with_data(data.get()) ?? return (0, 0.0, 0.0)
+    defer rep.release()
+    (rep.get().page_count(), rep.get().bounds().size.width, rep.get().bounds().size.height)
+}
+
+test "a long text is cut into pages, and the PDF of it is printed page by page" {
+    provide { Live, std.sys.Host, std.os.Libc } {
+        let dir = std.os.temp_dir("tmp", "paper")?
+        let lines = std.text.join(["Line ${i + 1}" for i in 0..120], "\n")
+        let tall = "$dir/tall.pdf"
+        let wide = "$dir/wide.pdf"
+        let again = "$dir/again.pdf"
+        objc.with_autorelease_pool() {
+            assert pages_to(tall, .Text(lines), Paper { size: .Some(A4) })
+            let (n, w, h) = pages_in(std.sys.Fs.read(tall)?)
+            assert n == 3 && w == 595.0 && h == 842.0
+            assert pages_to(wide, .Text("One line"), Paper { size: .Some(LETTER), wide: true })
+            assert pages_in(std.sys.Fs.read(wide)?) == (1, 792.0, 612.0)
+            assert pages_to(again, .Pdf(std.sys.Fs.read(tall)?), Paper { size: .Some(LETTER) })
+            assert pages_in(std.sys.Fs.read(again)?) == (3, 612.0, 792.0)
+            assert !pages_to("$dir/none.pdf", .Pdf([1u8, 2u8]), Paper {}) && !pages_to("$dir/none.pdf", .Picture([1u8]), Paper {})
+        }
+        std.os.remove_all(dir)?
+    }
+}
+
+test "nothing is asked of the printer without a window" {
+    provide { Live } {
+        let d = PrintDesk.open()?
+        assert !d.print(.Text("Hello"), Paper {}) && d.printed() == .Waiting
+        d.end()
+    }
+}
+
+test "a file that is not there is neither opened, shown nor thrown away" {
+    provide { Live } {
+        let gone = "/nowhere/at all"
+        assert !open_file(gone) && !show_file(gone)
+        let why = try { throw_away(gone)? } catch { objc.CocoaError { .. } => "no" }
+        assert why == "no"
+    }
+}
+
+test "the apps of the system are here, and one that is not cannot be opened" {
+    provide { Live } {
+        let all = apps_here()
+        let found = [a.clone() for a in all if a.id == "com.apple.finder" || a.id == "com.apple.Terminal"]
+        // In a folder in the folder.
+        assert found.len() == 1 && found[0].path.ends_with("/Utilities/Terminal.app") && !found[0].name.is_empty() && !found[0].version.is_empty() && found[0].icon.ends_with(".icns")
+        for i in 1..all.len() { assert all[i - 1].name.lower() <= all[i].name.lower() }
+        assert !open_app("org.blood.nobody") && !open_app("/Applications/Nobody.app") && !open_app("/etc/hosts")
+        if in_front() is .Some((a, number)) { assert number > 0i32 && !a.name.is_empty() }
+        follow_front().end()
+    }
+}

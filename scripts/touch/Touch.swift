@@ -1,0 +1,47 @@
+import XCTest
+/// Runs the lines of the file STEPS on the app APP.
+final class Touch: XCTestCase {
+    func testSteps() throws {
+        let env = ProcessInfo.processInfo.environment
+        let app = XCUIApplication(bundleIdentifier: env["APP"]!)
+        if env["FRESH"] == "1" { app.launch() } else { app.activate() }
+        func at(_ x: String, _ y: String) -> XCUICoordinate {
+            app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: Double(x)!, dy: Double(y)!))
+        }
+        for line in try String(contentsOfFile: env["STEPS"]!, encoding: .utf8).split(separator: "\n") {
+            let w = line.split(separator: " ").map(String.init)
+            let rest = w.dropFirst().joined(separator: " ")
+            switch w[0] {
+            case "tap": at(w[1], w[2]).tap()
+            case "double": at(w[1], w[2]).doubleTap()
+            case "pinch":
+                let by = Double(w[1])!
+                app.descendants(matching: .any)[w.dropFirst(2).joined(separator: " ")].firstMatch.pinch(withScale: by, velocity: by > 1 ? 2 : -1)
+            case "press": at(w[1], w[2]).press(forDuration: Double(w[3])!)
+            case "drag": at(w[1], w[2]).press(forDuration: Double(w[5])!, thenDragTo: at(w[3], w[4]))
+            case "swipe": at(w[1], w[2]).press(forDuration: 0.02, thenDragTo: at(w[3], w[4]), withVelocity: .fast, thenHoldForDuration: 0)
+            case "find": app.descendants(matching: .any)[rest].firstMatch.tap()
+            // The questions of the system belong to another program. Any other step would say no to them first.
+            case "answer": XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons[rest].firstMatch.tap()
+            case "type": app.typeText(rest.replacingOccurrences(of: "\\n", with: "\n"))
+            case "key":
+                let parts = w[1].components(separatedBy: "+")
+                let named: [String: XCUIKeyboardKey] = ["tab": .tab, "return": .return, "escape": .escape, "space": .space, "delete": .delete, "forwardDelete": .forwardDelete,
+                    "up": .upArrow, "down": .downArrow, "left": .leftArrow, "right": .rightArrow, "home": .home, "end": .end, "pageUp": .pageUp, "pageDown": .pageDown]
+                let held: [String: XCUIElement.KeyModifierFlags] = ["cmd": .command, "ctrl": .control, "alt": .option, "shift": .shift]
+                let flags = parts.dropLast().reduce(into: XCUIElement.KeyModifierFlags()) { $0.formUnion(held[$1]!) }
+                if let k = named[parts.last!] { app.typeKey(k, modifierFlags: flags) } else { app.typeKey(parts.last!, modifierFlags: flags) }
+            case "hold":
+                let kinds: [String: XCUIElement.KeyModifierFlags] = ["cmd": .command, "ctrl": .control, "alt": .option, "shift": .shift]
+                XCUIElement.perform(withKeyModifiers: kinds[w[1]]!) { Thread.sleep(forTimeInterval: Double(w[2])!) }
+            case "wait": Thread.sleep(forTimeInterval: Double(w[1])!)
+            case "home": XCUIDevice.shared.press(.home)
+            case "back": app.activate()
+            case "turn": XCUIDevice.shared.orientation = w[1] == "left" ? .landscapeLeft : .portrait
+            case "shot": try XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: w[1]))
+            case "tree": try app.debugDescription.write(toFile: w[1], atomically: true, encoding: .utf8)
+            default: XCTFail("unknown: \(line)")
+            }
+        }
+    }
+}

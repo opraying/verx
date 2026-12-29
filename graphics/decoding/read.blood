@@ -1,0 +1,133 @@
+/// The pixels of a file.
+namespace decoding
+
+/// As many as Blood's `image` makes at once. Of a larger one only fewer pixels can be read.
+pub const MOST: u64 = 67_108_864
+
+/// How many pixels to read of a picture of `wide` by `high` that is shown with so many: half of them, a quarter and so on, but no fewer
+/// than are seen. So another size of its box seldom asks for another reading.
+pub fn enough(wide: u64, high: u64, shown_wide: f64, shown_high: f64) -> (u64, u64) {
+    let by: u64 = 1
+    while by < 64 && ((wide / by / 2).to_f64() >= shown_wide && (high / by / 2).to_f64() >= shown_high || std.num.max(wide, high) / by > LONGEST) { by *= 2 }
+    ((wide + by - 1) / by, (high + by - 1) / by)
+}
+
+/// What every graphics card can keep.
+const LONGEST: u64 = 8192
+
+/// The picture in `file` in sRGB, the first if there are several, upright and with `wide` by `high` pixels, as `enough` says; 0 leaves it as large
+/// as it is. It is never made larger. `.None` if it is damaged, not one `look` knows, or `Facts.packed`.
+pub fn read(file: [u8], wide: u64, high: u64) -> Option<pixels.Pixels> {
+    let ask = Asked.of(file, wide, high)?
+    if ask.f.packed() { return .None }
+    let made = ask.plain(file, .Srgb)?
+    match ask.finish(move made, .Srgb) { .Some((p, _)) => .Some(p), .None => .None }
+}
+
+/// What is to be made of a file.
+struct Asked { f: Facts, profile: Profile, across: u64, down: u64, done: bool = false }
+
+fn Asked.of(file: [u8], wide: u64, high: u64) -> Option<Asked> {
+    let profile = Profile {}
+    let .Known(f) = look_into(file, mut profile) else { return .None }
+    if !f.fits() { return .None }
+    let (w, h) = if wide == 0 || high == 0 { (f.wide, f.high) } else { (std.num.min(wide, f.wide), std.num.min(high, f.high)) }
+    // As it lies in the file.
+    let (across, down) = if f.lies >= 5 { (h, w) } else { (w, h) }
+    .Some(Asked { f, profile, across, down })
+}
+
+/// The same for a screen with the colors of `screen`. Pixels of a file whose colors are `.Own` are in those, and all others in sRGB: the
+/// second one says which.
+pub fn read_for(file: [u8], wide: u64, high: u64, screen: icc.Space) -> Option<(pixels.Pixels, icc.Space)> needs { std.tasks.Tasks } {
+    let ask = Asked.of(file, wide, high)?
+    if !ask.f.packed() { let made = ask.plain(file, screen)?; return ask.finish(move made, screen) }
+    let (all_wide, all_high) = if ask.f.lies >= 5 { (ask.f.high, ask.f.wide) } else { (ask.f.wide, ask.f.high) }
+    let by = smaller(all_wide, all_high, ask.across, ask.down)
+    while up(all_wide, by) * up(all_high, by) > MOST { by *= 2 }
+    let (made, done) = read_heif(file, by, screen)?
+    ask.done = done
+    ask.finish(resized(move made, ask.across, ask.down)?, screen)
+}
+
+/// Not of one that is packed like a film.
+fn Asked.plain(a: Asked, file: [u8], screen: icc.Space) -> Option<image.Image> {
+    if a.profile.ink || a.f.kind == .Tiff || a.f.wide * a.f.high > MOST { return read_ourselves(file, a.f, a.across, a.down, a.profile, a.profile.colors() == .Own, screen) }
+    let end = if a.f.kind == .Png { png_only(file) } else { file.len() }
+    if (try { read_lying(file[0..end], a.f, a.across, a.down)? }) is .Ok(made) { return .Some(made) }
+    // What there is of one that is cut short is better than nothing.
+    if a.f.kind == .Jpeg || a.f.kind == .Png { read_ourselves(file, a.f, a.across, a.down, a.profile, false, screen) } else { .None }
+}
+
+fn Asked.finish(a: Asked, move made: image.Image, screen: icc.Space) -> Option<(pixels.Pixels, icc.Space)> {
+    let own = a.profile.colors() == .Own
+    let image.Image { w: got_wide, h: got_high, pixels: dots } = move made
+    if own && !a.done && !a.profile.ink && a.profile.change(screen) is .Some(c) { c.apply(mut dots) }
+    multiply(mut dots)
+    let out = pixels.Pixels.of(got_wide.to_u64(), got_high.to_u64(), move dots)?
+    set_upright(mut out, a.f.lies)
+    .Some((out, if own { screen } else { .Srgb }))
+}
+
+fn resized(move made: image.Image, wide: u64, high: u64) -> Option<image.Image> {
+    if made.w.to_u64() <= wide && made.h.to_u64() <= high { return .Some(made) }
+    (try { image.resize_with_cap(made, wide.to_u32(), high.to_u32(), MOST)? }).ok()
+}
+
+/// What `image` does not read. Inks are colors when they come out.
+fn read_ourselves(file: [u8], f: Facts, wide: u64, high: u64, profile: Profile, own: bool, screen: icc.Space) -> Option<image.Image> {
+    let (all_wide, all_high) = if f.lies >= 5 { (f.high, f.wide) } else { (f.wide, f.high) }
+    let by = smaller(all_wide, all_high, wide, high)
+    // No more than what the largest screen needs, whatever is asked for.
+    while up(all_wide, by) * up(all_high, by) > MOST { by *= 2 }
+    let made = match f.kind {
+        .Jpeg => {
+            let frame = read_frame(file, [], 8 / std.num.min(by, 8))?
+            let dots = frame.colors()
+            if profile.ink && !own { wash(mut dots) }
+            image.Image { w: frame.wide.to_u32(), h: frame.high.to_u32(), pixels: dots }
+        }
+        .Png => read_long_png(file, by)?
+        .Tiff => read_tiff(file, by, own)?
+        _ => return .None
+    }
+    // Before it is made smaller, which would take the black for an alpha.
+    if profile.ink && own { profile.change(screen)?.apply(mut made.pixels) }
+    resized(move made, wide, high)
+}
+
+fn read_lying(file: [u8], f: Facts, wide: u64, high: u64) -> image.Image fails { image.Error } {
+    let caps = image.Caps { max_pixels: MOST }
+    let made = if f.kind == .Jpeg {
+        // A JPEG can be read in fewer pixels, which is quicker than making it smaller after.
+        let (all_wide, all_high) = if f.lies >= 5 { (f.high, f.wide) } else { (f.wide, f.high) }
+        let scale: u64 = 8
+        while scale > 1 && (all_wide * (scale / 2) + 7) / 8 >= wide && (all_high * (scale / 2) + 7) / 8 >= high { scale /= 2 }
+        image.jpeg_decode_with(file, caps, image.JpegOptions { scale: scale.to_u32() })?
+    } else { image.decode(file, caps)? }
+    if made.w.to_u64() <= wide && made.h.to_u64() <= high { return made }
+    image.resize_with_cap(made, wide.to_u32(), high.to_u32(), MOST)?
+}
+
+/// The files have the colors as they were before the alpha.
+fn multiply(mut dots: Vec<u8>) {
+    let i: u64 = 0
+    // Most have none.
+    let (colors, all) = (std.simd.u8x16.from_array([255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0, 255, 255, 255, 0]), std.simd.u8x16.splat(255))
+    while i + 16 <= dots.len() && ((std.simd.u8x16.load(dots, i) | colors) == all).all() { i += 16 }
+    while i + 4 <= dots.len() {
+        let a = dots[i + 3].to_u32()
+        if a != 255 { for c in 0u64..3 { dots[i + c] = ((dots[i + c].to_u32() * a + 127) / 255).to_u8() } }
+        i += 4
+    }
+}
+
+fn set_upright(mut p: pixels.Pixels, lies: u8) {
+    if lies >= 5 { p.take(.Turn(if lies <= 6 { 1 } else { 3 })) }
+    match lies {
+        2 | 5 | 7 => p.take(.Mirror)
+        3 => p.take(.Turn(2))
+        4 => p.take(.Flip)
+        _ => {}
+    }
+}

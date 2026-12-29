@@ -1,0 +1,106 @@
+namespace guest_host
+
+/// Only for the thread of the windows: not `shareable`.
+@derive(crossing.Crosses)
+service Sheet { fn add(n: u64) -> u64; fn store(name: str, bytes: [u8]) -> str }
+
+/// Counts, and says which thread it was.
+layer Paper(all: std.sync.Atomic<u64>, thread: u64): Sheet {
+    fn add(n: u64) -> u64 { assert std.perf.thread_id() == thread; all.fetch_add(n, .AcqRel) + n }
+    fn store(name: str, bytes: [u8]) -> str { "$name ${bytes.len()}" }
+}
+layer Silent(rung: std.sync.Atomic<u64>): Waking { fn wake() { let _ = rung.fetch_add(1, .AcqRel) } }
+
+fn ms(n: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(n)) }
+fn ones(f: Front, times: u64) -> str needs { Waking } {
+    provide { Front.Visit(f) } { provide { Front.Line } { provide { Sheet.Far } {
+        for _ in 0..times { let _ = Sheet.add(1) }
+        Sheet.store("a", [1, 2, 3])
+    } } }
+}
+fn asks(f: Front, ended: std.sync.Atomic<bool>) needs { Waking } {
+    let w = crossing.begin(1)
+    let r = crossing.Reader.of(crossing.done(move w))
+    provide { Front.Visit(f) } { let got = Visiting.ask(7, mut r, [1]); assert got.is_empty() }
+    ended.store(true, .Release)
+}
+
+fn crowd(f: Front, gone: std.sync.Mutex<Vec<u64>>) -> Vec<str> needs { Waking, Sheet, std.tasks.Tasks } {
+    scope {
+        let crew: Vec<std.tasks.Task<str, std.tasks.NoError>> = []
+        for _ in 0..6 { crew.push(fork { ones(f, 50) }) }
+        let n = 0u64
+        // Each has gone after its last question.
+        while gone.with({ mut g => g.len() }) < 6 {
+            n += f.answer({ who, id, mut ask, beside => { assert !gone.with({ mut g => g.contains(who) }); Sheet.reply(id, mut ask, beside) catch { _ => [] } } }, { who => gone.with { mut g => g.push(who) } })
+            ms(1)
+        }
+        assert n == 6 * 51
+        let out: Vec<str> = []
+        for c in move crew { out.push(c.join_ok()) }
+        out
+    }
+}
+
+fn crowded(f: Front, all: std.sync.Atomic<u64>, rung: std.sync.Atomic<u64>) -> Vec<str> needs { std.tasks.Tasks } { provide { Paper(all, std.perf.thread_id()), Silent(rung) } {
+    let gone: std.sync.Mutex<Vec<u64>> = std.sync.Mutex.new([])
+    let out = crowd(f, gone)
+    let all = std.sync.Mutex.into_inner(move gone)
+    all.sort()
+    assert all == [1, 2, 3, 4, 5, 6]
+    out
+} }
+
+test "many in the background are answered on this thread" {
+    provide { std.tasks.PoolTasks } {
+        let (all, rung) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64))
+        let f = Front.new()
+        assert crowded(f, all, rung) == ["a 3", "a 3", "a 3", "a 3", "a 3", "a 3"]
+        assert all.load(.Acquire) == 300 && rung.load(.Acquire) == 312 && f.waiting() == 0
+        f.release()
+    }
+}
+
+fn given_up(f: Front, ended: std.sync.Atomic<bool>) needs { Waking, std.tasks.Tasks } {
+    scope {
+        let one = fork { asks(f, ended) }
+        while f.waiting() == 0 { ms(1) }
+        std.tasks.Task.cancel(move one)
+        while !ended.load(.Acquire) { ms(1) }
+    }
+}
+fn ended_by(f: Front, ended: std.sync.Atomic<bool>) needs { Waking, std.tasks.Tasks } {
+    scope {
+        let one = fork { asks(f, ended) }
+        while f.waiting() == 0 { ms(1) }
+        f.end()
+        one.join_ok()
+    }
+}
+
+test "who is told to stop takes the question back, and at the end nobody waits" {
+    provide { std.tasks.PoolTasks } { let rung = std.sync.Atomic.new(0u64); left_alone(rung) }
+}
+fn left_alone(rung: std.sync.Atomic<u64>) needs { std.tasks.Tasks } {
+    provide { Silent(rung) } {
+        let f = Front.new()
+        let ended = std.sync.Atomic.new(false)
+        given_up(f, ended)
+        assert f.waiting() == 0 && f.answer({ _, _, mut _r, _ => { assert false; [] } }, { who => assert who == 1 }) == 0
+        // Its own thread would wait for itself.
+        asks(f, ended)
+        assert f.waiting() == 0
+        ended.store(false, .Release)
+        ended_by(f, ended)
+        assert ended.load(.Acquire) && f.waiting() == 0
+        f.release()
+    }
+}
+
+test "the time in which the program stood still does not count" {
+    let s = 1_000_000_000u64
+    assert without_sleep(10 * s, 12 * s, 12 * s + 1000) == 10 * s
+    assert without_sleep(10 * s, 12 * s, 612 * s) == 610 * s
+    // It began while the other one slept: never later than now.
+    assert without_sleep(100 * s, 12 * s, 101 * s) == 101 * s
+}

@@ -1,0 +1,186 @@
+namespace transfuse.hevc
+
+/// The first slice header of a picture. `deltas` are its short-term references, all in use.
+priv fn picture_header(nal_type: u32, poc_lsb: u32, deltas: [i32]) -> SliceHeader {
+    let refs = ShortTermSet {
+        before: [RpsEntry { delta: d, used: true } for d in deltas if d < 0],
+        after: [RpsEntry { delta: d, used: true } for d in deltas if d > 0],
+    }
+    SliceHeader {
+        nal_type, temporal_id: 0, first_in_picture: true, no_output_of_prior_pics: false, pps_id: 0, dependent: false,
+        segment_addr: 0, slice_addr: 0, kind: if deltas.is_empty() { .I } else { .B }, pic_output: true, poc_lsb,
+        short_term: refs, long_term: [], temporal_mvp: false, sao_luma: false, sao_chroma: false, num_ref: [2, 2],
+        list_entries: [[], []], mvd_l1_zero: false, cabac_init: false, collocated_from_l0: true, collocated_ref: 0,
+        weights: .None, max_merge: 5, qp: 26, cb_qp_offset: 0, cr_qp_offset: 0, cu_chroma_qp_offset: false,
+        deblocking_disabled: false, beta_offset: 0, tc_offset: 0, loop_filter_across: false, entry_points: [], data_at: 0,
+    }
+}
+
+/// Plans pictures and returns the order counts in output order.
+priv fn output_order(mut d: Dpb, headers: [SliceHeader], flush: bool) -> Vec<i32> {
+    let sps = small_sps()
+    let slots: Vec<i32> = [-1 for _ in 0..32]
+    let shown: Vec<i32> = []
+    let act = 0u64
+    let actions: Vec<Action> = []
+    for h in headers {
+        d.start_batch()
+        let target = d.begin(sps, h, mut actions)
+        while act < actions.len() {
+            match actions[act] { .Output { slot } => shown.push(slots[slot.to_u64()]), .Grey { slot, poc } => slots[slot.to_u64()] = poc }
+            act += 1
+        }
+        if target.skip { continue }
+        slots[target.slot.to_u64()] = target.poc
+        d.finish(mut actions)
+    }
+    if flush { d.flush(mut actions) }
+    while act < actions.len() {
+        if actions[act] is .Output { slot } { shown.push(slots[slot.to_u64()]) }
+        act += 1
+    }
+    shown
+}
+
+test "pictures come out in order count order across an lsb wrap" {
+    let d = Dpb.new()
+    let headers = [
+        picture_header(19, 0, []), picture_header(1, 8, [-8]), picture_header(0, 4, [-4, 4]),
+        picture_header(1, 0, [-8]), picture_header(0, 12, [-4, 4]),
+    ]
+    assert output_order(mut d, headers, true) == [0, 4, 8, 12, 16]
+}
+
+test "leading pictures without their references are skipped after a random access start" {
+    let d = Dpb.new()
+    let headers = [picture_header(21, 8, []), picture_header(9, 4, [-8, 4]), picture_header(7, 6, [2]), picture_header(1, 9, [-1])]
+    assert output_order(mut d, headers, true) == [6, 8, 9]
+}
+
+test "a random access picture mid-stream keeps its leading pictures" {
+    let d = Dpb.new()
+    let headers = [picture_header(19, 0, []), picture_header(21, 8, []), picture_header(9, 4, [-4, 4])]
+    assert output_order(mut d, headers, true) == [0, 4, 8]
+}
+
+/// Restarts with a picture of type `nal_type` while one waits, and returns whether that one still comes out.
+priv fn survives_restart(nal_type: u32, drop: bool, end_sequence: bool, wide: bool) -> bool {
+    let d = Dpb.new()
+    let sps = small_sps()
+    let out: Vec<Action> = []
+    let _ = d.begin(sps, picture_header(19, 0, []), mut out)
+    d.finish(mut out)
+    let waiting = d.begin(sps, picture_header(1, 4, [-4]), mut out).slot
+    d.finish(mut out)
+    if end_sequence { d.end_sequence() }
+    if wide { sps.width *= 2 }
+    let h = picture_header(nal_type, 0, [])
+    h.no_output_of_prior_pics = drop
+    let _ = d.begin(sps, h, mut out)
+    d.finish(mut out)
+    d.flush(mut out)
+    out.any { a => a == .Output { slot: waiting } }
+}
+
+// FFmpeg shows the same pictures as C.5.2.2 in all of these.
+test "a restart drops waiting pictures if no_output_of_prior_pics_flag says so, or at a CRA picture" {
+    // IDR and BLA pictures, also with a new picture size, where the decoder may choose.
+    for nal_type in [16u32, 17, 18, 19, 20] {
+        for wide in [false, true] {
+            assert survives_restart(nal_type, false, false, wide)
+            assert !survives_restart(nal_type, true, false, wide)
+        }
+    }
+    // A CRA picture only restarts after an end of sequence, and then the flag counts as set.
+    assert !survives_restart(21, false, true, false) && !survives_restart(21, true, true, false)
+    assert survives_restart(21, true, false, false)
+}
+
+test "a batch never reuses a slot" {
+    let d = Dpb.new()
+    let out: Vec<Action> = []
+    let slots: Vec<u16> = []
+    d.start_batch()
+    // Each picture replaces the one before, which nothing refers to any more.
+    for i in 0..6u32 {
+        if i == 4 { d.start_batch() }
+        slots.push(d.begin(small_sps(), picture_header(19, 0, []), mut out).slot)
+        d.finish(mut out)
+    }
+    assert slots == [0, 1, 2, 3, 0, 1]
+}
+
+test "pictures with the same order count come out in decoding order whatever their slots" {
+    let d = Dpb.new()
+    let out: Vec<Action> = []
+    let slots: Vec<u16> = []
+    for h in [picture_header(19, 0, []), picture_header(19, 0, []), picture_header(1, 0, [])] {
+        // The last picture gets the slot that the first gave up.
+        if slots.len() == 2 { d.start_batch() }
+        slots.push(d.begin(small_sps(), h, mut out).slot)
+        d.finish(mut out)
+    }
+    d.flush(mut out)
+    assert slots == [0, 1, 0]
+    assert out == [.Output { slot: 0 }, .Output { slot: 1 }, .Output { slot: 0 }]
+}
+
+test "the nearest picture stands in for a missing reference, or a grey one if there is none" {
+    let d = Dpb.new()
+    let out: Vec<Action> = []
+    let first = d.begin(small_sps(), picture_header(19, 0, []), mut out)
+    d.finish(mut out)
+    assert !d.lacks_reference
+    out.clear()
+    let h = picture_header(1, 3, [-3, -1])
+    let _ = d.begin(small_sps(), h, mut out)
+    let refs = d.slice_refs(h)?
+    let stand_in = RefPic { slot: first.slot, poc: 2, long_term: false, missing: true }
+    assert refs.lists[0] == [RefPic { slot: first.slot, poc: 0, long_term: false }, stand_in]
+    assert refs.lists[1][1] == stand_in
+    assert out.is_empty() && d.lacks_reference
+
+    let empty = Dpb.new()
+    let _ = empty.begin(small_sps(), h, mut out)
+    let greys = empty.slice_refs(h)?
+    let made: Vec<(u16, i32)> = []
+    for a in out { if a is .Grey { slot, poc } { made.push((slot, poc)) } }
+    assert made == [(r.slot, r.poc) for r in greys.lists[0]]
+    assert empty.lacks_reference
+}
+
+test "a picture of another size that still waits to be shown never stands in" {
+    let d = Dpb.new()
+    let out: Vec<Action> = []
+    let small = Sps { max_reorder: 3, ..small_sps() }
+    let large = Sps { width: 128, ctbs_wide: 8, ..small.clone() }
+    let _ = d.begin(small, picture_header(19, 1, []), mut out)
+    d.finish(mut out)
+    let changed = d.begin(large, picture_header(1, 5, []), mut out)
+    assert d.stand_in is .None
+    d.finish(mut out)
+    // The first picture is nearer to both this one and the reference it lacks.
+    let h = picture_header(1, 2, [-1])
+    h.num_ref = [1, 0]
+    let _ = d.begin(large, h, mut out)
+    let refs = d.slice_refs(h)?
+    assert out.is_empty() && refs.lists[0][0].slot == changed.slot
+    let near = d.stand_in ?? RefPic { slot: 99, poc: 0, long_term: false }
+    assert near.slot == changed.slot
+}
+
+test "the picture itself is the last reference, and always in list 0" {
+    let d = Dpb.new()
+    let out: Vec<Action> = []
+    let _ = d.begin(small_sps(), picture_header(19, 0, []), mut out)
+    d.finish(mut out)
+    let h = picture_header(1, 3, [-3])
+    h.current_ref = true
+    let target = d.begin(small_sps(), h, mut out)
+    let own = RefPic { slot: target.slot, poc: 3, long_term: true, current: true }
+    let refs = d.slice_refs(h)?
+    assert refs.lists[0].len() == 2 && refs.lists[0][0].poc == 0 && refs.lists[0][1] == own
+    h.num_ref = [1, 1]
+    let short = d.slice_refs(h)?
+    assert short.lists[0][0] == own && short.lists[1][0].poc == 0
+}

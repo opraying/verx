@@ -1,0 +1,64 @@
+namespace database_backup
+
+fn add_there(n: i64) -> bool needs { database.Database } { provide { database.Sql } { (sql"insert into notes (id, text) values (${n}, 'a note')".exec() ?? 0) == 1 } }
+fn number(s: str) -> i64 needs { database.Database } { provide { database.Sql } { sql.scalar<i64>(s, []) ?? -1 } }
+fn is_whole() -> bool needs { database.Database } { provide { database.Sql } { (sql.scalar<str>("pragma integrity_check", []) ?? "") == "ok" } }
+
+/// Copies four times while 1, 2, 3 … are written, each in a transaction of its own, by one who only stops after the last copy. How many were committed before each copy was begun.
+fn copies(dir: str) -> (bool, Vec<i64>) needs { database.Database, std.sys.Fs, std.tasks.Tasks } fails { Failed } {
+    let done = std.sync.Atomic.new<i64>(0)
+    let over = std.sync.Atomic.new<bool>(false)
+    scope {
+        let writing = fork {
+            let n: i64 = 1
+            loop {
+                if over.load(.Acquire) { break true }
+                if !add_there(n) { over.store(true, .Release); break false }
+                done.store(n, .Release)
+                n += 1
+            }
+        }
+        let before: Vec<i64> = [0]
+        let made = try {
+            for i in 1..=4 {
+                while !over.load(.Acquire) && done.load(.Acquire) == before[i - 1] { std.tasks.sleep(std.time.millis(1)) ?? () }
+                before.push(done.load(.Acquire))
+                save("$dir/$i.db")?
+            }
+        }
+        over.store(true, .Release)
+        let well = writing.join_ok()
+        made?
+        (well, before)
+    }
+}
+
+test "a copy that is taken while somebody writes is whole, and has all that was committed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.tasks.PoolTasks, database_sqlite.Engine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let (well, before) = provide { database_sqlite.File(dir.join("notes.db")?, database_sqlite.Options {}) } {
+            let _ = provide { database.Sql } { sql.exec_script("create table notes (id integer primary key, text text not null)")? }
+            copies(dir.path())?
+        }
+        assert well
+        for i in 1..=4 {
+            provide { database_sqlite.File(dir.join("$i.db")?, database_sqlite.Options { make: false }) } {
+                let there = number("select count(*) from notes")
+                assert is_whole() && there >= before[i] && there == number("select coalesce(max(id), 0) from notes")
+                assert add_there(there + 1)
+            }
+        }
+    }
+}
+
+test "a copy that fails leaves the one before as it was" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let to = dir.join("copy.db")?
+        std.sys.Fs.write_atomic(to, "the one before")?
+        provide { database.Absent } { assert (try save(to)) is .Err(.Database { .. }) }
+        assert std.sys.Fs.read_text(to)? == "the one before" && std.sys.Fs.list(dir.path())?.len() == 1
+    }
+}

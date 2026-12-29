@@ -1,0 +1,110 @@
+/// An app that takes newer versions of itself, on Windows: who it is, whether it may be replaced where it lies, and how it is started.
+///
+/// `verx` writes `updates.LABEL` beside the program, from `app.updates` in verx.jsonc: the app itself has to know none of it.
+///
+/// ```blood
+/// provide { std.sys.Host, std.os.Libc, app_updates_win.Calls } { provide { app_updates_win.System } { app() } }
+/// ```
+namespace app_updates_win
+
+/// What it calls. All of it may be called on any thread.
+pub bundle Calls = {
+    win32.Runtime, win32.Win32Calls, kernel.FileSystemCalls, kernel.RegistryCalls, kernel.SystemInformationCalls, trust.CryptographyCalls, trust.WinTrustCalls, Memory,
+}
+
+pub layer System: app_updates.System needs { Calls, std.os.Libc, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    fn home() -> app_updates.Home fails { updates.Refused } {
+        // As it is written on the disk, and not as somebody typed it: later starts compare it.
+        let program = std.os.physical_path(own_program()) catch { _ => fail updates.Refused.Stuck(.NoApp) }
+        app_updates.home_in_folder(slashed(program), system())?
+    }
+    fn stuck(path: str) -> Option<updates.Stuck> { stuck_at(path) }
+    fn about(path: str) -> app_updates.About fails { updates.Refused } { app_updates.about_folder(path)? }
+    fn trusted(new: str, old: str) fails { updates.Refused } { trusts(app_updates.program_in(new)?, app_updates.program_in(old)?)? }
+    fn open(path: str) { if (try app_updates.program_in(path)) is .Ok(program) { let _ = app_updates.leave_behind(program, [], path) } }
+    fn open_and_wait(path: str, folder: str) { if (try app_updates.program_in(path)) is .Ok(program) { app_updates.wait_for_app(program, path, folder) } }
+    // It works in its own folder: in that of the app it would hold what it is to move.
+    fn start(program: str, words: Vec<str>) -> bool { app_updates.leave_behind(program, words, std.path.parent(program) ?? "") }
+    fn pid() -> u32 { std.sys.Process.pid() }
+    fn lives(pid: u32) -> bool { app_updates.is_alive(pid) }
+    fn holds() -> bool { true }
+    fn hide(folder: str) { let _ = try kernel.set_file_attributes(folder, std.Flags.of(kernel.FileFlagsAndAttributes.FileAttributeHidden)) }
+    fn remind(words: Vec<str>) { remind_of(words) }
+    fn forget() { let _ = try kernel.reg_delete_key_value(kernel.HKEY_CURRENT_USER, .Some(ONCE), .Some(reminder())) }
+}
+
+fn own_program() -> str needs { std.sys.Process } { std.sys.Process.self_path() ?? "" }
+
+/// Windows takes `/` as well, and all of `app_updates` writes it.
+fn slashed(path: str) -> str {
+    let plain = path.replace("\\", "/")
+    // The long way to write a path, which allows no slashes.
+    if plain.starts_with("//?/UNC/") { return "//${plain[8..plain.len()]}" }
+    if plain.starts_with("//?/") { plain[4..plain.len()].clone() } else { plain }
+}
+
+/// Windows tells its true version to a program with a manifest, which `verx` gives it.
+fn system() -> str needs { Calls } {
+    let v = kernel.Osversioninfo { os_version_info_size: std.mem.size_of<kernel.Osversioninfo>().to_u32(), ..kernel.Osversioninfo.ZERO }
+    let _ = try kernel.get_version_ex(mut v)
+    "${v.major_version}.${v.minor_version}.${v.build_number}"
+}
+
+/// As `GetDriveTypeW` counts them.
+const REMOTE: u32 = 4
+const DISC: u32 = 5
+/// `FILE_ADD_FILE` and `FILE_ADD_SUBDIRECTORY`, and `DELETE`.
+const ADD: u32 = 6
+const MOVE: u32 = 0x10000
+
+fn stuck_at(path: str) -> Option<updates.Stuck> needs { Calls, std.os.Libc } {
+    if path.starts_with("//") || path.len() < 3 { return .Some(.Shared) }
+    let drive = kernel.get_drive_type(.Some("${path[0..2]}\\"))
+    if drive == REMOTE { return .Some(.Shared) }
+    if drive == DISC { return .Some(.ReadOnly) }
+    // The Explorer runs a program in a zip from there, without the files beside it or with them.
+    let temp: Vec<u16> = [0 for _ in 0..512]
+    let _ = kernel.get_temp_path(mut temp)
+    let passing = slashed(std.os.physical_path(win32.text_in(temp)) ?? "")
+    if !passing.is_empty() && is_in(path, passing) { return .Some(.Packed) }
+    if refuses(std.path.parent(path) ?? "/", ADD) is .Some(s) { return .Some(s) }
+    refuses(path, MOVE)
+}
+
+/// `folder` may end with a slash, as Windows ends that of temporary files.
+fn is_in(path: str, folder: str) -> bool {
+    let all = folder.lower()
+    path.lower().starts_with(if all.ends_with("/") { all } else { "$all/" })
+}
+
+/// Asks Windows itself, as the rights of a folder come from many places. That somebody holds it right now says nothing about rights.
+fn refuses(folder: str, access: u32) -> Option<updates.Stuck> needs { Calls } {
+    let all = std.Flags.of(kernel.FileShareMode.Read).with(.Write).with(.Delete)
+    try {
+        let h = kernel.FileSystemCalls.create_file_w(win32.wide(folder), access, all.bits().to_u32(), .None, kernel.FileCreationDisposition.OpenExisting.to_raw(), std.Flags.of(kernel.FileFlagsAndAttributes.FileFlagBackupSemantics).bits().to_u32(), win32.Handle.NONE)
+        if !h.is_some() { fail win32.Error.last() }
+        win32.close_handle(h)?
+        .None
+    } catch {
+        win32.Error { code } => {
+            let e = win32.Error { code }
+            if e.is(win32.ERROR_ACCESS_DENIED) { .Some(.NotYours) } else if e.is(win32.ERROR_WRITE_PROTECT) { .Some(.ReadOnly) } else { .None }
+        }
+    }
+}
+
+/// What Windows starts once when this user logs in, and takes off the list first.
+const ONCE: str = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
+fn reminder() -> str needs { std.sys.Process } { "Finish the update by ${own_program()}" }
+
+fn remind_of(words: Vec<str>) needs { Calls, std.sys.Process } {
+    let line = "\"${own_program()}\""
+    for w in words { line.push(" \"$w\"") }
+    let bytes: Vec<u8> = []
+    for u in win32.wide(line) { bytes.push((u & 0xFF).to_u8()); bytes.push((u >> 8u16).to_u8()) }
+    let _ = try {
+        kernel.reg_set_key_value(kernel.HKEY_CURRENT_USER, .Some(ONCE), .Some(reminder()), kernel.RegValueType.Sz.to_raw(), .Some(bytes))?
+        // It is for when the power goes, and otherwise Windows writes it down some seconds later.
+        kernel.reg_flush_key(kernel.HKEY_CURRENT_USER)?
+    }
+}

@@ -1,0 +1,308 @@
+/// Reads and writes values with a schema that is only known when the program runs.
+namespace fx.schema
+
+pub fn Doc.decode(d: Doc, v: std.json.Value, options: Options = Options {}) -> std.json.Value fails { SchemaError } { d.run(v, options, true)? }
+pub fn Doc.encode(d: Doc, v: std.json.Value, options: Options = Options {}) -> std.json.Value fails { SchemaError } { d.run(v, options, false)? }
+
+priv fn Doc.run(d: Doc, v: std.json.Value, options: Options, inward: bool) -> std.json.Value fails { SchemaError } {
+    let cx = Cx.new(options)
+    let got = try { walk(d, d.root, v, inward, mut cx)? } catch { Stop {} => fail SchemaError { issues: cx.issues } }
+    if cx.issues.len() == 0 { got } else { fail SchemaError { issues: cx.issues } }
+}
+
+/// One walk for both directions: inward the link comes first, outward last.
+pub fn walk(d: Doc, at: u64, v: std.json.Value, inward: bool, mut cx: Cx) -> std.json.Value fails { Stop } {
+    let mark = cx.mark()
+    let got = try { linked(d, at, v, inward, mut cx)? } catch {
+        Stop {} => {
+            if cx.options.report_input && d.has_secret(at) { cx.hide(mark, 0) }
+            let m = d.nodes[at].note.message
+            if m != "" { for i in mark..cx.issues.len() { if cx.issues[i].path.len() == 0 && cx.issues[i].message is .None { cx.issues[i].message = .Some(m.clone()) } } }
+            fail Stop {}
+        }
+    }
+    got
+}
+
+priv fn linked(d: Doc, at: u64, v: std.json.Value, inward: bool, mut cx: Cx) -> std.json.Value fails { Stop } {
+    let .Some(l) = d.nodes[at].link else { return checked(d, at, v, inward, mut cx)? }
+    if inward {
+        let raw = walk(d, l.from, v, true, mut cx)?
+        let x = steps_in(l.steps, move raw, mut cx)?
+        checked(d, at, x, true, mut cx)?
+    } else {
+        let x = checked(d, at, v, false, mut cx)?
+        let raw = steps_out(l.steps, move x, mut cx)?
+        walk(d, l.from, raw, false, mut cx)?
+    }
+}
+
+/// The value and its rules. Rules speak about the decoded value, so outward they come first.
+priv fn checked(d: Doc, at: u64, v: std.json.Value, inward: bool, mut cx: Cx) -> std.json.Value fails { Stop } {
+    let mark = cx.mark()
+    if !inward { d.obey(at, v, false, mut cx); if !cx.clean(mark) { fail Stop {} } }
+    let got = try { shape(d, at, v, inward, mut cx)? } catch {
+        Stop {} => { if inward && (v.is_array() || v.is_object()) { d.obey(at, v, true, mut cx) }; fail Stop {} }
+    }
+    if inward { d.obey(at, got, false, mut cx) }
+    if cx.clean(mark) { got } else { fail Stop {} }
+}
+
+priv fn Doc.obey(d: Doc, at: u64, v: std.json.Value, only_shape: bool, mut cx: Cx) {
+    // null is what an optional value may be, and no rule is about that
+    if d.nodes[at].checks.len() == 0 || v.is_null() || cx.over() { return }
+    for c in d.nodes[at].checks {
+        if only_shape && !c.structural { continue }
+        if c.held is .Names { at: names } {
+            let options = cx.options.clone()
+            options.report_input = options.report_input && !d.has_secret(at)
+            let wrong = d.name_issues(names, v, options)
+            if wrong.len() == 0 { continue }
+            if c.message is .None {
+                for i in wrong { cx.add(i.clone()) }
+                if c.abort || cx.over() { return }
+                continue
+            }
+        } else if passes(c, v) { continue }
+        let input: Option<std.json.Value> = if cx.options.report_input { .Some(v.clone()) } else { .None }
+        cx.add(Issue { problem: .Filter { id: c.id.clone(), expected: c.expected.clone() }, message: c.message.clone(), input })
+        if c.abort || cx.over() { return }
+    }
+}
+
+/// What a node is called in "Expected ..".
+pub fn Doc.expected(d: Doc, at: u64) -> str {
+    let n = d.nodes[at]
+    if n.note.expected != "" { return n.note.expected.clone() }
+    if n.note.identifier != "" { return n.note.identifier.clone() }
+    match n.kind {
+        .Pending => "a finished schema"
+        .Any => "a value"
+        .Never => "never"
+        .Null => "null"
+        .Bool => "boolean"
+        .Number => "number"
+        .Text => "string"
+        .Literal { value } => value.encode()
+        .Array { .. } => "array"
+        .Object { .. } => "object"
+        .Union { members, .. } => { let s = ""; for m in members { if s != "" { s.push(" | ") }; s.push(d.expected(m)) }; s }
+        .Ref { to } => d.expected(to)
+    }
+}
+
+priv fn shape(d: Doc, at: u64, v: std.json.Value, inward: bool, mut cx: Cx) -> std.json.Value fails { Stop } {
+    let fits = match d.nodes[at].kind {
+        .Pending => false
+        .Any => true
+        .Never => false
+        .Null => v.is_null()
+        .Bool => v.is_bool()
+        .Number => v.is_number()
+        .Text => v.is_str()
+        .Literal { value } => same_json(v, value)
+        .Array { .. } => v.is_array()
+        .Object { .. } => v.is_object()
+        .Union { .. } => true
+        .Ref { .. } => true
+    }
+    if !fits { fail cx.wrong_type(d.expected(at), v) }
+    match d.nodes[at].kind {
+        .Array { items, optional, rest, after } => array(d, items, optional, rest, after, v, inward, mut cx)?
+        .Object { fields, rest, keyed } => object(d, fields, rest, keyed, v, inward, mut cx)?
+        .Union { members, one } => choose(d, at, members, one, v, inward, mut cx)?
+        .Ref { to } => walk(d, to, v, inward, mut cx)?
+        _ => v.clone()
+    }
+}
+
+/// The node of the element `i` of a list with `len`: what stands after the rest is counted from the end.
+priv fn element_at(items: Vec<u64>, rest: Option<u64>, after: Vec<u64>, i: u64, len: u64) -> Option<u64> {
+    if i < items.len() { return .Some(items[i]) }
+    let least = items.len() + after.len()
+    let tail = (if len > least { len } else { least }) - after.len()
+    if i >= tail && i - tail < after.len() { .Some(after[i - tail]) } else { rest }
+}
+priv fn array(d: Doc, items: Vec<u64>, optional: u64, rest: Option<u64>, after: Vec<u64>, v: std.json.Value, inward: bool, mut cx: Cx) -> std.json.Value fails { Stop } {
+    let mark = cx.mark()
+    let out = std.buf.new<std.json.Value>()
+    let least = items.len() + after.len()
+    for i in 0..(if v.len() > least { v.len() } else { least }) {
+        if cx.over() { fail Stop {} }
+        let here = cx.mark()
+        match v.at_view(i) {
+            .None => if i + optional < items.len() || i >= items.len() { cx.add(Issue { problem: .MissingKey }) }
+            .Some(x) => {
+                match element_at(items, rest, after, i, v.len()) {
+                    .Some(n) => try { out.push(walk(d, n, x, inward, mut cx)?) } catch { Stop {} => cx.noted() }
+                    .None => cx.add(Issue { problem: .UnexpectedKey })
+                }
+            }
+        }
+        cx.under_index(here, i)
+    }
+    if cx.clean(mark) { .List { items: out } } else { fail Stop {} }
+}
+
+priv fn object(d: Doc, fields: Vec<Field>, rest: Option<u64>, keyed: Vec<Keyed>, v: std.json.Value, inward: bool, mut cx: Cx) -> std.json.Value fails { Stop } {
+    let mark = cx.mark()
+    let out = Obj.new()
+    for f in fields {
+        if cx.over() { fail Stop {} }
+        let here = cx.mark()
+        match v.get_view(f.name) {
+            .Some(x) if !(inward && f.null_is_missing && x.is_null()) => try { out.put(f.name, walk(d, f.node, x, inward, mut cx)?) } catch { Stop {} => cx.noted() }
+            _ => match f.fallback {
+                .Some(x) => if inward { try { out.put(f.name, walk(d, f.node, x, true, mut cx)?) } catch { Stop {} => cx.noted() } }
+                .None => if !f.optional { cx.add(Issue { problem: .MissingKey, message: if f.missing == "" { .None } else { .Some(f.missing.clone()) } }) }
+            }
+        }
+        cx.under(here, f.name)
+    }
+    let places: Map<str, u64> = Map.new()
+    let known: Vec<bool> = []
+    if keyed.len() > 0 {
+        let .Object { keys, .. } = v else { fail Stop {} }
+        known = [false for _ in 0..keys.len()]
+        for p in keyed {
+            for i in 0..keys.len() {
+                if cx.over() { fail Stop {} }
+                let .Some(given) = d.key_in(p.key, keys[i], inward) else { continue }
+                known[i] = true
+                let here = cx.mark()
+                let .Some(x) = v.get_view(keys[i]) else { continue }
+                try {
+                    let name = key_text(walk(d, p.key, given, inward, mut cx)?, mut cx)?
+                    let y = walk(d, p.value, x, inward, mut cx)?
+                    // what a field reads is not read again
+                    if !names_field(fields, keys[i]) && !names_field(fields, name) { out.set_at(mut places, name, y) }
+                } catch { Stop {} => cx.noted() }
+                cx.under(here, keys[i])
+            }
+        }
+    }
+    if rest is .Some(_) || !(cx.options.excess is .Ignore) {
+        let .Object { keys, .. } = v else { fail Stop {} }
+        for i in 0..keys.len() {
+            if cx.over() { fail Stop {} }
+            if names_field(fields, keys[i]) || known.len() > 0 && known[i] { continue }
+            let here = cx.mark()
+            let .Some(x) = v.get_view(keys[i]) else { continue }
+            match rest {
+                .Some(n) => try { out.set_at(mut places, keys[i], walk(d, n, x, inward, mut cx)?) } catch { Stop {} => cx.noted() }
+                .None => if cx.options.excess is .Error { cx.add(Issue { problem: .UnexpectedKey }) } else { out.set_at(mut places, keys[i], x.to_owned()) }
+            }
+            cx.under(here, keys[i])
+        }
+    }
+    if cx.clean(mark) { out.finish() } else { fail Stop {} }
+}
+
+priv fn names_field(fields: Vec<Field>, key: str) -> bool { for f in fields { if f.name == key { return true } }; false }
+
+/// Members of which a literal key says something else are not tried. Of the others, those the value is
+/// of the right kind for tell what is wrong with it.
+priv fn choose(d: Doc, at: u64, members: Vec<u64>, one: bool, v: std.json.Value, inward: bool, mut cx: Cx) -> std.json.Value fails { Stop } {
+    let got: Option<std.json.Value> = .None
+    let said: Vec<Issue> = []
+    for m in members {
+        if d.told_apart(if inward { d.written_at(m) } else { m }, v) == .Some(false) { continue }
+        let mine = Cx.new(cx.options)
+        let x: Option<std.json.Value> = try { .Some(walk(d, m, v, inward, mut mine)?) } catch { Stop {} => .None }
+        if x is .Some(y) {
+            if !one { return y.clone() }
+            if got is .Some(_) { cx.add(Issue { problem: .OneOf }); fail Stop {} }
+            got = .Some(y.clone())
+        } else if !mine.another_kind() { for i in mine.issues { said.push(i.clone()) } }
+    }
+    if got is .Some(y) { return y.clone() }
+    if said.len() == 0 { fail cx.wrong_type(d.expected(at), v) }
+    for i in said { cx.issues.push(i.clone()) }
+    fail Stop {}
+}
+/// All that is wrong is the kind of the value as a whole, or a step refused it without a word.
+pub fn Cx.another_kind(cx: Cx) -> bool {
+    for i in cx.issues {
+        let kind = match i.problem { .InvalidType { .. } => true, .InvalidValue { expected } => expected == "", _ => false }
+        if i.path.len() > 0 || !kind { return false }
+    }
+    true
+}
+/// The node that describes what stands in the data.
+priv fn Doc.written_at(d: Doc, at: u64) -> u64 { if d.nodes[at].link is .Some(l) { d.written_at(l.from) } else { at } }
+
+/// Whether the literals of this member are those of `v`; `.None` if it has none to go by.
+pub fn Doc.told_apart(d: Doc, at: u64, v: std.json.Value) -> Option<bool> {
+    match d.nodes[at].kind {
+        .Ref { to } => d.told_apart(to, v)
+        .Object { fields, .. } => {
+            let found = false
+            for f in fields {
+                if d.nodes[f.node].link is .Some(_) { continue }
+                let .Literal { value } = d.nodes[f.node].kind else { continue }
+                match v.get_view(f.name) {
+                    .Some(x) => { if !same_json(x, value) { return .Some(false) }; found = true }
+                    .None => if !f.optional && f.fallback is .None { return .Some(false) }
+                }
+            }
+            if found { .Some(true) } else { .None }
+        }
+        .Array { items, optional, .. } => {
+            let found = false
+            for i in 0..items.len() {
+                if d.nodes[items[i]].link is .Some(_) { continue }
+                let .Literal { value } = d.nodes[items[i]].kind else { continue }
+                match v.at_view(i) {
+                    .Some(x) => { if !same_json(x, value) { return .Some(false) }; found = true }
+                    .None => if i + optional < items.len() { return .Some(false) }
+                }
+            }
+            if found { .Some(true) } else { .None }
+        }
+        _ => .None
+    }
+}
+
+/// Whether a secret stands at this node or below it.
+pub fn Doc.has_secret(d: Doc, at: u64) -> bool {
+    let seen: Vec<u64> = []
+    d.secret_from(at, mut seen)
+}
+priv fn Doc.secret_from(d: Doc, at: u64, mut seen: Vec<u64>) -> bool {
+    for s in seen { if s == at { return false } }
+    seen.push(at)
+    if d.nodes[at].note.secret { return true }
+    if d.nodes[at].link is .Some(l) { if d.secret_from(l.from, mut seen) { return true } }
+    for n in d.parts(at) { if d.secret_from(n, mut seen) { return true } }
+    false
+}
+
+/// Whether `key` of `v` is one the schema has a place for.
+pub fn Doc.knows(d: Doc, at: u64, v: std.json.Value, key: str) -> bool {
+    match d.nodes[at].kind {
+        .Object { fields, rest, keyed } => { for f in fields { if f.name == key { return true } }; rest is .Some(_) || keyed.any({ p => d.key_in(p.key, key, true) is .Some(_) }) }
+        .Union { members, .. } => { for m in members { if d.told_apart(m, v) == .Some(true) { return d.knows(m, v, key) } }; true }
+        .Ref { to } => d.knows(to, v, key)
+        _ => true
+    }
+}
+
+/// Builds an object without copying what goes in.
+pub struct Obj { keys: buf<str>, values: buf<std.json.Value> }
+pub fn Obj.new() -> Obj { Obj { keys: std.buf.new<str>(), values: std.buf.new<std.json.Value>() } }
+pub fn Obj.put(mut o: Obj, key: str, move v: std.json.Value) { o.keys.push(key.clone()); o.values.push(move v) }
+pub fn Obj.len(o: Obj) -> u64 { o.keys.len() }
+/// Whether `key` is one of the first `n`.
+pub fn Obj.has_before(o: Obj, key: str, n: u64) -> bool { for i in 0..n { if o.keys[i] == key { return true } }; false }
+/// In place of what stood under the same key.
+pub fn Obj.set(mut o: Obj, key: str, move v: std.json.Value) {
+    for i in 0..o.keys.len() { if o.keys[i] == key { o.values[i] = move v; return } }
+    o.put(key, move v)
+}
+/// The same for many keys, if it is among `places`, which are those of the keys set so far.
+pub fn Obj.set_at(mut o: Obj, mut places: Map<str, u64>, key: str, move v: std.json.Value) {
+    if places.get_view(key) is .Some(i) { o.values[i.to_owned()] = v; return }
+    places.insert(key.clone(), o.keys.len())
+    o.put(key, move v)
+}
+pub fn Obj.finish(move o: Obj) -> std.json.Value { .Object { keys: o.keys, values: o.values } }

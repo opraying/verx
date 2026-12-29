@@ -1,0 +1,291 @@
+/// A schema as JSON and back: everything but the functions, which are found again by their ids.
+///
+/// A rule about the keys of an object has "names", the node they must fit; an object whose keys have a schema has "keyed",
+/// pairs of nodes.
+///
+///     {"version": 1, "root": 0, "names": {"app.User": 0}, "nodes": [{"kind": "Object", "fields": [{"name": "id", "node": 1}]}, ..]}
+namespace fx.schema
+
+/// `missing` names the rules and steps no function was known for. Such a rule holds for every value,
+/// such a step refuses every value.
+pub struct Loaded { pub doc: Doc, pub missing: Vec<str> }
+
+/// Examples and defaults of a secret are left out. A default a secret key is read with cannot be, so it is refused.
+pub fn Doc.to_json(d: Doc) -> std.json.Value fails { DocError } { d.stored_as("root", std.json.Value.from_u64(d.root))? }
+priv fn Doc.stored_as(d: Doc, key: str, root: std.json.Value) -> std.json.Value fails { DocError } {
+    let hidden = d.inside_secrets()
+    let nodes: Vec<std.json.Value> = []
+    for i in 0..d.nodes.len() { nodes.push(d.node_json(i, hidden.contains(i))?) }
+    let names = Sheet.new()
+    let keys = d.names.keys_view()
+    let places = d.names.values_view()
+    for i in 0..keys.len { names.put(keys[i], std.json.Value.from_u64(places[i])) }
+    let out = Sheet.with("version", std.json.Value.from_u64(1))
+    out.put(key, root.clone())
+    out.put("names", names.value())
+    out.put("nodes", js_list(nodes))
+    out.value()
+}
+
+/// The parts of secrets, up to where a named type begins.
+priv fn Doc.inside_secrets(d: Doc) -> Vec<u64> {
+    let found: Vec<u64> = []
+    let next: Vec<u64> = []
+    for i in 0..d.nodes.len() { if d.nodes[i].note.secret { next.push(i) } }
+    while next.try_pop() is .Some(at) {
+        if found.contains(at) { continue }
+        found.push(at)
+        // a converted value has parts on both sides
+        let all = d.below(at)
+        if d.nodes[at].link is .Some(_) { for p in d.parts(at) { all.push(p) } }
+        for b in all { if d.nodes[b].note.identifier == "" { next.push(b) } }
+    }
+    found
+}
+
+priv fn stored_place(at: str, i: u64) -> Vec<Key> { [Key.Name { value: at.clone() }, Key.Index { value: i }] }
+priv fn put_text(mut s: Sheet, key: str, text: str) { if text != "" { s.put(key, js_text(text)) } }
+priv fn put_true(mut s: Sheet, key: str, on: bool) { if on { s.put(key, .Bool { value: true }) } }
+priv fn js_places(all: Vec<u64>) -> std.json.Value { js_list([std.json.Value.from_u64(i) for i in all]) }
+
+priv fn put_note(mut out: Sheet, n: Note, secret: bool) {
+    let note = Sheet.new()
+    put_text(mut note, "identifier", n.identifier)
+    put_text(mut note, "title", n.title)
+    put_text(mut note, "description", n.description)
+    put_text(mut note, "format", n.format)
+    put_text(mut note, "expected", n.expected)
+    put_text(mut note, "message", n.message)
+    put_true(mut note, "secret", n.secret)
+    if n.extra.len() > 0 { let more = Sheet.new(); for (k, v) in n.extra { more.put(k, v.clone()) }; note.put("extra", more.value()) }
+    if !secret {
+        if n.examples.len() > 0 { note.put("examples", js_list(n.examples)) }
+        if n.default is .Some(v) { note.put("default", v.clone()) }
+    }
+    if note.len() > 0 { out.put("note", note.value()) }
+}
+priv fn Doc.node_json(d: Doc, at: u64, hidden: bool) -> std.json.Value fails { DocError } {
+    let out = Sheet.with("kind", js_text(kind_name(d.nodes[at].kind)))
+    match d.nodes[at].kind {
+        .Pending => fail DocError { message: "The schema is not finished", path: stored_place("nodes", at) }
+        .Literal { value } => out.put("value", value.clone())
+        .Array { items, optional, rest, after } => {
+            out.put("items", js_places(items))
+            if after.len() > 0 { out.put("after", js_places(after)) }
+            if optional > 0 { out.put("optional", std.json.Value.from_u64(optional)) }
+            if rest is .Some(r) { out.put("rest", std.json.Value.from_u64(r)) }
+        }
+        .Object { fields, rest, keyed } => {
+            let all: Vec<std.json.Value> = []
+            for f in fields {
+                let one = Sheet.with("name", js_text(f.name))
+                one.put("node", std.json.Value.from_u64(f.node))
+                put_true(mut one, "optional", f.optional)
+                put_true(mut one, "nullIsMissing", f.null_is_missing)
+                put_text(mut one, "description", f.description)
+                put_text(mut one, "missing", f.missing)
+                if f.fallback is .Some(v) {
+                    if hidden || d.has_secret(f.node) { fail DocError { message: "The default of the secret key ${std.json.encode(f.name)} cannot be stored", path: stored_place("nodes", at) } }
+                    one.put("fallback", v.clone())
+                }
+                all.push(one.value())
+            }
+            out.put("fields", js_list(all))
+            if keyed.len() > 0 { out.put("keyed", js_list([js_places([p.key, p.value]) for p in keyed])) }
+            if rest is .Some(r) { out.put("rest", std.json.Value.from_u64(r)) }
+        }
+        .Union { members, one } => { out.put("members", js_places(members)); put_true(mut out, "one", one) }
+        .Ref { to } => out.put("to", std.json.Value.from_u64(to))
+        _ => ()
+    }
+    let secret = hidden || d.has_secret(at)
+    put_note(mut out, d.nodes[at].note, secret)
+    if d.nodes[at].checks.len() > 0 {
+        let all: Vec<std.json.Value> = []
+        for c in d.nodes[at].checks {
+            let one = Sheet.with("id", js_text(c.id))
+            if !c.args.is_null() { one.put("args", c.args.clone()) }
+            if c.held is .Names { at: names } { one.put("names", std.json.Value.from_u64(names)) }
+            put_text(mut one, "expected", c.expected)
+            put_true(mut one, "opaque", c.opaque)
+            put_true(mut one, "structural", c.structural)
+            put_true(mut one, "abort", c.abort)
+            if c.message is .Some(m) { one.put("message", js_text(m)) }
+            put_note(mut one, c.note, secret)
+            all.push(one.value())
+        }
+        out.put("checks", js_list(all))
+    }
+    if d.nodes[at].link is .Some(l) {
+        let steps: Vec<std.json.Value> = []
+        for s in l.steps {
+            let one = Sheet.with("id", js_text(s.id))
+            if !s.args.is_null() { one.put("args", s.args.clone()) }
+            steps.push(one.value())
+        }
+        let link = Sheet.with("from", std.json.Value.from_u64(l.from))
+        link.put("steps", js_list(steps))
+        out.put("link", link.value())
+    }
+    out.value()
+}
+
+priv fn stored_docs(d: Doc, roots: Vec<u64>) -> std.json.Value fails { DocError } { d.stored_as("roots", js_places(roots))? }
+priv fn docs_stored(v: std.json.Value, known: Known) -> Docs fails { DocError } {
+    let got = stored(v, known)?
+    let s = Sheet.of(v)
+    if s.list("roots").len() == 0 { fail js_fault("Expected at least one place of a node", [Key.Name { value: "roots" }]) }
+    let roots = Reader { count: got.doc.nodes.len(), path: [] }.places(s, "roots")?
+    let _ = got.settle(roots, true)?
+    Docs { doc: got.doc, roots }
+}
+
+/// Every rule and step must be known.
+pub fn Doc.from_json(v: std.json.Value, known: Known) -> Doc fails { DocError } { Doc.stored_with(v, known, true)?.doc }
+/// The same, but what is not known is listed instead of refused.
+pub fn Doc.load(v: std.json.Value, known: Known) -> Loaded fails { DocError } { Doc.stored_with(v, known, false)? }
+priv fn Doc.stored_with(v: std.json.Value, known: Known, strict: bool) -> Loaded fails { DocError } {
+    let got = stored(v, known)?
+    got.doc.root = Reader { count: got.doc.nodes.len(), path: [] }.place(Sheet.of(v), "root")?
+    let missing = got.settle([got.doc.root], strict)?
+    Loaded { doc: got.doc, missing }
+}
+
+/// A rule or step nobody knows, and where.
+priv struct Lost { node: u64, id: str, why: DocError }
+priv struct Found { doc: Doc, lost: Vec<Lost> }
+/// The ids that nobody knows. If `strict`, the first one is a failure. What isn't used from `roots` doesn't count.
+priv fn Found.settle(s: Found, roots: Vec<u64>, strict: bool) -> Vec<str> fails { DocError } {
+    let missing: Vec<str> = []
+    if s.lost.len() == 0 { return missing }
+    let seen: Map<u64, bool> = Map.new()
+    let next = roots.clone()
+    while next.try_pop() is .Some(at) {
+        if seen.contains(at) { continue }
+        seen.insert(at, true)
+        for p in s.doc.parts(at) { next.push(p) }
+        for c in s.doc.nodes[at].checks { if c.held is .Names { at: names } { next.push(names) } }
+        if s.doc.nodes[at].link is .Some(l) { next.push(l.from) }
+    }
+    for x in s.lost {
+        if !seen.contains(x.node) { continue }
+        if strict { fail DocError { message: x.why.message.clone(), path: x.why.path.clone() } }
+        if !missing.contains(x.id) { missing.push(x.id.clone()) }
+    }
+    missing
+}
+/// Everything but the root.
+priv fn stored(v: std.json.Value, known: Known) -> Found fails { DocError } {
+    let s = Sheet.of(v)
+    if s.number("version") != .Some(1.0) { fail doc_error("Not a stored schema of version 1") }
+    let d = Doc {}
+    let lost: Vec<Lost> = []
+    let nodes = s.list("nodes")
+    for i in 0..nodes.len() {
+        let here = stored_place("nodes", i)
+        let n = Sheet.of(nodes[i])
+        let r = Reader { count: nodes.len(), path: here.clone() }
+        let node = Node { kind: r.kind(n)?, note: stored_note(Sheet.of(n.get("note") ?? .Null)) }
+        let checks = n.list("checks")
+        for k in 0..checks.len() {
+            let c = Sheet.of(checks[k])
+            let id = c.text("id")
+            if id == "" { fail js_fault("Missing key", js_in(js_nth(js_in(here, "checks"), k), "id")) }
+            let args = c.get("args") ?? .Null
+            let found: Option<Check> = if c.has("names") { .Some(names_check(Reader { count: nodes.len(), path: js_nth(js_in(here, "checks"), k) }.place(c, "names")?)) } else { known.check(id, args) }
+            let made: Check = match move found {
+                .Some(x) => x
+                .None => {
+                    lost.push(Lost { node: i, id: id.clone(), why: DocError { message: "No rule ${std.json.encode(id)} is known for ${args.encode()}", path: js_nth(js_in(here, "checks"), k) } })
+                    Check { id: id.clone(), args: args.clone(), expected: "", run: holds, opaque: true }
+                }
+            }
+            made.expected = c.text("expected")
+            made.structural = js_flag(checks[k], "structural")
+            made.abort = js_flag(checks[k], "abort")
+            if js_flag(checks[k], "opaque") { made.opaque = true }
+            if c.has("message") { made.message = .Some(c.text("message")) }
+            if c.get("note") is .Some(note) { made.note = stored_note(Sheet.of(note)) }
+            node.checks.push(move made)
+        }
+        if n.get("link") is .Some(link) {
+            let steps: Vec<Step> = []
+            let all = Sheet.of(link).list("steps")
+            for k in 0..all.len() {
+                let id = Sheet.of(all[k]).text("id")
+                let args = Sheet.of(all[k]).get("args") ?? .Null
+                match move known.step(id, args) {
+                    .Some(x) => steps.push(x)
+                    .None => {
+                        lost.push(Lost { node: i, id: id.clone(), why: DocError { message: "No step ${std.json.encode(id)} is known for ${args.encode()}", path: js_nth(js_in(js_in(here, "link"), "steps"), k) } })
+                        steps.push(Step { id, args, decode: no_step, encode: no_step })
+                    }
+                }
+            }
+            node.link = .Some(NodeLink { from: r.place(Sheet.of(link), "from")?, steps })
+        }
+        d.nodes.push(move node)
+    }
+    let whole = Reader { count: nodes.len(), path: [] }
+    let names = Sheet.of(s.get("names") ?? .Null)
+    for k in names.keys { d.names.insert(k.clone(), whole.place(names, k)?) }
+    Found { doc: d, lost }
+}
+priv fn no_step(_v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> { .Err("a value of a conversion that is known here") }
+
+priv struct Reader { count: u64, path: Vec<Key> }
+priv fn Reader.wrong(r: Reader, key: str) -> DocError { js_fault("Expected the place of a node", js_in(r.path, key)) }
+priv fn Reader.index(r: Reader, v: std.json.Value, key: str) -> u64 fails { DocError } {
+    let .Some(i) = v.as_u64() else { fail r.wrong(key) }
+    if i < r.count { i } else { fail r.wrong(key) }
+}
+priv fn Reader.place(r: Reader, s: Sheet, key: str) -> u64 fails { DocError } { r.index(s.get(key) ?? .Null, key)? }
+priv fn Reader.places(r: Reader, s: Sheet, key: str) -> Vec<u64> fails { DocError } { let out: Vec<u64> = []; for v in s.list(key) { out.push(r.index(v, key)?) }; out }
+priv fn Reader.rest(r: Reader, s: Sheet) -> Option<u64> fails { DocError } { if s.has("rest") { .Some(r.place(s, "rest")?) } else { .None } }
+priv fn Reader.kind(r: Reader, s: Sheet) -> Kind fails { DocError } {
+    let name = s.text("kind")
+    let whole = s.value()
+    match name {
+        "Any" => .Any
+        "Never" => .Never
+        "Null" => .Null
+        "Boolean" => .Bool
+        "Number" => .Number
+        "String" => .Text
+        "Literal" => .Literal { value: s.get("value") ?? .Null }
+        "Array" => {
+            let items = r.places(s, "items")?
+            let optional = (s.get("optional") ?? .Null).as_u64() ?? 0
+            if optional > items.len() { fail js_fault("Expected at most as many optional items as there are items", js_in(r.path, "optional")) }
+            let after = r.places(s, "after")?
+            if after.len() > 0 && (optional > 0 || !s.has("rest")) { fail js_fault("Expected elements that must be there and a rest before", js_in(r.path, "after")) }
+            .Array { items, optional, rest: r.rest(s)?, after }
+        }
+        "Object" => {
+            let fields: Vec<Field> = []
+            for v in s.list("fields") {
+                let f = Sheet.of(v)
+                if (f.get("name") ?? .Null).as_str() is .None { fail js_fault("Missing key", js_in(js_nth(js_in(r.path, "fields"), fields.len()), "name")) }
+                fields.push(Field { name: f.text("name"), node: r.place(f, "node")?, optional: js_flag(v, "optional"), description: f.text("description"), missing: f.text("missing"), fallback: f.get("fallback"), null_is_missing: js_flag(v, "nullIsMissing") })
+            }
+            let keyed: Vec<Keyed> = []
+            for v in s.list("keyed") {
+                let pair = Reader { count: r.count, path: js_nth(js_in(r.path, "keyed"), keyed.len()) }
+                keyed.push(Keyed { key: pair.index(if v.at_view(0) is .Some(x) { x.to_owned() } else { .Null }, "0")?, value: pair.index(if v.at_view(1) is .Some(x) { x.to_owned() } else { .Null }, "1")? })
+            }
+            .Object { fields, rest: r.rest(s)?, keyed }
+        }
+        "Union" => .Union { members: r.places(s, "members")?, one: js_flag(whole, "one") }
+        "Reference" => .Ref { to: r.place(s, "to")? }
+        _ => fail js_fault("Unknown kind of node ${std.json.encode(name)}", js_in(r.path, "kind"))
+    }
+}
+priv fn stored_note(s: Sheet) -> Note {
+    let more = Sheet.of(s.get("extra") ?? .Null)
+    Note {
+        identifier: s.text("identifier"), title: s.text("title"), description: s.text("description"), format: s.text("format"),
+        expected: s.text("expected"), message: s.text("message"), secret: js_flag(s.value(), "secret"),
+        examples: s.list("examples"), default: s.get("default"),
+        extra: [(more.keys[i].clone(), more.values[i].clone()) for i in 0..more.len()],
+    }
+}

@@ -1,0 +1,308 @@
+/// Gamut mapping, multi-space mixing, and Porter-Duff compositing.
+/// Ported from `opraying/colors/ColorsBlend`.
+namespace colors
+
+// ============================================================================
+// Gamut mapping (CSS Color 4 OKLCH binary-search chroma reduction)
+// ============================================================================
+
+priv fn clip_wide(c: WideColor) -> WideColor {
+    match c.space {
+        .XyzD65 | .XyzD50 | .ExtendedSrgb => c
+        _ => WideColor.new(c.space, clamp01(c.c0), clamp01(c.c1), clamp01(c.c2), c.alpha)
+    }
+}
+
+/// Map a wide-gamut color into `target` using CSS Color 4 OKLCH chroma reduction.
+pub fn to_gamut(c: WideColor, target: ColorSpace) -> WideColor {
+    let converted = c.to_space(target)
+    if (converted.in_gamut(1.0e-5)) {
+        return clip_wide(converted)
+    }
+    let ok = c.to_oklch()
+    if (ok.l >= 100.0) {
+        return WideColor.new(target, 1.0, 1.0, 1.0, c.alpha)
+    }
+    if (ok.l <= 0.0) {
+        return WideColor.new(target, 0.0, 0.0, 0.0, c.alpha)
+    }
+    let jnd = 0.02
+    let eps = 1.0e-4
+    let ok_l = ok.l / 100.0
+    let rad = ok.h * std.f64.PI / 180.0
+    let cos_h = std.f64.cos(rad)
+    let sin_h = std.f64.sin(rad)
+
+    if (target == .Srgb || target == .LinearSrgb) {
+        let lo = 0.0
+        let hi = ok.c
+        for _ in 0..14 {
+            if (hi - lo <= eps) {
+                break
+            }
+            let mid = (lo + hi) * 0.5
+            let oa = mid * cos_h
+            let ob = mid * sin_h
+            let l_ = ok_l + 0.3963377774 * oa + 0.2158037573 * ob
+            let m_ = ok_l - 0.1055613458 * oa - 0.0638541728 * ob
+            let s_ = ok_l - 0.0894841775 * oa - 1.2914855480 * ob
+            let lc = l_ * l_ * l_
+            let mc = m_ * m_ * m_
+            let sc = s_ * s_ * s_
+            let r = 4.0767416621 * lc - 3.3077115913 * mc + 0.2309699292 * sc
+            let g = -1.2684380046 * lc + 2.6097574011 * mc - 0.3413193965 * sc
+            let b = -0.0041960863 * lc - 0.7034186147 * mc + 1.7076147010 * sc
+            if (r >= -1.0e-5 && r <= 1.00001 && g >= -1.0e-5 && g <= 1.00001 && b >= -1.0e-5 && b <= 1.00001) {
+                lo = mid
+            } else {
+                if (hi - lo < 0.05) {
+                    let clipped = WideColor.new(.LinearSrgb, clamp01(r), clamp01(g), clamp01(b), ok.a)
+                    let de = delta_e_ok_oklab(Oklab { l: ok_l, a: oa, b: ob, alpha: ok.a }, clipped.to_oklab())
+                    if (de < jnd && jnd - de < eps) {
+                        return clip_wide(clipped.to_space(target))
+                    }
+                }
+                hi = mid
+            }
+        }
+        return clip_wide(WideColor.from_oklab(Oklab { l: ok_l, a: lo * cos_h, b: lo * sin_h, alpha: ok.a }, target))
+    }
+
+    let check_space = match target {
+        .Srgb => ColorSpace.LinearSrgb
+        .DisplayP3 => ColorSpace.LinearDisplayP3
+        _ => target
+    }
+    let lo = 0.0
+    let hi = ok.c
+    for _ in 0..14 {
+        if (hi - lo <= eps) {
+            break
+        }
+        let mid = (lo + hi) * 0.5
+        let cur_ok = Oklab { l: ok_l, a: mid * cos_h, b: mid * sin_h, alpha: ok.a }
+        let cand = WideColor.from_oklab(cur_ok, check_space)
+        if (cand.in_gamut(1.0e-5)) {
+            lo = mid
+        } else {
+            if (hi - lo < 0.05) {
+                let clipped = clip_wide(cand)
+                let de = delta_e_ok_oklab(cur_ok, clipped.to_oklab())
+                if (de < jnd && jnd - de < eps) {
+                    return clip_wide(clipped.to_space(target))
+                }
+            }
+            hi = mid
+        }
+    }
+    clip_wide(WideColor.from_oklab(Oklab { l: ok_l, a: lo * cos_h, b: lo * sin_h, alpha: ok.a }, target))
+}
+
+pub fn to_srgb_gamut(c: WideColor) -> Rgba {
+    to_gamut(c, .Srgb).to_rgba_clipped()
+}
+
+// ============================================================================
+// Delta E in OKLab
+// ============================================================================
+
+pub fn delta_e_ok_oklab(a: Oklab, b: Oklab) -> f64 {
+    let dl = a.l - b.l
+    let da = a.a - b.a
+    let db = a.b - b.b
+    std.f64.sqrt(dl * dl + da * da + db * db)
+}
+
+// ============================================================================
+// Mixing
+// ============================================================================
+
+@derive(Eq, Hash, Copy)
+pub enum HueInterpolation {
+    Shorter,
+    Longer,
+    Increasing,
+    Decreasing,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum MixSpace {
+    Srgb,
+    LinearSrgb,
+    Oklab,
+    Oklch,
+    Hsl,
+    Lab,
+    Lch,
+}
+
+/// Interpolate hue angles (degrees) per CSS Color 4.
+pub fn interpolate_hue(h1_in: f64, h2_in: f64, t: f64, policy: HueInterpolation) -> f64 {
+    let h1 = wrap_deg(h1_in)
+    let h2 = wrap_deg(h2_in)
+    let diff = h2 - h1
+    match policy {
+        .Shorter => {
+            if (diff > 180.0) {
+                h1 = h1 + 360.0
+            } else if (diff < -180.0) {
+                h2 = h2 + 360.0
+            }
+        }
+        .Longer => {
+            if (diff > 0.0 && diff < 180.0) {
+                h1 = h1 + 360.0
+            } else if (diff > -180.0 && diff <= 0.0) {
+                h2 = h2 + 360.0
+            }
+        }
+        .Increasing => {
+            if (h2 < h1) { h2 = h2 + 360.0 }
+        }
+        .Decreasing => {
+            if (h1 < h2) { h1 = h1 + 360.0 }
+        }
+    }
+    wrap_deg(h1 + (h2 - h1) * t)
+}
+
+/// Premultiplied interpolation between two `Rgba` colors.
+pub fn mix(a: Rgba, b: Rgba, t: f64, space: MixSpace, hue: HueInterpolation) -> Rgba {
+    let u = clamp01(t)
+    let w1 = 1.0 - u
+    let al = clamp01(a.a * w1 + b.a * u)
+    if (al <= 1.0e-6) {
+        return Rgba.transparent()
+    }
+    let p1 = a.a * w1 / al
+    let p2 = b.a * u / al
+    match space {
+        .Srgb => Rgba.new(a.r * p1 + b.r * p2, a.g * p1 + b.g * p2, a.b * p1 + b.b * p2, al)
+        .LinearSrgb => {
+            let r = linear_to_srgb(srgb_to_linear(clamp01(a.r)) * p1 + srgb_to_linear(clamp01(b.r)) * p2)
+            let g = linear_to_srgb(srgb_to_linear(clamp01(a.g)) * p1 + srgb_to_linear(clamp01(b.g)) * p2)
+            let bl = linear_to_srgb(srgb_to_linear(clamp01(a.b)) * p1 + srgb_to_linear(clamp01(b.b)) * p2)
+            Rgba.new(r, g, bl, al)
+        }
+        .Oklab => {
+            let o1 = rgba_to_oklab(a)
+            let o2 = rgba_to_oklab(b)
+            oklab_to_rgba(Oklab {
+                l: o1.l * p1 + o2.l * p2,
+                a: o1.a * p1 + o2.a * p2,
+                b: o1.b * p1 + o2.b * p2,
+                alpha: al,
+            })
+        }
+        .Oklch => {
+            let o1 = rgba_to_oklch(a)
+            let o2 = rgba_to_oklch(b)
+            let h = if (o1.c < 2.0e-4) {
+                o2.h
+            } else if (o2.c < 2.0e-4) {
+                o1.h
+            } else {
+                interpolate_hue(o1.h, o2.h, u, hue)
+            }
+            to_srgb_gamut(WideColor.from_oklch(Oklch {
+                l: o1.l * p1 + o2.l * p2,
+                c: o1.c * p1 + o2.c * p2,
+                h,
+                a: al,
+            }, .Srgb))
+        }
+        .Hsl => {
+            let h1 = rgba_to_hsl(a)
+            let h2 = rgba_to_hsl(b)
+            let h = if (h1.s < 1.0e-4) {
+                h2.h
+            } else if (h2.s < 1.0e-4) {
+                h1.h
+            } else {
+                interpolate_hue(h1.h, h2.h, u, hue)
+            }
+            hsl_to_rgba(Hsl {
+                h,
+                s: h1.s * p1 + h2.s * p2,
+                l: h1.l * p1 + h2.l * p2,
+                a: al,
+            })
+        }
+        .Lab => {
+            let l1 = rgba_to_lab(a)
+            let l2 = rgba_to_lab(b)
+            lab_to_rgba(Lab {
+                l: l1.l * p1 + l2.l * p2,
+                a: l1.a * p1 + l2.a * p2,
+                b: l1.b * p1 + l2.b * p2,
+                alpha: al,
+            })
+        }
+        .Lch => {
+            let l1 = rgba_to_lch(a)
+            let l2 = rgba_to_lch(b)
+            let h = if (l1.c < 1.0e-3) {
+                l2.h
+            } else if (l2.c < 1.0e-3) {
+                l1.h
+            } else {
+                interpolate_hue(l1.h, l2.h, u, hue)
+            }
+            lch_to_rgba(Lch {
+                l: l1.l * p1 + l2.l * p2,
+                c: l1.c * p1 + l2.c * p2,
+                h,
+                alpha: al,
+            })
+        }
+    }
+}
+
+// ============================================================================
+// Porter-Duff compositing
+// ============================================================================
+
+@derive(Eq, Hash, Copy)
+pub enum PorterDuff {
+    Clear,
+    Copy,
+    SourceOver,
+    DestinationOver,
+    SourceIn,
+    DestinationIn,
+    SourceOut,
+    DestinationOut,
+    SourceAtop,
+    DestinationAtop,
+    Xor,
+}
+
+pub fn composite(src: Rgba, dst: Rgba, op: PorterDuff) -> Rgba {
+    let sa = clamp01(src.a)
+    let da = clamp01(dst.a)
+    let (fa, fb): (f64, f64) = match op {
+        .Clear => (0.0, 0.0)
+        .Copy => (1.0, 0.0)
+        .SourceOver => (1.0, 1.0 - sa)
+        .DestinationOver => (1.0 - da, 1.0)
+        .SourceIn => (da, 0.0)
+        .DestinationIn => (0.0, sa)
+        .SourceOut => (1.0 - da, 0.0)
+        .DestinationOut => (0.0, 1.0 - sa)
+        .SourceAtop => (da, 1.0 - sa)
+        .DestinationAtop => (1.0 - da, sa)
+        .Xor => (1.0 - da, 1.0 - sa)
+    }
+    let out_a = clamp01(sa * fa + da * fb)
+    if (out_a <= 1.0e-6) {
+        return Rgba.transparent()
+    }
+    let r = (src.r * sa * fa + dst.r * da * fb) / out_a
+    let g = (src.g * sa * fa + dst.g * da * fb) / out_a
+    let b = (src.b * sa * fa + dst.b * da * fb) / out_a
+    Rgba.new(r, g, b, out_a)
+}
+
+pub fn alpha_over(src: Rgba, dst: Rgba) -> Rgba {
+    composite(src, dst, .SourceOver)
+}

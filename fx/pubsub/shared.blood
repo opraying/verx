@@ -1,0 +1,134 @@
+namespace fx.pubsub
+
+/// What a publisher does when a subscriber has no room.
+@derive(std.Eq, std.Show, Copy) pub enum Full {
+    /// Waits for room. One slow subscriber holds up the publishers.
+    Wait
+    /// This subscriber does not get the message.
+    Drop
+    /// This subscriber loses its oldest message.
+    Slide
+}
+
+/// Publishers and subscribers on more threads. Each subscriber reads from a `std.sync.Channel` of its own.
+///
+/// A `fork` can borrow the handle. For a task that lives longer, `share` makes another one. Give each back with
+/// `release`; the last one ends the hub.
+pub struct SharedPubSub<A> {
+    priv hub: fx.lock.Lock<Hub<A>>
+    // Held while a message goes out, so that all subscribers see the messages in the same order.
+    // It is apart from the hub, so that `end` and `subscribe` need not wait for a slow subscriber.
+    priv turn: fx.lock.Lock<bool>
+    priv replay: u64
+}
+priv linear struct Hub<A> { lines: Vec<Line<A>>, last: Vec<A>, replay: u64, over: bool }
+/// The subscriber owns the channel. When it releases it, the line is closed and the next message removes it.
+priv linear struct Line<A> { to: std.sync.Sink<A>, from_: std.sync.Receiver<A>, full: Full }
+
+/// A new subscriber starts with the last `replay` messages.
+pub fn shared<A: std.Clone + std.Portable + std.Storable>(replay: u64 = 0) -> SharedPubSub<A> {
+    SharedPubSub {
+        hub: fx.lock.new<Hub<A>>(Hub { lines: Vec.new_linear<Line<A>>(), last: [], replay, over: false })
+        turn: fx.lock.new<bool>(true)
+        replay
+    }
+}
+pub fn SharedPubSub.share<A: std.Clone + std.Portable + std.Storable>(p: SharedPubSub<A>) -> SharedPubSub<A> { SharedPubSub { hub: p.hub.share(), turn: p.turn.share(), replay: p.replay } }
+pub fn SharedPubSub.release<A: std.Clone + std.Portable + std.Storable>(move p: SharedPubSub<A>) {
+    let SharedPubSub { hub, turn, replay: _ } = move p
+    let _ = turn.release()
+    match hub.release() { .Some(h) => h.drop_lines(), .None => () }
+}
+priv fn Hub.drop_lines<A: std.Portable>(move h: Hub<A>) {
+    let Hub { lines, last: _, replay: _, over: _ } = move h
+    for line in move lines { line.drop() }
+}
+priv fn Line.drop<A: std.Portable>(move line: Line<A>) {
+    let Line { to, from_, full: _ } = move line
+    std.sync.Sink.release(move to)
+    std.sync.Receiver.release(move from_)
+}
+
+/// A new subscriber, as a channel that it owns: read it with `fx.stream.receive_from` or `poll_from`,
+/// and release it to leave. It holds at most `limit` messages, or any number if that is 0; `full` says what
+/// happens then. It has room for the replayed messages in any case.
+pub fn SharedPubSub.subscribe<A: std.Clone + std.Portable + std.Storable>(p: SharedPubSub<A>, limit: u64 = 0, full: Full = .Wait) -> std.sync.Channel<A> {
+    let ch = std.sync.Channel.new<A>(if limit > 0 && limit < p.replay { p.replay } else { limit })
+    let held = p.hub.take()
+    held.value.join(ch, full)
+    p.hub.put(move held)
+    ch
+}
+priv fn Hub.join<A: std.Clone + std.Portable + std.Storable>(mut h: Hub<A>, ch: std.sync.Channel<A>, full: Full) {
+    for x in h.last { let _ = ch.try_send(x.clone()) }
+    if h.over { ch.close() } else {
+        let from_ = ch.with_receiver(|r: std.sync.Receiver<A>| -> std.sync.Receiver<A> { r.share() })
+        h.lines.push_linear(Line { to: ch.sink(), from_: move from_, full })
+    }
+}
+
+/// Tells every subscriber. False: the hub has ended.
+pub fn SharedPubSub.publish<A: std.Clone + std.Portable + std.Storable>(p: SharedPubSub<A>, move x: A) -> bool {
+    let turn = p.turn.take()
+    let slow: Vec<std.sync.Sink<A>> = Vec.new_linear()
+    let held = p.hub.take()
+    let open = held.value.tell(x, mut slow)
+    p.hub.put(move held)
+    // The hub is free again: these wait.
+    for to in move slow { let _ = to.send(x.clone()); std.sync.Sink.release(move to) }
+    p.turn.put(move turn)
+    open
+}
+/// Sends to all that have room or need none, and puts the others into `slow`.
+priv fn Hub.tell<A: std.Clone + std.Portable + std.Storable>(mut h: Hub<A>, x: A, mut slow: Vec<std.sync.Sink<A>>) -> bool {
+    if h.over { return false }
+    if h.replay > 0 {
+        h.last.push(x.clone())
+        if h.last.len() > h.replay { let _ = h.last.remove(0) catch { std.NotFound {} => return true } }
+    }
+    let i: u64 = 0
+    while i < h.lines.len() {
+        if h.lines[i].to_is_gone(x, mut slow) { match take_at<Line<A>>(mut h.lines, i) { .Some(line) => line.drop(), .None => () } } else { i = i + 1 }
+    }
+    true
+}
+/// Sends to one subscriber; true if it has left.
+priv fn Line.to_is_gone<A: std.Clone + std.Portable + std.Storable>(line: Line<A>, x: A, mut slow: Vec<std.sync.Sink<A>>) -> bool {
+    let item = x.clone()
+    loop {
+        match line.to.try_send(move item) {
+            .Ok(_) => break false
+            .Err(e) => match move e {
+                .Closed { item: _ } => break true
+                .Full { item: back } => match line.full {
+                    .Drop => break false
+                    .Wait => { slow.push_linear(line.to.share()); break false }
+                    .Slide => { item = move back; let _ = line.from_.try_recv() }
+                }
+            }
+        }
+    }
+}
+/// Swaps the last line into the place of the one that goes.
+priv fn take_at<T: ?Discard>(mut v: Vec<T>, i: u64) -> Option<T> { let n = v.len(); if i >= n { return .None }; v.swap(i, n - 1); v.try_pop() }
+
+/// Takes no more messages: every subscriber reads what it has left, and then its channel is closed. A publisher that waits goes on.
+pub fn SharedPubSub.end<A: std.Clone + std.Portable + std.Storable>(p: SharedPubSub<A>) -> bool {
+    let held = p.hub.take()
+    let first = held.value.finish()
+    p.hub.put(move held)
+    first
+}
+priv fn Hub.finish<A: std.Portable>(mut h: Hub<A>) -> bool {
+    let first = !h.over
+    h.over = true
+    while h.lines.try_pop() is .Some(line) { std.sync.Sink.close(line.to); line.drop() }
+    first
+}
+/// How many there are; one that has left counts until the next message.
+pub fn SharedPubSub.subscribers<A: std.Clone + std.Portable + std.Storable>(p: SharedPubSub<A>) -> u64 {
+    let held = p.hub.take()
+    let n = held.value.lines.len()
+    p.hub.put(move held)
+    n
+}

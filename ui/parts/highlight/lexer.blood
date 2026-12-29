@@ -1,0 +1,292 @@
+namespace highlight
+
+@derive(Eq, Copy)
+pub enum Kind { Text, Comment, Keyword, String, Number, Title, Attr, Built, Deletion, Operator, Punctuation, Escape, Regexp, Meta }
+
+/// A part of a line, from the end of the one before it to `end`, in bytes.
+@derive(Eq, Copy)
+pub struct Token { pub end: u64, pub kind: Kind }
+
+@derive(Eq, Copy)
+enum Mode { Code, Comment { which: u64, depth: u64 }, Quoted(u64) }
+
+/// Code within a string: which string it is, and how many braces of its own are open.
+@derive(Eq, Copy)
+struct Nest { quote: u64, braces: u64 }
+
+/// What is open at the end of a line. A line that begins with the same state and has the same text has the same tokens.
+@derive(Eq)
+pub struct State { mode: Mode = .Code, nests: Vec<Nest> = [], theirs: Option<syntax.Lexer> = .None }
+
+/// How strings of one kind begin, go on and end.
+struct Quote {
+    open: str
+    close: str
+    escape: bool = true
+    multiline: bool = false
+    /// Code within it: after this, until that.
+    code: str = ""
+    code_end: str = "}"
+}
+
+struct Lexer {
+    line_comments: Vec<str> = []
+    block_comments: Vec<(str, str)> = []
+    nest_comments: bool = false
+    quotes: Vec<Quote> = []
+    /// Words with a meaning, a space between them.
+    words: Vec<(Kind, str)> = []
+    /// What a name may have in it besides letters, digits and _.
+    extra: str = ""
+    capital_types: bool = false
+    calls: bool = false
+    /// `name:` and `name =` name something.
+    keys: bool = false
+    assign_keys: bool = false
+    decorator: bool = false
+    operators: str = "+-*/%=<>!&|^~?:."
+}
+
+struct Cursor { tokens: Vec<Token> = [], state: State, after_dot: bool = false }
+
+fn Cursor.push(mut c: Cursor, end: u64, kind: Kind) { add(mut c.tokens, end, kind) }
+
+fn add(mut tokens: Vec<Token>, end: u64, kind: Kind) {
+    let n = tokens.len()
+    if end <= (if n > 0 { tokens[n - 1].end } else { 0 }) { return }
+    if n > 0 && tokens[n - 1].kind == kind { tokens[n - 1].end = end } else { tokens.push(Token { end, kind }) }
+}
+
+fn at(line: str, i: u64, what: str) -> bool {
+    if what.is_empty() || i + what.len() > line.len() { return false }
+    for k in 0..what.len() { if line.byte(i + k) != what.byte(k) { return false } }
+    true
+}
+
+fn among(all: str, b: u8) -> bool {
+    for i in 0..all.len() { if all.byte(i) == b { return true } }
+    false
+}
+
+fn blank(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' }
+fn digit(b: u8) -> bool { b >= '0' && b <= '9' }
+fn upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+fn plain(b: u8) -> bool { b == '_' || digit(b) || upper(b) || b >= 'a' && b <= 'z' }
+
+/// Where the character at `i` ends.
+fn past(line: str, i: u64) -> u64 {
+    let j = i + 1
+    while j < line.len() && !line.is_char_boundary(j) { j += 1 }
+    std.num.min(j, line.len())
+}
+
+fn skip_blank(line: str, i: u64) -> u64 {
+    let j = i
+    while j < line.len() && blank(line.byte(j)) { j += 1 }
+    j
+}
+
+fn Lexer.starts_name(l: Lexer, line: str, i: u64) -> bool {
+    if i >= line.len() { return false }
+    let b = line.byte(i)
+    b >= 128 || plain(b) && !digit(b) || b != '-' && b != '.' && among(l.extra, b)
+}
+
+/// Where the name that is at `i` ends.
+fn Lexer.name_end(l: Lexer, line: str, i: u64, dots: bool = false) -> u64 {
+    let j = i
+    while j < line.len() {
+        let b = line.byte(j)
+        if !(b >= 128 || plain(b) || among(l.extra, b) || dots && b == '.') { break }
+        j += 1
+    }
+    j
+}
+
+/// Whether an `=` follows, after more of a name with dots.
+fn Lexer.assigned(l: Lexer, line: str, i: u64) -> bool {
+    let n = line.len()
+    let j = i
+    while j < n && line.byte(j) == '.' {
+        j += 1
+        if j < n && line.byte(j) == '"' {
+            j += 1
+            while j < n && line.byte(j) != '"' { j += if line.byte(j) == '\\' { 2u64 } else { 1u64 } }
+            j += 1
+        } else { j = l.name_end(line, j) }
+    }
+    j = skip_blank(line, std.num.min(j, n))
+    j < n && line.byte(j) == '=' && (j + 1 == n || line.byte(j + 1) != '=')
+}
+
+fn Lexer.kind_of(l: Lexer, word: str) -> Option<Kind> {
+    for w in l.words { for known in w.1.split(" ") { if known == word { return .Some(w.0) } } }
+    .None
+}
+
+/// A string that begins at `i`; where it goes on.
+fn Lexer.quoted(l: Lexer, line: str, mut c: Cursor, i: u64) -> Option<u64> {
+    for k in 0..l.quotes.len() {
+        let open = l.quotes[k].open.len()
+        if !at(line, i, l.quotes[k].open) { continue }
+        c.push(i + open, .String)
+        c.state.mode = .Quoted(k)
+        c.after_dot = false
+        return .Some(i + open)
+    }
+    .None
+}
+
+fn Lexer.in_comment(l: Lexer, line: str, mut c: Cursor, i: u64, which: u64, nested: u64) -> u64 {
+    let depth = nested
+    let j = i
+    c.state.mode = .Comment { which, depth }
+    while j < line.len() {
+        if l.nest_comments && at(line, j, l.block_comments[which].0) {
+            depth += 1
+            j += l.block_comments[which].0.len()
+        } else if at(line, j, l.block_comments[which].1) {
+            j += l.block_comments[which].1.len()
+            if depth == 0 { c.push(j, .Comment); c.state.mode = .Code; return j }
+            depth -= 1
+        } else { j += 1 }
+    }
+    c.state.mode = .Comment { which, depth }
+    c.push(j, .Comment)
+    j
+}
+
+fn Lexer.in_quote(l: Lexer, line: str, mut c: Cursor, i: u64, k: u64) -> u64 {
+    let n = line.len()
+    let j = i
+    while j < n {
+        let b = line.byte(j)
+        if l.quotes[k].escape && b == '\\' && !at(line, j, l.quotes[k].code) {
+            c.push(j, .String)
+            j = if j + 1 < n { past(line, j + 1) } else { n }
+            c.push(j, .Escape)
+        } else if at(line, j, l.quotes[k].close) {
+            j += l.quotes[k].close.len()
+            c.push(j, .String)
+            c.state.mode = .Code
+            return j
+        } else if at(line, j, l.quotes[k].code) {
+            c.push(j, .String)
+            j += l.quotes[k].code.len()
+            c.push(j, .Escape)
+            c.state.nests.push(Nest { quote: k, braces: 0 })
+            c.state.mode = .Code
+            return j
+        } else { j += 1 }
+    }
+    c.push(n, .String)
+    n
+}
+
+/// A brace, where code is within a string: the end of that code, or one of its own.
+fn Lexer.in_nest(l: Lexer, line: str, mut c: Cursor, i: u64) -> Option<u64> {
+    let n = c.state.nests.len()
+    if n == 0 { return .None }
+    let nest = c.state.nests[n - 1]
+    let end = l.quotes[nest.quote].code_end.clone()
+    if nest.braces == 0 && at(line, i, end) {
+        c.state.nests = [c.state.nests[k] for k in 0..n if k + 1 < n]
+        c.state.mode = .Quoted(nest.quote)
+        c.push(i + end.len(), .Escape)
+        return .Some(i + end.len())
+    }
+    let b = line.byte(i)
+    if b != '{' && b != '}' { return .None }
+    c.state.nests[n - 1].braces = if b == '{' { nest.braces + 1 } else { nest.braces - 1 }
+    c.push(i + 1, .Punctuation)
+    .Some(i + 1)
+}
+
+fn Lexer.starts_comment(l: Lexer, line: str, i: u64) -> bool {
+    for p in l.line_comments { if at(line, i, p) { return true } }
+    for p in l.block_comments { if at(line, i, p.0) { return true } }
+    false
+}
+
+fn number_end(line: str, i: u64) -> u64 {
+    let n = line.len()
+    let hex = line.byte(i) == '0' && i + 1 < n && (line.byte(i + 1) == 'x' || line.byte(i + 1) == 'X')
+    let j = i + 1
+    while j < n {
+        let b = line.byte(j)
+        let e = line.byte(j - 1)
+        let signed = (b == '+' || b == '-') && (if hex { e == 'p' || e == 'P' } else { e == 'e' || e == 'E' })
+        if !(plain(b) || signed || b == '.' && j + 1 < n && digit(line.byte(j + 1))) { break }
+        j += 1
+    }
+    j
+}
+
+fn Lexer.name(l: Lexer, line: str, mut c: Cursor, i: u64) -> u64 {
+    let n = line.len()
+    let j = l.name_end(line, i)
+    let word = line[i..j].clone()
+    let known: Option<Kind> = if c.after_dot { .None } else { l.kind_of(word) }
+    let m = skip_blank(line, j)
+    let next = if m < n { line.byte(m) } else { ' ' }
+    let kind: Kind = if known is .Some(k) { k }
+        else if l.keys && next == ':' && !at(line, m, "::") { .Attr }
+        else if l.assign_keys && l.assigned(line, m) { .Attr }
+        else if l.calls && (next == '(' || at(line, m, "!(")) { .Title }
+        else if c.after_dot { .Attr }
+        else if l.capital_types && upper(line.byte(i)) { .Built }
+        else { .Text }
+    c.push(j, kind)
+    c.after_dot = false
+    j
+}
+
+fn Lexer.code(l: Lexer, line: str, mut c: Cursor, i: u64) -> u64 {
+    let n = line.len()
+    let b = line.byte(i)
+    if blank(b) { let j = skip_blank(line, i); c.push(j, .Text); return j }
+    if l.in_nest(line, mut c, i) is .Some(j) { return j }
+    for k in 0..l.block_comments.len() { if at(line, i, l.block_comments[k].0) { return l.in_comment(line, mut c, i + l.block_comments[k].0.len(), k, 0) } }
+    if l.starts_comment(line, i) { c.push(n, .Comment); return n }
+    if l.quoted(line, mut c, i) is .Some(j) { return j }
+    if l.decorator && b == '@' && l.starts_name(line, i + 1) {
+        let j = l.name_end(line, i + 1, true)
+        c.push(j, .Meta)
+        return j
+    }
+    let to = i + 1
+    let kind: Kind = .Text
+    if digit(b) || b == '.' && !c.after_dot && i + 1 < n && digit(line.byte(i + 1)) {
+        to = number_end(line, i)
+        kind = .Number
+    } else if l.starts_name(line, i) { return l.name(line, mut c, i) }
+    if kind != .Text {
+        c.push(to, kind)
+        c.after_dot = false
+        return to
+    }
+    c.after_dot = b == '.'
+    if among("()[]{},;.", b) {
+        kind = .Punctuation
+    } else if among(l.operators, b) {
+        while to < n && among(l.operators, line.byte(to)) && !l.starts_comment(line, to) { to += 1 }
+        kind = .Operator
+    }
+    c.push(to, kind)
+    to
+}
+
+fn Lexer.line(l: Lexer, line: str, mut state: State) -> Vec<Token> {
+    let c = Cursor { state: State { mode: state.mode, nests: [n for n in state.nests] } }
+    let i: u64 = 0
+    while i < line.len() {
+        i = match c.state.mode {
+            .Quoted(k) => l.in_quote(line, mut c, i, k)
+            .Comment { which, depth } => l.in_comment(line, mut c, i, which, depth)
+            .Code => l.code(line, mut c, i)
+        }
+    }
+    if c.state.mode is .Quoted(k) { if !l.quotes[k].multiline { c.state = State {} } }
+    state = State { mode: c.state.mode, nests: [n for n in c.state.nests] }
+    [t for t in c.tokens]
+}

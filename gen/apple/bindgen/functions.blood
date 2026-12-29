@@ -1,0 +1,203 @@
+/// C functions and exported constants. Those about one kind of object become its methods:
+/// `CGPathAddLineToPoint(path, …)` is `CgPath.add_line_to_point`.
+namespace apple_bindgen
+
+/// The object `g` is about, by its name: the longest known one it begins with.
+fn Model.owner_of(m: Model, g: str, package: str) -> str {
+    let best = ""
+    for name in m.classes.keys_view() {
+        if name.len() <= best.len() || g.len() <= name.len() || !g.starts_with(name) || !emit.is_upper(g.byte(name.len())) { continue }
+        let k = m.classes.get(name) ?? continue
+        if k.is_c && k.package == package { best = name.clone() }
+    }
+    best
+}
+
+/// A file for each kind of C object the framework has.
+fn Writer.write_c_objects(mut w: Writer, mut m: Model, f: Framework) {
+    let mine: Vec<str> = []
+    for name in m.classes.keys_view() {
+        let k = m.classes.get(name) ?? continue
+        if k.is_c && k.package == w.package { mine.push(name.clone()) }
+    }
+    for apple in mine {
+        let name = type_name(apple)
+        let place = Place { class: apple.clone(), receiver: name.clone(), prefix: "$name.", file: snake(apple) }
+        let page = w.page("`${apple}Ref`.")
+        page.define(["`${apple}Ref`, an object of Core Foundation."], "pub struct $name {\n    priv ref: objc.Ref\n}")
+        let taken = emit.Taken.new()
+        for reserved in ["handle", "wrap"] { let _ = taken.claim(reserved) }
+        for g in f.functions {
+            if m.owner_of(g.name, w.package) != apple { continue }
+            // `Owned` sees to these.
+            if g.name == "${apple}Retain" || g.name == "${apple}Release" || g.name == "${apple}GetTypeID" { continue }
+            w.write_function(mut m, g, place, mut page, mut taken)
+        }
+        page.section("Where a `$name` fits")
+        w.write_fit(m, apple, name, [], mut page)
+        w.finish(place.file, move page)
+    }
+}
+
+fn Writer.write_functions(mut w: Writer, mut m: Model, f: Framework) {
+    let functions = w.page("C functions.")
+    let constants = w.page("Constants ${f.name} exports. Each is `None` or 0 on a system without it.")
+    let loose = Place { class: "", receiver: "", prefix: "", file: "functions" }
+    let taken = emit.Taken.new()
+    let exported = false
+    for g in f.functions {
+        if g.name.starts_with("@sym:") {
+            let symbol = g.name[5..g.name.len()].clone()
+            if !w.is_here("const:$symbol") { continue }
+            try {
+                let code = w.constant(mut m, symbol, g.result, mut taken)?
+                constants.define(w.doc_of("const:$symbol", "`$symbol`", ""), code)
+                exported = true
+                w.written += 1
+            } catch {
+                Unsupported { why } => w.skipped.push(emit.Skipped { owner: "", name: symbol.clone(), why })
+            }
+        } else if !g.name.starts_with("@") && m.owner_of(g.name, w.package).is_empty() {
+            w.write_function(mut m, g, loose, mut functions, mut taken)
+        }
+    }
+    if w.has_functions { w.finish("functions", move functions) }
+    if exported { w.finish("constants", move constants) }
+}
+
+fn Writer.write_function(mut w: Writer, mut m: Model, g: Function, place: Place, mut page: emit.Page, mut taken: emit.Taken) {
+    if !w.is_here("fn:${g.name}") { return }
+    try {
+        let code = w.function(mut m, g, place, mut taken)?
+        code = asking(code, w.asked_for(["fn:${g.name}"], ""))
+        page.define(w.doc_of("fn:${g.name}", "`${g.name}`", ""), code)
+        w.written += 1
+    } catch {
+        Unsupported { why } => w.skipped.push(emit.Skipped { owner: "", name: g.name.clone(), why })
+    }
+}
+
+fn Writer.constant(w: Writer, mut m: Model, symbol: str, ty: TypeRef, mut taken: emit.Taken) -> str fails { Unsupported } {
+    let bare = snake(symbol)
+    let name = taken.claim(emit.not_reserved(if bare.starts_with("k_") { bare[2..bare.len()].clone() } else { bare }))
+    let mapped = m.map(ty, "", w.package)?
+    if mapped.ty is .Class(_) | .Protocol(_) | .AnyObject {
+        return "pub fn $name()${w.blood_result(m, mapped.ty, true)} needs { objc.Objects } {\n    objc.retained_some(objc.Objects.constant(c\"$symbol\"))\n}"
+    }
+    if mapped.ty is .Plain(t) && (t == "f64" || t == "f32" || t == "i64" || t == "u64" || t == "u32") {
+        return "pub fn $name() -> $t needs { objc.Objects } {\n    objc.Objects.constant_$t(c\"$symbol\")\n}"
+    }
+    fail Unsupported { why: "constant of this type" }
+}
+
+/// `CGPathGetBoundingBox` of a `CGPath` is `bounding_box`.
+fn function_name(g: str, owner: str) -> str {
+    let name = snake(g[owner.len()..g.len()])
+    if !owner.is_empty() && name.starts_with("get_") { name[4..name.len()].clone() } else { name }
+}
+
+/// Core Foundation's rule: the caller owns what a function with Create or Copy in its name returns, or puts somewhere.
+fn gives_away(g: str) -> bool { g.contains("Create") || g.contains("Copy") || g.contains("AndRetain") }
+
+/// Security does not go by that rule for what it puts somewhere: `SecItemAdd` gives away what it made. Its headers mark
+/// every such argument with `CF_RETURNS_RETAINED`.
+fn gives_away_behind_pointer(g: str) -> bool {
+    gives_away(g) || g.contains("WithRetained") || g.starts_with("Sec") || g.starts_with("SSL") || g.starts_with("CMS") || g.starts_with("Authorization")
+}
+
+fn Writer.function(mut w: Writer, mut m: Model, g: Function, place: Place, mut taken: emit.Taken) -> str fails { Unsupported } {
+    let call = Call.new()
+    call.gives_away = gives_away_behind_pointer(g.name)
+    let names = emit.Taken.new()
+    let throws = !g.args.is_empty() && g.args[g.args.len() - 1].ty.encode == "^^{__CFError}"
+    let count = if throws { g.args.len() - 1 } else { g.args.len() }
+    let given = m.map_arguments(g.name, g.args.slice(0, count), "", w.package)?
+    let result = m.map(g.result, "", w.package)?
+    if result.ty is .Block(_) { fail Unsupported { why: "returns a block" } }
+    let is_object = result.ty is .Class(_) | .Protocol(_) | .AnyObject
+    let own = emit.shortened(emit.not_reserved(function_name(g.name, place.class)), 90)
+    if w.by_hand.contains("${place.prefix}$own") { fail Unsupported { why: "by hand" } }
+    for i in 0..count {
+        let a = g.args[i].clone()
+        let is_receiver = i == 0 && !place.class.is_empty() && given[0].ty == Type.Class(place.class.clone())
+        call.labels.push(names.claim(if is_receiver { "this" } else if emit.is_identifier(a.name) { emit.not_reserved(snake(a.name)) } else { "arg_$i" }))
+    }
+    for i in 0..count {
+        if i == 0 && !place.class.is_empty() && given[0].ty == Type.Class(place.class.clone()) {
+            call.params.push("this: ${place.receiver}")
+            call.declared.push("this: objc.Ref")
+            call.passed.push("this.handle()")
+            continue
+        }
+        // Always the default one. Nobody makes a CFAllocator of their own in Blood.
+        if head(g.args[i].ty.spelling) == "CFAllocatorRef" {
+            call.declared.push("${call.labels[i]}: Option<std.ffi.Ptr<u8>>")
+            call.passed.push(".None")
+            continue
+        }
+        w.add_argument(m, mut call, call.labels[i].clone(), given[i])
+    }
+    if throws {
+        call.declared.push("mut error: objc.ErrorSlot")
+        call.passed.push("mut error")
+    }
+    let name = taken.claim(own)
+    let symbol = w.linked(g.name)
+    let run = w.call(place.file, g.name, own, symbol, emit.listed("    ", "fn #", call.declared, "${w.raw_result(m, result.ty, result.optional || throws && is_object)} = \"$symbol\""))
+    let ends = match result.ty {
+        .Class(_) | .Protocol(_) | .AnyObject => ("objc.${if gives_away(g.name) { "adopted" } else { "retained" }}${if result.optional && !throws { "_some" } else { "" }}(", ")")
+        _ => w.from_raw(m, result.ty)
+    }
+    let start = "pub fn ${place.prefix}$name${call.generics_text()}"
+    if is_status(g.result) { return status_body(start, mut call, run, g.name, throws) }
+    if throws { return error_body(start, call, run, ends.0, w.blood_result(m, result.ty, false), result.ty) }
+    w.plain_body(m, start, call, run, ends, result.ty, result.optional)
+}
+
+/// A function whose last argument is a `CFErrorRef *`. The caller owns the error in it.
+fn error_body(start: str, call: Call, run: str, before: str, returned: str, ty: Type) -> str {
+    let succeeds = ty == Type.Plain("bool")
+    let gives = if succeeds { "" } else { returned }
+    let out = emit.listed("", start, call.params, "${call.returned(gives)}${needs_of("$run objc.Objects.x ${std.text.join(call.passed, " ")} ${std.text.join(call.before, " ")} ${call.ending("")}")} fails { objc.CocoaError } {")
+    out.push("\n${call.before_text()}    let error = objc.ErrorSlot.new()\n")
+    out.push(emit.listed("    ", "let out = $run", call.passed, ""))
+    if succeeds {
+        out.push("\n    if !out { fail error.take_error() }${call.ending("")}\n}")
+    } else if ty is .Class(_) | .Protocol(_) | .AnyObject {
+        out.push("\n    let .Some(r) = out else { fail error.take_error() }${call.ending("${before}r)")}\n}")
+    } else {
+        out.push("\n    if error.is_set() { fail error.take_error() }${call.ending(if gives.is_empty() { "" } else if before.is_empty() { "out" } else { "${before}out)" })}\n}")
+    }
+    out
+}
+
+/// A number that is 0 if all went well, and else tells what did not.
+fn is_status(ty: TypeRef) -> bool { ty.encode == "i" && (head(ty.spelling) == "OSStatus" || head(ty.spelling) == "CVReturn") }
+
+/// A function with a status fails with it, and gives only the rest.
+fn status_body(start: str, mut call: Call, run: str, g: str, throws: bool) -> str {
+    // What is to be created is there if there was no error. Of a copy it is not certain: SecItemCopyMatching.
+    if g.contains("Create") && call.more.len() == 1 && call.more[0].0.starts_with("Option<objc.Owned<") {
+        let (ty, value) = call.more[0].clone()
+        call.more = [(ty[7..ty.len() - 1].clone(), value.replace("_some(", "(objc.created(").replace(".get())", ".get())?)"))]
+    }
+    let end = call.ending("")
+    let out = emit.listed("", start, call.params, "${call.returned("")}${needs_of("$run objc.Objects.x ${std.text.join(call.passed, " ")} ${std.text.join(call.before, " ")} $end")} fails { objc.CocoaError } {")
+    out.push("\n${call.before_text()}")
+    if throws {
+        // The error says more than the status.
+        out.push("    let error = objc.ErrorSlot.new()\n")
+        call.after.push("if error.is_set() { fail error.take_error() }")
+    }
+    if call.after.is_empty() {
+        out.push(emit.listed("    ", "objc.check_status($run", call.passed, ")?"))
+    } else {
+        out.push(emit.listed("    ", "let status = $run", call.passed, ""))
+        for line in call.after { out.push("\n    $line") }
+        out.push("\n    objc.check_status(status)?")
+        call.after = []
+        end = call.ending("")
+    }
+    out.push("$end\n}")
+    out
+}

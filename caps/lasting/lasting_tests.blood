@@ -1,0 +1,85 @@
+namespace lasting
+
+test "the wait doubles up to the longest, partly by chance, and ends" {
+    let p = Patience { first_ms: 100, longest_ms: 1000, tries: .Some(6) }
+    assert [p.wait(n, 0, 0) for n in 1u64..7] == [.Some(50u64), .Some(100u64), .Some(200u64), .Some(400u64), .Some(500u64), .None]
+    for c in [1u64, 77, 50, 51, std.u64.MAX] { let w = p.wait(1, 0, c) ?? 0; assert w >= 50 && w <= 100 }
+    assert p.wait(1, 5000, 0) == .Some(5000u64) && p.wait(1, 99999999, 0) == .Some(3600000u64)
+    assert Patience { first_ms: 0, longest_ms: 0 }.wait(9, 0, 5) == .Some(0u64)
+    assert Patience {}.wait(100000, 0, 0) == .Some(15000u64)
+}
+
+fn events(body: str) -> http.StubReply fails { http.InvalidHeader } {
+    let h = http.ClientHeaders.new()
+    h.set("Content-Type", "text/event-stream; charset=utf-8")?
+    http.StubReply.Ok { status: 200, headers: h, body: [b for b in std.bytes.of_str(body)] }
+}
+
+fn quick() -> Patience { Patience { first_ms: 1, longest_ms: 2, tries: .Some(3) } }
+
+/// Everything it told, in words, and how it ended.
+fn told(most: u64, move req: http.ClientRequest) -> (Vec<str>, Over) needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let all: Vec<str> = []
+    let over = follow(move req, quick()) { n =>
+        all.push(match n { .Open => "open", .Event(e) => "${e.event} ${e.data}", .Lost { .. } => "lost" })
+        all.len() < most
+    }
+    (all, over)
+}
+
+test "it goes on after a break from the last event" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty().with_chunk_size(3).with_default_reply(events("id: 7\ndata: one\n\nevent: two\ndata: a\ndata: b\n\n")?)) } {
+        let (all, over) = told(7, http.ClientRequest.get("https://example.com/news"))
+        assert all == ["open", "message one", "two a\nb", "lost", "open", "message one", "two a\nb"] && over == .Stopped
+        let asked = http.ClientStubCtrl.requests()
+        assert asked.len() == 2 && asked[0].headers.get("Last-Event-ID") == .None && asked[1].headers.get("Last-Event-ID") == .Some("7")
+        assert asked[0].headers.get("Accept") == .Some("text/event-stream") && asked[0].timeout.total_ms == 0
+        assert http.ClientStubCtrl.open_body_count() == 0
+        // What was sent once with an effect is not sent again.
+        let (some, end) = told(9, http.ClientRequest.post("https://example.com/talk"))
+        assert some.len() == 3 && end == .Finished
+    }
+}
+
+test "it knows when there is no point, and when to try again" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty()) } {
+        http.ClientStubCtrl.on_get("/done", 204, "")
+        http.ClientStubCtrl.on_get("/gone", 404, "")
+        http.ClientStubCtrl.on_get("/page", 200, "hello")
+        http.ClientStubCtrl.on_get("/busy", 503, "")
+        assert told(9, http.ClientRequest.get("https://example.com/done")).1 == .Finished
+        assert told(9, http.ClientRequest.get("https://example.com/gone")).1 is .Refused { status: 404, .. }
+        assert told(9, http.ClientRequest.get("https://example.com/page")).1 is .Refused { status: 200, .. }
+        let (all, over) = told(9, http.ClientRequest.get("https://example.com/busy"))
+        assert all == ["lost", "lost"] && over is .Failed { .. }
+        assert http.ClientStubCtrl.open_body_count() == 0
+    }
+}
+
+/// All that was told about one call after the other, and how it ended.
+fn talked(most: u64) -> (Vec<str>, Over) needs { Sockets, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let all: Vec<str> = []
+    let over = keep(Call { url: "wss://example.com/room" }, quick()) { t =>
+        all.push(match t {
+            .Open(l) => { Sockets.say(l, .Text("hello")) ?? (); "open" }
+            .Word(.Text(s)) => s.clone()
+            .Word(.Bytes(b)) => "${b.len()} bytes"
+            .Lost { why, .. } => "lost: $why"
+        })
+        all.len() < most
+    }
+    (all, over)
+}
+
+test "a line is called again when it breaks, and not when it was ended" {
+    provide { std.sys.Host, std.tasks.PoolTasks, Sockets.Scripted([([.Text("a")], .Broke { why: "no network" }), ([.Bytes([1u8, 2u8])], .Closed { code: 1001, why: "" }), ([], .Closed { code: 1000, why: "" })]) } {
+        let (all, over) = talked(99)
+        assert all == ["open", "a", "lost: no network", "open", "2 bytes", "lost: It was closed with 1001", "open"] && over == .Finished
+        assert Said.said().len() == 3
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Sockets.Scripted([([.Text("a")], .Closed { code: 4001, why: "sign in" })]) } {
+        assert talked(99).1 == .Refused { status: 4001, why: "sign in" }
+        assert talked(99).1 == .Refused { status: 404, why: "Nobody is there" }
+    }
+    provide { std.sys.Host, std.tasks.PoolTasks, Sockets.Scripted([([.Text("a"), .Text("b")], .Broke { why: "" })]) } { assert talked(2).1 == .Stopped }
+}

@@ -1,0 +1,388 @@
+namespace gtk
+
+const CLICK: u64 = 1
+const LATER: u64 = 2
+const CHANGED: u64 = 3
+const CLOSE: u64 = 4
+const GONE: u64 = 5
+const DRAW: u64 = 6
+const SETUP: u64 = 7
+const BIND: u64 = 8
+const LOADED: u64 = 9
+const ACTIVATE: u64 = 10
+
+extern service Emit {
+    fn close(o: glib.Ref) = "gtk_window_close"
+    fn in_idle(f: std.ffi.CFn<fn(glib.Ref) -> i32>, o: glib.Ref) -> u32 = "g_idle_add"
+    @c_symbol("blood_test_close")
+    fn closing() -> std.ffi.CFn<fn(glib.Ref) -> i32>
+}
+
+/// As the window manager would, from the loop and not from the closure.
+@c_fn("blood_test_close") fn close_now(o: glib.Ref) -> i32 needs { Emit } {
+    Emit.close(o)
+    0
+}
+
+test "a button is heard, and what the closure sets off comes after it" {
+    provide { Gtk } {
+        assert init_check()
+        let button = Button.with_label("Save")
+        let _ = button.get().connect_clicked(CLICK)
+        let _ = gobject.connect(button.get(), "notify::label", CHANGED)
+        let heard: Vec<u64> = []
+        let label = ""
+        let _ = glib.Loop.after(0, LATER)
+        glib.Loop.run { signal =>
+            if signal.token == LATER {
+                button.get().set_label("Grüße")
+                let _ = gobject.emit(button.get(), c"clicked")
+                heard.push(LATER)
+            } else {
+                heard.push(signal.token)
+            }
+            if signal.token == CLICK {
+                label = button.get().label() ?? "none"
+                glib.Loop.quit()
+            }
+        }
+        let wrong = gobject.emit(button.get(), c"query-tooltip") || gobject.emit(button.get(), c"no-such")
+        button.release()
+        assert !wrong
+        assert heard == [LATER, CHANGED, CLICK]
+        assert label == "Grüße"
+    }
+}
+
+test "everything ends with its last reference" {
+    provide { Gtk } {
+        assert init_check()
+        let box = Box.new(.Vertical, 4)
+        let label = Label.new(.Some("one"))
+        gobject.when_gone(box.get(), 100)
+        gobject.when_gone(label.get(), 101)
+        box.get().append(label.get())
+        let gone: Vec<u64> = []
+        label.release()
+        glib.Loop.settle({ signal => gone.push(signal.token) })
+        let early = gone.len()
+        let first = box.get().as_gtk_widget().first_child()
+        let is_label = false
+        let is_button = false
+        if first is .Some(w) {
+            is_label = glib.release_some(Label.downcast(w.get()))
+            is_button = glib.release_some(Button.downcast(w.get()))
+        }
+        let _ = glib.release_some(move first)
+        box.release()
+        glib.Loop.settle({ signal => gone.push(signal.token) })
+        assert early == 0
+        assert is_label
+        assert !is_button
+        assert gone.len() == 2
+    }
+}
+
+test "text and places in it" {
+    provide { Gtk } {
+        assert init_check()
+        let buffer = TextBuffer.new(.None)
+        buffer.get().set_text("hällo world")
+        let at = buffer.get().iter_at_offset(5)
+        buffer.get().insert(mut at, ",")
+        let moved = at.offset()
+        let (start, end) = buffer.get().bounds()
+        let all = buffer.get().text(start, end, false)
+        let nothing = buffer.get().selection_bounds() is .None
+        buffer.get().select_range(start, at)
+        let selected = match buffer.get().selection_bounds() { .Some((a, b)) => buffer.get().text(a, b, false), .None => "" }
+        buffer.release()
+        assert moved == 6
+        assert all == "hällo, world"
+        assert nothing
+        assert selected == "hällo,"
+    }
+}
+
+test "a window that asks before it closes" {
+    provide { Gtk, Emit } {
+        assert init_check()
+        let window = Window.new()
+        window.get().set_default_size(200, 100)
+        window.get().set_title(.Some("Test"))
+        let _ = window.get().connect_close_request(CLOSE)
+        window.get().present()
+        let asked: u64 = 0
+        glib.Loop.settle({ _ => {} })
+        let _ = Emit.in_idle(Emit.closing(), window.get().handle())
+        glib.Loop.run_for(2000) { signal =>
+            if signal.token == CLOSE {
+                asked += 1
+                if asked == 1 {
+                    signal.answer(true)
+                    let _ = Emit.in_idle(Emit.closing(), window.get().handle())
+                } else {
+                    glib.Loop.quit()
+                }
+            }
+        }
+        let is_closed = !window.get().as_gtk_widget().visible()
+        window.release()
+        assert asked == 2
+        assert is_closed
+    }
+}
+
+test "a window that the closure itself wants to close" {
+    provide { Gtk } {
+        assert init_check()
+        let window = Window.new()
+        let _ = gobject.connect_answering(window.get(), "close-request", CLOSE, 1)
+        window.get().present()
+        let asked: u64 = 0
+        let _ = glib.Loop.after(20, LATER)
+        glib.Loop.run_for(2000) { signal =>
+            if signal.token == LATER { window.get().close() }
+            if signal.token == CLOSE {
+                asked += 1
+                if asked == 1 { let _ = glib.Loop.after(20, LATER) } else { glib.Loop.quit() }
+            }
+        }
+        let is_open = window.get().as_gtk_widget().visible()
+        window.get().destroy()
+        window.release()
+        assert asked == 2
+        assert is_open
+    }
+}
+
+test "an application with a list and a drawing" {
+    provide { Gtk } {
+        let app = Application.new(.Some("dev.blood.Test"), std.Flags.of(.NonUnique))
+        let _ = app.get().as_g_application().connect_activate(ACTIVATE)
+        let rows: Vec<str> = []
+        let drawn = (0i32, 0i32)
+        let end = gio.run(app.get()) { signal =>
+            match signal.token {
+                ACTIVATE => {
+                    let window = ApplicationWindow.new(app.get())
+                    let box = Box.new(.Vertical, 0)
+                    let area = DrawingArea.new()
+                    area.get().set_content_width(80)
+                    area.get().set_content_height(40)
+                    area.get().set_draw(DRAW)
+                    let factory = SignalListItemFactory.new()
+                    let _ = factory.get().connect_setup(SETUP)
+                    let _ = factory.get().connect_bind(BIND)
+                    let model = StringList.new(["one", "two"])
+                    let choice = NoSelection.new(.Some(model.get().as_g_list_model()))
+                    let list = ListView.new(.Some(choice.get().as_gtk_selection_model()), .Some(factory.get().as_gtk_list_item_factory()))
+                    box.get().append(area.get())
+                    box.get().append(list.get())
+                    window.get().as_gtk_window().set_child(.Some(box.get().as_gtk_widget()))
+                    window.get().as_gtk_window().present()
+                    list.release()
+                    choice.release()
+                    model.release()
+                    factory.release()
+                    area.release()
+                    box.release()
+                    window.release()
+                    let _ = glib.Loop.after(300, LATER)
+                }
+                SETUP => {
+                    let o = SignalListItemFactory.setup_from(signal)
+                    if o is .Some(item) {
+                        let label = Label.new(.None)
+                        let row = ListItem.downcast(item.get())
+                        if row is .Some(r) { r.get().set_child(.Some(label.get().as_gtk_widget())) }
+                        let _ = glib.release_some(move row)
+                        label.release()
+                    }
+                    let _ = glib.release_some(move o)
+                }
+                BIND => {
+                    let o = SignalListItemFactory.bind_from(signal)
+                    if o is .Some(item) {
+                        let row = ListItem.downcast(item.get())
+                        if row is .Some(r) {
+                            let object = r.get().item()
+                            if object is .Some(x) {
+                                let text = StringObject.downcast(x.get())
+                                if text is .Some(s) { rows.push(s.get().string()) }
+                                let _ = glib.release_some(move text)
+                            }
+                            let _ = glib.release_some(move object)
+                        }
+                        let _ = glib.release_some(move row)
+                    }
+                    let _ = glib.release_some(move o)
+                }
+                DRAW => {
+                    let (c, width, height) = DrawingArea.draw_from(signal)
+                    if c is .Some(context) {
+                        context.get().set_source_rgba(0.0, 0.5, 1.0, 1.0)
+                        context.get().paint(1.0)
+                        drawn = (width, height)
+                    }
+                    let _ = glib.release_some(move c)
+                }
+                LATER => app.get().as_g_application().quit()
+                _ => {}
+            }
+        }
+        app.release()
+        assert end == 0
+        assert rows == ["one", "two"]
+        assert drawn.1 == 40
+        assert drawn.0 >= 80
+    }
+}
+
+test "a file that is read while the loop goes on" {
+    provide { Gtk } {
+        let file = gio.File.new_for_path("/etc/hostname")
+        let nowhere = gio.File.new_for_path("/no/such/file")
+        file.get().query_info_async("standard::size", std.Flags.empty(), 0, .None, LOADED)
+        nowhere.get().query_info_async("standard::size", std.Flags.empty(), 0, .None, GONE)
+        let size: i64 = 0
+        let wrong = ""
+        let n: u64 = 0
+        glib.Loop.run_for(3000) { signal =>
+            let result = gio.result_of(signal)
+            if result is .Some(r) {
+                let of = if signal.token == LOADED { file.get() } else { nowhere.get() }
+                try {
+                    let info = of.query_info_finish(r.get())?
+                    size = info.get().size()
+                    info.release()
+                } catch { glib.GError { domain, code, .. } => { wrong = "$domain $code" } }
+            }
+            let _ = glib.release_some(move result)
+            n += 1
+            if n == 2 { glib.Loop.quit() }
+        }
+        file.release()
+        nowhere.release()
+        assert size > 0
+        assert wrong == "g-io-error-quark 1"
+    }
+}
+
+test "colours, and structs that C keeps" {
+    provide { Gtk } {
+        assert init_check()
+        // The newer `ColorDialogButton` is not everywhere.
+        let button = ColorButton.new()
+        let red = gdk.RGBA.ZERO
+        let known = red.parse("#ff0000")
+        button.get().as_gtk_color_chooser().set_rgba(red)
+        let back = button.get().as_gtk_color_chooser().rgba()
+        button.release()
+        assert known
+        assert back.red == 1.0
+        assert back.blue == 0.0
+        assert back.alpha == 1.0
+    }
+}
+
+test "what is inserted, and where" {
+    provide { Gtk } {
+        let buffer = TextBuffer.new(.None)
+        let _ = buffer.get().connect_insert_text(CHANGED)
+        let _ = glib.Loop.after(0, LATER)
+        let heard = ""
+        glib.Loop.settle { signal =>
+            if signal.token == LATER { buffer.get().set_text("abc") }
+            if signal.token == CHANGED {
+                let (at, text, length) = TextBuffer.insert_text_from(signal)
+                if at is .Some(_) { heard = "${text ?? ""} $length" }
+            }
+        }
+        buffer.release()
+        assert heard == "abc 3"
+    }
+}
+
+/// Only what is longer than `least`.
+@c_fn("blood_test_is_long") fn is_long(item: glib.Ref, least: u64) -> i32 needs { gobject.Named, glib.Runtime } {
+    let o = glib.retained<gobject.Object>(item)
+    let text = gobject.get_text(o.get(), c"string") ?? ""
+    o.release()
+    if text.len() > least { 1 } else { 0 }
+}
+
+extern service Filters {
+    @c_symbol("blood_test_is_long")
+    fn is_long() -> std.ffi.CFn<fn(glib.Ref, u64) -> i32>
+}
+
+test "a filter of the program's own" {
+    provide { Gtk, Filters } {
+        let words = StringList.new(["a", "long", "bb", "longer"])
+        let filter = CustomFilter.new(Filters.is_long(), 2)
+        let some = FilterListModel.new(.Some(words.get().as_g_list_model()), .Some(filter.get().as_gtk_filter()))
+        let n = some.get().as_g_list_model().n_items()
+        let first = some.get().as_g_list_model().item(0)
+        let label = ""
+        if first is .Some(o) { label = gobject.get_text(o.get(), c"string") ?? "" }
+        let _ = glib.release_some(move first)
+        some.release()
+        filter.release()
+        words.release()
+        assert n == 2
+        assert label == "long"
+    }
+}
+
+test "matrices of transforms, nodes and widgets" {
+    provide { Gtk } {
+        assert init_check()
+        let base = gsk.Transform.new()
+        let moved = base.get().translate_3d(graphene.Point3D { x: 3.0, y: 4.0, z: 5.0 })
+        let there: Option<graphene.Matrix> = if moved is .Some(t) { .Some(t.get().to_matrix()) } else { .None }
+        let _ = glib.release_some(move moved)
+        base.release()
+
+        let red = gdk.RGBA { red: 1.0, green: 0.0, blue: 0.0, alpha: 1.0 }
+        let color = gsk.ColorNode.new(red, graphene.Rect.init(0.0, 0.0, 10.0, 10.0))
+        let gray = graphene.Matrix.init_scale(0.5, 0.5, 0.5)
+        let node = gsk.ColorMatrixNode.new(color.get(), gray, graphene.Vec4.init(0.1, 0.2, 0.3, 0.0))
+        let kept = node.get().color_matrix()
+        let offset = node.get().color_offset().to_float()
+        node.release()
+        color.release()
+
+        let box = Box.new(.Horizontal, 0)
+        let label = Label.new(.Some("x"))
+        box.get().append(label.get())
+        let same = label.get().as_gtk_widget().compute_transform(label.get())
+        label.release()
+        box.release()
+
+        assert there is .Some(_)
+        if there is .Some(m) { assert m.z_translation() == 5.0f32 && m.x_translation() == 3.0f32 }
+        assert kept.equal(gray)
+        assert offset == [0.1f32, 0.2f32, 0.3f32, 0.0f32]
+        assert same is .Some(_)
+        if same is .Some(m) { assert m.is_identity() }
+    }
+}
+
+test "frames" {
+    provide { Gtk } {
+        assert init_check()
+        let window = Window.new()
+        window.get().present()
+        let id = window.get().as_gtk_widget().add_tick(DRAW)
+        let frames: u64 = 0
+        glib.Loop.run_for(3000) { signal =>
+            if signal.token == DRAW { frames += 1 }
+            if frames == 3 { glib.Loop.quit() }
+        }
+        window.get().as_gtk_widget().remove_tick_callback(id)
+        window.get().destroy()
+        window.release()
+        assert frames == 3
+    }
+}

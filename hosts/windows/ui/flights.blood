@@ -1,0 +1,402 @@
+/// What WinUI plays by itself, without the app: where a node is, how it is turned and how far it is seen through. An element has a matrix
+/// and an opacity of its own, and an animation of Composition goes from one value to the other on it, sixty times a second or more, also
+/// while the app is busy. Who asks where the element is gets the place on the way, and a value that is set takes over at once.
+namespace ui_winui
+
+/// One change under way. It begins with the first frame that shows it.
+struct Flight { node: u32, change: ui_motion.Change, begun: Option<f64> }
+
+/// What an element flies with. An animation ends without a word if nobody holds what it reads.
+@derive(Copy)
+struct Wings {
+    /// The parts of the matrix, by name, and the expression that puts them together.
+    parts: win32.Ref
+    how: win32.Ref
+    /// The matrix of the element comes from there now.
+    on: bool = false
+}
+
+/// It is over then, and the last value stays.
+@derive(Copy)
+struct Leaving { node: u32, long: f64, until: Option<f64> }
+
+/// `turn`, `shift` and `lean` are the transform, `way` what is left of the way to where the node belongs.
+const MATRIX: str = "Matrix4x4(p.turn.X + p.lean.X * p.way.X, p.turn.Y + p.lean.X * p.way.Y, 0, p.lean.X, p.turn.Z + p.lean.Y * p.way.X, p.turn.W + p.lean.Y * p.way.Y, 0, p.lean.Y, 0, 0, 1, 0, p.shift.X + p.way.X, p.shift.Y + p.way.Y, 0, 1)"
+
+/// More than one change at a time is played in steps of this many seconds.
+const STEPS: f64 = 0.016_666
+/// Composition knows one key for each time.
+const APART: f64 = 0.000_02
+
+/// The time in seconds, of the clock the frames go by.
+fn seconds_now() -> f64 needs { Kit } {
+    let now = try { kernel.query_performance_counter()?.to_f64() / kernel.query_performance_frequency()?.to_f64() }
+    match now { .Ok(t) => t, .Err(_) => 0.0 }
+}
+
+fn adds(c: ui_motion.Change) -> bool { c.mode is .Add && c.from.same_kind(c.to) && c.from is .Number(_) | .Pair { .. } }
+fn long_of(c: ui_motion.Change) -> f64 { c.lasts() }
+
+/// `a + b * times`, for numbers and pairs.
+fn sum(a: ui_motion.Sample, b: ui_motion.Sample, times: f64) -> ui_motion.Sample {
+    match (a, b) {
+        (.Number(x), .Number(y)) => .Number(x + y * times)
+        (.Pair { x, y }, .Pair { x: u, y: v }) => .Pair { x: x + u * times, y: y + v * times }
+        _ => a
+    }
+}
+
+fn Flight.is_on(f: Flight, node: u32, channel: ui_motion.Channel) -> bool { f.node == node && f.change.channel == channel }
+/// From 0 to 1, at `now`.
+fn Flight.part(f: Flight, now: f64) -> f64 { f.change.curve.progress(now - (f.begun ?? now)).x }
+
+fn Host.flies(h: Host, node: u32, channel: ui_motion.Channel) -> bool { h.flights.any({ f => f.is_on(node, channel) }) }
+
+/// Whether an animation has the matrix, or the opacity, and nobody is to set it.
+fn Host.is_moved(h: Host, node: u32) -> bool { h.flies(node, .Position) || h.flies(node, .Transform) || h.goes_round(node, .Transform) }
+fn Host.is_faded(h: Host, node: u32) -> bool { h.flies(node, .Opacity) || h.goes_round(node, .Opacity) }
+
+/// Whether a round that WinUI plays has `channel`.
+fn Host.goes_round(h: Host, node: u32, channel: ui_motion.Channel) -> bool {
+    std.Map.lookup(h.turning, node) is .Some(all) && all.any({ c => c.plays.any({ p => p.channel == channel }) })
+}
+
+/// What the changes on `channel` show at `now`.
+fn Host.on_way(h: Host, node: u32, channel: ui_motion.Channel, now: f64) -> Option<ui_motion.Sample> {
+    let value: Option<ui_motion.Sample> = .None
+    for f in h.flights {
+        if !f.is_on(node, channel) { continue }
+        // All go to where the last one goes.
+        if value is .None || adds(f.change) { value = .Some(f.change.to) }
+    }
+    let shown = value?
+    for f in h.flights { if f.is_on(node, channel) && !adds(f.change) { shown = f.change.at(now - (f.begun ?? now)) } }
+    for f in h.flights {
+        if !f.is_on(node, channel) || !adds(f.change) { continue }
+        shown = sum(sum(shown, f.change.at(now - (f.begun ?? now)), 1.0), f.change.to, -1.0)
+    }
+    .Some(shown)
+}
+
+/// The node lies elsewhere now, at once: what is on its way there goes to that, from as far away as it is. What WinUI plays is only how far
+/// away, and stays as it is.
+fn Host.lies_at(mut h: Host, node: u32, frame: ui_host.Frame) {
+    let last: Option<ui_motion.Sample> = .None
+    for f in h.flights { if f.is_on(node, .Position) && adds(f.change) { last = .Some(f.change.to) } }
+    let .Some(was) = last else { return }
+    let by = sum(.Pair { x: frame.x, y: frame.y }, was, -1.0)
+    for i in 0..h.flights.len() { if h.flights[i].node == node && h.flights[i].change.channel == .Position && adds(h.flights[i].change) { h.flights[i].change.goes_by(by) } }
+}
+
+/// How much of each number a second it moves at. What adds up is for places only, and those keep their speed by themselves.
+fn Host.speed(h: Host, node: u32, channel: ui_motion.Channel, now: f64) -> Option<ui_motion.Sample> {
+    for f in h.flights { if f.is_on(node, channel) && !adds(f.change) { return .Some(f.change.speed_at(now - (f.begun ?? now))) } }
+    .None
+}
+
+/// WinUI cannot play a size, so where the neighbors go is worked out for each frame as well: played apart, one would run into the other.
+/// A node that is on its way stays with who moves it.
+fn Host.keeps_step(h: Host, node: u32, channel: ui_motion.Channel) -> bool {
+    if channel != .Position && channel != .Transform { return false }
+    if h.is_moved(node) { return false }
+    (h.in_step && channel == .Position) || h.sample(node, .Position) is .Some(_)
+}
+
+/// Takes the changes that WinUI plays, and gives back the others.
+fn Host.take_off(mut h: Host, node: u32, changes: [ui_motion.Change]) -> Vec<ui_motion.Change> needs { Kit } {
+    let others: Vec<ui_motion.Change> = []
+    let now = seconds_now()
+    for c in changes {
+        if c.channel == .TextColor && !h.has_ink(node) { continue }
+        if h.keeps_step(node, c.channel) || (!ui_host.moves_only(c.channel) && !h.dyes_well(node, c.channel)) { others.push(c.clone()); continue }
+        let next = c.clone()
+        if !adds(c) {
+            // From where it is seen.
+            if h.on_way(node, c.channel, now) is .Some(at) { next = c.taking_over(at, h.speed(node, c.channel, now) ?? at.less(at)) }
+            let channel = c.channel
+            h.flights.retain({ f => !f.is_on(node, channel) })
+        }
+        if next.is_idle() { continue }
+        let channel = next.channel
+        h.flights.push(Flight { node, change: next, begun: .None })
+        if !h.waiting_to_fly.any({ w => w.0 == node && w.1 == channel }) { h.waiting_to_fly.push((node, channel)) }
+    }
+    others
+}
+
+/// With the frame that shows what else changed: where layout puts the node may have changed in the same moment.
+fn Host.launch(mut h: Host) needs { Kit, std.Unsafe } {
+    if h.waiting_to_fly.is_empty() && !h.leaving.any({ l => l.until is .None }) { return }
+    let now = seconds_now()
+    for i in 0..h.leaving.len() { if h.leaving[i].until is .None { h.leaving[i].until = .Some(now + h.leaving[i].long) } }
+    for i in 0..h.flights.len() { if h.flights[i].begun is .None { h.flights[i].begun = .Some(now) } }
+    for (node, channel) in std.mem.take(mut h.waiting_to_fly) {
+        if !h.has(node) { continue }
+        try { h.launch_one(node, channel, now)? } catch { win32.Error { code } => h.report("a motion: ${win32.Error { code }.message()} ${winrt.why()}") }
+    }
+}
+
+/// How it goes on from `now`: the keys, their time, and how long they wait.
+struct Course { keys: Vec<ui_motion.Key>, delay: f64, duration: f64 }
+
+fn Host.course(h: Host, node: u32, channel: ui_motion.Channel, now: f64) -> Option<Course> {
+    let (count, end): (u64, f64) = (0, now)
+    let one: Option<ui_motion.Change> = .None
+    for f in h.flights {
+        if !f.is_on(node, channel) { continue }
+        count += 1
+        end = end.max((f.begun ?? now) + long_of(f.change))
+        one = if f.begun == .Some(now) { .Some(f.change.clone()) } else { .None }
+    }
+    if count == 0 { return .None }
+    if count == 1 && one is .Some(c) {
+        let next = c.clone()
+        next.mode = .Replace
+        // In keys that fit it, for Composition has springs only of its own kind.
+        if next.speed is .None && next.curve is .Spring { spring, play_in, delay } { next.curve = .Spring { spring, play_in: .Some(play_in ?? next.curve.duration()), delay } }
+        return course_of(next.playable()?)
+    }
+    h.steps(node, channel, now, end)
+}
+
+fn Host.steps(h: Host, node: u32, channel: ui_motion.Channel, now: f64, end: f64) -> Option<Course> {
+    let steps = std.num.max(std.f64.ceil((end - now) / STEPS).to_u64(), 1)
+    let keys: Vec<ui_motion.Key> = []
+    for i in 0..steps + 1 {
+        let at = i.to_f64() / steps.to_f64()
+        keys.push(ui_motion.Key { at, value: h.on_way(node, channel, now + at * (end - now))?, pace: .Linear })
+    }
+    .Some(Course { keys, delay: 0.0, duration: end - now })
+}
+
+fn course_of(p: ui_motion.Playable) -> Option<Course> {
+    let keys: Vec<ui_motion.Key> = match p.motion {
+        .Tween { from, to, pace } => [ui_motion.Key { at: 0.0, value: from, pace }, ui_motion.Key { at: 1.0, value: to, pace: .Linear }]
+        .Keys { keys } => keys.clone()
+        .Spring { .. } => return .None
+    }
+    .Some(Course { keys, delay: p.delay, duration: p.duration })
+}
+
+fn Host.launch_one(mut h: Host, node: u32, channel: ui_motion.Channel, now: f64) needs { Kit, std.Unsafe } fails { win32.Error } {
+    if !ui_host.moves_only(channel) {
+        let .Some(course) = h.course(node, channel, now) else { h.settle_colors(node)?; return }
+        if !course.bends() { course = h.steps(node, channel, now, now + course.delay + course.duration) ?? course }
+        h.dye(node, channel, course)?
+        return
+    }
+    // What only an app can say of goes before, as for one that follows a scroll view.
+    if channel == .Opacity && h.followed[node.to_u64()].opacity is .Some(_) || h.goes_round(node, channel) { return }
+    let .Some(course) = h.course(node, channel, now) else { h.refresh_moves(node)?; return }
+    h.play_course(node, channel, course, .None)?
+}
+
+/// `round` is the animation the course is a round of.
+fn Host.play_course(mut h: Host, node: u32, channel: ui_motion.Channel, course: Course, round: Option<ui_motion.Cycle>) needs { Kit } fails { win32.Error } {
+    let by = h.compositor()?
+    let e = as_a<winui.UiElement>(h.items[node.to_u64()].raw)
+    if channel == .Opacity {
+        let a = by.create_scalar_key_frame_animation()?
+        defer a.release()
+        each_key(by, course.keys) { at, value, pace =>
+            let n = match value { .Number(n) => n.max(0.0).min(1.0), _ => 1.0 }
+            try { if pace is .Some(p) { a.get().insert_key_frame_with_easing_function(at, n.to_f32(), as_a<winui.CompositionEasingFunction>(p))? } else { a.get().insert_key_frame(at, n.to_f32())? } }
+        }?
+        time_it(a.get().as_key_frame_animation(), course, round)?
+        a.get().as_composition_animation().set_target("Opacity")?
+        e.start_animation(a.get().as_composition_animation())?
+        return
+    }
+    let w = h.wings_of(node)?
+    let parts = as_a<winui.CompositionPropertySet>(w.parts)
+    if !w.on { h.set_matrix_parts(node, true)? }
+    if channel == .Position {
+        let f = h.items[node.to_u64()].frame
+        // Where it goes to is where it lies, once it is there.
+        let end: ui_motion.Sample = match course.keys[course.keys.len() - 1].value { .Pair { x, y } => .Pair { x, y }, _ => .Pair { x: f.x, y: f.y } }
+        h.play_part(by, parts, "way", course, round) { s => match sum(s, end, -1.0) { .Pair { x, y } => (x, y), _ => (0.0, 0.0) } }?
+    } else {
+        let a = by.create_vector4_key_frame_animation()?
+        defer a.release()
+        each_key(by, course.keys) { at, value, pace =>
+            let v = match value { .Matrix { a, b, c, d, .. } => winrt.Vector4 { x: a.to_f32(), y: b.to_f32(), z: c.to_f32(), w: d.to_f32() }, _ => winrt.Vector4 { x: 1.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 } }
+            try { if pace is .Some(p) { a.get().insert_key_frame_with_easing_function(at, v, as_a<winui.CompositionEasingFunction>(p))? } else { a.get().insert_key_frame(at, v)? } }
+        }?
+        time_it(a.get().as_key_frame_animation(), course, round)?
+        parts.as_composition_object().start_animation("turn", a.get())?
+        h.play_part(by, parts, "shift", course, round) { s => match s { .Matrix { e, f, .. } => (e, f), _ => (0.0, 0.0) } }?
+        h.play_part(by, parts, "lean", course, round) { s => match s { .Matrix { g, h: k, .. } => (g, k), _ => (0.0, 0.0) } }?
+    }
+    if !w.on {
+        h.items[node.to_u64()].turned = true
+        e.start_animation(as_a<winui.CompositionAnimation>(w.how))?
+        let _ = h.wings.insert(node, Wings { parts: w.parts, how: w.how, on: true })
+    }
+}
+
+fn Host.play_part(h: Host, by: winui.Compositor, parts: winui.CompositionPropertySet, name: str, course: Course, round: Option<ui_motion.Cycle>, two: |ui_motion.Sample| -> (f64, f64)) needs { Kit } fails { win32.Error } {
+    let a = by.create_vector2_key_frame_animation()?
+    defer a.release()
+    each_key(by, course.keys) { at, value, pace =>
+        let (x, y) = two(value)
+        let v = winrt.Vector2 { x: x.to_f32(), y: y.to_f32() }
+        try { if pace is .Some(p) { a.get().insert_key_frame_with_easing_function(at, v, as_a<winui.CompositionEasingFunction>(p))? } else { a.get().insert_key_frame(at, v)? } }
+    }?
+    time_it(a.get().as_key_frame_animation(), course, round)?
+    parts.as_composition_object().start_animation(name, a.get())?
+}
+
+/// Each key with the pace towards it, which our keys have at the one before.
+fn each_key(by: winui.Compositor, keys: [ui_motion.Key], put: |f32, ui_motion.Sample, Option<win32.Ref>| -> Result<(), win32.Error>) needs { Kit } fails { win32.Error } {
+    let last = 0.0 - APART
+    for i in 0..keys.len() {
+        // A jump is two keys at the same time.
+        let at = keys[i].at.max(last + APART).min(1.0 - (keys.len() - 1 - i).to_f64() * APART)
+        last = at
+        let pace: ui_motion.Pace = if i == 0 { .Linear } else { keys[i - 1].pace }
+        let made = match pace {
+            .Linear => by.create_linear_easing_function()?.into_ref()
+            .Cubic { x1, y1, x2, y2 } => by.create_cubic_bezier_easing_function(winrt.Vector2 { x: x1.max(0.0).min(1.0).to_f32(), y: y1.to_f32() }, winrt.Vector2 { x: x2.max(0.0).min(1.0).to_f32(), y: y2.to_f32() })?.into_ref()
+        }
+        defer let_go(made)
+        if put(at.to_f32(), keys[i].value, if i == 0 { .None } else { .Some(made) }) is .Err(w) { fail w }
+    }
+}
+
+fn time_it(a: winui.KeyFrameAnimation, course: Course, round: Option<ui_motion.Cycle>) needs { Kit } fails { win32.Error } {
+    a.set_duration(ticks_of(course.duration.max(0.001)))?
+    // It may have begun later than we count. A value that is set and was there already stops it and changes nothing else.
+    a.set_stop_behavior(.SetToFinalValue)?
+    let delay = if round is .Some(c) { c.delay } else { course.delay }
+    if delay > 0.0 {
+        a.set_delay_time(ticks_of(delay))?
+        a.set_delay_behavior(if round is .Some(c) && !c.before { .SetInitialValueAfterDelay } else { .SetInitialValueBeforeDelay })?
+    }
+    if round is .Some(c) {
+        if c.count is .Some(n) { a.set_iteration_count(n.to_i32())? } else { a.set_iteration_behavior(.Forever)? }
+    }
+}
+
+fn ticks_of(seconds: f64) -> winrt.TimeSpan { winrt.TimeSpan { duration: (seconds * 1.0e7).to_i64() } }
+
+fn Host.compositor(mut h: Host) -> winui.Compositor needs { Kit } fails { win32.Error } {
+    if h.by == win32.Ref.NONE { h.by = winui.CompositionTarget.compositor_for_current_thread()?.into_ref() }
+    as_a<winui.Compositor>(h.by)
+}
+
+fn Host.wings_of(mut h: Host, node: u32) -> Wings needs { Kit } fails { win32.Error } {
+    if std.Map.lookup(h.wings, node) is .Some(w) { return w }
+    let by = h.compositor()?
+    let parts = by.create_property_set()?
+    defer parts.release()
+    let how = by.create_expression_animation_with_expression(MATRIX)?
+    defer how.release()
+    how.get().as_composition_animation().set_reference_parameter("p", parts.get())?
+    how.get().as_composition_animation().set_target("TransformMatrix")?
+    let w = Wings { parts: parts.share().into_ref(), how: how.share().into_ref() }
+    let _ = h.wings.insert(node, w)
+    w
+}
+
+fn Wings.release(w: Wings) needs { Kit } { let_go(w.how); let_go(w.parts) }
+
+/// The parts that no animation has. With `all` nothing has them yet.
+fn Host.set_matrix_parts(mut h: Host, node: u32, all: bool) needs { Kit } fails { win32.Error } {
+    let w = h.wings_of(node)?
+    let parts = as_a<winui.CompositionPropertySet>(w.parts)
+    if all || !h.flies(node, .Transform) && !h.goes_round(node, .Transform) {
+        let .Matrix { a, b, c, d, e: x, f: y, g, h: k } = h.matrix_of(node) else { return }
+        parts.insert_vector4("turn", winrt.Vector4 { x: a.to_f32(), y: b.to_f32(), z: c.to_f32(), w: d.to_f32() })?
+        parts.insert_vector2("shift", winrt.Vector2 { x: x.to_f32(), y: y.to_f32() })?
+        parts.insert_vector2("lean", winrt.Vector2 { x: g.to_f32(), y: k.to_f32() })?
+    }
+    if all || !h.flies(node, .Position) { parts.insert_vector2("way", winrt.Vector2 { x: 0.0f32, y: 0.0f32 })? }
+}
+
+/// Ends what is over: the element has its own values again, and who was on the way out is told.
+fn Host.land(mut h: Host) needs { Kit, std.Unsafe } {
+    if h.flights.is_empty() && h.leaving.is_empty() && h.turning.is_empty() { return }
+    let now = seconds_now()
+    let gone = [l.node for l in h.leaving if l.until is .Some(t) && t <= now]
+    h.leaving.retain({ l => l.until is .None || (l.until ?? 0.0) > now })
+    for node in gone { h.events.push((node, .Retired)) }
+    // The last value of one on its way out stays until it is gone.
+    let landed: Vec<u32> = []
+    for f in h.flights {
+        if f.begun is .Some(t) && t + long_of(f.change) <= now && !h.leaving.any({ l => l.node == f.node }) && !gone.contains(f.node) && !landed.contains(f.node) { landed.push(f.node) }
+    }
+    // One that adds up stays as long as others that it adds to: it may be the last that began, and all go to where that goes.
+    let on: Vec<(u32, ui_motion.Channel)> = []
+    for f in h.flights { if adds(f.change) && (f.begun is .None || (f.begun ?? 0.0) + long_of(f.change) > now) { on.push((f.node, f.change.channel)) } }
+    h.flights.retain({ f => !landed.contains(f.node) || f.begun is .None || (f.begun ?? 0.0) + long_of(f.change) > now || adds(f.change) && on.any({ o => o.0 == f.node && o.1 == f.change.channel }) })
+    let ended: Vec<u32> = [n for n in h.turning_until.keys() if (std.Map.lookup(h.turning_until, n) ?? now) <= now]
+    let unseen: Vec<u32> = []
+    for node in ended {
+        let faded = h.goes_round(node, .Opacity)
+        let _ = h.turning.remove(node)
+        let _ = h.turning_until.remove(node)
+        h.rounds[node.to_u64()].set([])
+        if faded { unseen.push(node) }
+        landed.push(node)
+    }
+    for node in landed {
+        if !h.has(node) { continue }
+        try { h.settle_colors(node)?; h.refresh_moves(node)?; if unseen.contains(node) { h.rest_opacity(node)? } } catch { win32.Error { code } => h.report("a motion ends: ${win32.Error { code }.message()} ${winrt.why()}") }
+    }
+}
+
+/// When `land` has something, in seconds from now.
+fn Host.lands_in(h: Host) -> Option<f64> needs { Kit } {
+    let next: Option<f64> = .None
+    for f in h.flights { if f.begun is .Some(t) { let end = t + long_of(f.change); next = .Some((next ?? end).min(end)) } }
+    for l in h.leaving { if l.until is .Some(t) { next = .Some((next ?? t).min(t)) } }
+    for t in h.turning_until.values() { next = .Some((next ?? t).min(t)) }
+    .Some((next? - seconds_now()).max(0.0))
+}
+
+/// Forgets a node that is no more.
+fn Host.ground(mut h: Host, node: u32) needs { Kit } {
+    h.flights.retain({ f => f.node != node })
+    h.leaving.retain({ l => l.node != node })
+    h.waiting_to_fly.retain({ w => w.0 != node })
+    let _ = h.turning.remove(node)
+    let _ = h.turning_until.remove(node)
+    if h.wings.remove(node) is .Some(w) { w.release() }
+    let _ = h.dry(node)
+}
+
+/// After a round: an opacity the element had all the time is not shown again by setting it.
+fn Host.rest_opacity(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    if h.is_faded(node) { return }
+    let own: ui_motion.Sample = .Number(as_a<winui.UiElement>(h.items[node.to_u64()].raw).opacity()?)
+    h.play_course(node, .Opacity, Course { keys: [ui_motion.Key { at: 0.0, value: own, pace: .Linear }, ui_motion.Key { at: 1.0, value: own, pace: .Linear }], delay: 0.0, duration: 0.0 }, .None)?
+}
+
+/// Whether WinUI can play a round as it is: whole rounds, from the beginning, of nothing but motion.
+fn is_easy(c: ui_motion.Cycle) -> bool {
+    c.delay >= 0.0 && (c.count is .None || c.count is .Some(n) && n == std.f64.floor(n)) && !c.plays.any({ p => p.channel != .Transform && p.channel != .Opacity || p.additive || p.motion is .Spring { .. } })
+}
+
+/// The rounds of a node are these from now on.
+fn Host.set_rounds(mut h: Host, node: u32, cycles: [ui_motion.Cycle]) needs { Kit, std.Unsafe } fails { win32.Error } {
+    if std.Map.lookup(h.turning, node) is .Some(had) && had == cycles { return }
+    let had = !h.rounds[node.to_u64()].is_empty()
+    let faded = h.goes_round(node, .Opacity)
+    let _ = h.turning.remove(node)
+    let _ = h.turning_until.remove(node)
+    h.rounds[node.to_u64()].set(cycles)
+    let seen: Vec<ui_motion.Channel> = []
+    let twice = false
+    for c in cycles { for p in c.plays { if seen.contains(p.channel) { twice = true }; seen.push(p.channel) } }
+    // One that goes on in the middle of its round, or lies on another, is worked out here.
+    if cycles.is_empty() || had || twice || cycles.any({ c => !is_easy(c) }) { h.refresh(node, true)?; if faded { h.rest_opacity(node)? }; return }
+    let _ = h.turning.insert(node, cycles.to_vec())
+    h.refresh(node, true)?
+    let end: Option<f64> = .None
+    let now = seconds_now()
+    for c in cycles {
+        for p in c.plays { if course_of(p) is .Some(course) { h.play_course(node, p.channel, course, .Some(c.clone()))? } }
+        if c.count is .Some(n) && !c.after { for p in c.plays { end = .Some((end ?? 0.0).max(now + c.delay + n * p.duration)) } }
+    }
+    if end is .Some(t) { let _ = h.turning_until.insert(node, t) }
+}

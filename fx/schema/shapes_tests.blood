@@ -1,0 +1,328 @@
+namespace fx.schema
+
+/// The shape in short: `{a: string, b?: number|null}`.
+fn sketch(d: Doc, at: u64) -> str {
+    match d.nodes[at].kind {
+        .Array { items, optional, rest } => {
+            let s = "["
+            for i in 0..items.len() { if i > 0 { s.push(", ") }; s.push(sketch(d, items[i])); if i + optional >= items.len() { s.push("?") } }
+            if rest is .Some(r) { if items.len() > 0 { s.push(", ") }; s.push("..."); s.push(sketch(d, r)) }
+            s.push("]")
+            s
+        }
+        .Object { fields, rest } => {
+            let s = "{"
+            for f in fields { if s != "{" { s.push(", ") }; s.push(f.name); s.push(if f.optional { "?: " } else { ": " }); s.push(sketch(d, f.node)) }
+            if rest is .Some(r) { if s != "{" { s.push(", ") }; s.push("...: "); s.push(sketch(d, r)) }
+            s.push("}")
+            s
+        }
+        .Union { members, .. } => { let s = ""; for m in members { if s != "" { s.push("|") }; s.push(sketch(d, m)) }; s }
+        .Ref { to } => sketch(d, to)
+        _ => d.expected(at)
+    }
+}
+fn shown_shape(d: Doc) -> str { sketch(d, d.root) }
+fn finite() -> Doc { Doc.number().encode_to(Link.text().then(Step.number_from_string())) }
+fn longer_a(v: std.json.Value, _a: std.json.Value) -> bool { v.get_view("a") is .Some(x) && (x.as_str() ?? "").len() > 1 }
+fn long_a() -> Check { Check { id: "filter", expected: "a length > 1", run: longer_a } }
+fn a_is_b() -> Check { Check { id: "filter", expected: "a === b", run: { v, _a => v.get_view("a") is .Some(x) && v.get_view("b") is .Some(y) && x == y } } }
+fn ab() -> Doc { Doc.struct([.key("a", .string()), .key("b", .number())]) }
+
+test "shape: a struct with optional keys and defaults" {
+    let d = Doc.struct([
+        .key("name", .string([.min_length(1)])),
+        .optional("age", .int()),
+        .default("role", .literals(["admin", "user"]), .Str { value: "user" }),
+    ])
+    assert shown_shape(d) == "{name: string, age?: number, role: \"admin\"|\"user\"}"
+    assert told(d, "{\"name\":\"ann\"}", true) == "{\"name\":\"ann\",\"role\":\"user\"}"
+    assert told(d, "{\"name\":\"\",\"age\":1.5}", true) == "Expected a value with a length of at least 1\n  at [\"name\"]\nExpected an integer\n  at [\"age\"]"
+}
+test "shape: a message for a missing key" {
+    let d = Doc.struct([.key("a", .string(), missing: "this field is required")])
+    assert told(d, "{}", true) == "this field is required\n  at [\"a\"]"
+}
+test "shape: assign" {
+    let d = Doc.struct([.key("a", .string())]).extend([.key("b", .string())])?
+    assert told(d, "{\"a\":\"a\",\"b\":\"b\"}", true) == "{\"a\":\"a\",\"b\":\"b\"}"
+    assert told(d, "{\"b\":\"b\"}", true) == "Missing key\n  at [\"a\"]" && told(d, "{\"a\":\"a\"}", true) == "Missing key\n  at [\"b\"]"
+}
+test "shape: assign over a key" {
+    let d = Doc.struct([.key("a", .string()), .key("b", .string())]).extend([.key("b", .number()), .key("c", .number())])?
+    assert shown_shape(d) == "{a: string, b: number, c: number}"
+    assert told(d, "{\"a\":\"a\",\"b\":\"b\",\"c\":1}", true) == "Expected number\n  at [\"b\"]"
+}
+test "shape: assign and keep the rules" {
+    let d = Doc.struct([.key("a", .string()), .key("b", .string())]).checked([a_is_b()]).extend([.key("c", .string())], keep_checks: true)?
+    assert told(d, "{\"a\":\"a\",\"b\":\"a\",\"c\":\"c\"}", true) == "{\"a\":\"a\",\"b\":\"a\",\"c\":\"c\"}"
+    assert told(d, "{\"a\":\"\",\"b\":\"b\",\"c\":\"c\"}", true) == "Expected a === b"
+}
+test "shape: rules are left out otherwise" {
+    let d = Doc.struct([.key("a", .string()), .key("b", .string())]).checked([a_is_b()]).extend([.key("c", .string())])?
+    assert told(d, "{\"a\":\"\",\"b\":\"b\",\"c\":\"c\"}", true) == "{\"a\":\"\",\"b\":\"b\",\"c\":\"c\"}"
+}
+test "shape: merge" { assert shown_shape(ab().merge(Doc.struct([.key("b", .boolean()), .optional("c", .string())]))?) == "{a: string, b: boolean, c?: string}" }
+test "shape: pick" {
+    let d = ab().pick(["a"])?
+    assert shown_shape(d) == "{a: string}" && told(d, "{\"a\":\"a\"}", true) == "{\"a\":\"a\"}"
+}
+test "shape: omit" { assert shown_shape(ab().omit(["b"])?) == "{a: string}" }
+test "shape: a key that isn't there" {
+    let m = try { let _ = ab().pick(["z"])?; "" } catch { BadShape { message } => message }
+    let n = try { let _ = Doc.string().omit([])?; "" } catch { BadShape { message } => message }
+    assert m == "No such key: \"z\"" && n == "Not an object"
+}
+test "shape: evolve" { assert shown_shape(ab().partial(["a"])?) == "{a?: string, b: number}" }
+test "shape: evolveKeys" { assert shown_shape(ab().rename([("a", "A")])?) == "{A: string, b: number}" }
+test "shape: renameKeys" {
+    let d = Doc.struct([.key("a", .string()), .key("b", .number()), .key("c", .boolean())]).rename([("a", "A"), ("b", "B")])?
+    assert shown_shape(d) == "{A: string, B: number, c: boolean}"
+}
+test "shape: rename may swap, not clash" {
+    assert shown_shape(ab().rename([("a", "b"), ("b", "a")])?) == "{b: string, a: number}"
+    let m = try { let _ = ab().rename([("a", "b")])?; "" } catch { BadShape { message } => message }
+    assert m == "Duplicate key: \"b\""
+}
+test "shape: evolveEntries" {
+    let d = ab().map_fields({ _d, fields => fields[0].name = "A"; fields[0].optional = true })?
+    assert shown_shape(d) == "{A?: string, b: number}"
+}
+test "shape: optionalKey on every key" { assert shown_shape(ab().partial()?) == "{a?: string, b?: number}" }
+test "shape: mapOmit" { assert shown_shape(ab().map_fields({ _d, fields => for i in 0..fields.len() { if fields[i].name != "b" { fields[i].optional = true } } })?) == "{a?: string, b: number}" }
+test "shape: NullOr on every key" {
+    let d = ab().map_fields({ d, fields => for i in 0..fields.len() { let null = d.add(.Null); fields[i].node = d.union([fields[i].node, null]) } })?
+    assert shown_shape(d) == "{a: string|null, b: number|null}" && told(d, "{\"a\":null,\"b\":1}", true) == "{\"a\":null,\"b\":1}"
+}
+test "shape: requiredKey" {
+    let d = Doc.struct([.optional("a", .string()), .optional("b", .number())]).required()?
+    assert told(d, "{\"a\":\"a\",\"b\":1}", true) == "{\"a\":\"a\",\"b\":1}"
+    assert told(d, "{\"a\":\"a\"}", true) == "Missing key\n  at [\"b\"]" && told(d, "{\"b\":1}", true) == "Missing key\n  at [\"a\"]"
+}
+test "shape: a part of a recursive schema leaves the whole alone" {
+    let d = Doc.struct([.key("name", .string()), .key("kids", .array(.itself("Tree")))]).named("Tree").pick(["kids"])?
+    assert told(d, "{\"kids\":[{\"name\":\"a\",\"kids\":[]}]}", true) == "{\"kids\":[{\"name\":\"a\",\"kids\":[]}]}"
+    assert told(d, "{\"kids\":[{\"kids\":[]}]}", true) == "Missing key\n  at [\"kids\"][0][\"name\"]"
+}
+test "shape: schemas that contain each other" {
+    let expression = Doc.struct([.key("type", .literals(["expression"])), .key("value", .any_of([.number(), .itself("Operation")]))])
+    let d = Doc.struct([.key("type", .literals(["operation"])), .key("operator", .literals(["+", "-"])), .key("left", expression)]).named("Operation")
+    assert told(d, "{\"type\":\"operation\",\"operator\":\"+\",\"left\":{\"type\":\"expression\",\"value\":{\"type\":\"operation\",\"operator\":\"*\",\"left\":1}}}", true, .First).starts_with("Expected ")
+    let good = "{\"type\":\"operation\",\"operator\":\"+\",\"left\":{\"type\":\"expression\",\"value\":{\"type\":\"operation\",\"operator\":\"-\",\"left\":{\"type\":\"expression\",\"value\":1}}}}"
+    assert told(d, good, true) == good
+}
+test "shape: a record, and a struct with rest" {
+    assert told(Doc.record(.number()), "{\"a\":1,\"b\":\"x\"}", true) == "Expected number\n  at [\"b\"]"
+    let d = Doc.struct_with_rest([.key("a", .string())], .number())
+    assert told(d, "{\"a\":\"x\",\"b\":1}", true) == "{\"a\":\"x\",\"b\":1}" && told(d, "{\"a\":\"x\",\"b\":\"y\"}", true) == "Expected number\n  at [\"b\"]"
+}
+
+test "tuple: elements" {
+    let d = Doc.tuple([.string()])
+    assert told(d, "[\"a\"]", true) == "[\"a\"]" && told(d, "[]", true) == "Missing key\n  at [0]" && told(d, "[1]", true) == "Expected string\n  at [0]"
+    let o = Doc.tuple([.string()], 1)
+    assert told(o, "[]", true) == "[]" && shown_shape(o) == "[string?]"
+}
+test "tuple: with rest" {
+    let d = Doc.tuple_with_rest([.string()], .number())
+    assert told(d, "[\"a\",1,2]", true) == "[\"a\",1,2]" && told(d, "[\"a\",1,\"b\"]", true) == "Expected number\n  at [2]"
+}
+test "tuple: appendElement" { assert shown_shape(Doc.tuple([.string()]).map_elements({ d, items => items.push(d.include(Doc.number())) })?) == "[string, number]" }
+test "tuple: appendElements" { assert shown_shape(Doc.tuple([.string()]).map_elements({ d, items => items.push(d.include(Doc.number())); items.push(d.include(Doc.boolean())) })?) == "[string, number, boolean]" }
+fn three() -> Doc { Doc.tuple([.string(), .number(), .boolean()]) }
+test "tuple: pick" { assert shown_shape(three().map_elements({ _d, items => items = [items[0], items[2]] })?) == "[string, boolean]" }
+test "tuple: omit" { assert shown_shape(three().map_elements({ _d, items => items.swap(1, 2); items.truncate(2) })?) == "[string, boolean]" }
+test "tuple: evolve to optional" { assert shown_shape(Doc.tuple([.string(), .number()]).map_elements({ _d, _items => () }, 1)?) == "[string, number?]" }
+test "tuple: renameIndices" {
+    assert shown_shape(three().map_elements({ _d, items => items.swap(0, 1) })?) == "[number, string, boolean]"
+    assert shown_shape(three().map_elements({ _d, items => items.swap(0, 2) })?) == "[boolean, number, string]"
+}
+test "tuple: NullOr" {
+    let d = Doc.tuple([.string(), .number()]).map_elements({ d, items => for i in 0..items.len() { let null = d.add(.Null); items[i] = d.union([items[i], null]) } })?
+    assert shown_shape(d) == "[string|null, number|null]"
+}
+test "union: appendElement" { assert shown_shape(Doc.any_of([.string(), .number()]).map_members({ d, all => all.push(d.include(Doc.boolean())) })?) == "string|number|boolean" }
+test "union: evolve" { assert shown_shape(Doc.any_of([.string(), .number(), .boolean()]).map_members({ d, all => all[0] = d.list(all[0]); all[2] = d.list(all[2]) })?) == "[...string]|number|[...boolean]" }
+test "union: Array of every member" { assert shown_shape(Doc.any_of([.string(), .number()]).map_members({ d, all => for i in 0..all.len() { all[i] = d.list(all[i]) } })?) == "[...string]|[...number]" }
+test "literals: evolve" {
+    let d = Doc.any_of([Doc.struct([.key("_tag", .exactly(.Str { value: t.clone() })), .key(t, .string())]) for t in ["a", "b"]])
+    assert shown_shape(d) == "{_tag: \"a\", a: string}|{_tag: \"b\", b: string}"
+}
+test "literals: one of several" {
+    let d = Doc.literals(["red", "green"])
+    assert told(d, "\"red\"", true) == "\"red\"" && told(d, "\"blue\"", true) == "Expected \"red\" | \"green\""
+}
+test "a wrong kind is said before a broken rule, both ways" { assert told(Doc.string([.min_length(1)]), "null", true) == "Expected string" && told(Doc.string([.min_length(1)]), "null", false) == "Expected string" }
+test "null_or" { let d = Doc.string().null_or(); assert told(d, "null", true) == "null" && told(d, "1", true) == "Expected string | null" }
+test "one_of" { assert told(Doc.one_of([.number(), .any()]), "1", true) == "Expected exactly one member to match" }
+
+test "encodeKeys: a struct" {
+    let d = Doc.struct([.key("a", finite()), .key("b", finite())]).encode_keys([("a", "c")])?
+    assert told(d, "{\"c\":\"1\",\"b\":\"2\"}", true) == "{\"a\":1,\"b\":2}" && told(d, "{\"a\":1,\"b\":2}", false) == "{\"c\":\"1\",\"b\":\"2\"}"
+    assert told(d, "{\"b\":\"2\"}", true) == "Missing key\n  at [\"c\"]"
+    assert shown_shape(d.to_encoded()) == "{c: string, b: string}"
+}
+test "encodeKeys: a type" {
+    let d = of<Account>().encode_keys([("userName", "user_name")])?
+    let text = GOOD.replace("userName", "user_name")
+    let v = d.decode(json(text))?
+    assert v.get_view("userName") is .Some(_) && same_json(d.encode(v)?, json(text))
+}
+test "encodeKeys: keys may trade places" {
+    let d = ab().encode_keys([("a", "b"), ("b", "a")])?
+    assert told(d, "{\"b\":\"x\",\"a\":1}", true) == "{\"a\":\"x\",\"b\":1}"
+}
+test "encodeKeys: duplicate destinations" {
+    let m = try { let _ = ab().encode_keys([("a", "c"), ("b", "c")])?; "" } catch { BadShape { message } => message }
+    let n = try { let _ = ab().encode_keys([("a", "b")])?; "" } catch { BadShape { message } => message }
+    assert m == "Duplicate encoded keys: \"c\"" && n == "Duplicate encoded keys: \"b\""
+}
+
+test "extendTo: a struct" {
+    let d = Doc.struct([.key("a", .string()), .key("b", .number())]).extend_to([.key("c", .string())], { v, _n => .Ok(with_key(v, "c", .Str { value: "${v.get_view("a") is .Some(a) && a == json("\"1\"")}c" })) })?
+    assert told(d, "{\"a\":\"1\",\"b\":2}", true) == "{\"a\":\"1\",\"b\":2,\"c\":\"truec\"}"
+    assert told(d, "{\"a\":\"1\",\"b\":2,\"c\":\"1c2\"}", false) == "{\"a\":\"1\",\"b\":2}"
+}
+test "extendTo: members told apart by a key that isn't in the data" {
+    let d = Doc.any_of([Doc.struct([.key("radius", .number())]).with_tag("kind", "circle")?, Doc.struct([.key("side", finite())]).with_tag("kind", "square")?])
+    assert told(d, "{\"radius\":1}", true) == "{\"radius\":1,\"kind\":\"circle\"}" && told(d, "{\"side\":\"1\"}", true) == "{\"side\":1,\"kind\":\"square\"}"
+    assert told(d, "{\"radius\":1,\"kind\":\"circle\"}", false) == "{\"radius\":1}" && told(d, "{\"side\":1,\"kind\":\"square\"}", false) == "{\"side\":\"1\"}"
+}
+
+test "flip: text and number" {
+    let d = finite().checked([Check.greater_than(json("2"))]).flip().checked([Check.min_length(3)])
+    assert told(d, "2", true) == "Expected a value greater than 2" && told(d, "3", true) == "Expected a value with a length of at least 3"
+    assert told(d, "\"123\"", false) == "123"
+}
+test "flip: a rule about the data of a struct" {
+    let d = Doc.struct([.key("a", .string())]).flip().checked([long_a()]).flip()
+    assert told(d, "{\"a\":\"a\"}", true) == "Expected a length > 1" && told(d, "{\"a\":\"aa\"}", true) == "{\"a\":\"aa\"}"
+    assert told(d, "{\"a\":\"a\"}", false) == "Expected a length > 1" && told(d, "{\"a\":\"aa\"}", false) == "{\"a\":\"aa\"}"
+}
+test "flip: a rule about the data of a tuple and of a union" {
+    let t = Doc.tuple([.string()]).flip().checked([Check.min_length(1)]).flip()
+    assert told(t, "[\"a\"]", true) == "[\"a\"]" && told(t, "[\"a\"]", false) == "[\"a\"]"
+    let u = Doc.any_of([Doc.struct([.key("a", .string())])]).flip().checked([long_a()]).flip()
+    assert told(u, "{\"a\":\"a\"}", true) == "Expected a length > 1" && told(u, "{\"a\":\"a\"}", false) == "Expected a length > 1"
+}
+test "flip: a rule about the data, with keys renamed further out" {
+    let inner = Doc.struct([.key("a", .string())]).flip().checked([long_a()]).flip()
+    let d = Doc.struct([.key("b", .string())]).decode_to(inner, [Step { id: "bToA", decode: { v, _a => .Ok(json(v.encode().replace("\"b\"", "\"a\""))) }, encode: { v, _a => .Ok(json(v.encode().replace("\"a\"", "\"b\""))) } }])
+    assert told(d, "{\"b\":\"xx\"}", true) == "{\"a\":\"xx\"}" && told(d, "{\"b\":\"a\"}", true) == "Expected a length > 1"
+    assert told(d, "{\"a\":\"xx\"}", false) == "{\"b\":\"xx\"}" && told(d, "{\"a\":\"a\"}", false) == "Expected a length > 1"
+}
+test "flip: a whole type, there and back" {
+    let v = json(GOOD)
+    let value = of<Account>().decode(v)?
+    let f = of<Account>().flip()
+    assert same_json(f.decode(value)?, v) && same_json(f.encode(v)?, value)
+    let back = of<Account>().flip().flip()
+    assert same_json(back.decode(v)?, value) && same_json(back.encode(value)?, v)
+}
+
+test "to_type: values, not data" {
+    let d = Doc.struct([.default("a", finite().checked([Check.greater_than(json("2"))]), .Str { value: "3" })]).to_type()
+    assert told(d, "{\"a\":3}", true) == "{\"a\":3}" && told(d, "{\"a\":\"3\"}", true) == "Expected number\n  at [\"a\"]"
+    assert told(d, "{\"a\":1}", true) == "Expected a value greater than 2\n  at [\"a\"]" && told(d, "{}", true) == "Missing key\n  at [\"a\"]"
+}
+test "to_encoded: data, not values" {
+    let d = Doc.struct([.default("a", finite().checked([Check.greater_than(json("2"))]), .Str { value: "3" }), .key("b", .string([.min_length(2)]))]).to_encoded()
+    assert shown_shape(d) == "{a?: string, b: string}" && told(d, "{\"a\":\"1\",\"b\":\"xx\"}", true) == "{\"a\":\"1\",\"b\":\"xx\"}"
+    assert told(d, "{\"b\":\"x\"}", true) == "Expected a value with a length of at least 2\n  at [\"b\"]"
+}
+test "decodeTo: twice, with rules between" {
+    let d = Doc.string().checked([Check.max_length(2)]).decode_to(finite().to_type().checked([Check.greater_than(json("2"))]), [Step.number_from_string()])
+    assert told(d, "\"3\"", true) == "3" && told(d, "\"1\"", true) == "Expected a value greater than 2" && told(d, "\"100\"", true) == "Expected a value with a length of at most 2"
+    assert told(d, "100", false) == "Expected a value with a length of at most 2" && told(d, "3", false) == "\"3\""
+}
+test "catchDecoding" {
+    let d = Doc.string().catch_decoding(json("\"b\"")).checked([Check.min_length(1)])
+    assert told(d, "\"a\"", true) == "\"a\"" && told(d, "null", true) == "\"b\"" && told(d, "\"\"", true) == "Expected a value with a length of at least 1"
+    assert told(d, "\"a\"", false) == "\"a\"" && told(Doc.string().catch_decoding(json("0")), "null", false) == "Expected string"
+}
+test "catchDecoding: an object with a tag" {
+    let d = Doc.struct([.key("_tag", .literals(["A"])), .key("a", .string())]).catch_decoding(json("{\"_tag\":\"A\",\"a\":\"-\"}"))
+    assert told(d, "{\"_tag\":\"A\",\"a\":1}", true) == "{\"_tag\":\"A\",\"a\":\"-\"}"
+}
+test "catchEncoding" {
+    let d = Doc.number().catch_encoding(json("0"))
+    assert told(d, "1", false) == "1" && told(d, "null", false) == "0" && told(d, "1", true) == "1" && told(d, "null", true).starts_with("Expected ")
+}
+
+test "withDecodingDefault: the data's default" {
+    let d = Doc.struct([.default("a", finite(), .Str { value: "1" })])
+    assert told(d, "{}", true) == "{\"a\":1}" && told(d, "{\"a\":\"2\"}", true) == "{\"a\":2}" && told(d, "{\"a\":null}", true) == "Expected string\n  at [\"a\"]"
+    assert told(d, "{\"a\":1}", false) == "{\"a\":\"1\"}"
+}
+test "withDecodingDefault: nested" {
+    let d = Doc.struct([.default("a", .struct([.default("b", finite(), .Str { value: "1" })]), json("{}"))])
+    assert told(d, "{}", true) == "{\"a\":{\"b\":1}}" && told(d, "{\"a\":{}}", true) == "{\"a\":{\"b\":1}}" && told(d, "{\"a\":{\"b\":\"2\"}}", true) == "{\"a\":{\"b\":2}}"
+    assert told(d, "{\"a\":{\"b\":null}}", true) == "Expected string\n  at [\"a\"][\"b\"]"
+}
+test "annotate" {
+    let d = Doc.string().annotate(title: "T", expected: "a name").annotate(description: "D")
+    assert d.nodes[d.root].note.title == "T" && d.nodes[d.root].note.description == "D" && told(d, "1", true) == "Expected a name"
+}
+
+fn shapes() -> Doc fails { BadShape } {
+    Doc.any_of([
+        .struct([.key("_tag", .literals(["A"])), .key("a", .string())]),
+        .struct([.key("_tag", .exactly(json("1"))), .key("c", .boolean())]),
+        .any_of([.struct([.key("_tag", .exactly(json("\"B\""))), .key("b", finite())])]),
+    ])
+}
+test "toTaggedUnion: cases, guards, isAnyOf" {
+    let d = shapes()?
+    let c = d.to_tagged_union()?
+    assert c.names() == ["A", "1", "B"]
+    let a = json("{\"_tag\":\"A\",\"a\":\"a\"}")
+    let one = json("{\"_tag\":1,\"c\":true}")
+    let b = json("{\"_tag\":\"B\",\"b\":1}")
+    assert c.is_any_of(a, ["A", "1"]) && c.is_any_of(one, ["A", "1"]) && !c.is_any_of(b, ["A", "1"])
+    assert d.guard(c, "A", a) && !d.guard(c, "A", json("{\"_tag\":\"A\",\"a\":1}"))
+    assert d.guard(c, "1", one) && !d.guard(c, "1", json("{\"_tag\":1,\"c\":1}"))
+    assert d.guard(c, "B", b) && !d.guard(c, "B", json("{\"_tag\":\"B\",\"b\":\"b\"}"))
+}
+test "toTaggedUnion: match" {
+    let d = shapes()?
+    let c = d.to_tagged_union()?
+    let say = [match c.of(json(t)) { .Some(x) => x.name.clone(), .None => "fallback" } for t in ["{\"_tag\":\"A\"}", "{\"_tag\":1}", "{\"_tag\":\"B\"}", "{\"_tag\":\"C\"}", "{}"]]
+    assert say == ["A", "1", "B", "fallback", "fallback"]
+    assert c.at("B") is .Some(at) && sketch(d, at) == "{_tag: \"B\", b: number}"
+}
+test "toTaggedUnion: another tag" {
+    let d = Doc.tagged_union([("A", .struct([.key("type", .literals(["TypeA"]))])), ("B", .struct([.key("type", .literals(["TypeB"]))]))])?
+    assert d.to_tagged_union("type")?.names() == ["TypeA", "TypeB"] && d.to_tagged_union()?.names() == ["A", "B"]
+}
+fn cases_of(d: Doc, tag: str) -> str { try { "${d.to_tagged_union(tag)?.all.len()}" } catch { BadShape { message } => message } }
+test "toTaggedUnion: duplicate discriminants" {
+    let d = Doc.any_of([.struct([.key("event", .exactly(json("\"A\"")))]), .any_of([.struct([.key("event", .exactly(json("\"B\"")))]), .struct([.key("event", .exactly(json("\"A\"")))])])])
+    assert cases_of(d, "event") == "Duplicate discriminant: A"
+    assert cases_of(Doc.any_of([.struct([.key("event", .exactly(json("1")))]), .struct([.key("event", .exactly(json("\"1\"")))])]), "event") == "Duplicate discriminant: 1"
+}
+test "toTaggedUnion: an empty union, and what isn't one" {
+    assert cases_of(Doc.any_of([]), "event") == "0" && cases_of(Doc.string(), "event") == "Not a union" && cases_of(Doc.any_of([ab()]), "event") == "No literal found"
+}
+test "toTaggedUnion: a type" {
+    let d = of<Plan2>()
+    assert cases_of(d, "_tag") != "0"
+}
+test "TaggedUnion: a case keeps its own tag" {
+    let d = Doc.tagged_union([("Original", .struct([.key("_tag", .exactly(json("\"Override\"")))]))])?
+    assert d.to_tagged_union()?.names() == ["Override"] && told(d, "{\"_tag\":\"Override\"}", true) == "{\"_tag\":\"Override\"}"
+}
+test "TaggedUnion" {
+    let d = Doc.tagged_union([("A", .struct([.key("a", .string())])), ("C", .struct([.key("c", .boolean())])), ("B", .struct([.key("b", finite())]))])?
+    assert shown_shape(d) == "{_tag: \"A\", a: string}|{_tag: \"C\", c: boolean}|{_tag: \"B\", b: number}"
+    let c = d.to_tagged_union()?
+    assert d.guard(c, "B", json("{\"_tag\":\"B\",\"b\":1}")) && !d.guard(c, "B", json("{\"_tag\":\"B\",\"a\":\"a\"}")) && !d.guard(c, "C", json("{\"_tag\":\"C\",\"c\":1}"))
+    assert told(d, "{\"_tag\":\"B\",\"b\":\"x\"}", true) == "Expected a string representing a finite number\n  at [\"b\"]"
+}
+
+fn secret_n() -> Doc { Doc.struct([.key("n", finite().annotate(secret: true))]) }
+test "shape: a secret stays one on either side" {
+    let seen = "{\"n\":\"<redacted>\"}"
+    assert secret_n().to_encoded().redacted(json("{\"n\":\"12\"}")).encode() == seen && secret_n().to_type().redacted(json("{\"n\":12}")).encode() == seen
+    assert secret_n().flip().redacted(json("{\"n\":12}")).encode() == seen && secret_n().flip().redacted(json("{\"n\":\"12\"}"), .Value).encode() == seen
+    assert secret_n().partial()?.redacted(json("{\"n\":\"12\"}")).encode() == seen
+}

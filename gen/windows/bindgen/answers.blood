@@ -1,0 +1,355 @@
+/// Interfaces that a program may have objects of its own for: `when_drop` takes a closure that gets and gives what `drop` does.
+namespace windows_bindgen
+
+struct Answer {
+    /// What C calls it with, and the names for that.
+    raws: Vec<str>,
+    binds: Vec<str>,
+    /// What the program's closure gets, and how to say it.
+    types: Vec<str>,
+    gets: Vec<str>,
+    /// What it gives, a name for that, and how it goes to where C wants it.
+    outs: Vec<(str, str, str)>,
+    notes: Vec<str>,
+    /// The object that goes by the interface that C asks for: this call also gives the code.
+    last: str,
+}
+
+fn note_objects(f: Function, mut taken: Set<str>, mut given: Set<str>) {
+    for a in f.args {
+        if a.ty.stars == 1 && !a.is_out { let _ = taken.insert(a.ty.name.clone()) }
+        if a.ty.stars == 2 { let _ = given.insert(a.ty.name.clone()) }
+    }
+    if f.result.ty.stars > 0 { let _ = given.insert(f.result.ty.name.clone()) }
+}
+
+/// Those that some function takes and none gives: only a program can have made them. `more` has others that are worth it, and
+/// with a `-` those that Windows makes in ways which do not say so.
+fn Model.find_answered(mut m: Model, more: Set<str>) {
+    let taken: Set<str> = Set.new()
+    let given: Set<str> = Set.new()
+    for s in m.spaces.values_view() {
+        for f in s.functions { note_objects(f, mut taken, mut given) }
+        for k in s.kinds { if k.sort == .Interface { for f in k.methods { note_objects(f, mut taken, mut given) } } }
+    }
+    for name in m.at.keys_view().to_vec() {
+        let k = m.kinds.lookup(name) ?? continue
+        if k.sort != .Interface || last_part(name) == "IUnknown" { continue }
+        if more.contains("-${last_part(name)}") || !(taken.contains(name) && !given.contains(name) || more.contains(last_part(name))) { continue }
+        // What it is made from comes with it.
+        let up = name.clone()
+        while !up.is_empty() && last_part(up) != "IUnknown" {
+            let _ = m.answered.insert(up.clone())
+            up = match m.kinds.lookup(up) { .Some(p) => p.parent.clone(), .None => "" }
+        }
+    }
+}
+
+/// How a method is named in `when_…`: `OnFileOk` is `when_file_ok`.
+fn when_name(own: str) -> str {
+    let plain = if own.ends_with("_") { own[0..own.len() - 1].clone() } else { own.clone() }
+    "when_${if plain.starts_with("on_") { plain[3..plain.len()].clone() } else { plain }}"
+}
+
+/// Whether C knows from the result that a method is not answered.
+fn Model.can_refuse(m: Model, f: Function) -> bool { f.result.ty.stars == 0 && (try { m.shape(f.result.ty.name)? } catch { Unsupported { .. } => Shape.Void }) == Shape.Hresult }
+
+/// The part of an interface's page for objects of one's own. `first` is the place of its first method in the table.
+fn Writer.write_answers(mut w: Writer, m: Model, k: Kind, parent: str, first: u64, service: str, mut page: emit.Page) {
+    let label = last_part(k.name)
+    page.section("For an object of your own that is one: see `${w.win32("Class")}`")
+    let asks = ""
+    let taken = emit.Taken.new()
+    let all: Vec<(Vec<str>, str)> = []
+    for n in 0..k.methods.len() {
+        let f = k.methods[n]
+        let own = when_name(method_name(f, k.methods))
+        if w.by_hand.contains("$label.$own") { continue }
+        let slot = first + n
+        if !m.can_refuse(f) { asks.push("        c.asks($label.iid(), $slot, \"${f.name}\")\n") }
+        let made = try { Option.Some(w.answer(m, f, k.name, slot, service, own)?) } catch {
+            Unsupported { why } => {
+                w.skipped.push(emit.Skipped { owner: "$label, of your own", name: f.name.clone(), why })
+                .None
+            }
+        }
+        let .Some((code, notes)) = made else { continue }
+        let free = taken.claim(own)
+        let doc = m.about("$label.${f.name}", f.since)
+        if !notes.is_empty() { doc.push("") }
+        for x in notes { for l in emit.wrapped(x) { doc.push(l.clone()) } }
+        all.push((doc, if free == own { code } else { code.replace("pub fn $label.$own", "pub fn $label.$free") }))
+    }
+    let class = w.win32("Class")
+    let count = first + k.methods.len()
+    let above = if parent.ends_with("IUnknown") { "" } else { "    $parent.implement(mut c)\n" }
+    let add = "c.add($label.iid(), $parent.iid(), $count)"
+    let body = if asks.is_empty() { "    let _ = $add\n" } else { "    if $add {\n$asks    }\n" }
+    page.define(["Says that the class has this interface. Each `when_…` does so too."], "pub fn $label.implement(mut c: $class) needs { ${w.win32("Classes")} } {\n$above$body}")
+    for (doc, code) in all {
+        page.define(doc, "@inline\n$code")
+        w.written += 1
+    }
+}
+
+fn Writer.answer(mut w: Writer, m: Model, f: Function, receiver: str, slot: u64, service: str, name: str) -> (str, Vec<str>) fails { Unsupported } {
+    let own = last_part(receiver)
+    let a = Answer { raws: [w.win32("Ref")], binds: ["this"], types: [own.clone()], gets: ["${w.win32("Interface")}.wrap(this)"], outs: [], notes: [], last: "" }
+    let names = emit.Taken.new()
+    for x in ["this", "f", "c", "it", "why", "code", "result"] { let _ = names.claim(x) }
+    for p in m.packages { let _ = names.claim(p.name) }
+    let labels: Vec<str> = []
+    for x in f.args { labels.push(claim_plain(mut names, x.name)) }
+    let result = m.shape(f.result.ty.name)?
+    if f.result.ty.stars > 0 { fail Unsupported { why: "a result that is an address" } }
+    if result is .Struct(_) { fail Unsupported { why: "a result that is a struct" } }
+    let counters = w.counters(m, f)?
+    let kind_of = asked_kind(f)
+    for i in 0..f.args.len() {
+        let x = f.args[i]
+        let label = labels[i].clone()
+        let s = m.shape(x.ty.name)?
+        if x.reserved {
+            a.raws.push(if x.ty.stars > 0 { "u64" } else { w.raw_type(m, s)? })
+            a.binds.push("_")
+            continue
+        }
+        if counters.lookup(i) is .Some(of) && x.ty.stars == 0 {
+            a.raws.push(w.raw_type(m, s)?)
+            a.binds.push(label.clone())
+            // What comes knows how much it is.
+            let is_wanted = false
+            for y in of { if f.args[y.of].is_out { is_wanted = true } }
+            if is_wanted { a.types.push(w.raw_type(m, s)?); a.gets.push(label.clone()) }
+            continue
+        }
+        if kind_of is .Some((asked, given)) && given == i {
+            a.raws.push("u64")
+            a.binds.push(label.clone())
+            let iid = labels[asked].clone()
+            a.outs.push(("${w.win32("Owned")}<${w.win32("IUnknown")}>", label.clone(), ""))
+            a.last = "${w.win32("put_as")}($label, $iid, ${label}_it)"
+            continue
+        }
+        if x.is_array || x.sized_by is .Some(_) {
+            if w.answer_array(m, f, x, s, label, labels, counters, i, mut a)? { continue }
+        }
+        w.answer_one(m, f, x, s, label, mut a)?
+    }
+    w.answer_result(m, f, own, result, slot, service, name, move a)?
+}
+
+/// Whether it is an array whose length C says.
+fn Writer.answer_array(w: Writer, m: Model, f: Function, x: Arg, s: Shape, label: str, labels: [str], counters: Map<u64, Vec<Counter>>, i: u64, mut a: Answer) -> bool fails { Unsupported } {
+    let t = w.element(m, x, s)?
+    if s is .Callback(_) || x.is_in && x.is_out { return false }
+    let count = ""
+    if x.fixed is .Some(n) && x.counted_by is .None {
+        if n < 2 { return false }
+        count = "$n"
+    } else {
+        for at in counters.keys_view() { for y in counters.get(at) ?? [] {
+            if y.of != i { continue }
+            let n = m.shape(f.args[at].ty.name)?
+            let of = w.raw_type(m, n)?
+            count = if f.args[at].ty.stars > 0 { "${w.win32("seen")}<$of>(${labels[at]}, 0)" } else { labels[at].clone() }
+            if of != "u64" { count.push(".to_u64()") }
+            if y.by_bytes && t != "u8" { if s is .Struct(_) { return false }; count = "$count / std.mem.size_of<$t>()" }
+        } }
+    }
+    if count.is_empty() { return false }
+    a.raws.push("u64")
+    a.binds.push(label.clone())
+    let is_text = x.ty.stars == 0 && (s == Shape.Text || s == Shape.Narrow)
+    if x.is_out {
+        if is_text && s == Shape.Text { a.outs.push(("str", label.clone(), "${w.win32("put_text_in")}($label, $count, ${label}_it)")) } else {
+            a.outs.push(("Vec<$t>", label.clone(), "${w.win32("put_all")}<$t>($label, $count, ${label}_it)"))
+            if t == w.win32("Ref") { a.notes.push("Each object in `$label` goes with a reference: `into_ref` makes one of an `Owned`.") }
+        }
+        return true
+    }
+    a.types.push(if is_text && s == Shape.Text { "str" } else { "Vec<$t>" })
+    a.gets.push(if is_text && s == Shape.Text { "std.utf16.utf16_to_utf8_lossy(${w.win32("row")}<u16>($label, $count))" } else { "${w.win32("row")}<$t>($label, $count)" })
+    true
+}
+
+/// What the closure has to make sense of itself.
+fn Answer.address(mut a: Answer, label: str) {
+    a.raws.push("u64")
+    a.binds.push(label.clone())
+    a.types.push("u64")
+    a.gets.push(label.clone())
+    a.notes.push("`$label` is an address.")
+}
+
+/// What C has room for at an address.
+fn Answer.gives(mut a: Answer, t: str, way: str, label: str) {
+    a.raws.push("u64")
+    a.binds.push(label.clone())
+    a.outs.push((t.clone(), label.clone(), way.clone()))
+}
+
+fn Writer.answer_one(w: Writer, m: Model, f: Function, x: Arg, s: Shape, label: str, mut a: Answer) fails { Unsupported } {
+    let runtime = w.win32("Interface")
+    if x.ty.stars == 0 {
+        match s {
+            .Text | .Narrow => {
+                if x.is_out { a.address(label); return }
+                a.raws.push("u64")
+                a.binds.push(label.clone())
+                let read = "${w.win32(if s == Shape.Text { "text_at" } else { "narrow_text_at" })}($label)"
+                a.types.push(if x.optional { "Option<str>" } else { "str" })
+                a.gets.push(if x.optional { read } else { "$read ?? \"\"" })
+            }
+            .Bstr => {
+                a.raws.push("u64")
+                a.binds.push(label.clone())
+                a.types.push("str")
+                a.gets.push("${w.win32("bstr_at")}($label)")
+            }
+            .Callback(_) | .Address | .Void => a.address(label)
+            .Struct(k) => {
+                let t = w.name_of(m, k)?
+                a.binds.push(label.clone())
+                a.types.push(t.clone())
+                // One of the size of a number comes as that number, and others by their address.
+                match m.sized(x.ty).size {
+                    1 | 2 | 4 | 8 => {
+                        let n = m.sized(x.ty).size * 8
+                        a.raws.push("u$n")
+                        a.gets.push("${w.win32("from_bits")}<$t>($label${if n == 64 { "" } else { ".to_u64()" }})")
+                    }
+                    _ => {
+                        a.raws.push(t)
+                        a.gets.push(label.clone())
+                    }
+                }
+            }
+            .Interface(_) | .Object => fail Unsupported { why: "an object that is no address" }
+            _ => {
+                a.raws.push(w.raw_type(m, s)?)
+                a.binds.push(label.clone())
+                a.types.push(w.type_(m, s)?)
+                a.gets.push(w.from_raw(m, s, label)?)
+            }
+        }
+        return
+    }
+    let is_object = s is .Interface(_) || s == Shape.Object
+    let kind = match s { .Interface(k) => w.name_of(m, k)?, .Object => w.win32("IUnknown"), _ => "" }
+    if x.ty.stars == 1 && is_object && !x.is_out {
+        let r = w.win32("Ref")
+        a.binds.push(label.clone())
+        a.raws.push(if x.optional { "Option<$r>" } else { r })
+        a.types.push(if x.optional { "Option<$kind>" } else { kind })
+        a.gets.push(if x.optional { "${w.win32("wrap_some")}($label)" } else { "$runtime.wrap($label)" })
+        return
+    }
+    if x.is_out && !x.is_in {
+        if x.ty.stars == 2 && is_object {
+            let is_sure = m.can_refuse(f) && !x.optional && !f.many_good
+            let owned = "${w.win32("Owned")}<$kind>"
+            a.gives(if is_sure { owned } else { "Option<$owned>" }, "${w.win32(if is_sure { "put_object" } else { "put_some" })}($label, ${label}_it)", label)
+            return
+        }
+        if x.ty.stars == 1 && s == Shape.Text { a.gives("str", "${w.win32("put_text")}($label, ${label}_it)", label); return }
+        if x.ty.stars == 1 && s == Shape.Bstr { a.gives("str", "${w.win32("put_bstr")}($label, ${label}_it)", label); return }
+        if x.ty.stars > 1 || s == Shape.Void || is_object || s == Shape.Narrow || s is .Callback(_) { a.address(label); return }
+        a.gives(w.type_(m, s)?, "${w.win32("put")}<${w.raw_type(m, s)?}>($label, ${w.to_raw(m, s, "${label}_it")})", label)
+        return
+    }
+    if x.ty.stars == 1 && x.is_in && x.is_out && !is_object && s != Shape.Void && s != Shape.Text && s != Shape.Narrow && s != Shape.Bstr && !(s is .Callback(_)) {
+        // It gets what is there, and what it gives takes the place of that.
+        let t = w.raw_type(m, s)?
+        a.raws.push("u64")
+        a.binds.push(label.clone())
+        a.types.push(w.type_(m, s)?)
+        a.gets.push(w.from_raw(m, s, "${w.win32("seen")}<$t>($label, ${w.zero(m, s)?})")?)
+        a.outs.push((w.type_(m, s)?, label.clone(), "${w.win32("put")}<${w.raw_type(m, s)?}>($label, ${w.to_raw(m, s, "${label}_it")})"))
+        return
+    }
+    if x.ty.stars == 1 && !x.is_out {
+        if s is .Struct(_) || s == Shape.Guid {
+            let t = w.raw_type(m, s)?
+            let asked = if x.optional { "Option<$t>" } else { t }
+            a.raws.push(asked.clone())
+            a.binds.push(label.clone())
+            a.types.push(asked)
+            a.gets.push(label.clone())
+            return
+        }
+        if !is_object && s != Shape.Void && s != Shape.Text && s != Shape.Narrow && s != Shape.Bstr && !(s is .Callback(_)) && !x.optional {
+            let t = w.raw_type(m, s)?
+            a.raws.push("u64")
+            a.binds.push(label.clone())
+            a.types.push(w.type_(m, s)?)
+            a.gets.push(w.from_raw(m, s, "${w.win32("seen")}<$t>($label, ${w.zero(m, s)?})")?)
+            return
+        }
+    }
+    a.address(label)
+}
+
+/// Whether a body calls one of the helpers.
+fn Writer.has_call(w: Writer, names: [str], body: str) -> bool {
+    for n in names { if body.contains("${w.win32(n)}(") || body.contains("${w.win32(n)}<") { return true } }
+    false
+}
+
+fn Writer.answer_result(mut w: Writer, m: Model, f: Function, own: str, result: Shape, slot: u64, service: str, name: str, move a: Answer) -> (str, Vec<str>) fails { Unsupported } {
+    let can_fail = result == Shape.Hresult || result == Shape.Code
+    let types: Vec<str> = []
+    let its: Vec<str> = []
+    let told: Vec<str> = []
+    let is_code_given = result == Shape.Hresult && f.many_good
+    if is_code_given {
+        types.push("i32")
+        its.push("code")
+        told.push("the number")
+        a.notes.push("The number tells the ways to go well apart: 0 is `S_OK`, 1 `S_FALSE`.")
+    } else if !can_fail && result != Shape.Void {
+        types.push(w.type_(m, result)?)
+        its.push("result")
+        told.push("what it returns")
+    }
+    let puts: Vec<str> = []
+    for (t, label, put) in a.outs {
+        types.push(t.clone())
+        its.push("${label}_it")
+        told.push("`$label`")
+        if !put.is_empty() { puts.push(put.clone()) }
+    }
+    if types.len() > 1 { a.notes.push("It gives ${std.text.join(told, ", ")}.") }
+    let given = if types.is_empty() { "()" } else if types.len() == 1 { types[0].clone() } else { "(${std.text.join(types, ", ")})" }
+    let it = if its.is_empty() { "_" } else if its.len() == 1 { its[0].clone() } else { "(${std.text.join(its, ", ")})" }
+    let gives = if can_fail { "Result<$given, ${w.win32("Error")}>" } else { given }
+    let raw = if result == Shape.Void { "()" } else { w.raw_type(m, result)? }
+    let call = "f(${std.text.join(a.gets, ", ")})"
+    let body = ""
+    if can_fail {
+        let code = if is_code_given { "code" } else if a.last.is_empty() { "0" } else { a.last.clone() }
+        let err = if result == Shape.Hresult { "why.code" } else { "why.code.to_u32() & 0xFFFF" }
+        if puts.is_empty() { body = "        match $call {\n            .Ok($it) => $code\n            .Err(why) => $err\n        }\n" } else {
+            body = "        match $call {\n            .Ok($it) => {\n"
+            for p in puts { body.push("                $p\n") }
+            body.push("                $code\n            }\n            .Err(why) => $err\n        }\n")
+        }
+    } else if puts.is_empty() {
+        body = "        ${if result == Shape.Void { call } else { w.to_raw(m, result, call) }}\n"
+    } else {
+        body = "        let $it = $call\n"
+        for p in puts { body.push("        $p\n") }
+        if result != Shape.Void { body.push("        ${w.to_raw(m, result, "result")}\n") }
+    }
+    let label = "${name}"
+    let unique = w.declare_method(service, "${emit.listed("    ", "fn $label", ["plan: u64", "of: ${w.win32("Guid")}", "at: u32", "f: |${std.text.join(a.raws, ", ")}| -> $raw"], " -> i32 = \"blood_win32_class_when\"")}\n", label)
+    let _ = w.symbols.insert("blood_win32_class_when")
+    let needs: Vec<str> = [service.clone(), w.win32("Classes")]
+    // Which helpers need what.
+    if w.has_call(["text_at", "narrow_text_at", "bstr_at", "put_object", "put_some", "put_as", "put_text", "put_bstr"], body) { needs.push(w.win32("Runtime")) }
+    if w.has_call(["put_object", "put_some", "put_as"], body) { needs.push(w.win32("Unknown")) }
+    if w.has_call(["put", "put_object", "put_some", "put_as", "put_text", "put_bstr", "put_all", "put_text_in", "row", "seen", "from_bits"], body) { needs.push("std.Unsafe") }
+    let head = emit.listed("", "pub fn $own.$name", ["mut c: ${w.win32("Class")}", "f: |${std.text.join(a.types, ", ")}| -> $gives"], " needs { ${std.text.join(needs, ", ")} } {")
+    let code = "$head\n    $own.implement(mut c)\n    c.note($service.$unique(c.plan(), $own.iid(), $slot, { ${std.text.join(a.binds, ", ")} =>\n$body    }), \"${f.name}\")\n}"
+    (code, a.notes.clone())
+}

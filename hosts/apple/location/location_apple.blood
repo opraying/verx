@@ -1,0 +1,115 @@
+/// Where the device is, as Apple's systems know it.
+///
+/// ```blood
+/// provide { ui_uikit.UIKit, location_apple.Core } { app() }
+/// ```
+///
+/// The app has to say what for, in its Info.plist: `NSLocationWhenInUseUsageDescription`, or on a Mac `NSLocationUsageDescription`. The
+/// user may let it know only roughly; then `within` is some kilometers.
+namespace location_apple
+
+pub bundle Parts = { corelocation.CoreLocation, objc.NotTvOs, objc.Subclasses, objc.Runtime, bell.Ringing }
+
+pub layer Core: location.Locator needs { Parts } {
+    let trail: std.sync.Mutex<Trail> = std.sync.Mutex.new(Trail {});
+    defer closed(move trail);
+    fn follow(meters: f64) { trail.with { mut t => t.follow(meters) } }
+    fn now() -> location.Found { trail.with { mut t => t.now() } }
+    fn end() { trail.with { mut t => t.end() } }
+}
+
+/// Who follows, if somebody does, or why nobody can.
+struct Trail { followers: Vec<Follower> = [], lost: Option<trouble.Trouble> = .None }
+
+fn closed(move trail: std.sync.Mutex<Trail>) needs { Parts } {
+    let Trail { followers, .. } = std.sync.Mutex.into_inner(move trail)
+    std.Vec.drain_with(move followers) { move f => f.end() }
+}
+
+fn Trail.follow(mut t: Trail, meters: f64) needs { Parts } {
+    t.lost = .None
+    if !t.followers.is_empty() { t.followers[0].within(meters); return }
+    try { t.followers.push(Follower.open(meters)?) } catch { why => t.lost = .Some(why) }
+}
+
+fn Trail.now(t: Trail) -> location.Found needs { Parts } { if t.lost is .Some(why) { .Not(why.clone()) } else if t.followers.is_empty() { .Looking } else { t.followers[0].now() } }
+
+fn Trail.end(mut t: Trail) needs { Parts } {
+    t.lost = .None
+    std.Vec.drain_with(std.mem.take(mut t.followers)) { move f => f.end() }
+}
+
+linear struct Follower { manager: objc.Owned<corelocation.ClLocationManager>, ear: objc.Owned<foundation.NsObject> }
+
+fn Follower.open(meters: f64) -> Follower needs { Parts } fails { trouble.Trouble } {
+    // Without saying what for, the user is never asked, and nothing ever comes.
+    if !says_what_for() { fail trouble.refused("The app does not say what it needs to know the place for") }
+    let ear = ear()?
+    let manager = corelocation.ClLocationManager.new()
+    manager.get().set_delegate(.Some(ear.get()))
+    reach(manager.get(), meters)
+    manager.get().request_when_in_use_authorization()
+    manager.get().start_updating_location()
+    Follower { manager, ear }
+}
+
+fn reach(m: corelocation.ClLocationManager, meters: f64) needs { Parts } {
+    m.set_desired_accuracy(meters.max(1.0))
+    m.set_distance_filter(meters.max(1.0))
+}
+
+fn Follower.within(f: Follower, meters: f64) needs { Parts } { reach(f.manager.get(), meters) }
+
+/// Classes last as long as the process, so the second time it is there already.
+fn ear() -> objc.Owned<foundation.NsObject> needs { Parts } fails { trouble.Trouble } {
+    if objc.Runtime.get_class(c"BloodPlaceEar") is .Some(there) { return objc.adopted<foundation.NsObject>(foundation.SysO.ns_object_new(objc.Objects.alloc(there))) }
+    let c = objc.Subclass.new("BloodPlaceEar", foundation.SysO.ns_object_class())
+    // The tag is what went wrong last: 0 is nothing.
+    corelocation.ClLocationManagerDelegate.on_location_manager_did_update_locations(mut c, corelocation.Bodies.of_object_object { this, _, _ => { this.set_tag(0); bell.Bell.named(location.MOVED).ring() } })
+    corelocation.ClLocationManagerDelegate.on_location_manager_did_fail_with_error(mut c, corelocation.Bodies.of_object_object { this, _, e => { this.set_tag(if e.to<foundation.NsError>().code() == 0 { 1 } else { 2 }); bell.Bell.named(location.MOVED).ring() } })
+    corelocation.ClLocationManagerDelegate.on_location_manager_did_change_authorization(mut c, corelocation.Bodies.of_object { this, m =>
+        // While the question is open the system already says no once, and then it does not look any more.
+        this.set_tag(0)
+        let manager = m.to<corelocation.ClLocationManager>()
+        if may(manager) == .Yes { manager.start_updating_location() }
+        bell.Bell.named(location.MOVED).ring()
+    })
+    try { c.finish()?.make<foundation.NsObject>() } catch { objc.SubclassError { .. } => fail trouble.failed("The device cannot tell the app where it is") }
+}
+
+fn says_what_for() -> bool needs { foundation.Foundation } {
+    let main = foundation.NsBundle.main_bundle()
+    let there = false
+    for key in ["NSLocationUsageDescription", "NSLocationWhenInUseUsageDescription"] {
+        let name = foundation.NsString.from_str(key)
+        if objc.release_some(main.get().object_for_info_dictionary_key(name.get())) { there = true }
+        name.release()
+    }
+    main.release()
+    there
+}
+
+fn Follower.now(f: Follower) -> location.Found needs { Parts } {
+    match may(f.manager.get()) { .No => return .Not(trouble.refused("The place is turned off for this app in the system settings")), .Unasked => return .Looking, .Yes => {} }
+    if move f.manager.get().location() is .Some(l) {
+        let at = l.get().coordinate()
+        let s = location.Spot { north: at.latitude, east: at.longitude, within: l.get().horizontal_accuracy() }
+        l.release()
+        return .At(s)
+    }
+    // 1 only says that it is still looking.
+    match f.ear.get().handle().tag() { 0 | 1 => .Looking, _ => .Not(trouble.not_now("The device cannot find out where it is")) }
+}
+
+@derive(Copy, Eq)
+enum May { Unasked, No, Yes }
+
+fn may(m: corelocation.ClLocationManager) -> May needs { Parts } { match m.authorization_status().to_raw() { 0i32 => .Unasked, 1i32 | 2i32 => .No, _ => .Yes } }
+
+fn Follower.end(move f: Follower) needs { Parts } {
+    let Follower { manager, ear } = f
+    manager.get().stop_updating_location()
+    manager.get().set_delegate(.None)
+    manager.release()
+    ear.release()
+}

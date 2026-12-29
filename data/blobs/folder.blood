@@ -1,0 +1,142 @@
+namespace blobs
+
+/// Why a folder could not be opened.
+@derive(Eq, Show)
+pub enum Unusable {
+    /// Somebody else has it open: another program, or another `provide` in this one.
+    Taken,
+    /// This file in it is not what was written. Nothing was changed: put back that of a backup, or take it away, and its name is free.
+    Damaged { file: str },
+    Disk { text: str },
+}
+
+/// In a folder that it alone uses while the `provide` lasts; it is made if it is not there. A second program is refused (`Taken`), for neither would see what the other writes, and both could be
+/// let where only one may. So several servers do not share a folder: they take R2.
+///
+/// Each is one file with its name, kind, version and bytes in it, which comes in place by one rename and is on the disk when `write` returns: a program that is killed leaves the old or the
+/// new one. The file is named by the sum of the key, so no key leads out of the folder, and none is another one on a disk that does not tell `A` from `a`. What was half written
+/// is taken away when the folder is opened next. A copy of the folder, made while nothing writes, is a backup.
+///
+/// Whoever reads all of one at once gets what was written, or hears that the file is damaged. A part of one is not compared with anything.
+///
+/// What is known of each, though not its bytes, is in memory, and to open the folder the beginning of every file is read.
+pub layer Blobs.Folder(move dir: str): Blobs needs { std.sys.Fs, std.sys.Clock } fails { Unusable } {
+    let place: Place = open(dir)?
+    defer shut(move place)
+    fn head(key: str) -> Option<Info> fails { Error } { good(key)?; look(place.known, key) }
+    fn read(key: str, from: u64, most: u64) -> Option<Piece> fails { Error } {
+        good(key)?
+        piece_in(dir, name_of(key), from, most) catch { e => fail told(e) }
+    }
+    fn write(key: str, kind: str, only: Only, bytes: [u8]) -> Info fails { Error } {
+        good_to_write(key, kind, bytes)?
+        let info = info_of(key, kind, bytes)
+        let file = file_of(info, bytes)
+        let wrong = std.sync.Shared.with_mutex<std.sys.Fs.Lock, Option<Error>>(place.turn, |mut _t: std.sys.Fs.Lock| { kept(dir, place.known, info, only, file) })
+        if wrong is .Some(e) { fail e }
+        info
+    }
+    fn remove(key: str) fails { Error } {
+        good(key)?
+        let wrong = std.sync.Shared.with_mutex<std.sys.Fs.Lock, Option<Error>>(place.turn, |mut _t: std.sys.Fs.Lock| { gone(dir, place.known, key) })
+        if wrong is .Some(e) { fail e }
+    }
+    fn list(prefix: str, after: str, most: u64) -> Page fails { Error } { std.sync.Shared.with_mutex<std.BTreeMap<str, Info>, Page>(place.known, |mut k: std.BTreeMap<str, Info>| { page(k, prefix, after, most) }) }
+}
+/// Who writes holds what says that the folder is ours, so one writes at a time. Whoever reads does not wait for the disk of those.
+struct Place { turn: std.sync.Shared<std.sync.Mutex<std.sys.Fs.Lock>>, known: std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, Info>>> }
+
+fn look(known: std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, Info>>>, key: str) -> Option<Info> { std.sync.Shared.with_mutex<std.BTreeMap<str, Info>, Option<Info>>(known, |mut k: std.BTreeMap<str, Info>| { k.get_cloned(key) }) }
+fn learn(known: std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, Info>>>, key: str, now: Option<Info>) {
+    std.sync.Shared.with_mutex<std.BTreeMap<str, Info>, ()>(known, |mut k: std.BTreeMap<str, Info>| { match now { .Some(i) => k.insert(key.clone(), i.clone()), .None => { let _ = k.remove(key) } } })
+}
+fn kept(dir: str, known: std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, Info>>>, info: Info, only: Only, file: [u8]) -> Option<Error> needs { std.sys.Fs } {
+    if !only.allows(look(known, info.key)) { return .Some(.Changed) }
+    match try std.sys.Fs.write_durable("$dir/${name_of(info.key)}", file, .Ordered) {
+        .Ok(_) => { learn(known, info.key, .Some(info.clone())); .None }
+        .Err(e) => { again(dir, known, info.key); .Some(told(disk(e))) }
+    }
+}
+fn gone(dir: str, known: std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, Info>>>, key: str) -> Option<Error> needs { std.sys.Fs } {
+    if look(known, key) is .None { return .None }
+    try {
+        std.sys.Fs.remove("$dir/${name_of(key)}")?
+        learn(known, key, .None)
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+        .None
+    } catch { e => { again(dir, known, key); .Some(told(disk(e))) } }
+}
+/// After a failure the file may be the old one or the new one: what is in the folder is so.
+fn again(dir: str, known: std.sync.Shared<std.sync.Mutex<std.BTreeMap<str, Info>>>, key: str) needs { std.sys.Fs } { if (try piece_in(dir, name_of(key), 0, 0)) is .Ok(p) { learn(known, key, p.map({ move p => p.info })) } }
+
+// The file: `MAGIC`, the length of what follows as four bytes, the `Info` as `crossing` writes it, the bytes. If `Info` ever changes, so does `MAGIC`.
+// `server/guest/hosts/folder.ts` reads and writes the same files and takes the same lock: what is changed here is changed there.
+const MAGIC: str = "blood blob 1\n"
+const LONGEST: u64 = 4096
+fn name_of(key: str) -> str { let sum = std.crypto.sha256(key); std.enc.hex_str(sum) }
+fn is_name(file: str) -> bool {
+    if file.len != 64 { return false }
+    for i in 0..file.len { let b = file.byte(i); if !((b >= 48 && b <= 57) || (b >= 97 && b <= 102)) { return false } }
+    true
+}
+fn file_of(info: Info, bytes: [u8]) -> Vec<u8> {
+    let w = crossing.Writer {}
+    crossing.put(info, mut w)
+    let out = std.bytes.of_str(MAGIC)
+    out.push_u32_le(w.bytes.len().to_u32())
+    out.push_bytes(w.bytes.view_of())
+    out.push_bytes(bytes)
+    out
+}
+/// None if there is no such file.
+fn piece_in(dir: str, name: str, from: u64, most: u64) -> Option<Piece> needs { std.sys.Fs } fails { Unusable } {
+    piece_at("$dir/$name", from, most) catch { crossing.Damaged { .. } => fail .Damaged { file: name.clone() }, e => fail disk(e) }
+}
+/// All from one opened file, so that they belong together whatever is put in its place meanwhile.
+fn piece_at(path: str, from: u64, most: u64) -> Option<Piece> needs { std.sys.Fs } fails { std.sys.IoError, crossing.Damaged } {
+    let fd = std.sys.Fs.open(path, .Read) catch { std.sys.IoError { kind: .NotFound, .. } => return .None, e => fail e }
+    defer std.sys.Fs.close_quiet(move fd)
+    let start = MAGIC.len + 4
+    let all = std.sys.Fs.size(fd)?
+    if all < start { fail crossing.Damaged {} }
+    let first = std.sys.Fs.read_exact_at(fd, 0, start)?
+    if first[0..MAGIC.len] != std.bytes.of_str(MAGIC).view_of() { fail crossing.Damaged {} }
+    let n = std.bytes.load_u32_le(first.view_of(), MAGIC.len).to_u64()
+    if n > LONGEST || n > all - start { fail crossing.Damaged {} }
+    let r = crossing.Reader.of(std.sys.Fs.read_exact_at(fd, start, n)?)
+    let info: Info = crossing.take(mut r)?
+    if !r.is_done() || info.size != all - start - n { fail crossing.Damaged {} }
+    let begin = std.num.min(from, info.size)
+    let bytes = std.sys.Fs.read_exact_at(fd, start + n + begin, std.num.min(std.num.min(most, MOST), info.size - begin))?
+    if bytes.len() == info.size && version_of(bytes) != info.version { fail crossing.Damaged {} }
+    .Some(Piece { info, bytes })
+}
+fn told(e: Unusable) -> Error { .Other { text: match e { .Damaged { file } => "the file $file is damaged", .Disk { text } => text.clone(), .Taken => "" } } }
+fn disk(e: std.sys.IoError) -> Unusable { .Disk { text: "$e" } }
+
+fn open(dir: str) -> Place needs { std.sys.Fs } fails { Unusable } {
+    let l = try { std.sys.Fs.make_dir_all(dir)?; std.sys.Fs.try_lock_path("$dir/folder")? } catch { e => fail disk(e) }
+    let lock = match move l { .Some(l) => l, .None => fail .Taken }
+    let all = all_in(dir) catch { e => { std.sys.Fs.Lock.release(move lock); fail e } }
+    Place { turn: std.sync.Shared.new_mutex<std.sys.Fs.Lock>(move lock), known: std.sync.Shared.new_mutex<std.BTreeMap<str, Info>>(move all) }
+}
+fn shut(move p: Place) needs { std.sys.Fs } {
+    let Place { turn, known } = move p
+    known.release_mutex()
+    turn.release_mutex_with(|move l: std.sys.Fs.Lock| { std.sys.Fs.Lock.release(move l) })
+}
+fn all_in(dir: str) -> std.BTreeMap<str, Info> needs { std.sys.Fs } fails { Unusable } {
+    let out: std.BTreeMap<str, Info> = std.BTreeMap.new()
+    let files = std.sys.Fs.list(dir) catch { e => fail disk(e) }
+    for f in files {
+        // As `write_durable` names what it has not finished.
+        if f.name.starts_with(".") && f.name.contains(".blood-tmp-") { std.sys.Fs.remove("$dir/${f.name}") catch { e => fail disk(e) }; continue }
+        if !is_name(f.name) { continue }
+        let there = piece_in(dir, f.name, 0, 0)?
+        if there is .Some(p) {
+            if name_of(p.info.key) != f.name { fail .Damaged { file: f.name.clone() } }
+            out.insert(p.info.key.clone(), p.info.clone())
+        }
+    }
+    out
+}

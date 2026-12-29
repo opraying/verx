@@ -1,0 +1,232 @@
+namespace encoding
+
+// AVIF: pictures of AV1 in the boxes of HEIF.
+
+@derive(Copy)
+pub struct AvifWay {
+    /// From 0 to 100. 60 looks good, from 80 on it is hard to tell from the picture.
+    pub quality: u64 = 60
+    /// Takes three times as long for files a little smaller.
+    pub careful: bool = false
+}
+
+/// The picture as an AVIF file, with `profile` as its ICC profile unless that is empty; then the colors are sRGB. Alpha is
+/// a picture of its own, left out where nothing is clear.
+pub fn avif(p: pixels.Pixels, how: AvifWay, profile: [u8]) -> Option<Vec<u8>> needs { std.tasks.Tasks } {
+    if p.wide == 0 || p.high == 0 || p.wide > 16384 || p.high > 16384 { return .None }
+    let clear = has_alpha(p.dots)
+    let coarse = coarse_of(how.quality)
+    let main = av1enc.still(av1enc.Picture { wide: p.wide, high: p.high, planes: planes_420(p.dots, p.wide, p.high, clear) }, av1enc.How { coarse, careful: how.careful })
+    let alpha: Vec<u8> = []
+    if clear {
+        let only = Vec.with_capacity<u8>(p.wide * p.high)
+        for i in 0..p.wide * p.high { only.push(p.dots[i * 4 + 3]) }
+        alpha = av1enc.still(av1enc.Picture { wide: p.wide, high: p.high, planes: [only] }, av1enc.How { coarse: coarse * 3 / 4, careful: how.careful })
+    }
+    .Some(boxed(p.wide, p.high, main, alpha, profile))
+}
+
+fn coarse_of(quality: u64) -> u64 { std.num.max(1, (100 - std.num.min(quality, 100)) * 255 / 100) }
+
+fn has_alpha(dots: [u8]) -> bool {
+    let all: u8 = 255
+    for i in 0..dots.len() / 4 { all = all & dots[i * 4 + 3] }
+    all != 255
+}
+
+/// Luma and halved chroma in the full range. Where the colors were multiplied with an alpha, that is undone.
+@overflow(wrap)
+fn planes_420(dots: [u8], w: u64, h: u64, clear: bool) -> Vec<Vec<u8>> {
+    let (cw, ch) = ((w + 1) / 2, (h + 1) / 2)
+    let y = Vec.filled<u8>(w * h, 0)
+    let u = Vec.filled<u8>(cw * ch, 0)
+    let v = Vec.filled<u8>(cw * ch, 0)
+    let sums = Vec.filled<[i32; 3]>(cw, [0; 3])
+    let row = Vec.filled<u8>(w * 4, 0)
+    for k in 0..ch {
+        std.slice.fill(mut sums, [0; 3])
+        // The last row and column count twice where there is no other.
+        for i in 0..2 {
+            let line = std.num.min(k * 2 + i, h - 1)
+            let _ = std.slice.copy_from(mut row, dots[line * w * 4..(line + 1) * w * 4])
+            if clear { divided(mut row) }
+            let to = y.slice_mut(line * w, line * w + w)
+            for x in 0..w {
+                let (r, g, b) = (row[x * 4].to_i32(), row[x * 4 + 1].to_i32(), row[x * 4 + 2].to_i32())
+                to[x] = ((19595 * r + 38470 * g + 7471 * b + 32768) >> 16).to_u8()
+            }
+            for x in 0..cw {
+                let a = x * 8
+                let b = std.num.min(x * 2 + 1, w - 1) * 4
+                for j in 0..3 { sums[x][j] += row[a + j].to_i32() + row[b + j].to_i32() }
+            }
+        }
+        for x in 0..cw {
+            let (r, g, b) = (sums[x][0], sums[x][1], sums[x][2])
+            u[k * cw + x] = std.num.min(((-11059 * r - 21709 * g + 32768 * b + (128 << 18) + 131072) >> 18), 255).to_u8()
+            v[k * cw + x] = std.num.min(((32768 * r - 27439 * g - 5329 * b + (128 << 18) + 131072) >> 18), 255).to_u8()
+        }
+    }
+    [y, u, v]
+}
+
+@overflow(wrap)
+fn divided(mut row: [u8]) {
+    for i in 0..row.len() / 4 {
+        let a = row[i * 4 + 3].to_u32()
+        if a == 0 || a == 255 { continue }
+        for j in 0..3 { row[i * 4 + j] = std.num.min((row[i * 4 + j].to_u32() * 255 + a / 2) / a, 255).to_u8() }
+    }
+}
+
+// ---- boxes ----
+
+struct Boxes { out: Vec<u8> = [] }
+
+fn Boxes.number(mut b: Boxes, v: u64, bytes: u64) { for i in 0..bytes { b.out.push((v >> (8 * (bytes - 1 - i)) & 255).to_u8()) } }
+
+fn Boxes.text(mut b: Boxes, s: str) { for v in std.bytes.of_str(s) { b.out.push(v) } }
+
+/// Starts a box; `end` fills in its size.
+fn Boxes.start(mut b: Boxes, name: str) -> u64 {
+    b.number(0, 4)
+    b.text(name)
+    b.out.len() - 8
+}
+
+/// Starts a box with a version and flags.
+fn Boxes.start_full(mut b: Boxes, name: str, version: u64, flags: u64) -> u64 {
+    let at = b.start(name)
+    b.number(version, 1)
+    b.number(flags, 3)
+    at
+}
+
+fn Boxes.end(mut b: Boxes, at: u64) { b.set(at, b.out.len() - at) }
+
+fn Boxes.set(mut b: Boxes, at: u64, v: u64) { for i in 0u64..4 { b.out[at + i] = (v >> (24 - 8 * i) & 255).to_u8() } }
+
+fn boxed(w: u64, h: u64, main: [u8], alpha: [u8], profile: [u8]) -> Vec<u8> {
+    let b = Boxes {}
+    let clear = !alpha.is_empty()
+    let ftyp = b.start("ftyp")
+    b.text("avif")
+    b.number(0, 4)
+    for name in ["avif", "mif1", "miaf", "MA1B"] { b.text(name) }
+    b.end(ftyp)
+    let meta = b.start_full("meta", 0, 0)
+    let hdlr = b.start_full("hdlr", 0, 0)
+    b.number(0, 4)
+    b.text("pict")
+    for _ in 0u64..13 { b.out.push(0) }
+    b.end(hdlr)
+    let pitm = b.start_full("pitm", 0, 0)
+    b.number(1, 2)
+    b.end(pitm)
+    let items: Vec<u64> = [main.len()]
+    if clear { items.push(alpha.len()) }
+    let places: Vec<u64> = []
+    let iloc = b.start_full("iloc", 0, 0)
+    b.number(0x4400, 2)
+    b.number(items.len(), 2)
+    for i in 0..items.len() {
+        b.number(i + 1, 2)
+        b.number(0, 2)
+        b.number(1, 2)
+        places.push(b.out.len())
+        b.number(0, 4)
+        b.number(items[i], 4)
+    }
+    b.end(iloc)
+    let iinf = b.start_full("iinf", 0, 0)
+    b.number(items.len(), 2)
+    for i in 0..items.len() {
+        let infe = b.start_full("infe", 2, 0)
+        b.number(i + 1, 2)
+        b.number(0, 2)
+        b.text("av01")
+        b.number(0, 1)
+        b.end(infe)
+    }
+    b.end(iinf)
+    if clear {
+        let iref = b.start_full("iref", 0, 0)
+        let auxl = b.start("auxl")
+        b.number(2, 2)
+        b.number(1, 2)
+        b.number(1, 2)
+        b.end(auxl)
+        b.end(iref)
+    }
+    b.properties(w, h, clear, profile)
+    b.end(meta)
+    let mdat = b.start("mdat")
+    b.set(places[0], b.out.len())
+    for v in main { b.out.push(v) }
+    if clear { b.set(places[1], b.out.len()) }
+    for v in alpha { b.out.push(v) }
+    b.end(mdat)
+    b.out
+}
+
+fn Boxes.properties(mut b: Boxes, w: u64, h: u64, clear: bool, profile: [u8]) {
+    let iprp = b.start("iprp")
+    let ipco = b.start("ipco")
+    let ispe = b.start_full("ispe", 0, 0)
+    b.number(w, 4)
+    b.number(h, 4)
+    b.end(ispe)
+    b.depth(3)
+    b.kind(w, h, false)
+    let colr = b.start("colr")
+    b.text("nclx")
+    for v in [1u64, 13, 6] { b.number(v, 2) }
+    b.number(128, 1)
+    b.end(colr)
+    let main: Vec<u64> = [1, 2, 0x83, 4]
+    if !profile.is_empty() {
+        let colr = b.start("colr")
+        b.text("prof")
+        for v in profile { b.out.push(v) }
+        b.end(colr)
+        main.push(5)
+    }
+    let next = main.len() + 1
+    if clear {
+        b.depth(1)
+        b.kind(w, h, true)
+        let auxc = b.start_full("auxC", 0, 0)
+        b.text("urn:mpeg:mpegB:cicp:systems:auxiliary:alpha")
+        b.number(0, 1)
+        b.end(auxc)
+    }
+    b.end(ipco)
+    let ipma = b.start_full("ipma", 0, 0)
+    let sets: Vec<Vec<u64>> = [main]
+    if clear { sets.push([1, next, (next + 1) | 0x80, next + 2]) }
+    b.number(sets.len(), 4)
+    for i in 0..sets.len() {
+        b.number(i + 1, 2)
+        b.number(sets[i].len(), 1)
+        for v in sets[i] { b.number(v, 1) }
+    }
+    b.end(ipma)
+    b.end(iprp)
+}
+
+fn Boxes.depth(mut b: Boxes, planes: u64) {
+    let pixi = b.start_full("pixi", 0, 0)
+    b.number(planes, 1)
+    for _ in 0..planes { b.number(8, 1) }
+    b.end(pixi)
+}
+
+// What a decoder must be able to do.
+fn Boxes.kind(mut b: Boxes, w: u64, h: u64, mono: bool) {
+    let av1c = b.start("av1C")
+    b.number(0x81, 1)
+    b.number(av1enc.level(w, h), 1)
+    b.number(if mono { 0x1c } else { 0x0c }, 1)
+    b.number(0, 1)
+    b.end(av1c)
+}

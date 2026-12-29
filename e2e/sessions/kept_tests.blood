@@ -1,0 +1,175 @@
+namespace sessions_trial
+
+const SITE: str = "https://notes.example.com"
+const RULES: sessions.Rules = sessions.Rules {}
+const KEPT: str = "create table kept (id integer primary key, user text not null, text text not null); create index kept_user on kept (user, id)"
+
+@derive(std.Json, Eq, Show, sql.Row)
+struct Item { id: i64, text: str }
+@derive(std.Json)
+struct Text { text: str }
+@derive(std.Json)
+struct Name { user: str, device: str }
+
+enum Wrong { Gone, Refused { why: sessions.Refused } }
+impl http.Status for Wrong { fn status(e: Self) -> u16 { match e { .Gone => 404, .Refused { why } => http.status_of(why) } } }
+
+/// What somebody kept. That a thing is there but not theirs is not said: it is not found.
+@derive(http.Api)
+service Kept {
+    @http.get(path: "/kept", body_plan: .Worker)
+    fn list() -> Vec<Item> fails { Wrong }
+    @http.get(path: "/kept/{id}", body_plan: .Worker)
+    fn one(id: i64) -> Item fails { Wrong }
+    @http.post(path: "/kept", status: 201, body_plan: .Worker)
+    @http.body(what)
+    fn add(what: Text) -> Item fails { Wrong }
+    @http.put(path: "/kept/{id}", body_plan: .Worker)
+    @http.body(what)
+    fn change(id: i64, what: Text) -> Item fails { Wrong }
+    @http.delete(path: "/kept/{id}", body_plan: .Worker)
+    fn drop(id: i64) fails { Wrong }
+    /// It does not wait, so it is answered without `Hands`, and knows nobody.
+    @http.get(path: "/quick")
+    fn quick() -> str fails { Wrong }
+
+    /// Only here: whoever says a name is believed.
+    @http.post(path: "/sign-in/app", body_plan: .Worker)
+    @http.body(who)
+    fn sign_in_app(who: Name) -> str fails { Wrong }
+    @http.post(path: "/sign-in/page", body_plan: .Worker)
+    @http.body(who)
+    fn sign_in_page(who: Name) -> http.Response
+    @http.post(path: "/sign-out", body_plan: .Worker)
+    fn sign_out() -> http.Response
+    @http.post(path: "/sign-out/all", body_plan: .Worker)
+    fn sign_out_all() fails { Wrong }
+}
+
+fn me() -> str needs { sessions.Me } fails { Wrong } { let s = sessions.Me.session() catch { why => fail .Refused { why } }; s.user.clone() }
+fn broken(why: str) -> Wrong { .Refused { why: .Broken { why: why.clone() } } }
+/// Every statement asks for the user, so that nobody has to think of comparing it afterwards.
+fn items(q: sql.Query) -> Vec<Item> needs { database.Database } fails { Wrong } { provide { database.Sql } { q.query_as<Item>() catch { e => fail broken("$e") } } }
+fn changed(q: sql.Query) -> Item needs { database.Database } fails { Wrong } { provide { database.Sql } { (q.returning_opt<Item>() catch { e => fail broken("$e") }) ?? fail .Gone } }
+fn only(move all: Vec<Item>) -> Item fails { Wrong } { if all.is_empty() { fail .Gone } else { all[0].clone() } }
+fn started(who: Name) -> std.Redacted<str> needs { sessions.Me, sessions.Sessions } fails { Wrong } { sessions.Sessions.start(who.user, who.device, sessions.Me.token().expose().to_owned()) catch { e => fail broken(e.why) } }
+
+layer Real(site: sessions.Site): Kept needs { database.Database, sessions.Me, sessions.Sessions } {
+    fn list() -> Vec<Item> fails { Wrong } { let user = me()?; items(sql"select id, text from kept where user = ${user} order by id")? }
+    fn one(id: i64) -> Item fails { Wrong } { let user = me()?; only(items(sql"select id, text from kept where id = ${id} and user = ${user}")?)? }
+    fn add(what: Text) -> Item fails { Wrong } { let user = me()?; changed(sql"insert into kept (user, text) values (${user}, ${what.text}) returning id, text")? }
+    fn change(id: i64, what: Text) -> Item fails { Wrong } { let user = me()?; changed(sql"update kept set text = ${what.text} where id = ${id} and user = ${user} returning id, text")? }
+    fn drop(id: i64) fails { Wrong } { let user = me()?; let _ = changed(sql"delete from kept where id = ${id} and user = ${user} returning id, text")? }
+    fn quick() -> str fails { Wrong } { me()? }
+    fn sign_in_app(who: Name) -> str fails { Wrong } { started(who)?.expose().to_owned() }
+    fn sign_in_page(who: Name) -> http.Response { match try started(who) { .Ok(token) => sessions.with_cookie(http.Response.no_content(), site, token, RULES), .Err(e) => http.Response.status(http.status_of(e)) } }
+    fn sign_out() -> http.Response {
+        match try sessions.Sessions.end(sessions.Me.token().expose().to_owned()) { .Ok(_) => sessions.without_cookie(http.Response.no_content(), site), .Err(_) => http.Response.status(503) }
+    }
+    fn sign_out_all() fails { Wrong } { let user = me()?; sessions.Sessions.end_all(user) catch { e => fail broken(e.why) } }
+}
+
+layer Hands(site: sessions.Site): http.WorkerHandler needs { sessions.Sessions, database.Database } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let came = sessions.come_in(req, site) catch { no => return .Reply(no.response()) }
+        provide { sessions.Me.Of(came) } { provide { Real(site) } { provide { Kept.Http.App } { .Reply(sessions.no_store(http.App.handle(mut req))) } } }
+    }
+}
+
+struct Said { status: u16, text: str, cookie: str, stored: str }
+/// `by`: the headers that say who asks.
+fn ask(port: u16, what: str, by: [(str, str)], body: str = "") -> Said needs { http.Client } {
+    let at = what.find(" ") ?? 0
+    let (method, path) = (what[0..at].clone(), what[at + 1..what.len()].clone())
+    let m: http.Method = match method { "POST" => .Post, "PUT" => .Put, "DELETE" => .Delete, _ => .Get }
+    let r = http.ClientRequest.new(m, "http://127.0.0.1:$port$path")
+    if !body.is_empty() { r = r.with_json_body(body) }
+    for (name, value) in by { r.headers.set(name, value) ?? () }
+    match try http.Client.execute(r) {
+        .Ok(got) => Said { status: got.status, text: got.text() ?? "", cookie: got.header("set-cookie") ?? "", stored: got.header("cache-control") ?? "" }
+        .Err(e) => Said { status: 0, text: "$e", cookie: "", stored: "" }
+    }
+}
+fn app(token: str) -> Vec<(str, str)> { [("Authorization", "Bearer $token")] }
+fn page(token: str) -> Vec<(str, str)> { [("Cookie", "__Host-session=$token"), ("Origin", SITE.clone()), ("Sec-Fetch-Site", "same-origin")] }
+fn sign_in(port: u16, user: str) -> str needs { http.Client } { ask(port, "POST /sign-in/app", [], "{\"user\":\"$user\",\"device\":\"a phone\"}").text }
+/// The value of the cookie.
+fn in_cookie(set: str) -> str { let from = set.find("=") ?? return ""; let rest = set[from + 1..set.len()].clone(); rest[0..rest.find(";") ?? rest.len()].clone() }
+
+/// Those of the claims that do not hold.
+struct Wrongs { all: Vec<str> }
+fn Wrongs.see(mut w: Wrongs, claim: str, got: Said, status: u16, has: str = "") { if got.status != status || !got.text.contains(has) { w.all.push("$claim: ${got.status} ${got.text}") } }
+
+fn tried(port: u16) -> Vec<str> needs { http.Client } {
+    let w = Wrongs { all: [] }
+    let (ann, bo) = (sign_in(port, "ann"), sign_in(port, "bo"))
+    w.see("ann keeps", ask(port, "POST /kept", app(ann), "{\"text\":\"of ann\"}"), 201, "\"id\":1,")
+    w.see("bo keeps", ask(port, "POST /kept", app(bo), "{\"text\":\"of bo\"}"), 201, "\"id\":2,")
+
+    // The things of others: as if they were not there.
+    w.see("bo sees theirs", ask(port, "GET /kept", app(bo)), 200, "[{\"id\":2,\"text\":\"of bo\"}]")
+    let absent = ask(port, "GET /kept/99", app(bo))
+    w.see("nothing there", absent, 404)
+    let others = ask(port, "GET /kept/1", app(bo))
+    w.see("bo reads one of ann", others, 404)
+    if others.text != absent.text { w.all.push("it is told that there is one") }
+    w.see("bo changes one of ann", ask(port, "PUT /kept/1", app(bo), "{\"text\":\"mine\"}"), 404)
+    w.see("bo deletes one of ann", ask(port, "DELETE /kept/1", app(bo)), 404)
+    w.see("ann has it as it was", ask(port, "GET /kept/1", app(ann)), 200, "of ann")
+
+    // Nobody.
+    for what in ["GET /kept", "GET /kept/1", "DELETE /kept/1", "GET /quick"] { w.see("nobody: $what", ask(port, what, []), 401) }
+    w.see("what does not come through the door knows nobody", ask(port, "GET /quick", app(ann)), 401)
+
+    // A page.
+    let set = ask(port, "POST /sign-in/page", [("Origin", SITE.clone())], "{\"user\":\"ann\",\"device\":\"a browser\"}")
+    w.see("a page signs in", set, 204)
+    let first = in_cookie(set.cookie)
+    let got = ask(port, "GET /kept", page(first))
+    w.see("a page sees its own", got, 200, "of ann")
+    if got.stored != "no-store" { w.all.push("what a page sees may be kept by others") }
+    w.see("another site signs somebody in", ask(port, "POST /sign-in/page", [("Origin", "https://evil.example")], "{\"user\":\"evil\",\"device\":\"\"}"), 403)
+    w.see("another site deletes", ask(port, "DELETE /kept/1", [("Cookie", "__Host-session=$first"), ("Origin", "https://evil.example"), ("Sec-Fetch-Site", "cross-site")]), 403)
+    w.see("another site signs out", ask(port, "POST /sign-out", [("Cookie", "__Host-session=$first"), ("Sec-Fetch-Site", "cross-site")]), 403)
+    w.see("nothing was deleted", ask(port, "GET /kept/1", page(first)), 200, "of ann")
+
+    // Fixation: signing in with a session at hand ends it.
+    let again = ask(port, "POST /sign-in/page", page(first), "{\"user\":\"bo\",\"device\":\"a browser\"}")
+    let second = in_cookie(again.cookie)
+    if second == first || second.is_empty() { w.all.push("the token stayed") }
+    w.see("the one from before", ask(port, "GET /kept", page(first)), 401)
+    w.see("the new one", ask(port, "GET /kept", page(second)), 200, "of bo")
+
+    // Replay.
+    let out = ask(port, "POST /sign-out", page(second))
+    w.see("sign out", out, 204)
+    if !out.cookie.contains("Max-Age=0") { w.all.push("the browser keeps the cookie") }
+    w.see("the token after signing out", ask(port, "GET /kept", app(second)), 401)
+    w.see("the other device of bo", ask(port, "GET /kept", app(bo)), 200)
+    w.see("sign out everywhere", ask(port, "POST /sign-out/all", app(bo)), 204)
+    w.see("the other device of bo, after that", ask(port, "GET /kept", app(bo)), 401)
+    w.see("ann is still here", ask(port, "GET /kept", app(ann)), 200)
+    // For the log.
+    for t in [ann, bo, first, second] { w.all.push("token $t") }
+    w.all
+}
+
+test "two people, each with what they kept, and what the one tries with the things and the session of the other" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, database_sqlite.Engine } {
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), database_sqlite.Memory(database_sqlite.Options {}) } {
+            database.Database.exec_script("${sessions.TABLE}; $KEPT")?
+            let site = sessions.Site.of(SITE)?
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+            defer handle.release()
+            let all = scope {
+                let asking = fork { let all = tried(handle.port()); handle.shutdown(); all }
+                provide { sessions.Sessions.Table(RULES), sessions.Me.Nobody } { provide { Real(site) } { provide { Kept.Http.App, http.Exchange.FromApp, serving.Access, Hands(site), serving.Always } { serving.serve(move server) catch { _ => {} } } } }
+                asking.join_ok()
+            }
+            assert [a.clone() for a in all if !a.starts_with("token ")] == []
+            let log = std.sys.Stdio.Capture.stderr_text()?
+            assert log.contains("/kept/{id}")
+            for a in all { if a.starts_with("token ") { assert a.len() == 49 && !log.contains(a["token ".len()..a.len()].clone()) } }
+        }
+    }
+}

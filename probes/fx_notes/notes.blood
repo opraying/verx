@@ -1,0 +1,127 @@
+/// Notes that are kept in a store.
+///
+/// The model says what it wants to know, and under which stamp of `fx.fresh`: writing a note touches `notes`, the stamp
+/// changes, and with it the key of the job, so the list is read again. `work` runs on another thread and gets its
+/// store and its cache from outside.
+///
+/// Sharing a note puts it in the outbox, a queue of `fx.jobs`, so it is sent even if there is no line now or the program is
+/// closed first. The model always wants one job that waits for something to send; when that answers, it wants the next.
+///
+/// The note being written is a `fx.history`: undo and redo, and it is kept by itself a second after the last change.
+namespace fx_notes
+
+@derive(Eq, fx.schema.Schema)
+pub struct Note {
+    @fx.schema.Schema(min_length: 1)
+    title: str
+    text: str = ""
+    at: std.time.Timestamp
+}
+
+/// How a note leaves the house. Whoever starts the program says how; it may take long and it may fail.
+pub shareable service Post { fn send(n: Note) fails { NotSent } }
+@derive(Eq)
+pub struct NotSent { pub why: str }
+impl std.Show for NotSent { fn show(x: Self, mut s: str) { s.push(x.why) } }
+
+/// What is still to be sent: the titles, so that a note goes out as it is by then. An older text can't arrive after a newer one.
+/// It is never given up, as the line may be gone for days. What was sent is forgotten after a month.
+pub fn outbox(wait: std.time.Duration = std.time.seconds(1)) -> fx.jobs.Jobs<str> needs { fx.store.Store, std.sys.Clock } fails { fx.store.StoreError } {
+    let out = fx.jobs.open<str>("outbox", fx.jobs.Config { wait, most_tries: std.u64.MAX })?
+    let _ = out.tidy(fx.duration.days(30)) catch { e => { out.release(); fail e } }
+    out
+}
+
+pub struct Model { pub notes: Vec<Note> = [], pub words: u64 = 0, pub trouble: str = "", pub reads: u64 = 0, pub unsent: u64 = 0, pub line: str = "", sends: u64 = 0, pub draft: fx.history.History<Note> = no_draft(), fresh: fx.fresh.Fresh = fx.fresh.new() }
+
+pub enum Msg { Write(Note), Written, Notes(Vec<Note>), Words(u64), Share(Note), Shared, Unsent(u64), Tried(str), Open(Note), Type(str), Undo, Redo, Kept(u64), Trouble(str) }
+pub enum Work { Read, Write(Note), Count(str), Share(Note), Send, CountUnsent, Keep(Note, u64) }
+
+impl ui.Component<Msg, (), Work> for Model {
+    fn view(m: Model, mut u: ui.Ui) -> Option<Msg> {
+        u.col("p-2 gap-1") { mut u =>
+            for n in m.notes { u.item(n.title) { mut u => u.text(n.title, "") } }
+            if m.draft.now().title != "" { u.text(if m.draft.is_saved() { "Saved" } else { "Edited" }, "text-muted") }
+            if m.unsent > 0 { u.text(if m.line == "" { "${m.unsent} to send" } else { "${m.unsent} to send. ${m.line}" }, "text-muted") }
+            if m.trouble != "" { u.text(m.trouble, "text-danger") }
+        }
+        .None
+    }
+    fn update(mut m: Model, move msg: Msg, mut todo: ui_host.Todo<(), Work>) {
+        match move msg {
+            .Write(n) => todo.work.push(.Write(move n))
+            .Written => m.fresh.touch("notes")
+            .Notes(all) => { m.notes = move all; m.reads += 1 }
+            .Words(n) => m.words = n
+            .Share(n) => todo.work.push(.Share(move n))
+            .Shared => m.fresh.touch("outbox")
+            .Unsent(n) => m.unsent = n
+            .Tried(why) => { m.line = why; m.sends += 1; m.fresh.touch("outbox") }
+            .Open(n) => {
+                if m.wants_keeping() { todo.work.push(.Write(m.draft.now().to_owned())) }
+                m.draft = fx.history.new(move n)
+            }
+            .Type(text) => { let _ = m.draft.change(fx.history.Step { name: "Typing", group: "text" }) { mut n => n.text = text.clone() } }
+            .Undo => { let _ = m.draft.undo() }
+            .Redo => { let _ = m.draft.redo() }
+            .Kept(stamp) => { m.draft.mark_saved(stamp); m.fresh.touch("notes") }
+            .Trouble(t) => m.trouble = t
+        }
+    }
+    fn wants(m: Model) -> Vec<ui_work.Job<Work>> {
+        let jobs = [ui_work.Job { key: "notes@${m.fresh.stamp("notes")}", cmd: Work.Read }, ui_work.Job { key: "unsent@${m.fresh.stamp("outbox")}", cmd: Work.CountUnsent }]
+        // Its key only changes when it has answered: with that of the outbox, sharing a note would stop the one on its way.
+        // After a failure it holds back a little, whatever else is waiting.
+        jobs.push(ui_work.Job { key: "send@${m.sends}", cmd: Work.Send, after: std.time.seconds(if m.line == "" { 0 } else { 1 }) })
+        // Every change is another stamp, so the job begins to wait anew; undone back to what was saved, there is none.
+        if m.wants_keeping() { let n = m.draft.now(); jobs.push(ui_work.Job { key: "keep:${n.title}@${m.draft.stamp()}", cmd: Work.Keep(n.to_owned(), m.draft.stamp()), after: std.time.seconds(1) }) }
+        if m.notes.len() > 0 { let last = m.notes[m.notes.len() - 1].text.clone(); jobs.push(ui_work.Job { key: "words:$last", cmd: Work.Count(last) }) }
+        jobs
+    }
+}
+
+fn no_draft() -> fx.history.History<Note> { fx.history.new(Note { title: "", at: std.time.Timestamp { ns: 0 } }) }
+fn Model.wants_keeping(m: Model) -> bool { !m.draft.is_saved() && m.draft.now().title != "" }
+
+/// What a thread does for the model. `counted` is shared by all of them: the words of one text are counted once.
+pub fn work(w: Work, counted: fx.loader.Loader<str, u64, std.tasks.NoError>, outbox: fx.jobs.Jobs<str>) -> Option<Msg> needs { fx.store.Store, Post, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        let shelf = fx.store.shelf<Note>("note/")
+        match w {
+            .Read => .Some(.Notes([n.clone() for (_, n) in shelf.all()?]))
+            .Write(n) => { shelf.set(n.title, n)?; .Some(.Written) }
+            .Keep(n, stamp) => { shelf.set(n.title, n)?; .Some(.Kept(stamp)) }
+            // The same text of a note goes in once, however often one clicks.
+            .Share(n) => { let _ = outbox.add(n.title, fx.jobs.New { id: "${n.title}@${n.at.ns}" })?; .Some(.Shared) }
+            .CountUnsent => { let c = outbox.counts(); .Some(.Unsent(c.waiting + c.running)) }
+            .Send => .Some(.Tried(send_next(outbox)?))
+            .Count(text) => .Some(.Words(counted.get(text, { t => count(t) })?))
+        }
+    } catch {
+        std.tasks.Cancelled { .. } => .None
+        fx.store.StoreError { doing, key, why } => .Some(.Trouble("${fx.store.StoreError { doing, key, why }}"))
+        fx.schema.SchemaError { issues } => .Some(.Trouble("${fx.schema.SchemaError { issues }}"))
+    }
+}
+/// Waits until something is due and sends it. Why it wasn't sent, or nothing. Trouble with the store is such a reason too:
+/// the model has to hear it to ask again.
+priv fn send_next(outbox: fx.jobs.Jobs<str>) -> str needs { fx.store.Store, Post, std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let sent = outbox.try_take(|title: str, _job: fx.jobs.Job| -> Result<(), str> { post(title) }) catch {
+        std.tasks.Cancelled { .. } => fail std.tasks.Cancelled {}
+        fx.store.StoreError { doing, key, why } => .Err("${fx.store.StoreError { doing, key, why }}")
+    }
+    match sent { .Ok(_) => "", .Err(why) => why }
+}
+/// A note that is gone by now needs no sending.
+priv fn post(title: str) -> Result<(), str> needs { fx.store.Store, Post } {
+    try {
+        if fx.store.shelf<Note>("note/").get(title)? is .Some(n) { Post.send(n)? }
+        .Ok(())
+    } catch {
+        NotSent { why } => .Err("not sent: ${why}")
+        fx.store.StoreError { doing, key, why } => .Err("${fx.store.StoreError { doing, key, why }}")
+        fx.schema.SchemaError { issues } => .Err("${fx.schema.SchemaError { issues }}")
+    }
+}
+/// A stream of this one thread.
+fn count(text: str) -> u64 { fx.stream.items([w.clone() for w in text.split(" ")]).filter({ w => w != "" }).count() }

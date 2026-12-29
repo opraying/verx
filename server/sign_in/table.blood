@@ -1,0 +1,89 @@
+namespace sign_in
+
+/// What `SignIn.Table` needs, for the migrations of the app.
+pub const TABLE: str = "create table sign_in_users (id text primary key not null, email text not null unique, since integer not null); create table sign_in_codes (hash text primary key not null, email text not null, digest text not null, until integer not null, tries integer not null, used text not null default ''); create index sign_in_codes_until on sign_in_codes (until); create table sign_in_asks (name text primary key not null, times integer not null, free_at integer not null, asked_at integer not null); create index sign_in_asks_at on sign_in_asks (asked_at)"
+
+/// In tables of the `database.Database` there is: SQLite, or one without `begin` such as D1. It has neither the digits nor the tickets, and of who asked how often only what `key` makes of it.
+///
+/// Each `ask` takes up to 100 of those away that are over.
+pub layer SignIn.Table(rules: Rules, key: Key): SignIn needs { database.Database, std.sys.Clock, std.sys.Random, Post } {
+    fn ask(email: str, source: str, before: str) -> std.Redacted<str> fails { Refused } {
+        let to = address(email) ?? fail .Address
+        // First who asks: one who may not ask any more is not to use up what others have left.
+        asked(key.mark("from", source), rules.from_one, rules)?
+        asked(key.mark("to", to), rules.letters, rules)?
+        let ticket = std.enc.base64_str(random(32)?.view_of(), std.enc.Base64.UrlNoPad)
+        let code = digits(random(8)?)
+        let hash = hashed(ticket)
+        put(to, hash, key.mark("code", "$hash $code"), hashed(before), now(), rules) catch { e => fail told(e) }
+        Post.send(Letter { to, code: std.Redacted.new<str>(move code), lives: rules.lives }) catch { NotSent { why } => fail .Broken { why } }
+        std.Redacted.new<str>(move ticket)
+    }
+    fn prove(ticket: str, code: str) -> str fails { Refused } {
+        let typed = code.replace(" ", "")
+        if ticket.len() != LONG || typed.len() != 6 || !std.bytes.of_str(typed).all({ c => c >= '0' && c <= '9' }) { fail .Wrong }
+        let hash = hashed(ticket)
+        let (mark, user) = (std.enc.hex_str(random(16)?.view_of()), std.enc.hex_str(random(16)?.view_of()))
+        (used(hash, key.mark("code", "$hash $typed"), mark, user, now()) catch { e => fail told(e) }) ?? fail .Wrong
+    }
+}
+
+/// 32 bytes in base64.
+const LONG: u64 = 43
+
+fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+fn hashed(ticket: str) -> str { std.enc.hex_32(std.crypto.sha256(ticket)) }
+/// What only this server can make of it. `what` keeps one use apart from the other.
+fn Key.mark(k: Key, what: str, said: str) -> str { std.enc.hex_32(std.crypto.hmac_sha256(k.bytes.view_of(), std.bytes.of_str("sign_in $what $said").view_of())) }
+fn told(e: sql.Error) -> Refused needs { database.Database } { .Broken { why: "$e: ${database.Database.why()}" } }
+fn random(n: u64) -> Vec<u8> needs { std.sys.Random } fails { Refused } {
+    let raw = std.sys.Random.bytes(n) catch { e => fail Refused.Broken { why: "no random numbers: $e" } }
+    if raw.len() != n { fail .Broken { why: "too few random numbers" } }
+    raw
+}
+/// Of 2^64 numbers: none of the million is likelier than another by more than one in 10^13.
+fn digits(raw: Vec<u8>) -> str { let n = "${std.bytes.load_u64_le(raw.view_of(), 0) % 1_000_000}"; "${"0".repeat(6 - n.len())}$n" }
+
+/// Counts one more for `name`, or says how long it has to wait. One statement: of two at once the second already sees the first.
+fn asked(name: str, free: i64, rules: Rules) needs { database.Database, std.sys.Clock } fails { Refused } {
+    let at = now()
+    let seconds = counted(name, free, at, rules) catch { e => fail told(e) }
+    if seconds > 0 { fail .Later { seconds } }
+}
+fn counted(name: str, free: i64, at: i64, rules: Rules) -> i64 needs { database.Database } fails { sql.Error } {
+    let (calm, first) = (at - rules.calm, if free > 1 { at } else { at + rules.first_wait })
+    let done = database.Database.run(.Auto, .Exec, "insert into sign_in_asks (name, times, free_at, asked_at) values (?, 1, ?, ?) on conflict (name) do update set times = case when asked_at <= ? then 1 else times + 1 end, free_at = case when asked_at <= ? then excluded.free_at when times + 1 < ? then excluded.asked_at else excluded.asked_at + min(?, ? << min(times + 1 - ?, 20)) end, asked_at = excluded.asked_at where free_at <= excluded.asked_at",
+        [.Text(name.clone()), .Int(first), .Int(at), .Int(calm), .Int(calm), .Int(free), .Int(rules.longest_wait), .Int(rules.first_wait), .Int(free)], 0)?
+    if done is .Exec { changes } && changes > 0 { return 0 }
+    let v = row(database.Database.run(.Auto, .Query, "select free_at from sign_in_asks where name = ?", [.Text(name.clone())], 0)?)? ?? return 1
+    if v[0] is .Int(free_at) { std.num.max(free_at - at, 1) } else { fail .Decode }
+}
+fn row(got: sql.BatchOut) -> Option<Vec<sql.Val>> fails { sql.Error } {
+    let .Rows { rows } = got else { fail .Internal }
+    if rows.items.is_empty() { .None } else { .Some(rows.items[0].vals.clone()) }
+}
+
+fn put(email: str, hash: str, digest: str, before: str, at: i64, rules: Rules) needs { database.Database } fails { sql.Error } {
+    let _ = database.Database.together([
+        sql.BatchOp { kind: .Exec, sql: "delete from sign_in_codes where hash = ?", params: [.Text(before.clone())] }
+        sql.BatchOp { kind: .Exec, sql: "insert into sign_in_codes (hash, email, digest, until, tries) values (?, ?, ?, ?, ?)", params: [.Text(hash.clone()), .Text(email.clone()), .Text(digest.clone()), .Int(at + rules.lives), .Int(rules.tries)] }
+        sql.BatchOp { kind: .Exec, sql: "delete from sign_in_codes where hash in (select hash from sign_in_codes where until <= ? limit 100)", params: [.Int(at)] }
+        sql.BatchOp { kind: .Exec, sql: "delete from sign_in_asks where name in (select name from sign_in_asks where asked_at <= ? limit 100)", params: [.Int(at - rules.calm)] }
+    ])?
+}
+
+/// Whose digits these were; None if they are none. The first statement decides it, and all the others go by the `mark` it leaves, which nobody else has: of several at once it finds the
+/// row unused only for one. Each guess costs a try, the right one too.
+///
+/// The digests are compared as any text is, for how long that takes tells nothing about digits to one who has not the key.
+fn used(hash: str, digest: str, mark: str, user: str, at: i64) -> Option<str> needs { database.Database } fails { sql.Error } {
+    let ours: Vec<sql.Val> = [.Text(hash.clone()), .Text(mark.clone())]
+    let all = database.Database.together([
+        sql.BatchOp { kind: .Exec, sql: "update sign_in_codes set tries = tries - 1, used = case when digest = ? then ? else '' end where hash = ? and used = '' and tries > 0 and until > ?", params: [.Text(digest.clone()), .Text(mark.clone()), .Text(hash.clone()), .Int(at)] }
+        sql.BatchOp { kind: .Exec, sql: "insert into sign_in_users (id, email, since) select ?, email, ? from sign_in_codes where hash = ? and used = ? on conflict (email) do nothing", params: [.Text(user.clone()), .Int(at), .Text(hash.clone()), .Text(mark.clone())] }
+        sql.BatchOp { kind: .Query, sql: "select u.id as id from sign_in_codes c join sign_in_users u on u.email = c.email where c.hash = ? and c.used = ?", params: ours.clone() }
+        sql.BatchOp { kind: .Exec, sql: "delete from sign_in_codes where hash = ? and used = ?", params: ours }
+    ])?
+    let v = row(all[2].clone())? ?? return .None
+    if v[0] is .Text(id) { .Some(id.clone()) } else { fail .Decode }
+}

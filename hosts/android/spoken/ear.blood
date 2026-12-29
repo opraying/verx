@@ -1,0 +1,135 @@
+/// Writing down what is said, for Android. It ends itself when nobody speaks any more.
+namespace spoken_android
+
+const MAY: str = "android.permission.RECORD_AUDIO"
+const LISTENER: str = "android.speech.RecognitionService"
+
+pub layer Ear: spoken.Ear needs { ui_android.Kit, ui_android.Views } {
+    let head: std.sync.Mutex<Head> = std.sync.Mutex.new(Head {});
+    defer deaf(head);
+    fn listen(language: str, alone: bool) { head.with { mut h => h.hear(); h.listen(language, alone) } }
+    fn stop() { head.with { mut h => h.hear(); h.stop() } }
+    fn end() { head.with { mut h => h.hear(); h.close(); h.news = [] } }
+    fn hear() -> Vec<spoken.Heard> { head.with { mut h => h.hear(); std.mem.take(mut h.news) } }
+}
+
+@derive(Copy, Eq)
+enum Step {
+    Idle
+    /// The user is being asked.
+    Asks
+    Open
+    /// The microphone is closed, the last words are still to come.
+    Last
+}
+
+struct Head {
+    /// Owned.
+    machine: Option<jni.Ref> = .None
+    step: Step = .Idle
+    language: str = ""
+    alone: bool = false
+    news: Vec<spoken.Heard> = []
+}
+
+fn recognizer(r: jni.Ref) -> android.speech.SpeechRecognizer { jni.Handle.wrap(r) }
+
+fn deaf(head: std.sync.Mutex<Head>) needs { ui_android.Kit } { head.with { mut h => h.close() } }
+
+/// What an old one still says is not heard: its listener goes with it.
+fn Head.close(mut h: Head) needs { ui_android.Kit } {
+    if h.machine is .Some(r) { recognizer(r).cancel(); recognizer(r).destroy(); jni.release_ref(r) }
+    h.machine = .None
+    h.step = .Idle
+}
+
+fn Head.end(mut h: Head, move why: Option<trouble.Trouble>) needs { ui_android.Kit } { h.close(); h.news.push(.Over(why)) }
+
+fn Head.listen(mut h: Head, language: str, alone: bool) needs { ui_android.Kit, ui_android.Views } {
+    h.close()
+    h.news = []
+    h.language = language.clone()
+    h.alone = alone
+    if ui_android.has_leave(MAY) { h.open(); if h.step == .Idle { ui_android.ring(spoken.HEARD) }; return }
+    h.step = .Asks
+    if !ui_android.ask_leave(spoken.HEARD, [MAY]) { h.end(.Some(trouble.not_now("There is no window to ask in"))); ui_android.ring(spoken.HEARD) }
+}
+
+fn Head.open(mut h: Head) needs { ui_android.Kit, ui_android.Views } {
+    let c = ui_android.here()
+    let made = if h.alone {
+        try { provide { jni.Api31.Checked } {
+            if !android.speech.SpeechRecognizer.is_on_device_recognition_available(c) { h.end(.Some(trouble.missing("This phone cannot write down what is said without sending it away"))); return }
+            android.speech.SpeechRecognizer.create_on_device_speech_recognizer(c)
+        } } catch { jni.TooOld { .. } => { h.end(.Some(trouble.missing("This Android cannot write down what is said without sending it away"))); return } }
+    } else {
+        if !is_there(LISTENER) { h.end(.Some(trouble.missing("No app on this phone writes down what is said"))); return }
+        android.speech.SpeechRecognizer.create_speech_recognizer(c)
+    }
+    let ear = android.speech.RecognitionListener.hearing(android.speech.RecognitionListenerHears { on_ready_for_speech: ui_android.rings_for(spoken.HEARD, "began"), on_error: ui_android.rings_for(spoken.HEARD, "broke"), on_results: ui_android.rings_with(spoken.HEARD, "last"), on_partial_results: ui_android.rings_with(spoken.HEARD, "words") })
+    made.get().set_recognition_listener(ear.get())
+    ear.release()
+    let i = android.content.Intent.new_with_action(android.speech.RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+    i.get().put_extra(android.speech.RecognizerIntent.EXTRA_LANGUAGE_MODEL, .Some(android.speech.RecognizerIntent.LANGUAGE_MODEL_FREE_FORM))
+    i.get().put_extra_with_boolean(android.speech.RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+    if !h.language.is_empty() { i.get().put_extra(android.speech.RecognizerIntent.EXTRA_LANGUAGE, .Some(h.language.clone())) }
+    made.get().start_listening(i.get())
+    i.release()
+    h.machine = .Some(made.into_ref())
+    h.step = .Open
+}
+
+fn Head.stop(mut h: Head) needs { ui_android.Kit, ui_android.Views } {
+    match h.step {
+        .Open => { h.step = .Last; if h.machine is .Some(r) { recognizer(r).stop_listening() } }
+        .Asks => { h.end(.None); ui_android.ring(spoken.HEARD) }
+        _ => {}
+    }
+}
+
+fn Head.hear(mut h: Head) needs { ui_android.Kit, ui_android.Views } {
+    for s in ui_android.Views.said(spoken.HEARD) {
+        let words = if s.object is .Some(o) { let t = first_of(jni.Handle.wrap(o)); jni.release_ref(o); t } else { "" }
+        if s.what.is_empty() {
+            if h.step == .Asks { if s.allowed { h.open() } else { h.end(.Some(trouble.refused("The microphone is not allowed"))) } }
+            continue
+        }
+        if h.machine is .None { continue }
+        match s.what {
+            "began" => h.news.push(.Began)
+            "words" => if !words.is_empty() { h.news.push(.Words(words)) }
+            "last" => { if !words.is_empty() { h.news.push(.Words(words)) }; h.end(.None) }
+            _ => {
+                let told = h.step == .Last || h.news.any({ n => n is .Words(_) })
+                h.end(if told && s.number == android.speech.SpeechRecognizer.ERROR_NO_MATCH.to_i64() { .None } else { .Some(why(s.number)) })
+            }
+        }
+    }
+}
+
+/// The best guess.
+fn first_of(b: android.os.Bundle) -> str needs { ui_android.Kit } {
+    let all = b.string_array_list(.Some(android.speech.SpeechRecognizer.RESULTS_RECOGNITION))
+    let out = if all is .Some(l) {
+        let list: android.java.util.List = jni.Handle.wrap(jni.Handle.handle(l.get()))
+        if list.as_collection().size() == 0 { "" } else {
+            let one = list.get(0)
+            let t = if one is .Some(o) { ui_android.words_of(jni.Handle.handle(o.get())) } else { "" }
+            let _ = jni.release_some(move one)
+            t
+        }
+    } else { "" }
+    let _ = jni.release_some(move all)
+    out
+}
+
+fn why(n: i64) -> trouble.Trouble {
+    match n.to_i32() {
+        android.speech.SpeechRecognizer.ERROR_NETWORK | android.speech.SpeechRecognizer.ERROR_NETWORK_TIMEOUT | android.speech.SpeechRecognizer.ERROR_SERVER | android.speech.SpeechRecognizer.ERROR_SERVER_DISCONNECTED => trouble.not_now("There is no connection to the service that writes it down")
+        android.speech.SpeechRecognizer.ERROR_NO_MATCH | android.speech.SpeechRecognizer.ERROR_SPEECH_TIMEOUT => trouble.failed("Nothing was understood")
+        android.speech.SpeechRecognizer.ERROR_AUDIO => trouble.failed("The microphone does not work")
+        android.speech.SpeechRecognizer.ERROR_INSUFFICIENT_PERMISSIONS => trouble.refused("The microphone is not allowed")
+        android.speech.SpeechRecognizer.ERROR_LANGUAGE_NOT_SUPPORTED | android.speech.SpeechRecognizer.ERROR_LANGUAGE_UNAVAILABLE => trouble.missing("This language is not there")
+        _ => trouble.failed("It was not written down (Android says $n)")
+    }
+}

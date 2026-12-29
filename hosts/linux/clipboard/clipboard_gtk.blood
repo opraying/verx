@@ -1,0 +1,177 @@
+/// The clipboard of X11 and Wayland, by GDK.
+///
+/// ```blood
+/// provide { ui_gtk.NoPages, ui_gtk.GTK, clipboard_gtk.GTK } { app() }
+/// ```
+///
+/// What was copied stays with the app it was copied in, which sends it when asked. `read` waits for that, for `PATIENCE` at most;
+/// the window goes on being drawn. Wayland shows the clipboard only to an app that has the keyboard.
+namespace clipboard_gtk
+
+const TEXT: [str; 2] = ["text/plain;charset=utf-8", "text/plain"]
+const HTML: str = "text/html"
+const PNG: str = "image/png"
+const FILES: str = "text/uri-list"
+/// What the file managers of GNOME and its relatives look for.
+const COPIED_FILES: str = "x-special/gnome-copied-files"
+/// Programs that keep what was copied leave out what has this mark: KDE's Klipper and those after it. GDK
+/// tells them the name but, as it has no slash, not what is in it: one that wants to read "secret" there keeps the password.
+const SECRET: str = "x-kde-passwordManagerHint"
+
+/// In milliseconds, for each form.
+const PATIENCE: u32 = 1000u32
+const HERE: str = "clipboard_gtk.read"
+
+/// The bindings make no lists of providers. Takes the references in `all`.
+extern service UnionSys { priv fn union(@ptr all: [glib.Ref], count: u64) -> glib.Ref = "gdk_content_provider_new_union" }
+
+pub layer GTK: clipboard.Clipboard needs { ui_gtk.Kit, ui_gtk.Views, UnionSys } {
+    fn kinds() -> Vec<clipboard.Kind> { let c = board(); defer c.release(); kinds_on(c.get()) }
+    fn read() -> clipboard.Clip { let c = board(); defer c.release(); clip_on(c.get()) }
+    fn write(c: clipboard.Clip, secret: bool) -> bool { let b = board(); defer b.release(); clip_to(b.get(), c, secret) }
+    fn turn() -> i64 { ui_gtk.Views.copied() }
+}
+
+fn board() -> glib.Owned<gdk.Clipboard> needs { ui_gtk.Kit, ui_gtk.Views } { glib.Handle.wrap<gtk.Widget>(ui_gtk.Views.root()).clipboard() }
+
+fn has(f: gdk.ContentFormats, kind: str) -> bool needs { ui_gtk.Kit } { f.contain_mime_type(kind) }
+
+/// Asks only for the names of what is there.
+fn kinds_on(c: gdk.Clipboard) -> Vec<clipboard.Kind> needs { ui_gtk.Kit } {
+    let formats = c.formats()
+    defer formats.release()
+    let f = formats.get()
+    let out: Vec<clipboard.Kind> = []
+    if has(f, TEXT[0]) || has(f, TEXT[1]) || f.contain_gtype(gobject.gtype_of<str>()) { out.push(.Text) }
+    if has(f, HTML) { out.push(.Html) }
+    if shows(f) { out.push(.Picture) }
+    if has(f, FILES) { out.push(.Files) }
+    out
+}
+
+fn shows(f: gdk.ContentFormats) -> bool needs { ui_gtk.Kit } {
+    if f.contain_gtype(gdk.Texture.gtype()) { return true }
+    for kind in [PNG, "image/jpeg", "image/tiff", "image/bmp", "image/webp", "image/gif"] { if has(f, kind) { return true } }
+    false
+}
+
+fn clip_on(c: gdk.Clipboard) -> clipboard.Clip needs { ui_gtk.Kit, ui_gtk.Views } {
+    let out = clipboard.Clip {}
+    for kind in kinds_on(c) {
+        match kind {
+            .Text => out.text = text_on(c)
+            .Html => if bytes_on(c, HTML) is .Some(b) { out.html = .Some(std.text.from_utf8_lossy(b)) }
+            .Picture => out.picture = picture_on(c)
+            .Files => if bytes_on(c, FILES) is .Some(b) { out.files = files_in(std.text.from_utf8_lossy(b)) }
+        }
+    }
+    out
+}
+
+/// The answer to a call that was made with `ui_gtk.rings_when_done(HERE)`.
+fn answer() -> Option<glib.Owned<gio.AsyncResult>> needs { ui_gtk.Kit, ui_gtk.Views } {
+    let got: Option<glib.Owned<gio.AsyncResult>> = .None
+    // One that came too late for the last time may be there as well.
+    for s in ui_gtk.wait_for(HERE, PATIENCE) { if s.result is .Some(r) { let _ = glib.release_some(move got); got = .Some(glib.adopted(r)) } }
+    move got
+}
+
+fn text_on(c: gdk.Clipboard) -> Option<str> needs { ui_gtk.Kit, ui_gtk.Views } {
+    c.read_text_async(.None, ui_gtk.rings_when_done(HERE))
+    let .Some(r) = answer() else { return .None }
+    defer r.release()
+    try { c.read_text_finish(r.get())? } catch { glib.GError { .. } => .None }
+}
+
+/// PNG as it is; anything else becomes one.
+fn picture_on(c: gdk.Clipboard) -> Option<Vec<u8>> needs { ui_gtk.Kit, ui_gtk.Views } {
+    let formats = c.formats()
+    let ready = has(formats.get(), PNG)
+    formats.release()
+    if ready { return bytes_on(c, PNG) }
+    c.read_texture_async(.None, ui_gtk.rings_when_done(HERE))
+    let .Some(r) = answer() else { return .None }
+    defer r.release()
+    let got = try { c.read_texture_finish(r.get())? } catch { glib.GError { .. } => return .None }
+    let .Some(t) = move got else { return .None }
+    let png = t.get().save_to_png_bytes()
+    t.release()
+    let out = png.get().data()
+    png.release()
+    .Some(out)
+}
+
+fn bytes_on(c: gdk.Clipboard, kind: str) -> Option<Vec<u8>> needs { ui_gtk.Kit, ui_gtk.Views } {
+    c.read_async([kind.clone()], 0, .None, ui_gtk.rings_when_done(HERE))
+    let .Some(r) = answer() else { return .None }
+    let got = try { let (stream, _) = c.read_finish(r.get())?; move stream } catch { glib.GError { .. } => .None }
+    r.release()
+    let .Some(stream) = move got else { return .None }
+    defer stream.release()
+    let out: Vec<u8> = []
+    loop {
+        stream.get().read_bytes_async(65536, 0, .None, ui_gtk.rings_when_done(HERE))
+        let .Some(r) = answer() else { return .None }
+        defer r.release()
+        let part = try { stream.get().read_bytes_finish(r.get())? } catch { glib.GError { .. } => return .None }
+        let some = part.get().data()
+        part.release()
+        if some.is_empty() { return .Some(out) }
+        for b in some { out.push(b) }
+    }
+}
+
+fn files_in(list: str) -> Vec<file_panel.File> needs { ui_gtk.Kit } {
+    let out: Vec<file_panel.File> = []
+    for line in list.lines() {
+        let address = std.text.trim(line)
+        if address.is_empty() || address.starts_with("#") { continue }
+        let f = gio.File.new_for_uri(address)
+        if f.get().path() is .Some(p) { out.push(file_panel.File.at(p)) }
+        f.release()
+    }
+    out
+}
+
+fn of_bytes(kind: str, bytes: [u8]) -> glib.Ref needs { ui_gtk.Kit } {
+    let b = glib.Bytes.new(bytes)
+    let p = gdk.ContentProvider.for_bytes(kind, b.get())
+    b.release()
+    p.into_ref()
+}
+
+fn clip_to(board: gdk.Clipboard, c: clipboard.Clip, secret: bool) -> bool needs { ui_gtk.Kit, UnionSys } {
+    let all: Vec<glib.Ref> = []
+    if c.text is .Some(t) && !t.is_empty() {
+        // In all the ways programs ask for text.
+        let v = gobject.Value.of(t.clone())
+        all.push(gdk.ContentProvider.for_value(v.get()).into_ref())
+        v.release()
+    }
+    if c.html is .Some(h) && !h.is_empty() { all.push(of_bytes(HTML, std.bytes.of_str(h).view_of())) }
+    if c.picture is .Some(p) && png_of(p) is .Some(png) { all.push(of_bytes(PNG, png)) }
+    if !c.files.is_empty() {
+        let lines: Vec<str> = []
+        for f in c.files { let g = gio.File.new_for_path(f.address); lines.push(g.get().uri()); g.release() }
+        all.push(of_bytes(FILES, std.bytes.of_str("${std.text.join(lines, "\r\n")}\r\n").view_of()))
+        all.push(of_bytes(COPIED_FILES, std.bytes.of_str("copy\n${std.text.join(lines, "\n")}").view_of()))
+    }
+    if all.is_empty() { return false }
+    if secret { all.push(of_bytes(SECRET, std.bytes.of_str("secret").view_of())) }
+    let one: glib.Owned<gdk.ContentProvider> = glib.adopted(UnionSys.union(all, all.len()))
+    let done = board.set_content(.Some(one.get()))
+    one.release()
+    done
+}
+
+/// Any picture GDK knows, as PNG. None if it is no picture.
+fn png_of(bytes: [u8]) -> Option<Vec<u8>> needs { ui_gtk.Kit } {
+    let b = glib.Bytes.new(bytes)
+    defer b.release()
+    let t = try { gdk.Texture.from_bytes(b.get())? } catch { glib.GError { .. } => return .None }
+    let png = t.get().save_to_png_bytes()
+    t.release()
+    let out = png.get().data()
+    png.release()
+    .Some(out)
+}

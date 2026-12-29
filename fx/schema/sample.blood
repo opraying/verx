@@ -1,0 +1,402 @@
+/// Values that fit a schema, for tests. The choices come from a `std.Tape`: the same seed gives the same
+/// value, and what fails under `blood test` is made smaller by Blood itself. The number is needed: a tape
+/// alone is refused.
+///
+///     test "goes out as it came in" (_seed: u64, mut t: std.Tape) { let a = fx.schema.draw<Account>(mut t)?; .. }
+///
+/// A value is held to every rule before it is given out. Where none can be made, `NoSample` says which
+/// rule stands in the way.
+namespace fx.schema
+
+pub struct NoSample { pub path: Vec<Key> = [], pub rule: str = "", pub message: str }
+impl std.Show for NoSample { fn show(e: Self, mut s: str) { s.push(e.message); if e.path.len() > 0 { s.push("\n  at "); s.push(path_text(e.path)) } } }
+pub fn NoSample.text(e: NoSample) -> str { if e.path.len() == 0 { e.message.clone() } else { "${e.message}\n  at ${path_text(e.path)}" } }
+
+@derive(Copy)
+pub struct Sampling {
+    /// How many more than the fewest elements, keys or characters.
+    pub size: u64 = 6,
+    /// How deep it goes before every choice is the shortest way out.
+    pub depth: u64 = 4,
+    /// How often a value is made anew when a rule refuses it.
+    pub tries: u64 = 200,
+}
+
+/// A decoded value of the schema, the same for the same seed.
+pub fn Doc.sample(d: Doc, seed: u64, options: Sampling = Sampling {}) -> std.json.Value fails { NoSample } {
+    let t = std.tape.fresh_biased(seed)
+    d.draw(mut t, options)?
+}
+pub fn Doc.draw(d: Doc, mut t: std.Tape, options: Sampling = Sampling {}) -> std.json.Value fails { NoSample } {
+    let s = Sampler { options, heights: d.heights(), blind: false }
+    s.whole(d, mut t)?
+}
+
+/// A value of the type. Rules only Blood code knows are held too: what they refuse is drawn anew.
+pub fn draw<T: Schema>(mut t: std.Tape, options: Sampling = Sampling {}) -> T fails { NoSample } {
+    let d = of<T>()
+    let s = Sampler { options, heights: d.heights(), blind: true }
+    let why = NoSample { message: "No tries" }
+    for _ in 0..options.tries {
+        let v = s.whole(d, mut t)?
+        let raw = d.encode(v) catch { SchemaError { .. } => continue }
+        try { return decode<T>(raw)? } catch { SchemaError { issues } => { why = NoSample { path: issues[0].path.clone(), message: issues[0].text() } } }
+    }
+    fail why
+}
+pub fn sample<T: Schema>(seed: u64, options: Sampling = Sampling {}) -> T fails { NoSample } {
+    let t = std.tape.fresh_biased(seed)
+    draw<T>(mut t, options)?
+}
+
+priv struct Sampler { options: Sampling, heights: Vec<Option<u64>>, blind: bool }
+
+/// How deep the smallest value of every node is; `.None` where there is none.
+priv fn Doc.heights(d: Doc) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = [.None for _ in 0..d.nodes.len()]
+    for _ in 0..d.nodes.len() + 1 {
+        let changed = false
+        for i in 0..d.nodes.len() {
+            if out[i] is .Some(_) { continue }
+            let h: Option<u64> = match d.nodes[i].kind {
+                .Pending => .None
+                .Never => .None
+                .Ref { to } => out[to]
+                .Array { items, optional, rest, after } => {
+                    let l = DrawLimits {}
+                    d.limits(i, mut l)
+                    let need = [items[k] for k in 0..items.len() if k + optional < items.len() || k < l.least]
+                    if rest is .Some(r) { if l.least > items.len() + after.len() { need.push(r) } }
+                    for k in after { need.push(k) }
+                    highest_of(out, need)
+                }
+                .Object { fields, rest, keyed } => {
+                    let l = DrawLimits {}
+                    d.limits(i, mut l)
+                    let need = [f.node for f in fields if !f.optional || l.least >= fields.len()]
+                    let h = highest_of(out, need)
+                    if l.least > fields.len() && (rest is .Some(_) || keyed.len() > 0) {
+                        // more keys are needed, of the kind that is made with the least
+                        let low: Option<u64> = if rest is .Some(r) { out[r] } else { .None }
+                        for p in keyed { if highest_of(out, [p.key, p.value]) is .Some(x) { if low is .None || low is .Some(y) && x < y { low = .Some(x) } } }
+                        h = if low is .Some(x) && h is .Some(y) { .Some(if x + 1 > y { x + 1 } else { y }) } else { .None }
+                    }
+                    h
+                }
+                .Union { members, .. } => {
+                    let low: Option<u64> = .None
+                    for m in members { if out[m] is .Some(x) { if low is .None || low is .Some(y) && x + 1 < y { low = .Some(x + 1) } } }
+                    low
+                }
+                _ => .Some(0)
+            }
+            if h is .Some(_) { out[i] = h; changed = true }
+        }
+        if !changed { break }
+    }
+    out
+}
+priv fn highest_of(all: Vec<Option<u64>>, need: Vec<u64>) -> Option<u64> {
+    let h: u64 = 0
+    for n in need { let .Some(x) = all[n] else { return .None }; if x > h { h = x } }
+    .Some(h + 1)
+}
+
+/// What the rules of a node say about how its values are made.
+priv struct DrawLimits {
+    low: Option<f64> = .None, low_open: bool = false, high: Option<f64> = .None, high_open: bool = false,
+    step: Option<f64> = .None, whole: bool = false,
+    least: u64 = 0, most: Option<u64> = .None, unique: bool = false,
+    /// The schemas its keys have to fit.
+    names: Vec<u64> = [],
+    before: str = "", inside: Vec<str> = [], after: str = "",
+    /// A format or a pattern, with the arguments of its rule.
+    like: str = "", args: std.json.Value = .Null, pattern: str = "",
+    upper: bool = false, lower: bool = false, capital: bool = false, small: bool = false,
+}
+priv const RULES: str = "effect/schema/"
+priv fn rule_name(id: str) -> str { if id.starts_with(RULES) { id[RULES.len()..id.len()].clone() } else { id.clone() } }
+priv fn rule_number(args: std.json.Value, name: str) -> Option<f64> { if args.get_view(name) is .Some(x) { x.as_f64() } else { .None } }
+priv fn rule_text(args: std.json.Value, name: str) -> str { if args.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+priv fn rule_flag(args: std.json.Value, name: str) -> bool { args.get_view(name) is .Some(x) && x.as_bool() == .Some(true) }
+
+priv fn DrawLimits.above(mut l: DrawLimits, x: Option<f64>, open: bool) { if x is .Some(n) { if l.low is .None || l.low is .Some(m) && (n > m || n == m && open) { l.low = .Some(n); l.low_open = open } } }
+priv fn DrawLimits.below(mut l: DrawLimits, x: Option<f64>, open: bool) { if x is .Some(n) { if l.high is .None || l.high is .Some(m) && (n < m || n == m && open) { l.high = .Some(n); l.high_open = open } } }
+priv fn DrawLimits.count(mut l: DrawLimits, least: Option<f64>, most: Option<f64>) {
+    if least is .Some(n) { if n > 0.0 && n.to_u64() > l.least { l.least = n.to_u64() } }
+    if most is .Some(n) { let m = if n > 0.0 { n.to_u64() } else { 0 }; if l.most is .None || l.most is .Some(o) && m < o { l.most = .Some(m) } }
+}
+priv fn Doc.limits(d: Doc, at: u64, mut l: DrawLimits) {
+    if d.nodes[at].kind is .Ref { to } { if to != at { d.limits(to, mut l) } }
+    if d.nodes[at].note.format != "" && l.like == "" { l.like = d.nodes[at].note.format.clone() }
+    for c in d.nodes[at].checks {
+        let a = c.args
+        match rule_name(c.id) {
+            "isGreaterThan" => l.above(rule_number(a, "exclusiveMinimum"), true)
+            "isGreaterThanOrEqualTo" => l.above(rule_number(a, "minimum"), false)
+            "isLessThan" => l.below(rule_number(a, "exclusiveMaximum"), true)
+            "isLessThanOrEqualTo" => l.below(rule_number(a, "maximum"), false)
+            "isBetween" => { l.above(rule_number(a, "minimum"), rule_flag(a, "exclusiveMinimum")); l.below(rule_number(a, "maximum"), rule_flag(a, "exclusiveMaximum")) }
+            "isInt" => l.whole = true
+            "isMultipleOf" => l.step = rule_number(a, "divisor")
+            "isMinLength" => l.count(rule_number(a, "minLength"), .None)
+            "isMaxLength" => l.count(.None, rule_number(a, "maxLength"))
+            "isMinCodePoints" => l.count(rule_number(a, "minCodePoints"), .None)
+            "isMaxCodePoints" => l.count(.None, rule_number(a, "maxCodePoints"))
+            "isMinSize" => l.count(rule_number(a, "minSize"), .None)
+            "isMaxSize" => l.count(.None, rule_number(a, "maxSize"))
+            "isMinProperties" => l.count(rule_number(a, "minProperties"), .None)
+            "isMaxProperties" => l.count(.None, rule_number(a, "maxProperties"))
+            "isBetweenLength" | "isBetweenCodePoints" | "isBetweenSize" | "isBetweenProperties" => l.count(rule_number(a, "minimum"), rule_number(a, "maximum"))
+            "isUnique" => l.unique = true
+            "isPropertyNames" => if c.held is .Names { at: names } { l.names.push(names) }
+            "isStartingWith" => l.before = rule_text(a, "startsWith")
+            "isEndingWith" => l.after = rule_text(a, "endsWith")
+            "isIncluding" => l.inside.push(rule_text(a, "includes"))
+            "isPattern" => l.pattern = rule_text(a, "source")
+            "isUppercased" => l.upper = true
+            "isLowercased" => l.lower = true
+            "isCapitalized" => l.capital = true
+            "isUncapitalized" => l.small = true
+            "timeZoneOffset" => { l.step = .Some(60000.0); l.above(.Some(-43200000.0), false); l.below(.Some(43200000.0), false) }
+            "addressKind" => l.like = "${l.like}/${a.as_str() ?? ""}"
+            _ => if knows_text(rule_name(c.id)) { l.like = rule_name(c.id); l.args = a.clone() }
+        }
+    }
+}
+
+priv struct BrokenRule { rule: str, message: str }
+
+priv fn Sampler.whole(s: Sampler, d: Doc, mut t: std.Tape) -> std.json.Value fails { NoSample } {
+    let v = s.make(d, d.root, mut t, s.options.depth)?
+    // once more by the schema itself, which also has to be able to write it
+    let cx = Cx.new(Options {})
+    try { let _ = walk(d, d.root, v, false, mut cx)?; v } catch { Stop {} => fail NoSample { path: cx.issues[0].path.clone(), message: "Made ${d.redacted(v, .Value).encode()}: ${cx.issues[0].text()}" } }
+}
+
+/// The first rule of the node that refuses `v`.
+priv fn Sampler.broken(s: Sampler, d: Doc, at: u64, v: std.json.Value) -> Option<BrokenRule> {
+    // no rule is about null
+    if v.is_null() { return .None }
+    if d.nodes[at].kind is .Ref { to } { if s.broken(d, to, v) is .Some(b) { return .Some(b) } }
+    for c in d.nodes[at].checks {
+        if c.opaque && !s.blind { return .Some(BrokenRule { rule: c.id.clone(), message: "Expected ${c.expected}, which only Blood code can tell" }) }
+        if c.held is .Names { at: names } {
+            let wrong = d.name_issues(names, v, Options {})
+            if wrong.len() == 0 { continue }
+            return .Some(BrokenRule { rule: c.id.clone(), message: SchemaError { issues: wrong }.text() })
+        }
+        if !passes(c, v) { return .Some(BrokenRule { rule: c.id.clone(), message: "Expected ${c.expected}" }) }
+    }
+    .None
+}
+
+priv fn Sampler.make(s: Sampler, d: Doc, at: u64, mut t: std.Tape, depth: u64) -> std.json.Value fails { NoSample } {
+    if s.heights[at] is .None { fail NoSample { message: "No value fits: ${d.expected(at)}" } }
+    let l = DrawLimits {}
+    d.limits(at, mut l)
+    let last = BrokenRule { rule: "", message: "" }
+    for k in 0..s.options.tries {
+        let v = s.once(d, at, l, mut t, depth)?
+        if s.broken(d, at, v) is .Some(b) { last = BrokenRule { rule: b.rule.clone(), message: b.message.clone() }; if k == 0 && b.message.ends_with("only Blood code can tell") { break }; continue }
+        return v
+    }
+    fail NoSample { rule: last.rule, message: last.message }
+}
+
+priv fn Sampler.once(s: Sampler, d: Doc, at: u64, l: DrawLimits, mut t: std.Tape, depth: u64) -> std.json.Value fails { NoSample } {
+    let less = if depth > 0 { depth - 1 } else { 0 }
+    let examples = d.nodes[at].note.examples.len()
+    match d.nodes[at].kind {
+        .Array { items, optional, rest, after } => s.list(d, l, items, optional, rest, after, mut t, depth)?
+        .Object { fields, rest, keyed } => {
+            let more = [p for p in keyed if s.heights[p.key] is .Some(_) && s.heights[p.value] is .Some(_)]
+            s.keys(d, l, fields, rest, more, mut t, depth)?
+        }
+        // what someone has written down is better than what can be guessed
+        _ if examples > 0 => d.nodes[at].note.examples[t.pick(examples)].clone()
+        .Ref { to } => s.once(d, to, l, mut t, depth)?
+        .Union { members, one } => {
+            let can = [m for m in members if s.heights[m] is .Some(_)]
+            let low = can[0]
+            for m in can { if (s.heights[m] ?? 0) < (s.heights[low] ?? 0) { low = m } }
+            let m = if depth == 0 { low } else { can[t.pick(can.len())] }
+            let v = s.make(d, m, mut t, less)?
+            if one {
+                for _ in 0..s.options.tries {
+                    let fits: u64 = 0
+                    for o in members { if d.fits_at(o, v) { fits = fits + 1 } }
+                    if fits == 1 { return v }
+                    v = s.make(d, can[t.pick(can.len())], mut t, less)?
+                }
+                fail NoSample { message: "Every value made fits more than one member" }
+            }
+            v
+        }
+        .Null => .Null
+        .Bool => .Bool { value: t.bool() }
+        .Literal { value } => value.clone()
+        .Number => some_number(l, mut t)?
+        .Text => .Str { value: s.text(l, mut t)? }
+        .Any => some_json(mut t, depth)
+        _ => fail NoSample { message: "No value fits: ${d.expected(at)}" }
+    }
+}
+
+priv fn some_number(l: DrawLimits, mut t: std.Tape) -> std.json.Value fails { NoSample } {
+    let low = l.low ?? (if l.high is .Some(h) { (if h < 100.0 { h } else { 0.0 }) - 100.0 } else { -100.0 })
+    let high = l.high ?? (if low > -100.0 { low } else { 0.0 }) + 100.0
+    let step = std.f64.abs(l.step ?? 1.0)
+    if step == 0.0 { fail NoSample { rule: "effect/schema/isMultipleOf", message: "Nothing is a multiple of 0" } }
+    let first = (low / step).ceil()
+    let last = (high / step).floor()
+    if l.low_open && first * step <= low { first = first + 1.0 }
+    if l.high_open && last * step >= high { last = last - 1.0 }
+    // the whole numbers an f64 can tell apart
+    first = first.max(-9007199254740991.0)
+    last = last.min(9007199254740991.0)
+    if first <= last && (l.whole || l.step is .Some(_) || !t.bool()) {
+        let n = t.int_span(first.to_i64(), last.to_i64())
+        if l.step is .None || step.fract() == 0.0 { return std.json.Value.from_i64(n * step.to_i64()) }
+        // 3 * 0.1 is 0.30000000000000004
+        let x = (n.to_f64() * step * 10000000000.0).round() / 10000000000.0
+        return if x.fract() == 0.0 { std.json.Value.from_i64(x.to_i64()) } else { std.json.Value.from_f64(x) }
+    }
+    if l.whole || l.step is .Some(_) { fail NoSample { rule: if l.whole { "effect/schema/isInt" } else { "effect/schema/isMultipleOf" }, message: "No number that fits between ${low} and ${high}" } }
+    if low > high || low == high && (l.low_open || l.high_open) { fail NoSample { rule: "effect/schema/isBetween", message: "No number between ${low} and ${high}" } }
+    std.json.Value.from_f64(low + (high - low) * t.uint_span(0, 1000).to_f64() / 1000.0)
+}
+
+priv fn Sampler.text(s: Sampler, l: DrawLimits, mut t: std.Tape) -> str fails { NoSample } {
+    if l.pattern != "" {
+        if text_matching(mut t, l.pattern) is .Some(x) { return x }
+        fail NoSample { rule: "effect/schema/isPattern", message: "Can't make a text for the pattern ${l.pattern}" }
+    }
+    if l.like != "" { if text_like(mut t, l.like, l.args) is .Some(x) { return x } }
+    let low = "abcdefghijklmnopqrstuvwxyz"
+    let high = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let ends = if l.upper { "${high}0123456789" } else if l.lower { "${low}0123456789" } else { "${low}${high}0123456789-_.!?" }
+    let set = "${ends} "
+    let fixed = l.before.len() + l.after.len()
+    for i in l.inside { fixed = fixed + i.len() }
+    let most = l.most ?? (if l.least > fixed { l.least } else { fixed }) + s.options.size
+    if l.least > most { fail NoSample { rule: "effect/schema/isMinLength", message: "No text is at least ${l.least} and at most ${most} long" } }
+    // the parts asked for may overlap, so a text that is too long is only refused in the end
+    let n = t.uint_span(if l.least > fixed { l.least - fixed } else { 0 }, if most > fixed { most - fixed } else { 0 })
+    let fill = ""
+    for i in 0..n {
+        // no blank at either end
+        let from = if i == 0 || i + 1 == n { ends } else { set }
+        let c = t.pick(from.len())
+        if i == 0 && (l.capital || l.small) { c = c % 26; fill.push((if l.capital { high } else { low })[c..c + 1]) } else { fill.push(from[c..c + 1]) }
+    }
+    let out = l.before.clone()
+    if l.inside.len() == 0 { out.push(fill) } else {
+        let first = fill.len() / 2
+        out.push(fill[0..first])
+        for i in l.inside { out.push(i) }
+        out.push(fill[first..fill.len()])
+    }
+    out.push(l.after)
+    out
+}
+
+priv fn some_json(mut t: std.Tape, depth: u64) -> std.json.Value {
+    match t.pick(if depth == 0 { 4 } else { 6 }) {
+        0 => .Null
+        1 => .Bool { value: t.bool() }
+        2 => std.json.Value.from_i64(t.int_span(-100, 100))
+        3 => { let n = t.uint_span(0, 5); .Str { value: draw_letters(mut t, "abcxyz", n) } }
+        4 => { let out = std.buf.new<std.json.Value>(); for _ in 0..t.uint_span(0, 3) { out.push(some_json(mut t, depth - 1)) }; .List { items: out } }
+        _ => { let out = Obj.new(); for i in 0..t.uint_span(0, 3) { out.put("k${i}", some_json(mut t, depth - 1)) }; out.finish() }
+    }
+}
+
+priv fn NoSample.under(move e: NoSample, key: Key) -> NoSample { let path: Vec<Key> = [key.clone()]; for k in e.path { path.push(k.clone()) }; NoSample { path, rule: e.rule, message: e.message } }
+
+priv fn Sampler.list(s: Sampler, d: Doc, l: DrawLimits, items: Vec<u64>, optional: u64, rest: Option<u64>, after: Vec<u64>, mut t: std.Tape, depth: u64) -> std.json.Value fails { NoSample } {
+    let less = if depth > 0 { depth - 1 } else { 0 }
+    let fixed = items.len() + after.len()
+    let least = if l.least > fixed - optional { l.least } else { fixed - optional }
+    let room = rest is .Some(r) && s.heights[r] is .Some(_)
+    let most = if !room { fixed } else if depth == 0 { least } else { (if least > fixed { least } else { fixed }) + s.options.size }
+    if l.most is .Some(m) { if m < most { most = m } }
+    if least > most { fail NoSample { rule: "effect/schema/isMinLength", message: "No list has at least ${least} and at most ${most} elements" } }
+    let out = std.buf.new<std.json.Value>()
+    let slot = t.at
+    let n = t.uint_span(least, most)
+    for i in 0..n {
+        let start = t.at
+        let node = element_at(items, rest, after, i, n) ?? 0
+        // an element that may be missing and can't be made ends the list
+        if i >= least && s.heights[node] is .None { break }
+        let x = try { s.make(d, node, mut t, less)? } catch { NoSample { path, rule, message } => fail NoSample { path, rule, message }.under(.Index { value: i }) }
+        if l.unique {
+            let k: u64 = 0
+            while k < s.options.tries && holds_same(out, x) { x = try { s.make(d, node, mut t, less)? } catch { NoSample { path, rule, message } => fail NoSample { path, rule, message } }; k = k + 1 }
+            if holds_same(out, x) { if i >= least && after.len() == 0 { break }; fail NoSample { rule: "effect/schema/isUnique", message: "Not enough different elements" } }
+        }
+        out.push(x)
+        if i >= least { t.mark(slot, start) }
+    }
+    .List { items: out }
+}
+priv fn holds_same(all: buf<std.json.Value>, x: std.json.Value) -> bool { for i in 0..all.len() { if same_json(all[i], x) { return true } }; false }
+
+priv fn Sampler.key(s: Sampler, d: Doc, l: DrawLimits, i: u64, mut t: std.Tape) -> str fails { NoSample } {
+    if l.names.len() > 0 { return s.make(d, l.names[0], mut t, 0)?.as_str() ?? "" }
+    let len = t.uint_span(1, 3)
+    // the number keeps the keys apart
+    "${draw_letters(mut t, "abcxyz", len)}${i}"
+}
+/// A key of the kind `from`, or any other.
+priv fn Sampler.key_of(s: Sampler, d: Doc, l: DrawLimits, from: Option<Keyed>, i: u64, mut t: std.Tape) -> str fails { NoSample } {
+    let .Some(p) = from else { return s.key(d, l, i, mut t)? }
+    let v = s.make(d, p.key, mut t, 0)?
+    if v is .Str { value } { value.clone() } else { number_text(v) }
+}
+priv fn Sampler.keys(s: Sampler, d: Doc, l: DrawLimits, fields: Vec<Field>, rest: Option<u64>, keyed: Vec<Keyed>, mut t: std.Tape, depth: u64) -> std.json.Value fails { NoSample } {
+    let less = if depth > 0 { depth - 1 } else { 0 }
+    let out = Obj.new()
+    let must: u64 = 0
+    for f in fields { if !f.optional { must = must + 1 } }
+    let could = [f.name.clone() for f in fields if f.optional && s.heights[f.node] is .Some(_)]
+    let open = rest is .Some(r) && s.heights[r] is .Some(_)
+    let room = open || keyed.len() > 0
+    // how many of the optional ones there have to be, if nothing else can make up the number
+    let need = if room || l.least <= must { 0 } else { l.least - must }
+    let n: u64 = 0
+    for f in fields {
+        if f.optional {
+            if !could.contains(f.name) || l.most is .Some(m) && m <= must { continue }
+            could = [c.clone() for c in could if c != f.name]
+            let wanted = need > could.len()
+            if !wanted && (depth == 0 || !t.bool()) { continue }
+            if need > 0 { need = need - 1 }
+            must = must + 1
+        }
+        out.put(f.name, try { s.make(d, f.node, mut t, less)? } catch { NoSample { path, rule, message } => fail NoSample { path, rule, message }.under(.Name { value: f.name.clone() }) })
+        n = n + 1
+    }
+    let least = if l.least > n { l.least - n } else { 0 }
+    if least > 0 && !room { fail NoSample { rule: "effect/schema/isMinProperties", message: "No object has ${l.least} keys here" } }
+    if room {
+        let most = if depth == 0 { least } else { least + s.options.size }
+        if l.most is .Some(m) { if m < n + least { fail NoSample { rule: "effect/schema/isMaxProperties", message: "No object has at least ${n + least} and at most ${m} keys" } }; if m - n < most { most = m - n } }
+        let taken: Vec<str> = []
+        let slot = t.at
+        let count = t.uint_span(least, most)
+        for i in 0..count {
+            let start = t.at
+            let from: Option<Keyed> = if keyed.len() == 0 { .None } else { let k = t.pick(keyed.len() + (if open { 1 } else { 0 })); if k < keyed.len() { .Some(keyed[k]) } else { .None } }
+            let key = s.key_of(d, l, from, i, mut t)?
+            // a key that is taken is drawn anew, and one that is known has a schema of its own
+            for _ in 0..s.options.tries { if fields.any({ f => f.name == key }) || taken.contains(key) || from is .None && keyed.any({ p => d.key_in(p.key, key, false) is .Some(_) }) { key = s.key_of(d, l, from, i, mut t)? } else { break } }
+            if fields.any({ f => f.name == key }) || taken.contains(key) { if i >= least { break }; fail NoSample { rule: "effect/schema/isPropertyNames", message: "Not enough different keys" } }
+            taken.push(key.clone())
+            out.put(key, try { s.make(d, if from is .Some(p) { p.value } else { rest ?? 0 }, mut t, less)? } catch { NoSample { path, rule, message } => fail NoSample { path, rule, message }.under(.Name { value: key.clone() }) })
+            if i >= least { t.mark(slot, start) }
+        }
+    }
+    out.finish()
+}

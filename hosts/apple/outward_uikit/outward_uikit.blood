@@ -1,0 +1,229 @@
+/// What an app hands to the rest of an iPhone or iPad.
+///
+/// ```blood
+/// provide { ui_uikit.Kit, bell.Ringing, outward_uikit.UIKit } { app() }
+/// ```
+namespace outward_uikit
+
+/// Everything the layer asks of the system.
+pub bundle Parts = { uikit.UIKit, objc.Ios, objc.Runtime, bell.Ringing }
+
+/// `open` with a `file://` address puts up the sheet for sharing, which has the apps that open the file. `show` works for what lies
+/// in the folder `Documents` of the app, and only if "Files" may show it: that is `UIFileSharingEnabled` and
+/// `LSSupportsOpeningDocumentsInPlace` in the Info.plist.
+pub layer UIKit: outward.Outward needs { Parts } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {});
+    defer closed(desk);
+    fn open(address: str) -> bool { pooled({ => open_it(address) }) }
+    fn show(path: str) -> bool { pooled({ => show_it(path) }) }
+    fn share(what: outward.Shared) -> u64 fails { trouble.Trouble } { let got = desk.with { mut d => d.share(what) }; got? }
+    fn shared(number: u64) -> outward.Handed { desk.with { mut d => d.shared(number) } }
+    fn end_share(number: u64) { desk.with { mut d => if number == d.last { d.put_away() } } }
+    fn stay_awake(_why: str) -> Option<u64> { let n = desk.with { mut d => { d.count += 1; d.awake.push(d.count); d.count } }; keep_on(true); .Some(n) }
+    fn may_sleep(number: u64) { keep_on(desk.with { mut d => { d.awake.retain { n => n != number }; !d.awake.is_empty() } }) }
+}
+
+/// Who wants the screen to stay on; the sheet for sharing that was opened last, and the folder for what is shared out of the memory.
+struct Desk { awake: Vec<u64> = [], count: u64 = 0, sheet: Option<objc.Ref> = .None, last: u64 = 0, folder: str = "" }
+
+fn Desk.share(mut d: Desk, what: outward.Shared) -> Result<u64, trouble.Trouble> needs { Parts } {
+    if d.folder.is_empty() { d.folder = outward_apple.new_folder() }
+    let folder = d.folder.clone()
+    try {
+        let items = outward_apple.items_of(what, folder)?
+        d.put_away()
+        let pool = foundation.NsAutoreleasePool.new()
+        let sheet = sheet_of(items.get(), what.title)
+        items.release()
+        let shown = hand_over(sheet.get())
+        pool.release()
+        if !shown { sheet.release(); fail trouble.not_now("There is no window to ask in") }
+        d.last += 1
+        d.sheet = .Some(sheet.into_ref())
+        d.last
+    }
+}
+
+fn Desk.shared(d: Desk, number: u64) -> outward.Handed needs { Parts } {
+    if number != d.last { return .Over }
+    let .Some(sheet) = d.sheet else { return .Over }
+    let pool = foundation.NsAutoreleasePool.new()
+    defer pool.release()
+    let .Some(list) = sheet.kept() else { return .Waiting }
+    let letters = list.to<foundation.NsMutableArray>().as_ns_array()
+    // The last: whoever leaves the letter they began is back in the sheet, and may choose again.
+    let n = letters.count()
+    if n == 0 { return .Waiting }
+    let more = word(letters, n - 1)
+    match word(letters, n - 2) { "taken" => .Taken(more), "not" => .Not(trouble.failed(more)), _ => .Not(trouble.cancelled()) }
+}
+
+fn word(all: foundation.NsArray, i: u64) -> str needs { Parts } { if kept_some(foundation.NsString.downcast(kept(all.object_at_index(i)))) is .Some(s) { s.to_str() } else { "" } }
+
+fn Desk.put_away(mut d: Desk) needs { Parts } {
+    let .Some(raw) = std.mem.take(mut d.sheet) else { return }
+    let pool = foundation.NsAutoreleasePool.new()
+    let c = raw.to<uikit.UiViewController>()
+    raw.to<uikit.UiActivityViewController>().set_completion_with_items_handler(.None)
+    if kept_some(c.presenting_view_controller()) is .Some(_) && !c.is_being_dismissed() { c.dismiss_view_controller_animated(true, .None) }
+    pool.release()
+    objc.Objects.release(raw)
+}
+
+fn closed(desk: std.sync.Mutex<Desk>) needs { Parts } { 
+    let lit = desk.with { mut d =>
+        d.put_away()
+        if !d.folder.is_empty() { outward_apple.forget(d.folder) }
+        !d.awake.is_empty()
+    }
+    if lit { keep_on(false) }
+}
+
+fn pooled(f: || -> bool) -> bool needs { Parts } {
+    let pool = foundation.NsAutoreleasePool.new()
+    defer pool.release()
+    f()
+}
+fn kept<T: objc.Object>(move o: objc.Owned<T>) -> T needs { Parts } { o.autorelease().to<T>() }
+fn kept_some<T: objc.Object>(move o: Option<objc.Owned<T>>) -> Option<T> needs { Parts } { match move o { .Some(it) => .Some(kept<T>(move it)), .None => .None } }
+fn ns(s: str) -> foundation.NsString needs { Parts } { kept(foundation.NsString.from_str(s)) }
+
+fn application() -> Option<uikit.UiApplication> needs { Parts } { kept_some(uikit.UiApplication.shared_application()) }
+
+fn keep_on(on: bool) needs { Parts } { if application() is .Some(app) { app.set_idle_timer_disabled(on) } }
+
+/// An address with a scheme. Foundation takes nearly everything for one.
+fn url_of(address: str) -> Option<foundation.NsUrl> needs { Parts } {
+    let url = kept_some(foundation.NsUrl.url_with_string(ns(address)))?
+    let _ = kept_some(url.scheme())?
+    .Some(url)
+}
+
+fn open_it(address: str) -> bool needs { Parts } {
+    let .Some(url) = url_of(address) else { return false }
+    if url.is_file_url() { return is_there(url) && give_file(url) }
+    go_to(url)
+}
+
+/// UIKit says a moment later whether an app took it. One that belongs to nobody is refused at once; when it asks the user
+/// first, that is an answer too.
+fn go_to(url: foundation.NsUrl) -> bool needs { Parts } {
+    let .Some(app) = application() else { return false }
+    let none = kept(foundation.NsDictionary.new())
+    // There is always a browser, and the page goes on while the system opens it: to wait for that took a tenth of a second.
+    if kept_some(url.scheme()) is .Some(s) && is_web(s.to_str()) { app.open_url_options(url, none, .None); return true }
+    try { app.open_url_options_wait(url, none, std.time.millis(1500))? } catch { objc.NoAnswer { .. } => true }
+}
+
+fn is_web(scheme: str) -> bool { let s = std.text.ascii_lower_str(scheme); s == "https" || s == "http" }
+
+fn is_there(url: foundation.NsUrl) -> bool needs { Parts } {
+    match kept_some(url.path()) { .Some(p) => kept(foundation.NsFileManager.new()).file_exists_at_path(p), .None => false }
+}
+
+/// "Files" opens at the folder of a document of this app, if it may show them. Given the document itself it would open that, or
+/// nothing at all when it had not been running.
+fn show_it(path: str) -> bool needs { Parts } {
+    let url = kept(foundation.NsUrl.file_url_with_path(ns(path)))
+    let bundle = kept(foundation.NsBundle.main_bundle())
+    let .Some(may) = kept_some(bundle.object_for_info_dictionary_key(ns("UIFileSharingEnabled"))) else { return false }
+    if !may.handle().to<foundation.NsNumber>().bool_value() || !is_there(url) { return false }
+    let home = kept(foundation.ns_home_directory()).to_str()
+    let at = match kept_some(url.path()) { .Some(p) => p.to_str(), .None => return false }
+    if !at.starts_with("$home/Documents/") { return false }
+    let .Some(folder) = kept_some(url.url_by_deleting_last_path_component()) else { return false }
+    let .Some(address) = kept_some(folder.absolute_string()) else { return false }
+    let .Some(there) = url_of("shareddocuments://${address.to_str()["file://".len()..]}") else { return false }
+    go_to(there)
+}
+
+/// What the user sees: the last that was put over the window with the keyboard.
+fn in_front() -> Option<uikit.UiViewController> needs { Parts } {
+    let scenes = kept(kept((application()?).connected_scenes()).all_objects())
+    let window: Option<uikit.UiWindow> = .None
+    for i in 0..scenes.count() {
+        let .Some(s) = kept_some(uikit.UiWindowScene.downcast(kept(scenes.object_at_index(i)))) else { continue }
+        if kept_some(s.key_window()) is .Some(w) { window = .Some(w); if s.as_ui_scene().activation_state() == .ForegroundActive { break } }
+    }
+    let at = kept_some((window?).root_view_controller())?
+    while kept_some(at.presented_view_controller()) is .Some(over) { at = over }
+    .Some(at)
+}
+
+fn give_file(url: foundation.NsUrl) -> bool needs { Parts } {
+    let items = kept(foundation.NsMutableArray.new())
+    items.add_object(url.as_ns_object())
+    hand_over(kept(sheet_of(items, "")))
+}
+
+/// The sheet for sharing. It keeps the list of what came of it: two words each time, what it is, and by whom or why.
+fn sheet_of(things: foundation.NsMutableArray, title: str) -> objc.Owned<uikit.UiActivityViewController> needs { Parts } {
+    // A subject belongs to one of the things, and that says it by itself.
+    if !title.is_empty() && titled(kept(things.as_ns_array().object_at_index(0)), title) is .Some(first) { things.replace_object_at_index(0, first) }
+    let sheet = uikit.UiActivityViewController.with_activity_items(things.as_ns_array(), .None)
+    // UIKit ends an app that lets the user save a picture without having said why.
+    let bundle = kept(foundation.NsBundle.main_bundle())
+    if kept_some(bundle.object_for_info_dictionary_key(ns("NSPhotoLibraryAddUsageDescription"))) is .None && kept_some(uikit.ui_activity_type_save_to_camera_roll()) is .Some(saves) {
+        let out = kept(foundation.NsMutableArray.new())
+        out.add_object(saves.as_ns_object())
+        sheet.get().set_excluded_activity_types(.Some(out.as_ns_array()))
+    }
+    let letters = kept(foundation.NsMutableArray.new())
+    sheet.handle().set_kept(.Some(letters.handle()))
+    // It is called by the sheet, which keeps the list.
+    let to = letters.handle()
+    sheet.get().set_completion_with_items_handler(.Some(uikit.Blocks.of_optional_bool_optional_optional({ by, done, _, error => heard(to, by, done, error) })))
+    sheet
+}
+
+fn heard(letters: objc.Ref, by: Option<objc.Ref>, done: bool, error: Option<objc.Ref>) needs { Parts } {
+    let list = letters.to<foundation.NsMutableArray>()
+    let (what, more) = if error is .Some(e) {
+        let t = outward_apple.trouble_of(e.to<foundation.NsError>())
+        if t.worth_saying() { ("not", t.why.clone()) } else { ("left", "") }
+    } else if done { ("taken", if by is .Some(b) { name_of(b.to<foundation.NsString>().to_str()) } else { "" }) } else { ("left", "") }
+    for s in [what, more] { list.add_object(ns(s).as_ns_object()) }
+    bell.Bell.named(outward.SHARED).ring()
+}
+
+/// iOS says "com.apple.UIKit.activity.Mail" for its own and the identifier of an extension for others, and has no name for people.
+fn name_of(kind: str) -> str {
+    let own = "com.apple.UIKit.activity."
+    if !kind.starts_with(own) { return "" }
+    match kind[own.len()..] { "CopyToPasteboard" => "", "AirDrop" => "AirDrop", "Mail" => "Mail", "Message" => "Messages", "Print" => "Print", _ => "" }
+}
+
+/// `what` with a subject.
+fn titled(what: foundation.NsObject, title: str) -> Option<foundation.NsObject> needs { Parts } {
+    let cls = source_class()?
+    let both = kept(foundation.NsMutableArray.new())
+    both.add_object(what)
+    both.add_object(ns(title).as_ns_object())
+    let it = kept(objc.adopted<foundation.NsObject>(foundation.SysO.ns_object_new(objc.Objects.alloc(cls))))
+    it.handle().set_kept(.Some(both.handle()))
+    .Some(it)
+}
+fn part(this: objc.Ref, i: u64) -> objc.Ref needs { Parts } { if this.kept() is .Some(both) { kept(both.to<foundation.NsArray>().object_at_index(i)).handle() } else { ns("").handle() } }
+fn source_class() -> Option<objc.ObjcClass> needs { Parts } {
+    if objc.Runtime.get_class(c"BloodShared") is .Some(cls) { return .Some(cls) }
+    let c = objc.Subclass.new("BloodShared", foundation.SysO.ns_object_class())
+    let _ = uikit.UiActivityItemSource.adopt(mut c)
+    uikit.UiActivityItemSource.on_activity_view_controller_placeholder_item(mut c, uikit.Bodies.of_object_to_object(|this, _| part(this, 0)))
+    uikit.UiActivityItemSource.on_activity_view_controller_item_for_activity_type(mut c, uikit.Bodies.of_object_optional_to_optional(|this, _, _| .Some(part(this, 0))))
+    uikit.UiActivityItemSource.on_activity_view_controller_subject_for_activity_type(mut c, uikit.Bodies.of_object_optional_to_object(|this, _, _| part(this, 1)))
+    try { .Some(c.finish()?.class()) } catch { objc.SubclassError { .. } => .None }
+}
+
+/// Shows it. On an iPad it is a popover, which needs a place: the middle, as nobody says what was pressed.
+fn hand_over(sheet: uikit.UiActivityViewController) -> bool needs { Parts } {
+    let .Some(over) = in_front() else { return false }
+    let c = sheet.handle().to<uikit.UiViewController>()
+    if kept_some(c.popover_presentation_controller()) is .Some(p) && kept_some(over.view()) is .Some(v) {
+        let b = v.bounds()
+        p.set_source_view(.Some(v))
+        p.set_source_rect(objc.CgRect.new(b.size.width / 2.0, b.size.height / 2.0, 1.0, 1.0))
+        p.set_permitted_arrow_directions(std.Flags.default())
+    }
+    over.present_view_controller(c, true, .None)
+    true
+}

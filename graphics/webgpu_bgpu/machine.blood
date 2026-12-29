@@ -1,0 +1,357 @@
+/// The device, what was made on it, and doing what is written down.
+namespace webgpu_bgpu
+
+/// What it takes to call a GPU. The root of an app provides it.
+pub bundle Kit = { bgpu.Gpu, Bgpu }
+
+/// Something an app has a number for.
+@derive(Copy)
+enum Thing {
+    Buffer(bgpu.Buffer), Texture(bgpu.Texture), View(bgpu.TextureView), Sampler(bgpu.Sampler), Shader(bgpu.ShaderModule),
+    GroupLayout(bgpu.BindGroupLayout), Layout(bgpu.PipelineLayout), Group(bgpu.BindGroup), Render(bgpu.RenderPipeline), Compute(bgpu.ComputePipeline),
+}
+
+/// A texture that is as large as its canvas. The size is that of the one there is now.
+struct Room { id: webgpu.Id, format: bgpu_types.TextureFormat, samples: u32, width: u32 = 0, height: u32 = 0, texture: Option<bgpu.Texture> = .None }
+
+linear struct Opened { instance: bgpu.Instance, adapter: bgpu.Adapter, device: bgpu.Device }
+
+pub linear struct Machine {
+    /// One, or none if nobody asked yet or there is no GPU.
+    opened: Vec<Opened>
+    tried: bool = false
+    why_not: str = ""
+    era: u64 = 0
+    /// What a canvas has. Android, which Blood counts as Linux, cannot show this one, and GTK wants pictures with red first.
+    shown: bgpu_types.TextureFormat = .Bgra8Unorm
+    things: Map<webgpu.Id, Thing> = Map.new()
+    rooms: Vec<Room> = []
+    /// What part of a buffer was asked for.
+    maps: Map<webgpu.Id, (u64, Option<u64>)> = Map.new()
+    stages: Vec<Stage>
+    /// What was wrong with what is being done.
+    wrong: Vec<webgpu.Problem> = []
+}
+
+fn Machine.new() -> Machine { Machine { opened: Vec.new_linear(), stages: Vec.new_linear() } }
+
+fn Opened.close(move o: Opened) needs { bgpu.Gpu, std.Log } {
+    let Opened { instance, adapter, device } = move o
+    device.close()
+    adapter.close()
+    instance.close()
+}
+
+fn open_one() -> Opened needs { bgpu.Gpu, std.Log } fails { bgpu.Error } {
+    // What WinUI shows has to come from Direct3D 12.
+    let backends: u32 = if std.os.target() is std.os.Os.Windows { bgpu_types.Backends.DX12 } else { bgpu_types.Backends.ALL_BITS }
+    let instance = bgpu.Instance.new(bgpu_types.InstanceDescriptor { backends })
+    let adapter = try { instance.request_adapter(power_preference: .HighPerformance)? } catch { e => { instance.close(); fail e } }
+    // All the adapter can do, for otherwise a large picture is refused on a machine that has room for it.
+    let device = try { adapter.request_device(label: "app", required_limits: adapter.limits().to_owned())? } catch { e => { adapter.close(); instance.close(); fail e } }
+    device.keep_errors()
+    Opened { instance, adapter, device }
+}
+
+/// Whether there is a GPU. The first to ask opens it.
+fn Machine.open(mut m: Machine) -> bool needs { bgpu.Gpu, std.Log } {
+    if !m.tried {
+        m.tried = true
+        if std.os.target() is std.os.Os.Linux { m.shown = .Rgba8Unorm }
+        try { m.opened.push_linear(open_one()?) } catch { e => m.why_not = e.text() }
+    }
+    !m.opened.is_empty_linear()
+}
+
+/// Let go of everything on the GPU.
+fn Machine.shut(mut m: Machine) needs { bgpu.Gpu, std.Log } {
+    let stages = std.mem.replace(mut m.stages, Vec.new_linear())
+    stages.drain_with(|move s: Stage| { Stage.close(move s, m.opened[0].device) })
+    m.things = Map.new()
+    m.maps = Map.new()
+    m.rooms = []
+    let opened = std.mem.replace(mut m.opened, Vec.new_linear())
+    opened.drain_with(|move o: Opened| { Opened.close(move o) })
+}
+
+/// Whether the GPU went away. Then the next thing that is asked for opens it again.
+fn Machine.look_after(mut m: Machine) needs { bgpu.Gpu, std.Log } {
+    if m.opened.is_empty_linear() || m.opened[0].device.lost() is .None { return }
+    m.shut()
+    m.tried = false
+    m.era += 1
+}
+
+fn kind_of(k: bgpu.ErrorKind) -> webgpu.ProblemKind { match k { .Validation => .Validation, .OutOfMemory => .OutOfMemory, .Internal => .Internal, .DeviceLost => .Lost, .Unavailable => .Absent } }
+
+/// Everything that went wrong since the last time.
+fn Machine.complaints(mut m: Machine) -> Vec<webgpu.Problem> {
+    let out = std.mem.take(mut m.wrong)
+    if !m.opened.is_empty_linear() { for e in m.opened[0].device.take_errors() { out.push(webgpu.Problem { kind: kind_of(e.kind), text: e.text() }) } }
+    out
+}
+
+/// Have the driver finish what is done.
+fn Machine.go_on(mut m: Machine) needs { bgpu.Gpu, std.Log } {
+    try { let _ = m.opened[0].device.poll(.Poll)? } catch { why => m.unanswered(why) }
+}
+fn Machine.unanswered(mut m: Machine, why: bgpu_core.WaitIdleError) { m.wrong.push(webgpu.Problem { kind: .Internal, text: "The GPU does not answer: ${why.text()}" }) }
+
+fn Machine.missing(mut m: Machine, what: str, id: webgpu.Id) { m.wrong.push(webgpu.Problem { kind: .Validation, text: "$what ${id.number} is not there: it was dropped, or could not be made" }) }
+
+fn Machine.buffer(mut m: Machine, id: webgpu.Id) -> Option<bgpu.Buffer> {
+    if std.Map.lookup(m.things, id) is .Some(t) && t is .Buffer(x) { return .Some(x) }
+    m.missing("A buffer", id)
+    .None
+}
+fn Machine.texture(mut m: Machine, id: webgpu.Id) -> Option<bgpu.Texture> {
+    if std.Map.lookup(m.things, id) is .Some(t) && t is .Texture(x) { return .Some(x) }
+    m.missing("A texture", id)
+    .None
+}
+fn Machine.view(mut m: Machine, id: webgpu.Id) -> Option<bgpu.TextureView> {
+    if std.Map.lookup(m.things, id) is .Some(t) && t is .View(x) { return .Some(x) }
+    m.missing("A texture view", id)
+    .None
+}
+fn Machine.sampler(mut m: Machine, id: webgpu.Id) -> Option<bgpu.Sampler> {
+    if std.Map.lookup(m.things, id) is .Some(t) && t is .Sampler(x) { return .Some(x) }
+    m.missing("A sampler", id)
+    .None
+}
+fn Machine.shader(mut m: Machine, id: webgpu.Id) -> Option<bgpu.ShaderModule> {
+    if std.Map.lookup(m.things, id) is .Some(t) && t is .Shader(x) { return .Some(x) }
+    m.missing("A shader", id)
+    .None
+}
+fn Machine.group_layout(mut m: Machine, id: webgpu.Id) -> Option<bgpu.BindGroupLayout> {
+    if std.Map.lookup(m.things, id) is .Some(t) && t is .GroupLayout(x) { return .Some(x) }
+    m.missing("A bind group layout", id)
+    .None
+}
+fn Machine.layout(mut m: Machine, id: webgpu.Id) -> Option<bgpu.PipelineLayout> {
+    if std.Map.lookup(m.things, id) is .Some(t) && t is .Layout(x) { return .Some(x) }
+    m.missing("A pipeline layout", id)
+    .None
+}
+fn Machine.group(mut m: Machine, id: webgpu.Id) -> Option<bgpu.BindGroup> {
+    if std.Map.lookup(m.things, id) is .Some(t) && t is .Group(x) { return .Some(x) }
+    m.missing("A bind group", id)
+    .None
+}
+fn Machine.render(mut m: Machine, id: webgpu.Id) -> Option<bgpu.RenderPipeline> {
+    if std.Map.lookup(m.things, id) is .Some(t) && t is .Render(x) { return .Some(x) }
+    m.missing("A render pipeline", id)
+    .None
+}
+fn Machine.compute(mut m: Machine, id: webgpu.Id) -> Option<bgpu.ComputePipeline> {
+    if std.Map.lookup(m.things, id) is .Some(t) && t is .Compute(x) { return .Some(x) }
+    m.missing("A compute pipeline", id)
+    .None
+}
+
+fn Machine.keep(mut m: Machine, id: webgpu.Id, x: Thing) { let _ = m.things.insert(id, x) }
+
+/// The uniform of a canvas, which is there as soon as somebody asks for it.
+fn Machine.moment_of(mut m: Machine, owner: u64) needs { bgpu.Gpu, std.Log } {
+    let id = webgpu.Id { owner, number: webgpu.NOW }
+    if std.Map.lookup(m.things, id) is .Some(_) { return }
+    let b = m.opened[0].device.create_buffer(label: "canvas", size: webgpu.MOMENT_SIZE, usage: bgpu_types.BufferUsages.UNIFORM | bgpu_types.BufferUsages.COPY_DST)
+    m.keep(id, .Buffer(b))
+}
+
+fn Machine.drop(mut m: Machine, id: webgpu.Id) needs { bgpu.Gpu } {
+    m.rooms.retain({ r => r.id != id })
+    let .Some(x) = m.things.remove(id) else { return }
+    match x {
+        .Buffer(r) => m.opened[0].device.drop(r), .Texture(r) => m.opened[0].device.drop(r), .View(r) => m.opened[0].device.drop(r), .Sampler(r) => m.opened[0].device.drop(r),
+        .Shader(r) => m.opened[0].device.drop(r), .GroupLayout(r) => m.opened[0].device.drop(r), .Layout(r) => m.opened[0].device.drop(r), .Group(r) => m.opened[0].device.drop(r),
+        .Render(r) => m.opened[0].device.drop(r), .Compute(r) => m.opened[0].device.drop(r),
+    }
+}
+
+fn Machine.forget(mut m: Machine, owner: u64) needs { bgpu.Gpu, std.Log } {
+    if m.opened.is_empty_linear() { return }
+    m.leave_stage(owner)
+    for r in m.rooms { if r.id.owner == owner && r.texture is .Some(t) { m.opened[0].device.drop(t) } }
+    let all = [k for k in m.things.keys() if k.owner == owner]
+    for id in all { m.drop(id) }
+    for id in m.maps.keys() { if id.owner == owner { let _ = m.maps.remove(id) } }
+}
+
+fn Machine.do_one(mut m: Machine, op: webgpu.Op) needs { bgpu.Gpu, std.Log } {
+    match op {
+        .CreateBuffer { id, desc } => { let b = m.opened[0].device.create_buffer(label: desc.label.clone(), size: desc.size, usage: desc.usage.to_u64()); m.keep(id, .Buffer(b)) }
+        .CreateTexture { id, desc } => {
+            let shown = m.shown
+            let views = [texture_format(f, shown) for f in desc.view_formats]
+            let t = m.opened[0].device.create_texture(
+                label: desc.label.clone(), size: extent(desc.size), mip_level_count: desc.mip_level_count, sample_count: desc.sample_count, dimension: texture_dimension(desc.dimension),
+                format: texture_format(desc.format, m.shown), usage: desc.usage, view_formats: views,
+            )
+            m.keep(id, .Texture(t))
+        }
+        .CreateAttachment { id, format, sample_count } => m.rooms.push(Room { id, format: texture_format(format, m.shown), samples: sample_count })
+        .CreateView { id, texture, desc } => {
+            let .Some(t) = m.texture(texture) else { return }
+            let format: Option<bgpu_types.TextureFormat> = match desc.format { .Some(f) => .Some(texture_format(f, m.shown)), .None => .None }
+            let dimension: Option<bgpu_types.TextureViewDimension> = match desc.dimension { .Some(d) => .Some(texture_view_dimension(d)), .None => .None }
+            let v = m.opened[0].device.create_view(t, .{
+                label: desc.label.clone(), format: format, dimension: dimension, aspect: texture_aspect(desc.aspect), base_mip_level: desc.base_mip_level, mip_level_count: desc.mip_level_count,
+                base_array_layer: desc.base_array_layer, array_layer_count: desc.array_layer_count,
+            })
+            m.keep(id, .View(v))
+        }
+        .CreateSampler { id, desc } => {
+            let compare: Option<bgpu_types.CompareFunction> = match desc.compare { .Some(c) => .Some(compare_function(c)), .None => .None }
+            let s = m.opened[0].device.create_sampler(
+                label: desc.label.clone(), address_mode_u: address_mode(desc.address_mode_u), address_mode_v: address_mode(desc.address_mode_v), address_mode_w: address_mode(desc.address_mode_w),
+                mag_filter: filter_mode(desc.mag_filter), min_filter: filter_mode(desc.min_filter), mipmap_filter: mipmap_filter_mode(desc.mipmap_filter),
+                lod_min_clamp: desc.lod_min_clamp, lod_max_clamp: desc.lod_max_clamp, compare: compare, anisotropy_clamp: desc.max_anisotropy,
+            )
+            m.keep(id, .Sampler(s))
+        }
+        .CreateShader { id, label, code } => { m.read_shader(id, label, code) }
+        .CreateBindGroupLayout { id, desc } => {
+            let shown = m.shown
+            let entries = [bgpu_types.BindGroupLayoutEntry { binding: e.binding, visibility: e.visibility.to_u64(), ty: binding_type(e.ty, shown) } for e in desc.entries]
+            let l = m.opened[0].device.create_bind_group_layout(label: desc.label.clone(), entries: entries)
+            m.keep(id, .GroupLayout(l))
+        }
+        .LayoutOf { id, pipeline, group } => {
+            let found: Option<bgpu.BindGroupLayout> = match std.Map.lookup(m.things, pipeline) {
+                .Some(.Render(p)) => .Some(m.opened[0].device.get_bind_group_layout(p, group))
+                .Some(.Compute(p)) => .Some(m.opened[0].device.get_bind_group_layout(p, group))
+                _ => .None
+            }
+            if found is .Some(l) { m.keep(id, .GroupLayout(l)) } else { m.missing("A pipeline", pipeline) }
+        }
+        .CreatePipelineLayout { id, desc } => {
+            let groups: Vec<Option<bgpu.BindGroupLayout>> = []
+            for l in desc.bind_group_layouts { let .Some(x) = m.group_layout(l.id) else { return }; groups.push(.Some(x)) }
+            let l = m.opened[0].device.create_pipeline_layout(label: desc.label.clone(), bind_group_layouts: groups)
+            m.keep(id, .Layout(l))
+        }
+        .CreateBindGroup { id, desc } => m.make_group(id, desc)
+        .CreateRenderPipeline { id, desc } => m.make_render(id, desc)
+        .CreateComputePipeline { id, desc } => {
+            let .Some(module) = m.shader(desc.module.id) else { return }
+            let layout: Option<bgpu.PipelineLayout> = .None
+            if desc.layout is .Some(l) { let .Some(x) = m.layout(l.id) else { return }; layout = .Some(x) }
+            let p = m.opened[0].device.create_compute_pipeline(label: desc.label.clone(), layout: layout, module: module, entry_point: desc.entry_point.clone(), constants: constants(desc.constants))
+            m.keep(id, .Compute(p))
+        }
+        .WriteBuffer { buffer, offset, data } => { if m.buffer(buffer) is .Some(b) { m.opened[0].device.write_buffer(b, offset, data) } }
+        .WriteTexture { to, data, rows: r, size } => { if m.spot(to) is .Some(t) { m.opened[0].device.write_texture(t, data, rows(r), extent(size)) } }
+        .Submit(commands) => m.submit(commands)
+        .Map { buffer, mode, offset, size } => {
+            let .Some(b) = m.buffer(buffer) else { return }
+            let _ = m.maps.insert(buffer, (offset, size))
+            let _ = m.opened[0].device.map_async(b, map_mode(mode), offset, size)
+        }
+        .WriteMapped { buffer, offset, data } => {
+            let .Some(b) = m.buffer(buffer) else { return }
+            try { m.opened[0].device.write_mapped(b, offset, data)? } catch { e => m.wrong.push(webgpu.Problem { kind: kind_of(e.kind), text: e.text() }) }
+        }
+        .Unmap(buffer) => { let _ = m.maps.remove(buffer); if m.buffer(buffer) is .Some(b) { m.opened[0].device.unmap(b) } }
+        .Drop(id) => m.drop(id)
+        .Destroy(id) => {
+            match std.Map.lookup(m.things, id) {
+                .Some(.Buffer(b)) => m.opened[0].device.destroy(b)
+                .Some(.Texture(t)) => m.opened[0].device.destroy(t)
+                _ => {}
+            }
+            m.drop(id)
+        }
+        .Forget(owner) => m.forget(owner)
+    }
+}
+
+/// The compiler says where a mistake is, which the error itself does not.
+fn Machine.read_shader(mut m: Machine, id: webgpu.Id, label: str, code: str) needs { bgpu.Gpu } {
+    let before = m.complaints()
+    let s = m.opened[0].device.create_shader_module(label: label.clone(), source: .Wgsl(code))
+    let after = m.complaints()
+    m.wrong = move before
+    if after.is_empty() { m.keep(id, .Shader(s)); return }
+    let said = m.opened[0].device.get_compilation_info(s)
+    let found = false
+    for one in said.messages {
+        if !(one.message_type is .Error) { continue }
+        found = true
+        let where_ = match one.location { .Some(l) => "Line ${l.line_number}: ", .None => "" }
+        m.wrong.push(webgpu.Problem { kind: .Validation, text: "$where_${gist(one.message)}" })
+    }
+    if !found { m.wrong.push(after[0].clone()) }
+    m.opened[0].device.drop(s)
+}
+
+/// What a message of the compiler says, without the picture of the line and with the notes under that.
+fn gist(message: str) -> str {
+    let out = ""
+    for line in std.text.split(message, "\n") {
+        let words = std.text.trim(line)
+        if words.is_empty() { continue }
+        if out.is_empty() {
+            out = try { words[std.text.find(words, " error: ")? + 8..words.len()].clone() } catch { std.NotFound { .. } => words.clone() }
+        } else if words.starts_with("= ") { out = "$out: ${words[2..words.len()]}" }
+    }
+    out
+}
+
+fn Machine.make_group(mut m: Machine, id: webgpu.Id, desc: webgpu.BindGroupDescriptor) needs { bgpu.Gpu, std.Log } {
+    let .Some(layout) = m.group_layout(desc.layout.id) else { return }
+    let entries: Vec<bgpu.BindGroupEntry> = []
+    for e in desc.entries {
+        let resource: Option<bgpu.BindingResource> = match e.resource {
+            .Buffer(b) => {
+                if b.id.number == webgpu.NOW { m.moment_of(b.id.owner) }
+                match m.buffer(b.id) { .Some(x) => .Some(.Buffer(bgpu.BufferBinding { buffer: x })), .None => .None }
+            }
+            .BufferPart { buffer, offset, size } => match m.buffer(buffer.id) { .Some(x) => .Some(.Buffer(bgpu.BufferBinding { buffer: x, offset, size: .Some(size) })), .None => .None }
+            .Sampler(s) => match m.sampler(s.id) { .Some(x) => .Some(.Sampler(x)), .None => .None }
+            .TextureView(v) => match m.view(v.id) { .Some(x) => .Some(.TextureView(x)), .None => .None }
+        }
+        let .Some(r) = resource else { return }
+        entries.push(bgpu.BindGroupEntry { binding: e.binding, resource: r })
+    }
+    let g = m.opened[0].device.create_bind_group(label: desc.label.clone(), layout: layout, entries: entries)
+    m.keep(id, .Group(g))
+}
+
+fn Machine.make_render(mut m: Machine, id: webgpu.Id, desc: webgpu.RenderPipelineDescriptor) needs { bgpu.Gpu, std.Log } {
+    let layout: Option<bgpu.PipelineLayout> = .None
+    if desc.layout is .Some(l) { let .Some(x) = m.layout(l.id) else { return }; layout = .Some(x) }
+    let .Some(module) = m.shader(desc.vertex.module.id) else { return }
+    let attributes: Vec<bgpu_types.VertexAttribute> = []
+    for b in desc.vertex.buffers { for a in b.attributes { attributes.push(bgpu_types.VertexAttribute { format: vertex_format(a.format), offset: a.offset, shader_location: a.shader_location }) } }
+    m.make_render_with(id, desc, module, layout, attributes)
+}
+
+/// `attributes` are those of all vertex buffers, one after the other. Their owner has to outlive what is made of them.
+fn Machine.make_render_with(mut m: Machine, id: webgpu.Id, desc: webgpu.RenderPipelineDescriptor, module: bgpu.ShaderModule, layout: Option<bgpu.PipelineLayout>, attributes: [bgpu_types.VertexAttribute]) needs { bgpu.Gpu, std.Log } {
+    let buffers: Vec<Option<bgpu_core.VertexBufferLayout>> = []
+    let end: u64 = 0
+    for b in desc.vertex.buffers {
+        end += b.attributes.len()
+        buffers.push(.Some(bgpu_core.VertexBufferLayout { array_stride: b.array_stride, step_mode: vertex_step_mode(b.step_mode), attributes: attributes[end - b.attributes.len()..end] }))
+    }
+    let fragment: Option<bgpu.FragmentState> = .None
+    if desc.fragment is .Some(f) {
+        let .Some(own) = m.shader(f.module.id) else { return }
+        let targets: Vec<Option<bgpu_types.ColorTargetState>> = []
+        for t in f.targets { targets.push(.Some(target(t, m.shown))) }
+        fragment = .Some(bgpu.FragmentState { module: own, entry_point: f.entry_point.clone(), constants: constants(f.constants), targets })
+    }
+    let deep: Option<bgpu_types.DepthStencilState> = match desc.depth_stencil { .Some(d) => .Some(depth_stencil(d, m.shown)), .None => .None }
+    let p = m.opened[0].device.create_render_pipeline(
+        label: desc.label.clone(), layout: layout, vertex: .{ module: module, entry_point: desc.vertex.entry_point.clone(), constants: constants(desc.vertex.constants), buffers: buffers },
+        fragment: fragment, primitive: primitive(desc.primitive), depth_stencil: deep, multisample: multisample(desc.multisample),
+    )
+    m.keep(id, .Render(p))
+}
+
+fn Machine.spot(mut m: Machine, x: webgpu.TextureSpot) -> Option<bgpu_types.TexelCopyTextureInfo<bgpu.Texture>> {
+    let .Some(texture) = m.texture(x.texture.id) else { return .None }
+    .Some(bgpu_types.TexelCopyTextureInfo { texture, mip_level: x.mip_level, origin: bgpu_types.Origin3d { x: x.origin.x, y: x.origin.y, z: x.origin.z }, aspect: texture_aspect(x.aspect) })
+}

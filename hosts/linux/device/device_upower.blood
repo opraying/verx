@@ -1,0 +1,158 @@
+/// The battery, the heat and the network of a computer with Linux.
+///
+/// ```blood
+/// provide { ui_gtk.NoPages, ui_gtk.GTK, device_upower.System } { app() }
+/// ```
+///
+/// UPower is asked for the battery without waiting: the first `power()` may say that there is none, and `device.CHANGED` rings when it is
+/// known. Of the heat nobody tells: it is looked at when something else changes, or when the app asks.
+namespace device_upower
+
+const UPOWER: str = "org.freedesktop.UPower"
+/// All batteries of the computer in one, which is also what a desktop shows.
+const BATTERY: str = "/org/freedesktop/UPower/devices/DisplayDevice"
+
+pub layer System: device.Device needs { ui_gtk.Kit, ui_gtk.Views } {
+    let ears: std.sync.Mutex<Ears> = std.sync.Mutex.new(Ears {});
+    defer deaf(ears);
+    fn power() -> device.Power { ears.with { mut e => { e.listen(); e.power() } } }
+    fn network() -> Option<device.Network> { ears.with { mut e => { e.listen(); e.network() } } }
+    fn about() -> device.About { about_now() }
+}
+
+fn deaf(ears: std.sync.Mutex<Ears>) needs { ui_gtk.Kit } { ears.with { mut e => e.end() } }
+
+/// Who is listened to. All owned.
+struct Ears { listens: bool = false, battery: Option<ui_gtk.Other> = .None, net: Option<glib.Ref> = .None, saver: Option<glib.Ref> = .None }
+
+fn Ears.listen(mut e: Ears) needs { ui_gtk.Kit, ui_gtk.Views } {
+    if !e.listens {
+        e.listens = true
+        ui_gtk.meet(.System, UPOWER, BATTERY, "$UPOWER.Device", device.CHANGED)
+        let net = gio.NetworkMonitor.default()
+        let _ = net.get().connect_network_changed(ui_gtk.rings(device.CHANGED))
+        // "network-changed" says nothing of these.
+        for what in ["notify::connectivity", "notify::network-metered"] { let _ = gobject.connect(net.get(), what, ui_gtk.rings(device.CHANGED)) }
+        e.net = .Some(net.into_ref())
+        let saver = gio.PowerProfileMonitor.dup_default()
+        let _ = gobject.connect(saver.get(), "notify::power-saver-enabled", ui_gtk.rings(device.CHANGED))
+        e.saver = .Some(saver.into_ref())
+        return
+    }
+    for s in ui_gtk.Views.said(device.CHANGED) {
+        let .Some(r) = s.result else { continue }
+        e.battery = try { .Some(ui_gtk.met(r, device.CHANGED)?) } catch { glib.GError { .. } => .None }
+    }
+}
+
+fn Ears.end(mut e: Ears) needs { ui_gtk.Kit } {
+    if e.battery is .Some(b) { b.leave() }
+    if e.net is .Some(n) { let o: glib.Owned<gio.NetworkMonitor> = glib.adopted(n); o.release() }
+    if e.saver is .Some(s) { let o: glib.Owned<gio.PowerProfileMonitor> = glib.adopted(s); o.release() }
+    e = Ears {}
+}
+
+fn Ears.power(e: Ears) -> device.Power needs { ui_gtk.Kit } {
+    let battery: Option<device.Battery> = if e.battery is .Some(b) && b.yes("IsPresent") == .Some(true) { battery_of(b.number("Percentage") ?? 0.0, (b.number("State") ?? 0.0).to_i64()) } else { .None }
+    let saving = if e.saver is .Some(s) { glib.Handle.wrap<gio.PowerProfileMonitor>(s).power_saver_enabled() } else { false }
+    device.Power { battery, saving, heat: heat_of(zones()) }
+}
+
+/// By the number UPower has for the state.
+fn battery_of(percent: f64, state: i64) -> Option<device.Battery> {
+    // 1 charges, 2 is used up, 3 is empty, 4 full, 5 is about to charge, 6 about to be used.
+    .Some(device.Battery { level: std.f64.clamp(percent / 100.0, 0.0, 1.0), charging: state == 1, plugged: state == 1 || state == 4 || state == 5 })
+}
+
+/// A sensor: how warm it is, and the marks that the maker has set, in thousandths of a degree.
+struct Zone { now: i64, marks: Vec<(str, i64)> = [] }
+
+/// How near the hottest one is to where the computer slows down ("passive", "hot") or turns itself off ("critical").
+fn heat_of(all: [Zone]) -> device.Heat {
+    let heat: u64 = 0
+    for z in all { for (kind, at) in z.marks {
+        // Some have a mark that nobody has set.
+        if at < 30000 { continue }
+        let one: u64 = match kind {
+            "critical" => if z.now >= at - 5000 { 3 } else { 0 }
+            "hot" | "passive" => if z.now >= at { 2 } else if z.now >= at - 8000 { 1 } else { 0 }
+            _ => 0
+        }
+        heat = std.num.max(heat, one)
+    } }
+    match heat { 0 => .Usual, 1 => .Warm, 2 => .Hot, _ => .TooHot }
+}
+
+fn zones() -> Vec<Zone> needs { ui_gtk.Kit } {
+    let out: Vec<Zone> = []
+    for i in 0u64..32 {
+        let at = "/sys/class/thermal/thermal_zone$i"
+        let .Some(now) = whole(line_of("$at/temp") ?? break) else { continue }
+        let z = Zone { now }
+        for k in 0u64..12 {
+            let kind = line_of("$at/trip_point_${k}_type") ?? break
+            if whole(line_of("$at/trip_point_${k}_temp") ?? "") is .Some(n) { z.marks.push((kind, n)) }
+        }
+        out.push(z)
+    }
+    out
+}
+
+fn whole(text: str) -> Option<i64> { try { .Some(std.num.parse_i64(text)?) } catch { _ => .None } }
+
+/// What a file of the kernel says; None without it.
+fn line_of(path: str) -> Option<str> needs { ui_gtk.Kit } {
+    let f = gio.File.new_for_path(path)
+    defer f.release()
+    try { let (bytes, _) = f.get().load_contents(.None)?; .Some(std.text.trim(std.text.replace(std.text.from_utf8_lossy(bytes), "\u{0}", ""))) } catch { glib.GError { .. } => .None }
+}
+
+fn Ears.network(e: Ears) -> Option<device.Network> needs { ui_gtk.Kit } {
+    let .Some(raw) = e.net else { return .None }
+    let net = glib.Handle.wrap<gio.NetworkMonitor>(raw)
+    if !net.network_available() { return .None }
+    let name = taken(line_of("/proc/net/route") ?? "") ?? ""
+    let at = "/sys/class/net/$name"
+    let way = way_of(name, is_there("$at/wireless") || is_there("$at/phy80211"), line_of("$at/type") ?? "")
+    .Some(device.Network { way, metered: net.network_metered(), works: net.connectivity() == .Full })
+}
+
+fn is_there(path: str) -> bool needs { ui_gtk.Kit } {
+    let f = gio.File.new_for_path(path)
+    defer f.release()
+    f.get().query_exists(.None)
+}
+
+/// The way out of the house: the one for everything else, and of several the one that is preferred.
+fn taken(routes: str) -> Option<str> {
+    let best: Option<(str, i64)> = .None
+    for line in std.text.split(routes, "\n") {
+        let words = [w.clone() for w in std.text.split(std.text.replace(line, "\t", " "), " ") if !w.is_empty()]
+        if words.len() < 8 || words[1] != "00000000" || words[7] != "00000000" { continue }
+        let cost = whole(words[6]) ?? continue
+        if best is .Some((_, least)) && least <= cost { continue }
+        best = .Some((words[0].clone(), cost))
+    }
+    if best is .Some((name, _)) { .Some(name.clone()) } else { .None }
+}
+
+/// `kind` is the number of the kernel: 1 for all that is like Ethernet, which Wi-Fi and many modems are too.
+fn way_of(name: str, wireless: bool, kind: str) -> device.Way {
+    if wireless { .Wifi } else if name.starts_with("ww") || name.starts_with("ppp") || name.starts_with("rmnet") { .Cellular }
+    else if kind == "1" && !name.starts_with("tun") && !name.starts_with("tap") { .Cable } else { .Other }
+}
+
+fn about_now() -> device.About needs { ui_gtk.Kit } {
+    let maker = made("/sys/class/dmi/id/sys_vendor")
+    let model = made("/sys/class/dmi/id/product_name")
+    // A board without that has one name for both.
+    if model.is_empty() { model = made("/proc/device-tree/model") }
+    device.About { maker, model, system: glib.os_info("NAME") ?? "Linux", version: glib.os_info("VERSION_ID") ?? "" }
+}
+
+/// Some makers have left there what was to be filled in.
+fn made(path: str) -> str needs { ui_gtk.Kit } {
+    let t = line_of(path) ?? return ""
+    let low = t.lower()
+    if low.contains("o.e.m.") || low.starts_with("system ") || low == "default string" || low == "none" { "" } else { t }
+}

@@ -1,0 +1,488 @@
+/// Canvases, drawn with Direct2D. What the marks mean is the same on every system.
+namespace ui_winui
+
+/// What `Save` keeps.
+@derive(Copy)
+struct Saved { turn: Turn, fade: f64, clips: u64, mix: ui_host.Mix = .SourceOver, shade: ui_host.Shade = ui_host.Shade {} }
+
+/// What a mark is drawn with. `all` is the room of the canvas as the mark counts, and `fine` how many pixels are in one of its units.
+struct Sheeting { ink: u32, family: str, fade: f64, all: Area, fine: f64 }
+
+/// Reusable per-frame COM resources for a single `paint_canvas` call.
+struct CanvasCache {
+    solid: Option<win32.Ref> = .None,
+    formats: std.Map<u64, win32.Ref> = std.Map.new(),
+    held_formats: Vec<win32.Ref> = [],
+}
+
+fn CanvasCache.release(c: CanvasCache) needs { Kit } {
+    if c.solid is .Some(b) { let_go(b) }
+    for f in c.held_formats { let_go(f) }
+}
+
+fn Hand.cached_solid(h: Hand, mut cache: CanvasCache, color: u32, by: f64) -> win32.Ref needs { Kit } fails { win32.Error } {
+    let col = light(color, by)
+    match cache.solid {
+        .Some(b) => {
+            as_a<direct2d.ID2D1SolidColorBrush>(b).set_color(col)
+            b
+        }
+        .None => {
+            let b = h.on().create_solid_color_brush(col, .None)?.into_ref()
+            cache.solid = .Some(b)
+            b
+        }
+    }
+}
+
+fn Hand.cached_format(h: Hand, mut cache: CanvasCache, family: str, weight: i32, italic: bool, size: f64) -> win32.Ref needs { Kit } fails { win32.Error } {
+    let size_q = std.f64.round(size.max(0.0).min(4000.0) * 64.0).to_u64()
+    let w = std.num.clamp(weight, 1, 999).to_u64()
+    let key = (size_q << 12) | (w << 1) | (if italic { 1u64 } else { 0u64 })
+    if std.Map.lookup(cache.formats, key) is .Some(f) { return f }
+    let by_letters = as_a<directwrite.IDWriteFactory>(h.tools.letters)
+    let made = by_letters.create_text_format(family, .None, .Unlisted(std.num.clamp(weight, 1, 999)), if italic { .Italic } else { .Normal }, .Normal, size.to_f32(), "")?
+    let r = made.into_ref()
+    cache.held_formats.push(r)
+    as_a<directwrite.IDWriteTextFormat>(r).set_word_wrapping(.NoWrap)?
+    let _ = std.Map.insert(mut cache.formats, key, r)
+    r
+}
+
+/// `room` is the box without its insets.
+fn Hand.paint_canvas(h: Hand, drawing: ui_host.Drawing, room: Area, ink: u32, family: str) needs { Kit, std.Unsafe } fails { win32.Error } {
+    if drawing.marks.is_empty() || room.width < 1.0 || room.height < 1.0 { return }
+    if drawing.marks.any({ m => m is .Mix(_) }) { h.paint_apart(drawing, room, ink, family)?; return }
+    let (x, y, times) = ui_host.fitted(drawing.box, room.width, room.height)
+    let held: Vec<Saved> = [Saved { turn: h.base.shifted(room.x + x, room.y + y).scaled(times, times), fade: 1.0, clips: 0 }]
+    let (fine, _) = h.on().dpi()
+    let cache = CanvasCache {}
+    h.on().set_transform(held[0].turn.raw())
+    let done = try { for m in drawing.marks {
+        let last = held.len() - 1
+        if m is .Restore && last > 0 { for _ in 0..held[last].clips { h.leave() } }
+        if moves(m, mut held, times) { h.on().set_transform(held[held.len() - 1].turn.raw()); continue }
+        if m is .Clip(shape) {
+            let mask = h.shape(shape, false, true)?
+            h.enter(mask)
+            let_go(mask)
+            held[last].clips += 1
+            continue
+        }
+        let now = held[last]
+        let .Some(sheet) = now.sheet(h.base.shifted(room.x, room.y), room, fine.to_f64() / 96.0, ink, family) else { continue }
+        if now.shade.is_seen() { h.cast(m, now, sheet, .SourceOver, [])? }
+        h.put_mark(m, mut cache, sheet)?
+    } }
+    for s in held { for _ in 0..s.clips { h.leave() } }
+    h.on().set_transform(h.base.raw())
+    cache.release()
+    if done is .Err(e) { fail e }
+}
+
+/// What a mark changes for those after it, but for a clip. False if it is none of these.
+fn moves(m: ui_host.Mark, mut held: Vec<Saved>, times: f64) -> bool {
+    let last = held.len() - 1
+    let now = held[last]
+    match m {
+        .Save => held.push(Saved { turn: now.turn, fade: now.fade, clips: 0, mix: now.mix, shade: now.shade })
+        .Restore => if last > 0 { held.truncate(last) }
+        .Shift(dx, dy) => held[last].turn = now.turn.shifted(dx, dy)
+        .Scale(by_x, by_y) => held[last].turn = now.turn.scaled(by_x, by_y)
+        .Turn(angle) => held[last].turn = now.turn.turned(angle)
+        .Transform(b) => held[last].turn = now.turn.after(Turn { a: b.a, b: b.b, c: b.c, d: b.d, e: b.e, f: b.f })
+        .Fade(opacity) => held[last].fade = opacity
+        .Mix(mix) => held[last].mix = mix
+        // It does not turn or grow with what casts it, but with the canvas.
+        .Shade(d) => held[last].shade = ui_host.Shade { dx: d.dx * times, dy: d.dy * times, blur: d.blur * times, color: d.color }
+        _ => return false
+    }
+    true
+}
+
+/// None if everything is flat there. `corner` is what the corner of the room is moved by.
+fn Saved.sheet(s: Saved, corner: Turn, room: Area, fine: f64, ink: u32, family: str) -> Option<Sheeting> {
+    let t = s.turn
+    let .Some(back) = ui_host.Bend { a: t.a, b: t.b, c: t.c, d: t.d, e: t.e - corner.e, f: t.f - corner.f }.back() else { return .None }
+    let p = [back.of(0.0, 0.0), back.of(room.width, 0.0), back.of(room.width, room.height), back.of(0.0, room.height)]
+    let (x0, y0) = (p[0].0.min(p[1].0).min(p[2].0).min(p[3].0), p[0].1.min(p[1].1).min(p[2].1).min(p[3].1))
+    let (x1, y1) = (p[0].0.max(p[1].0).max(p[2].0).max(p[3].0), p[0].1.max(p[1].1).max(p[2].1).max(p[3].1))
+    .Some(Sheeting { ink, family: family.clone(), fade: s.fade, all: Area { x: x0, y: y0, width: x1 - x0, height: y1 - y0 }, fine: fine / back.times() })
+}
+
+/// The shadow of a mark: the mark as a picture, blurred and in one color, where it falls.
+fn Hand.cast(h: Hand, m: ui_host.Mark, now: Saved, sheet: Sheeting, mode: graphics.D2d1CompositeMode, masks: [(win32.Ref, Turn)]) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let bare = h.recorded({ there => there.drawn_alone(m, now, sheet) })?
+    defer bare.release()
+    let effect = as_a<direct2d.ID2D1DeviceContext>(h.tools.aside).create_effect(direct2d.CLSID_D2D1Shadow)?
+    defer effect.release()
+    effect.get().set_input(0, .Some(bare.get().as_d2d1_image()), true)
+    effect.get().set_number(direct2d.ShadowProp.BlurStandardDeviation.to_raw(), (now.shade.blur / 2.0).to_f32())?
+    effect.get().set_color(direct2d.ShadowProp.Color.to_raw(), light(now.shade.color, 1.0))?
+    let .Some(seen) = move effect.get().output() else { return }
+    defer seen.release()
+    let to: Option<graphics.D2dPoint2f> = .Some(at(now.shade.dx, now.shade.dy))
+    if masks.is_empty() {
+        h.on().set_transform(Turn.IDENTITY.raw())
+        as_a<direct2d.ID2D1DeviceContext>(h.to).draw_image(seen.get(), to, .None, .Linear, mode)
+        h.on().set_transform(now.turn.raw())
+        return
+    }
+    let cut = h.recorded({ there => { there.within(masks, { there => there.on().set_transform(Turn.IDENTITY.raw()); as_a<direct2d.ID2D1DeviceContext>(there.to).draw_image(seen.get(), to, .None, .Linear, .SourceOver); .Ok(()) }) } })?
+    defer cut.release()
+    h.on().set_transform(Turn.IDENTITY.raw())
+    as_a<direct2d.ID2D1DeviceContext>(h.to).draw_image(cut.get(), .None, .None, .Linear, mode)
+}
+
+fn Hand.drawn_alone(h: Hand, m: ui_host.Mark, now: Saved, sheet: Sheeting) -> Result<(), win32.Error> needs { Kit, std.Unsafe } {
+    let cache = CanvasCache {}
+    h.on().set_transform(now.turn.raw())
+    let done = try { h.put_mark(m, mut cache, sheet)? }
+    cache.release()
+    done
+}
+
+/// Draws where all of the masks let it.
+fn Hand.within(h: Hand, masks: [(win32.Ref, Turn)], draw: |Hand| -> Result<(), win32.Error>) -> Result<(), win32.Error> needs { Kit, std.Unsafe } {
+    for (mask, turn) in masks { h.on().set_transform(turn.raw()); h.enter(mask) }
+    let done = draw(h)
+    for _ in 0..masks.len() { h.leave() }
+    done
+}
+
+/// A canvas on which things mix has pixels of its own: Direct2D knows most ways to do it only for whole pictures, and what lies below the
+/// canvas has no part in it.
+fn Hand.paint_apart(h: Hand, drawing: ui_host.Drawing, room: Area, ink: u32, family: str) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let (dpi, _) = h.on().dpi()
+    let fine = (dpi.to_f64() / 96.0).min(LONGEST / room.width.max(room.height))
+    let paper = h.tools.canvas_apart(drawing, room, fine, ink, family)?
+    defer paper.release()
+    h.on().set_transform(h.base.raw())
+    as_a<direct2d.ID2D1DeviceContext>(h.to).draw_bitmap(paper.get(), .Some(rect_of(Area { x: room.x, y: room.y, width: std.f64.ceil(room.width * fine) / fine, height: std.f64.ceil(room.height * fine) / fine })), 1.0f32, .Linear, .None, .None)
+}
+
+fn Tools.canvas_apart(tools: Tools, drawing: ui_host.Drawing, room: Area, fine: f64, ink: u32, family: str) -> win32.Owned<direct2d.ID2D1Bitmap1> needs { Kit, std.Unsafe } fails { win32.Error } {
+    let .Some(device) = move as_a<direct2d.ID2D1DeviceContext>(tools.aside).device() else { fail win32.Error { code: winrt.NOT_THERE } }
+    defer device.release()
+    let table = device.get().create_device_context(std.Flags.empty())?
+    defer table.release()
+    let paper = blank(table.get(), room, fine)?
+    let there = Hand { tools, to: table.get().handle(), base: Turn.IDENTITY }
+    let on = there.on()
+    on.set_dpi((96.0 * fine).to_f32(), (96.0 * fine).to_f32())
+    table.get().set_target(.Some(paper.get().as_d2d1_bitmap().as_d2d1_image()))
+    on.begin_draw()
+    on.clear(.Some(graphics.D2d1ColorF { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 0.0f32 }))
+    on.set_text_antialias_mode(.Grayscale)
+    let (x, y, times) = ui_host.fitted(drawing.box, room.width, room.height)
+    let held: Vec<Saved> = [Saved { turn: Turn.IDENTITY.shifted(x, y).scaled(times, times), fade: 1.0, clips: 0 }]
+    let masks: Vec<(win32.Ref, Turn)> = []
+    let done = try { for m in drawing.marks {
+        let last = held.len() - 1
+        if m is .Restore && last > 0 { for _ in 0..held[last].clips { let k = masks.len() - 1; let_go(masks[k].0); masks.truncate(k) } }
+        if moves(m, mut held, times) { continue }
+        let now = held[last]
+        if m is .Clip(shape) { masks.push((there.shape(shape, false, true)?, now.turn)); held[last].clips += 1; continue }
+        let .Some(sheet) = now.sheet(Turn.IDENTITY, room, fine, ink, family) else { continue }
+        there.lay(m, now, sheet, masks, paper.get(), room, fine)?
+    } }
+    for (mask, _) in masks { let_go(mask) }
+    let ended = try { let _ = on.end_draw()? }
+    table.get().set_target(.None)
+    if done is .Err(e) { paper.release(); fail e }
+    if ended is .Err(e) { paper.release(); fail e }
+    paper
+}
+
+/// Pixels to draw on and to take from.
+fn blank(on: direct2d.ID2D1DeviceContext, room: Area, fine: f64) -> win32.Owned<direct2d.ID2D1Bitmap1> needs { Kit, std.Unsafe } fails { win32.Error } {
+    let how = direct2d.BitmapProperties1.ZERO
+    how.pixel_format = graphics.D2d1PixelFormat { format: graphics.DxgiFormat.B8G8R8A8Unorm.to_raw(), alpha_mode: graphics.D2d1AlphaMode.Premultiplied.to_raw() }
+    how.dpi_x = (96.0 * fine).to_f32()
+    how.dpi_y = (96.0 * fine).to_f32()
+    how.bitmap_options = std.Flags.of(direct2d.BitmapOptions.Target).bits().to_i32()
+    on.create_bitmap(graphics.D2dSizeU { width: std.f64.ceil(room.width * fine).to_u32(), height: std.f64.ceil(room.height * fine).to_u32() }, 0, 0, how)?
+}
+
+/// Either how a picture goes onto another one, or what makes one of both.
+enum Way { Whole(graphics.D2d1CompositeMode), Blend(graphics.D2d1BlendMode) }
+
+fn way_of(m: ui_host.Mix) -> Way {
+    match m {
+        .SourceOver => .Whole(.SourceOver)
+        .SourceIn => .Whole(.SourceIn)
+        .SourceOut => .Whole(.SourceOut)
+        .SourceAtop => .Whole(.SourceATop)
+        .DestinationOver => .Whole(.DestinationOver)
+        .DestinationIn => .Whole(.DestinationIn)
+        .DestinationOut => .Whole(.DestinationOut)
+        .DestinationAtop => .Whole(.DestinationATop)
+        .Lighter => .Whole(.Plus)
+        .Copy => .Whole(.SourceCopy)
+        .Xor => .Whole(.Xor)
+        .Multiply => .Blend(.Multiply)
+        .Screen => .Blend(.Screen)
+        .Overlay => .Blend(.Overlay)
+        .Darken => .Blend(.Darken)
+        .Lighten => .Blend(.Lighten)
+        .ColorDodge => .Blend(.ColorDodge)
+        .ColorBurn => .Blend(.ColorBurn)
+        .HardLight => .Blend(.HardLight)
+        .SoftLight => .Blend(.SoftLight)
+        .Difference => .Blend(.Difference)
+        .Exclusion => .Blend(.Exclusion)
+        .Hue => .Blend(.Hue)
+        .Saturation => .Blend(.Saturation)
+        .Color => .Blend(.Color)
+        .Luminosity => .Blend(.Luminosity)
+    }
+}
+
+/// One mark onto `paper`, which `h` draws on.
+fn Hand.lay(h: Hand, m: ui_host.Mark, now: Saved, sheet: Sheeting, masks: [(win32.Ref, Turn)], paper: direct2d.ID2D1Bitmap1, room: Area, fine: f64) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let shaded = now.shade.is_seen() && !now.mix.clears()
+    if now.mix == .SourceOver && !shaded {
+        if h.within(masks, { there => there.drawn_alone(m, now, sheet) }) is .Err(e) { fail e }
+        return
+    }
+    if shaded { h.cast(m, now, sheet, match way_of(now.mix) { .Whole(mode) => mode, .Blend(_) => .SourceOver }, masks)? }
+    let list = h.recorded({ there => there.within(masks, { there => there.drawn_alone(m, now, sheet) }) })?
+    defer list.release()
+    let to = as_a<direct2d.ID2D1DeviceContext>(h.to)
+    h.on().set_transform(Turn.IDENTITY.raw())
+    match way_of(now.mix) {
+        .Whole(mode) if !now.mix.clears() || masks.is_empty() => to.draw_image(list.get(), .None, .None, .Linear, mode)
+        .Whole(mode) => {
+            // All of a picture is cleared, not only what is within the clip. So it is done to another one, and that takes the place there.
+            let other = h.copied(to, room, fine)?
+            defer other.release()
+            to.set_target(.Some(other.get().as_d2d1_bitmap().as_d2d1_image()))
+            to.draw_image(list.get(), .None, .None, .Linear, mode)
+            // It is read from another context below, which knows nothing of what is still to be done.
+            let _ = h.on().flush()?
+            to.set_target(.Some(paper.as_d2d1_bitmap().as_d2d1_image()))
+            let place = Area { x: 0.0, y: 0.0, width: std.f64.ceil(room.width * fine) / fine, height: std.f64.ceil(room.height * fine) / fine }
+            let hole = h.recorded({ there => there.within(masks, { there => try {
+                there.on().set_transform(Turn.IDENTITY.raw())
+                let black = there.solid(0x000000FFu32, 1.0)?
+                there.on().fill_rectangle(rect_of(place), as_a<direct2d.ID2D1Brush>(black))
+                let_go(black)
+            } }) })?
+            defer hole.release()
+            let filling = h.recorded({ there => there.within(masks, { there => {
+                there.on().set_transform(Turn.IDENTITY.raw())
+                as_a<direct2d.ID2D1DeviceContext>(there.to).draw_bitmap(other.get(), .Some(rect_of(place)), 1.0f32, .NearestNeighbor, .None, .None)
+                .Ok(())
+            } }) })?
+            defer filling.release()
+            to.draw_image(hole.get(), .None, .None, .Linear, .DestinationOut)
+            to.draw_image(filling.get(), .None, .None, .Linear, .Plus)
+        }
+        .Blend(mode) => {
+            let before = h.copied(to, room, fine)?
+            defer before.release()
+            let effect = as_a<direct2d.ID2D1DeviceContext>(h.tools.aside).create_effect(direct2d.CLSID_D2D1Blend)?
+            defer effect.release()
+            effect.get().set_input(0, .Some(before.get().as_d2d1_bitmap().as_d2d1_image()), true)
+            effect.get().set_input(1, .Some(list.get().as_d2d1_image()), true)
+            effect.get().set_choice(direct2d.BlendProp.Mode.to_raw(), mode.to_raw())?
+            let .Some(both) = move effect.get().output() else { return }
+            defer both.release()
+            to.draw_image(both.get(), .None, .None, .NearestNeighbor, .SourceCopy)
+        }
+    }
+}
+
+/// What is on the canvas so far.
+fn Hand.copied(h: Hand, to: direct2d.ID2D1DeviceContext, room: Area, fine: f64) -> win32.Owned<direct2d.ID2D1Bitmap1> needs { Kit, std.Unsafe } fails { win32.Error } {
+    let out = blank(to, room, fine)?
+    let done = try { out.get().as_d2d1_bitmap().copy_from_render_target(.None, h.on(), .None)? }
+    if done is .Err(e) { out.release(); fail e }
+    out
+}
+
+fn plain_rgba(paint: ui_host.Paint, ink: u32) -> Option<(u32, f64)> {
+    match paint {
+        .Color(rgba) => .Some((rgba, 1.0))
+        .Ink(part) => .Some((ink, part))
+        _ => .None
+    }
+}
+
+/// Does `draw` with a brush of this paint.
+fn Hand.with_paint(h: Hand, mut cache: CanvasCache, paint: ui_host.Paint, sheet: Sheeting, draw: |win32.Ref| -> Result<(), win32.Error>) needs { Kit, std.Unsafe } fails { win32.Error } {
+    if plain_rgba(paint, sheet.ink) is .Some((rgba, part)) {
+        if draw(h.cached_solid(mut cache, rgba, part * sheet.fade)?) is .Err(e) { fail e }
+        return
+    }
+    let .Some(brush) = h.brush_of(paint, sheet)? else { return }
+    let done = draw(brush)
+    let_go(brush)
+    if done is .Err(e) { fail e }
+}
+
+fn Hand.put_mark(h: Hand, m: ui_host.Mark, mut cache: CanvasCache, sheet: Sheeting) needs { Kit, std.Unsafe } fails { win32.Error } {
+    match m {
+        .Fill { shape: .Rect { x, y, width, height }, paint, .. } => h.with_paint(mut cache, paint, sheet, { b => h.on().fill_rectangle(rect_of(Area { x, y, width, height }), as_a<direct2d.ID2D1Brush>(b)); .Ok(()) })?
+        .Fill { shape: .Circle { x, y, radius }, paint, .. } => h.with_paint(mut cache, paint, sheet, { b => h.on().fill_ellipse(direct2d.Ellipse { point: at(x, y), radius_x: radius.to_f32(), radius_y: radius.to_f32() }, as_a<direct2d.ID2D1Brush>(b)); .Ok(()) })?
+        .Fill { shape, paint, even_odd } => {
+            let outline = h.shape(shape, even_odd, true)?
+            defer let_go(outline)
+            h.with_paint(mut cache, paint, sheet, { b => h.fill(outline, b); .Ok(()) })?
+        }
+        .Stroke { shape, pen } => {
+            if pen.width <= 0.0 { return }
+            let plain = !pen.dash.any({ d => d > 0.0 }) && pen.cap == .Butt && pen.join == .Miter && pen.miter >= 1.5
+            match shape {
+                .Rect { x, y, width, height } if plain => h.with_paint(mut cache, pen.paint, sheet, { b => h.on().draw_rectangle(rect_of(Area { x, y, width, height }), as_a<direct2d.ID2D1Brush>(b), pen.width.to_f32(), .None); .Ok(()) })?
+                .Circle { x, y, radius } if plain => h.with_paint(mut cache, pen.paint, sheet, { b => h.on().draw_ellipse(direct2d.Ellipse { point: at(x, y), radius_x: radius.to_f32(), radius_y: radius.to_f32() }, as_a<direct2d.ID2D1Brush>(b), pen.width.to_f32(), .None); .Ok(()) })?
+                other => {
+                    let outline = h.shape(other, false, false)?
+                    defer let_go(outline)
+                    h.with_paint(mut cache, pen.paint, sheet, { b => try { h.stroke_with(outline, b, pen)? } })?
+                }
+            }
+        }
+        .Text(t) => h.letter(mut cache, t, sheet)?
+        .Pixels { x, y, width, height, columns, rows, rgba, part, smooth } => h.put_pixels(Area { x, y, width, height }, columns, rows, rgba, part, smooth, sheet.fade)?
+        _ => {}
+    }
+}
+
+fn Hand.put_pixels(h: Hand, to: Area, columns: u64, rows: u64, rgba: [u8], part: Option<(f64, f64, f64, f64)>, smooth: bool, by: f64) needs { Kit, std.Unsafe } fails { win32.Error } {
+    if columns == 0 || rows == 0 { return }
+    if part is .Some(p) && (p.2 < columns.to_f64() || p.3 < rows.to_f64()) {
+        let (w, h2, own, place) = ui_host.pixels_within(columns, rows, rgba, p)
+        if w < columns || h2 < rows { h.put_pixels(to, w, h2, own, .Some(place), smooth, by)?; return }
+    }
+    let bitmap = h.bitmap(rgba, columns, rows)?
+    defer bitmap.release()
+    let from: Option<graphics.D2dRectF> = match part { .Some((x, y, width, height)) => .Some(rect_of(Area { x, y, width, height })), .None => .None }
+    as_a<direct2d.ID2D1DeviceContext>(h.to).draw_bitmap(bitmap.get(), .Some(rect_of(to)), by.max(0.0).min(1.0).to_f32(), if smooth { .Linear } else { .NearestNeighbor }, from, .None)
+}
+
+/// The outline of `shape`, which the caller lets go. One that is not closed is so all the same when it is filled.
+fn Hand.shape(h: Hand, shape: ui_host.Shape, even_odd: bool, filled: bool) -> win32.Ref needs { Kit } fails { win32.Error } {
+    h.outline(even_odd, { s => trace_shape(s, shape, filled) })?
+}
+
+fn trace_shape(s: direct2d.ID2D1GeometrySink, shape: ui_host.Shape, filled: bool) needs { Kit } {
+    match shape {
+        .Rect { x, y, width, height } => trace_line(s, [(x, y), (x + width, y), (x + width, y + height), (x, y + height)], true)
+        .Round { x, y, width, height, radius } => {
+            let r = radius.min(width / 2.0).min(height / 2.0).max(0.0)
+            trace_box(s, Area { x, y, width, height }, Corners { tl: r, tr: r, br: r, bl: r })
+        }
+        .Circle { x, y, radius } => sweep(s, x, y, radius, 0.0, std.f64.PI * 2.0, true)
+        .Arc { x, y, radius, from, to } => sweep(s, x, y, radius, from, to, false)
+        .Path(verbs) => trace_verbs(s, verbs, filled)
+    }
+}
+
+/// Along a circle from one angle to another, a quarter at a time.
+fn sweep(s: direct2d.ID2D1GeometrySink, x: f64, y: f64, radius: f64, from: f64, to: f64, closed: bool) needs { Kit } {
+    if radius <= 0.0 { return }
+    let plain = s.as_d2d1_simplified_geometry_sink()
+    plain.begin_figure(at(x + radius * from.cos(), y + radius * from.sin()), .Filled)
+    let long = (to - from).abs().min(std.f64.PI * 2.0)
+    let steps = std.num.max(std.f64.ceil(long / (std.f64.PI / 2.0) - 1.0e-9).to_u64(), 1)
+    let step = (if to < from { -long } else { long }) / steps.to_f64()
+    for i in 1..(steps + 1) {
+        let a = from + step * i.to_f64()
+        arc_to(s, x + radius * a.cos(), y + radius * a.sin(), radius, step > 0.0)
+    }
+    plain.end_figure(if closed { .Closed } else { .Open })
+}
+
+/// Each `Move` begins a figure, and so does what comes after `Close`.
+fn trace_verbs(s: direct2d.ID2D1GeometrySink, verbs: [ui_host.Verb], filled: bool) needs { Kit } {
+    let plain = s.as_d2d1_simplified_geometry_sink()
+    let open = false
+    let first: Option<(f64, f64)> = .None
+    for v in verbs {
+        match v {
+            .Move(x, y) => {
+                if open { plain.end_figure(.Open) }
+                open = false
+                first = .Some((x, y))
+                continue
+            }
+            .Close => { if open { plain.end_figure(.Closed) }; open = false; continue }
+            _ => {}
+        }
+        // Nothing can begin without a place.
+        let .Some((x, y)) = first else { continue }
+        if !open { plain.begin_figure(at(x, y), .Filled); open = true }
+        match v {
+            .Line(x, y) => s.add_line(at(x, y))
+            .Quad(a, b, x, y) => s.add_quadratic_bezier(direct2d.QuadraticBezierSegment { point1: at(a, b), point2: at(x, y) })
+            .Cubic(a, b, c, d, x, y) => s.add_bezier(graphics.D2d1BezierSegment { point1: at(a, b), point2: at(c, d), point3: at(x, y) })
+            _ => {}
+        }
+    }
+    if open { plain.end_figure(.Open) }
+}
+
+/// None if it has no colors.
+fn Hand.brush_of(h: Hand, paint: ui_host.Paint, sheet: Sheeting) -> Option<win32.Ref> needs { Kit, std.Unsafe } fails { win32.Error } {
+    let by = sheet.fade
+    .Some(match paint {
+        .Color(rgba) => h.solid(rgba, by)?
+        .Ink(part) => h.solid(sheet.ink, part * by)?
+        .Linear { x0, y0, x1, y1, stops } => h.along((x0, y0), (x1, y1), [(s.color, s.at) for s in stops], by)?
+        .Radial { x, y, radius, stops } => h.around(x, y, radius, radius, [(s.color, s.at) for s in stops], by)?
+        .Rings { x0, y0, r0, x1, y1, r1, stops } => {
+            let .Some((from, (x, y, radius), own)) = ui_host.from_a_point(x0, y0, r0, x1, y1, r1, stops) else { return .None }
+            h.around_from(from, x, y, radius, radius, [(s.color, s.at) for s in own], by)?
+        }
+        .Conic { x, y, from, stops } => {
+            // Direct2D has none. This one is a picture of all the canvas.
+            let all = sheet.all
+            if stops.is_empty() || all.width <= 0.0 || all.height <= 0.0 { return .None }
+            let part = sheet.fine.min(1024.0 / all.width.max(all.height))
+            let (columns, rows) = (std.f64.ceil(all.width * part).max(1.0).to_u64(), std.f64.ceil(all.height * part).max(1.0).to_u64())
+            let own: Vec<ui_host.Stop> = [ui_host.Stop { at: s.at, color: (s.color & 0xFFFFFF00u32) | std.f64.round((s.color & 255u32).to_f64() * by.max(0.0).min(1.0)).to_u32() } for s in stops]
+            let bitmap = h.bitmap(ui_host.around_pixels(own, from, (x - all.x) * part, (y - all.y) * part, columns, rows), columns, rows)?
+            defer bitmap.release()
+            h.tiled(bitmap.get(), all.x, all.y, part)?
+        }
+    })
+}
+
+/// One line of text, with `y` at the foot of its letters.
+fn Hand.letter(h: Hand, mut cache: CanvasCache, t: ui_host.Lettering, sheet: Sheeting) needs { Kit, std.Unsafe } fails { win32.Error } {
+    if t.text == "" || t.size <= 0.0 { return }
+    let by_letters = as_a<directwrite.IDWriteFactory>(h.tools.letters)
+    let fmt = h.cached_format(mut cache, sheet.family, t.weight, t.italic, t.size)?
+    let line = by_letters.create_text_layout(std.text.replace(t.text, "\n", " "), as_a<directwrite.IDWriteTextFormat>(fmt), 1.0e6f32, 1.0e6f32)?
+    defer line.release()
+    let lines = [directwrite.LineMetrics { length: 0, trailing_whitespace_length: 0, newline_length: 0, height: 0.0f32, baseline: 0.0f32, is_trimmed: 0 }]
+    let _ = line.get().line_metrics(mut lines)?
+    let width = line.get().metrics()?.width_including_trailing_whitespace.to_f64()
+    let left = match t.anchor { .Start => t.x, .Middle => t.x - width / 2.0, .End => t.x - width }
+    let top = t.y - lines[0].baseline.to_f64()
+    if t.line is .Some(wide) {
+        let outlines = h.outlines_of(line.get(), left, top)?
+        let done = try { h.with_paint(mut cache, t.paint, sheet, { b => try { for o in outlines { h.stroke_with(o, b, ui_host.Pen { width: wide })? } } })? }
+        for o in outlines { let_go(o) }
+        if done is .Err(e) { fail e }
+        return
+    }
+    h.with_paint(mut cache, t.paint, sheet, { b => h.on().draw_text_layout(at(left, top), line.get(), as_a<direct2d.ID2D1Brush>(b), std.Flags.of(direct2d.DrawTextOptions.EnableColorFont)); .Ok(()) })?
+}
+
+/// The first of the families that the system has.
+fn Host.letter_family(mut h: Host, id: fabric.FontId) -> str needs { Kit } fails { win32.Error } {
+    if std.Map.lookup(h.letter_families, id.raw) is .Some(name) { return name }
+    let .Some(t) = h.tools else { return "Segoe UI" }
+    let all = as_a<directwrite.IDWriteFactory>(t.letters).system_font_collection(false)?
+    defer all.release()
+    let found = "Segoe UI"
+    for part in known_as(fabric.font_families(std.Map.lookup(h.families, id.raw) ?? "")).split(",") {
+        let name = std.text.trim(part)
+        let (_, there) = all.get().find_family_name(name)?
+        if there { found = name; break }
+    }
+    let _ = h.letter_families.insert(id.raw, found.clone())
+    found
+}

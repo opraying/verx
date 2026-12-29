@@ -1,0 +1,364 @@
+/// What the agent has before it: how much of that there is room for, where it comes from, and what can be done when it gets full.
+namespace ui_agent
+
+/// Where something in the context comes from. They are shown in this order.
+@derive(Eq, Copy, bind.Pack)
+pub enum ContextKind { System, Tools, Memory, Files, Talk, Other }
+
+const CONTEXT_KINDS: [ContextKind; 6] = [.System, .Tools, .Memory, .Files, .Talk, .Other]
+
+/// One thing in the context.
+@derive(Eq, bind.Pack)
+pub struct ContextPart {
+    pub id: str
+    pub name: str
+    pub kind: ContextKind = .Files
+    pub tokens: u64 = 0
+    /// It stays as it is when the rest is made shorter.
+    pub pinned: bool = false
+    /// It belongs there: it can be neither taken out nor pinned.
+    pub fixed: bool = false
+}
+
+/// How large the context is, and how it is getting on.
+pub struct ContextWindow {
+    /// Above it, and read aloud.
+    pub label: str = "Context"
+    /// So many tokens there is room for.
+    pub limit: u64
+    /// From this share on it says that it is almost full.
+    pub warns_at: f64 = 0.8
+    /// It can be made shorter by summing up the conversation.
+    pub compacts: bool = true
+    /// That goes on now, and how far it is, from 0 to 1; 0 where nobody knows.
+    pub compacting: bool = false
+    pub compacted: f64 = 0.0
+    /// So much the last time saved; 0 for nothing to tell. The app forgets it with `Seen`.
+    pub saved: u64 = 0
+    /// What it means that it is full.
+    pub full: str = "The agent cannot take in anything new. Compact the conversation, or remove files, before you go on."
+    /// The kinds whose parts are out of sight at first.
+    pub folded: Vec<ContextKind> = []
+    /// Only to be looked at.
+    pub read_only: bool = false
+}
+
+/// What the user wants: that part goes, it is pinned or not any more, the conversation is summed up, or the news of that was read.
+@derive(Eq)
+pub enum ContextDid { Remove(str), Pin(str, bool), Compact, Seen }
+
+/// How much room is left.
+@derive(Eq, Copy)
+pub enum ContextLevel { Fine, Near, Full }
+
+pub fn ContextKind.says(k: ContextKind, u: ui.Ui) -> str {
+    match k { .System => u.say("System"), .Tools => u.say("Tools"), .Memory => u.say("Memory"), .Files => u.say("Files"), .Talk => u.say("Conversation"), .Other => u.say("Other") }
+}
+
+/// Shades of one color, darkest first: the order says as much as they do, and none of them means that something is good or bad.
+fn ContextKind.fill(k: ContextKind) -> str {
+    match k { .System => "bg-primary", .Tools => "bg-primary/80", .Memory => "bg-primary/65", .Files => "bg-primary/50", .Talk => "bg-primary/40", .Other => "bg-primary/30" }
+}
+
+/// All the tokens in it.
+pub fn context_used(parts: [ContextPart]) -> u64 {
+    let n: u64 = 0
+    for p in parts { n += p.tokens }
+    n
+}
+
+pub fn ContextWindow.level(w: ContextWindow, used: u64) -> ContextLevel {
+    if used >= w.limit { .Full } else if used.to_f64() >= w.limit.to_f64() * w.warns_at { .Near } else { .Fine }
+}
+
+/// The parts after what the user wanted of one. Summing up is for the app.
+pub fn context_after(parts: [ContextPart], did: ContextDid) -> Vec<ContextPart> {
+    let out: Vec<ContextPart> = [p.clone() for p in parts]
+    match did {
+        .Remove(id) => out.retain({ p => p.id != id || p.fixed })
+        .Pin(id, on) => { for p in mut out { if p.id == id && !p.fixed { p.pinned = on } } }
+        _ => {}
+    }
+    out
+}
+
+/// A share as people write it. What is there at all is never nothing.
+fn context_percent(part: u64, whole: u64) -> str {
+    if whole == 0 || part == 0 { return "0 %" }
+    let n = (part * 100 + whole / 2) / whole
+    if n == 0 { "<1 %" } else { "$n %" }
+}
+
+/// The parts of one kind and what they come to.
+struct ContextGroup { kind: ContextKind, tokens: u64, parts: Vec<ContextPart> }
+
+/// The kinds there is something of, in their order.
+fn context_groups(parts: [ContextPart]) -> Vec<ContextGroup> {
+    let out: Vec<ContextGroup> = []
+    for kind in CONTEXT_KINDS {
+        let of: Vec<ContextPart> = [p.clone() for p in parts if p.kind == kind]
+        if !of.is_empty() { out.push(ContextGroup { kind, tokens: context_used(of), parts: of }) }
+    }
+    out
+}
+
+/// Whether its parts are shown under it: one that belongs there says no more than its kind does.
+fn ContextGroup.unfolds(g: ContextGroup) -> bool { g.parts.len() > 1 || !g.parts[0].fixed }
+
+/// All of it in a sentence.
+fn ContextWindow.says(w: ContextWindow, u: ui.Ui, used: u64) -> str {
+    let end = match w.level(used) { .Fine => "", .Near => u.say(", almost full"), .Full => u.say(", full") }
+    u.say_with("{0}: {1} of {2} tokens, {3}{4}", [u.say(w.label), "${tokens(used)}", "${tokens(w.limit)}", "${context_percent(used, w.limit)}", "$end"])
+}
+
+/// What a screen reader says by itself, once for each change that matters.
+fn ContextWindow.news(w: ContextWindow, u: ui.Ui, used: u64) -> str {
+    if w.compacting { return u.say("Compacting the conversation") }
+    if w.saved > 0 { return u.say_with("Compacted, {0} tokens saved", ["${tokens(w.saved)}"]) }
+    match w.level(used) { .Fine => "", .Near => u.say("The context is almost full"), .Full => u.say("The context is full") }
+}
+
+/// The kind that is lit in the bar and in the list, the kinds that are folded, and what gets the keyboard next.
+@derive(bind.Pack)
+struct ContextLit { kind: str = "", folded: Vec<str> = [], hand: str = "" }
+
+/// What is in the context: a bar with a piece for each kind, and under it a row for each, with its files and what else can be taken
+/// out or pinned. The pointer on a piece, or the focus, lights up the row it belongs to, and the other way round. The bar and the list are one stop
+/// for Tab each: the arrows, Home and End lead through them, and a press on a piece shows what it is made of. When it is almost full
+/// it says so and offers to compact the conversation, and when it is full it says what that means. The parts are the app's;
+/// `context_after` helps with them.
+///
+/// ```blood
+/// match ui_agent.context_window(mut u, s.parts, ui_agent.ContextWindow { limit: 200_000 }) {
+///     .Some(.Compact) => s.compact()
+///     .Some(did) => s.parts = ui_agent.context_after(s.parts, did)
+///     .None => {}
+/// }
+/// ```
+pub fn context_window(mut u: ui.Ui, parts: [ContextPart], w: ContextWindow) -> Option<ContextDid> {
+    let got: Option<ContextDid> = .None
+    let used = context_used(parts)
+    let groups = context_groups(parts)
+    let start: Vec<str> = [k.says(u) for k in w.folded]
+    u.with_state(ContextLit { folded: start }) { mut u, mut t =>
+        u.col("w-full min-w-0 gap-2.5") { mut u =>
+            u.role("group")
+            u.label(w.says(u, used))
+            u.announces(w.news(u, used))
+            if u.focus_within() == .Some(true) && !t.hand.is_empty() { t.hand = "" }
+            u.row("w-full min-w-0 items-baseline justify-between gap-3") { mut u =>
+                u.text(u.say(w.label), "min-w-0 truncate @label.bold.label.sm")
+                u.text(u.say_with("{0} of {1} · {2}", ["${tokens(used)}", "${tokens(w.limit)}", "${context_percent(used, w.limit)}"]), "shrink-0 tabular-nums @label.regular.muted.xs")
+            }
+            context_bar(mut u, groups, used, w, mut t)
+            if context_notes(mut u, used, w, mut t) is .Some(did) { got = .Some(did) }
+            if groups.is_empty() { u.item("none") { mut u => u.text(u.say("Nothing is in it yet"), "@label.regular.muted.xs") } } else {
+                u.item("list") { mut u =>
+                    u.col("w-full min-w-0 gap-0.5") { mut u =>
+                        u.role("list")
+                        u.label(u.say("What is in it"))
+                        u.walks("both")
+                        for g in groups { u.item(g.kind.says(u)) { mut u => if context_rows(mut u, g, w, mut t) is .Some(did) { got = .Some(did) } } }
+                    }
+                }
+            }
+            if w.compacts && !w.read_only {
+                u.item("compact") { mut u =>
+                    // Without a conversation there is nothing to sum up.
+                    let can = groups.any({ g => g.kind == .Talk && g.tokens > 0 }) && !w.compacting
+                    u.row("w-full min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1.5") { mut u =>
+                        u.paragraph(u.say("Sums up the conversation. What is pinned stays as it is."), "flex-1 min-w-[150px] text-start @label.regular.muted.xs")
+                        let kind: ui_kit.Kind = if w.level(used) == .Fine { .Outline } else { .Primary }
+                        if ui_kit.button(mut u, ui_kit.Button { label: if w.compacting { u.say("Compacting") } else { u.say("Compact") }, kind, size: .Sm, leading: "minimize", disabled: !can && !w.compacting, loading: w.compacting }) && can { got = .Some(.Compact) }
+                    }
+                }
+            }
+        }
+    }
+    got
+}
+
+/// A piece for each kind, as wide as its share, and the room that is left. More than there is room for fills all of it.
+fn context_bar(mut u: ui.Ui, groups: [ContextGroup], used: u64, w: ContextWindow, mut t: ContextLit) {
+    let whole = std.num.max(std.num.max(w.limit, used), 1)
+    u.row("w-full h-5 min-w-0 items-center gap-0.5") { mut u =>
+        u.role("group")
+        u.label(u.say_with("{0} by kind", [u.say(w.label)]))
+        u.walks("x")
+        for n in 0..groups.len {
+            let g = groups[n]
+            let id = g.kind.says(u)
+            let part = std.f64.round(g.tokens.to_f64() / whole.to_f64() * 1000.0) / 10.0
+            u.item(id) { mut u =>
+                let faint = if t.kind.is_empty() || t.kind == id { "" } else { "opacity-40" }
+                let hit = u.pressable("h-5 w-[$part%] min-w-[5px] items-center rounded-(--radius-control) focus-visible:ring-2 focus-visible:ring-ring transition-[opacity/hover] $faint") { mut u =>
+                    u.col("w-full h-2.5 rounded-(--radius-control) ${g.kind.fill()}") { _u => () }
+                }
+                u.label(u.say_with("{0}, {1} tokens, {2}", [id.clone(), "${tokens(g.tokens)}", "${context_percent(g.tokens, w.limit)}"]))
+                u.autofocus_by_keys(n == 0 && t.hand == "bar")
+                context_lights(mut u, mut t, id)
+                if hit {
+                    // What it is made of comes into sight; where that is shown already, nothing is to be done.
+                    if t.folded.contains(id) { t.folded.retain({ f => f != id }) } else { u.take() }
+                }
+            }
+        }
+        u.col("flex-1 min-w-0 h-2.5 rounded-(--radius-control) bg-foreground/10") { _u => () }
+    }
+}
+
+/// The current node lights up its kind while the pointer or the focus is on it.
+fn context_lights(mut u: ui.Ui, mut t: ContextLit, id: str) {
+    let on: Option<bool> = match u.hover() { .Some(yes) => .Some(yes), .None => u.focus_within() }
+    if on == .Some(true) { t.kind = id.clone() } else if on == .Some(false) && t.kind == id { t.kind = "" }
+}
+
+/// What there is to say of the room that is left, and of making more.
+fn context_notes(mut u: ui.Ui, used: u64, w: ContextWindow, mut t: ContextLit) -> Option<ContextDid> {
+    let got: Option<ContextDid> = .None
+    let level = w.level(used)
+    if w.compacting {
+        u.item("compacting") { mut u =>
+            if w.compacted > 0.0 {
+                ui_kit.progress(mut u, w.compacted)
+                u.role("progressbar")
+                u.label(u.say_with("Compacting, {0} %", ["${std.f64.round(w.compacted.min(1.0) * 100.0).to_i64()}"]))
+            } else { ui_kit.progress_busy(mut u, u.say("Compacting")) }
+        }
+        return .None
+    }
+    if w.saved > 0 {
+        u.item("saved") { mut u =>
+            u.row("w-full min-w-0 items-center gap-2") { mut u =>
+                u.row("shrink-0 text-success") { mut u => ui_kit.icon(mut u, "check-circle", 14.0) }
+                u.paragraph(u.say_with("Compacted: {0} tokens saved", ["${tokens(w.saved)}"]), "flex-1 min-w-0 text-start tabular-nums @label.regular.label.xs")
+                if ui_kit.button(mut u, ui_kit.Button { label: u.say("Dismiss"), kind: .Ghost, size: .Icon, leading: "x", icon_size: 12.0, class: "w-6 h-6" }) { got = .Some(.Seen); t.hand = "bar" }
+            }
+        }
+    }
+    if level == .Near { u.item("near") { mut u => ui_kit.callout(mut u, u.say("Almost full"), u.say_with("There is room for {0} more tokens.", ["${tokens(w.limit - used)}"]), .Warning) } }
+    if level == .Full { u.item("full") { mut u => ui_kit.callout(mut u, u.say("The context is full"), u.say(w.full), .Danger) } }
+    got
+}
+
+/// What it comes to, at the end of a row: as wide in each of them.
+fn context_counts(mut u: ui.Ui, n: u64, whole: u64) {
+    u.text(tokens(n), "shrink-0 min-w-[44px] text-end tabular-nums @label.regular.label.xs")
+    u.text(context_percent(n, whole), "shrink-0 min-w-[36px] text-end tabular-nums @label.regular.muted.xs")
+}
+
+/// More parts of one kind than this scroll.
+const CONTEXT_IN_SIGHT: u64 = 8
+
+/// The row of a kind, and the parts it is made of under it.
+fn context_rows(mut u: ui.Ui, g: ContextGroup, w: ContextWindow, mut t: ContextLit) -> Option<ContextDid> {
+    let got: Option<ContextDid> = .None
+    let id = g.kind.says(u)
+    let unfolds = g.unfolds()
+    let open = unfolds && !t.folded.contains(id)
+    u.col("w-full min-w-0 rounded-(--radius-control) transition-[colors/hover] ${if t.kind == id { "bg-hover" } else { "" }}") { mut u =>
+        u.role("listitem")
+        u.label(u.say_with("{0}, {1} tokens, {2}", [id.clone(), "${tokens(g.tokens)}", "${context_percent(g.tokens, w.limit)}"]))
+        context_lights(mut u, mut t, id)
+        if unfolds {
+            let hit = u.pressable("@listrow.root.compact hover:bg-transparent min-w-0") { mut u => context_head(mut u, g, open, true, w) }
+            u.label(u.say_with("{0}, {1} tokens, {2}", [id.clone(), "${tokens(g.tokens)}", "${context_percent(g.tokens, w.limit)}"]))
+            u.expanded(open)
+            if hit { t.folded = ui_kit.toggled(t.folded, id) }
+        } else {
+            u.row("@listrow.root.compact hover:bg-transparent min-w-0") { mut u => context_head(mut u, g, open, false, w) }
+        }
+        if open {
+            u.item("parts") { mut u =>
+                if g.parts.len() > CONTEXT_IN_SIGHT { u.scroll("w-full max-h-[256px]") { mut u => got = context_parts(mut u, g, w, mut t) } } else { got = context_parts(mut u, g, w, mut t) }
+            }
+        }
+    }
+    got
+}
+
+/// The inside of the row of a kind. The arrow keeps its room where there is nothing to unfold.
+fn context_head(mut u: ui.Ui, g: ContextGroup, open: bool, unfolds: bool, w: ContextWindow) {
+    u.col("w-2.5 h-2.5 shrink-0 rounded-(--radius-control) ${g.kind.fill()}") { _u => () }
+    u.text(g.kind.says(u), "flex-1 min-w-0 truncate text-start text-sm text-foreground")
+    context_counts(mut u, g.tokens, w.limit)
+    u.row("w-4 shrink-0 items-center justify-center text-muted-foreground") { mut u => if unfolds { ui_kit.icon(mut u, if open { "chevron-up" } else { "chevron-down" }, 12.0) } }
+}
+
+/// The parts of a kind, each with what can be done with it.
+fn context_parts(mut u: ui.Ui, g: ContextGroup, w: ContextWindow, mut t: ContextLit) -> Option<ContextDid> {
+    let got: Option<ContextDid> = .None
+    let off = w.compacting
+    let n = g.parts.len()
+    u.col("w-full min-w-0 pb-1") { mut u =>
+        u.role("list")
+        u.label("${g.kind.says(u)}: $n")
+        for i in 0..n {
+            let p = g.parts[i]
+            u.item(p.id) { mut u =>
+                u.row("w-full min-w-0 min-h-7 ps-7 pe-2 items-center gap-1.5") { mut u =>
+                    u.role("listitem")
+                    u.label(if p.pinned { u.say_with("{0}, {1} tokens, pinned", [p.name.clone(), tokens(p.tokens)]) } else { u.say_with("{0}, {1} tokens", [p.name.clone(), tokens(p.tokens)]) })
+                    u.text(p.name, "flex-1 min-w-0 truncate text-start @label.regular.label.xs")
+                    u.text(tokens(p.tokens), "shrink-0 min-w-[44px] text-end tabular-nums @label.regular.muted.xs")
+                    if w.read_only || p.fixed {
+                        if p.pinned { u.row("shrink-0 text-muted-foreground") { mut u => ui_kit.icon(mut u, "pin", 12.0) } }
+                    } else {
+                        let pin = ui_kit.button(mut u, ui_kit.Button { label: u.say_with("Pin {0}", ["${p.name}"]), kind: .Ghost, size: .Icon, leading: "pin", icon_size: 12.0, class: "w-6 h-6 ${if p.pinned { "@toggle.on" } else { "" }}", disabled: off })
+                        u.pressed_in(p.pinned)
+                        if pin && !off { got = .Some(.Pin(p.id.clone(), !p.pinned)) }
+                        let away = ui_kit.button(mut u, ui_kit.Button { label: u.say_with("Remove {0}", ["${p.name}"]), kind: .Ghost, size: .Icon, leading: "x", icon_size: 12.0, class: "w-6 h-6", disabled: off })
+                        u.autofocus_by_keys(t.hand == "remove ${p.id}")
+                        if away && !off {
+                            got = .Some(.Remove(p.id.clone()))
+                            t.hand = context_heir(g, i)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    got
+}
+
+/// What gets the keyboard when part `i` goes: the button of the next one that can go too, or of the one before it, or else the bar.
+fn context_heir(g: ContextGroup, i: u64) -> str {
+    let heir = "bar"
+    for n in 0..g.parts.len() {
+        if n == i || g.parts[n].fixed { continue }
+        heir = "remove ${g.parts[n].id}"
+        if n > i { break }
+    }
+    heir
+}
+
+/// The same as a small ring to put beside the field one writes in: how full it is, and in words as well once that matters. A press
+/// opens all of it.
+///
+/// ```blood
+/// let did = ui_agent.run_controls_with(mut u, s.written, controls) { mut u => if ui_agent.context_ring(mut u, s.parts, window) is .Some(d) { asked = .Some(d) } }
+/// ```
+pub fn context_ring(mut u: ui.Ui, parts: [ContextPart], w: ContextWindow) -> Option<ContextDid> {
+    let got: Option<ContextDid> = .None
+    let used = context_used(parts)
+    let level = w.level(used)
+    let tone: ui_kit.Tone = match level { .Fine => .Accent, .Near => .Warning, .Full => .Danger }
+    u.with_state(false) { mut u, mut open =>
+        u.col("relative shrink-0") { mut u =>
+            let hit = u.pressable("@button.root.ghost.sm @button.motion h-8 min-w-8 px-1.5 gap-1.5") { mut u =>
+                if w.compacting { ui_kit.spinner(mut u, "", 16.0) } else { ui_kit.progress_ring(mut u, used.to_f64() / std.num.max(w.limit, 1).to_f64(), 16.0, tone) }
+                // The color alone would not tell everybody.
+                if level != .Fine { u.text(if level == .Full { u.say("Full") } else { context_percent(used, w.limit) }, "tabular-nums text-xs text-foreground") }
+            }
+            u.label(if w.compacting { "${w.says(u, used)}, compacting" } else { w.says(u, used) })
+            u.expanded(open)
+            if hit { open = !open }
+            let low = ui_kit.comes_from_below(u)
+            let done = ui_kit.flyout(mut u, open, ui_kit.Flyout { title: u.say(w.label), side: ui_host.Placement { side: .Top, align: .End } }) { mut u =>
+                u.scroll(if low { "w-full max-h-[70vh]" } else { "w-[320px] max-w-full max-h-[440px]" }) { mut u => if context_window(mut u, parts, w) is .Some(did) { got = .Some(did) } }
+            }
+            if done { open = false }
+        }
+    }
+    got
+}

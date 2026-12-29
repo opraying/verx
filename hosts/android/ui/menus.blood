@@ -1,0 +1,330 @@
+/// Menus, which are Android's own, and what lies over the app in its window: popovers, and the further windows of the app, which
+/// on a phone are as large as the first.
+namespace ui_android
+
+/// A menu on the screen, or the last one that was. The place of an entry in `ids`, counted from 1, is its number for Android.
+struct OpenMenu { node: u32, menu: jni.Ref, ids: Vec<str>, context: bool }
+
+/// A part of the app over the rest: how it is placed, or nothing for a window.
+@derive(Copy)
+struct Pane { node: u32, beside: Option<Beside>, hint: bool }
+
+@derive(Copy)
+struct Beside { within: u32, at: ui_host.Frame, placement: ui_host.Placement, gap: f64 }
+
+/// The entries of a menu that are being read.
+struct Reading { items: Vec<ui_core.ItemPair>, at: u64 = 0, choice: str, ids: Vec<str> = [], group: i32 = 0 }
+
+/// The entries up to the end of the menu, those between two lines in a group of their own.
+fn Reading.entries(mut r: Reading, into: android.view.Menu) needs { Kit } {
+    into.set_group_divider_enabled(true)
+    while r.at < r.items.len() {
+        let one = r.items[r.at].clone()
+        let marks = ui_host.Marks.read(one.id)
+        r.at += 1
+        if marks.id == ui_host.MENU_ENDS { r.group += 1; return }
+        if marks.id == ui_host.MENU_LINE { r.group += 1; continue }
+        if marks.id == ui_host.MENU_OPENS {
+            // 0 says that it only opens.
+            let inner = into.add_sub_menu_with_group_id_item_id_order(r.group, 0, 0, one.label)
+            if inner is .Some(m) { r.entries(m.get().as_menu()) }
+            let _ = jni.release_some(move inner)
+            continue
+        }
+        r.ids.push(marks.id.clone())
+        let entry = into.add_with_group_id_item_id_order(r.group, r.ids.len().to_i32(), 0, one.label)
+        if entry is .Some(e) {
+            if marks.on_now || ((marks.id == r.choice || one.id == r.choice) && !r.choice.is_empty()) { e.get().set_checkable(true); e.get().set_checked(true) }
+            e.get().set_enabled(!marks.off)
+        }
+        let _ = jni.release_some(move entry)
+    }
+}
+
+/// Open a menu for `node` beside this part of `over`.
+fn AndroidHost.open_menu(mut h: AndroidHost, node: u32, move items: Vec<ui_core.ItemPair>, choice: str, over: u32, at: ui_host.Frame, context: bool) needs { Kit } {
+    h.close_menu()
+    if items.is_empty() || h.activity is .None { return }
+    // The menu of a button marks what the button says.
+    let chosen = choice.clone()
+    if chosen.is_empty() && !context { for i in items { if i.label == h.nodes[node.to_u64()].text && !i.label.is_empty() && i.id != ui_host.MENU_OPENS { chosen = i.id.clone(); break } } }
+    let (x, y) = h.place_of(over)
+    put(h.anchor, h.px(x + at.x), h.px(y + at.y), std.num.max(h.px(at.width), 1), std.num.max(h.px(at.height), 1))
+    view_of(h.anchor).set_layout_direction(if h.look_of(over).look.rtl { android.view.View.LAYOUT_DIRECTION_RTL } else { android.view.View.LAYOUT_DIRECTION_LTR })
+    h.stale = true
+    h.lay_out()
+    // One of a button at the end of a line ends with it. A finger has it where it is.
+    let far = !context && x + at.x + at.width / 2.0 > h.nodes[0].width / 2.0
+    let ends = if context { h.look_of(over).look.rtl } else { far }
+    let made = android.widget.PopupMenu.new_with_gravity(h.context_for(node), view_of(h.anchor), if ends { android.view.Gravity.RIGHT } else { android.view.Gravity.LEFT })
+    let r = Reading { items, choice: chosen }
+    let menu = made.get().menu()
+    if menu is .Some(m) { r.entries(m.get()) }
+    let _ = jni.release_some(move menu)
+    let picked = android.widget.PopupMenuOnMenuItemClickListener.hearing(token(node, CHOSEN))
+    made.get().set_on_menu_item_click_listener(.Some(picked.get()))
+    picked.release()
+    made.get().show()
+    h.menu = .Some(OpenMenu { node, menu: made.into_ref(), ids: r.ids.clone(), context })
+}
+
+fn AndroidHost.close_menu(mut h: AndroidHost) needs { Kit } {
+    let .Some(m) = h.menu else { return }
+    let raw = m.menu
+    h.menu = .None
+    jni.Handle.wrap<android.widget.PopupMenu>(raw).dismiss()
+    jni.release_ref(raw)
+}
+
+fn AndroidHost.menu_chosen(mut h: AndroidHost, node: u32, signal: jni.Signal) needs { Kit } {
+    let place = android.widget.PopupMenuOnMenuItemClickListener.on_menu_item_click_from(signal).item_id()
+    signal.answer(.bool(true))
+    let .Some(m) = h.menu else { return }
+    if m.node != node || place < 1 || place.to_u64() > m.ids.len() { return }
+    let id = m.ids[place.to_u64() - 1].clone()
+    if h.nodes[node.to_u64()].role == .PopUp && !m.context { h.tell_choice(node, id); return }
+    h.heard.push((node, if m.context { ui_core.HostEvent.Custom(ui_host.CONTEXT_CHOICE.clone(), [.Str(id)]) } else { ui_core.HostEvent.ChangeStr(id) }))
+}
+
+/// Where a node is in the window, in points.
+fn AndroidHost.place_of(mut h: AndroidHost, node: u32) -> (f64, f64) needs { Kit } {
+    if node == ui_host.ROOT { return (0.0, 0.0) }
+    if h.nodes[node.to_u64()].pinned is .Some(at) { return at }
+    h.lay_out()
+    let own: [i32; 2] = [0, 0]
+    let all: [i32; 2] = [0, 0]
+    view_of(h.nodes[node.to_u64()].raw).location_in_window(mut own)
+    view_of(h.stage).location_in_window(mut all)
+    ((own[0] - all[0]).to_f64() / h.density, (own[1] - all[1]).to_f64() / h.density)
+}
+
+/// Show `node` over everything, beside this part of `within`, or move it there.
+fn AndroidHost.float(mut h: AndroidHost, node: u32, within: u32, at: ui_host.Frame, placement: ui_host.Placement, gap: f64, hint: bool) needs { Kit } {
+    h.lift(Pane { node, beside: .Some(Beside { within, at, placement, gap }), hint })
+    h.anchor_pane(node)
+    h.settle(node)
+}
+
+/// Put it over the rest, if it is not there.
+fn AndroidHost.lift(mut h: AndroidHost, pane: Pane) needs { Kit } {
+    for i in 0..h.panes.len() { if h.panes[i].node == pane.node { h.panes[i] = pane; return } }
+    h.panes.push(pane)
+    let raw = h.nodes[pane.node.to_u64()].raw
+    take_out(raw)
+    view_of(raw).set_clickable(!pane.hint)
+    group_of(h.over).add_view(view_of(raw))
+    h.stale = true
+}
+
+/// Say where a popover goes, on the side where it has room.
+fn AndroidHost.anchor_pane(mut h: AndroidHost, node: u32) needs { Kit } {
+    for p in h.panes.clone() {
+        if p.node != node { continue }
+        let .Some(b) = p.beside else {
+            if h.drawer_at(node) is .Some(i) { h.place_drawer(i) } else { h.nodes[node.to_u64()].pinned = .Some((0.0, 0.0)) }
+            return
+        }
+        let f = h.nodes[node.to_u64()].frame
+        // One in the place of the keyboard stands on the edge of the window.
+        if h.instead is .Some((n, on_now)) && n == node {
+            let top = h.nodes[0].height - if on_now { f.height } else { 0.0 }
+            if h.nodes[node.to_u64()].pinned is .Some((_, was)) { h.goes_from(node, was - top, 0.0) }
+            h.nodes[node.to_u64()].pinned = .Some((0.0, top))
+            return
+        }
+        let (x, y) = h.place_of(b.within)
+        let all = taffy.Rect.new(0.0, 0.0, h.nodes[0].width, h.nodes[0].height)
+        let area = taffy.overlay_inset(all, h.clear.top.max(EDGE), h.clear.right.max(EDGE), h.clear.bottom.max(EDGE), h.clear.left.max(EDGE))
+        let how = taffy.OverlayConfig { placement: b.placement.side, align: b.placement.align, offset: b.gap }
+        let put = taffy.overlay_place(taffy.Rect.new(x + b.at.x, y + b.at.y, b.at.width, b.at.height), f.width, f.height, area, how, if h.look_of(node).look.rtl { .Rtl } else { .Ltr })
+        if h.nodes[node.to_u64()].pinned is .Some((_, was)) { h.goes_from(node, was - put.origin_y, 0.0) }
+        h.nodes[node.to_u64()].pinned = .Some((put.origin_x, put.origin_y))
+        return
+    }
+}
+
+/// A popover stays this far from the edges of the screen.
+const EDGE: f64 = 8.0
+
+fn AndroidHost.close_pane(mut h: AndroidHost, node: u32) needs { Kit } {
+    for i in 0..h.panes.len() {
+        if h.panes[i].node != node { continue }
+        let _ = try h.panes.remove(i)
+        if h.instead is .Some((n, _)) && n == node { h.instead = .None }
+        h.nodes[node.to_u64()].pinned = .None
+        take_out(h.nodes[node.to_u64()].raw)
+        h.stale = true
+        return
+    }
+}
+
+/// The keyboard came, or the window has another size.
+fn AndroidHost.keep_clear(mut h: AndroidHost, edges: taffy.Edges) needs { Kit } {
+    if edges == h.clear { return }
+    h.clear = edges
+    for p in h.panes.clone() { h.anchor_pane(p.node); h.settle(p.node) }
+}
+
+fn AndroidHost.window_sizes(h: AndroidHost) -> Vec<(u32, f64, f64)> {
+    let out: Vec<(u32, f64, f64)> = []
+    for p in h.panes {
+        if p.beside is .Some(_) { continue }
+        out.push(match h.drawer_at(p.node) { .Some(i) => (p.node, h.drawers[i].width, h.drawers[i].height), .None => (p.node, h.nodes[0].width, h.nodes[0].height) })
+    }
+    out
+}
+
+/// The window that has the keyboard.
+fn AndroidHost.front(h: AndroidHost) -> u32 {
+    let front = ui_host.ROOT
+    for p in h.panes { if p.beside is .None { front = p.node } }
+    front
+}
+
+/// What of the app a point of the window is on, and where on that.
+fn AndroidHost.over(h: AndroidHost, x: f64, y: f64) -> (u32, f64, f64) {
+    let i = h.panes.len()
+    while i > 0 {
+        i -= 1
+        let p = h.panes[i]
+        let n = h.nodes[p.node.to_u64()]
+        if p.hint || n.look is .Some(s) && (s.hidden || s.pointer_events == .None) { continue }
+        let (left, top) = h.corner(p.node)
+        // Nothing behind it is reached.
+        if h.drawer_at(p.node) is .Some(_) { return (p.node, x - left, y - top) }
+        if x >= left && y >= top && x < left + n.width && y < top + n.height { return (p.node, x - left, y - top) }
+    }
+    (ui_host.ROOT, x, y)
+}
+
+/// A date as far away as this is no limit, as in `ui_macos`.
+const FAR: f64 = 1.0e15
+/// `Calendar.YEAR` and so on.
+const YEAR: i32 = 1
+const MONTH: i32 = 2
+const DAY: i32 = 5
+const HOUR: i32 = 11
+const MINUTE: i32 = 12
+
+/// A calendar at the time of a date: milliseconds since 1970, on the clock of the system.
+fn Node.calendar(n: Node) -> jni.Owned<android.java.util.Calendar> needs { Kit } {
+    let c = android.java.util.Calendar.instance()
+    c.get().set_time_in_millis(n.value.to_i64())
+    c
+}
+
+fn AndroidHost.show_date(mut h: AndroidHost, node: u32) needs { Kit } {
+    let n = h.nodes[node.to_u64()].clone()
+    if n.control == n.raw { return }
+    // `DateFormat.MEDIUM` and `SHORT`.
+    let form = match n.days {
+        .Date => android.java.text.DateFormat.date_instance_with_style(2)
+        .Time => android.java.text.DateFormat.time_instance_with_style(3)
+        .TimeWithSeconds => android.java.text.DateFormat.time_instance_with_style(2)
+        .DateAndTime => android.java.text.DateFormat.date_time_instance_with_date_style_time_style(2, 3)
+        .YearAndMonth => { let f = android.java.text.SimpleDateFormat.new_with_pattern("LLLL yyyy"); jni.keep<android.java.text.DateFormat>(f.into_ref()) }
+    }
+    let day = android.java.util.Date.new_with_date(n.value.to_i64())
+    jni.Handle.wrap<android.widget.TextView>(n.control).set_text(form.get().format(day.get()) ?? "")
+    day.release()
+    form.release()
+}
+
+/// The system's own dialog for a day, and after that the one for the time, if there is one.
+fn AndroidHost.ask_date(mut h: AndroidHost, node: u32) needs { Kit } {
+    let n = h.nodes[node.to_u64()].clone()
+    if n.days == .Time || n.days == .TimeWithSeconds { h.ask_time(node); return }
+    let c = n.calendar()
+    let said = android.app.DatePickerDialogOnDateSetListener.hearing(token(node, STARTED))
+    let made = android.app.DatePickerDialog.new_with_listener_year_month_day_of_month(h.context_for(node), .Some(said.get()), c.get().get(YEAR), c.get().get(MONTH), c.get().get(DAY))
+    said.release()
+    c.release()
+    let p = made.get().date_picker()
+    if n.low > -FAR { p.get().set_min_date(n.low.to_i64()) }
+    if n.high < FAR { p.get().set_max_date(n.high.to_i64()) }
+    p.release()
+    made.get().as_dialog().show()
+    made.release()
+}
+
+fn AndroidHost.ask_time(mut h: AndroidHost, node: u32) needs { Kit } {
+    let c = h.nodes[node.to_u64()].calendar()
+    let said = android.app.TimePickerDialogOnTimeSetListener.hearing(token(node, CLOSED))
+    let context = h.context_for(node)
+    let made = android.app.TimePickerDialog.new(context, said.get(), c.get().get(HOUR), c.get().get(MINUTE), android.text.format.DateFormat.is24_hour_format(context))
+    said.release()
+    c.release()
+    made.get().as_dialog().show()
+    made.release()
+}
+
+fn AndroidHost.hear_date(mut h: AndroidHost, node: u32, signal: jni.Signal) needs { Kit } {
+    let (_, year, month, day) = android.app.DatePickerDialogOnDateSetListener.on_date_set_from(signal)
+    let c = h.nodes[node.to_u64()].calendar()
+    c.get().set_with_year_month_date(year, month, day)
+    h.take_date(node, c.get().time_in_millis())
+    c.release()
+    if h.nodes[node.to_u64()].days == .DateAndTime { h.ask_time(node) }
+}
+
+fn AndroidHost.hear_time(mut h: AndroidHost, node: u32, signal: jni.Signal) needs { Kit } {
+    let (_, hour, minute) = android.app.TimePickerDialogOnTimeSetListener.on_time_set_from(signal)
+    let c = h.nodes[node.to_u64()].calendar()
+    c.get().set(HOUR, hour)
+    c.get().set(MINUTE, minute)
+    h.take_date(node, c.get().time_in_millis())
+    c.release()
+}
+
+fn AndroidHost.take_date(mut h: AndroidHost, node: u32, at: i64) needs { Kit } {
+    let n = h.nodes[node.to_u64()]
+    let to = at.to_f64()
+    if n.low < n.high { to = to.max(n.low).min(n.high) }
+    h.tell_number(node, to)
+    h.show_date(node)
+}
+
+/// A color is made of what it has of red, green and blue, and how much is seen through it. Android has nothing for that.
+fn AndroidHost.ask_color(mut h: AndroidHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    for p in std.mem.take(mut h.nodes[at].parts) { jni.release_ref(p) }
+    let n = h.nodes[at].clone()
+    let context = h.context_for(node)
+    let column = android.widget.LinearLayout.new(context)
+    column.get().set_orientation(android.widget.LinearLayout.VERTICAL)
+    let edge = h.px(20.0)
+    column.get().as_view().set_padding(edge, edge, edge, edge)
+    let color = n.color()
+    let parts: [(u32, u32); 4] = [(24u32, 0xE53935FFu32), (16u32, 0x43A047FFu32), (8u32, 0x1E88E5FFu32), (0u32, 0x808080FFu32)]
+    for (by, ink) in parts {
+        if by == 0u32 && !n.alpha { continue }
+        let bar = android.widget.SeekBar.new(context)
+        let b = bar.get().as_progress_bar()
+        b.set_max(255)
+        b.set_progress(((color >> by) & 255u32).to_i32())
+        let tint = android.content.res.ColorStateList.value_of(argb(ink))
+        b.set_progress_tint_list(.Some(tint.get()))
+        bar.get().as_abs_seek_bar().set_thumb_tint_list(.Some(tint.get()))
+        tint.release()
+        b.as_view().set_padding(edge, edge / 2, edge, edge / 2)
+        let said = android.widget.SeekBarOnSeekBarChangeListener.hearing(android.widget.SeekBarOnSeekBarChangeListenerHears { on_progress_changed: token(node, CHANGED) })
+        bar.get().set_on_seek_bar_change_listener(.Some(said.get()))
+        said.release()
+        column.get().as_view_group().add_view(b.as_view())
+        h.nodes[at].parts.push(bar.into_ref())
+    }
+    let ask = android.app.AlertDialogBuilder.new(context)
+    ask.get().set_view(column.get().as_view())
+    column.release()
+    let _ = jni.release_some(ask.get().show())
+    ask.release()
+}
+
+fn AndroidHost.hear_bars(mut h: AndroidHost, node: u32) needs { Kit } {
+    let n = h.nodes[node.to_u64()].clone()
+    if n.parts.len() < 3 { return }
+    let out: f64 = 0.0
+    for p in n.parts { out = out * 256.0 + jni.Handle.wrap<android.widget.ProgressBar>(p).progress().to_f64() }
+    h.tell_number(node, out)
+    h.repaint(node)
+}

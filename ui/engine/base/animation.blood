@@ -1,0 +1,168 @@
+/// `AnimArena`: numbers on their way, stepped frame by frame.
+/// Ported from `opraying/ui-core/UiHostCore/animation.mbt`. Curves and springs are those of `ui_motion`.
+namespace ui_core
+
+@derive(Copy)
+priv enum AnimRun {
+    Still,
+    /// A `ui_motion.Track`, `elapsed` seconds in. A spring counts as there within `rest`.
+    Going { from: f64, speed: f64, curve: ui_motion.Curve, elapsed: f64, rest: f64 },
+    /// Thrown: slows down by itself. `edge` takes over past `low` or `high`.
+    Gliding { from: f64, speed: f64, elapsed: f64, low: f64, high: f64, edge: ui_motion.Curve },
+    /// At the target already, for as long as the way there would have taken.
+    Held { left: f64 },
+}
+
+priv struct AnimSlot {
+    value: f64,
+    /// Units per second.
+    velocity: f64,
+    target: f64,
+    run: AnimRun,
+}
+
+/// Animated values by track number. MBT calls back when a value arrives; here `arrived` lists the tracks.
+pub struct AnimArena {
+    priv slots: std.Vec<AnimSlot>,
+    priv arrived: std.Vec<u64>,
+    /// The user wants less motion: values go straight to where they are sent, and are over at the same time.
+    pub reduce_motion: bool,
+}
+
+/// How long a throw glides, in ms, as a scroll view does.
+pub const GLIDE_MS: f64 = 325.0
+
+/// A distance too small to see beside the way travelled: a thousandth for a value between 0 and 1,
+/// up to a tenth of a point for one that crosses a window.
+priv fn rest_distance(way: f64, speed: f64) -> f64 {
+    (way.abs().max(speed.abs() * 0.1) * 0.0005).max(0.001).min(0.1)
+}
+
+/// How far a throw goes on before it stops, for a `speed` in units per second.
+pub fn throw_distance(speed: f64, glide_ms: f64) -> f64 {
+    speed * glide_ms / 1000.0
+}
+
+pub fn AnimArena.new() -> AnimArena {
+    AnimArena { slots: std.Vec.new(), arrived: std.Vec.new(), reduce_motion: false }
+}
+
+pub fn AnimArena.create(mut a: AnimArena, initial: f64) -> u64 {
+    let id = a.slots.len()
+    a.slots.push(still(initial))
+    id
+}
+
+pub fn AnimArena.value(a: AnimArena, id: u64) -> f64 { a.slots[id].value }
+
+/// How fast it moves, in units per second.
+pub fn AnimArena.velocity(a: AnimArena, id: u64) -> f64 { a.slots[id].velocity }
+
+/// Where the value is going, or where it is when it does not move.
+pub fn AnimArena.target(a: AnimArena, id: u64) -> f64 { a.slots[id].target }
+
+pub fn AnimArena.is_running(a: AnimArena, id: u64) -> bool { !(a.slots[id].run is .Still) }
+
+/// The tracks that arrived in the last `step`. One that was set, stopped or sent elsewhere is not among them.
+pub fn AnimArena.arrived(a: AnimArena) -> std.Vec<u64> { a.arrived.clone() }
+
+/// Jump to `value`.
+pub fn AnimArena.set(mut a: AnimArena, id: u64, value: f64) {
+    a.slots[id] = still(value)
+}
+
+/// Stay where it is.
+pub fn AnimArena.stop(mut a: AnimArena, id: u64) {
+    a.set(id, a.slots[id].value)
+}
+
+/// Go to `target`. A spring takes over the speed the value has.
+pub fn AnimArena.animate_to(mut a: AnimArena, id: u64, target: f64, curve: ui_motion.Curve) {
+    a.throw_to(id, target, a.slots[id].velocity, curve)
+}
+
+/// Go to `target`, starting with `speed`.
+pub fn AnimArena.throw_to(mut a: AnimArena, id: u64, target: f64, speed: f64, curve: ui_motion.Curve) {
+    a.slots[id] = sent(a.slots[id].value, speed, target, curve)
+}
+
+/// Let the value go with `speed` (units per second): it slows down by itself, like a scrolled page.
+/// Past `low` or `high` it comes back to the edge with `edge`, which takes over the speed it has there.
+pub fn AnimArena.decay(mut a: AnimArena, id: u64, speed: f64, range: (f64, f64), edge: ui_motion.Curve) {
+    let (low, high) = range
+    let from = a.slots[id].value
+    if from < low || from > high {
+        a.throw_to(id, clamp_to(from, low, high), speed, edge)
+        return
+    }
+    a.slots[id] = AnimSlot {
+        value: from
+        velocity: speed
+        target: clamp_to(from + throw_distance(speed, GLIDE_MS), low, high)
+        run: .Gliding { from, speed, elapsed: 0.0, low, high, edge }
+    }
+}
+
+priv fn clamp_to(v: f64, low: f64, high: f64) -> f64 { v.max(low).min(high) }
+
+priv fn still(value: f64) -> AnimSlot {
+    AnimSlot { value, velocity: 0.0, target: value, run: .Still }
+}
+
+priv fn sent(value: f64, speed: f64, target: f64, curve: ui_motion.Curve) -> AnimSlot {
+    if curve is .Instant { return still(target) }
+    let rest = rest_distance(target - value, speed)
+    AnimSlot { value, velocity: speed, target, run: .Going { from: value, speed, curve, elapsed: 0.0, rest } }
+}
+
+/// At the target from the next frame on.
+priv fn AnimSlot.hold(mut slot: AnimSlot) {
+    slot.run = .Held { left: match slot.run {
+        .Still | .Held { .. } => return
+        .Going { from, speed, curve, .. } => ui_motion.Track { from, to: slot.target, velocity: speed, curve }.duration()
+        .Gliding { .. } => GLIDE_MS / 1000.0
+    } }
+}
+
+/// The slot `dt` seconds on.
+priv fn AnimSlot.after(slot: AnimSlot, dt: f64) -> AnimSlot {
+    let target = slot.target
+    match slot.run {
+        .Still => still(slot.value)
+        .Held { left } => if left <= dt { still(target) } else { AnimSlot { value: target, velocity: 0.0, target, run: .Held { left: left - dt } } }
+        .Going { from, speed, curve, elapsed, rest } => {
+            let now = elapsed + dt
+            let track = ui_motion.Track { from, to: target, velocity: speed, curve }
+            let pose = track.at(now)
+            let resting = curve is .Spring { .. } && now >= curve.delay() && (pose.x - target).abs() < rest && pose.v.abs() < rest * 10.0
+            if resting || now >= track.duration() { return still(target) }
+            AnimSlot { value: pose.x, velocity: pose.v, target, run: .Going { from, speed, curve, elapsed: now, rest } }
+        }
+        .Gliding { from, speed, elapsed, low, high, edge } => {
+            let now = elapsed + dt
+            let left = (-now * 1000.0 / GLIDE_MS).exp()
+            let way = throw_distance(speed, GLIDE_MS)
+            let next = from + way * (1.0 - left)
+            if next < low || next > high {
+                let at = clamp_to(next, low, high)
+                return sent(at, speed * left, at, edge)
+            }
+            if (way * left).abs() < rest_distance(way, 0.0) { return still(from + way) }
+            AnimSlot { value: next, velocity: speed * left, target, run: .Gliding { from, speed, elapsed: now, low, high, edge } }
+        }
+    }
+}
+
+/// Advance every active track by `dt_ms`; returns number of tracks still running.
+pub fn AnimArena.step(mut a: AnimArena, dt_ms: f64) -> u64 {
+    let dt = dt_ms.max(0.0) / 1000.0
+    a.arrived.clear()
+    let active: u64 = 0
+    for i in 0..a.slots.len() {
+        if !a.is_running(i) { continue }
+        if a.reduce_motion { a.slots[i].hold() }
+        a.slots[i] = a.slots[i].after(dt)
+        if a.is_running(i) { active += 1 } else { a.arrived.push(i) }
+    }
+    active
+}

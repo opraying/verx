@@ -1,0 +1,309 @@
+/// Classes of one's own whose functions may fail or take time.
+namespace gio
+
+const ASKED: u64 = 1
+const TOLD: u64 = 2
+const LATER: u64 = 3
+
+@derive(bind.Pack) struct Source { left: Vec<u8> }
+
+fn finished(move c: gobject.Subclass) -> gobject.Made needs { gobject.Subclasses } fails { gobject.SubclassError } { c.finish()? }
+
+fn count_up(n: u64) -> Vec<u8> { [(i % 251).to_u8() for i in 0..n] }
+
+/// Gives what its state has left, some at a time. An empty one that never had anything is broken.
+fn next_of(this: InputStream, count: u64) -> Vec<u8> needs { Gio } fails { glib.GError } {
+    let source: Option<Source> = this.as_g_object().state()
+    let .Some(s) = source else { fail io_error(.NotFound, "nothing to read from") }
+    let n = if count < s.left.len() { count } else { s.left.len() }
+    this.as_g_object().set_state(Source { left: s.left[n..].to_vec() })
+    s.left[..n].to_vec()
+}
+
+/// What `read_bytes_async` got; nothing if it failed.
+fn read_bytes_of(one: InputStream, signal: glib.Signal) -> Vec<u8> needs { Gio } {
+    let r = result_of(signal)
+    let .Some(x) = move r else { return [] }
+    defer x.release()
+    try {
+        let bytes = one.read_bytes_finish(x.get())?
+        let v = bytes.get().data()
+        bytes.release()
+        v
+    } catch { glib.GError { .. } => [] }
+}
+
+fn reader(name: str) -> gobject.Made needs { Gio } fails { gobject.SubclassError } {
+    let c = gobject.Subclass.new(name, InputStream.gtype())
+    InputStream.on_read(mut c, { this, count, _ => try next_of(this, count) })
+    finished(move c)?
+}
+
+test "a stream of one's own is read, and what goes wrong is told" {
+    provide { Gio } {
+        let class = reader("TestReader")?
+        let one = class.make<InputStream>()
+        defer one.release()
+        let room: Vec<u8> = [0u8 for _ in 0..4]
+        let why: Option<glib.GError> = try { let _ = one.get().read(mut room, .None)?; .None } catch { glib.GError { domain, code, message } => .Some(glib.GError { domain, code, message }) }
+        assert why is .Some(e) && is_io_error(e, .NotFound) && e.message == "nothing to read from"
+        one.get().as_g_object().set_state(Source { left: count_up(6) })
+        assert one.get().read(mut room, .None)? == 4
+        assert room == [0, 1, 2, 3]
+        assert one.get().read(mut room, .None)? == 2
+        assert one.get().read(mut room, .None)? == 0
+    }
+}
+
+test "more bytes than were asked for are an error" {
+    provide { Gio } {
+        let c = gobject.Subclass.new("TestGenerous", InputStream.gtype())
+        InputStream.on_read(mut c, { _, count, _ => .Ok(count_up(count + 1)) })
+        let one = finished(move c)?.make<InputStream>()
+        defer one.release()
+        let room: Vec<u8> = [0u8 for _ in 0..4]
+        let code = try { let _ = one.get().read(mut room, .None)?; -1 } catch { glib.GError { code, .. } => code }
+        assert code == 0
+        assert room == [0, 0, 0, 0]
+    }
+}
+
+test "GIO reads on a thread of its own from a stream that only has read" {
+    provide { Gio } {
+        let one = reader("TestThreaded")?.make<InputStream>()
+        defer one.release()
+        one.get().as_g_object().set_state(Source { left: count_up(5000) })
+        let all: Vec<u8> = []
+        one.get().read_bytes_async(100, 0, .None, TOLD)
+        glib.Loop.run_for(20000) { signal =>
+            if signal.token == TOLD {
+                let got = read_bytes_of(one.get(), signal)
+                if got.is_empty() { glib.Loop.quit() } else { one.get().read_bytes_async(100, 0, .None, TOLD) }
+                for b in got { all.push(b) }
+            }
+        }
+        assert all == count_up(5000)
+    }
+}
+
+fn asker(name: str) -> gobject.Made needs { Gio } fails { gobject.SubclassError } {
+    let c = gobject.Subclass.new(name, InputStream.gtype())
+    InputStream.on_read_async(mut c, { _, _, _, _, move answer => answer.hand(ASKED) })
+    finished(move c)?
+}
+
+/// What a read of `one` ended with, as text.
+fn read_told(one: InputStream, signal: glib.Signal) -> str needs { Gio } {
+    let r = result_of(signal)
+    let .Some(x) = move r else { return "no result" }
+    defer x.release()
+    try {
+        let bytes = one.read_bytes_finish(x.get())?
+        let v = bytes.get().data()
+        bytes.release()
+        "$v"
+    } catch { glib.GError { message, .. } => message }
+}
+
+test "the closure of the loop answers a read when it has something, once" {
+    provide { Gio } {
+        let one = asker("TestAsker")?.make<InputStream>()
+        defer one.release()
+        let kept: Vec<glib.Ref> = []
+        let wrong: u64 = 0
+        let told = ""
+        one.get().read_bytes_async(10, 0, .None, TOLD)
+        glib.Loop.run_for(5000) { signal =>
+            match signal.token {
+                ASKED => {
+                    // Nobody waits for a number here.
+                    let number = answer_of<i64>(signal)
+                    if move number is .Some(n) { wrong += 1; n.give(1) }
+                    assert signal.is_from(one.get())
+                    let asked = answer_of<Vec<u8>>(signal)
+                    if move asked is .Some(a) { assert !a.is_cancelled(); kept.push(a.into_ref()) } else { wrong += 1 }
+                    let again = answer_of<Vec<u8>>(signal)
+                    if move again is .Some(a) { wrong += 1; a.give([]) }
+                    let _ = glib.Loop.after(20, LATER)
+                }
+                LATER => { for r in kept { Answer.from_ref<Vec<u8>>(r).give([7, 8, 9]) } }
+                TOLD => { told = read_told(one.get(), signal); glib.Loop.quit() }
+                _ => {}
+            }
+        }
+        assert wrong == 0
+        assert told == "[7, 8, 9]"
+    }
+}
+
+test "whoever cancels a call is told so, and an error is told as it is" {
+    provide { Gio } {
+        let one = asker("TestRefuser")?.make<InputStream>()
+        defer one.release()
+        let stop = Cancellable.new()
+        defer stop.release()
+        let told: Vec<str> = []
+        let was_cancelled: Vec<bool> = []
+        one.get().read_bytes_async(10, 0, .None, TOLD)
+        glib.Loop.run_for(5000) { signal =>
+            match signal.token {
+                ASKED => {
+                    let asked = answer_of<Vec<u8>>(signal)
+                    if !told.is_empty() { stop.get().cancel() }
+                    if move asked is .Some(a) {
+                        was_cancelled.push(a.is_cancelled())
+                        if told.is_empty() { a.give_error(io_error(.HostNotFound, "not there")) } else { a.give([1]) }
+                    }
+                }
+                TOLD => {
+                    told.push(read_told(one.get(), signal))
+                    if told.len() == 1 { one.get().read_bytes_async(10, 0, .Some(stop.get()), TOLD) } else { glib.Loop.quit() }
+                }
+                _ => {}
+            }
+        }
+        assert was_cancelled == [false, true]
+        assert told.len() == 2 && told[0] == "not there"
+        assert told[1] == "Operation was cancelled"
+    }
+}
+
+test "an object that may fail to be made, now or later" {
+    provide { Gio } {
+        let c = gobject.Subclass.new("TestInitable", gobject.Object.gtype())
+        c.add_property(c"good", .Bool(false))
+        Initable.on_init(mut c, { this, _ => if gobject.get_i64(this, c"good") != 0 { .Ok(()) } else { .Err(io_error(.InvalidData, "not good")) } })
+        AsyncInitable.on_init_async(mut c, { _, _, _, move answer => answer.give(()) })
+        let class = finished(move c)?
+        let one = class.make<Initable>()
+        defer one.release()
+        let first = try { one.get().init(.None)?; "" } catch { glib.GError { message, .. } => message }
+        gobject.set_i64(one.get(), c"good", 1)
+        one.get().init(.None)?
+        let two = class.make<AsyncInitable>()
+        defer two.release()
+        let is_made = false
+        two.get().init_async(0, .None, TOLD)
+        glib.Loop.run_for(5000) { signal =>
+            if signal.token == TOLD {
+                let r = result_of(signal)
+                if r is .Some(x) { is_made = try { two.get().init_finish(x.get())?; true } catch { glib.GError { .. } => false } }
+                let _ = glib.release_some(move r)
+                glib.Loop.quit()
+            }
+        }
+        assert first == "not good"
+        assert is_made
+    }
+}
+
+test "a converter of one's own" {
+    provide { Gio } {
+        let c = gobject.Subclass.new("TestCapitals", gobject.Object.gtype())
+        Converter.on_reset(mut c, { _ => () })
+        Converter.on_convert(mut c, { _, bytes, room, flags =>
+            let n = if bytes.len() < room { bytes.len() } else { room }
+            let all: Vec<u8> = [if b >= 97 && b <= 122 { b - 32 } else { b } for b in bytes[..n]]
+            .Ok((if n == bytes.len() && flags.contains(.InputAtEnd) { .Finished } else { .Converted }, n, all))
+        })
+        let capitals = finished(move c)?.make<Converter>()
+        defer capitals.release()
+        let text = glib.Bytes.new(std.bytes.of_str("a stream, in capitals").view_of())
+        defer text.release()
+        let from = MemoryInputStream.from_bytes(text.get())
+        defer from.release()
+        let through = ConverterInputStream.new(from.get(), capitals.get())
+        defer through.release()
+        let room: Vec<u8> = [0u8 for _ in 0..40]
+        let n = through.get().as_g_input_stream().read_all(mut room, .None)?
+        assert std.text.from_utf8(room[..n].to_vec())? == "A STREAM, IN CAPITALS"
+    }
+}
+
+test "lists and texts as answers" {
+    provide { Gio } {
+        let c = gobject.Subclass.new("TestResolver", gobject.Object.gtype())
+        ProxyResolver.on_is_supported(mut c, { _ => true })
+        ProxyResolver.on_lookup(mut c, { _, uri, _ => .Ok(["direct://", uri.clone()]) })
+        ProxyResolver.on_lookup_async(mut c, { _, uri, _, move answer => answer.give(["later://", uri.clone()]) })
+        let one = finished(move c)?.make<ProxyResolver>()
+        defer one.release()
+        assert one.get().lookup("http://here/", .None)? == ["direct://", "http://here/"]
+        let d = gobject.Subclass.new("TestNames", Resolver.gtype())
+        Resolver.on_lookup_by_name_async(mut d, { _, _, _, move answer => answer.give([InetAddress.loopback(.Ipv4), InetAddress.loopback(.Ipv6)]) })
+        let names = finished(move d)?.make<Resolver>()
+        defer names.release()
+        let found: Vec<str> = []
+        one.get().lookup_async("http://there/", .None, TOLD)
+        glib.Loop.run_for(5000) { signal =>
+            let r = result_of(signal)
+            if r is .Some(x) {
+                if signal.token == TOLD {
+                    found = try { one.get().lookup_finish(x.get())? } catch { glib.GError { message, .. } => [message] }
+                    names.get().lookup_by_name_async("there", .None, LATER)
+                } else {
+                    let all = try { names.get().lookup_by_name_finish(x.get())? } catch { glib.GError { .. } => [] }
+                    for a in all { found.push(a.get().to_string()) }
+                    glib.release_all(move all)
+                    glib.Loop.quit()
+                }
+            }
+            let _ = glib.release_some(move r)
+        }
+        assert found == ["later://", "http://there/", "127.0.0.1", "::1"]
+    }
+}
+
+test "an action of one's own keeps the types it lends" {
+    provide { Gio } {
+        let c = gobject.Subclass.new("TestAction", gobject.Object.gtype())
+        Action.on_get_name(mut c, { _ => "say" })
+        Action.on_get_enabled(mut c, { _ => true })
+        Action.on_get_parameter_type(mut c, { _ => .Some(glib.VariantType.new("s")) })
+        Action.on_get_state_type(mut c, { _ => .None })
+        Action.on_get_state(mut c, { _ => .None })
+        Action.on_get_state_hint(mut c, { _ => .None })
+        Action.on_change_state(mut c, { _, _ => () })
+        Action.on_activate(mut c, { this, what => if what is .Some(w) { this.as_g_object().set_state(w.dup_string().0) } })
+        let one = finished(move c)?.make<Action>()
+        defer one.release()
+        let group = SimpleActionGroup.new()
+        defer group.release()
+        group.get().as_g_action_map().add_action(one.get())
+        let actions = group.get().as_g_action_group()
+        for _ in 0..3 {
+            let t = actions.action_parameter_type("say")
+            assert t is .Some(x) && x.get().dup_string() == "s"
+            let _ = glib.release_some(move t)
+        }
+        let word = glib.Variant.string("hello")
+        actions.activate_action("say", .Some(word.get()))
+        word.release()
+        let said: Option<str> = one.get().as_g_object().state()
+        assert said is .Some(s) && s == "hello"
+    }
+}
+
+test "what is written to a stream of one's own" {
+    provide { Gio } {
+        let c = gobject.Subclass.new("TestWriter", OutputStream.gtype())
+        // It takes three bytes at a time, and none after ten.
+        OutputStream.on_write(mut c, { this, bytes, _ =>
+            let had: Option<Vec<u8>> = this.as_g_object().state()
+            let all = had ?? []
+            let n = if bytes.len() < 3 { bytes.len() } else { 3 }
+            if all.len() + n > 10 { .Err(io_error(.NoSpace, "full")) } else {
+                for b in bytes[..n] { all.push(b) }
+                this.as_g_object().set_state(all)
+                .Ok(n.to_i64())
+            }
+        })
+        let one = finished(move c)?.make<OutputStream>()
+        defer one.release()
+        let _ = one.get().write_all(count_up(8), .None)?
+        let kept: Option<Vec<u8>> = one.get().as_g_object().state()
+        assert kept is .Some(k) && k == count_up(8)
+        let why = try { let _ = one.get().write_all(count_up(8), .None)?; "" } catch { glib.GError { message, .. } => message }
+        assert why == "full"
+    }
+}

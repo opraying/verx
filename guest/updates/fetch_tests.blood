@@ -1,0 +1,108 @@
+/// From the maker to the device and back, over a server of our own on this machine.
+namespace guest_updates
+
+const TEXT: str = "https://updates.test/notes.release"
+
+/// What the server does with one question.
+enum Play { Give(Vec<u8>), Half(Vec<u8>), Status(str), Wait(i64) }
+
+/// One after the other; answers with the paths that were asked for.
+fn served(l: std.os.Fd, plays: Vec<Play>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let heard: Vec<str> = []
+    for play in plays {
+        let c = std.sys.Net.accept(l)?
+        defer { std.sys.Net.close(move c) ?? () }
+        let got = std.bytes.Bytes.new()
+        while !(got.to_str() ?? "").contains("\r\n\r\n") { if std.sys.Net.recv_upto(c, mut got, 65536)? == 0 { break } }
+        let words = (got.to_str() ?? "").split(" ")
+        heard.push(if words.len() > 1 { words[1].clone() } else { "" })
+        // Who does not listen any more has gone.
+        match play {
+            .Give(b) => { std.sys.Net.send(c, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${b.len()}\r\n\r\n") ?? (); std.sys.Net.send(c, b.view_of()) ?? () }
+            .Half(b) => { std.sys.Net.send(c, "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: ${b.len()}\r\n\r\n") ?? (); std.sys.Net.send(c, b.view_range(0, b.len() / 2)) ?? () }
+            .Status(s) => std.sys.Net.send(c, "HTTP/1.1 $s\r\nConnection: close\r\nContent-Length: 0\r\n\r\n") ?? ()
+            .Wait(ms) => std.sys.Clock.sleep(std.time.millis(ms))
+        }
+    }
+    heard
+}
+
+/// The addresses in a release begin with https://; here they lead to the server of the test.
+layer Here(at: str): http.Client needs { http.Client } {
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } {
+        http.Client.open(http.ClientRequest { method: req.method, url: req.url.replace("https://updates.test", at), headers: req.headers.clone(), timeout: req.timeout, max_response_bytes: req.max_response_bytes })?
+    }
+    ..
+}
+
+/// Runs `f` with the address of a server that plays these, and gives what that was asked.
+@inline
+fn with_server(plays: Vec<Play>, f: |str| -> () fails E) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, E } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer { std.sys.Net.close(move l) ?? () }
+    let at = "http://127.0.0.1:${std.sys.Net.local_port(l)?}"
+    scope {
+        let server = fork { served(l, plays)? }
+        {
+            errdefer std.tasks.Task.cancel(move server)
+            f(at)?
+        }
+        let heard = server.join()
+        heard?
+    }
+}
+
+fn asks(at: str, p: Place, from: Source) -> Result<Fetched, guest_release.Refused> needs { guest_vm.Kernel, http.Client, std.sys.Clock, std.sys.Fs } { provide { Here(at) } { try fetch(p, from, [], guest_host.Limits {}) } }
+
+fn text(number: u64, file: [u8]) -> Vec<u8> {
+    std.bytes.of_str(guest_release.publish(FIRST, [updates.first_key(FIRST)], "notes", guest_release.Release { url: "https://updates.test/notes-$number.wasm", ..about(number, file) }))
+}
+const OPEN: http.ClientReactorConfig = http.ClientReactorConfig { allow_http: true, allow_private_ips: true }
+fn always() -> Source { Source { url: TEXT, every_ms: 0 } }
+
+test "a version comes over the network, runs, and goes again when the next one crashes" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, guest_vm.Kernel } { provide { http.Client.Reactor(OPEN), std.sys.MemFs } {
+        let p = place()
+        let (two, three) = (guest(2), guest(3, true))
+        let heard = with_server([.Give(text(2, two)), .Give(two), .Give(text(3, three)), .Give(three.clone()), .Give(text(3, three))]) { at =>
+            assert asks(at, p, Source { url: TEXT }) == .Ok(.Installed(2))
+            assert lives(p) == (2, true, true)
+            // Also after another start: the server hears nothing of it.
+            assert asks(at, place(), Source { url: TEXT }) == .Ok(.TooSoon)
+            assert asks(at, p, always()) == .Ok(.Installed(3))
+            assert begins(p) == (3, true, false) && begins(p) == (3, true, false) && lives(p) == (2, false, true)
+            // Only the text is asked for, as this one was here.
+            assert asks(at, p, always()) == .Ok(.Nothing)
+        }?
+        assert heard == ["/notes.release", "/notes-2.wasm", "/notes.release", "/notes-3.wasm", "/notes.release"]
+    } }
+}
+
+test "what does not come whole, in time, or in measure leaves everything as it was" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, guest_vm.Kernel } { provide { http.Client.Reactor(OPEN), std.sys.MemFs } {
+        let p = place()
+        let two = guest(2)
+        let longer = two.clone()
+        longer.push(0)
+        let t = text(2, two)
+        let heard = with_server([.Status("404 Not Found"), .Give(t.clone()), .Half(two), .Give(t.clone()), .Give(longer), .Give(t.clone()), .Give(guest(3)), .Give(Vec.filled(300_000, 32u8)), .Give(t.clone()), .Give(t), .Wait(900)]) { at =>
+            // Nothing there; half of it; a byte too many; another file.
+            for _ in 0..3 { assert asks(at, p, always()) is .Err(.Net(_)) }
+            assert asks(at, p, always()) == .Err(.Damaged)
+            // A text without end, and a guest that is larger than the app wants.
+            assert asks(at, p, always()) is .Err(.Net(_))
+            assert asks(at, p, Source { url: TEXT, every_ms: 0, most_bytes: 10 }) is .Err(.Net(_))
+            let began = std.sys.Clock.now()
+            assert asks(at, p, Source { url: TEXT, every_ms: 0, most_ms: 300 }) is .Err(.Net(_))
+            assert std.sys.Clock.now() - began < 800_000_000
+            // One that failed counts too.
+            assert asks(at, p, Source { url: TEXT }) == .Ok(.TooSoon)
+        }?
+        assert heard.len() == 11
+        let left = [e.name.clone() for e in std.sys.Fs.list("/data/guests")? if e.name != ".state.lock"]
+        assert left == ["asked"] && begins(p) == (1, false, true)
+        // A clock that was wrong once does not keep it from asking.
+        std.sys.Fs.write("/data/guests/asked", std.bytes.of_str("99999999999999"))?
+        assert p.may_ask(3_600_000)? && !p.may_ask(3_600_000)?
+    } }
+}

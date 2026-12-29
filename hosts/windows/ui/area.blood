@@ -1,0 +1,275 @@
+/// A text of many lines: a `RichEditBox` of WinUI, for only that has lines as high as asked for and stretches that look different. What
+/// is pasted is still plain, and there is nothing in its menu to make it otherwise.
+namespace ui_winui
+
+/// Beyond the end of any text.
+const FAR: i32 = 0x3FFF_FFFF
+/// `CF_UNICODETEXT`.
+const PLAIN: i32 = 13
+/// The object model of the text counts in points.
+const POINTS: f64 = 0.75
+
+/// How a text looked when it was in the area. Undo and Again bring its looks back with it, and to write them once more would be something
+/// new, after which there is no Again.
+@derive(Eq)
+struct Dressed { text: str, all: fabric.NodeVisuals, tones: Tones }
+
+/// So many of them are known.
+const WORN: u64 = 60
+
+/// What stretches of a text area look like, as the app said last.
+@derive(Eq)
+struct Tones { looks: Vec<ui_host.Run>, stretches: Vec<ui_host.Stretch> }
+
+fn new_area(node: u32) -> win32.Ref needs { Kit, std.Unsafe } fails { win32.Error } {
+    let made = winui.RichEditBox.new()?
+    let r = made.into_ref()
+    let t = as_a<winui.RichEditBox>(r)
+    let wrong = try {
+        t.set_accepts_return(true)?
+        t.set_text_wrapping(.Wrap)?
+        t.set_clipboard_copy_format(.PlainText)?
+        t.set_disabled_formatting_accelerators(std.Flags.of(.All))?
+        let _ = t.when_paste({ sender, e => paste_plain(sender, e) })?
+        let _ = as_a<winui.FrameworkElement>(r).on_loaded(about(SHOWN, node))?
+        let _ = t.on_selection_changed(about(SELECTED, node))?
+        // It does not say that a press was meant for it, and the root would take the focus away.
+        let pressed = winui.UiElement.pointer_pressed_event()?
+        defer pressed.release()
+        as_a<winui.UiElement>(r).on_every(pressed.get(), about(HELD, node))?
+        let _ = t.on_text_changed(about(TYPED, node))?
+        let _ = t.on_text_composition_started(about(COMPOSING, node))?
+        let _ = t.on_text_composition_ended(about(COMPOSED, node))?
+    }
+    if wrong is .Err(w) { let_go(r); fail w }
+    r
+}
+
+fn paste_plain(sender: winrt.IInspectable, e: winui.TextControlPasteEventArgs) needs { Kit } {
+    let _ = try {
+        let doc = as_a<winui.RichEditBox>(sender.handle()).text_document()?
+        defer doc.release()
+        let at = doc.get().selection()?
+        defer at.release()
+        e.set_handled(true)?
+        as_a<winui.ITextRange>(at.get().handle()).paste(PLAIN)?
+    }
+}
+
+fn Host.document(h: Host, node: u32) -> win32.Owned<winui.RichEditTextDocument> needs { Kit } fails { win32.Error } {
+    as_a<winui.RichEditBox>(h.items[node.to_u64()].control).text_document()?
+}
+
+/// There is always a last end of a line, which is not of the text. Shift and Enter write an end of their own.
+fn Host.area_text(h: Host, node: u32) -> str needs { Kit } fails { win32.Error } {
+    let doc = h.document(node)?
+    defer doc.release()
+    let all = doc.get().text(std.Flags.empty())?
+    let end = if all.ends_with("\r") { all.len() - 1 } else { all.len() }
+    let text = all[..end].clone()
+    if text.contains("\u{B}") { std.text.replace(text, "\u{B}", "\r") } else { text }
+}
+
+/// Only what is different is written, so the caret stays with its letters, and Undo takes it back like what was typed.
+fn Host.set_area_text(mut h: Host, node: u32, next: str) needs { Kit } fails { win32.Error } {
+    let was = h.words_in(node)?
+    let doc = h.document(node)?
+    defer doc.release()
+    h.outdate_tones(node)
+    if was.is_empty() {
+        doc.get().set_text(std.Flags.empty(), next)?
+        doc.get().clear_undo_redo_history()?
+        return
+    }
+    let (old, new) = (win32.wide(was), win32.wide(next))
+    let shorter = std.num.min(old.len(), new.len()) - 1
+    let (before, after) = (0u64, 0u64)
+    while before < shorter && old[before] == new[before] { before += 1 }
+    while after < shorter - before && old[old.len() - 2 - after] == new[new.len() - 2 - after] { after += 1 }
+    // Not through the middle of a letter that takes two units.
+    if before > 0 && old[before - 1] >= 0xD800u16 && old[before - 1] < 0xDC00u16 { before -= 1 }
+    if after > 0 && old[old.len() - 1 - after] >= 0xDC00u16 && old[old.len() - 1 - after] < 0xE000u16 { after -= 1 }
+    let r = doc.get().range(before.to_i32(), (old.len() - 1 - after).to_i32())?
+    defer r.release()
+    r.get().set_text(win32.text_in(new[before..new.len() - 1 - after]))?
+}
+
+fn selected_in(doc: winui.RichEditTextDocument) -> (i32, i32) needs { Kit } fails { win32.Error } {
+    let s = doc.selection()?
+    defer s.release()
+    let r = as_a<winui.ITextRange>(s.get().handle())
+    (std.num.max(r.start_position()?, 0), std.num.max(r.end_position()?, 0))
+}
+
+fn select_in(doc: winui.RichEditTextDocument, from: i32, to: i32) needs { Kit } fails { win32.Error } {
+    let s = doc.selection()?
+    defer s.release()
+    as_a<winui.ITextRange>(s.get().handle()).set_range(from, to)?
+}
+
+/// Once all is said.
+fn Host.outdate_tones(mut h: Host, node: u32) { if !h.toning.contains(node) { h.toning.push(node) } }
+
+fn Host.draw_tones(mut h: Host) needs { Kit, std.Unsafe } {
+    for node in std.mem.take(mut h.toning) {
+        // The method shows by itself what is being composed.
+        if !h.has(node) || h.items[node.to_u64()].role != .Area { continue }
+        if h.items[node.to_u64()].composing { h.toning.push(node); continue }
+        try { h.tone(node)? } catch { win32.Error { code } => h.report("a text area: ${win32.Error { code }.message()} ${winrt.why()}") }
+    }
+}
+
+fn Host.tone(mut h: Host, node: u32) needs { Kit, std.Unsafe } fails { win32.Error } {
+    // They know the families of the system.
+    if h.tools is .None { h.tools = .Some(open_tools(h.items[0].raw)?) }
+    let v = h.looks[node.to_u64()].clone()
+    let text = h.texts[node.to_u64()].clone()
+    let tones = match std.Map.lookup(h.tones, node) { .Some(t) => Tones { looks: t.looks.clone(), stretches: t.stretches.clone() }, .None => Tones { looks: [], stretches: [] } }
+    let had = h.worn.remove(node) ?? []
+    let now = Dressed { text: text.clone(), all: v.clone(), tones }
+    let same = h.restored == .Some(text.clone()) && had.any({ d => d == now })
+    if !same {
+        had.retain({ d => d.text != text })
+        if had.len() >= WORN { let _ = try had.remove(0) }
+        had.push(now)
+    }
+    let _ = h.worn.insert(node, had)
+    if same { return }
+    let doc = h.document(node)?
+    defer doc.release()
+    let all = doc.get().range(0, FAR)?
+    defer all.release()
+    let _ = doc.get().batch_display_updates()?
+    let done = try {
+        doc.get().begin_undo_group()?
+        let lines = all.get().paragraph_format()?
+        defer lines.release()
+        match v.line_height { .Some(l) if l > 0.0 => lines.get().set_line_spacing(.Exactly, (l * POINTS).to_f32())?, _ => lines.get().set_line_spacing(.Single, 0.0f32)? }
+        if std.Map.lookup(h.tones, node) is .Some(t) {
+            h.tone_as(all.get(), v, .None)?
+            let units = ui_host.units_before(h.texts[node.to_u64()])
+            let last = units.len() - 1
+            for s in t.stretches {
+                let r = doc.get().range(units[std.num.min(s.from, last)].to_i32(), units[std.num.min(s.from + s.length, last)].to_i32())?
+                defer r.release()
+                h.tone_as(r.get(), t.looks[s.tone].visuals, .Some(v.clone()))?
+            }
+            for (from, to, line) in h.tall_parts(node) {
+                let r = doc.get().range(units[from].to_i32(), units[to].to_i32())?
+                defer r.release()
+                let own = r.get().paragraph_format()?
+                defer own.release()
+                own.get().set_line_spacing(.Exactly, (line * POINTS).to_f32())?
+            }
+            if t.stretches.is_empty() { let _ = h.tones.remove(node) }
+        }
+        doc.get().end_undo_group()?
+    }
+    let _ = doc.get().apply_display_updates()?
+    if done is .Err(e) { fail e }
+}
+
+/// Where the paragraphs of an area begin and end that have larger letters than the rest, and how high their lines are. Windows would take what the
+/// font wants, and for what is typed it picks one itself.
+fn Host.tall_parts(h: Host, node: u32) -> Vec<(u64, u64, f64)> {
+    let out: Vec<(u64, u64, f64)> = []
+    let v = h.looks[node.to_u64()]
+    let (usual, line) = (v.font_size ?? fabric.DEFAULT_FONT_SIZE, v.line_height ?? 0.0)
+    let .Some(t) = std.Map.lookup(h.tones, node) else { return out }
+    if line <= 0.0 || !t.looks.any({ l => (l.visuals.font_size ?? usual) > usual }) { return out }
+    let from = 0u64
+    for part in std.text.split(h.texts[node.to_u64()], "\n") {
+        let (to, most) = (from + part.len(), line)
+        for s in t.stretches {
+            let own = t.looks[s.tone].visuals
+            let size = own.font_size ?? usual
+            if size > usual && s.from < to && s.from + s.length > from { most = most.max(if own.line_height is .Some(l) && l != line { l } else { line * size / usual }) }
+        }
+        if most > line { out.push((from, to, most)) }
+        from = to + 1
+    }
+    out
+}
+
+/// How high the text of an area is where it is so wide. A `RichEditBox` only knows for the width it has, so the ruler breaks the lines as it does.
+fn Host.words_high(mut h: Host, node: u32, width: f64) -> f64 needs { Kit } fails { win32.Error } {
+    let v = h.looks[node.to_u64()].clone()
+    v.look.cuts_long_words = true
+    v.max_lines = .None
+    v.ellipsis = false
+    let end = h.texts[node.to_u64()].len()
+    let (all, done) = (0.0f64, 0u64)
+    for (from, to, line) in h.tall_parts(node) {
+        if from > done { all += h.part_high(node, v, done, from - 1, width)? }
+        all += std.f64.round(h.part_high(node, v, from, to, width)? / (v.line_height ?? line)) * line
+        done = to + 1
+    }
+    if done <= end { all + h.part_high(node, v, done, end, width)? } else { all }
+}
+
+fn Host.part_high(mut h: Host, node: u32, v: fabric.NodeVisuals, from: u64, to: u64, width: f64) -> f64 needs { Kit } fails { win32.Error } {
+    let text = h.texts[node.to_u64()].clone()
+    // The caret has a line of its own there.
+    let end = if from == to || text[from..to].ends_with("\n") { "\u{200B}" } else { "" }
+    let runs: Vec<ui_host.Run> = []
+    if std.Map.lookup(h.tones, node) is .Some(t) {
+        let done = from
+        for s in t.stretches {
+            let (a, b) = (std.num.max(s.from, done), std.num.min(s.from + s.length, to))
+            if b <= a { continue }
+            if a > done { runs.push(ui_host.Run { text: text[done..a].clone(), class: "", visuals: v.clone() }) }
+            runs.push(ui_host.Run { text: text[a..b].clone(), class: "", visuals: t.looks[s.tone].visuals.clone() })
+            done = b
+        }
+        if done > from { runs.push(ui_host.Run { text: "${text[done..to]}$end", class: "", visuals: v.clone() }) }
+    }
+    h.lay_out(if runs.is_empty() { "${text[from..to]}$end" } else { "" }, v, .Text)?
+    if !runs.is_empty() { h.set_parts(as_a<winui.TextBlock>(h.ruler), if runs.len() > MANY { without_ink(runs) } else { runs }, v, false)? }
+    h.taken(width)?.height
+}
+
+/// `v`, or what of it is different from `plain`.
+fn Host.tone_as(mut h: Host, r: winui.ITextRange, v: fabric.NodeVisuals, plain: Option<fabric.NodeVisuals>) needs { Kit } fails { win32.Error } {
+    let f = r.character_format()?
+    defer f.release()
+    let other = plain ?? fabric.NodeVisuals.default()
+    let all = plain is .None
+    if all || v.text_color != other.text_color { f.get().set_foreground_color(color_of(v.text_color))? }
+    if all || is_seen(v.background) { f.get().set_background_color(if all { winui.TextConstants.auto_color()? } else { color_of(v.background) })? }
+    if all || v.font_size != other.font_size { f.get().set_size(((v.font_size ?? fabric.DEFAULT_FONT_SIZE) * POINTS).to_f32())? }
+    if all || v.font_weight != other.font_weight { f.get().set_weight(std.num.clamp(v.font_weight ?? 400, 1, 999))? }
+    if all || v.look.italic != other.look.italic { f.get().set_italic(if v.look.italic { .On } else { .Off })? }
+    if all || v.look.decoration != other.look.decoration {
+        let lines = lines_of(v)
+        f.get().set_underline(if lines.contains(.Underline) { .Single } else { .None })?
+        f.get().set_strikethrough(if lines.contains(.Strikethrough) { .On } else { .Off })?
+    }
+    if all || v.look.font != other.look.font { f.get().set_name(h.letter_family(v.look.font)?)? }
+}
+
+/// Undo knows of the stretches as well, but the user means the text.
+fn Host.undo_in_area(mut h: Host, forward: bool) -> bool needs { Kit } {
+    let .Some(node) = h.focused else { return false }
+    let i = h.items[node.to_u64()]
+    if i.role != .Area || i.composing { return false }
+    let _ = try {
+        let doc = h.document(node)?
+        defer doc.release()
+        let was = h.area_text(node)?
+        while (if forward { doc.get().can_redo()? } else { doc.get().can_undo()? }) {
+            if forward { doc.get().redo()? } else { doc.get().undo()? }
+            if h.area_text(node)? != was { break }
+        }
+        // The looks it had come after it.
+        let now = h.area_text(node)?
+        while forward && doc.get().can_redo()? {
+            doc.get().redo()?
+            if h.area_text(node)? != now { doc.get().undo()?; break }
+        }
+        h.restored = .Some(h.words_in(node)?)
+        // Its own word comes later, and until then the stretches would be those of the other text.
+        h.hear_text(node)?
+    }
+    h.outdate_tones(node)
+    true
+}

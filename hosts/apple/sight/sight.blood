@@ -1,0 +1,186 @@
+/// The words, codes and faces in a picture. All of it is worked out on this computer.
+///
+/// ```blood
+/// let l = sight.look(file, sight.Wanted {})
+/// // when `SEEN` rings
+/// match l.answer() { .Waiting => {}, .Seen(s) => s.text(), .Not(why) => why }
+/// l.end()
+/// ```
+namespace sight
+
+pub bundle Eyes = { vision.Vision, bell.Ringing }
+
+/// A place in the picture: from 0 to 1, from the corner at the top left.
+@derive(Copy, Eq, Show)
+pub struct Place { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+/// A line of words.
+@derive(Eq, Show)
+pub struct Line { pub text: str, pub sure: f64, pub at: Place }
+
+@derive(Eq, Show)
+pub struct Code {
+    /// "QR", "EAN-13", "Code 128".
+    pub kind: str
+    pub says: str
+    pub at: Place
+}
+
+/// In degrees: `roll` is a head laid on the shoulder, `turn` one that looks to the side.
+@derive(Copy, Eq, Show)
+pub struct Face { pub at: Place, pub roll: f64 = 0.0, pub turn: f64 = 0.0 }
+
+@derive(Eq, Show)
+pub struct Seen { pub lines: Vec<Line> = [], pub codes: Vec<Code> = [], pub faces: Vec<Face> = [] }
+
+/// What is read, one line under the other. Lines it is less sure of than `least` are left out.
+pub fn Seen.text(s: Seen, least: f64 = 0.0) -> str { std.text.join([l.text.clone() for l in s.lines if l.sure >= least], "\n") }
+
+/// What to look for.
+pub struct Wanted {
+    pub words: bool = true
+    pub codes: bool = true
+    pub faces: bool = true
+    /// Reads only clear print in Latin letters, but at once. Otherwise the first time on a computer can take minutes, as the
+    /// system gets ready.
+    pub quick: bool = false
+    /// "de-DE", "zh-Hans", the most likely first. Empty if it is to find out by itself.
+    pub languages: Vec<str> = []
+}
+
+/// Rings when there is an answer.
+pub const SEEN: str = "sight.seen"
+
+@derive(Eq, Show)
+pub enum Answer { Waiting, Seen(Seen), Not(str) }
+
+/// It looks, on another thread.
+pub linear struct Look {
+    priv words: objc.Owned<vision.VnRecognizeTextRequest>
+    priv codes: objc.Owned<vision.VnDetectBarcodesRequest>
+    priv faces: objc.Owned<vision.VnDetectFaceRectanglesRequest>
+    priv queue: objc.Owned<foundation.NsOperationQueue>
+    priv reply: objc.Reply
+    priv wanted: (bool, bool, bool)
+}
+
+/// `file` is what is in the file of a picture, of any kind the system can read.
+pub fn look(file: [u8], w: Wanted) -> Look needs { Eyes } {
+    let words = vision.VnRecognizeTextRequest.new()
+    words.get().set_recognition_level(if w.quick { .Fast } else { .Accurate })
+    if w.languages.is_empty() { words.get().set_automatically_detects_language(true) } else {
+        let all = foundation.NsArray.of_strs(w.languages)
+        words.get().set_recognition_languages(all.get())
+        all.release()
+    }
+    let codes = vision.VnDetectBarcodesRequest.new()
+    let faces = vision.VnDetectFaceRectanglesRequest.new()
+    let asked = foundation.NsMutableArray.new()
+    if w.words { asked.get().add_object(words.get()) }
+    if w.codes { asked.get().add_object(codes.get()) }
+    if w.faces { asked.get().add_object(faces.get()) }
+    let data = foundation.NsData.from_bytes(file)
+    let options = foundation.NsDictionary.of_strs([])
+    let handler = vision.VnImageRequestHandler.with_data(data.get(), options.get())
+    data.release()
+    options.release()
+    let reply = objc.Reply.new()
+    let to = reply.to()
+    // The other thread lets go of these two, for `end` may come before it is done.
+    let (hand, list) = (handler.into_ref(), asked.into_ref())
+    let queue = foundation.NsOperationQueue.new()
+    queue.get().add_operation_with_block(foundation.Blocks.plain(|| {
+        let (h, l) = (objc.adopted<vision.VnImageRequestHandler>(hand), objc.adopted<foundation.NsMutableArray>(list))
+        let ok = try { h.get().perform_requests(l.get())?; true } catch { objc.CocoaError { .. } => false }
+        h.release()
+        l.release()
+        to.put_bool(0, ok)
+        to.finish()
+        bell.Bell.named(SEEN).ring()
+    }))
+    Look { words, codes, faces, queue, reply, wanted: (w.words, w.codes, w.faces) }
+}
+
+/// Once it is not `Waiting` any more, `end` it.
+pub fn Look.answer(l: Look) -> Answer needs { Eyes } { l.answer_within(std.time.millis(0)) }
+
+fn Look.answer_within(l: Look, time: std.time.Duration) -> Answer needs { Eyes } {
+    let there = try { l.reply.wait(time)?; true } catch { objc.NoAnswer { .. } => false }
+    if !there { return .Waiting }
+    if !l.reply.bool_at(0) { return .Not("This is no picture that can be read") }
+    let seen = Seen {}
+    if l.wanted.0 && move l.words.get().as_vn_request().results() is .Some(all) {
+        all.get().each<vision.VnRecognizedTextObservation> { o =>
+            let best = o.top_candidates(1)
+            best.get().each<vision.VnRecognizedText> { t => seen.lines.push(Line { text: read_out(t.string()), sure: t.confidence().to_f64(), at: placed(o.as_vn_detected_object_observation().bounding_box()) }) }
+            best.release()
+        }
+        all.release()
+    }
+    if l.wanted.1 && move l.codes.get().as_vn_request().results() is .Some(all) {
+        all.get().each<vision.VnBarcodeObservation> { o =>
+            let says = if move o.payload_string_value() is .Some(s) { read_out(move s) } else { "" }
+            seen.codes.push(Code { kind: kind_of(read_out(o.symbology())), says, at: placed(o.as_vn_detected_object_observation().bounding_box()) })
+        }
+        all.release()
+    }
+    if l.wanted.2 && move l.faces.get().as_vn_request().results() is .Some(all) {
+        all.get().each<vision.VnFaceObservation> { o => seen.faces.push(Face { at: placed(o.as_vn_detected_object_observation().bounding_box()), roll: degrees(o.roll()), turn: degrees(o.yaw()) }) }
+        all.release()
+    }
+    .Seen(seen)
+}
+
+/// At any time; it stops looking.
+pub fn Look.end(move l: Look) needs { Eyes } {
+    let Look { words, codes, faces, queue, reply, .. } = l
+    words.get().as_vn_request().cancel()
+    codes.get().as_vn_request().cancel()
+    faces.get().as_vn_request().cancel()
+    words.release()
+    codes.release()
+    faces.release()
+    queue.release()
+    reply.end()
+}
+
+/// What can be given as `languages`.
+pub fn languages(quick: bool = false) -> Vec<str> needs { Eyes } {
+    let r = vision.VnRecognizeTextRequest.new()
+    defer r.release()
+    r.get().set_recognition_level(if quick { .Fast } else { .Accurate })
+    try {
+        let all = r.get().supported_recognition_languages()?
+        let out = all.get().to_strs()
+        all.release()
+        out
+    } catch { objc.CocoaError { .. } => [] }
+}
+
+/// Vision counts from the bottom.
+fn placed(r: objc.CgRect) -> Place { Place { x: r.origin.x, y: 1.0 - r.origin.y - r.size.height, width: r.size.width, height: r.size.height } }
+
+fn degrees(move n: Option<objc.Owned<foundation.NsNumber>>) -> f64 needs { foundation.Foundation } {
+    let it = move n ?? return 0.0
+    let r = it.get().double_value()
+    it.release()
+    r * 180.0 / 3.141592653589793
+}
+
+fn read_out(move s: objc.Owned<foundation.NsString>) -> str needs { foundation.Foundation } {
+    let out = s.get().to_str()
+    s.release()
+    out
+}
+
+/// As it is called by those who print it.
+fn kind_of(symbology: str) -> str {
+    let k = symbology.strip_prefix("VNBarcodeSymbology") ?? symbology
+    for (theirs, ours) in KINDS { if k == theirs { return ours.clone() } }
+    k.clone()
+}
+
+const KINDS: [(str, str); 12] = [
+    ("EAN13", "EAN-13"), ("EAN8", "EAN-8"), ("UPCE", "UPC-E"), ("Code128", "Code 128"), ("Code39", "Code 39"), ("Code93", "Code 93")
+    ("DataMatrix", "Data Matrix"), ("ITF14", "ITF-14"), ("MicroQR", "Micro QR"), ("GS1DataBar", "GS1 DataBar"), ("MicroPDF417", "Micro PDF417"), ("MSIPlessey", "MSI Plessey")
+]

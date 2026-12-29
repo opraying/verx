@@ -1,0 +1,263 @@
+/// What the beginning of a file tells about the picture in it.
+namespace decoding
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Png
+    Jpeg
+    Gif
+    Webp
+    Bmp
+    Tiff
+    Heic
+    Avif
+    /// One that only the system reads; `look` never says so.
+    Other
+}
+
+/// Whose colors they are.
+@derive(Copy, Eq, Show)
+pub enum Colors {
+    /// Those of sRGB, or it does not say.
+    Srgb
+    /// Those of a profile that `read` goes by.
+    Own
+    /// For a film with more light than a screen has, or of a profile we make nothing of: for the system.
+    Foreign
+}
+
+@derive(Copy, Eq, Show)
+pub struct Facts {
+    pub kind: Kind
+    /// In pixels, as it is to be seen: a photo that lies on its side in the file is upright here.
+    pub wide: u64
+    pub high: u64
+    /// How it lies in the file, as EXIF counts it: 1 is upright, from 5 on it lies on its side.
+    pub lies: u8 = 1u8
+    pub colors: Colors = .Srgb
+    /// It has more than one picture, to be shown one after the other.
+    pub moves: bool = false
+    /// The rows do not come one after the other: a JPEG gets finer and finer, a PNG comes in seven parts.
+    pub finer: bool = false
+}
+
+/// Whether it is packed like a film, for which `read_for` is needed: it takes longer than others.
+pub fn Facts.packed(f: Facts) -> bool { f.kind == .Heic || f.kind == .Avif }
+
+/// Whether `read` can read as many pixels as it has.
+pub fn Facts.fits(f: Facts) -> bool {
+    let all = f.wide * f.high
+    all <= MOST || f.kind == .Tiff || (f.packed() && all <= MOST * 2) || (f.kind == .Jpeg && (!f.finer || all <= MOST * 2)) || (f.kind == .Png && !f.finer)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Look {
+    Known(Facts)
+    /// What there is of the file ends too early to tell.
+    More
+    /// It says more at another place: from there on, and so many bytes. `look_at` takes them.
+    Part(u64, u64)
+    /// No picture, or one that only the system can read, if anybody: a picture with more light than a screen has, say.
+    Foreign
+}
+
+/// `head` is the file, or its beginning. Nothing is said about whether the rest is whole.
+pub fn look(head: [u8]) -> Look {
+    let p = Profile {}
+    p.told(look_into(head, mut p))
+}
+
+/// The same with several parts of a file, the first of which is its beginning.
+pub fn look_at(pieces: Vec<Piece>) -> Look {
+    if pieces.is_empty() || !is_tiff(pieces[0].bytes) { return if pieces.is_empty() { .Foreign } else { look(pieces[0].bytes) } }
+    let (p, s) = (Profile {}, Sheet { pieces: pieces.clone() })
+    p.told(look_tiff(mut s, mut p))
+}
+
+fn Profile.told(p: Profile, seen: Look) -> Look { if seen is .Known(f) { .Known(Facts { colors: p.colors(), ..f }) } else { seen } }
+
+fn is_tiff(b: [u8]) -> bool { at_is(b, 0, b"II*\0") || at_is(b, 0, b"MM\0*") || at_is(b, 0, b"II+\0") || at_is(b, 0, b"MM\0+") }
+
+/// What a file says about its colors.
+struct Profile {
+    icc: Vec<u8> = []
+    /// By their numbers in H.273: the primaries and the transfer. They count more than a profile.
+    film: Option<(u8, u8)> = .None
+    /// How a PNG says it was made darker, times 100000. It counts less than the others.
+    gamma: u64 = 0
+    /// There are only grays in it.
+    gray: bool = false
+    ink: bool = false
+}
+
+fn Profile.colors(p: Profile) -> Colors {
+    if p.ink { return if p.icc.is_empty() { .Srgb } else if icc.is_ink(p.icc) && icc.is_known(p.icc) { .Own } else { .Foreign } }
+    if p.film == .Some((1u8, 13u8)) || (p.film is .None && p.is_idle()) { return .Srgb }
+    // To make a table ready takes a while, and there is no need for it here.
+    if p.film is .None && !p.icc.is_empty() && icc.has_table(p.icc) { return if is_srgb(p.icc) { .Srgb } else if !icc.is_ink(p.icc) && icc.is_known(p.icc) { .Own } else { .Foreign } }
+    match p.change(.Srgb) {
+        .Some(c) => if c.is_none() { .Srgb } else { .Own }
+        .None => if p.film is .None && is_srgb(p.icc) { .Srgb } else { .Foreign }
+    }
+}
+
+/// There is none, or one for grays, which has nothing to say about colors.
+fn Profile.is_idle(p: Profile) -> bool { p.gamma == 0 && p.icc.is_empty() || (at_is(p.icc, 16, b"GRAY") && !p.gray) }
+
+fn Profile.change(p: Profile, into: icc.Space) -> Option<icc.Change> {
+    if p.film is .Some((primaries, transfer)) { return icc.Change.coded(primaries, transfer, into) }
+    if p.gamma > 0 && p.icc.is_empty() { return .Some(icc.Change.gamma(100000.0 / p.gamma.to_f64(), into)) }
+    if p.is_idle() { .None } else { icc.Change.of(p.icc, into) }
+}
+
+fn look_into(head: [u8], mut p: Profile) -> Look {
+    if head.len() < 12 { return if head.is_empty() { .Foreign } else { .More } }
+    if at_is(head, 0, b"\x89PNG\r\n\x1a\n") { return look_png(head, mut p) }
+    if head[0] == 0xFF && head[1] == 0xD8 { return look_jpeg(head, mut p) }
+    if at_is(head, 0, b"GIF8") { return sized(Facts { kind: .Gif, wide: le(head, 6, 2), high: le(head, 8, 2), moves: finds(head, b"NETSCAPE2.0") }) }
+    if is_heif(head) { return look_heif(head, mut p) }
+    if is_tiff(head) { let s = Sheet { pieces: [Piece { at: 0, bytes: head.to_vec() }] }; return look_tiff(mut s, mut p) }
+    if at_is(head, 0, b"RIFF") && at_is(head, 8, b"WEBP") { return look_webp(head, mut p) }
+    if at_is(head, 0, b"BM") {
+        if head.len() < 26 { return .More }
+        // A negative height says that the top row comes first.
+        let high = le(head, 22, 4)
+        return if le(head, 14, 4) < 40 { .Foreign } else { sized(Facts { kind: .Bmp, wide: le(head, 18, 4), high: if high >= 0x8000_0000 { 0x1_0000_0000 - high } else { high } }) }
+    }
+    .Foreign
+}
+
+fn sized(f: Facts) -> Look { if f.wide == 0 || f.high == 0 { .Foreign } else { .Known(f) } }
+
+/// `f` with the size as it is in the file.
+fn upright(f: Facts) -> Look { sized(if f.lies >= 5 { Facts { wide: f.high, high: f.wide, ..f } } else { f }) }
+
+fn at_is(b: [u8], at: u64, what: [u8]) -> bool { at + what.len() <= b.len() && std.bytes.eq(b[at..at + what.len()], what) }
+fn le(b: [u8], at: u64, n: u64) -> u64 { let v: u64 = 0; for i in 0..n { v |= b[at + i].to_u64() << (8 * i) }; v }
+fn be(b: [u8], at: u64, n: u64) -> u64 { let v: u64 = 0; for i in 0..n { v = (v << 8) | b[at + i].to_u64() }; v }
+fn finds(b: [u8], what: [u8]) -> bool {
+    if b.len() < what.len() { return false }
+    for i in 0..b.len() - what.len() + 1 { if b[i] == what[0] && at_is(b, i, what) { return true } }
+    false
+}
+
+fn look_png(b: [u8], mut p: Profile) -> Look {
+    if b.len() < 33 { return .More }
+    p.gray = b[25] == 0 || b[25] == 4
+    let f = Facts { kind: .Png, wide: be(b, 16, 4), high: be(b, 20, 4), finer: b[28] != 0 }
+    let at: u64 = 8
+    loop {
+        if at + 8 > b.len() { return .More }
+        let (size, body) = (be(b, at, 4), at + 8)
+        if at_is(b, at + 4, b"IDAT") { return upright(f) }
+        if at_is(b, at + 4, b"IEND") { return .Foreign }
+        if body + size > b.len() { return .More }
+        if at_is(b, at + 4, b"iCCP") { p.icc = unpacked(b[body..body + size]) }
+        // That of sRGB is about 45455, and most programs mean it.
+        if at_is(b, at + 4, b"gAMA") && size == 4 { let v = be(b, body, 4); p.gamma = if v < 10000 || v > 200000 || (v > 43000 && v < 48000) { 0 } else { v } }
+        if at_is(b, at + 4, b"sRGB") { p.gamma = 0 }
+        if at_is(b, at + 4, b"cICP") && size >= 4 { p.film = .Some((b[body], b[body + 1])) }
+        if at_is(b, at + 4, b"eXIf") { f.lies = lies_in(b[body..body + size]) }
+        if at_is(b, at + 4, b"acTL") { f.moves = size >= 4 && be(b, body, 4) > 1 }
+        at = body + size + 4
+    }
+}
+
+const LARGEST_PROFILE: u64 = 4_194_304
+
+/// The name of the profile, a zero, how it is packed, and the profile.
+fn unpacked(b: [u8]) -> Vec<u8> {
+    let end: u64 = 0
+    while end < b.len() && b[end] != 0 { end += 1 }
+    if end + 2 >= b.len() { return [] }
+    // Two bytes of zlib come before what is packed, and a sum after it.
+    if end + 8 > b.len() { return b.to_vec() }
+    match try { std.compress.deflate.inflate_consumed(b[end + 4..b.len()], std.compress.deflate.Options { max_out: LARGEST_PROFILE }, 32768)? } {
+        .Ok(i) => i.bytes
+        // Its name may still tell.
+        .Err(_) => b[0..end].to_vec()
+    }
+}
+
+fn look_jpeg(b: [u8], mut p: Profile) -> Look {
+    let f = Facts { kind: .Jpeg, wide: 0, high: 0 }
+    let at: u64 = 2
+    loop {
+        if at + 4 > b.len() { return .More }
+        if b[at] != 0xFF { return .Foreign }
+        let mark = b[at + 1]
+        // There may be more than one 0xFF before a mark.
+        if mark == 0xFF { at += 1; continue }
+        let (body, end) = (at + 4, at + 2 + be(b, at + 2, 2))
+        if end < body { return .Foreign }
+        if mark >= 0xC0 && mark <= 0xCF && mark != 0xC4 && mark != 0xC8 && mark != 0xCC {
+            if body + 6 > b.len() { return .More }
+            // Only what every program writes: eight bits, and Huffman.
+            if mark > 0xC2 || b[body] != 8 { return .Foreign }
+            f.high = be(b, body + 1, 2)
+            f.wide = be(b, body + 3, 2)
+            f.finer = mark == 0xC2
+            // Four are for a printer.
+            p.ink = b[body + 5] == 4
+            p.gray = b[body + 5] == 1
+            return upright(f)
+        }
+        // The picture itself, and still no size.
+        if mark == 0xDA || mark == 0xD9 { return .Foreign }
+        if end > b.len() { return .More }
+        if mark == 0xE1 && at_is(b, body, b"Exif\0\0") { f.lies = lies_in(b[body + 6..end]) }
+        // A long one is in parts, one after the other.
+        if mark == 0xE2 && at_is(b, body, b"ICC_PROFILE\0") && body + 14 <= end {
+            if b[body + 12] == 1 { p.icc = [] }
+            for v in b[body + 14..end] { p.icc.push(v) }
+        }
+        at = end
+    }
+}
+
+fn look_webp(b: [u8], mut p: Profile) -> Look {
+    if b.len() < (if at_is(b, 12, b"VP8L") { 25 } else { 30 }) { return .More }
+    let whole = le(b, 4, 4) + 8
+    if at_is(b, 12, b"VP8 ") { return sized(Facts { kind: .Webp, wide: le(b, 26, 2) & 0x3FFF, high: le(b, 28, 2) & 0x3FFF }) }
+    if at_is(b, 12, b"VP8L") {
+        let bits = le(b, 21, 4)
+        return sized(Facts { kind: .Webp, wide: (bits & 0x3FFF) + 1, high: ((bits >> 14) & 0x3FFF) + 1 })
+    }
+    if !at_is(b, 12, b"VP8X") { return .Foreign }
+    let has = b[20]
+    let f = Facts { kind: .Webp, wide: le(b, 24, 3) + 1, high: le(b, 27, 3) + 1, moves: has & 0x02 != 0 }
+    if has & 0x28 == 0 { return sized(f) }
+    let at: u64 = 12
+    // How it lies comes after the picture.
+    while at + 8 <= std.num.min(whole, b.len()) {
+        let (size, body) = (le(b, at + 4, 4), at + 8)
+        if body + size > b.len() { return .More }
+        if at_is(b, at, b"ICCP") { p.icc = b[body..body + size].to_vec(); if has & 0x08 == 0 { return sized(f) } }
+        if at_is(b, at, b"EXIF") {
+            let from = if at_is(b, body, b"Exif\0\0") { body + 6 } else { body }
+            f.lies = lies_in(b[from..body + size])
+            return upright(f)
+        }
+        at = body + size + size % 2
+    }
+    if b.len() < whole { .More } else { sized(f) }
+}
+
+fn number(b: [u8], little: bool, at: u64, n: u64) -> u64 { if little { le(b, at, n) } else { be(b, at, n) } }
+
+/// How the picture lies, out of the EXIF of a file. 1 if that is not in it.
+fn lies_in(b: [u8]) -> u8 {
+    if b.len() < 8 { return 1u8 }
+    let little = b[0] == 'I'
+    let at = number(b, little, 4, 4)
+    if at + 2 > b.len() { return 1u8 }
+    for i in 0..number(b, little, at, 2) {
+        let one = at + 2 + i * 12
+        if one + 12 > b.len() { break }
+        if number(b, little, one, 2) == 0x0112 { let v = number(b, little, one + 8, 2); return if v >= 1 && v <= 8 { v.to_u8() } else { 1u8 } }
+    }
+    1u8
+}
+
+/// By its name, which is in it in letters of one byte or of two. For those made of tables.
+fn is_srgb(profile: [u8]) -> bool { finds(profile, b"sRGB") || finds(profile, b"s\0R\0G\0B") }

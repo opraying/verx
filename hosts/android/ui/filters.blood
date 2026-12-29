@@ -1,0 +1,120 @@
+/// `filter` and `mix-blend-…`.
+namespace ui_android
+
+/// As Android names what CSS mixes with.
+fn blend_named(css: str) -> Option<android.graphics.BlendMode> {
+    .Some(match css {
+        "multiply" => .Multiply, "screen" => .Screen, "overlay" => .Overlay, "darken" => .Darken, "lighten" => .Lighten, "color-dodge" => .ColorDodge
+        "color-burn" => .ColorBurn, "hard-light" => .HardLight, "soft-light" => .SoftLight, "difference" => .Difference, "exclusion" => .Exclusion
+        "hue" => .Hue, "saturation" => .Saturation, "color" => .Color, "luminosity" => .Luminosity, "plus-lighter" | "plus-darker" => .Plus
+        _ => return .None
+    })
+}
+
+const TAKES_LIGHT: str = "plus-darker"
+
+/// Every color in `room` becomes its opposite, and with a second time itself again.
+fn Brush.turn_colors(b: Brush, room: Area) needs { Kit } {
+    b.dip(0xFFFFFFFFu32)
+    try { provide { jni.Api29.Checked } { b.ink.set_blend_mode(.Some(.Difference)) } } catch { jni.TooOld { .. } => return }
+    b.on.draw_rect_with_left_top_right_bottom(std.f64.floor(room.x).to_f32(), std.f64.floor(room.y).to_f32(), std.f64.ceil(room.x + room.width).to_f32(), std.f64.ceil(room.y + room.height).to_f32(), b.ink)
+}
+
+/// Everything until the canvas goes back is mixed this way with what is there. Since Android 10.
+fn Brush.mix(b: Brush, css: str, room: Area) needs { Kit } {
+    let .Some(mode) = blend_named(css) else { return }
+    // What takes light away adds darkness: what is there is turned around until it is over, and so is what comes.
+    if css == TAKES_LIGHT { b.turn_colors(room) }
+    b.dip(0x000000FFu32)
+    if css == TAKES_LIGHT {
+        let f = android.graphics.ColorMatrixColorFilter.new_with_array([-1.0, 0.0, 0.0, 0.0, 255.0, 0.0, -1.0, 0.0, 0.0, 255.0, 0.0, 0.0, -1.0, 0.0, 255.0, 0.0, 0.0, 0.0, 1.0, 0.0])
+        b.ink.set_color_filter(.Some(f.get().as_color_filter()))
+        f.release()
+    }
+    try { provide { jni.Api29.Checked } { b.ink.set_blend_mode(.Some(mode)) } } catch { jni.TooOld { .. } => return }
+    begin_layer(b.on, room, .Some(b.ink))
+}
+
+/// What changes colors, for systems before 12: those cannot blur.
+fn Brush.push_tints(b: Brush, ops: [tailwind.FilterOp], room: Area) needs { Kit } {
+    // The last one gets what the others leave.
+    for i in 0..ops.len() {
+        let op = ops[ops.len() - 1 - i]
+        if op is .Opacity(n) { begin_faint_layer(b.on, room, n); continue }
+        let .Some(f) = tint_of(op) else { continue }
+        b.dip(0x000000FFu32)
+        b.ink.set_color_filter(.Some(f.get().as_color_filter()))
+        f.release()
+        begin_layer(b.on, room, .Some(b.ink))
+    }
+}
+
+fn tint_of(op: tailwind.FilterOp) -> Option<jni.Owned<android.graphics.ColorMatrixColorFilter>> needs { Kit } {
+    let .Some((effect, amount)) = op.effect() else { return .None }
+    let .Some(t) = effect.tint(amount) else { return .None }
+    // The last column is what is added, and Android counts to 255 there.
+    let m: Vec<f32> = [(if i % 5 == 4 { t.m[i] * 255.0 } else { t.m[i] }).to_f32() for i in 0u64..20]
+    .Some(android.graphics.ColorMatrixColorFilter.new_with_array(m))
+}
+
+/// Have Android draw `node` with all that is in it through its filters. Since Android 12.
+fn AndroidHost.apply_filters(mut h: AndroidHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let ops: Vec<tailwind.FilterOp> = match h.nodes[at].look { .Some(s) if !s.filter.is_empty() => h.look_now(node).filter.clone(), _ => [] }
+    let parted: Option<(f64, f64, f64)> = match h.nodes[at].part { .Some(p) => .Some((p, h.nodes[at].width, h.nodes[at].height)), .None => .None }
+    if ops == h.nodes[at].filtered && parted == h.nodes[at].parted { return }
+    h.nodes[at].filtered = ops.clone()
+    h.nodes[at].parted = parted
+    let v = view_of(h.nodes[at].raw)
+    try { provide { jni.Api31.Checked } {
+        let all: Option<jni.Ref> = .None
+        for op in ops { all = then_filter(all, op, h.density, .Decal) }
+        // One that dissolves is only told so where Android can.
+        if parted is .Some(p) { try { provide { jni.Api33.Checked } { all = h.then_dissolve(node, all, p.0) } } catch { jni.TooOld { .. } => {} } }
+        match all { .Some(r) => { v.set_render_effect(.Some(jni.Handle.wrap<android.graphics.RenderEffect>(r))); jni.release_ref(r) }, .None => v.set_render_effect(.None) }
+    } } catch { jni.TooOld { .. } => {} }
+}
+
+/// `op` after `before`, which it takes over. `edge` is what is beyond the box.
+fn then_filter(before: Option<jni.Ref>, op: tailwind.FilterOp, density: f64, edge: android.graphics.ShaderTileMode) -> Option<jni.Ref> needs { Kit, jni.Api31 } {
+    let first: Option<android.graphics.RenderEffect> = match before { .Some(r) => .Some(jni.Handle.wrap<android.graphics.RenderEffect>(r)), .None => .None }
+    let made: Option<jni.Ref> = match op {
+        .Blur(n) => {
+            if n <= 0.0 { return before }
+            let r = blur_of(n * density).to_f32()
+            .Some((match first { .Some(f) => android.graphics.RenderEffect.create_blur_effect_with_input_effect(r, r, f, edge), .None => android.graphics.RenderEffect.create_blur_effect(r, r, edge) }).into_ref())
+        }
+        .DropShadow(d) => .Some(cast_shadow(first, d, density))
+        _ => {
+            let f: Option<jni.Ref> = match op {
+                .Opacity(n) => .Some(android.graphics.ColorMatrixColorFilter.new_with_array([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, n.to_f32(), 0.0]).into_ref())
+                _ => match tint_of(op) { .Some(t) => .Some(t.into_ref()), .None => .None }
+            }
+            let .Some(tint) = f else { return before }
+            let c: android.graphics.ColorMatrixColorFilter = jni.Handle.wrap(tint)
+            let out = match first { .Some(e) => android.graphics.RenderEffect.create_color_filter_effect_with_render_effect(c, e), .None => android.graphics.RenderEffect.create_color_filter_effect(c) }
+            jni.release_ref(tint)
+            .Some(out.into_ref())
+        }
+    }
+    if before is .Some(r) { jni.release_ref(r) }
+    made
+}
+
+/// The shape of all that is there in one color, moved and blurred, below it.
+fn cast_shadow(first: Option<android.graphics.RenderEffect>, d: tailwind.BoxShadowSpec, density: f64) -> jni.Ref needs { Kit, jni.Api31 } {
+    let (x, y, r) = ((d.dx * density).to_f32(), (d.dy * density).to_f32(), blur_of(d.blur * density).to_f32())
+    let itself = match first { .Some(f) => android.graphics.RenderEffect.create_offset_effect_with_input(0.0, 0.0, f), .None => android.graphics.RenderEffect.create_offset_effect(0.0, 0.0) }
+    let moved = android.graphics.RenderEffect.create_offset_effect_with_input(x, y, itself.get())
+    let soft = if d.blur > 0.0 { android.graphics.RenderEffect.create_blur_effect_with_input_effect(r, r, moved.get(), .Decal) } else { android.graphics.RenderEffect.create_offset_effect_with_input(0.0, 0.0, moved.get()) }
+    let c = fabric.ColorRGBA.from_u32(d.color)
+    let one = android.graphics.ColorMatrixColorFilter.new_with_array([0.0, 0.0, 0.0, 0.0, (c.r * 255.0).to_f32(), 0.0, 0.0, 0.0, 0.0, (c.g * 255.0).to_f32(), 0.0, 0.0, 0.0, 0.0, (c.b * 255.0).to_f32(), 0.0, 0.0, 0.0, c.a.to_f32(), 0.0])
+    let shade = android.graphics.RenderEffect.create_color_filter_effect_with_render_effect(one.get(), soft.get())
+    let out = android.graphics.RenderEffect.create_blend_mode_effect(shade.get(), itself.get(), .SrcOver)
+    one.release()
+    shade.release()
+    soft.release()
+    moved.release()
+    itself.release()
+    out.into_ref()
+}

@@ -1,0 +1,259 @@
+/// Pages of the web, with the WebView2 that comes with Windows. It runs in processes of its own, so one takes a moment to begin, and what
+/// is to be shown waits for that. An app that has some needs `Microsoft.Web.WebView2.Core.dll` beside it, of the package
+/// `Microsoft.Web.WebView2`: the Windows App SDK asks for it and does not have it.
+namespace ui_winui
+
+struct Paged {
+    node: u32
+    ready: bool = false
+    waiting: Option<ui_host.Source> = .None
+    /// The number WebView2 gave to what loads now. One that was left for another ends after that began.
+    going: u64 = 0
+    loading: bool = false
+    progress: f64 = 0.0
+    problem: str = ""
+    /// Its process is gone, and nothing was loaded since.
+    dead: bool = false
+    /// So is all of WebView2 behind it. The control begins again when it is asked to.
+    gone: bool = false
+    /// What the app gave it last.
+    source: Option<ui_host.Source> = .None
+    told: Option<ui_host.Browsing> = .None
+}
+
+fn Host.page_at(h: Host, node: u32) -> Option<u64> { for i in 0..h.pages.len() { if h.pages[i].node == node { return .Some(i) } }; .None }
+
+fn Host.open_page(mut h: Host, node: u32) -> win32.Ref needs { Kit } fails { win32.Error } {
+    keep_with_the_user()?
+    let made = winui.WebView2.new()?
+    let begun = try {
+        listen_for_focus(made.get().as_ui_element(), node)?
+        // From the control: it lets go of WebView2 when that is gone, and of who listened there.
+        let _ = made.get().on_core_process_failed(about(PAGE_FAILED, node))?
+        begin_web(made.get(), node)?
+    }
+    if begun is .Err(wrong) { made.release(); fail wrong }
+    h.pages.push(Paged { node })
+    made.into_ref()
+}
+
+/// Begins WebView2, or begins it again. `PAGE_READY` tells.
+fn begin_web(view: winui.WebView2, node: u32) needs { Kit } fails { win32.Error } {
+    let begins = win32.needed(view.ensure_core_web_view2_async()?)?
+    defer begins.release()
+    begins.get().tell(about(PAGE_READY, node))?
+}
+
+/// A library was not found: `ERROR_MOD_NOT_FOUND`, as a result of COM.
+const NO_MODULE: i32 = -2147024770
+
+const LIBRARY: str = "Microsoft.Web.WebView2.Core.dll"
+
+const FOLDER: str = "WEBVIEW2_USER_DATA_FOLDER"
+
+/// WebView2 keeps what it stores beside the program, where a user may not write. Whoever set the folder knows better.
+fn keep_with_the_user() needs { Kit } fails { win32.Error } {
+    if !variable(FOLDER).is_empty() { return }
+    let home = variable("LOCALAPPDATA")
+    if home.is_empty() { return }
+    let name = name_in(program_path())
+    kernel.set_environment_variable(FOLDER, .Some("$home\\$name\\WebView2"))?
+}
+
+fn variable(name: str) -> str needs { Kit } {
+    let room: Vec<u16> = [0u16 for _ in 0..32768]
+    let n = kernel.get_environment_variable(.Some(name.clone()), mut room)
+    win32.text_in(room[..n.to_u64()])
+}
+
+fn Host.core_of(h: Host, node: u32) -> win32.Owned<webview2.CoreWebView2> needs { Kit } fails { win32.Error } {
+    as_a<winui.WebView2>(h.items[node.to_u64()].control).core_web_view2()?
+}
+
+/// WebView2 is there, or it is not, for `code`.
+fn Host.page_ready(mut h: Host, node: u32, code: i32) needs { Kit } {
+    let .Some(i) = h.page_at(node) else { return }
+    if code != 0 {
+        h.pages[i].problem = if code == NO_MODULE { "$LIBRARY is not beside the program" } else { "Windows has no web pages: ${win32.Error { code }.message()}" }
+        h.hear_page(node)
+        return
+    }
+    let begun = try { h.begin_page(node)? }
+    if begun is .Err(wrong) { h.pages[i].problem = wrong.message(); h.hear_page(node); return }
+    h.pages[i].ready = true
+    if std.mem.take(mut h.pages[i].waiting) is .Some(source) { h.load_page(node, source) }
+}
+
+fn Host.begin_page(h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    let core = h.core_of(node)?
+    defer core.release()
+    let c = core.get()
+    let _ = c.on_navigation_starting(about(PAGE_BEGINS, node))?
+    let _ = c.on_content_loading(about(PAGE_GROWS, node))?
+    let _ = c.on_navigation_completed(about(PAGE_ENDED, node))?
+    let _ = c.on_new_window_requested(about(PAGE_BRANCHES, node))?
+    let _ = c.on_source_changed(about(PAGE_CHANGED, node))?
+    let _ = c.on_history_changed(about(PAGE_CHANGED, node))?
+    let _ = c.on_document_title_changed(about(PAGE_CHANGED, node))?
+    let how = c.settings()?
+    defer how.release()
+    // The app says what went wrong, and where a link goes.
+    how.get().set_is_built_in_error_page_enabled(false)?
+    how.get().set_is_status_bar_enabled(false)?
+}
+
+fn Host.load_page(mut h: Host, node: u32, source: ui_host.Source) needs { Kit } {
+    let .Some(i) = h.page_at(node) else { return }
+    h.pages[i].source = .Some(copied(source))
+    if !h.pages[i].ready {
+        h.pages[i].waiting = .Some(copied(source))
+        h.revive(node)
+        return
+    }
+    let done = try {
+        let core = h.core_of(node)?
+        defer core.release()
+        match source {
+            .Html(t) => core.get().navigate_to_string(t)?
+            .Address(a) | .File(a) => {
+                let at = page_address(std.text.trim(a))
+                if at.is_empty() { h.pages[i].problem = "not a web address: $a" } else { core.get().navigate(at)? }
+            }
+        }
+    }
+    if done is .Err(wrong) { h.pages[i].problem = wrong.message() }
+    h.hear_page(node)
+}
+
+/// Nothing if it is none.
+fn page_address(a: str) -> str {
+    if is_path(a) { file_address(a) } else if a.contains("://") || a.starts_with("about:") || a.starts_with("data:") { a.clone() } else { "" }
+}
+
+fn Host.browse(mut h: Host, node: u32, step: ui_host.BrowseStep) needs { Kit } {
+    let .Some(i) = h.page_at(node) else { return }
+    if step is .Open(a) { h.pages[i].problem = ""; h.load_page(node, .Address(a.clone())); return }
+    if h.pages[i].gone && step is .Reload {
+        // Where it was, unless that has no address.
+        let was = match h.pages[i].told { .Some(t) if !t.address.is_empty() && !t.address.starts_with("about:") && !t.address.starts_with("data:") => ui_host.Source.Address(t.address.clone()), _ => match h.pages[i].source { .Some(s) => copied(s), .None => return } }
+        h.load_page(node, was)
+        return
+    }
+    if !h.pages[i].ready { return }
+    let done = try {
+        let core = h.core_of(node)?
+        defer core.release()
+        match step {
+            .Back => if core.get().can_go_back()? { core.get().go_back()? }
+            .Forward => if core.get().can_go_forward()? { core.get().go_forward()? }
+            .Stop => core.get().stop()?
+            .Reload => core.get().reload()?
+            .Open(_) => {}
+        }
+    }
+    if done is .Err(wrong) { h.pages[i].problem = wrong.message() }
+    h.hear_page(node)
+}
+
+fn Host.page_begins(mut h: Host, node: u32, id: u64) needs { Kit } {
+    let .Some(i) = h.page_at(node) else { return }
+    h.pages[i].going = id
+    h.pages[i].loading = true
+    h.pages[i].progress = 0.1
+    h.pages[i].problem = ""
+    h.pages[i].dead = false
+    h.hear_page(node)
+}
+
+/// WebView2 does not say how much of it is there, only that there is something to see.
+fn Host.page_grows(mut h: Host, node: u32) needs { Kit } {
+    let .Some(i) = h.page_at(node) else { return }
+    if h.pages[i].loading { h.pages[i].progress = 0.5 }
+    h.hear_page(node)
+}
+
+fn Host.page_ended(mut h: Host, node: u32, id: u64, why: str) needs { Kit } {
+    let .Some(i) = h.page_at(node) else { return }
+    if h.pages[i].going != id || h.pages[i].dead { return }
+    h.pages[i].loading = false
+    h.pages[i].progress = 1.0
+    h.pages[i].problem = why.clone()
+    h.hear_page(node)
+}
+
+fn Host.page_died(mut h: Host, node: u32, whole: bool, little: bool) needs { Kit } {
+    let .Some(i) = h.page_at(node) else { return }
+    h.pages[i].dead = true
+    h.pages[i].loading = false
+    h.pages[i].progress = 1.0
+    h.pages[i].problem = if little { "the page took too much memory" } else { "the page stopped working" }
+    if whole { h.pages[i].ready = false; h.pages[i].gone = true }
+    h.hear_page(node)
+}
+
+/// Begins again what is gone. What waits is loaded then.
+fn Host.revive(mut h: Host, node: u32) needs { Kit } {
+    let .Some(i) = h.page_at(node) else { return }
+    if !h.pages[i].gone { return }
+    h.pages[i].gone = false
+    let begun = try { begin_web(as_a<winui.WebView2>(h.items[node.to_u64()].control), node)? }
+    if begun is .Err(wrong) { h.pages[i].gone = true; h.pages[i].problem = wrong.message(); h.hear_page(node) }
+}
+
+fn copied(s: ui_host.Source) -> ui_host.Source { match s { .Html(t) => .Html(t.clone()), .Address(a) => .Address(a.clone()), .File(p) => .File(p.clone()) } }
+
+/// How it is doing, if something of that is different from the last time.
+fn Host.hear_page(mut h: Host, node: u32) needs { Kit } {
+    let .Some(i) = h.page_at(node) else { return }
+    let p = h.pages[i]
+    let now = ui_host.Browsing { loading: p.loading, progress: p.progress, problem: p.problem.clone() }
+    if p.ready {
+        let asked = try {
+            let core = h.core_of(node)?
+            defer core.release()
+            now.back = core.get().can_go_back()?
+            now.forward = core.get().can_go_forward()?
+            now.address = core.get().source()?
+            // So it is on another part of a page that has no address.
+            if now.address.is_empty() { now.address = "about:blank" }
+            now.title = core.get().document_title()?
+        }
+        if asked is .Err(wrong) { h.report("a web page: ${wrong.message()}") }
+    } else if h.pages[i].told is .Some(t) {
+        // Where it was, for the app to say so.
+        now.address = t.address.clone()
+        now.title = t.title.clone()
+    }
+    // One without a title gets its address, or a part of that.
+    if !now.title.is_empty() && now.address.contains(now.title) { now.title = "" }
+    if p.told is .Some(t) && t == now { return }
+    h.events.push((node, now.event()))
+    h.pages[i].told = .Some(now)
+}
+
+/// It goes, and is silent from now on.
+fn Host.end_page(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    let .Some(i) = h.page_at(node) else { return }
+    let _ = try h.pages.remove(i)
+    // The processes of it end with this.
+    as_a<winui.WebView2>(h.items[node.to_u64()].control).close()?
+}
+
+/// Nothing if it was only left for another, or if the server sent a page with its refusal.
+fn why_no_page(args: webview2.CoreWebView2NavigationCompletedEventArgs) -> str needs { Kit } {
+    // Older ones do not say.
+    if try { args.http_status_code()? } is .Ok(code) && code > 0 { return "" }
+    let status = args.web_error_status() catch { win32.Error { code } => return win32.Error { code }.message() }
+    match status {
+        .OperationCanceled => ""
+        .HostNameNotResolved => "no server has this name"
+        .ServerUnreachable | .CannotConnect => "the server cannot be reached"
+        .Timeout => "the server did not answer in time"
+        .Disconnected => "there is no connection to the Internet"
+        .ConnectionAborted | .ConnectionReset => "the connection was lost"
+        .ErrorHttpInvalidServerResponse => "the server sent something that is no page"
+        .RedirectFailed => "the server sent it on without end"
+        .CertificateCommonNameIsIncorrect | .CertificateExpired | .ClientCertificateContainsErrors | .CertificateRevoked | .CertificateIsInvalid => "the certificate of the server is not good"
+        _ => "it cannot be loaded"
+    }
+}

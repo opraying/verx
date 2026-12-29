@@ -1,0 +1,94 @@
+/// The host's end: keeps the bodies that a guest has open.
+namespace guest_http
+
+/// So many answers a guest may have open at once.
+pub const MOST_OPEN: u64 = 64
+/// And so many bytes it gets at once: `read` may always give fewer than were asked for.
+const PIECE: u64 = 1 << 20
+
+struct Open { id: u64, body: http.BodyHandle }
+/// Numbers are not used again, so that of a closed body means nothing for good.
+struct Shelf { last: u64 = 0, all: Vec<Open> = [] }
+/// Named so that a `layer` can hold it.
+struct Bodies { shelf: std.sync.Shared<std.sync.Mutex<Shelf>> }
+
+fn new_bodies() -> Bodies { Bodies { shelf: std.sync.Shared.new_mutex<Shelf>(Shelf {}) } }
+fn close_all(move b: Bodies) needs { http.Client } {
+    let Bodies { shelf } = move b
+    std.sync.Shared.release_mutex_with(move shelf) { move s =>
+        let Shelf { all, .. } = move s
+        for o in move all { let Open { body, .. } = move o; http.Client.close_body_quiet(move body) }
+    }
+}
+
+fn Bodies.add(b: Bodies, move body: http.BodyHandle) -> u64 {
+    std.sync.Shared.with_mutex<Shelf, u64>(b.shelf, |mut s: Shelf| { s.last += 1; s.all.push(Open { id: s.last, body: move body }); s.last })
+}
+fn Bodies.len(b: Bodies) -> u64 { std.sync.Shared.with_mutex<Shelf, u64>(b.shelf, |mut s: Shelf| { s.all.len() }) }
+/// Out of the shelf while it is read or closed, which may take long: nobody waits for the lock meanwhile.
+fn Bodies.take(b: Bodies, id: u64) -> Vec<Open> {
+    std.sync.Shared.with_mutex<Shelf, Vec<Open>>(b.shelf, |mut s: Shelf| {
+        let found: Vec<Open> = []
+        for o in move std.mem.replace(mut s.all, []) { if o.id == id { found.push(move o) } else { s.all.push(move o) } }
+        found
+    })
+}
+fn Bodies.back(b: Bodies, move o: Open) { std.sync.Shared.with_mutex<Shelf, ()>(b.shelf, |mut s: Shelf| { s.all.push(move o) }) }
+
+fn gone() -> Failure { Failure { why: .Request { method: .Get, url: "", kind: .BodyRead { detail: "this answer is closed" } } } }
+
+/// One for each guest: what the guest left open is closed with it.
+pub layer ForGuest: Requests needs { http.Client } {
+    let bodies: Bodies = new_bodies()
+    defer close_all(move bodies)
+    fn open(ask: Ask, body: [u8]) -> Head fails { Failure } { begun(bodies, ask, body)? }
+    fn read(body: u64, most: u64) -> Chunk fails { Failure } { piece(bodies, body, most)? }
+    fn close(body: u64) fails { Failure } { ended(bodies, body)? }
+    fn all(asks: Vec<(Ask, Vec<u8>)>, at_once: u64) -> Vec<Came> { batch(asks, at_once) }
+}
+
+fn begun(b: Bodies, ask: Ask, body: [u8]) -> Head needs { http.Client } fails { Failure } {
+    if b.len() >= MOST_OPEN { fail refused(ask, .Transport { detail: "$MOST_OPEN answers are open already" }) }
+    let req = request_of(ask, body) catch { err => fail refused(ask, .InvalidHeader { err }) }
+    let got = http.Client.open(req) catch { e => fail to_failure(e) }
+    let (status, headers, handle) = http.OpenedResponse.into_parts(move got)
+    Head { status, headers: headers.entries().to_vec(), body: b.add(move handle) }
+}
+
+fn piece(b: Bodies, id: u64, most: u64) -> Chunk needs { http.Client } fails { Failure } {
+    let out: Option<Result<http.ClientBodyChunk, http.ClientError>> = .None
+    for o in move b.take(id) {
+        let Open { body, .. } = move o
+        out = .Some(try http.Client.read_body(mut body, std.num.min(most, PIECE)))
+        b.back(Open { id, body: move body })
+    }
+    match move out {
+        .Some(.Ok(c)) => Chunk { data: c.data.clone(), done: c.done }
+        .Some(.Err(e)) => fail to_failure(e)
+        .None => fail gone()
+    }
+}
+
+fn ended(b: Bodies, id: u64) needs { http.Client } fails { Failure } {
+    let out: Option<Result<(), http.ClientError>> = .None
+    for o in move b.take(id) { let Open { body, .. } = move o; out = .Some(try http.Client.close_body(move body)) }
+    match move out { .Some(.Ok(())) => (), .Some(.Err(e)) => fail to_failure(e), .None => fail gone() }
+}
+
+fn batch(asks: Vec<(Ask, Vec<u8>)>, at_once: u64) -> Vec<Came> needs { http.Client } {
+    // One that cannot go out must not hold up the others, and the answers keep their order.
+    let good: Vec<http.ClientRequest> = []
+    let bad: Vec<Option<http.InvalidHeader>> = []
+    for (a, body) in asks { match try request_of(a, body.view_of()) { .Ok(r) => { good.push(r); bad.push(.None) }, .Err(e) => bad.push(.Some(e)) } }
+    let came = http.Client.execute_all(good.view_of(), at_once)
+    let (out, next): (Vec<Came>, u64) = ([], 0)
+    for i in 0..asks.len() {
+        if bad[i] is .Some(err) { out.push(.Not(refused(asks[i].0, .InvalidHeader { err: err.clone() }))); continue }
+        out.push(match came[next] {
+            .Ok(r) => .Whole(Whole { status: r.status, headers: r.headers.entries().to_vec(), body: r.body.clone(), method: r.method, url: r.url.clone() })
+            .Err(e) => .Not(to_failure(e))
+        })
+        next += 1
+    }
+    out
+}

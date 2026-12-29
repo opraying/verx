@@ -1,0 +1,450 @@
+/// What the metadata says of functions, structs, enums, constants and interfaces.
+namespace windows_bindgen
+
+/// `name` is `u32` and the like, `void`, `guid`, or a type with its namespace; `stars` how many pointers lead to it.
+@derive(Eq) pub struct Ty { pub name: str, pub stars: u64, pub count: Option<u64> }
+
+pub struct Attribute { pub name: str, pub args: Vec<str>, pub named: Vec<(str, str)> }
+
+pub struct Arg {
+    pub name: str,
+    pub ty: Ty,
+    pub is_in: bool,
+    pub is_out: bool,
+    pub optional: bool,
+    pub reserved: bool,
+    pub is_const: bool,
+    /// C gives an interface there, of the kind that another argument asks for.
+    pub com_out: bool,
+    /// How many there are: always so many, or which argument says it, in items or in bytes.
+    pub fixed: Option<u64>,
+    pub counted_by: Option<u64>,
+    pub sized_by: Option<u64>,
+    pub is_array: bool,
+    /// The function that frees what C gives there.
+    pub free_with: str,
+    /// A text that need not end with a zero.
+    pub unended: bool,
+}
+
+pub struct Function {
+    pub name: str,
+    /// Its name in the library.
+    pub symbol: str,
+    pub library: str,
+    pub args: Vec<Arg>,
+    pub result: Arg,
+    pub sets_error: bool,
+    /// More than one result means that it went well.
+    pub many_good: bool,
+    pub since: str,
+    /// It takes as many arguments as one likes, which Blood cannot give.
+    pub is_open: bool,
+}
+
+pub struct Field { pub name: str, pub ty: Ty, pub at: u64 }
+
+pub struct Case { pub name: str, pub value: u64, pub is_negative: bool }
+
+pub struct Constant { pub name: str, pub ty: Ty, pub value: str, pub group: str }
+
+@derive(Eq, Copy) pub enum Sort { Struct, Union, Enum, Flags, Interface, Callback, Alias }
+
+pub struct Kind {
+    pub name: str,
+    pub sort: Sort,
+    pub fields: Vec<Field>,
+    pub pack: u64,
+    /// Of an enum, the type of its numbers; of an alias, what it stands for.
+    pub base: Ty,
+    pub cases: Vec<Case>,
+    pub guid: str,
+    pub parent: str,
+    /// The methods of an interface in the order of its table, or the one that a callback is.
+    pub methods: Vec<Function>,
+    /// The function that frees an alias, as `CloseHandle` does a `HANDLE`, and what it is if there is none.
+    pub free: str,
+    pub invalid: Vec<str>,
+    /// What it can be given as besides, as a `HBITMAP` for a `HGDIOBJ`.
+    pub also: Vec<str>,
+    /// The field that is to say how large the struct is.
+    pub sized: str,
+    pub since: str,
+}
+
+pub struct Space { pub name: str, pub functions: Vec<Function>, pub constants: Vec<Constant>, pub kinds: Vec<Kind> }
+
+struct Reader {
+    w: Winmd,
+    /// By table and row, the rows of its attributes, constants, layouts and so on.
+    attributes: Map<u64, Vec<u64>>,
+    constants: Map<u64, u64>,
+    places: Map<u64, u64>,
+    packs: Map<u64, u64>,
+    imports: Map<u64, u64>,
+    parents: Map<u64, u64>,
+    outer: Map<u64, u64>,
+}
+
+fn key(table: u64, row: u64) -> u64 { table << 32 | row }
+
+pub fn spaces_in(move w: Winmd) -> Vec<Space> {
+    let r = Reader { w, attributes: Map.new(), constants: Map.new(), places: Map.new(), packs: Map.new(), imports: Map.new(), parents: Map.new(), outer: Map.new() }
+    r.index()
+    let out: Vec<Space> = []
+    let at: Map<str, u64> = Map.new()
+    for row in 1..r.w.rows(TYPE_DEF) + 1 {
+        if r.outer.contains(row) { continue }
+        let space = r.w.text(TYPE_DEF, row, 2)
+        if !space.starts_with("Windows.Win32") { continue }
+        let i = at.lookup(space) ?? {
+            at.insert(space.clone(), out.len())
+            out.push(Space { name: space.clone(), functions: [], constants: [], kinds: [] })
+            out.len() - 1
+        }
+        if r.w.text(TYPE_DEF, row, 1) == "Apis" { r.read_apis(row, mut out[i]) } else { r.read_type(row, "", mut out[i]) }
+    }
+    out
+}
+
+fn Reader.index(mut r: Reader) {
+    for i in 1..r.w.rows(ATTRIBUTE) + 1 {
+        let (table, row) = r.w.target(ATTRIBUTE, i, 0, "attribute")
+        let k = key(table, row)
+        let all = r.attributes.lookup(k) ?? []
+        all.push(i)
+        r.attributes.insert(k, all)
+    }
+    for i in 1..r.w.rows(CONSTANT) + 1 {
+        let (table, row) = r.w.target(CONSTANT, i, 1, "constant")
+        r.constants.insert(key(table, row), i)
+    }
+    for i in 1..r.w.rows(FIELD_LAYOUT) + 1 { r.places.insert(r.w.cell(FIELD_LAYOUT, i, 1), r.w.cell(FIELD_LAYOUT, i, 0)) }
+    for i in 1..r.w.rows(CLASS_LAYOUT) + 1 { r.packs.insert(r.w.cell(CLASS_LAYOUT, i, 2), r.w.cell(CLASS_LAYOUT, i, 0)) }
+    for i in 1..r.w.rows(IMPL_MAP) + 1 {
+        let (_, row) = r.w.target(IMPL_MAP, i, 1, "forwarded")
+        r.imports.insert(row, i)
+    }
+    for i in 1..r.w.rows(INTERFACE_IMPL) + 1 { r.parents.insert(r.w.cell(INTERFACE_IMPL, i, 0), i) }
+    for i in 1..r.w.rows(NESTED) + 1 { r.outer.insert(r.w.cell(NESTED, i, 0), r.w.cell(NESTED, i, 1)) }
+}
+
+/// The name of a type with its namespace; of one within another, that one's with a slash.
+fn Reader.name_of(r: Reader, table: u64, row: u64) -> str {
+    if table == TYPE_DEF {
+        if r.outer.lookup(row) is .Some(o) { return "${r.name_of(TYPE_DEF, o)}/${r.w.text(TYPE_DEF, row, 1)}" }
+        return "${r.w.text(TYPE_DEF, row, 2)}.${r.w.text(TYPE_DEF, row, 1)}"
+    }
+    let (scope, of) = r.w.target(TYPE_REF, row, 0, "scope")
+    if scope == TYPE_REF { return "${r.name_of(TYPE_REF, of)}/${r.w.text(TYPE_REF, row, 1)}" }
+    let full = "${r.w.text(TYPE_REF, row, 2)}.${r.w.text(TYPE_REF, row, 1)}"
+    if full == "System.Guid" { "guid" } else { full }
+}
+
+fn Reader.ty(r: Reader, mut b: Blob) -> Ty {
+    let stars: u64 = 0
+    loop {
+        let code = r.w.fixed(mut b, 1)
+        let name = match code {
+            0x01 => "void"
+            0x02 | 0x05 => "u8"
+            0x03 | 0x07 => "u16"
+            0x04 => "i8"
+            0x06 => "i16"
+            0x08 => "i32"
+            0x09 => "u32"
+            0x0A => "i64"
+            0x0B => "u64"
+            0x0C => "f32"
+            0x0D => "f64"
+            0x0E => "text"
+            // As wide as a pointer: there is no 32-bit Blood.
+            0x18 => "i64"
+            0x19 => "u64"
+            0x1C => "object"
+            0x0F | 0x10 => { stars += 1; continue }
+            0x1F | 0x20 => { let _ = r.w.number(mut b); continue }
+            0x11 | 0x12 => {
+                let (table, row) = pointed(r.w.number(mut b), "type")
+                return Ty { name: r.name_of(table, row), stars, count: .None }
+            }
+            0x14 => {
+                let of = r.ty(mut b)
+                let _ = r.w.number(mut b)
+                let count: u64 = 1
+                for _ in 0..r.w.number(mut b) { count = count * r.w.number(mut b) }
+                for _ in 0..r.w.number(mut b) { let _ = r.w.number(mut b) }
+                return Ty { name: of.name, stars: of.stars, count: .Some(count) }
+            }
+            _ => "code $code"
+        }
+        return Ty { name, stars, count: .None }
+    }
+}
+
+fn Reader.attributes_of(r: Reader, table: u64, row: u64) -> Vec<Attribute> {
+    let out: Vec<Attribute> = []
+    for i in r.attributes.lookup(key(table, row)) ?? [] {
+        let (table_of, constructor) = r.w.target(ATTRIBUTE, i, 1, "constructor")
+        // One that the same file has is a method there, and what it belongs to is the last type that begins before it.
+        let (of, type_) = if table_of == METHOD { (TYPE_DEF, r.type_of_method(constructor)) } else { r.w.target(MEMBER_REF, constructor, 0, "member") }
+        let full = r.name_of(of, type_)
+        let at = std.text.rfind(full, ".") ?? 0
+        let name = full[at + 1..full.len()].clone()
+        let a = Attribute { name: if name.ends_with("Attribute") { name[0..name.len() - 9].clone() } else { name }, args: [], named: [] }
+        let signature = if table_of == METHOD { r.w.blob(METHOD, constructor, 4) } else { r.w.blob(MEMBER_REF, constructor, 2) }
+        let _ = r.w.fixed(mut signature, 1)
+        let n = r.w.number(mut signature)
+        let _ = r.ty(mut signature)
+        let b = r.w.blob(ATTRIBUTE, i, 2)
+        let _ = r.w.fixed(mut b, 2)
+        for _ in 0..n {
+            let ty = r.ty(mut signature)
+            a.args.push(r.value(mut b, ty.name))
+        }
+        if b.at + 2 <= b.end {
+            for _ in 0..r.w.fixed(mut b, 2) {
+                let _ = r.w.fixed(mut b, 1)
+                let code = r.w.fixed(mut b, 1)
+                // An enum has its name in front.
+                if code == 0x55 { let _ = r.w.counted_text(mut b) }
+                let label = r.w.counted_text(mut b)
+                let ty = match code { 0x02 | 0x05 => "u8", 0x06 => "i16", 0x07 => "u16", 0x08 => "i32", 0x09 => "u32", 0x0E => "text", _ => "u32" }
+                a.named.push((label, r.value(mut b, ty)))
+            }
+        }
+        out.push(move a)
+    }
+    out
+}
+
+fn Reader.type_of_method(r: Reader, method: u64) -> u64 {
+    let low: u64 = 1
+    let high = r.w.rows(TYPE_DEF)
+    while low < high {
+        let middle = (low + high + 1) / 2
+        if r.w.cell(TYPE_DEF, middle, 5) <= method { low = middle } else { high = middle - 1 }
+    }
+    low
+}
+
+/// A value of an attribute or a constant, as text. An enum is a `u32` in all that is read here.
+fn Reader.value(r: Reader, mut b: Blob, ty: str) -> str {
+    match ty {
+        "text" | "System.Type" => r.w.counted_text(mut b)
+        "u8" => "${r.w.fixed(mut b, 1)}"
+        "u16" => "${r.w.fixed(mut b, 2)}"
+        "u64" => "${r.w.fixed(mut b, 8)}"
+        "i8" => signed(r.w.fixed(mut b, 1), 1)
+        "i16" => signed(r.w.fixed(mut b, 2), 2)
+        "i32" => signed(r.w.fixed(mut b, 4), 4)
+        "i64" => signed(r.w.fixed(mut b, 8), 8)
+        "f32" => "${std.f32.from_bits(r.w.fixed(mut b, 4).to_u32()).to_f64()}"
+        "f64" => "${std.f64.from_bits(r.w.fixed(mut b, 8))}"
+        _ => "${r.w.fixed(mut b, 4)}"
+    }
+}
+
+fn signed(value: u64, bytes: u64) -> str {
+    if bytes < 8 && value >> (bytes * 8 - 1) == 1 { return "-${(1u64 << (bytes * 8)) - value}" }
+    if bytes == 8 && value >> 63 == 1 { return "-${0u64.wrapping_sub(value)}" }
+    "$value"
+}
+
+fn has(all: [Attribute], name: str) -> bool {
+    for a in all { if a.name == name { return true } }
+    false
+}
+
+/// The first argument of an attribute; empty if it is not there.
+fn said(all: [Attribute], name: str) -> str {
+    for a in all { if a.name == name && !a.args.is_empty() { return a.args[0].clone() } }
+    ""
+}
+
+fn named(all: [Attribute], name: str, label: str) -> Option<u64> {
+    for a in all { if a.name == name { for (l, v) in a.named { if l == label { return .Some(std.num.parse_u64(v) ?? return .None) } } } }
+    .None
+}
+
+/// Some are declared once for each kind of processor; the second bit is for x86-64.
+fn is_for_64(all: [Attribute]) -> bool {
+    let on = said(all, "SupportedArchitecture")
+    on.is_empty() || (std.num.parse_u64(on) ?? 0) & 2 == 2
+}
+
+fn Reader.function(r: Reader, row: u64) -> Function {
+    let attributes = r.attributes_of(METHOD, row)
+    let name = r.w.text(METHOD, row, 3)
+    let symbol = name.clone()
+    let library = ""
+    let sets_error = false
+    if r.imports.lookup(row) is .Some(i) {
+        symbol = r.w.text(IMPL_MAP, i, 2)
+        library = r.w.text(MODULE_REF, r.w.cell(IMPL_MAP, i, 3), 0)
+        sets_error = r.w.cell(IMPL_MAP, i, 0) & 0x40 != 0
+    }
+    let b = r.w.blob(METHOD, row, 4)
+    let is_open = r.w.fixed(mut b, 1) & 0xF == 5
+    let n = r.w.number(mut b)
+    let result = plain_arg("", r.ty(mut b))
+    let args: Vec<Arg> = []
+    for _ in 0..n { args.push(plain_arg("", r.ty(mut b))) }
+    let (from, to) = r.w.owned(METHOD, row, 5, PARAM)
+    for p in from..to {
+        let at = r.w.cell(PARAM, p, 1)
+        let about = r.attributes_of(PARAM, p)
+        let flags = r.w.cell(PARAM, p, 0)
+        let a = plain_arg(r.w.text(PARAM, p, 2), if at == 0 { result.ty.clone() } else { args[at - 1].ty.clone() })
+        a.is_in = flags & 1 != 0
+        a.is_out = flags & 2 != 0
+        a.optional = flags & 16 != 0
+        a.reserved = has(about, "Reserved")
+        a.is_const = has(about, "Const")
+        a.com_out = has(about, "ComOutPtr")
+        a.is_array = has(about, "NativeArrayInfo")
+        a.fixed = named(about, "NativeArrayInfo", "CountConst")
+        a.counted_by = named(about, "NativeArrayInfo", "CountParamIndex")
+        a.sized_by = named(about, "MemorySize", "BytesParamIndex")
+        a.free_with = said(about, "FreeWith")
+        a.unended = has(about, "NotNullTerminated")
+        if at == 0 { result = a } else { args[at - 1] = a }
+    }
+    if library.lower().starts_with("icu") { as_icu_means(mut args) }
+    Function {
+        name, symbol, library, args, result, sets_error, is_open,
+        many_good: has(attributes, "CanReturnMultipleSuccessValues") || has(attributes, "CanReturnErrorsAsSuccess"),
+        since: said(attributes, "SupportedOSPlatform"),
+    }
+}
+
+/// The metadata of ICU was made without anybody to look after it: texts are the address of one letter. With `length` or the like behind it a text is as
+/// long as that says, and otherwise it ends with a zero.
+fn as_icu_means(mut args: Vec<Arg>) {
+    for i in 0..args.len() {
+        let ty = args[i].ty.clone()
+        let count: Option<u64> = .None
+        if i + 1 < args.len() && args[i + 1].ty == (Ty { name: "i32", stars: 0, count: .None }) {
+            let n = args[i + 1].name.lower()
+            if n.contains("len") || n.contains("capacity") || n.contains("size") || n.contains("count") { count = .Some(i + 1) }
+        }
+        // Room for a name: what is only read is a PCSTR or says so.
+        if ty.name == "Windows.Win32.Foundation.PSTR" && ty.stars == 0 && !args[i].is_const && count is .Some(_) {
+            args[i].ty = Ty { name: "u8", stars: 1, count: .None }
+            args[i].is_in = false
+            args[i].is_out = true
+        } else if !(ty.stars == 1 && (ty.name == "u16" || ty.name == "i32" && args[i].is_in && !args[i].is_out)) { continue }
+        if count is .Some(_) {
+            args[i].is_array = true
+            args[i].counted_by = count
+        } else if ty.name == "u16" && args[i].is_in && !args[i].is_out { args[i].ty = Ty { name: "Windows.Win32.Foundation.PWSTR", stars: 0, count: .None } }
+    }
+}
+
+fn plain_arg(name: str, ty: Ty) -> Arg {
+    Arg {
+        name: name.clone(), ty: ty.clone(), is_in: false, is_out: false, optional: false, reserved: false, is_const: false, com_out: false,
+        fixed: .None, counted_by: .None, sized_by: .None, is_array: false, free_with: "", unended: false,
+    }
+}
+
+fn Reader.read_apis(r: Reader, row: u64, mut out: Space) {
+    let (from, to) = r.w.owned(TYPE_DEF, row, 5, METHOD)
+    for m in from..to { if is_for_64(r.attributes_of(METHOD, m)) { out.functions.push(r.function(m)) } }
+    let (first, end) = r.w.owned(TYPE_DEF, row, 4, FIELD)
+    for f in first..end {
+        let ty = r.field_type(f)
+        let about = r.attributes_of(FIELD, f)
+        let value = r.constant(FIELD, f, "")
+        // A structured one says in words what it is made of.
+        if value.is_empty() { value = said(about, "Constant") }
+        if ty.name == "guid" { value = guid(about) }
+        out.constants.push(Constant { name: r.w.text(FIELD, f, 1), ty, value, group: said(about, "AssociatedEnum") })
+    }
+}
+
+fn Reader.field_type(r: Reader, row: u64) -> Ty {
+    let b = r.w.blob(FIELD, row, 2)
+    let _ = r.w.fixed(mut b, 1)
+    r.ty(mut b)
+}
+
+/// The value of a constant or an enum's case; empty if there is none.
+fn Reader.constant(r: Reader, table: u64, row: u64, none: str) -> str {
+    let i = r.constants.lookup(key(table, row)) ?? return none.clone()
+    let b = r.w.blob(CONSTANT, i, 2)
+    let code = r.w.cell(CONSTANT, i, 0) & 0xFF
+    if code == 0x0E {
+        let units: Vec<u16> = []
+        while b.at + 1 < b.end { units.push(r.w.fixed(mut b, 2).to_u16()) }
+        return "\"${std.utf16.utf16_to_utf8_lossy(units)}"
+    }
+    let one = Blob { at: b.at, end: b.end }
+    r.value(mut one, match code { 0x02 | 0x05 => "u8", 0x03 | 0x07 => "u16", 0x04 => "i8", 0x06 => "i16", 0x08 => "i32", 0x09 => "u32", 0x0A => "i64", 0x0B => "u64", 0x0C => "f32", 0x0D => "f64", _ => "u32" })
+}
+
+/// As it is written: `00000000-0000-0000-C000-000000000046`.
+fn guid(all: [Attribute]) -> str {
+    for a in all {
+        if a.name != "Guid" || a.args.len() != 11 { continue }
+        let out = ""
+        for i in 0..11u64 {
+            let n = std.num.parse_u64(a.args[i]) ?? 0
+            let digits: u64 = if i == 0 { 8 } else if i < 3 { 4 } else { 2 }
+            if i == 1 || i == 2 || i == 3 || i == 5 { out.push("-") }
+            for d in 0..digits { out.push(hex_digit((n >> ((digits - 1 - d) * 4)) & 15)) }
+        }
+        return out
+    }
+    ""
+}
+
+fn hex_digit(n: u64) -> str { "0123456789ABCDEF"[n..n + 1].clone() }
+
+fn Reader.read_type(r: Reader, row: u64, within: str, mut out: Space) {
+    let about = r.attributes_of(TYPE_DEF, row)
+    if !is_for_64(about) { return }
+    let flags = r.w.cell(TYPE_DEF, row, 0)
+    let name = r.name_of(TYPE_DEF, row)
+    let (up_table, up) = r.w.target(TYPE_DEF, row, 3, "type")
+    let above = if up == 0 { "" } else { r.name_of(up_table, up) }
+    let k = Kind {
+        name: name.clone(), sort: .Struct, fields: [], pack: r.packs.lookup(row) ?? 0, base: Ty { name: "", stars: 0, count: .None }, cases: [],
+        guid: guid(about), parent: "", methods: [], free: said(about, "RAIIFree"), invalid: [], also: [], sized: said(about, "StructSizeField"), since: said(about, "SupportedOSPlatform"),
+    }
+    for a in about { if a.name == "InvalidHandleValue" { k.invalid.push(a.args[0].clone()) } }
+    for a in about { if a.name == "AlsoUsableFor" { k.also.push(a.args[0].clone()) } }
+    let (first, end) = r.w.owned(TYPE_DEF, row, 4, FIELD)
+    let (from, to) = r.w.owned(TYPE_DEF, row, 5, METHOD)
+    if flags & 0x20 != 0 {
+        k.sort = .Interface
+        if r.parents.lookup(row) is .Some(i) {
+            let (table, p) = r.w.target(INTERFACE_IMPL, i, 1, "type")
+            k.parent = r.name_of(table, p)
+        }
+        for m in from..to { k.methods.push(r.function(m)) }
+    } else if above == "System.Enum" {
+        k.sort = if has(about, "Flags") { .Flags } else { .Enum }
+        for f in first..end {
+            let label = r.w.text(FIELD, f, 1)
+            if label == "value__" { k.base = r.field_type(f); continue }
+            let v = r.constant(FIELD, f, "0")
+            k.cases.push(Case { name: label, value: std.num.parse_u64(if v.starts_with("-") { v[1..v.len()] } else { v[0..v.len()] }) ?? 0, is_negative: v.starts_with("-") })
+        }
+    } else if above == "System.MulticastDelegate" {
+        k.sort = .Callback
+        for m in from..to { if r.w.text(METHOD, m, 3) == "Invoke" { k.methods.push(r.function(m)) } }
+    } else if above == "System.ValueType" {
+        if has(about, "NativeTypedef") {
+            k.sort = .Alias
+            k.base = r.field_type(first)
+        } else {
+            // All fields of a union are at its beginning.
+            if flags & 0x18 == 0x10 { k.sort = .Union }
+            for f in first..end { k.fields.push(Field { name: r.w.text(FIELD, f, 1), ty: r.field_type(f), at: r.places.lookup(f) ?? 0 }) }
+        }
+    } else { return }
+    // Those declared within it come first, for it is made of them.
+    for i in 1..r.w.rows(NESTED) + 1 { if r.w.cell(NESTED, i, 1) == row { r.read_type(r.w.cell(NESTED, i, 0), name, mut out) } }
+    out.kinds.push(move k)
+}

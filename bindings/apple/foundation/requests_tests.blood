@@ -1,0 +1,394 @@
+namespace foundation
+
+bundle LiveRequests = { objc.Runtime, objc.DarwinAutoreleasePool, Foundation }
+
+/// A port of this machine that takes connections and never says a word.
+priv fn silent_port() -> objc.Owned<NsSocketPort> needs { Foundation, objc.MacOs } {
+    // A `sockaddr_in`: its size, AF_INET, any port, 127.0.0.1.
+    let address = NsData.from_bytes([16u8, 2, 0, 0, 127, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0])
+    defer address.release()
+    NsSocketPort.with_protocol_family_socket_type_protocol_address(2, 1, 6, address.get()) ?? NsSocketPort.new()
+}
+
+priv fn url_of_port(port: NsSocketPort) -> objc.Owned<NsUrl> needs { Foundation } {
+    let address = port.address()
+    defer address.release()
+    let bytes = address.get().to_vec()
+    let number = bytes[2].to_u64() * 256 + bytes[3].to_u64()
+    url_of("http://127.0.0.1:${number}/")
+}
+
+/// For text that is a URL.
+priv fn url_of(text: str) -> objc.Owned<NsUrl> needs { Foundation } {
+    NsUrl.from_str(text) ?? NsUrl.from_path("/no/url")
+}
+
+/// The answer to a header field, if there is one.
+priv fn header(r: NsHttpUrlResponse, name: str) -> Option<str> needs { Foundation } {
+    let field = NsString.from_str(name)
+    defer field.release()
+    let .Some(value) = r.value_for_http_header_field(field.get()) else { return .None }
+    defer value.release()
+    .Some(value.get().to_str())
+}
+
+test "a session fetches what is in a file" {
+    provide { LiveRequests } {
+        objc.with_autorelease_pool() {
+            let url = NsUrl.from_path("/etc/passwd")
+            defer url.release()
+            let direct = NsData.data_with_contents_of_url(url.get())
+            assert direct is .Some(_)
+            let .Some(there) = move direct else { return }
+            defer there.release()
+
+            let setup = NsUrlSessionConfiguration.ephemeral_session_configuration()
+            defer setup.release()
+            let queue = NsOperationQueue.new()
+            defer queue.release()
+            // The answer comes on a thread of the session's own, or on one of the queue it was given.
+            for own in [false, true] {
+                let session = if own {
+                    NsUrlSession.session_with_configuration_delegate(setup.get(), .None, .Some(queue.get()))
+                } else {
+                    NsUrlSession.shared_session()
+                }
+                defer session.release()
+                let data = session.get().data(url.get(), std.time.seconds(10))?
+                defer data.release()
+                assert data.get().length() > 0u64
+                assert data.get().is_equal_to_data(there.get())
+            }
+        }
+    }
+}
+
+test "a file that is not there is an error of the request" {
+    provide { LiveRequests } {
+        objc.with_autorelease_pool() {
+            let session = NsUrlSession.shared_session()
+            defer session.release()
+            let url = NsUrl.from_path("/no/such/file")
+            defer url.release()
+            let (domain, message) = try {
+                session.get().data(url.get(), std.time.seconds(10))?.release()
+                ("none", "")
+            } catch {
+                objc.CocoaError { domain, message, .. } => (domain.clone(), message.clone())
+                objc.NoAnswer { .. } => ("no answer", "")
+            }
+            assert domain == "NSURLErrorDomain"
+            assert message.len() > 0
+        }
+    }
+}
+
+test "a server that never answers is not waited for longer than asked" {
+    provide { LiveOnMac } {
+        objc.with_autorelease_pool() {
+            let port = silent_port()
+            defer port.release()
+            let url = url_of_port(port.get())
+            defer url.release()
+            let session = NsUrlSession.shared_session()
+            defer session.release()
+            let how = try {
+                session.get().data(url.get(), std.time.millis(200))?.release()
+                "answered"
+            } catch {
+                objc.NoAnswer { .. } => "no answer"
+                objc.CocoaError { message, .. } => message.clone()
+            }
+            assert how == "no answer"
+            port.get().as_ns_port().invalidate()
+        }
+    }
+}
+
+test "a cancelled request says so" {
+    provide { LiveOnMac } {
+        objc.with_autorelease_pool() {
+            let port = silent_port()
+            defer port.release()
+            let url = url_of_port(port.get())
+            defer url.release()
+            let session = NsUrlSession.shared_session()
+            defer session.release()
+            let reply = objc.Reply.new()
+            defer reply.end()
+            let to = reply.to()
+            let made = session.get().data_task_with_url_completion_handler(
+                url.get(),
+                Blocks.of_optional_optional_optional { data, _, failed =>
+                    to.put_bool(0, data is .Some(_))
+                    to.put(1, failed)
+                    to.finish()
+                },
+            )
+            let task = NsUrlSessionTask.upcast(move made)
+            defer task.release()
+            assert task.get().state() == .Suspended
+            task.get().resume()
+            assert task.get().state() == .Running
+            assert (try reply.wait(std.time.millis(50))) is .Err(_)
+
+            task.get().cancel()
+            assert (try reply.wait(std.time.seconds(5))) is .Ok(_)
+            assert !reply.bool_at(0)
+            let r = try reply.check(1)
+            assert r is .Err(_)
+            if r is .Err(e) {
+                assert e.domain == "NSURLErrorDomain"
+                assert e.code == NS_URL_ERROR_CANCELLED
+                assert e.message == "cancelled"
+            }
+            port.get().as_ns_port().invalidate()
+        }
+    }
+}
+
+test "a request keeps what it is told" {
+    provide { LiveRequests } {
+        objc.with_autorelease_pool() {
+            let url = url_of("https://example.com/a?b=1")
+            defer url.release()
+            let r = NsMutableUrlRequest.request_with_url_cache_policy(url.get(), .ReloadIgnoringLocalCacheData, 30.0)
+            defer r.release()
+            let plain = r.get().as_ns_url_request()
+            assert plain.cache_policy() == .ReloadIgnoringLocalCacheData
+            assert plain.timeout_interval() == 30.0
+            let back = plain.url()
+            assert back is .Some(_)
+            if move back is .Some(u) {
+                assert u.get().to_str() == "https://example.com/a?b=1"
+                u.release()
+            }
+
+            r.get().set_timeout_interval(12.5)
+            assert plain.timeout_interval() == 12.5
+            r.get().set_cache_policy(.UseProtocolCachePolicy)
+            assert plain.cache_policy() == .UseProtocolCachePolicy
+            for handled in [false, true] {
+                r.get().set_http_should_handle_cookies(handled)
+                assert plain.http_should_handle_cookies() == handled
+            }
+        }
+    }
+}
+
+test "a request gets until it is told to post" {
+    provide { LiveRequests } {
+        objc.with_autorelease_pool() {
+            let url = url_of("https://example.com/")
+            defer url.release()
+            let r = NsMutableUrlRequest.request_with_url(url.get())
+            defer r.release()
+            let first = r.get().as_ns_url_request().http_method()
+            assert first is .Some(_)
+            if move first is .Some(m) {
+                assert m.get().to_str() == "GET"
+                m.release()
+            }
+            let post = NsString.from_str("POST")
+            defer post.release()
+            r.get().set_http_method(post.get())
+            let second = r.get().as_ns_url_request().http_method()
+            assert second is .Some(_)
+            if move second is .Some(m) {
+                assert m.get().to_str() == "POST"
+                m.release()
+            }
+        }
+    }
+}
+
+test "a header added twice has both values" {
+    provide { LiveRequests } {
+        objc.with_autorelease_pool() {
+            let url = url_of("https://example.com/")
+            defer url.release()
+            let r = NsMutableUrlRequest.request_with_url(url.get())
+            defer r.release()
+            let field = NsString.from_str("X-Colour")
+            defer field.release()
+            for (value, all) in [("red", "red"), ("blue", "red,blue")] {
+                let v = NsString.from_str(value)
+                defer v.release()
+                r.get().add_value(v.get(), field.get())
+                let got = r.get().as_ns_url_request().value_for_http_header_field(field.get())
+                assert got is .Some(_)
+                if move got is .Some(g) {
+                    assert g.get().to_str() == all
+                    g.release()
+                }
+            }
+        }
+    }
+}
+
+test "a response has its status and its headers" {
+    provide { LiveRequests } {
+        objc.with_autorelease_pool() {
+            let url = url_of("https://example.com/")
+            defer url.release()
+            let version = NsString.from_str("HTTP/1.1")
+            defer version.release()
+            let fields = NsDictionary.of_strs([("X-Colour", "red")])
+            defer fields.release()
+            let made = NsHttpUrlResponse.with_url_status_code(
+                url.get(),
+                200,
+                .Some(version.get()),
+                .Some(fields.get()),
+            )
+            assert made is .Some(_)
+            let .Some(r) = move made else { return }
+            defer r.release()
+            assert r.get().status_code() == 200
+            let all = r.get().all_header_fields()
+            defer all.release()
+            assert all.get().count() == 1u64
+            assert header(r.get(), "x-colour") == .Some("red")
+            assert header(r.get(), "X-Absent") is .None
+        }
+    }
+}
+
+test "a status code has a name" {
+    provide { LiveRequests } {
+        objc.with_autorelease_pool() {
+            for (code, name) in [(404i64, "not found"), (200, "no error")] {
+                let s = NsHttpUrlResponse.localized_string_for_status_code(code)
+                defer s.release()
+                assert s.get().to_str() == name
+            }
+        }
+    }
+}
+
+test "a cached response is the response and its data" {
+    provide { LiveRequests } {
+        objc.with_autorelease_pool() {
+            let url = url_of("https://example.com/cached")
+            defer url.release()
+            let encoding = NsString.from_str("utf-8")
+            defer encoding.release()
+            let data = NsData.from_bytes(b"fourteen bytes")
+            defer data.release()
+            let response = NsUrlResponse.with_url(url.get(), .None, 14, .Some(encoding.get()))
+            defer response.release()
+            let cached = NsCachedUrlResponse.with_response(response.get(), data.get())
+            defer cached.release()
+
+            let kept = cached.get().data()
+            defer kept.release()
+            assert kept.get().to_vec() == b"fourteen bytes"
+            assert !objc.release_some(move cached.get().user_info())
+            assert cached.get().storage_policy() == .Allowed
+            let r = cached.get().response()
+            defer r.release()
+            let from = r.get().url()
+            assert from is .Some(_)
+            if move from is .Some(u) {
+                assert u.get().to_str() == "https://example.com/cached"
+                u.release()
+            }
+        }
+    }
+}
+
+test "a cookie is made from its properties" {
+    provide { LiveRequests } {
+        objc.with_autorelease_pool() {
+            let whole = NsDictionary.of_strs([
+                ("Name", "session"),
+                ("Value", "abc123"),
+                ("Path", "/"),
+                ("Domain", "example.com"),
+            ])
+            defer whole.release()
+            let made = NsHttpCookie.cookie_with_properties(whole.get())
+            assert made is .Some(_)
+            if move made is .Some(cookie) {
+                defer cookie.release()
+                let name = cookie.get().name()
+                defer name.release()
+                assert name.get().to_str() == "session"
+                let value = cookie.get().value()
+                defer value.release()
+                assert value.get().to_str() == "abc123"
+            }
+            // Without a path and a domain it is none.
+            let part = NsDictionary.of_strs([("Name", "session"), ("Value", "abc123")])
+            defer part.release()
+            assert !objc.release_some(move NsHttpCookie.cookie_with_properties(part.get()))
+        }
+    }
+}
+
+test "a socket message is text or bytes" {
+    provide { LiveRequests } {
+        objc.with_autorelease_pool() {
+            let text = NsString.from_str("hello")
+            defer text.release()
+            let said = NsUrlSessionWebSocketMessage.with_string(text.get())
+            defer said.release()
+            assert said.get().type_() == .String
+            assert !objc.release_some(move said.get().data())
+            let s = said.get().string()
+            assert s is .Some(_)
+            if move s is .Some(it) {
+                assert it.get().to_str() == "hello"
+                it.release()
+            }
+
+            let bytes = NsData.from_bytes([1u8, 2, 3])
+            defer bytes.release()
+            let sent = NsUrlSessionWebSocketMessage.with_data(bytes.get())
+            defer sent.release()
+            assert sent.get().type_() == .Data
+            assert !objc.release_some(move sent.get().string())
+            let d = sent.get().data()
+            assert d is .Some(_)
+            if move d is .Some(it) {
+                assert it.get().to_vec() == [1u8, 2, 3]
+                it.release()
+            }
+        }
+    }
+}
+
+test "a configuration may use a very slow network" {
+    provide { LiveRequests } {
+        objc.with_autorelease_pool() {
+            let c = NsUrlSessionConfiguration.default_session_configuration()
+            defer c.release()
+            try {
+                provide { objc.Os26_1.Checked } {
+                    for allowed in [true, false] {
+                        c.get().set_allows_ultra_constrained_network_access(allowed)
+                        assert c.get().allows_ultra_constrained_network_access() == allowed
+                    }
+                }
+            } catch { objc.TooOld { .. } => {} }
+        }
+    }
+}
+
+test "a file is to be read or to be written" {
+    provide { LiveOnMac } {
+        objc.with_autorelease_pool() {
+            let url = NsUrl.from_path("/nowhere/at all.txt")
+            defer url.release()
+            let intents: Vec<objc.Owned<NsFileAccessIntent>> = []
+            intents.push(NsFileAccessIntent.reading_intent_with_url(url.get(), std.Flags.empty()))
+            intents.push(NsFileAccessIntent.writing_intent_with_url(url.get(), std.Flags.empty()))
+            for intent in move intents {
+                defer intent.release()
+                let to = intent.get().url()
+                defer to.release()
+                assert to.get().to_str() == "file:///nowhere/at%20all.txt"
+            }
+        }
+    }
+}

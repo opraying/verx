@@ -1,0 +1,99 @@
+namespace sessions
+
+const SITE: str = "https://notes.example.com"
+const GOOD: str = "good-token"
+
+/// Knows one token.
+layer One: Sessions {
+    fn start(_user: str, _device: str, _before: str) -> std.Redacted<str> fails { Broken } { fail Broken { why: "" } }
+    fn who(token: str) -> Option<Session> fails { Broken } { if token == "down" { fail Broken { why: "secret" } }; if token == GOOD { .Some(Session { user: "ann", device: "", since: 1, fresh: false }) } else { .None } }
+    fn end(_token: str) fails { Broken } {}
+    fn end_all(_user: str) fails { Broken } {}
+}
+/// Says who came.
+fn site_of(url: str) -> Site { Site.of(url) catch { _ => Site { url: "refused" } } }
+layer Said: http.App needs { Sessions } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Get, "/", 0)?; b.add(.Post, "/", 1)?; b.add(.Delete, "/", 2)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let came = come_in(req, site_of(SITE)) catch { no => return no.response() }
+        provide { Me.Of(came) } { match try Me.session() { .Ok(s) => http.Response.ok(s.user.clone()), .Err(no) => no.response() } }
+    }
+}
+fn asked(method: http.Method, headers: [(str, str)]) -> str needs { Sessions } {
+    let r = http.TestReq.new(method, "/")
+    for (name, value) in headers { r = r.header(name, value) }
+    let got = provide { Said } { http.call_req(r) }
+    "${got.status} ${got.body_text() ?? ""}".trim().clone()
+}
+
+test "CSRF: with a cookie nothing is changed for a page of another site, or for one that does not say where it is" {
+    provide { One } {
+        let cookie = ("Cookie", "a=1; __Host-session=$GOOD")
+        assert asked(.Get, [cookie.clone()]) == "200 ann"
+        assert asked(.Post, [cookie.clone(), ("Sec-Fetch-Site", "same-origin")]) == "200 ann"
+        assert asked(.Post, [cookie.clone(), ("Origin", SITE)]) == "200 ann"
+        let others: Vec<Vec<(str, str)>> = [
+            [cookie.clone()]
+            [cookie.clone(), ("Sec-Fetch-Site", "cross-site")]
+            // Another server of the same owner, perhaps of somebody else's making.
+            [cookie.clone(), ("Sec-Fetch-Site", "same-site")]
+            [cookie.clone(), ("Sec-Fetch-Site", "none")]
+            [cookie.clone(), ("Origin", "https://evil.example")]
+            [cookie.clone(), ("Origin", "null")]
+            [cookie.clone(), ("Origin", "http://notes.example.com")]
+            [cookie.clone(), ("Origin", "https://notes.example.com.evil.example")]
+            [cookie.clone(), ("Sec-Fetch-Site", "same-origin"), ("Origin", "https://evil.example")]
+            [cookie.clone(), ("Sec-Fetch-Site", "cross-site"), ("Origin", SITE)]
+        ]
+        for other in others {
+            assert asked(.Post, other).starts_with("403")
+            assert asked(.Delete, other).starts_with("403")
+        }
+    }
+}
+
+test "signing somebody in from another site: a page there is refused even without a cookie, an app is not" {
+    provide { One } {
+        assert asked(.Post, [("Sec-Fetch-Site", "cross-site")]).starts_with("403")
+        assert asked(.Post, [("Origin", "https://evil.example")]).starts_with("403")
+        assert asked(.Post, []).starts_with("401")
+        assert asked(.Post, [("Authorization", "Bearer $GOOD")]) == "200 ann"
+    }
+}
+
+test "the address that the request names is not believed" {
+    provide { One } { assert asked(.Post, [("Cookie", "__Host-session=$GOOD"), ("X-Forwarded-Host", "evil.example"), ("Origin", "https://evil.example")]).starts_with("403") }
+}
+
+test "a cookie and a token at once are refused, and what is no token is nobody" {
+    provide { One } {
+        assert asked(.Get, [("Cookie", "__Host-session=$GOOD"), ("Authorization", "Bearer $GOOD")]).starts_with("400")
+        assert asked(.Get, [("Cookie", "__Host-session=$GOOD"), ("Authorization", "Basic YTpi")]).starts_with("400")
+        for (name, value) in [("Cookie", "session=$GOOD"), ("Cookie", "__Host-session="), ("Authorization", GOOD), ("Authorization", "Basic $GOOD"), ("Authorization", "Bearer other")] { assert asked(.Get, [(name.clone(), value.clone())]).starts_with("401") }
+        assert asked(.Get, []).starts_with("401")
+    }
+}
+
+test "when the database is away nobody is let in, and why is not told" {
+    provide { One } { let got = asked(.Get, [("Authorization", "Bearer down")]); assert got.starts_with("503") && !got.contains("secret") }
+}
+
+test "what matters most takes a new sign-in" {
+    let (old, new) = (Session { user: "ann", device: "", since: 1, fresh: false }, Session { user: "ann", device: "", since: 1, fresh: true })
+    provide { Me.Of(Came { session: .Some(old), token: "" }) } { assert (try Me.just_signed_in()) == .Err(.SignInAgain) }
+    provide { Me.Of(Came { session: .Some(new.clone()), token: "" }) } { assert (try Me.just_signed_in()) == .Ok(new) }
+    provide { Me.Nobody } { assert (try Me.just_signed_in()) == .Err(.Nobody) && (try Me.session()) == .Err(.Nobody) }
+}
+
+test "the cookie is for this server alone, no script reads it, and a log does not have it" {
+    let token = std.Redacted.new<str>(GOOD.clone())
+    assert "$token" == "<REDACTED>"
+    let set = with_cookie(http.Response.no_content(), site_of(SITE), token, Rules {}).header("Set-Cookie") ?? ""
+    assert set.starts_with("__Host-session=$GOOD; Path=/; Max-Age=2592000;")
+    for part in ["; Secure", "; HttpOnly", "; SameSite=Lax"] { assert set.contains(part) }
+    assert !set.contains("Domain")
+    assert (without_cookie(http.Response.no_content(), site_of(SITE)).header("Set-Cookie") ?? "").starts_with("__Host-session=; Path=/; Max-Age=0;")
+    // Only for trying it out: a browser takes no `__Host-` without https.
+    assert (with_cookie(http.Response.no_content(), site_of("http://localhost:8080"), token, Rules {}).header("Set-Cookie") ?? "").starts_with("session=$GOOD;")
+    assert Refused.Nobody.response().header("Cache-Control") == .Some("no-store")
+}

@@ -1,0 +1,122 @@
+/// Streams that go by a schedule of Blood's own package `schedule`.
+namespace fx.stream
+
+/// The value as this function's own, so that a generic one may be put into a field.
+@inline priv fn kept<T: std.Storable>(move x: Option<T>) -> Option<T> { let slot = move x; std.mem.replace<Option<T>>(mut slot, .None) }
+
+/// A schedule at work: it starts with the first question.
+priv struct Plan { how: schedule.Schedule, run: Option<schedule.Driver>, dice: std.rand.Rng }
+priv fn plan(move how: schedule.Schedule, seed: u64) -> Plan { Plan { how: move how, run: .None, dice: std.rand.seeded(seed) } }
+/// When the next turn is; `None` when there is none.
+priv fn Plan.next(mut p: Plan, now: u64) -> Option<u64> {
+    let run = std.mem.replace<Option<schedule.Driver>>(mut p.run, .None) ?? p.how.start_at(now)
+    let step = run.step(now, p.dice.next(), .None)
+    p.run = .Some(move run)
+    match step { .Continue { delay_ns, .. } => .Some(std.u64.saturating_add(now, delay_ns)), .Done => .None }
+}
+priv fn Plan.start(mut p: Plan, now: u64) { if p.run is .None { p.run = .Some(p.how.start_at(now)) } }
+
+pub linear struct Paced<S, A> { priv src: S, priv held: Option<A>, priv due: u64, priv plan: Plan }
+impl<S: ?Discard + Source<A, X>, A: std.Storable, X> Source<A, X> for Paced<S, A> {
+    fn fetch(mut s: Paced<S, A>, mut t: Time) -> Step<A, X> {
+        s.plan.start(t.now())
+        loop {
+            if s.held is .Some(_) {
+                if t.now() < s.due { t.wake_at(s.due); break .Wait }
+                if std.mem.replace<Option<A>>(mut s.held, .None) is .Some(value) { break .Item { value } }
+            }
+            match s.src.fetch(mut t) {
+                .Item { value } => match s.plan.next(t.now()) { .Some(due) => { s.held = kept<A>(.Some(value)); s.due = due }, .None => break .End }
+                .Wait => break .Wait
+                .End => break .End
+                .Failed { error } => break .Failed { error }
+            }
+        }
+    }
+    fn close(move s: Paced<S, A>) { let Paced { src, held: _, due: _, plan: _ } = move s; Source.close(move src) }
+}
+impl<S: ?Discard + Rest, A> Rest for Paced<S, A> {
+    // While an item is held back nobody asks the source, so there is only the time to wait for.
+    fn rest(mut s: Paced<S, A>, ns: u64) -> bool { if s.held is .None { s.src.rest(ns) } else { false } }
+    fn has_rest(s: Paced<S, A>) -> bool { s.held is .None && s.src.has_rest() }
+}
+/// `s`, but holds each item for as long as the schedule says, and ends with the schedule. Schedules are those of Blood's own
+/// package `schedule`. `seed` is for one with jitter: give each client another one.
+pub fn paced<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X>(move s: Stream<S, P, A, B, X>, move how: schedule.Schedule, seed: u64 = 0) -> Stream<Paced<Stream<S, P, A, B, X>, B>, Start<B, X>, B, B, X> {
+    from_source<Paced<Stream<S, P, A, B, X>, B>, B, X>(Paced { src: move s, held: .None, due: 0, plan: plan(move how, seed) })
+}
+
+pub struct Turns { priv plan: Plan, priv due: Option<u64>, priv n: u64, priv first: bool, priv over: bool }
+impl Source<u64, std.tasks.NoError> for Turns {
+    fn fetch(mut s: Turns, mut t: Time) -> Step<u64, std.tasks.NoError> {
+        if s.over { return .End }
+        s.plan.start(t.now())
+        if s.first { s.first = false; s.due = .Some(t.now()) }
+        if s.due is .None { s.due = s.plan.next(t.now()) }
+        match s.due {
+            .None => { s.over = true; .End }
+            .Some(due) => if t.now() < due { t.wake_at(due); .Wait } else { s.due = .None; s.n = s.n + 1; .Item { value: s.n - 1 } }
+        }
+    }
+    fn close(move s: Turns) { let Turns { plan: _, due: _, n: _, first: _, over: _ } = move s }
+}
+impl Rest for Turns { fn rest(mut s: Turns, ns: u64) -> bool { false } fn has_rest(s: Turns) -> bool { false } }
+/// 0, 1, 2 and so on at the times that the schedule gives, until it is done.
+pub fn on_schedule(move how: schedule.Schedule, seed: u64 = 0) -> Stream<Turns, Start<u64, std.tasks.NoError>, u64, u64, std.tasks.NoError> {
+    from_source<Turns, u64, std.tasks.NoError>(Turns { plan: plan(move how, seed), due: .None, n: 0, first: false, over: false })
+}
+
+/// `made` is empty between two runs.
+pub linear struct Again<C, S> { priv with: C, priv make: fn(move C, u64) -> S, priv made: Vec<S>, priv due: u64, priv n: u64, priv plan: Plan, priv retries: bool, priv gave: bool, priv over: bool }
+impl<C: std.Clone + std.Storable, S: ?Discard + Source<A, X>, A, X> Source<A, X> for Again<C, S> {
+    fn fetch(mut s: Again<C, S>, mut t: Time) -> Step<A, X> {
+        if s.over { return .End }
+        s.plan.start(t.now())
+        loop {
+            if s.made.len() == 0 {
+                if t.now() < s.due { t.wake_at(s.due); break .Wait }
+                let make = s.make
+                // A copy out of a slot of its own: only that is known to borrow nothing.
+                let with: Option<C> = .Some(s.with.clone())
+                if std.mem.replace<Option<C>>(mut with, .None) is .Some(with) { Vec.push_linear<S>(mut s.made, make(move with, s.n)) }
+                s.n = s.n + 1
+                s.gave = false
+            }
+            let last: Option<X> = .None
+            match s.made[0].fetch(mut t) {
+                // A run that works starts the schedule anew for the next failure.
+                .Item { value } => { s.gave = true; if s.retries { s.plan.run = .Some(s.plan.how.start_at(t.now())) }; break .Item { value } }
+                .Wait => break .Wait
+                .End => if s.retries { s.over = true; break .End }
+                .Failed { error } => if s.retries { last = .Some(move error) } else { s.over = true; break .Failed { error } }
+            }
+            match s.made.try_pop() { .Some(used) => Source.close(move used), .None => () }
+            match s.plan.next(t.now()) {
+                // Runs that give nothing, one after another with no pause, must not keep the end forever.
+                .Some(due) => { s.due = due; if !s.gave { t.wake_at(due); break .Wait } }
+                .None => { s.over = true; match last { .Some(error) => break .Failed { error }, .None => break .End } }
+            }
+        }
+    }
+    fn close(move s: Again<C, S>) {
+        let Again { with: _, make: _, made, due: _, n: _, plan: _, retries: _, gave: _, over: _ } = move s
+        Vec.drain_with(move made) { move used => Source.close(move used) }
+    }
+}
+impl<C, S: ?Discard + Rest> Rest for Again<C, S> {
+    fn rest(mut s: Again<C, S>, ns: u64) -> bool { if s.made.len() > 0 { s.made[0].rest(ns) } else { false } }
+    fn has_rest(s: Again<C, S>) -> bool { if s.made.len() > 0 { s.made[0].has_rest() } else { false } }
+}
+/// The stream that `make` gives; when it fails, waits as the schedule says and makes it anew. The failure comes
+/// through once the schedule is done. Items that came before a failure stay. `make` gets a copy of `with` and how many
+/// runs there were before.
+/// To repeat what reads and writes, call a function that runs the stream from `schedule.retry`.
+pub fn retry<C: std.Clone + std.Storable, S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X>(move how: schedule.Schedule, move with: C, make: fn(move C, u64) -> Stream<S, P, A, B, X>, seed: u64 = 0) -> Stream<Again<C, Stream<S, P, A, B, X>>, Start<B, X>, B, B, X> {
+    from_source<Again<C, Stream<S, P, A, B, X>>, B, X>(Again { with: move with, make, made: Vec.new_linear(), due: 0, n: 0, plan: plan(move how, seed), retries: true, gave: false, over: false })
+}
+/// Like `retry`, but makes the stream anew when it ends, and stops when it fails.
+pub fn repeat<C: std.Clone + std.Storable, S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X>(move how: schedule.Schedule, move with: C, make: fn(move C, u64) -> Stream<S, P, A, B, X>, seed: u64 = 0) -> Stream<Again<C, Stream<S, P, A, B, X>>, Start<B, X>, B, B, X> {
+    from_source<Again<C, Stream<S, P, A, B, X>>, B, X>(Again { with: move with, make, made: Vec.new_linear(), due: 0, n: 0, plan: plan(move how, seed), retries: false, gave: false, over: false })
+}
+impl<S: ?Discard + Fed<I>, A, I> Fed<I> for Paced<S, A> { fn accept(mut s: Paced<S, A>, mut from_: Inlet<I>) -> bool { s.src.accept(mut from_) } }
+impl<S: ?Discard + Endable, A> Endable for Paced<S, A> { fn no_more(mut s: Paced<S, A>) { s.src.no_more() } }

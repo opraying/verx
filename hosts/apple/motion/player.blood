@@ -1,0 +1,332 @@
+/// Hands changes to Core Animation, which plays them without the app.
+namespace ui_motion_ca
+
+/// Seconds, longer than any app runs.
+const FOREVER: f64 = 1.0e9
+
+/// Plays changes on layers and knows when a way out is over. Main thread only.
+pub struct Player {
+    /// Names the animations that add up; each needs a key of its own.
+    serial: u64 = 0
+    /// Nodes on their way out, and the media time that ends it.
+    leaving: Vec<(u32, f64)> = []
+    /// Springs on their way, for Core Animation does not tell how fast something moves.
+    springs: Vec<Under> = []
+    /// The media time where it was stopped, to go on step by step: for one who records. See `stop_clock`.
+    stopped: Option<f64> = .None
+}
+
+/// What `layer` plays since the media time `began`. A layer that is gone may have left its number to another one, so what is said here
+/// holds only while something plays there.
+struct Under { layer: u64, change: ui_motion.Change, began: f64 }
+
+pub fn Player.new() -> Player { Player {} }
+
+/// From now on it is `at` for this player, and for `layer` and all in it, until this says something else: a frame can then be drawn of any
+/// moment, however long that takes. Never set back while something plays.
+pub fn Player.stop_clock(mut p: Player, layer: quartzcore.CaLayer, at: f64) needs { quartzcore.QuartzCore } {
+    p.stopped = .Some(at)
+    layer.set_speed(0.0f32)
+    layer.set_time_offset(at)
+}
+
+/// The media time now, for `cycle` as well.
+pub fn Player.now(p: Player) -> f64 needs { quartzcore.QuartzCore } { p.stopped ?? quartzcore.ca_current_media_time() }
+
+/// Show `change` on `layer`, which has its final value already, and return the seconds it takes.
+/// `stays`: the end is seen until the layer goes, for a way out.
+pub fn Player.play(mut p: Player, layer: quartzcore.CaLayer, change: ui_motion.Change, stays: bool) -> f64 needs { Stage } {
+    let path = key_path(change.channel)
+    let key = path.clone()
+    let next = change.clone()
+    if change.mode is .Add {
+        p.serial += 1
+        key = "$path#${p.serial}"
+    } else if is_playing(layer, path) {
+        // From where it is seen.
+        let now = shown(layer, change.channel)
+        if now is .None { now = p.reckoned(layer, change.channel) }
+        if now is .Some(at) { next = change.taking_over(at, p.speed(layer, change.channel) ?? at.less(at)) }
+    }
+    if change.mode is .Replace { p.remember(layer, next) }
+    let .Some(play) = next.playable() else {
+        // On the way out, and at its end already: the layer holds the value from before, which is not to be seen again.
+        if stays && change.mode is .Replace && !change.is_idle() { p.rest_at(layer, path, change); return change.lasts() }
+        if change.mode is .Replace { stop(layer, path) }
+        return 0.0
+    }
+    let a = animation_of(play, path) { s => object_of(play.channel, s) }
+    a.get().set_additive(play.additive)
+    p.begin(layer, key, a.get().as_ca_animation(), play, stays)
+    a.release()
+    play.delay + play.duration
+}
+
+/// The same for one that begins where `halt` has just stopped the one before: it goes on from there as fast as that went.
+pub fn Player.play_on(mut p: Player, layer: quartzcore.CaLayer, change: ui_motion.Change, stays: bool) -> f64 needs { Stage } {
+    match p.speed(layer, change.channel) { .Some(fast) => p.play(layer, change.taking_over(change.from.clone(), fast), stays), .None => p.play(layer, change, stays) }
+}
+
+fn Player.rest_at(p: Player, layer: quartzcore.CaLayer, path: str, change: ui_motion.Change) needs { Stage } {
+    let play = ui_motion.Playable { channel: change.channel, additive: false, delay: 0.0, duration: change.lasts(), motion: .Tween { from: change.to, to: change.to, pace: .Linear } }
+    let a = animation_of(play, path) { s => object_of(play.channel, s) }
+    p.begin(layer, path, a.get().as_ca_animation(), play, true)
+    a.release()
+}
+
+/// Where a spring must be: a layer has nothing to say of that before it was on the screen.
+fn Player.reckoned(p: Player, layer: quartzcore.CaLayer, channel: ui_motion.Channel) -> Option<ui_motion.Sample> needs { quartzcore.QuartzCore } {
+    let now = p.now()
+    for u in p.springs { if u.layer == layer.handle().address() && u.change.channel == channel { return .Some(u.change.at(now - u.began)) } }
+    .None
+}
+
+fn Player.speed(p: Player, layer: quartzcore.CaLayer, channel: ui_motion.Channel) -> Option<ui_motion.Sample> needs { quartzcore.QuartzCore } {
+    let now = p.now()
+    for u in p.springs { if u.layer == layer.handle().address() && u.change.channel == channel { return .Some(u.change.speed_at(now - u.began)) } }
+    .None
+}
+
+fn Player.remember(mut p: Player, layer: quartzcore.CaLayer, change: ui_motion.Change) needs { quartzcore.QuartzCore } {
+    let now = p.now()
+    let channel = change.channel
+    p.springs.retain({ u => now - u.began < u.change.lasts() && !(u.layer == layer.handle().address() && u.change.channel == channel) })
+    if !change.is_idle() && !(change.from is .Color { .. }) { p.springs.push(Under { layer: layer.handle().address(), change: change.clone(), began: now }) }
+}
+
+/// For letters and symbols, which are a picture to Core Animation: what `layer` shows after this turn of the event loop comes in over
+/// what it shows now, as fast as `change` says. In between each letter has a color between the two.
+pub fn Player.fade(mut p: Player, layer: quartzcore.CaLayer, change: ui_motion.Change) -> f64 needs { Stage } {
+    let .Some(play) = change.playable() else { return 0.0 }
+    let a = quartzcore.CaTransition.animation()
+    let kind = foundation.NsString.from_str("fade")
+    a.get().set_type(kind.get())
+    kind.release()
+    // A spring goes nearly all of its way at first.
+    let pace = pace_of(if play.motion is .Tween { pace, .. } { pace } else { .Cubic { x1: 0.0, y1: 0.0, x2: 0.2, y2: 1.0 } })
+    a.get().as_ca_animation().set_timing_function(.Some(pace.get()))
+    pace.release()
+    p.begin(layer, key_path(.TextColor), a.get().as_ca_animation(), play, false)
+    a.release()
+    play.delay + play.duration
+}
+
+/// The same for a number the layer shows as the outline of its shadow.
+/// Every outline `draw` makes must have the same corners and sides, for Core Animation moves them point by point.
+pub fn Player.play_outline(mut p: Player, layer: quartzcore.CaLayer, change: ui_motion.Change, stays: bool, draw: |f64| -> objc.Owned<coregraphics.CgPath> from { draw }) -> f64 needs { Stage } {
+    p.play_path(layer, key_path(change.channel), change, stays, draw)
+}
+
+/// The same for the outline `path` of a layer, "path" of a shape and "shadowPath" of any, whatever the number stands for.
+pub fn Player.play_path(mut p: Player, layer: quartzcore.CaLayer, path: str, change: ui_motion.Change, stays: bool, draw: |f64| -> objc.Owned<coregraphics.CgPath> from { draw }) -> f64 needs { Stage } {
+    let .Some(play) = change.playable() else { stop(layer, path); return 0.0 }
+    let a = animation_of(play, path) { s => foundation.NsObject.upcast(move draw(match s { .Number(n) => n, _ => 0.0 })) }
+    if !(play.motion is .Keys { .. }) && is_playing(layer, path) && layer.presentation_layer() is .Some(seen) {
+        let key = foundation.NsString.from_str(path)
+        if seen.get().as_ns_object().value_for_key_path(key.get()) is .Some(now) {
+            a.handle().to<quartzcore.CaBasicAnimation>().set_from_value(.Some(now.get()))
+            now.release()
+        }
+        key.release()
+        seen.release()
+    }
+    p.begin(layer, path, a.get().as_ca_animation(), play, stays)
+    a.release()
+    play.delay + play.duration
+}
+
+/// `node` is on its way out for that many seconds, or for as long as was said before.
+pub fn Player.leave(mut p: Player, node: u32, seconds: f64) needs { quartzcore.QuartzCore } {
+    let end = p.now() + seconds
+    for l in p.leaving { if l.0 == node { end = end.max(l.1) } }
+    p.forget(node)
+    p.leaving.push((node, end))
+}
+
+/// Keep `channel` at `s` whatever the owner of the layer writes to it: AppKit resets the transform
+/// of a view's layer when it likes. What `play` starts later goes on top.
+pub fn hold(layer: quartzcore.CaLayer, channel: ui_motion.Channel, s: ui_motion.Sample) needs { Stage } {
+    let path = key_path(channel)
+    let key = foundation.NsString.from_str(path)
+    let a = quartzcore.CaBasicAnimation.animation_with_key_path(.Some(key.get()))
+    key.release()
+    set_ends(a.get(), move object_of(channel, s), move object_of(channel, s))
+    add_to(layer, "hold.$path", a.get().as_ca_animation(), FOREVER, true)
+    a.release()
+}
+
+/// The transform of the layer itself, which nobody sees while `hold` shows one: UIKit looks for a finger by it.
+pub fn place(layer: quartzcore.CaLayer, s: ui_motion.Sample) needs { Stage } { layer.set_transform(transform_of(s)) }
+
+/// The layer shows its own value of `channel` again.
+pub fn let_go(layer: quartzcore.CaLayer, channel: ui_motion.Channel) needs { quartzcore.QuartzCore } { stop(layer, "hold.${key_path(channel)}") }
+
+/// Stop what `play` started on `channel`, and return what it showed. None if nothing was playing.
+pub fn halt(layer: quartzcore.CaLayer, channel: ui_motion.Channel) -> Option<ui_motion.Sample> needs { Stage } {
+    let path = key_path(channel)
+    if !is_playing(layer, path) { return .None }
+    let now = shown(layer, channel)
+    stop(layer, path)
+    now
+}
+
+/// Play one channel of `c` as if it had begun at `begun`, a media time. One with a higher number covers the others.
+pub fn cycle(layer: quartzcore.CaLayer, c: ui_motion.Cycle, play: ui_motion.Playable, number: u64, begun: f64) needs { Stage } {
+    let path = key_path(play.channel)
+    let a = animation_of(play, path) { s => object_of(play.channel, s) }
+    go_round(layer, "cycle.$number.$path", a.get().as_ca_animation(), c, play.duration, begun)
+    a.release()
+}
+
+/// The same for a number the layer shows as the outline of its shadow; see `Player.play_outline`.
+pub fn cycle_outline(layer: quartzcore.CaLayer, c: ui_motion.Cycle, play: ui_motion.Playable, number: u64, begun: f64, draw: |f64| -> objc.Owned<coregraphics.CgPath> from { draw }) needs { Stage } {
+    let path = key_path(play.channel)
+    let a = animation_of(play, path) { s => foundation.NsObject.upcast(move draw(match s { .Number(n) => n, _ => 0.0 })) }
+    go_round(layer, "cycle.$number.$path", a.get().as_ca_animation(), c, play.duration, begun)
+    a.release()
+}
+
+/// Stop all that `cycle` started on `layer`.
+pub fn uncycle(layer: quartzcore.CaLayer) needs { quartzcore.QuartzCore } {
+    let .Some(keys) = layer.animation_keys() else { return }
+    let ours: Vec<str> = []
+    for i in 0..keys.get().count() {
+        let key = keys.get().object_at_index(i)
+        let text = key.handle().to<foundation.NsString>().to_str()
+        if text.starts_with("cycle.") { ours.push(text) }
+        key.release()
+    }
+    keys.release()
+    for key in ours { stop(layer, key) }
+}
+
+fn go_round(layer: quartzcore.CaLayer, key: str, a: quartzcore.CaAnimation, c: ui_motion.Cycle, duration: f64, begun: f64) needs { quartzcore.QuartzCore } {
+    let name = foundation.NsString.from_str(key)
+    let mode = foundation.NsString.from_str(match (c.before, c.after) { (true, true) => "both", (true, false) => "backwards", (false, true) => "forwards", _ => "removed" })
+    a.set_begin_time(begun + c.delay)
+    a.set_duration(duration)
+    a.set_repeat_count((c.count ?? FOREVER).to_f32())
+    a.set_fill_mode(mode.get())
+    // One that never ends stays where the system clears away the others: iOS does when the app goes to the background.
+    a.set_removed_on_completion(!c.after && c.count is .Some(_))
+    layer.add_animation(a, .Some(name.get()))
+    mode.release()
+    name.release()
+}
+
+/// The nodes whose way out is over, once each.
+pub fn Player.take_gone(mut p: Player) -> Vec<u32> needs { quartzcore.QuartzCore } {
+    let now = p.now()
+    let out = [l.0 for l in p.leaving if l.1 <= now]
+    p.leaving.retain({ l => l.1 > now })
+    out
+}
+
+/// Seconds until `take_gone` has something, if anything is leaving.
+pub fn Player.next_gone(p: Player) -> Option<f64> needs { quartzcore.QuartzCore } {
+    if p.leaving.is_empty() { return .None }
+    let first = p.leaving[0].1
+    for l in p.leaving { first = first.min(l.1) }
+    .Some((first - p.now()).max(0.0))
+}
+
+/// `node` was destroyed before its way out was over.
+pub fn Player.forget(mut p: Player, node: u32) { p.leaving.retain({ l => l.0 != node }) }
+
+fn Player.begin(p: Player, layer: quartzcore.CaLayer, key: str, animation: quartzcore.CaAnimation, play: ui_motion.Playable, stays: bool) needs { quartzcore.QuartzCore } {
+    if play.delay > 0.0 {
+        // A layer that is new is in no other yet and does not know of a clock that is stopped: the player does.
+        let now = match p.stopped { .Some(at) => at, .None => layer.convert_time_from_layer(quartzcore.ca_current_media_time(), .None) }
+        animation.set_begin_time(now + play.delay)
+    }
+    add_to(layer, key, animation, play.duration, stays)
+}
+
+/// `stays`: the end is seen until the layer goes or the animation is replaced.
+fn add_to(layer: quartzcore.CaLayer, key: str, animation: quartzcore.CaAnimation, duration: f64, stays: bool) needs { quartzcore.QuartzCore } {
+    let name = foundation.NsString.from_str(key)
+    defer name.release()
+    // The start is seen during a delay.
+    let mode = foundation.NsString.from_str(if stays { "both" } else { "backwards" })
+    defer mode.release()
+    animation.set_duration(duration)
+    animation.set_fill_mode(mode.get())
+    animation.set_removed_on_completion(!stays)
+    layer.add_animation(animation, .Some(name.get()))
+}
+
+fn is_playing(layer: quartzcore.CaLayer, key: str) -> bool needs { quartzcore.QuartzCore } {
+    let name = foundation.NsString.from_str(key)
+    defer name.release()
+    objc.release_some(move layer.animation_for_key(name.get()))
+}
+
+fn stop(layer: quartzcore.CaLayer, key: str) needs { quartzcore.QuartzCore } {
+    let name = foundation.NsString.from_str(key)
+    defer name.release()
+    layer.remove_animation_for_key(name.get())
+}
+
+/// The animation for `play`, without its timing. `object` turns a sample into what the layer has there.
+fn animation_of(play: ui_motion.Playable, path: str, object: |ui_motion.Sample| -> objc.Owned<foundation.NsObject> from { object }) -> objc.Owned<quartzcore.CaPropertyAnimation> needs { Stage } {
+    let key = foundation.NsString.from_str(path)
+    defer key.release()
+    match play.motion {
+        .Tween { from, to, pace } => {
+            let a = quartzcore.CaBasicAnimation.animation_with_key_path(.Some(key.get()))
+            set_ends(a.get(), move object(from), move object(to))
+            let t = pace_of(pace)
+            a.get().as_ca_animation().set_timing_function(.Some(t.get()))
+            t.release()
+            quartzcore.CaPropertyAnimation.upcast(move a)
+        }
+        .Spring { from, to, spring } => {
+            let a = quartzcore.CaSpringAnimation.animation_with_key_path(.Some(key.get()))
+            set_ends(a.get().as_ca_basic_animation(), move object(from), move object(to))
+            a.get().set_mass(spring.mass)
+            a.get().set_stiffness(spring.stiffness)
+            a.get().set_damping(spring.damping)
+            quartzcore.CaPropertyAnimation.upcast(move a)
+        }
+        .Keys { keys } => {
+            let a = quartzcore.CaKeyframeAnimation.animation_with_key_path(.Some(key.get()))
+            set_keys(a.get(), keys, object)
+            quartzcore.CaPropertyAnimation.upcast(move a)
+        }
+    }
+}
+
+fn set_keys(a: quartzcore.CaKeyframeAnimation, keys: [ui_motion.Key], object: |ui_motion.Sample| -> objc.Owned<foundation.NsObject> from { object }) needs { Stage } {
+    let values = foundation.NsMutableArray.new()
+    defer values.release()
+    let times = foundation.NsMutableArray.new()
+    defer times.release()
+    let paces = foundation.NsMutableArray.new()
+    defer paces.release()
+    for i in 0..keys.len() {
+        append(values.get(), move object(keys[i].value))
+        append(times.get(), move object_of(.Opacity, .Number(keys[i].at)))
+        // One less than the keys: each is the pace towards the next.
+        if i + 1 < keys.len() { append(paces.get(), move foundation.NsObject.upcast(move pace_of(keys[i].pace))) }
+    }
+    a.set_values(.Some(values.get().as_ns_array()))
+    a.set_key_times(.Some(times.get().as_ns_array()))
+    a.set_timing_functions(.Some(paces.get().as_ns_array()))
+}
+
+fn append(list: foundation.NsMutableArray, move item: objc.Owned<foundation.NsObject>) needs { quartzcore.QuartzCore } {
+    list.add_object(item.get())
+    item.release()
+}
+
+fn set_ends(a: quartzcore.CaBasicAnimation, move first: objc.Owned<foundation.NsObject>, move last: objc.Owned<foundation.NsObject>) needs { quartzcore.QuartzCore } {
+    a.set_from_value(.Some(first.get()))
+    first.release()
+    a.set_to_value(.Some(last.get()))
+    last.release()
+}
+
+fn pace_of(pace: ui_motion.Pace) -> objc.Owned<quartzcore.CaMediaTimingFunction> needs { quartzcore.QuartzCore } {
+    let (x1, y1, x2, y2): (f64, f64, f64, f64) = match pace { .Linear => (0.0, 0.0, 1.0, 1.0), .Cubic { x1, y1, x2, y2 } => (x1, y1, x2, y2) }
+    quartzcore.CaMediaTimingFunction.function_with_control_points(x1.to_f32(), y1.to_f32(), x2.to_f32(), y2.to_f32())
+}

@@ -1,0 +1,547 @@
+/// A window and its event loop. Blood pulls the events, so no callback ever runs app code.
+namespace ui_appkit
+
+/// The name `Ui.key` gets.
+fn key_name(code: u16, characters: str) -> str {
+    match code {
+        36u16 | 76u16 => "Enter"
+        48u16 => "Tab"
+        49u16 => "Space"
+        51u16 => "Backspace"
+        53u16 => "Escape"
+        115u16 => "Home"
+        116u16 => "PageUp"
+        117u16 => "Delete"
+        119u16 => "End"
+        121u16 => "PageDown"
+        123u16 => "ArrowLeft"
+        124u16 => "ArrowRight"
+        125u16 => "ArrowDown"
+        126u16 => "ArrowUp"
+        _ => characters.clone()
+    }
+}
+
+/// An autorelease pool around code that changes its caller's locals, which a
+/// `with_autorelease_pool` block may not. Not `objc_autoreleasePoolPush`: bloodobjc seals it.
+fn begin_pool() -> objc.Ref needs { appkit.AppKit } { foundation.NsAutoreleasePool.new().into_ref() }
+
+/// Releasing a pool drains it.
+fn end_pool(pool: objc.Ref) needs { objc.Objects } { objc.Objects.release(pool) }
+
+/// Ours, unless there was one already.
+fn application() -> objc.Ref needs { Kit } { Loops.shared(application_class()) }
+
+const WINDOW_CLASS: str = "BloodUiWindow"
+
+/// A window that ends the wait for an event when the focus moves: assistive technology moves it without one, and the ring
+/// and what the app shows for it would come late.
+fn window_class() -> objc.ObjcClass needs { Kit } {
+    if class_named(c"BloodUiWindow") is .Some(cls) { return cls }
+    let base = appkit.SysW.ns_window_class()
+    let c = objc.Subclass.new(WINDOW_CLASS, base)
+    appkit.NsWindow.on_make_first_responder(mut c, appkit.Bodies.of_optional_to_bool(|this, to| {
+        let taken = appkit.NsWindow.super_make_first_responder(this, appkit.SysW.ns_window_class(), to)
+        wake()
+        taken
+    }))
+    finished(move c, base)
+}
+
+/// A titled window of this content size around the views of `Platform`. The caller owns it.
+fn open_window<S: ui_host.AsShell>(shell: S, width: f64, height: f64) -> objc.Ref needs { Kit, Views } {
+    let shell = shell.as_shell()
+    let style = std.Flags.of(appkit.NsWindowStyleMask.Titled).with(.Closable).with(.Miniaturizable).with(.Resizable)
+    if shell.bare { style = style.with(.FullSizeContentView) }
+    let made = appkit.SysW.ns_window_with_content_rect(objc.Objects.alloc(window_class()), objc.CgRect.new(0.0, 0.0, width, height), style.bits(), appkit.NsBackingStoreType.Buffered.to_raw(), false)
+    let w = made.to<appkit.NsWindow>()
+    w.set_released_when_closed(false)
+    w.set_accepts_mouse_moved_events(true)
+    let name = foundation.NsString.from_str(shell.title)
+    w.set_title(name.get())
+    name.release()
+    if shell.bare {
+        w.set_titlebar_appears_transparent(true)
+        w.set_title_visibility(.Hidden)
+    }
+    w.set_content_min_size(objc.CgSize.new(shell.least_width, shell.least_height))
+    w.set_content_max_size(at_most(shell.most_width, shell.most_height))
+    w.set_content_view(.Some(Views.root().to<appkit.NsView>()))
+    w.center()
+    hold_shape(w, shell.ratio)
+    keep_frame(w, shell.remembered)
+    shape_again(w)
+    made
+}
+
+/// Longer than any app runs.
+const FOREVER: f64 = 1.0e9
+
+/// The next event, waiting this many seconds for it.
+fn next_event(app: objc.Ref, wait: f64) -> Option<objc.Owned<appkit.NsEvent>> needs { appkit.AppKit } {
+    let until = foundation.NsDate.date_with_time_interval_since_now(wait)
+    defer until.release()
+    let mode = foundation.NsString.from_str("kCFRunLoopDefaultMode")
+    defer mode.release()
+    app.to<appkit.NsApplication>().next_event_matching_mask(std.Flags.of(appkit.NsEventMask.Any), .Some(until.get()), mode.get(), true)
+}
+
+/// The key of a key event.
+fn key_of(event: appkit.NsEvent) -> str needs { appkit.AppKit } {
+    let typed = text_in(move event.characters_ignoring_modifiers())
+    let held = event.modifier_flags()
+    if held.contains(.Command) || held.contains(.Control) && typed.len() > 1 {
+        let shift = held.contains(.Shift)
+        // Option and Control change the letters too: what Command alone gives is asked of the layout then.
+        let bare = !held.contains(.Option) && !held.contains(.Control)
+        let command = std.Flags.of(appkit.NsEventModifierFlags.Command)
+        let under = text_in(move if bare { event.characters() } else { event.characters_by_applying_modifiers(if shift { command.with(.Shift) } else { command }) })
+        typed = ui_host.shortcut_key(typed, under, shift)
+        if bare && !shift && digit_on(event.key_code()) is .Some(digit) && digit != typed && text_in(move event.characters_by_applying_modifiers(std.Flags.of(appkit.NsEventModifierFlags.Shift))) == digit { typed = digit }
+    }
+    key_name(event.key_code(), typed)
+}
+
+fn text_in(move text: Option<objc.Owned<foundation.NsString>>) -> str needs { appkit.AppKit } {
+    match move text { .Some(c) => { let said = c.get().to_str(); c.release(); said }, .None => "" }
+}
+
+/// The digit on a key of the upper row. Where that needs Shift, as in France and Czechia, Command and the key alone mean the digit too, as in
+/// other apps on a Mac.
+fn digit_on(code: u16) -> Option<str> {
+    let codes: [u16; 10] = [29, 18, 19, 20, 21, 23, 22, 26, 28, 25]
+    for i in 0u64..10 { if codes[i] == code { return .Some("$i") } }
+    .None
+}
+
+/// What was typed, with the keys held down.
+fn chord_of(event: appkit.NsEvent, key: str) -> ui_host.Chord needs { Kit } {
+    let held = event.modifier_flags()
+    ui_host.Chord {
+        cmd: held.contains(.Command), ctrl: held.contains(.Control), alt: held.contains(.Option), shift: held.contains(.Shift)
+        key: std.text.lower(key)
+    }
+}
+
+/// Milliseconds since the machine started.
+fn clock() -> u64 needs { Kit } { (quartzcore.ca_current_media_time() * 1000.0).to_u64() }
+
+/// How long to wait when nothing happens, in seconds.
+fn patience(due: Option<u64>) -> f64 needs { Kit, Views } {
+    let gone = Views.next_due() ?? FOREVER
+    let .Some(at) = due else { return gone }
+    let now = clock()
+    gone.min(if at > now { (at - now).to_f64() / 1000.0 } else { 0.0 })
+}
+
+/// What the controls did goes to the app.
+fn deliver<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>) needs { Views } {
+    let events = Views.take_events()
+    app.scene.brought_up(Views.front())
+    for e in events { let _ = app.event(e.0, e.1) }
+    for what in Views.take_news() { app.hear(what) }
+    hear_drops(mut app)
+}
+
+/// What is held down with an event.
+fn held_with(event: appkit.NsEvent, clicks: i64) -> ui_host.Held needs { Kit } { held_of(event.modifier_flags(), clicks) }
+
+fn held_of(keys: std.Flags<appkit.NsEventModifierFlags>, clicks: i64) -> ui_host.Held {
+    ui_host.Held { cmd: keys.contains(.Command), ctrl: keys.contains(.Control), alt: keys.contains(.Option), shift: keys.contains(.Shift), clicks }
+}
+
+/// Whether a press here belongs to the title bar over the content of a bare window, which moves the window.
+fn in_title_bar(event: appkit.NsEvent) -> bool needs { Kit } {
+    let .Some(w) = kept_some(event.window()) else { return false }
+    let free = w.content_layout_rect()
+    w.style_mask().contains(.FullSizeContentView) && event.location_in_window().y >= free.origin.y + free.size.height
+}
+
+/// As a title bar does. After `handle_window_drag_event` of HostAppKit.
+fn move_window(w: appkit.NsWindow, event: appkit.NsEvent) needs { Kit } {
+    if event.click_count() < 2 { w.perform_window_drag_with_event(event); return }
+    let settings = foundation.NsUserDefaults.standard_user_defaults()
+    let key = foundation.NsString.from_str("AppleActionOnDoubleClick")
+    let wanted = match settings.get().string_for_key(key.get()) { .Some(s) => { let t = s.get().to_str(); s.release(); t }, .None => "" }
+    key.release()
+    settings.release()
+    if wanted == "Minimize" { w.miniaturize(.None) } else if wanted != "None" { w.zoom(.None) }
+}
+
+/// The cursor of a class. AppKit has no question mark and no clock for apps.
+fn cursor_of(c: fabric.CursorMode) -> objc.Owned<appkit.NsCursor> needs { Kit } {
+    match c {
+        .Pointer => appkit.NsCursor.pointing_hand_cursor()
+        .Text => appkit.NsCursor.i_beam_cursor()
+        .NotAllowed => appkit.NsCursor.operation_not_allowed_cursor()
+        .Grab | .Move => appkit.NsCursor.open_hand_cursor()
+        .Grabbing => appkit.NsCursor.closed_hand_cursor()
+        .ColResize => appkit.NsCursor.column_resize_cursor()
+        .RowResize => appkit.NsCursor.row_resize_cursor()
+        .NwseResize => appkit.NsCursor.frame_resize_cursor_from_position(.TopLeft, std.Flags.of(appkit.NsCursorFrameResizeDirections.Inward).with(.Outward))
+        .NeswResize => appkit.NsCursor.frame_resize_cursor_from_position(.TopRight, std.Flags.of(appkit.NsCursorFrameResizeDirections.Inward).with(.Outward))
+        .Crosshair => appkit.NsCursor.crosshair_cursor()
+        .ZoomIn => appkit.NsCursor.zoom_in_cursor()
+        .ZoomOut => appkit.NsCursor.zoom_out_cursor()
+        .None => {
+            let empty = appkit.NsImage.with_size(objc.CgSize.new(16.0, 16.0))
+            let made = appkit.NsCursor.with_image(empty.get(), objc.CgPoint.new(0.0, 0.0))
+            empty.release()
+            made
+        }
+        _ => appkit.NsCursor.arrow_cursor()
+    }
+}
+
+/// Show the cursor the app wants. AppKit sets its own with the events it gets, so this comes after them.
+fn point<A, Msg, Cmd, Work>(app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { Kit } {
+    let wanted = app.cursor()
+    if wanted is .None && !at.pointed { return }
+    at.pointed = wanted is .Some(_)
+    let c = cursor_of(wanted ?? .Default)
+    c.get().set()
+    c.release()
+}
+
+/// A control tracked the pointer until it was up, and kept that event. A press on a text that selected nothing is one.
+fn let_go<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, window: Option<appkit.NsWindow>, surface: u32, x: f64, y: f64) needs { Kit } {
+    let chose = match window { .Some(w) => has_selection(w), .None => false }
+    if app.is_selecting() && !chose { app.up_on(surface, x, y) } else { let _ = app.cancel() }
+}
+
+/// Hand one event to the app and to AppKit. False when the user quit.
+fn dispatch<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, native: objc.Ref, event: appkit.NsEvent, erases: bool = false) -> bool
+    needs { Kit, ui_host.Platform, Views } {
+    let kind = event.type_()
+    // Not with every other event: while a control is held the system sends some of its own, and the pointer comes up after them.
+    if kind == .LeftMouseDown || kind == .MouseMoved { bend_all(native, .None) }
+    let clicked = kind == .LeftMouseDown || kind == .LeftMouseUp
+    app.note(event.timestamp() * 1000.0, ui_host.Held { pen: pen_with(event, erases), ..held_with(event, if clicked { event.click_count() } else { 0 }) })
+    note_keys(mut app, event)
+    // An item in the menu bar, or the color window: nothing of that is for the app.
+    if (clicked || kind == .MouseMoved || kind == .LeftMouseDragged || kind == .KeyDown || kind == .KeyUp) && kept_some(event.window()) is .Some(w) && !Views.owns(w.handle()) {
+        // The menus have no entry for it.
+        if kind == .KeyDown && chord_of(event, key_of(event)).cmd && key_of(event) == "w" { w.perform_close(.None); return true }
+        if kind == .LeftMouseDown { app.dismiss_all() }
+        native.to<appkit.NsApplication>().send_event(event)
+        return true
+    }
+    if kind == .RightMouseDown || (kind == .LeftMouseDown && event.modifier_flags().contains(.Control)) {
+        let (surface, x, y) = spot_of(event, app.scene.env().window_height)
+        if app.ask_on(surface, x, y) { return true }
+    }
+    if kind == .LeftMouseDown || kind == .LeftMouseUp || kind == .MouseMoved || kind == .LeftMouseDragged {
+        let (surface, x, y) = spot_on(app.drags_on(), event, app.scene.env().window_height)
+        app.moved_on(surface, x, y)
+        if kind == .LeftMouseUp { app.up_on(surface, x, y) }
+        if kind == .LeftMouseDown {
+            let control = app.down_on(surface, x, y)
+            app.render()
+            // The title bar would move the window with it.
+            if app.is_pressing() && in_title_bar(event) { return true }
+            let window = kept_some(event.window())
+            if !app.is_selecting() && window is .Some(w) { unselect(w) }
+            if control { bend_all(native, bend_for(app, event, x, y)) }
+            send_bent(native, event)
+            // Where AppKit has a title bar, that has moved it.
+            if window is .Some(w) && app.moves_window() && !in_title_bar(event) {
+                // The pointer coming up is not reported.
+                let _ = app.cancel()
+                move_window(w, event)
+                return true
+            }
+            if control && (appkit.NsEvent.pressed_mouse_buttons() & 1u64) == 0u64 { let_go(mut app, window, surface, x, y) }
+            return true
+        }
+    }
+    if kind == .AppKitDefined && event.subtype() == .ApplicationDeactivated { let _ = app.cancel(); app.dismiss_all() }
+    if kind == .KeyDown {
+        // Assistive technology moves the focus without an event.
+        deliver(mut app)
+        // Return and Escape too: they end the word, not the dialog.
+        let typed_to = match kept_some(event.window()) { .Some(w) => Option.Some(w), .None => kept_some(native.to<appkit.NsApplication>().key_window()) }
+        if typed_to is .Some(w) && is_composing(w) {
+            native.to<appkit.NsApplication>().send_event(event)
+            return true
+        }
+        let key = key_of(event)
+        let chord = chord_of(event, key)
+        let plain = !(chord.cmd || chord.ctrl || chord.alt)
+        if plain && key == "Escape" && (app.cancel() || app.dismiss()) { return true }
+        if app.scene.is_browsing() && !chord.cmd {
+            native.to<appkit.NsApplication>().send_event(event)
+            return true
+        }
+        if app.text_key(chord) { return true }
+        // A plain key is for what has the focus, and a shortcut only when nothing is typed into.
+        if (!plain || (app.scene.focused() is .None && !app.has_key_popover())) && app.chord(chord) { return true }
+        if key == "Enter" && chord.ctrl && !(chord.cmd || chord.alt || chord.shift) && app.ask_by_key() { return true }
+        if chord.cmd && chord.key == "[" && !(chord.alt || chord.ctrl || chord.shift) && app.back(.Done) { return true }
+        if chord.cmd && chord.key == "]" && !(chord.alt || chord.ctrl || chord.shift) && app.forward() { return true }
+        let front = app.scene.front()
+        if chord.cmd && chord.key == "w" && front != ui_host.ROOT { let _ = app.event(front, .Dismiss); return true }
+        if chord.cmd && (chord.key == "q" || chord.key == "w") { return false }
+        // A key the app took is not typed.
+        if app.key(key) { return true }
+        if plain && key == "Escape" && Views.is_sheet(front) { let _ = app.event(front, .Dismiss); return true }
+        if plain && key == "Tab" && Views.step(chord.shift, app.scene.walked_past(), app.scene.tab_from_aside(chord.shift)) { return true }
+        if plain && key == "Space" && app.space_down() { return true }
+        if plain && key == "Enter" && app.scene.focused() is .Some(f) && app.scene.is_button(f) {
+            // Held down, it presses once.
+            if !event.is_a_repeat() { let _ = app.activate() }
+            return true
+        }
+        if app.scroll_by_key(key) { return true }
+    }
+    if kind == .KeyUp && key_of(event) == "Space" && app.space_up() { return true }
+    // The buttons at the side of a mouse, for the thumb.
+    if kind == .OtherMouseDown && (event.button_number() == 3 && app.back(.Done) || event.button_number() == 4 && app.forward()) { return true }
+    send_bent(native, event)
+    true
+}
+
+fn show<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, window: objc.Ref) needs { Kit, ui_host.Platform, Views } {
+    let pool = begin_pool()
+    fit(mut app, window)
+    render_in(mut app, window)
+    end_pool(pool)
+}
+
+/// Show the app. The page that is shown now may have its things in a bar of the window, which takes room from the content.
+fn render_in<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, window: objc.Ref) needs { Kit, ui_host.Platform, Views } {
+    let had = Views.has_bar(ui_host.ROOT)
+    app.render()
+    if had != Views.has_bar(ui_host.ROOT) { fit(mut app, window); app.render() }
+}
+
+fn finish<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, at: Stage) needs { Kit, ui_host.Platform } {
+    let pool = begin_pool()
+    app.stop()
+    let w = at.window.to<appkit.NsWindow>()
+    w.set_delegate(.None)
+    w.close()
+    objc.Objects.release(at.window)
+    if at.keeper is .Some(k) { objc.Objects.release(k) }
+    if at.knob is .Some(k) { objc.Objects.release(k.bar) }
+    if at.paging is .Some(p) { objc.Objects.release(p.bar) }
+    if at.wheeling is .Some(w) && w.on is .Some(r) { objc.Objects.release(r) }
+    if at.began is .Some(e) { objc.Objects.release(e) }
+    end_pool(pool)
+}
+
+/// Match the layout to the window.
+fn fit<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, window: objc.Ref) needs { Kit, Views } {
+    let root = Views.root().to<appkit.NsView>()
+    match_looks(mut app)
+    Views.fit_bars()
+    let size = root.bounds()
+    let scale = window.to<appkit.NsWindow>().backing_scale_factor()
+    app.scene.resize(size.size.width, size.size.height, scale)
+    let (bar, buttons) = covered(window)
+    app.scene.keep_clear(bar, 0.0, 0.0, 0.0, buttons)
+    for (node, width, height) in Views.window_sizes() { app.scene.resize_window(node, width, height) }
+}
+
+/// How far the app is with opening, for `UI_TIMES`: when it was ready, when there was a window, when something was drawn in it, and when that
+/// is seen, by the clock of the display.
+@derive(Copy)
+struct Launching { ready: f64, window: f64, drawn: Option<f64> = .None, seen: Option<f64> = .None }
+
+/// The running app and its window.
+struct Stage { native: objc.Ref, window: objc.Ref, told: u64 = 0, keeper: Option<objc.Ref> = .None, grip: Option<Grip> = .None, holding: Option<Holding> = .None, pointed: bool = false, resting: Option<objc.Ref> = .None, knob: Option<Knob> = .None, zoomed: bool = false, paired: ui_host.Paired = ui_host.Paired {}, scrolls: bool = false, thrown: bool = false, erases: bool = false, paging: Option<Paging> = .None, wheeling: Option<Wheeling> = .None, began: Option<objc.Ref> = .None, presence: ui_host.Presence = .Front, came: bool = false, kept_as: str = "", ending: Option<bool> = .None, launch: Option<Launching> = .None }
+
+/// Show `app` in a window until it is closed. Call it on the main thread. `perform` carries out one
+/// command and may answer with a message. `shell` is a title or a `Shell`. Mistakes in the view are written to standard error.
+pub fn run<A: ui_host.App<Msg, Cmd>, Msg, Cmd, S: ui_host.AsShell>(mut app: ui_host.Window<A, Msg, Cmd>, shell: S, perform: |Cmd| -> Option<Msg> from {})
+    needs { Kit, ui_host.Platform, Views, std.sys.Stdio } {
+    let at = raise(mut app, shell.as_shell())
+    let open = true
+    while open {
+        present(mut app, mut at, perform)
+        tell(app, mut at)
+        point(app, mut at)
+        open = turn(mut app, mut at)
+    }
+    // What was asked for just before the window closed.
+    present(mut app, mut at, perform)
+    if at.ending == .Some(true) || keeps_windows() { keep_text(mut app.scene, at.kept_as) }
+    tell(app, mut at)
+    finish(mut app, at)
+}
+
+/// `run` for an app that works in the background. In `main`:
+///
+/// ```blood
+/// let line: ui_work.Line<Work, Msg> = ui_work.Line.new()
+/// scope {
+///     let crew = fork { line.serve(32, { w => work(w) }, { => ui_appkit.wake() }) }
+///     let desk = line.desk()
+///     ui_appkit.run_with(mut app, "Title", mut desk) { c => perform(c) }
+///     if desk.leave(ui_work.Patience {}) != .All { std.sys.Process.exit(0) }
+///     crew.join_ok()
+/// }
+/// line.close()
+/// ```
+///
+/// Started with `UI_TIMES=1` it says how long it took to open: `ui_launch_apple`.
+pub fn run_with<A: ui_host.App<Msg, Cmd, Work>, Msg: std.Portable + std.Shareable, Cmd, Work: std.Portable + std.Shareable, S: ui_host.AsShell>(
+    mut app: ui_host.Window<A, Msg, Cmd, Work>, shell: S, mut desk: ui_work.Desk<Work, Msg>, perform: |Cmd| -> Option<Msg> from {},
+) needs { Kit, ui_host.Platform, Views, std.sys.Stdio } {
+    let ready = ui_launch_apple.wall()
+    let timed = is_told("UI_TIMES")
+    app.scene.timed = timed
+    let at = raise(mut app, shell.as_shell())
+    if timed { at.launch = .Some(Launching { ready, window: ui_launch_apple.wall() }) }
+    let open = true
+    while open {
+        present(mut app, mut at, perform)
+        if at.launch is .Some(l) && l.drawn is .None && app.drawn_ns > 0 { at.launch = .Some(Launching { drawn: .Some(ui_launch_apple.wall()), ..l }) }
+        app.hand_over(mut desk)
+        app.collect(desk)
+        tell(app, mut at)
+        point(app, mut at)
+        open = turn(mut app, mut at)
+        if at.launch is .Some(l) && l.seen is .Some(seen) {
+            at.launch = .None
+            std.sys.Stdio.eprintln(ui_launch_apple.told([("app", .Some(l.ready)), ("window", .Some(l.window)), ("drawn", l.drawn), ("seen", .Some(ui_launch_apple.wall() + seen - quartzcore.ca_current_media_time()))]))
+        }
+    }
+    // What was asked for just before the window closed, a save for example.
+    present(mut app, mut at, perform)
+    app.hand_over(mut desk)
+    if at.ending == .Some(true) || keeps_windows() { keep_text(mut app.scene, at.kept_as) }
+    tell(app, mut at)
+    finish(mut app, at)
+}
+
+/// Whether it is an app that is given out, and not a program somebody works on.
+fn is_packed() -> bool needs { Kit } { kept_some(kept(foundation.NsBundle.main_bundle()).bundle_identifier()) is .Some(_) }
+
+/// Opened by `verx dev`.
+fn is_developed() -> bool needs { Kit } { is_told("VERX_DEV") }
+
+/// Whether the app was started with this variable.
+fn is_told(name: str) -> bool needs { Kit } {
+    let all = kept(foundation.NsProcessInfo.process_info()).environment()
+    let found = all.get().str_at(name) is .Some(_)
+    all.release()
+    found
+}
+
+/// Open the window and bring it to the front.
+fn raise<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, move shell: ui_host.Shell) -> Stage needs { Kit, Views } {
+    if shell.shelves_pictures { ui_pictures.shelve(shell.id) }
+    let name = kept_as(shell)
+    let developed = is_developed()
+    app.scene.shows_missing = developed || !is_packed()
+    if developed { ui_host.App.compare(mut app.app, ui_host.COMPARES) }
+    ui_paint_ca.bring_assets(mut app.scene)
+    let native = application()
+    let window = open_window(shell, app.scene.env().window_width, app.scene.env().window_height)
+    let a = native.to<appkit.NsApplication>()
+    install_menu_bar(a, shell.title)
+    // With a Dock icon.
+    let _ = a.set_activation_policy(.Regular)
+    a.finish_launching()
+    Views.hear_end()
+    a.activate()
+    window.to<appkit.NsWindow>().make_key_and_order_front(.None)
+    app.scene.draws_window_bar()
+    app.tick(clock())
+    if take_kept(name) is .Some(text) { app.hear(.Resumed(text)) }
+    Stage { native, window, keeper: .Some(Views.keep_window(window)), kept_as: name }
+}
+
+/// Show the app, and again after the commands it asked for.
+fn present<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, perform: |Cmd| -> Option<Msg> from {})
+    needs { Kit, ui_host.Platform, Views } {
+    let pool = begin_pool()
+    look(mut app, mut at)
+    fit(mut app, at.window)
+    if app.needs_render() { render_in(mut app, at.window) }
+    // It may have asked only now.
+    look_at_screens(mut app, at)
+    if app.needs_render() { render_in(mut app, at.window) }
+    end_pool(pool)
+    while perform_all(mut app, perform) { show(mut app, at.window) }
+}
+
+/// Write the mistakes found since the last call.
+fn tell<A, Msg, Cmd, Work>(app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { std.sys.Stdio } {
+    for what in app.scene.problems.view_of()[at.told..] { std.sys.Stdio.eprintln("ui: $what") }
+    at.told = app.scene.problems.len()
+}
+
+/// Drain consecutive pointer moves/drags so backlog only dispatches the latest position.
+fn coalesce_event(native: objc.Ref, move initial: objc.Owned<appkit.NsEvent>, coalesce_drag: bool) -> (objc.Owned<appkit.NsEvent>, Option<objc.Owned<appkit.NsEvent>>) needs { Kit } {
+    let cur = move initial
+    let kind = cur.get().type_()
+    if kind != .MouseMoved && !(coalesce_drag && kind == .LeftMouseDragged) { return (move cur, .None) }
+    while true {
+        match move next_unbent(native, 0.0) {
+            .Some(pe) => {
+                if pe.get().type_() == kind {
+                    cur.release()
+                    cur = move pe
+                } else {
+                    return (move cur, .Some(move pe))
+                }
+            }
+            .None => return (move cur, .None)
+        }
+    }
+    (move cur, .None)
+}
+
+/// Wait for events and handle all there are. False when the user quit.
+fn turn<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) -> bool
+    needs { Kit, ui_host.Platform, Views } {
+    // The app may just have said so.
+    if at.is_ended() { return false }
+    let native = at.native
+    let pool = begin_pool()
+    let going = true
+    let quit = false
+    let opening = at.launch is .Some(l) && l.drawn is .Some(_)
+    Views.beat(opening || app.scene.is_going() || at.is_gliding() || ui_host.Platform.gpu_plays())
+    // A view that has left is let go even when nothing else happens.
+    let event = next_unbent(native, if app.has_mail() { 0.0 } else { patience(app.due()).min(at.page_wait(clock().to_f64())) })
+    if event is .None { deliver(mut app) }
+    while move event is .Some(e) {
+        let (cur, next_ev) = coalesce_event(native, move e, at.knob is .None)
+        if !at.holds(cur.get()) && !waits_for_sheet(mut app, native, cur.get()) && !slides(mut app, mut at, cur.get()) && !zooms(mut app, mut at, cur.get()) && !swipes(mut app, mut at, cur.get()) && !at.passes_on(cur.get()) {
+            at.sees_pen(cur.get())
+            if cur.get().type_() == .KeyDown || cur.get().type_() == .LeftMouseDown { Views.used() }
+            going = dispatch(mut app, native, cur.get(), at.erases)
+            if !going { quit = key_of(cur.get()) == "q" }
+            // What was pressed at the edge is not.
+            if at.takes_over() { let _ = app.cancel() }
+        }
+        cur.release()
+        deliver(mut app)
+        event = match move next_ev {
+            .Some(ne) => if going { .Some(move ne) } else { ne.release(); .None }
+            .None => if going { next_unbent(native, 0.0) } else { .None }
+        }
+    }
+    if at.turn_pages(clock().to_f64()) { deliver(mut app) }
+    app.scene.hold_bar(at.knob is .Some(_) || at.paging is .Some(_))
+    app.tick(clock())
+    // Once a frame, however many events there are in one: drawing waits for the display.
+    if Views.frame_at() is .Some(now) {
+        if ui_host.Platform.gpu_plays() { app.play_gpu(now) }
+        // The frame after the first one that was drawn, which is when that is seen: to a frame.
+        if opening && at.launch is .Some(l) && l.seen is .None { at.launch = .Some(Launching { seen: .Some(now), ..l }) }
+    }
+    let stays = goes_on(mut app, mut at, going, quit)
+    end_pool(pool)
+    stays
+}
+
+/// Perform the waiting commands. Returns whether there were any.
+fn perform_all<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, perform: |Cmd| -> Option<Msg> from {}) -> bool {
+    let cmds = move app.todo.cmds
+    app.todo.cmds = []
+    for c in cmds { if perform(c) is .Some(msg) { app.send(move msg) } }
+    !cmds.is_empty()
+}

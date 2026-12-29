@@ -1,0 +1,80 @@
+namespace sign_in
+
+const HEX: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+fn site(url: str) -> sessions.Site fails { sessions.BadSite } { sessions.Site.of(url)? }
+fn why_not(on: bool, host: str, url: str) -> str fails { sessions.BadSite } { let at = site(url)?; try { let _ = TriedHere.of(on, host, at)?; "" } catch { bad => bad.why } }
+fn why_no_key(said: str) -> str { try { let _ = Key.of(said)?; "" } catch { bad => bad.why } }
+
+test "an address is one for everybody who writes it, and has nothing in it that is for the one who sends the letter" {
+    for (said, is) in [("ann@example.com", "ann@example.com"), (" Ann@Example.COM ", "ann@example.com"), ("a.b+c@mail.example.co", "a.b+c@mail.example.co")] { assert address(said) == .Some(is.clone()) }
+    for bad in ["", "ann", "@example.com", "ann@", "ann@example", "ann@@example.com", "ann@b@example.com", "ann@example..com", "ann@-example.com", "ann@.example.com", "a..b@example.com", ".a@example.com",
+        "ann@example.com\r\nBcc: bo@example.com", "ann@example.com,bo@example.com", "ann@example.com bo@example.com", "Ann <ann@example.com>", "\"a b\"@example.com", "ann@[127.0.0.1]", "ann\0@example.com", "bücher@example.com"] { assert address(bad) is .None }
+    assert address("${"a".repeat(65)}@example.com") is .None && address("ann@${"a.".repeat(130)}com") is .None
+}
+
+test "without a good key nothing starts, and what is said of a bad one does not have it" {
+    assert why_no_key(HEX).is_empty()
+    assert why_no_key("").contains("openssl rand -hex 32")
+    for bad in ["00112233", "secret-of-the-server", "${HEX}00", "0".repeat(64)] { let why = why_no_key(bad); assert why.contains("openssl rand -hex 32") && !why.contains(bad) }
+}
+
+test "the digits go to the log only on one's own machine, and only if a setting says so" {
+    assert why_not(true, "127.0.0.1", "http://localhost:8080")?.is_empty()
+    assert why_not(false, "127.0.0.1", "http://localhost:8080")?.contains("nobody who sends")
+    for host in ["0.0.0.0", "192.168.1.2", ""] { assert why_not(true, host, "http://localhost:8080")?.contains("127.0.0.1") }
+    // Behind a proxy it listens only here too.
+    assert why_not(true, "127.0.0.1", "https://notes.example.com")?.contains("on this machine")
+}
+
+test "what is not sent is in the log" {
+    provide { std.sys.Stdio.Capture } { 
+        let here = TriedHere.of(true, "127.0.0.1", site("http://localhost:8080")?)?
+        provide { Post.Log(here) } { Post.send(Letter { to: "ann@example.com", code: std.Redacted.new<str>("123456"), lives: 600 })? }
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("ann@example.com: 123456")
+    }
+}
+
+/// Says from where a request is, and which ticket it brings.
+layer Said(header: str, url: str): http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { b.add(.Post, "/", 0)? }
+    fn handle(mut req: http.Request) -> http.Response { let at = site(url) catch { _ => return http.Response.status(500) }; http.Response.ok("${source_of(req, header)} ${ticket_in(req, at)}") }
+}
+fn said(header: str, headers: [(str, str)], url: str = "https://notes.example.com") -> str {
+    let r = http.TestReq.new(.Post, "/")
+    for (name, value) in headers { r = r.header(name, value) }
+    provide { Said(header, url) } { http.call_req(r).body_text() ?? "" }
+}
+
+test "only what the proxy itself wrote says who asks" {
+    assert said("", [("X-Forwarded-For", "192.0.2.1")]) == " "
+    assert said("X-Forwarded-For", [("X-Forwarded-For", "192.0.2.1")]) == "192.0.2.1 "
+    // The first one is what the one who asks has sent.
+    assert said("X-Forwarded-For", [("X-Forwarded-For", "198.51.100.9, 192.0.2.1")]) == "192.0.2.1 "
+    assert said("X-Forwarded-For", [("X-Forwarded-For", "2001:db8:1:2:3:4:5:6")]) == said("X-Forwarded-For", [("X-Forwarded-For", "2001:db8:1:2::1")])
+    assert said("X-Forwarded-For", [("X-Forwarded-For", "2001:db8:1:3::1")]) != said("X-Forwarded-For", [("X-Forwarded-For", "2001:db8:1:2::1")])
+    for no in ["", "nobody", "192.0.2.1:80"] { assert said("X-Forwarded-For", [("X-Forwarded-For", no.clone())]) == " " }
+}
+
+test "the ticket is for this server alone, no script reads it, and it counts only from a page that says where it is" {
+    let ticket = std.Redacted.new<str>("secret")
+    let set = with_ticket(http.Response.no_content(), site("https://notes.example.com")?, ticket, Rules {}).header("Set-Cookie") ?? ""
+    assert set.starts_with("__Host-sign-in=secret; Path=/; Max-Age=600;")
+    for part in ["; Secure", "; HttpOnly", "; SameSite=Lax"] { assert set.contains(part) }
+    assert (without_ticket(http.Response.no_content(), site("https://notes.example.com")?).header("Set-Cookie") ?? "").contains("Max-Age=0")
+    let cookie = ("Cookie", "a=1; __Host-sign-in=secret")
+    assert said("", [cookie.clone(), ("Origin", "https://notes.example.com")]) == " secret"
+    assert said("", [cookie.clone(), ("Sec-Fetch-Site", "same-origin")]) == " secret"
+    assert said("", [cookie.clone()]) == " "
+    assert said("", [("Cookie", "sign-in=secret"), ("Origin", "https://notes.example.com")]) == " "
+}
+
+test "whoever has to wait is told how long" {
+    let later = Refused.Later { seconds: 60 }.response()
+    assert later.status == 429 && later.header("Retry-After") == .Some("60") && later.header("Cache-Control") == .Some("no-store")
+    assert Refused.Broken { why: "" }.response().status == 503 && Refused.Wrong.response().status == 401 && Refused.Address.response().status == 400
+}
+
+test "a server for others that cannot tell who asks says so when it starts" {
+    let (far, here) = (site("https://notes.example.com")?, site("http://localhost:8080")?)
+    assert unsure("", far) is .Some(_) && unsure("X-Forwarded-For", far) is .None && unsure("", here) is .None
+}

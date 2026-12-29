@@ -1,0 +1,143 @@
+/// Tests of the style engine: chrome, cursors, `VisualPatch`, lowering to `taffy`, text shadows, backgrounds and gradients.
+namespace fabric
+
+test "a view is drawn by the system or by us: its own word first, then the class, then what is usual" {
+    assert style_chrome_decision(ChromeInput { hint: 1, default_system: true, override_kind: .None }) == .Styled
+    assert style_chrome_decision(ChromeInput { hint: 2, default_system: false, override_kind: .None }) == .System
+    assert style_chrome_decision(ChromeInput { hint: 2, default_system: false, override_kind: .Some(.Styled) }) == .Styled
+}
+
+test "a cursor has several names, and an unknown one is none" {
+    assert parse_cursor_mode("pointingHand") == .Some(.Pointer) && CursorMode.Pointer.to_css() == "pointer"
+    assert parse_cursor_mode("colResize") == .Some(.ColResize) && CursorMode.ColResize.to_css() == "col-resize"
+    assert parse_cursor_mode("openHand") == .Some(.Grab) && CursorMode.Grab.to_css() == "grab"
+    assert parse_cursor_mode("closedHand") == .Some(.Grabbing) && CursorMode.Grabbing.to_css() == "grabbing"
+    assert parse_cursor_mode("invisible") == .Some(.None) && CursorMode.None.to_css() == "none"
+    assert parse_cursor_mode("unknown-cursor") == .None
+}
+
+test "reset-safe VisualPatch and lossless to_taffy_style lowering" {
+    let a = NodeVisuals.default()
+    a.background = 0x2B7FFFFFu32
+    a.font_size = .Some(18.0)
+    a.cursor = .Some(.Pointer)
+    let b = NodeVisuals.default()
+    b.background = 0xFFFFFFFFu32
+    b.font_size = .None
+    b.cursor = .None
+    let patch = diff_visuals(a, b)
+    assert patch.changed_count == 3u32
+    assert patch.background is .Set(v) && v == 0xFFFFFFFFu32
+    assert patch.font_size is .Set(.None) && patch.cursor is .Set(.None) && patch.opacity is .Keep
+    // Lossless Tailwind -> Taffy lowering + RTL logical padding + safe area
+    let eng = StyleEngine.new()
+    let ctx = tailwind.TwContext.default()
+    ctx.rtl = true
+    ctx.safe_area_top = 44.0
+    let res = eng.resolve("flex flex-col-reverse p-safe ps-4 pe-2 w-[320px] h-[200px]", ctx, 0, .None)
+    assert res.layout.display == .Flex
+    assert res.layout.flex_direction == .ColumnReverse
+    assert res.layout.width == .Length(320.0)
+    assert res.layout.height == .Length(200.0)
+    assert res.layout.padding.top == .Length(44.0)
+    assert res.layout.padding.right == .Length(16.0)
+    assert res.layout.padding.left == .Length(8.0)
+    assert res.deps & tailwind.TW_DEP_DARK == 0u32 && res.deps & tailwind.TW_DEP_RTL != 0u32
+}
+
+test "a style says how each of its changes is shown" {
+    let eng = StyleEngine.new()
+    let s = eng.resolve("bg-blue-500 transition-opacity duration-200", tailwind.TwContext.default(), 0, .None)
+    assert s.curve(.Opacity).duration() == 0.2
+    assert s.curve(.Background) == .Instant
+    let plain = eng.resolve("bg-blue-500", tailwind.TwContext.default(), 0, .None)
+    assert plain.curve(.Opacity) == .Instant
+}
+
+test "text shadows are read, and a theme that turns dark changes only the colors" {
+    let ds = tailwind.default_design_system()
+    ds.set_color("accent", 0x2563EBFFu32, 0x60A5FAFFu32)
+    let sh = parse_text_shadows("1px 0.5em 4px var(--color-accent), 0 2px #000000", ds, std.Map.new(), false, 16.0, 0xFFFFFFFFu32)
+    assert sh.len() == 2
+    assert sh[0].dx == 1.0 && sh[0].dy == 8.0 && sh[0].blur == 4.0 && sh[0].color == 0x2563EBFFu32
+    assert sh[1].dy == 2.0 && sh[1].color == 0x000000FFu32
+    assert parse_text_shadows("none", ds, std.Map.new(), false, 16.0, 0xFFFFFFFFu32).len() == 0
+    let eng = StyleEngine.new()
+    let prev = eng.resolve("bg-white dark:bg-slate-900", tailwind.TwContext.default(), 0, .None)
+    let dark_ctx = tailwind.TwContext.default()
+    dark_ctx.dark = true
+    let dark = eng.resolve("bg-white dark:bg-slate-900", dark_ctx, 0, .None)
+    let patch = diff_visuals(prev.visuals, dark.visuals)
+    assert patch.changed_count == 1u32 && patch.background is .Set(_) && prev.layout == dark.layout
+}
+
+test "backgrounds of several layers and color-mix are read" {
+    let ds = tailwind.default_design_system()
+    ds.set_color("accent", 0xFF0000FFu32, 0x00FF00FFu32)
+    let mixed = resolve_css_paint_color("color-mix(in srgb, #ff0000 50%, #0000ff 50%)", ds, false, 0x000000FFu32)
+    assert mixed.is_some()
+    let bp = parse_background_paint(
+        "linear-gradient(to right, var(--color-accent) 0%, transparent 100%), radial-gradient(circle at center, #ffffff, #000000)",
+        ds, "20px 20px", "multiply", "fixed", false, 0x000000FFu32,
+    )
+    match bp {
+        .Some(p) => {
+            assert p.layers.len() == 2
+            assert p.fixed
+            assert p.blend == "multiply"
+            assert p.size == .Some((20.0, 20.0))
+            assert p.layers[0].stops.len() == 2
+            // transparent stop inherits red neighbor RGB with alpha 0
+            assert p.layers[0].stops[1].color == 0xFF000000u32
+        },
+        .None => assert false,
+    }
+}
+
+test "opacity counts between a solid and a see-through gradient stop" {
+    let white = 0xFFFFFFFFu32
+    let blue = 0x0000C833u32
+    let out = css_gradient_stops([(white, 0.0), (blue, 1.0)])
+    assert out.len() == 9
+    // A fifth as solid, blue weighs a fifth as much as white: 213, 213, 246, 153.
+    assert out[4].0 == 0xD5D5F699u32 && out[4].1 == 0.5
+    // The same opacity, or the same colour, needs no more stops.
+    assert css_gradient_stops([(white, 0.0), (0x0000C8FFu32, 1.0)]).len() == 2
+    assert css_gradient_stops([(blue, 0.0), (0x0000C8FFu32, 1.0)]).len() == 2
+}
+
+fn primary_in(mut eng: StyleEngine) -> u32 {
+    eng.resolve_within("bg-primary", tailwind.TwContext.default(), StyleBase {}, InheritedText.none(), 0, .None).visuals.background
+}
+
+test "what one theme resolved is not taken for another one whose compiler is put in its place" {
+    let eng = StyleEngine.new()
+    let first = primary_in(mut eng)
+    let other = tailwind.TailwindCompiler.new(tailwind.default_design_system().extend("brand", [], |mut t: tailwind.DesignTokens| -> () { let _ = std.Map.insert(mut t.light, "primary", 0x112233FFu32) }), 64)
+    std.mem.swap(mut eng.compiler, mut other)
+    eng.worn = 1
+    assert primary_in(mut eng) == 0x112233FFu32 && first != 0x112233FFu32
+    std.mem.swap(mut eng.compiler, mut other)
+    eng.worn = 0
+    assert primary_in(mut eng) == first
+}
+
+test "StyleEngine resolve_within memo matches fresh resolution and invalidates on set_design" {
+    let eng = StyleEngine.new()
+    let ctx = tailwind.TwContext.default()
+    let cls = "flex flex-row items-center gap-2 px-3 py-2 rounded-md bg-white text-[13px]"
+    let first = eng.resolve_within(cls, ctx, StyleBase {}, InheritedText.none(), 0, .None)
+    let second = eng.resolve_within(cls, ctx, StyleBase {}, InheritedText.none(), 0, .None)
+    assert first.visuals == second.visuals && first.layout == second.layout && first.deps == second.deps
+    let dark_ctx = tailwind.TwContext.default()
+    dark_ctx.dark = true
+    let dark_res = eng.resolve_within("bg-white dark:bg-black", dark_ctx, StyleBase {}, InheritedText.none(), 0, .None)
+    let light_res = eng.resolve_within("bg-white dark:bg-black", ctx, StyleBase {}, InheritedText.none(), 0, .None)
+    assert dark_res.visuals.background != light_res.visuals.background
+    let d2 = tailwind.default_design_system().extend("brand", [], |mut t: tailwind.DesignTokens| -> () {
+        let _ = std.Map.insert(mut t.light, "primary", 0x112233FFu32)
+    })
+    eng.compiler.set_design(d2)
+    let after = eng.resolve_within("bg-primary", ctx, StyleBase {}, InheritedText.none(), 0, .None)
+    assert after.visuals.background == 0x112233FFu32
+}

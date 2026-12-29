@@ -1,0 +1,55 @@
+/// A server with a database:
+///
+/// ```blood
+/// provide { database_sqlite.Engine, database_sqlite.File(settings.db, database_sqlite.Options { setup: "pragma synchronous = full" }) } {
+///     provide { Real, Notes.Http.App, http.Exchange.FromApp, serving.Access, Hands, serving_data.Asks } { serving_data.attend(STEPS, http.ServerConfig { port: settings.port })? }
+/// }
+/// ```
+///
+/// The database is around all the rest, so it is closed last, when every request is over.
+namespace serving_data
+
+/// Why the server did not start, or did not go on.
+pub enum Refused {
+    /// The schema could not be brought up to date: `why` is what the database said, if it said anything.
+    Schema { error: sql.Error, why: str }
+    /// The port is taken, or the network of the machine does not do.
+    Net { error: std.sys.IoError }
+    Routes
+}
+impl std.Show for Refused {
+    fn show(x: Self, mut s: str) {
+        match x {
+            .Schema { error, why } => { s.push("the schema of the database cannot be brought up to date: $error"); if why != "" { s.push(" ($why)") } }
+            .Net { error } => s.push("the server cannot listen: $error")
+            .Routes => s.push("two operations have the same route")
+        }
+    }
+}
+
+/// `/readyz`: whether the database answers.
+pub layer Asks: serving.Ready needs { database.Database } {
+    fn ready() -> bool { provide { database.Sql } { (sql"select 1".scalar<i64>() ?? 0) == 1 } }
+}
+
+/// Takes the `steps` that the database does not have yet, each wholly or not at all, and then answers until Ctrl-C or SIGTERM. Nobody can connect before the last step is taken:
+/// when one fails, the port was never open. Told to stop meanwhile, it takes them all first. A second signal ends the process on the spot.
+///
+/// The program must not have had a `fork` before this, see `attend_on`.
+///
+/// To the standard error it says how many steps it took, and where it listens.
+pub fn attend(steps: [sql.Migration], config: http.ServerConfig = http.ServerConfig {}, o: serving.Options = serving.Options {}) needs { database.Database, http.Exchange, http.WorkerHandler, serving.Ready, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { Refused } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { error => fail .Net { error } }
+    defer { signals.close() ?? () }
+    attend_on(signals, steps, config, o)?
+}
+
+/// The same with `signals` of the caller. For a program that has a `fork` before this one: see `serving.serve_on_signals`.
+pub fn attend_on(signals: std.sys.SignalWatcher, steps: [sql.Migration], config: http.ServerConfig = http.ServerConfig {}, o: serving.Options = serving.Options {}) needs { database.Database, http.Exchange, http.WorkerHandler, serving.Ready, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { Refused } {
+    let taken = provide { database.Sql } { sql.migrate(steps) catch { error => fail .Schema { error, why: database.Database.why() } } }
+    if taken > 0 { std.sys.Stdio.eprintln("schema: ${taken} new steps") }
+    let (server, handle) = http.BoundServer.bind(config.clone()) catch { error => fail .Net { error } }
+    defer handle.release()
+    std.sys.Stdio.eprintln("listens on port ${handle.port()}")
+    serving.serve_on_signals(move server, signals, o) catch { std.sys.IoError { kind, path } => fail .Net { error: std.sys.IoError { kind, path } }, _ => fail .Routes }
+}

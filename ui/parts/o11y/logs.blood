@@ -1,0 +1,535 @@
+/// Structured log store, filtering, volume histogram (with clickable time-bucket filter),
+/// and list views. Ported from `opraying/o11y/O11y/logs.mbt` + `O11yUi/shell.mbt`.
+namespace ui_o11y
+
+@derive(Eq, Copy, bind.Pack)
+pub enum LogLevel { Debug, Info, Warn, Error }
+
+pub fn LogLevel.from_str(s: str) -> LogLevel {
+    let t = lower_ascii(s.trim())
+    if t.contains("err") || t.contains("fatal") || t.contains("critical") {
+        .Error
+    } else if t.contains("warn") {
+        .Warn
+    } else if t.contains("debug") || t.contains("trace") {
+        .Debug
+    } else {
+        .Info
+    }
+}
+
+pub fn LogLevel.label(lv: LogLevel) -> str {
+    match lv {
+        .Debug => "debug"
+        .Info => "info"
+        .Warn => "warn"
+        .Error => "error"
+    }
+}
+
+pub fn LogLevel.color(lv: LogLevel) -> u32 {
+    match lv {
+        .Debug => 0x8B93A7FF
+        .Info => 0x3B82F6FF
+        .Warn => 0xF59E0BFF
+        .Error => 0xEF4444FF
+    }
+}
+
+/// The color of a level among `colors`: `color` is the same in every skin. Red is for errors alone.
+pub fn LogLevel.ink(lv: LogLevel, colors: ui_charts.Colors) -> u32 {
+    let clear = calm(colors)
+    // Whichever is most like the amber and the blue that people know from logs.
+    let warn = closest(clear.series, 0xF59E0BFF, 0u32)
+    match lv {
+        .Error => colors.down
+        .Warn => warn
+        .Info => closest(clear.series, 0x3B82F6FF, warn)
+        .Debug => colors.muted
+    }
+}
+
+@derive(Eq)
+pub struct LogEntry {
+    pub time_ms: f64,
+    pub level: LogLevel,
+    pub message: str,
+    pub service: str,
+    pub trace_id: str = "",
+}
+
+@derive(Eq)
+pub struct LogFilter {
+    pub levels: Vec<LogLevel> = []
+    pub service: str = ""
+    pub text: str = ""
+    pub from_ms: Option<f64> = .None
+    pub to_ms: Option<f64> = .None
+}
+
+pub fn LogFilter.all() -> LogFilter { LogFilter {} }
+
+pub struct LogStore {
+    pub entries: Vec<LogEntry> = []
+    pub max_entries: u64 = 50000
+    pub ver: u64 = 0
+}
+
+pub fn LogStore.new(max_entries: u64 = 50000) -> LogStore {
+    LogStore { entries: [], max_entries: std.num.max(max_entries, 16) }
+}
+
+pub fn LogStore.len(s: LogStore) -> u64 { s.entries.len() }
+
+fn sort_entries(mut entries: Vec<LogEntry>) {
+    let i: u64 = 1
+    while i < entries.len() {
+        let j = i
+        while j > 0 && entries[j - 1].time_ms > entries[j].time_ms {
+            let tmp = entries[j - 1].clone()
+            entries[j - 1] = entries[j].clone()
+            entries[j] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+}
+
+pub fn LogStore.set_entries(mut s: LogStore, entries: [LogEntry]) {
+    let copy: Vec<LogEntry> = [e.clone() for e in entries]
+    sort_entries(mut copy)
+    if copy.len() > s.max_entries {
+        let skip = copy.len() - s.max_entries
+        s.entries = [copy[i].clone() for i in skip..copy.len()]
+    } else {
+        s.entries = copy
+    }
+    s.ver += 1
+}
+
+pub fn LogStore.append(mut s: LogStore, entry: LogEntry) {
+    s.entries.push(entry.clone())
+    if s.entries.len() > s.max_entries {
+        let drop = std.num.max(s.entries.len() - s.max_entries, 1)
+        s.entries = [s.entries[i].clone() for i in drop..s.entries.len()]
+    }
+    s.ver += 1
+}
+
+pub fn LogStore.clear(mut s: LogStore) { s.entries = []; s.ver += 1 }
+
+pub fn LogStore.services(s: LogStore) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in s.entries {
+        let found = false
+        for sv in out { if sv == e.service { found = true } }
+        if !found { out.push(e.service.clone()) }
+    }
+    out
+}
+
+pub fn log_matches(e: LogEntry, f: LogFilter) -> bool {
+    if !f.levels.is_empty() {
+        let ok = false
+        for lv in f.levels { if lv == e.level { ok = true } }
+        if !ok { return false }
+    }
+    if !f.service.is_empty() && e.service != f.service { return false }
+    if f.from_ms is .Some(t) && e.time_ms < t { return false }
+    if f.to_ms is .Some(t) && e.time_ms > t { return false }
+    if !f.text.is_empty() {
+        if !contains_ci(e.message, f.text) && !contains_ci(e.service, f.text) && !contains_ci(e.trace_id, f.text) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn LogStore.query(s: LogStore, filter: LogFilter) -> Vec<LogEntry> {
+    let out: Vec<LogEntry> = []
+    for e in s.entries {
+        if log_matches(e, filter) { out.push(e.clone()) }
+    }
+    out
+}
+
+pub fn LogStore.level_counts(s: LogStore, filter: LogFilter) -> [i32; 4] {
+    let no_lv = LogFilter { levels: [], service: filter.service.clone(), text: filter.text.clone(), from_ms: filter.from_ms, to_ms: filter.to_ms }
+    let (d, inf, w, err) = (0i32, 0i32, 0i32, 0i32)
+    for e in s.entries {
+        if log_matches(e, no_lv) {
+            match e.level {
+                .Debug => d += 1
+                .Info => inf += 1
+                .Warn => w += 1
+                .Error => err += 1
+            }
+        }
+    }
+    [d, inf, w, err]
+}
+
+@derive(Eq, Copy)
+pub struct LogBucket {
+    pub start_ms: f64,
+    pub debug: i32,
+    pub info: i32,
+    pub warn: i32,
+    pub error: i32,
+}
+
+pub fn LogBucket.total(b: LogBucket) -> i32 { b.debug + b.info + b.warn + b.error }
+
+pub fn LogStore.time_extent(s: LogStore) -> (f64, f64) {
+    if s.entries.is_empty() { return (0.0, 60000.0) }
+    let t0 = s.entries[0].time_ms
+    let t1 = s.entries[s.entries.len() - 1].time_ms
+    if t1 <= t0 { (t0, t0 + 1000.0) } else { (t0, t1) }
+}
+
+pub fn LogStore.histogram(s: LogStore, filter: LogFilter, bucket_count: u64) -> Vec<LogBucket> {
+    let n = std.num.max(bucket_count, 1)
+    let (t0, t1) = match (filter.from_ms, filter.to_ms) {
+        (.Some(a), .Some(b)) => (a, if b <= a { a + 1000.0 } else { b })
+        _ => s.time_extent()
+    }
+    let span = (t1 - t0).max(1.0)
+    let step = span / n.to_f64()
+    let buckets: Vec<LogBucket> = [
+        LogBucket { start_ms: t0 + i.to_f64() * step, debug: 0, info: 0, warn: 0, error: 0 }
+        for i in 0..n
+    ]
+    for e in s.entries {
+        if !log_matches(e, filter) { continue }
+        let idx_f = std.f64.floor((e.time_ms - t0) / step)
+        if idx_f < 0.0 { continue }
+        let idx = std.num.min(idx_f.to_u64(), n - 1)
+        match e.level {
+            .Debug => buckets[idx].debug += 1
+            .Info => buckets[idx].info += 1
+            .Warn => buckets[idx].warn += 1
+            .Error => buckets[idx].error += 1
+        }
+    }
+    buckets
+}
+
+pub fn LogStore.recent(s: LogStore, count: u64) -> Vec<LogEntry> {
+    let n = s.entries.len()
+    let start = if n > count { n - count } else { 0u64 }
+    let out: Vec<LogEntry> = []
+    let i = n
+    while i > start {
+        i -= 1
+        out.push(s.entries[i].clone())
+    }
+    out
+}
+
+/// Static base layer of the stacked log volume histogram.
+pub fn draw_log_volume_base(
+    mut c: ui_host.Drawing,
+    buckets: [LogBucket],
+    plot: ui_charts.Plot,
+    colors: ui_charts.Colors,
+) {
+    let bottom = plot.y + plot.height
+    c.line(plot.x, bottom + 0.5, plot.x + plot.width, bottom + 0.5, thin(colors.border))
+    if buckets.len() == 0 { return }
+    let peak = 1
+    for b in buckets { if b.total() > peak { peak = b.total() } }
+    let each = plot.width / buckets.len().to_f64()
+
+    says(mut c, "$peak", plot.x - 6.0, plot.y + 9.0, 10.0, .End, colors.muted)
+    says(mut c, "0", plot.x - 6.0, bottom + 3.0, 10.0, .End, colors.muted)
+
+    let inks: [u32; 4] = [LogLevel.Error.ink(colors), LogLevel.Warn.ink(colors), LogLevel.Info.ink(colors), LogLevel.Debug.ink(colors)]
+    for i in 0..buckets.len() {
+        let b = buckets[i]
+        let x = plot.x + i.to_f64() * each
+        let bw = (each - 1.5).max(1.5)
+        let y = bottom
+        let parts: [(i32, u32); 4] = [
+            (b.error, inks[0]),
+            (b.warn, inks[1]),
+            (b.info, inks[2]),
+            (b.debug, inks[3]),
+        ]
+        for (cnt, col) in parts {
+            if cnt <= 0 { continue }
+            let h = (cnt.to_f64() / peak.to_f64() * (plot.height - 6.0)).max(1.5)
+            y -= h
+            c.fill(.Rect { x: x + 0.75, y, width: bw, height: h }, .Color(col))
+        }
+    }
+
+    let n = buckets.len()
+    let step_ms = if n >= 2 { (buckets[1].start_ms - buckets[0].start_ms).max(1.0) } else { 1000.0 }
+    let t0 = buckets[0].start_ms
+    let t1 = buckets[n - 1].start_ms + step_ms
+    draw_time_axis(mut c, plot, t0, t1, colors, bottom + 15.0)
+}
+
+/// Hover & brush overlay for the stacked log volume histogram.
+pub fn draw_log_volume_overlay(
+    mut c: ui_host.Drawing,
+    buckets: [LogBucket],
+    plot: ui_charts.Plot,
+    colors: ui_charts.Colors,
+    hover: Option<u64>,
+    selected_range: Option<(u64, u64)>,
+) {
+    if buckets.len() == 0 { return }
+    let each = plot.width / buckets.len().to_f64()
+    if selected_range is .Some((a, b)) {
+        let sx = plot.x + a.to_f64() * each
+        let sw = (b - a + 1).to_f64() * each
+        c.fill(.Rect { x: sx, y: plot.y, width: sw, height: plot.height }, .Color(ui_charts.faded(colors.selection, 0.16)))
+        c.line(sx, plot.y, sx, plot.y + plot.height, thin(colors.selection))
+        c.line(sx + sw, plot.y, sx + sw, plot.y + plot.height, thin(colors.selection))
+    }
+    if hover is .Some(i) {
+        let x = plot.x + i.to_f64() * each
+        c.fill(.Rect { x, y: plot.y, width: each, height: plot.height }, .Color(ui_charts.faded(colors.text, 0.08)))
+    }
+}
+
+/// Combined log volume renderer (kept for tests).
+pub fn draw_log_volume(
+    mut c: ui_host.Drawing,
+    buckets: [LogBucket],
+    plot: ui_charts.Plot,
+    colors: ui_charts.Colors,
+    hover: Option<u64>,
+    selected_range: Option<(u64, u64)> = .None,
+) {
+    draw_log_volume_base(mut c, buckets, plot, colors)
+    draw_log_volume_overlay(mut c, buckets, plot, colors, hover, selected_range)
+}
+
+@derive(bind.Pack)
+struct VolumeState {
+    hover: Option<u64> = .None,
+    ptr: Option<(f64, f64)> = .None,
+    brush: Option<(u64, u64)> = .None,
+    /// Where the keys began to choose, and whether it is they that read.
+    anchor: u64 = 0,
+    keyed: bool = false,
+    said: str = "",
+}
+
+/// What a screen reader says of the bars from `a` to `b`.
+fn volume_reading(buckets: [LogBucket], a: u64, b: u64, step_ms: f64) -> str {
+    let (all, failed) = (0i32, 0i32)
+    for i in a..b + 1 { all += buckets[i].total(); failed += buckets[i].error }
+    "${clock_hms(buckets[a].start_ms)} to ${clock_hms(buckets[b].start_ms + step_ms)}, $all lines, $failed errors"
+}
+
+/// Interactive stacked log volume histogram component.
+/// Drag across bars to select a time range `(from_ms, to_ms)` for filtering. With the keys the arrows go from bar to bar, with
+/// Shift they choose more than one, Return takes what is chosen and Escape gives it up.
+pub fn log_volume_chart(
+    mut u: ui.Ui,
+    name: str,
+    buckets: [LogBucket],
+    colors: ui_charts.Colors,
+    size: (f64, f64),
+) -> Option<(f64, f64)> {
+    let picked_range: Option<(f64, f64)> = .None
+    let left = 36.0
+    let below = 20.0
+    let plot = ui_charts.Plot {
+        x: left,
+        y: 6.0,
+        width: (size.0 - left - 8.0).max(16.0),
+        height: (size.1 - below - 8.0).max(16.0),
+    }
+    let n = buckets.len()
+    let each = if n > 0 { plot.width / n.to_f64() } else { plot.width }
+    let step_ms = if n >= 2 { (buckets[1].start_ms - buckets[0].start_ms).max(1.0) } else { 1000.0 }
+
+    u.with_state(VolumeState {}) { mut u, mut st =>
+        let _ = u.pressable("relative shrink-0 rounded-md w-[${size.0}px] h-[${size.1}px] cursor-crosshair focus-visible:ring-2 focus-visible:ring-ring") { mut u =>
+            if u.pointed() is .Some(p) {
+                if st.keyed { st.keyed = false; st.said = ""; st.brush = .None }
+                st.ptr = p
+                st.hover = match p {
+                    .Some((x, y)) => {
+                        if n == 0 || x < plot.x || x >= plot.x + plot.width || y < plot.y || y > plot.y + plot.height {
+                            .None
+                        } else {
+                            .Some(std.num.min(std.f64.floor((x - plot.x) / each).to_u64(), n - 1))
+                        }
+                    }
+                    .None => .None
+                }
+            }
+            if n > 0 && u.drag(ui_host.Grip { axis: .Horizontal }) is .Some(d) {
+                let g = d.gesture
+                let i0 = std.num.clamp(std.f64.floor((g.x0 - plot.x) / each).to_i64(), 0, n.to_i64() - 1).to_u64()
+                let i1 = std.num.clamp(std.f64.floor((g.x0 + g.dx - plot.x) / each).to_i64(), 0, n.to_i64() - 1).to_u64()
+                let (lo, hi) = (std.num.min(i0, i1), std.num.max(i0, i1))
+                st.brush = if d.phase == .Start || d.phase == .Move { .Some((lo, hi)) } else { .None }
+                if d.phase == .End {
+                    picked_range = .Some((buckets[lo].start_ms, buckets[hi].start_ms + step_ms))
+                }
+            }
+            let held = u.held()
+            if n > 0 && u.key() is .Some(k) {
+                match k {
+                    "ArrowLeft" | "ArrowRight" => {
+                        let back = k == "ArrowLeft"
+                        let to = if back { n - 1 } else { 0u64 }
+                        if st.hover is .Some(i) { to = if back { if i > 0 { std.num.min(i, n) - 1 } else { 0u64 } } else { std.num.min(i + 1, n - 1) } }
+                        // A choice begins where the reading was.
+                        if !held.shift || st.brush is .None { st.anchor = if held.shift { std.num.min(st.hover ?? to, n - 1) } else { to } }
+                        let (lo, hi) = (std.num.min(st.anchor, to), std.num.max(st.anchor, to))
+                        st.brush = if held.shift { .Some((lo, hi)) } else { .None }
+                        st.hover = .Some(to)
+                        st.ptr = .None
+                        st.keyed = true
+                        st.said = volume_reading(buckets, lo, hi, step_ms)
+                        u.take()
+                    }
+                    "Escape" => if st.keyed {
+                        st.keyed = false
+                        st.hover = .None
+                        st.brush = .None
+                        st.said = ""
+                        u.take()
+                    }
+                    _ => ()
+                }
+            }
+            // What is there, also when there are fewer bars than before.
+            let hover: Option<u64> = match st.hover { .Some(i) if i < n => .Some(i), _ => .None }
+            let brush: Option<(u64, u64)> = match st.brush { .Some((lo, hi)) if hi < n => .Some((lo, hi)), _ => .None }
+            // Return with the keys takes what they have chosen; a press of the pointer alone does nothing.
+            if u.pressed() {
+                if st.keyed && hover is .Some(i) {
+                    let (lo, hi) = brush ?? (i, i)
+                    picked_range = .Some((buckets[lo].start_ms, buckets[hi].start_ms + step_ms))
+                    st.brush = .None
+                }
+                u.take()
+            }
+            let lv_key = colors.stamp()
+            for bk in buckets { lv_key = ui_charts.stamp_of([bk.start_ms, bk.debug.to_f64(), bk.info.to_f64(), bk.warn.to_f64(), bk.error.to_f64()], lv_key) }
+            let lv_stamp = "lv:$n:$lv_key:${size.0.round().to_i64()}:${size.1.round().to_i64()}"
+            u.canvas_kept("absolute inset-0 w-full h-full", lv_stamp) { mut c =>
+                draw_log_volume_base(mut c, buckets, plot, colors)
+            }
+            u.canvas("absolute inset-0 w-full h-full pointer-events-none") { mut c =>
+                draw_log_volume_overlay(mut c, buckets, plot, colors, hover, brush)
+            }
+            if hover is .Some(i) {
+                let b = buckets[i]
+                let (px, py) = st.ptr ?? (plot.x + (i.to_f64() + 0.5) * each, plot.y + 18.0)
+                tip_card(
+                    mut u,
+                    Tip {
+                        at: (px, .Some(py)),
+                        head: clock_hms(b.start_ms),
+                        rows: [
+                            TipRow { color: .Some(LogLevel.Error.ink(colors)), label: "error", value: "${b.error}" },
+                            TipRow { color: .Some(LogLevel.Warn.ink(colors)), label: "warn", value: "${b.warn}" },
+                            TipRow { color: .Some(LogLevel.Info.ink(colors)), label: "info", value: "${b.info}" },
+                            TipRow { color: .Some(LogLevel.Debug.ink(colors)), label: "debug", value: "${b.debug}" },
+                        ],
+                    },
+                    ui_charts.Plot { width: size.0, height: size.1 },
+                )
+            }
+        }
+        u.label(name)
+        u.announces(st.said)
+    }
+    picked_range
+}
+
+fn level_bar_class(lv: LogLevel) -> str {
+    match lv {
+        .Error => "bg-destructive"
+        .Warn => "bg-warning"
+        .Info => "bg-info"
+        .Debug => "bg-muted-foreground"
+    }
+}
+
+fn level_text_class(lv: LogLevel) -> str {
+    match lv {
+        .Error => "text-destructive"
+        .Warn => "text-warning"
+        .Info => "text-info"
+        .Debug => "text-muted-foreground"
+    }
+}
+
+/// User interaction emitted by `log_list`.
+pub enum LogListAction {
+    None
+    ToggleRow(u64)
+    OpenTrace(str)
+}
+
+/// Structured log list with inline expandable detail panel under the selected row.
+/// Clicking a row toggles its inline detail panel; clicking "Open trace" returns `OpenTrace`.
+/// It is one stop for Tab, and the arrows go through it. `name` is read aloud.
+pub fn log_list(mut u: ui.Ui, entries: [LogEntry], expanded_index: Option<u64> = .None, name: str = "Log lines") -> LogListAction {
+    let action: LogListAction = .None
+    u.col("w-full rounded-(--radius-card) border border-border overflow-hidden bg-background") { mut u =>
+        u.role("group")
+        u.label(name)
+        u.walks("y")
+        if entries.len() == 0 {
+            u.col("w-full py-6 items-center") { mut u =>
+                u.text("No matching log entries", "text-[12px] text-muted-foreground")
+            }
+        } else {
+            for i in 0..entries.len() {
+                let e = entries[i]
+                let open = expanded_index == .Some(i)
+                u.item("log-$i") { mut u =>
+                    let row_bg = if open { "bg-primary/10" } else if e.level == .Error { "bg-destructive-soft" } else { "" }
+                    let clicked = u.pressable("w-full flex flex-row items-center gap-2 px-2.5 py-1.5 border-b border-border/50 hover:bg-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring $row_bg") { mut u =>
+                        u.col("w-0.5 h-4 shrink-0 rounded-full ${level_bar_class(e.level)}") { _u => () }
+                        u.text(clock_hms_ms(e.time_ms), "w-[82px] shrink-0 text-[11px] font-mono text-muted-foreground tabular-nums")
+                        u.text(upper_ascii(e.level.label()), "w-[40px] shrink-0 text-[10px] font-semibold font-mono ${level_text_class(e.level)}")
+                        u.text(e.service, "w-[96px] shrink-0 text-[11px] font-medium text-label truncate")
+                        u.text(e.message, "flex-1 text-[12px] font-mono text-foreground truncate")
+                        if !e.trace_id.is_empty() {
+                            u.text(cut(e.trace_id, 16), "shrink-0 px-1.5 py-0.5 rounded-(--radius-control) bg-surface text-[10px] font-mono text-primary")
+                        }
+                        u.row("shrink-0 text-muted-foreground") { mut u => ui_kit.icon(mut u, if open { "chevron-down" } else { "chevron-right" }, 12.0) }
+                    }
+                    u.label("${e.level.label()}, ${e.service}, ${clock_hms(e.time_ms)}: ${e.message}")
+                    u.expanded(open)
+                    if clicked { action = .ToggleRow(i) }
+                    if open && u.key() == .Some("Escape") { action = .ToggleRow(i); u.take() }
+                    if open {
+                        u.col("w-full gap-1.5 px-4 py-2.5 border-b border-border/60 bg-surface/70 transition-[opacity/hover] starting:opacity-0") { mut u =>
+                            u.row("w-full items-center justify-between gap-2 flex-wrap") { mut u =>
+                                u.row("items-center gap-3 flex-wrap") { mut u =>
+                                    u.text("time: ${clock_hms_ms(e.time_ms)}", "text-[11px] font-mono text-muted-foreground tabular-nums")
+                                    u.text("level: ${e.level.label()}", "text-[11px] font-mono font-semibold ${level_text_class(e.level)}")
+                                    u.text("service: ${e.service}", "text-[11px] font-mono text-foreground")
+                                    if !e.trace_id.is_empty() {
+                                        u.text("trace: ${e.trace_id}", "text-[11px] font-mono text-primary")
+                                    }
+                                }
+                                if !e.trace_id.is_empty() {
+                                    if ui_kit.button(mut u, ui_kit.Button { label: "Open trace", kind: .Outline, size: .Sm, leading: "layers" }) {
+                                        action = .OpenTrace(e.trace_id.clone())
+                                    }
+                                }
+                            }
+                            u.paragraph(e.message, "text-[12px] font-mono text-foreground select-text")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    u.animate_layout(match expanded_index { .Some(i) => "open-$i", .None => "closed" })
+    action
+}

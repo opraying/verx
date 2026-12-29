@@ -1,0 +1,191 @@
+namespace foundation
+
+bundle Live = { objc.Runtime, objc.DarwinAutoreleasePool, Foundation }
+
+/// For what only macOS has. On iOS these tests are left out.
+bundle LiveOnMac = { objc.Runtime, objc.DarwinAutoreleasePool, Foundation, objc.MacOs }
+
+test "text goes over and comes back" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let s = NsString.from_str("héllo 世界")
+            defer s.release()
+            assert s.get().to_str() == "héllo 世界"
+            assert s.get().length() == 8u64
+        }
+    }
+}
+
+test "an array keeps what is put in, and its parent's methods work on it" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let a = NsMutableArray.new()
+            defer a.release()
+            let s = NsString.from_str("one")
+            a.get().add_object(s.get())
+            s.release()
+            assert a.get().as_ns_array().count() == 1u64
+            let first = a.get().as_ns_array().first_object()
+            assert first is .Some(_)
+            match move first {
+                .Some(f) => {
+                    assert f.get().hash() != 0u64
+                    f.release()
+                }
+                .None => {}
+            }
+        }
+    }
+}
+
+test "an NSError is a failure" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let files = NsFileManager.default_manager()
+            defer files.release()
+            let path = NsString.from_str("/nope/nothing")
+            defer path.release()
+            let r = try files.get().remove_item_at_path(path.get())
+            assert r is .Err(_)
+            if r is .Err(e) {
+                assert e.domain == "NSCocoaErrorDomain"
+                assert e.code == 4i64
+                assert e.message.contains("nothing")
+            }
+        }
+    }
+}
+
+test "a result outlives the pool it came from" {
+    provide { Live } {
+        let n = objc.with_autorelease_pool() { NsNumber.number_with_double(2.5) }
+        objc.with_autorelease_pool() { assert n.get().double_value() == 2.5 }
+        n.release()
+    }
+}
+
+test "a class that does not fit its parent is refused" {
+    provide { Live } {
+        let twice = objc.Subclass.new("Twice", SysO.ns_object_class())
+        twice.on(c"hash", Bodies.to_u64(|_| 1u64))
+        twice.on(c"hash", Bodies.to_u64(|_| 2u64))
+        let r = try twice.finish()
+        assert r is .Err(_)
+        if r is .Err(e) { assert e.why == .AnsweredTwice && e.selector == "hash" }
+
+        let other = objc.Subclass.new("Other", SysO.ns_object_class())
+        other.on(c"hash", Bodies.to_bool(|_| true))
+        let o = try other.finish()
+        assert o is .Err(_)
+        if o is .Err(e) { assert e.why == .OtherTypes && e.class == "Other" }
+
+        let taken = try objc.Subclass.new("NSObject", SysO.ns_object_class()).finish()
+        assert taken is .Err(_)
+        if taken is .Err(e) { assert e.why == .NameTaken }
+    }
+}
+
+test "a class of our own fits in where Foundation asks it" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let c = objc.Subclass.new("Seven", SysO.ns_object_class())
+            c.on(c"hash", Bodies.to_u64(|this| this.tag() + 7u64))
+            let class = c.finish()?
+            let a = class.make<NsObject>()
+            defer a.release()
+            let b = class.make<NsObject>()
+            defer b.release()
+            b.get().handle().set_tag(3u64)
+            assert a.get().hash() == 7u64 && b.get().hash() == 10u64
+            assert !objc.same(a.get(), b.get())
+        }
+    }
+}
+test "a closure goes through a collection and can stop" {
+    provide { Live } {
+        let list = NsMutableArray.new()
+        defer list.release()
+        for i in 0..5 {
+            let n = NsNumber.number_with_int(i.to_i32())
+            list.get().add_object(n.get())
+            n.release()
+        }
+        let r = objc.Reply.new()
+        defer r.end()
+        let to = r.to()
+        list.get().as_ns_array().enumerate_objects_using_block(Blocks.of_object_u64_stop { o, at, stop =>
+            to.put_u64(0, at)
+            to.put(1, .Some(o))
+            if at == 2u64 { stop.now() }
+        })
+        to.finish()
+        assert r.u64_at(0) == 2u64
+    }
+}
+
+test "a closure decides the order" {
+    provide { Live } {
+        let list = NsMutableArray.new()
+        defer list.release()
+        for i in [3i32, 1, 2] {
+            let n = NsNumber.number_with_int(i)
+            list.get().add_object(n.get())
+            n.release()
+        }
+        list.get().sort_using_comparator(Blocks.of_object_object_to_i64 { a, b =>
+            b.to<NsNumber>().int_value().to_i64() - a.to<NsNumber>().int_value().to_i64()
+        })
+        let first = list.get().as_ns_array().object_at_index(0u64)
+        assert first.get().handle().to<NsNumber>().int_value() == 3
+        first.release()
+    }
+}
+
+test "a closure runs on another thread" {
+    provide { Live } {
+        let queue = NsOperationQueue.new()
+        defer queue.release()
+        let r = objc.Reply.new()
+        defer r.end()
+        let to = r.to()
+        queue.get().add_operation_with_block(Blocks.plain(|| {
+            to.put_i64(0, 42)
+            to.finish()
+        }))
+        assert (try r.wait(std.time.seconds(5))) is .Ok(_)
+        assert r.i64_at(0) == 42
+    }
+}
+test "a request is waited for" {
+    provide { Live } {
+        let session = NsUrlSession.shared_session()
+        defer session.release()
+        let text = NsString.from_str("file:///System/Library/CoreServices/SystemVersion.plist")
+        defer text.release()
+        let there = NsUrl.url_with_string(text.get())
+        assert there is .Some(_)
+        if move there is .Some(url) {
+            defer url.release()
+            let size = try {
+                let answer = session.get().data(url.get(), std.time.seconds(10))?
+                defer answer.release()
+                answer.get().length()
+            } catch { _ => 0u64 }
+            assert size > 100u64
+        }
+        let nowhere = NsString.from_str("file:///no/such/file")
+        defer nowhere.release()
+        let missing = NsUrl.url_with_string(nowhere.get())
+        if move missing is .Some(url) {
+            defer url.release()
+            let domain = try {
+                session.get().data(url.get(), std.time.seconds(10))?.release()
+                "none"
+            } catch {
+                objc.CocoaError { domain, .. } => domain.clone()
+                objc.NoAnswer { .. } => "no answer"
+            }
+            assert domain == "NSURLErrorDomain"
+        }
+    }
+}

@@ -1,0 +1,405 @@
+/// Virtual lists and overlays against `opraying/taffy` 0.3.17: random sequences of operations are replayed, and a
+/// hash of all they show after every step is compared with the one MBT gave for the same sequence.
+///
+/// Two defects of MBT are kept out of the recording: free slots kept the old item numbers over a splice, and
+/// a cell renumbered twice was bound twice.
+namespace taffy
+
+@derive(Copy)
+priv struct Replay { s: u64, h: u64 }
+
+priv fn Replay.new(s: u64) -> Replay { Replay { s, h: 14695981039346656037u64 } }
+
+priv fn Replay.next(mut r: Replay, n: u64) -> u64 {
+    r.s = r.s.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
+    (r.s >> 33) % n
+}
+
+priv fn Replay.real(mut r: Replay, n: u64) -> f64 { r.next(n).to_f64() }
+
+priv fn Replay.int(mut r: Replay, v: i64) {
+    r.h = (r.h ^ (v & 0xFFFFFFFF).to_u64()).wrapping_mul(1099511628211u64)
+}
+
+priv fn Replay.num(mut r: Replay, v: f64) { r.int(if v == std.f64.INFINITY { 99999999 } else { std.f64.round(v * 64.0).to_i64() }) }
+priv fn Replay.flag(mut r: Replay, v: bool) { r.int(if v { 1 } else { 0 }) }
+
+priv fn Replay.span(mut r: Replay, v: Option<ListSpan>) {
+    match v {
+        .None => r.int(-1)
+        .Some(s) => {
+            r.int(s.first.to_i64())
+            r.int(s.last.to_i64())
+        }
+    }
+}
+
+priv fn Replay.bind(mut r: Replay, mut l: ListState, binds: Vec<ListBind>) {
+    r.int(binds.len().to_i64())
+    for b in binds {
+        r.int(b.slot.to_i64())
+        r.int(b.item.to_i64())
+        let cell = 100u32 + b.slot.to_u32()
+        if l.slots()[b.slot].cell.is_none() { l.attach(b.slot, cell) }
+        if r.next(8) != 0 { l.shown(cell, b.item) }
+    }
+}
+
+priv fn Replay.scroll(mut r: Replay, way: Option<ListScroll>) {
+    match way {
+        .None => r.int(0)
+        .Some(s) => match s.move_ {
+            .By(by) => { r.int(1); r.num(by) }
+            .To(at) => { r.int(2); r.num(at) }
+        }
+    }
+}
+
+priv fn Replay.option(mut r: Replay, mut l: ListState) {
+    let o = l.options()
+    match r.next(9) {
+        0 => { o.estimated = r.real(8) * 10.0 + 20.0 }
+        1 => { o.columns = r.next(3) + 1 }
+        2 => {
+            let p = r.real(4) * 8.0
+            let e = r.real(4) * 8.0
+            o.padding = Edges { left: p, right: e, top: p, bottom: e }
+            o.row_gap = r.real(3) * 4.0
+            o.column_gap = o.row_gap + 2.0
+        }
+        3 => { o.horizontal = r.next(2) == 0 }
+        4 => { o.mirrored = r.next(2) == 0 }
+        5 => { let v = r.next(2) == 0; if !o.in_page { o.inverted = v } }
+        6 => { let v: Option<f64> = if r.next(2) == 0 { .Some(20.0) } else { .None }; if !o.in_page { o.follow_end = v } }
+        7 => { o.loads_at_start = r.next(2) == 0 }
+        _ => { o.in_page = r.next(2) == 0 }
+    }
+    l.configure(o)
+}
+
+priv fn Replay.step(mut r: Replay, mut l: ListState, op: u64) {
+    let n = l.count()
+    match op {
+        0 | 1 | 2 | 3 => {
+            let late: u64 = if l.issued > 0 && r.next(4) == 0 { 1 } else { 0 }
+            let at = if r.next(3) == 0 { r.real(l.content_length().to_u64() + 1) } else { (l.offset() + r.real(200) - 100.0).max(0.0) }
+            l.reported(at, l.issued - late)
+        }
+        4 => l.set_count(r.next(80))
+        5 | 6 => {
+            let at = r.next(n + 3)
+            let removed = r.next(4)
+            l.splice(at, removed, r.next(4))
+        }
+        7 | 8 | 9 => for _ in 0..r.next(12) + 1 {
+            let i = r.next(n + 1)
+            l.measured(i, r.real(40) * 3.0)
+        }
+        10 => {
+            let k = r.next(3)
+            let kind: ListExtra = match k { 0 => .Header, 1 => .Footer, _ => .Empty }
+            match r.next(4) {
+                0 => l.attach_extra(kind, 7u32 + k.to_u32())
+                1 => l.detach(7u32 + k.to_u32())
+                _ => l.measured_extra(kind, r.real(20) * 4.0)
+            }
+        }
+        11 | 12 => r.option(mut l)
+        13 => {
+            let v: Vec<u64> = []
+            for _ in 0..r.next(5) { v.push(r.next(n + 2)) }
+            l.set_sticky(v)
+            let o = l.options()
+            o.sticky_offset = r.real(3) * 10.0
+            l.configure(o)
+        }
+        14 => {
+            let v: Vec<u64> = []
+            for _ in 0..r.next(4) { v.push(r.next(n + 1)) }
+            l.set_kept(v)
+        }
+        15 | 16 => {
+            let target: ListTarget = if r.next(3) == 0 { .End } else {
+                let item = r.next(n + 1)
+                let position = r.real(3) / 2.0
+                .Item { item, position, offset: r.real(3) * 5.0 }
+            }
+            let s = l.scroll_to(target, r.next(2) == 0)
+            if s.move_ is .To(at) { r.num(at) }
+        }
+        17 => l.set_viewport(r.real(6) * 50.0 + 100.0)
+        _ => {
+            let o = l.options()
+            o.paced = r.next(2) == 0
+            o.visibility = match r.next(3) { 0 => .Any, 1 => .Covers(0.25), _ => .Shows(0.5) }
+            o.end_threshold = r.real(3) / 2.0
+            o.start_threshold = r.real(3) / 2.0
+            l.configure(o)
+        }
+    }
+}
+
+priv fn Replay.look(mut r: Replay, mut l: ListState) {
+    r.num(l.offset())
+    r.num(l.content_length())
+    r.int(match l.active_sticky() { .Some(s) => s.to_i64(), .None => -1 })
+    r.span(l.visible_items())
+    let b = l.blocks()
+    r.num(b.header); r.num(b.body); r.num(b.footer)
+    r.flag(l.is_pinned())
+    r.int(l.issued.to_i64())
+    if l.count() > 0 {
+        let i = r.next(l.count())
+        r.num(l.item_start(i)); r.num(l.row_length(i))
+        let (x, w) = l.column(i, 300.0)
+        r.num(x); r.num(w)
+        r.num(l.measured_size(i) ?? -1.0)
+    }
+    match l.sticky_moves() {
+        .None => r.int(-2)
+        .Some(moves) => for s in moves { r.int(s.cell.to_i64()); r.num(s.start); r.num(s.end) }
+    }
+}
+
+priv fn replayed(seed: u64) -> u64 {
+    let r = Replay.new(seed * 2654435761 + 11)
+    let estimated = r.real(8) * 10.0 + 20.0
+    let l = ListState.new(ListOptions { estimated }, r.next(80))
+    l.set_viewport(r.real(6) * 50.0 + 100.0)
+    let page = 0.0
+    for _ in 0..40 {
+        let op = r.next(20)
+        if op == 19 { page = r.real(40) * 10.0 } else { r.step(mut l, op) }
+        if l.options().in_page {
+            let at = r.real(1500)
+            let _ = l.place(page, at, l.viewport(), 1500.0, r.next(2) == 0)
+        }
+        if r.next(3) != 0 { r.scroll(l.follow()) }
+        if r.next(4) != 0 {
+            let u = l.update()
+            r.flag(u.near_end)
+            r.flag(u.near_start)
+            r.bind(mut l, u.binds)
+        }
+        if r.next(3) == 0 {
+            let binds = l.take_paced(r.next(6))
+            r.bind(mut l, binds)
+        }
+        r.look(mut l)
+    }
+    r.h
+}
+
+priv const REPLAYS: [u64; 240] = [
+    15784059041962950658u64, 16287803536780287390u64, 10581215167629386825u64, 16794868186910204775u64,
+    14006839667059852676u64, 6238390722226940826u64, 15259556022336638159u64, 4308293934923257199u64,
+    5452136618172153652u64, 13010768548623402040u64, 282291249989508610u64, 7841184705382834599u64,
+    657217227784971660u64, 12396372864222650798u64, 8192445307808606842u64, 17063307486622997791u64,
+    419291781743270880u64, 3945531559448797438u64, 8563246866226486299u64, 4517319507095725177u64,
+    14111281713323258845u64, 6744371581139347011u64, 15095564232093506150u64, 13950283812151860332u64,
+    4678371564790135480u64, 6857798810331465598u64, 6078364879968990279u64, 11612421352204875896u64,
+    13488233163425119038u64, 558811315242964511u64, 7890770999024993467u64, 13010528372149566346u64,
+    5042538590929061557u64, 3103758915634805518u64, 17895722340521261645u64, 15542607696447838779u64,
+    3502061803094110470u64, 13486404960324290013u64, 13624558145691751880u64, 13521660266920623964u64,
+    7051717042915198338u64, 16896368768265852746u64, 14265563334585992404u64, 5240615487885949019u64,
+    18018781994031384897u64, 9164199145103110971u64, 4571581208217209797u64, 17469764466654898195u64,
+    8974673579200439226u64, 5862143497516336388u64, 8300122515479359196u64, 7640012038513055364u64,
+    1235579429248006447u64, 18200600973979378359u64, 1554139927827765894u64, 8732794825173991870u64,
+    12814074958939254589u64, 17410290833670527838u64, 7880990542463855172u64, 8407157278113806218u64,
+    12172118039048030734u64, 10362412917336983754u64, 16812874042653961468u64, 11431089607108200277u64,
+    11546554080441931218u64, 17945255910809457222u64, 16428247796767561197u64, 5045263695686586923u64,
+    16516323205679868728u64, 2344105255763855274u64, 9416140174272078352u64, 4335468720972120035u64,
+    6705672325052186408u64, 7891756654123727351u64, 14919285068082109405u64, 7747865985684842629u64,
+    4219013024409047484u64, 6216783980659861958u64, 17522669137004799203u64, 13406287479787332867u64,
+    16982091831635168072u64, 8266813716014582044u64, 2205813608625670955u64, 14053345227255653561u64,
+    6860298888707834966u64, 13897785067755317294u64, 6494374176769262658u64, 5237812365692531288u64,
+    4848544681767190699u64, 949870500778814299u64, 8552427241538021749u64, 15270919390938698505u64,
+    3021509379389870169u64, 15467314920975515468u64, 13096519509981909280u64, 12441733179571453690u64,
+    11519356793407403737u64, 9538668851073537719u64, 1829563796627900859u64, 13982410793113254211u64,
+    11988437513228915582u64, 7935576469139232215u64, 17912095725160207912u64, 2683853063476269738u64,
+    1563615133257437162u64, 15018078167210614006u64, 5012301821370059941u64, 4187006302439133481u64,
+    9938423786997921231u64, 17039153213650671646u64, 14737125597016064281u64, 2437608570105700717u64,
+    18233289513723376090u64, 10136626009377276045u64, 3654544309980766867u64, 5982345432116245325u64,
+    11264500166366455996u64, 16700288283085398603u64, 11502154606816351899u64, 16878339814374471417u64,
+    11559130025535799149u64, 4025437254132702859u64, 3281814830140474579u64, 5175559670360464431u64,
+    14323446493035965000u64, 1071716708929760062u64, 281370247613894894u64, 11100802050601927921u64,
+    8339927719611715746u64, 13705607699145329035u64, 685617980345481701u64, 9219416462038867739u64,
+    15922848347684050706u64, 17934909261949923071u64, 3382719529685691756u64, 2621712386548142527u64,
+    12279376425337681061u64, 289618543223874055u64, 15198649068103597160u64, 4275528213370951585u64,
+    4500243934405365517u64, 8378675781288531905u64, 1461800218948821042u64, 10966297249430610631u64,
+    16358401099292260301u64, 2968407108533779545u64, 11299730329142225836u64, 2075991292912134937u64,
+    6655966503206005992u64, 14337862245905264261u64, 17672546829553559431u64, 7729470790009088840u64,
+    15884946684592042788u64, 2897892317063198202u64, 10902083025014485145u64, 7814075114765638730u64,
+    7369390399951110918u64, 9820957838761604483u64, 9033953772913598033u64, 7372255177241358033u64,
+    10770207066874246879u64, 9817611996417479890u64, 13381547764634147003u64, 4835342845857548627u64,
+    13940369433003807898u64, 5273413010487578141u64, 2187491399437111655u64, 8873375317877579110u64,
+    13934224976025949632u64, 5178725767691902068u64, 13255632019272516039u64, 10606441617814949937u64,
+    9642133384463216139u64, 4438860985584362648u64, 7063806123669370921u64, 8730936866215764619u64,
+    1449399893994407377u64, 3721883393812143869u64, 8757837529374386061u64, 3150176574761533102u64,
+    10498445454094409690u64, 15162795369207414013u64, 13181401955563212532u64, 5057907794055180719u64,
+    3997137866190269100u64, 4463122549827301360u64, 3235654690735646373u64, 5145095545478244656u64,
+    15466335665064612080u64, 9058309856753672444u64, 9588833052040489863u64, 9791077889396369437u64,
+    11128758511445740805u64, 2570334566624515221u64, 16388092682794730286u64, 12270039114489227184u64,
+    3238244575386905479u64, 17496584357308797773u64, 7772421909377939137u64, 17594183284054844884u64,
+    5893517646883920414u64, 3128277440863299303u64, 7714374418133906765u64, 236732609055059888u64,
+    14737741664619819295u64, 5226658469738176176u64, 12704081695526670852u64, 1947283564130934932u64,
+    11823993536634597741u64, 6402060139765653805u64, 898608483732104701u64, 4647839775436294421u64,
+    18086228707622165389u64, 8367942287363232648u64, 5759926268291308792u64, 3692264872010058266u64,
+    14621877271464635979u64, 434112259134358716u64, 10521978430810362075u64, 3640846740070057169u64,
+    16670300414274352138u64, 1474978563487311612u64, 16178137926453131789u64, 9446811822422027131u64,
+    13077071484667547220u64, 815386570018563587u64, 1251076181972357323u64, 9626325423152628465u64,
+    3568404066799938332u64, 9724498291488533779u64, 15192311474244939305u64, 5811716952862327157u64,
+    11586242222109480330u64, 17821978620321769975u64, 13042806569203035739u64, 537296497962820718u64,
+    1494780252781547099u64, 16088022369782221723u64, 24674608631390948u64, 17720398346657476373u64,
+]
+
+test "two hundred and forty lists do as in MBT" {
+    for i in 0..REPLAYS.len() { assert replayed(i) == REPLAYS[i] }
+}
+
+test "two thousand overlays go where MBT puts them" {
+    let r = Replay.new(5)
+    for _ in 0..2000 {
+        let (ax, ay) = (r.real(400), r.real(300))
+        let (aw, ah) = (r.real(100), r.real(60))
+        let (x, y) = (r.real(20), r.real(20))
+        let (aw2, ah2) = (r.real(300) + 100.0, r.real(200) + 100.0)
+        let anchor = Rect.new(ax, ay, aw, ah)
+        let area = Rect.new(x, y, aw2, ah2)
+        let placement: OverlaySide = match r.next(4) { 0 => .Top, 1 => .Bottom, 2 => .Left, _ => .Right }
+        let align: OverlayAlign = match r.next(3) { 0 => .Start, 1 => .Center, _ => .End }
+        let config = OverlayConfig { placement, align, offset: r.real(12) }
+        let (w, h) = (r.real(300), r.real(300))
+        let dir: TextDir = if r.next(2) == 0 { .Rtl } else { .Ltr }
+        for p in [overlay_place(anchor, w, h, area, config, dir), overlay_place_fitted(anchor, w, h, area, config, dir)] {
+            r.num(p.origin_x); r.num(p.origin_y); r.num(p.available_w); r.num(p.available_h)
+            r.int(match p.placement { .Top => 0, .Bottom => 1, .Left => 2, .Right => 3 })
+        }
+        let at = overlay_cover_origin(anchor, w, h, 10.0, 20.0, area)
+        r.num(at.x); r.num(at.y)
+    }
+    assert r.h == 18088944009009697727u64
+}
+
+/// Give every slot asked for a cell that shows its item.
+priv fn show(mut l: ListState, binds: Vec<ListBind>) {
+    for b in binds {
+        l.attach(b.slot, 100u32 + b.slot.to_u32())
+        l.shown(100u32 + b.slot.to_u32(), b.item)
+    }
+}
+
+/// The items the cells show, in the order of the slots.
+priv fn cells(l: ListState) -> Vec<Option<u64>> {
+    let out: Vec<Option<u64>> = []
+    for s in l.slots() { out.push(if s.is_ready() { s.item } else { .None }) }
+    out
+}
+
+test "what is in sight stays when items come in above" {
+    let l = ListState.new(ListOptions { estimated: 20.0 }, 50)
+    l.set_viewport(100.0)
+    l.reported(400.0, 0)
+    show(mut l, l.update().binds)
+    assert l.visible_items() == .Some(ListSpan { first: 20, last: 24 })
+    l.splice(0, 0, 3)
+    let up = l.update()
+    show(mut l, up.binds)
+    assert l.follow() == .Some(ListScroll { number: 1, move_: .By(60.0), animated: false })
+    assert l.visible_items() == .Some(ListSpan { first: 23, last: 27 })
+    // The platform reports an offset from before the scroll was done, then one from after it.
+    l.reported(401.0, 0)
+    assert l.offset() == 461.0 && !l.is_settled()
+    l.reported(461.0, 1)
+    assert l.offset() == 461.0 && l.is_settled()
+    // An item above the viewport turns out longer.
+    l.measured(1, 50.0)
+    assert l.follow() is .Some(s) && s.move_ == .By(30.0)
+}
+
+test "a free cell does not pass its removed item off as the new one with its number" {
+    let l = ListState.new(ListOptions { estimated: 100.0 }, 10)
+    l.set_viewport(100.0)
+    l.reported(200.0, 0)
+    show(mut l, l.update().binds)
+    assert cells(l) == [.Some(1), .Some(2), .Some(3), .Some(4)]
+    l.reported(900.0, 0)
+    show(mut l, l.update().binds)
+    // The second cell is free and still shows item 2, which now becomes another one.
+    l.splice(2, 1, 1)
+    l.reported(0.0, 0)
+    assert l.update().binds.contains(ListBind { slot: 1, item: 2 })
+}
+
+test "a cell renumbered twice is bound once" {
+    let l = ListState.new(ListOptions { estimated: 100.0 }, 10)
+    l.set_viewport(100.0)
+    show(mut l, l.update().binds)
+    l.splice(0, 0, 1)
+    l.splice(0, 0, 1)
+    let seen: Vec<u64> = []
+    for b in l.update().binds {
+        assert !seen.contains(b.slot)
+        seen.push(b.slot)
+    }
+}
+
+test "a chat stays at its end, and goes on from where the user reads" {
+    let l = ListState.new(ListOptions { estimated: 40.0, follow_end: .Some(10.0) }, 10)
+    l.set_viewport(200.0)
+    assert l.follow() is .None
+    let end = l.scroll_to(.End, false)
+    assert end.move_ == .To(200.0)
+    l.reported(200.0, 1)
+    l.set_count(11)
+    assert l.follow() is .Some(s) && s.move_ == .By(40.0)
+    l.reported(100.0, 2)
+    l.set_count(12)
+    assert l.follow() is .None && l.offset() == 100.0
+}
+
+test "a target is held until its surroundings are measured or the user scrolls" {
+    let l = ListState.new(ListOptions { estimated: 10.0 }, 100)
+    l.set_viewport(50.0)
+    let go = l.scroll_to(.Item { item: 50, position: 0.0, offset: 0.0 }, false)
+    assert go.move_ == .To(500.0) && l.is_pinned()
+    for i in 50..53 { l.measured(i, 30.0) }
+    let _ = l.follow()
+    assert !l.is_pinned() && l.offset() == 500.0
+    let far = l.scroll_to(.Item { item: 90, position: 1.0, offset: 0.0 }, true)
+    assert far.animated && l.is_pinned() && l.offset() == 500.0
+    l.unpin()
+    assert !l.is_pinned()
+}
+
+test "sticky headers push each other out" {
+    let l = ListState.new(ListOptions { estimated: 20.0 }, 40)
+    l.set_viewport(100.0)
+    l.set_sticky([10, 0])
+    l.reported(150.0, 0)
+    show(mut l, l.update().binds)
+    assert l.active_sticky() == .Some(0)
+    let moves = l.sticky_moves() ?? []
+    assert moves.len() == 2 && l.sticky_moves() is .None
+    for m in moves {
+        if m.start == 0.0 { assert m.end == 180.0 } else { assert m.start == 200.0 && m.end == std.f64.INFINITY }
+    }
+}
+
+test "a hint shows after its delay, and not when the pointer has left" {
+    let b = OverlayBook.new()
+    let tip = OverlayConfig.tooltip()
+    b.made(1)
+    assert b.hint_wait(1) && !b.hint_wait(1) && !b.is_open(1, tip)
+    assert b.hint_due(1) && b.is_open(1, tip) && !b.hint_wait(1)
+    assert b.hint_leave(1) && !b.is_open(1, tip) && !b.hint_leave(1)
+    assert b.hint_wait(1) && b.hint_leave(1) && !b.hint_due(1)
+    assert b.is_open(2, OverlayConfig {}) && !b.is_open(2, OverlayConfig { open: .Some(false) })
+
+    let at = OverlayPlaced { origin_x: 1.0, origin_y: 2.0, placement: .Top, available_w: 9.0, available_h: 9.0 }
+    assert b.place(1, at) && !b.place(1, OverlayPlaced { available_w: 5.0, ..at }) && b.place(1, OverlayPlaced { origin_x: 3.0, ..at })
+    b.set_tooltip(OverlayTooltip { element: 7, overlay: 1, content: .Some(3) })
+    assert b.adoptable_tooltips([3]).len() == 1 && b.adoptable_tooltips([4]).is_empty()
+    b.released(1)
+    assert b.keys.is_empty() && b.tooltip_of(7) is .None && b.place(1, at)
+}

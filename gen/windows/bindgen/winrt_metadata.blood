@@ -1,0 +1,241 @@
+/// What the metadata of the Windows Runtime says of classes, interfaces, delegates, structs and enums.
+namespace windows_bindgen
+
+/// `name` is `u32` and the like, `text`, `object`, `guid`, `void`, a type with its namespace, or `#0` for what a generic one is made of.
+@derive(Eq) pub struct RtType { pub name: str, pub args: Vec<RtType>, pub is_array: bool, pub by_ref: bool }
+
+pub struct RtArg { pub name: str, pub ty: RtType, pub is_out: bool }
+
+@derive(Eq, Copy) pub enum Role { Plain, Getter, Setter, Adder, Remover }
+
+pub struct RtMethod {
+    /// Its name, told apart from others of that name.
+    pub name: str,
+    pub plain: str,
+    pub role: Role,
+    pub args: Vec<RtArg>,
+    pub result: RtType,
+    pub gone: str,
+}
+
+pub struct RtParent { pub ty: RtType, pub is_default: bool, pub is_overridable: bool, pub is_protected: bool }
+
+@derive(Eq, Copy) pub enum RtSort { Class, Interface, Delegate, Struct, Enum, Flags }
+
+pub struct RtKind {
+    pub name: str,
+    pub sort: RtSort,
+    pub iid: str,
+    /// How many types a generic one takes.
+    pub params: u64,
+    /// The class it is made from.
+    pub base: str,
+    pub parents: Vec<RtParent>,
+    pub methods: Vec<RtMethod>,
+    pub fields: Vec<(str, RtType)>,
+    pub cases: Vec<Case>,
+    /// The class that alone has this interface.
+    pub only_for: str,
+    /// The interfaces that make objects of the class; an empty one makes them without arguments.
+    pub makers: Vec<str>,
+    pub statics: Vec<str>,
+    /// Makes an object that another is wrapped around, and whether programs may do so.
+    pub composers: Vec<(str, bool)>,
+    pub since: str,
+    pub gone: str,
+}
+
+pub fn rt_plain(name: str) -> RtType { RtType { name: name.clone(), args: [], is_array: false, by_ref: false } }
+
+/// How a type is written, as `Windows.Foundation.Collections.IVector<text>`.
+pub fn RtType.show(t: RtType) -> str {
+    let out = t.name.clone()
+    if !t.args.is_empty() { out = "$out<${std.text.join([a.show() for a in t.args], ", ")}>" }
+    if t.is_array { "[$out]" } else { out }
+}
+
+/// The same type with `#0` and so on put in.
+pub fn RtType.filled(t: RtType, with: [RtType]) -> RtType {
+    if t.name.starts_with("#") {
+        let of = with[std.num.parse_u64(t.name[1..t.name.len()]) ?? 0]
+        return RtType { name: of.name.clone(), args: of.args.clone(), is_array: t.is_array || of.is_array, by_ref: t.by_ref }
+    }
+    RtType { name: t.name.clone(), args: [a.filled(with) for a in t.args], is_array: t.is_array, by_ref: t.by_ref }
+}
+
+/// Adds what a file has.
+pub fn rt_read(move w: Winmd, mut out: Vec<RtKind>) {
+    let r = Reader { w, attributes: Map.new(), constants: Map.new(), places: Map.new(), packs: Map.new(), imports: Map.new(), parents: Map.new(), outer: Map.new() }
+    r.index()
+    let all: Map<u64, Vec<u64>> = Map.new()
+    for i in 1..r.w.rows(INTERFACE_IMPL) + 1 {
+        let of = r.w.cell(INTERFACE_IMPL, i, 0)
+        let rows = all.lookup(of) ?? []
+        rows.push(i)
+        all.insert(of, rows)
+    }
+    for row in 1..r.w.rows(TYPE_DEF) + 1 {
+        if r.w.text(TYPE_DEF, row, 1).starts_with("<") { continue }
+        if r.rt_kind(row, all.lookup(row) ?? []) is .Some(k) { out.push(k) }
+    }
+}
+
+fn Reader.rt_type(r: Reader, mut b: Blob) -> RtType {
+    let by_ref = false
+    loop {
+        let code = r.w.fixed(mut b, 1)
+        let name = match code {
+            0x01 => "void"
+            0x02 => "bool"
+            0x03 => "char"
+            0x04 => "i8"
+            0x05 => "u8"
+            0x06 => "i16"
+            0x07 => "u16"
+            0x08 => "i32"
+            0x09 => "u32"
+            0x0A => "i64"
+            0x0B => "u64"
+            0x0C => "f32"
+            0x0D => "f64"
+            0x0E => "text"
+            0x1C => "object"
+            0x10 => { by_ref = true; continue }
+            0x1F | 0x20 => { let _ = r.w.number(mut b); continue }
+            0x1D => {
+                let of = r.rt_type(mut b)
+                return RtType { name: of.name, args: of.args, is_array: true, by_ref }
+            }
+            0x13 => "#${r.w.number(mut b)}"
+            0x11 | 0x12 => {
+                let (table, row) = pointed(r.w.number(mut b), "type")
+                r.name_of(table, row)
+            }
+            0x15 => {
+                let of = r.rt_type(mut b)
+                let args: Vec<RtType> = []
+                for _ in 0..r.w.number(mut b) { args.push(r.rt_type(mut b)) }
+                return RtType { name: of.name, args, is_array: false, by_ref }
+            }
+            _ => "code $code"
+        }
+        return RtType { name, args: [], is_array: false, by_ref }
+    }
+}
+
+/// The type a column names, which may be a generic one.
+fn Reader.rt_named(r: Reader, table: u64, row: u64, column: u64) -> RtType {
+    let (of, at) = r.w.target(table, row, column, "type")
+    if of == TYPE_SPEC {
+        let b = r.w.blob(TYPE_SPEC, at, 0)
+        return r.rt_type(mut b)
+    }
+    rt_plain(r.name_of(of, at))
+}
+
+fn Reader.rt_kind(r: Reader, row: u64, parents: [u64]) -> Option<RtKind> {
+    let about = r.attributes_of(TYPE_DEF, row)
+    let flags = r.w.cell(TYPE_DEF, row, 0)
+    let (up_table, up) = r.w.target(TYPE_DEF, row, 3, "type")
+    let above = if up == 0 { "" } else { r.name_of(up_table, up) }
+    let name = r.name_of(TYPE_DEF, row)
+    let mark = std.text.rfind(name, "`") ?? name.len() - 1
+    let params = std.num.parse_u64(name[mark + 1..name.len()]) ?? 0
+    let k = RtKind {
+        name, sort: .Class, iid: guid(about), params, base: "", parents: [], methods: [], fields: [], cases: [], only_for: said(about, "ExclusiveTo"),
+        makers: [], statics: [], composers: [], since: "", gone: said(about, "Deprecated"),
+    }
+    for a in about {
+        match a.name {
+            "Activatable" => k.makers.push(if a.args.len() > 1 && a.args[0].contains(".") { a.args[0].clone() } else { "" })
+            "Static" => k.statics.push(a.args[0].clone())
+            // The second says whether anybody may make one: 2, or only the class itself: 1.
+            "Composable" => k.composers.push((a.args[0].clone(), a.args[1] == "2"))
+            "ContractVersion" => if a.args.len() == 2 && a.args[0].contains(".") { k.since = "${a.args[0]} ${a.args[1]}" }
+            _ => {}
+        }
+    }
+    let (first, end) = r.w.owned(TYPE_DEF, row, 4, FIELD)
+    let (from, to) = r.w.owned(TYPE_DEF, row, 5, METHOD)
+    for i in parents {
+        let on = r.attributes_of(INTERFACE_IMPL, i)
+        k.parents.push(RtParent { ty: r.rt_named(INTERFACE_IMPL, i, 1), is_default: has(on, "Default"), is_overridable: has(on, "Overridable"), is_protected: has(on, "Protected") })
+    }
+    if flags & 0x20 != 0 {
+        k.sort = .Interface
+        for m in from..to { k.methods.push(r.rt_method(m)) }
+    } else if above == "System.Enum" {
+        k.sort = if has(about, "Flags") { .Flags } else { .Enum }
+        for f in first..end {
+            if r.w.text(FIELD, f, 1) == "value__" { continue }
+            let v = r.constant(FIELD, f, "0")
+            k.cases.push(Case { name: r.w.text(FIELD, f, 1), value: std.num.parse_u64(if v.starts_with("-") { v[1..v.len()] } else { v[0..v.len()] }) ?? 0, is_negative: v.starts_with("-") })
+        }
+    } else if above == "System.MulticastDelegate" {
+        k.sort = .Delegate
+        for m in from..to { if r.w.text(METHOD, m, 3) == "Invoke" { k.methods.push(r.rt_method(m)) } }
+    } else if above == "System.ValueType" {
+        // What only says which version there is has no fields.
+        if first == end { return .None }
+        k.sort = .Struct
+        for f in first..end {
+            let b = r.w.blob(FIELD, f, 2)
+            let _ = r.w.fixed(mut b, 1)
+            k.fields.push((r.w.text(FIELD, f, 1), r.rt_type(mut b)))
+        }
+    } else if above == "System.Attribute" {
+        return .None
+    } else if above != "System.Object" { k.base = above }
+    .Some(k)
+}
+
+fn Reader.rt_method(r: Reader, row: u64) -> RtMethod {
+    let about = r.attributes_of(METHOD, row)
+    let raw = r.w.text(METHOD, row, 3)
+    let (role, plain) = if r.w.cell(METHOD, row, 2) & 0x800 == 0 { (Role.Plain, raw.clone()) }
+        else if raw.starts_with("get_") { (Role.Getter, raw[4..raw.len()].clone()) }
+        else if raw.starts_with("put_") { (Role.Setter, raw[4..raw.len()].clone()) }
+        else if raw.starts_with("add_") { (Role.Adder, raw[4..raw.len()].clone()) }
+        else if raw.starts_with("remove_") { (Role.Remover, raw[7..raw.len()].clone()) }
+        else { (Role.Plain, raw.clone()) }
+    let b = r.w.blob(METHOD, row, 4)
+    let _ = r.w.fixed(mut b, 1)
+    let n = r.w.number(mut b)
+    let result = r.rt_type(mut b)
+    let args: Vec<RtArg> = []
+    for _ in 0..n { args.push(RtArg { name: "", ty: r.rt_type(mut b), is_out: false }) }
+    let (from, to) = r.w.owned(METHOD, row, 5, PARAM)
+    for p in from..to {
+        let at = r.w.cell(PARAM, p, 1)
+        if at == 0 { continue }
+        args[at - 1].name = r.w.text(PARAM, p, 2)
+        args[at - 1].is_out = r.w.cell(PARAM, p, 0) & 2 != 0
+    }
+    let other = said(about, "Overload")
+    RtMethod { name: if role == .Plain && !other.is_empty() { other } else { plain.clone() }, plain, role, args, result, gone: said(about, "Deprecated") }
+}
+
+/// Everything there is, one line each, to look things up in: `gen/windows/generate.sh list`.
+pub fn rt_listed(all: [RtKind]) -> str {
+    let out = ""
+    for k in all {
+        let sort = match k.sort { .Class => "class", .Interface => "interface", .Delegate => "delegate", .Struct => "struct", .Enum => "enum", .Flags => "flags" }
+        out.push("$sort ${k.name}")
+        if !k.base.is_empty() { out.push(" : ${k.base}") }
+        if !k.iid.is_empty() { out.push(" {${k.iid}}") }
+        if !k.only_for.is_empty() { out.push(" only ${k.only_for}") }
+        if !k.since.is_empty() { out.push(" since ${k.since}") }
+        if !k.gone.is_empty() { out.push(" gone") }
+        out.push("\n")
+        for p in k.parents { out.push("  is ${p.ty.show()}${if p.is_default { " default" } else { "" }}${if p.is_overridable { " overridable" } else { "" }}${if p.is_protected { " protected" } else { "" }}\n") }
+        for m in k.makers { out.push("  made by $m\n") }
+        for m in k.statics { out.push("  static $m\n") }
+        for (m, open) in k.composers { out.push("  composed by $m${if open { "" } else { " protected" }}\n") }
+        for (name, ty) in k.fields { out.push("  field $name ${ty.show()}\n") }
+        for m in k.methods {
+            let role = match m.role { .Plain => "", .Getter => "get ", .Setter => "put ", .Adder => "add ", .Remover => "remove " }
+            out.push("  $role${m.name}(${std.text.join(["${if a.is_out { "out " } else { "" }}${a.name}: ${a.ty.show()}" for a in m.args], ", ")}) ${m.result.show()}\n")
+        }
+    }
+    out
+}

@@ -1,0 +1,115 @@
+/// Traces of Blood's `otel`, kept in this process: nothing here can send them anywhere. An app takes `Asking`, its server `Answering`, and both `Kept` or `Off`.
+///
+/// What is in them: the method, the pattern of the route ("/notes/{id}"), the status, the time. Never an address, a header or a body.
+namespace traces
+
+pub struct Limits {
+    /// Pieces in all; the oldest goes first.
+    pub all: u64 = 2000
+    /// Pieces of one trace: its number may come from outside, and whoever sends it must not push out all others.
+    pub of_one: u64 = 200
+}
+
+pub shareable service Traces {
+    fn is_on() -> bool
+    /// A piece of work begins, under `parent` or as the first of a new trace. None when nobody wants to know.
+    fn begin(name: str, kind: otel.SpanKind, parent: Option<std.log.SpanContext>) -> Option<otel.Span>
+    fn end(move span: otel.Span)
+    /// Those that are over, in the order in which they ended.
+    fn all() -> Vec<otel.SpanData>
+
+    /// A request that is being answered, by its `request_id`: it is begun on one thread, worked on by another, and over on the first.
+    fn hold(request: u64, move span: otel.Span)
+    fn held(request: u64) -> Option<std.log.SpanContext>
+    fn take(request: u64) -> Option<otel.Span>
+
+    /// What this thread works on from now on, and what it was before. `at` is what a query belongs to.
+    fn go_to(it: Option<std.log.SpanContext>) -> Option<std.log.SpanContext>
+    fn at() -> Option<std.log.SpanContext>
+}
+
+/// More than a server answers at once. A request that broke off in its body is never over, and goes when it is the oldest.
+const HELD: u64 = 1024
+struct Held { request: u64, span: otel.Span }
+
+/// What an app and a server have unless somebody asked for more.
+pub layer Off: Traces {
+    fn is_on() -> bool { false }
+    fn begin(_name: str, _kind: otel.SpanKind, _parent: Option<std.log.SpanContext>) -> Option<otel.Span> { .None }
+    fn end(move _span: otel.Span) {}
+    fn all() -> Vec<otel.SpanData> { [] }
+    fn hold(_request: u64, move _span: otel.Span) {}
+    fn held(_request: u64) -> Option<std.log.SpanContext> { .None }
+    fn take(_request: u64) -> Option<otel.Span> { .None }
+    fn go_to(_it: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> { .None }
+    fn at() -> Option<std.log.SpanContext> { .None }
+}
+
+/// In memory. `who` says whose they are, as "notes-server". One for each server: two may have requests of the same number.
+pub layer Kept(who: str, limits: Limits): Traces needs { std.sys.Clock, std.sys.Random } {
+    /// Made for the first piece: a layer cannot ask for a random number when it is made.
+    let tracer: std.sync.Shared<std.sync.Mutex<Option<otel.Tracer>>> = std.sync.Shared.new_mutex<Option<otel.Tracer>>(.None)
+    let over: std.sync.Shared<std.sync.Mutex<Vec<otel.SpanData>>> = std.sync.Shared.new_mutex<Vec<otel.SpanData>>([])
+    let open: std.sync.Shared<std.sync.Mutex<Vec<Held>>> = std.sync.Shared.new_mutex<Vec<Held>>([])
+    /// By thread.
+    let now: std.sync.Shared<std.sync.Mutex<std.Map<u64, std.log.SpanContext>>> = std.sync.Shared.new_mutex<std.Map<u64, std.log.SpanContext>>(std.Map.new<u64, std.log.SpanContext>())
+
+    fn is_on() -> bool { true }
+    fn begin(name: str, kind: otel.SpanKind, parent: Option<std.log.SpanContext>) -> Option<otel.Span> {
+        let under: Option<otel.TraceContext> = match parent { .Some(span) => .Some(otel.TraceContext { span, trace_state: otel.TraceState.empty() }), .None => .None }
+        .Some(std.sync.Shared.with_mutex(tracer) { mut it =>
+            let t = move std.mem.replace(mut it, .None) ?? tracer_of(who)
+            let span = t.start_now(name, kind, under)
+            it = .Some(move t)
+            span
+        })
+    }
+    fn end(move span: otel.Span) {
+        if move span.finish_now() is .Some(done) { std.sync.Shared.with_mutex(over, { mut all => put(mut all, move done, limits) }) }
+    }
+    fn all() -> Vec<otel.SpanData> { std.sync.Shared.with_mutex(over, { all => all.clone() }) }
+
+    fn hold(request: u64, move span: otel.Span) {
+        std.sync.Shared.with_mutex(open) { mut all =>
+            if all.len() >= HELD { let _ = try all.remove(0) }
+            all.push(Held { request, span: move span })
+        }
+    }
+    fn held(request: u64) -> Option<std.log.SpanContext> {
+        std.sync.Shared.with_mutex(open) { all =>
+            for h in all { if h.request == request { return .Some(h.span.context.span) } }
+            .None
+        }
+    }
+    fn take(request: u64) -> Option<otel.Span> { taken(open, request) }
+    fn go_to(it: Option<std.log.SpanContext>) -> Option<std.log.SpanContext> {
+        let me = std.perf.thread_id()
+        std.sync.Shared.with_mutex(now) { mut all =>
+            let before = all.remove(me)
+            if it is .Some(c) { let _ = all.put(me, c) }
+            before
+        }
+    }
+    fn at() -> Option<std.log.SpanContext> { let me = std.perf.thread_id(); std.sync.Shared.with_mutex(now, { all => std.Map.lookup(all, me) }) }
+}
+fn taken(open: std.sync.Shared<std.sync.Mutex<Vec<Held>>>, request: u64) -> Option<otel.Span> {
+    std.sync.Shared.with_mutex(open) { mut all =>
+        for i in 0..all.len() { if all[i].request == request { let Held { span, .. } = all.remove(i) catch { _ => return .None }; return .Some(move span) } }
+        .None
+    }
+}
+
+/// All are wanted: whoever turned it on wants to see them, whatever the caller thinks of its own.
+fn tracer_of(who: str) -> otel.Tracer needs { std.sys.Clock, std.sys.Random } {
+    let config = otel.TracerConfig { scope: otel.Scope.new(who), sampler: otel.Sampler.always_on() }
+    otel.Tracer.new(config.clone()) catch { _ => otel.Tracer.seeded(move config, std.sys.Clock.wall().ns.to_u64()) }
+}
+
+fn put(mut all: Vec<otel.SpanData>, move one: otel.SpanData, limits: Limits) {
+    let id = one.context.span.trace_id
+    let (first, n) = (all.len(), 0u64)
+    for i in 0..all.len() { if all[i].context.span.trace_id == id { if n == 0 { first = i }; n += 1 } }
+    // The oldest, for the piece that holds the others ends last.
+    if n > 0 && n >= limits.of_one { let _ = try all.remove(first) } else if all.len() > 0 && all.len() >= limits.all { let _ = try all.remove(0) }
+    all.push(move one)
+}

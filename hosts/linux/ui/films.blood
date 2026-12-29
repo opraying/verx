@@ -1,0 +1,199 @@
+/// Films: `gtk.MediaFile` plays them, with GStreamer where that is installed, and they are drawn like pictures. After
+/// `ui_film_av`, whose answers these are too.
+namespace ui_gtk
+
+struct Film {
+    node: u32
+    stream: glib.Ref
+    /// Something was to be shown, and it was played.
+    loaded: bool = false
+    begun: bool = false
+    /// Where to go once it is ready, and where it is going.
+    wanted: Option<f64> = .None
+    aim: f64 = 0.0
+    muted: bool = false
+    looping: bool = false
+    /// A file made for what came in a `data:` address.
+    made: str = ""
+    /// The last picture while it played: GStreamer goes back to the first at the end, and a browser does not.
+    held: Option<glib.Ref> = .None
+    refused: str = ""
+    told: Option<ui_host.Played> = .None
+}
+
+/// How often it tells how far it is, in seconds.
+const BEAT: f64 = 0.1
+/// GTK counts in these.
+const TINY: f64 = 1.0e6
+
+fn Film.new(node: u32) -> Film needs { Kit } {
+    let made = gtk.MediaFile.new()
+    let s = made.get().as_gtk_media_stream()
+    for what in ["notify::prepared", "notify::playing", "notify::ended", "notify::error", "notify::duration", "notify::timestamp", "notify::seeking"] { let _ = gobject.connect(s, what, token(node, FILMED)) }
+    let p = s.as_gdk_paintable()
+    let _ = p.connect_invalidate_contents(token(node, SHOWN))
+    let _ = p.connect_invalidate_size(token(node, FILMED))
+    Film { node, stream: made.into_ref() }
+}
+
+fn Film.reel(f: Film) -> gtk.MediaStream { glib.Handle.wrap(f.stream) }
+
+/// Stops it and lets go of it. What it said last may still come.
+fn Film.end(mut f: Film) needs { Kit } {
+    f.unload()
+    drop_ref<gtk.MediaFile>(f.stream)
+}
+
+fn Film.let_go(mut f: Film) needs { Kit } {
+    if f.held is .Some(p) { drop_ref<gdk.Paintable>(p) }
+    f.held = .None
+}
+
+fn Film.hold(mut f: Film) needs { Kit } {
+    if !f.reel().playing() { return }
+    f.let_go()
+    f.held = .Some(f.reel().as_gdk_paintable().current_image().into_ref())
+}
+
+fn Film.unload(mut f: Film) needs { Kit } {
+    f.let_go()
+    f.reel().pause()
+    glib.Handle.wrap<gtk.MediaFile>(f.stream).clear()
+    if !f.made.is_empty() {
+        let file = gio.File.new_for_path(f.made)
+        // The system empties that folder.
+        try { let _ = file.get().delete(.None)? } catch { glib.GError { .. } => {} }
+        file.release()
+        f.made = ""
+    }
+}
+
+/// Show another one from its beginning, still.
+fn Film.load(mut f: Film, address: str) needs { Kit } {
+    f.unload()
+    f.refused = ""
+    f.wanted = .None
+    f.begun = false
+    f.loaded = true
+    let .Some(file) = f.place_of(std.text.trim(address)) else {
+        f.refused = "not a film: ${if address.starts_with("data:") { "what its data: address holds" } else { address.clone() }}"
+        return
+    }
+    glib.Handle.wrap<gtk.MediaFile>(f.stream).set_file(.Some(file.get()))
+    file.release()
+    // They are forgotten with the last film.
+    f.reel().set_muted(f.muted)
+    f.reel().set_loop(f.looping)
+}
+
+const DATA: str = "data:video/"
+const IN_BASE64: str = ";base64,"
+
+/// Where a film is. What is in a `data:` address becomes a file until `unload`.
+fn Film.place_of(mut f: Film, address: str) -> Option<glib.Owned<gio.File>> needs { Kit } {
+    if address.is_empty() { return .None }
+    if address.starts_with("/") { return .Some(gio.File.new_for_path(address)) }
+    if !address.starts_with(DATA) { return if address.contains("://") { .Some(gio.File.new_for_uri(address)) } else { .None } }
+    let coded = try { std.text.split_once(address, IN_BASE64)?.after.clone() } catch { std.NotFound { .. } => return .None }
+    let bytes = try { std.enc.base64_decode_vec_with(coded, .Standard, .Lenient)? } catch { std.Malformed { .. } => return .None }
+    let path = "${glib.tmp_dir()}/blood-film-${glib.uuid_string_random()}"
+    let file = gio.File.new_for_path(path)
+    let there = try { let _ = file.get().replace_contents(bytes, .None, false, std.Flags.of(gio.FileCreateFlags.Private), .None)?; true } catch { glib.GError { .. } => false }
+    if !there { file.release(); return .None }
+    f.made = path
+    .Some(file)
+}
+
+fn Film.run(mut f: Film, step: ui_host.FilmStep) needs { Kit } {
+    match step {
+        .Play => {
+            if f.now().state == .Ended { f.go(0.0) }
+            f.begun = true
+            f.reel().play()
+        }
+        .Pause => f.reel().pause()
+        .Seek(to) => f.go(to.max(0.0))
+    }
+}
+
+fn Film.go(mut f: Film, to: f64) needs { Kit } {
+    let s = f.reel()
+    if !s.is_prepared() { f.wanted = .Some(to); return }
+    let length = s.duration().to_f64() / TINY
+    f.aim = if length > 0.0 { to.min(length) } else { to }
+    s.seek((f.aim * TINY).to_i64())
+}
+
+/// How large its picture is; 0 before that is known.
+fn Film.size(f: Film) -> (f64, f64) needs { Kit } {
+    let p = f.reel().as_gdk_paintable()
+    (p.intrinsic_width().to_f64(), p.intrinsic_height().to_f64())
+}
+
+fn Film.now(f: Film) -> ui_host.Played needs { Kit } {
+    if !f.refused.is_empty() { return ui_host.Played { state: .Failed, problem: f.refused.clone() } }
+    let s = f.reel()
+    if s.error() is .Some(e) {
+        let why = e.get().read().message
+        e.release()
+        return ui_host.Played { state: .Failed, problem: if why.is_empty() { "it cannot be played" } else { why } }
+    }
+    if !f.loaded || !s.is_prepared() { return ui_host.Played { at: f.wanted ?? 0.0 } }
+    let length = s.duration().to_f64() / TINY
+    let at = f.wanted ?? if s.is_seeking() { f.aim } else { s.timestamp().to_f64() / TINY }
+    // GStreamer goes back to 0 at the end.
+    if length > 0.0 { at = if s.ended() { length } else { at.min(length) } }
+    // As in a browser: at the end is at the end, however it came there.
+    let state: ui_host.FilmState = if s.playing() { .Playing } else if s.ended() || (length > 0.0 && at >= length - 0.001) { .Ended } else if f.begun { .Paused } else { .Ready }
+    ui_host.Played { state, at, length }
+}
+
+/// How it is doing, if the app is to hear of it: something is different, and not only the time a little.
+fn Film.news(mut f: Film) -> Option<ui_host.Played> needs { Kit } {
+    if f.wanted is .Some(to) && f.reel().is_prepared() { f.wanted = .None; f.go(to) }
+    let now = f.now()
+    if f.told is .Some(t) && t.state == now.state && t.length == now.length && t.problem == now.problem {
+        let gone = now.at - t.at
+        if gone == 0.0 || (now.state == .Playing && gone > 0.0 && gone < BEAT) { return .None }
+    }
+    f.told = .Some(ui_host.Played { state: now.state, at: now.at, length: now.length, problem: now.problem.clone() })
+    .Some(now)
+}
+
+fn GtkHost.film_at(h: GtkHost, node: u32) -> Option<u64> { for i in 0..h.films.len() { if h.films[i].node == node { return .Some(i) } }; .None }
+
+fn GtkHost.hear_film(mut h: GtkHost, node: u32) needs { Kit } {
+    let .Some(i) = h.film_at(node) else { return }
+    if h.films[i].news() is .Some(p) { h.heard.push((node, p.event())) }
+}
+
+/// It goes, and is silent from now on.
+fn GtkHost.end_film(mut h: GtkHost, node: u32) needs { Kit } {
+    let .Some(i) = h.film_at(node) else { return }
+    h.films[i].end()
+    let _ = try h.films.remove(i)
+}
+
+/// A film without a size has its own once that is known.
+fn GtkHost.measure_film(h: GtkHost, node: u32, input: taffy.LayoutInput) -> taffy.LayoutOutput needs { Kit } {
+    let own: (f64, f64) = match h.film_at(node) { .Some(i) => h.films[i].size(), .None => (0.0, 0.0) }
+    let (width, height) = if own.0 > 0.0 && own.1 > 0.0 {
+        ui_host.image_size(own, input.known_width, input.known_height, input.available.width)
+    } else { (input.known_width ?? ui_host.EMBEDDED_WIDTH, input.known_height ?? ui_host.EMBEDDED_HEIGHT) }
+    taffy.LayoutOutput { width, height, content_width: width, content_height: height, first_baseline: .None }
+}
+
+fn GtkHost.draw_film(h: GtkHost, node: u32, on: gtk.Snapshot, s: fabric.NodeVisuals) needs { Kit } {
+    let .Some(i) = h.film_at(node) else { return }
+    let n = h.nodes[node.to_u64()]
+    let size = h.films[i].size()
+    let .Some(at) = n.fitted(size, s.fit) else { return }
+    on.push_rounded_clip(rounded(n.box().within(n.insets), Corners.of(s, n.spot.width, n.spot.height).within(n.insets)))
+    on.save()
+    on.translate(at.origin)
+    let film = h.films[i]
+    let shown = if film.held is .Some(p) && film.reel().ended() { p } else { film.stream }
+    glib.Handle.wrap<gdk.Paintable>(shown).snapshot(on.as_gdk_snapshot(), at.size.width.to_f64(), at.size.height.to_f64())
+    on.restore()
+    on.pop()
+}

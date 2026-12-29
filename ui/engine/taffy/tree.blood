@@ -1,0 +1,837 @@
+/// Flat-slab `LayoutTree` with 9-slot bit-packed `LayoutCache`, dirty propagation,
+/// CSS Block, Flexbox (single/multi-line, grow/shrink freeze loop, wrap, order,
+/// justify/align, auto margins, baseline), CSS Grid (explicit/implicit tracks, `fr`,
+/// `minmax`, spanning, placement, auto-flow), Out-of-Flow (`absolute`/`fixed`),
+/// and zero-seam cumulative 1/64-px device-pixel rounding.
+/// Ported from `opraying/taffy/Taffy`.
+namespace taffy
+
+/// Leaf intrinsic measurement callback modeled as a zero-overhead monomorphized trait.
+pub trait LeafMeasure {
+    fn measure(m: Self, node: NodeId, input: LayoutInput) -> LayoutOutput
+}
+
+@derive(Eq, Hash, Copy)
+pub struct NoopMeasure {}
+
+impl LeafMeasure for NoopMeasure {
+    fn measure(_m: NoopMeasure, _node: NodeId, _input: LayoutInput) -> LayoutOutput {
+        LayoutOutput.zero()
+    }
+}
+
+priv struct TreeNode {
+    style: LayoutStyle,
+    /// The size of the parent matters to the style.
+    is_relative: bool,
+    children: Vec<NodeId>,
+    parent: Option<NodeId>,
+    layout: LayoutBox,
+    cache: LayoutCache,
+    /// What the parent of a subgrid lends it, by `COLS` and `ROWS`.
+    lent: [Option<LentTracks>; 2],
+    dirty: bool,
+    is_leaf_measured: bool,
+    alive: bool,
+}
+
+/// Flat-slab CSS layout tree.
+pub struct LayoutTree {
+    nodes: Vec<TreeNode>,
+    free: Vec<u32>,
+    pub compute_count: u64,
+    pub cache_hits: u64,
+}
+
+pub fn LayoutTree.new() -> LayoutTree {
+    LayoutTree { nodes: [], free: [], compute_count: 0, cache_hits: 0 }
+}
+
+pub fn LayoutTree.node_count(t: LayoutTree) -> u64 {
+    t.nodes.len() - t.free.len()
+}
+
+pub fn LayoutTree.new_leaf(mut t: LayoutTree, move style: LayoutStyle) -> NodeId {
+    alloc_node(mut t, move style, [])
+}
+
+pub fn LayoutTree.new_with_children(
+    mut t: LayoutTree,
+    move style: LayoutStyle,
+    children: [NodeId],
+) -> NodeId {
+    let kids: Vec<NodeId> = Vec.with_capacity(children.len())
+    for i in 0..children.len() {
+        kids.push(children[i])
+    }
+    alloc_node(mut t, move style, move kids)
+}
+
+priv fn alloc_node(mut t: LayoutTree, move style: LayoutStyle, move children: Vec<NodeId>) -> NodeId {
+    let id = if (t.free.len() > 0) {
+        let raw = t.free.pop() catch { NotFound { .. } => 0u32 }
+        let idx = raw.to_u64()
+        t.nodes[idx] = TreeNode {
+            is_relative: style.is_relative(),
+            style,
+            children,
+            parent: .None,
+            layout: LayoutBox.new(),
+            cache: LayoutCache.new(),
+            lent: [.None, .None],
+            dirty: true,
+            is_leaf_measured: false,
+            alive: true,
+        }
+        NodeId { index: raw }
+    } else {
+        let raw = t.nodes.len().to_u32()
+        t.nodes.push(TreeNode {
+            is_relative: style.is_relative(),
+            style,
+            children,
+            parent: .None,
+            layout: LayoutBox.new(),
+            cache: LayoutCache.new(),
+            lent: [.None, .None],
+            dirty: true,
+            is_leaf_measured: false,
+            alive: true,
+        })
+        NodeId { index: raw }
+    }
+    let kids_len = t.nodes[id.index.to_u64()].children.len()
+    for i in 0..kids_len {
+        let cid = t.nodes[id.index.to_u64()].children[i]
+        t.nodes[cid.index.to_u64()].parent = .Some(id)
+    }
+    id
+}
+
+pub fn LayoutTree.parent(t: LayoutTree, node: NodeId) -> Option<NodeId> {
+    t.nodes[node.index.to_u64()].parent
+}
+
+pub fn LayoutTree.add_child(mut t: LayoutTree, parent: NodeId, child: NodeId) {
+    t.insert_child_at_index(parent, t.child_count(parent), child)
+}
+
+/// Insert `child` at `index` (clamped to the child count), detaching it from any old parent.
+pub fn LayoutTree.insert_child_at_index(mut t: LayoutTree, parent: NodeId, index: u64, child: NodeId) {
+    if (t.nodes[child.index.to_u64()].parent is .Some(old)) {
+        t.remove_child(old, child)
+    }
+    let pidx = parent.index.to_u64()
+    t.nodes[pidx].children.push(child)
+    let at = t.nodes[pidx].children.len() - 1
+    while (at > index) {
+        t.nodes[pidx].children[at] = t.nodes[pidx].children[at - 1]
+        at -= 1
+    }
+    t.nodes[pidx].children[at] = child
+    t.nodes[child.index.to_u64()].parent = .Some(parent)
+    // It may have been a root.
+    if t.nodes[child.index.to_u64()].style.display == .Contents { t.nodes[child.index.to_u64()].layout = LayoutBox.new() }
+    t.mark_dirty(parent)
+}
+
+/// Detach `child` from `parent`; the child stays alive and can be inserted elsewhere.
+pub fn LayoutTree.remove_child(mut t: LayoutTree, parent: NodeId, child: NodeId) {
+    let pidx = parent.index.to_u64()
+    let kept: Vec<NodeId> = Vec.with_capacity(t.nodes[pidx].children.len())
+    for i in 0..t.nodes[pidx].children.len() {
+        let c = t.nodes[pidx].children[i]
+        if (c != child) { kept.push(c) }
+    }
+    if (kept.len() == t.nodes[pidx].children.len()) { return }
+    t.nodes[pidx].children = kept
+    t.nodes[child.index.to_u64()].parent = .None
+    t.mark_dirty(parent)
+}
+
+/// Replace all children of `parent`; children left out are detached.
+pub fn LayoutTree.set_children(mut t: LayoutTree, parent: NodeId, children: [NodeId]) {
+    let pidx = parent.index.to_u64()
+    let same = children.len() == t.nodes[pidx].children.len()
+    if (same) {
+        for i in 0..children.len() {
+            if (t.nodes[pidx].children[i] != children[i]) { same = false }
+        }
+    }
+    if (same) { return }
+    for i in 0..t.nodes[pidx].children.len() {
+        t.nodes[t.nodes[pidx].children[i].index.to_u64()].parent = .None
+    }
+    let next: Vec<NodeId> = Vec.with_capacity(children.len())
+    for i in 0..children.len() {
+        let c = children[i]
+        if (t.nodes[c.index.to_u64()].parent is .Some(old)) {
+            if (old != parent) { t.remove_child(old, c) }
+        }
+        t.nodes[c.index.to_u64()].parent = .Some(parent)
+        next.push(c)
+    }
+    t.nodes[pidx].children = next
+    t.mark_dirty(parent)
+}
+
+/// Free `node` and detach it from its parent. Its children stay alive without a parent.
+pub fn LayoutTree.remove(mut t: LayoutTree, node: NodeId) {
+    let idx = node.index.to_u64()
+    if (idx >= t.nodes.len() || !t.nodes[idx].alive) { return }
+    if (t.nodes[idx].parent is .Some(p)) { t.remove_child(p, node) }
+    for i in 0..t.nodes[idx].children.len() {
+        t.nodes[t.nodes[idx].children[i].index.to_u64()].parent = .None
+    }
+    t.nodes[idx].children = []
+    t.nodes[idx].alive = false
+    t.nodes[idx].cache.clear()
+    t.free.push(node.index)
+}
+
+pub fn LayoutTree.set_style(mut t: LayoutTree, node: NodeId, move style: LayoutStyle) {
+    if (t.nodes[node.index.to_u64()].style == style) { return }
+    t.nodes[node.index.to_u64()].is_relative = style.is_relative()
+    // Nobody lays it out from now on, and it keeps no place.
+    if style.display == .Contents { t.nodes[node.index.to_u64()].layout = LayoutBox.new() }
+    t.nodes[node.index.to_u64()].style = style
+    t.mark_dirty(node)
+}
+
+pub fn LayoutTree.set_measured_leaf(mut t: LayoutTree, node: NodeId, measured: bool) {
+    t.nodes[node.index.to_u64()].is_leaf_measured = measured
+    t.mark_dirty(node)
+}
+
+pub fn LayoutTree.mark_dirty(mut t: LayoutTree, node: NodeId) {
+    let cur: Option<NodeId> = .Some(node)
+    while (cur is .Some(nid)) {
+        let idx = nid.index.to_u64()
+        if (idx >= t.nodes.len()) {
+            break
+        }
+        t.nodes[idx].dirty = true
+        t.nodes[idx].cache.clear()
+        cur = t.nodes[idx].parent
+    }
+}
+
+pub fn LayoutTree.is_dirty(t: LayoutTree, node: NodeId) -> bool {
+    t.nodes[node.index.to_u64()].dirty
+}
+
+pub fn LayoutTree.unrounded_layout(t: LayoutTree, node: NodeId) -> LayoutBox {
+    let b = t.nodes[node.index.to_u64()].layout
+    LayoutBox {
+        order: b.order,
+        z_index: b.z_index,
+        x: b.x,
+        y: b.y,
+        width: b.width,
+        height: b.height,
+        content_width: b.content_width,
+        content_height: b.content_height,
+        clip: b.clip,
+    }
+}
+
+/// The children that `idx` lays out: those of a `Contents` stand in its place.
+fn LayoutTree.flow_kids(t: LayoutTree, idx: u64) -> Vec<NodeId> {
+    if !t.nodes[idx].children.any({ k => t.nodes[k.index.to_u64()].style.display == .Contents }) { return t.nodes[idx].children.clone() }
+    let out: Vec<NodeId> = []
+    t.gather_flow(idx, mut out)
+    out
+}
+priv fn LayoutTree.gather_flow(t: LayoutTree, idx: u64, mut out: Vec<NodeId>) {
+    for kid in t.nodes[idx].children {
+        if t.nodes[kid.index.to_u64()].style.display == .Contents { t.gather_flow(kid.index.to_u64(), mut out) } else { out.push(kid) }
+    }
+}
+/// Whether `flow_kids` has any.
+fn LayoutTree.has_flow_kids(t: LayoutTree, idx: u64) -> bool {
+    t.nodes[idx].children.any({ k => t.nodes[k.index.to_u64()].style.display != .Contents || t.has_flow_kids(k.index.to_u64()) })
+}
+/// The one that lays `node` out. A `Contents` that is the root does so itself.
+fn LayoutTree.box_parent(t: LayoutTree, node: NodeId) -> Option<NodeId> {
+    let up = t.nodes[node.index.to_u64()].parent
+    while up is .Some(p) {
+        let q = t.nodes[p.index.to_u64()].parent
+        if t.nodes[p.index.to_u64()].style.display != .Contents || q is .None { return up }
+        up = q
+    }
+    .None
+}
+
+pub fn LayoutTree.child_count(t: LayoutTree, node: NodeId) -> u64 {
+    t.nodes[node.index.to_u64()].children.len()
+}
+
+pub fn LayoutTree.child_at(t: LayoutTree, node: NodeId, idx: u64) -> NodeId {
+    t.nodes[node.index.to_u64()].children[idx]
+}
+
+// ============================================================================
+// Public layout entry points
+// ============================================================================
+
+pub fn LayoutTree.compute_layout(mut t: LayoutTree, root: NodeId, available: SizeSpace) -> LayoutOutput {
+    t.compute_layout_with_measure(root, available, NoopMeasure {})
+}
+
+/// `compute_layout_measured` with a `LeafMeasure`.
+pub fn LayoutTree.compute_layout_with_measure<M: LeafMeasure>(mut t: LayoutTree, root: NodeId, available: SizeSpace, measurer: M) -> LayoutOutput {
+    t.compute_layout_measured(root, available) { node, input => measurer.measure(node, input) }
+}
+
+/// Lay out `root`; `measurer` answers the content size of a measured leaf and may use services.
+pub fn LayoutTree.compute_layout_measured(
+    mut t: LayoutTree,
+    root: NodeId,
+    available: SizeSpace,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> LayoutOutput {
+    t.compute_count = 0
+    t.cache_hits = 0
+    let s = LayoutStyle.clone_style(t.nodes[root.index.to_u64()].style)
+    let icb_w = available.width.into_option()
+    let icb_h = available.height.into_option()
+    let (_, _, margin, inset_w, inset_h) = resolve_insets(s, icb_w)
+    let room = SizeSpace {
+        width: shrink_space(available.width, margin.horizontal()),
+        height: shrink_space(available.height, margin.vertical()),
+    }
+    // Only block roots stretch to the available width.
+    let known_w: Option<f64> = .None
+    let known_h: Option<f64> = .None
+    if (keyword_width(mut t, root, s.width, room.width, measurer) is .Some(w)) {
+        known_w = .Some(w)
+    } else if (s.display == .Block || s.display == .Contents) {
+        let b = ratio_bounds(s, icb_w, icb_h, inset_w, inset_h)
+        let (sw, sh) = sized_axes(s, icb_w, icb_h, inset_w, inset_h)
+        known_w = opt_floor(opt_or(opt_or(pinned_size(b.min_w, b.max_w), sw), room.width.into_option()), inset_w)
+        known_h = opt_floor(opt_or(pinned_size(b.min_h, b.max_h), sh), inset_h)
+    }
+    let input = LayoutInput {
+        run_mode: .PerformLayout,
+        sizing_mode: .InherentSize,
+        axis: .Both,
+        available: room,
+        known_width: known_w,
+        known_height: known_h,
+        parent_width: icb_w,
+        parent_height: icb_h,
+        collapsible_top: false,
+        collapsible_bottom: false,
+    }
+    let out = compute_node(mut t, root, input, measurer)
+    let ridx = root.index.to_u64()
+    // An empty container root still covers the viewport, so hosts get a box to mount.
+    if (out.width == 0.0 && out.height == 0.0 && s.display != .DisplayNone && t.has_flow_kids(root.index.to_u64())) {
+        if (icb_w is .Some(w) && icb_h is .Some(h)) { out = LayoutOutput.from_outer_size(w, h) }
+    }
+    let (dx, dy) = relative_offset(s, icb_w ?? 0.0, icb_h ?? 0.0, s.dir == .Rtl)
+    let origin_x = if (s.dir == .Rtl && icb_w is .Some(w)) { w - out.width - margin.right } else { margin.left }
+    let is_empty = out.width == 0.0 && out.height == 0.0
+    t.nodes[ridx].layout.x = if (is_empty) { 0.0 } else { origin_x + dx }
+    t.nodes[ridx].layout.y = if (is_empty) { 0.0 } else { margin.top + dy }
+    t.nodes[ridx].layout.width = out.width
+    t.nodes[ridx].layout.height = out.height
+    t.nodes[ridx].layout.content_width = out.content_width
+    t.nodes[ridx].layout.content_height = out.content_height
+    t.nodes[ridx].layout.order = 0u32
+    t.nodes[ridx].dirty = false
+    out
+}
+
+/// Where the letters of the first line in `node` stand, from its upper edge, once it was laid out. A layout finds that only where something is aligned by it; this asks for one node, and leaves all as it is.
+pub fn LayoutTree.baseline_of(mut t: LayoutTree, node: NodeId, parent_width: f64, measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer }) -> Option<f64> {
+    let (w, h) = (t.nodes[node.index.to_u64()].layout.width, t.nodes[node.index.to_u64()].layout.height)
+    let input = LayoutInput {
+        run_mode: .ComputeSize,
+        sizing_mode: .ContentSize,
+        axis: .Both,
+        available: SizeSpace.definite(w, h),
+        known_width: .Some(w),
+        known_height: .Some(h),
+        parent_width: .Some(parent_width),
+        parent_height: .None,
+        collapsible_top: false,
+        collapsible_bottom: false,
+        wants_baseline: true,
+    }
+    compute_node(mut t, node, input, measurer).first_baseline
+}
+
+/// Cumulatively round all nodes in `root`'s subtree onto the device pixel grid at `ratio`.
+/// Returned `Vec<LayoutBox>` is indexed directly by `NodeId.index` (zero HashMap overhead).
+pub fn LayoutTree.round_tree_cumulative(t: LayoutTree, root: NodeId, ratio: f64) -> Vec<LayoutBox> {
+    let n = t.nodes.len()
+    let out: Vec<LayoutBox> = Vec.with_capacity(n)
+    for _ in 0..n {
+        out.push(LayoutBox.new())
+    }
+    round_walk(t, root, 0.0, 0.0, ratio, mut out)
+    out
+}
+
+priv fn round_walk(
+    t: LayoutTree,
+    nid: NodeId,
+    parent_x: f64,
+    parent_y: f64,
+    ratio: f64,
+    mut out: Vec<LayoutBox>,
+) {
+    let idx = nid.index.to_u64()
+    let raw = t.unrounded_layout(nid)
+    let is_text = t.nodes[idx].children.len() == 0 && t.nodes[idx].is_leaf_measured
+    out[idx] = if (is_text) {
+        round_text_box_cumulative(raw, parent_x, parent_y, ratio)
+    } else {
+        round_box_cumulative(raw, parent_x, parent_y, ratio)
+    }
+    let cx = parent_x + raw.x
+    let cy = parent_y + raw.y
+    for i in 0..t.nodes[idx].children.len() {
+        round_walk(t, t.nodes[idx].children[i], cx, cy, ratio, mut out)
+    }
+}
+
+// ============================================================================
+// Core node dispatch (with 9-slot LayoutCache)
+// ============================================================================
+
+priv fn shrink_space(a: AvailableSpace, by: f64) -> AvailableSpace {
+    match a {
+        .Definite(v) => .Definite(std.f64.max(v - by, 0.0))
+        _ => a
+    }
+}
+
+/// The size forced by `max <= min`.
+priv fn pinned_size(lo: Option<f64>, hi: Option<f64>) -> Option<f64> {
+    match (lo, hi) {
+        (.Some(l), .Some(h)) => if (h <= l) { lo } else { .None }
+        _ => .None
+    }
+}
+
+/// Zero the boxes of a `display: none` subtree.
+priv fn hide_subtree(mut t: LayoutTree, nid: NodeId) {
+    let idx = nid.index.to_u64()
+    t.nodes[idx].layout = LayoutBox.new()
+    t.nodes[idx].cache.clear()
+    t.nodes[idx].dirty = false
+    for i in 0..t.nodes[idx].children.len() {
+        hide_subtree(mut t, t.nodes[idx].children[i])
+    }
+}
+
+/// Whether `node` is as wide as what is in it, where nothing around it says otherwise.
+pub fn LayoutTree.hugs(t: LayoutTree, node: NodeId) -> bool {
+    let s = t.nodes[node.index.to_u64()].style
+    (s.width == .Auto || s.width.is_keyword()) && s.flex_grow == 0.0 && s.position != .Absolute && s.position != .Fixed
+}
+
+/// Padding and border of `node`, in a parent this wide.
+pub fn LayoutTree.insets(t: LayoutTree, node: NodeId, parent_width: f64) -> Edges {
+    let (pad, border, _, _, _) = resolve_insets(t.nodes[node.index.to_u64()].style, .Some(parent_width))
+    Edges { left: pad.left + border.left, right: pad.right + border.right, top: pad.top + border.top, bottom: pad.bottom + border.bottom }
+}
+
+priv fn resolve_insets(s: LayoutStyle, parent_w: Option<f64>) -> (Edges, Edges, Edges, f64, f64) {
+    let pad = s.padding.resolve_or_zero(parent_w)
+    let brd = s.border.resolve_or_zero(parent_w)
+    let mgn = s.margin.resolve_or_zero(parent_w)
+    let inset_w = pad.horizontal() + brd.horizontal()
+    let inset_h = pad.vertical() + brd.vertical()
+    (pad, brd, mgn, inset_w, inset_h)
+}
+
+priv fn style_min_max_w(s: LayoutStyle, parent_w: Option<f64>, inset_w: f64) -> (Option<f64>, Option<f64>) {
+    let lo: Option<f64> = match s.min_width.resolve(parent_w) {
+        .Some(v) => .Some(if (s.box_sizing == .ContentBox) { v + inset_w } else { v })
+        .None => .None
+    }
+    let hi: Option<f64> = match s.max_width.resolve(parent_w) {
+        .Some(v) => .Some(if (s.box_sizing == .ContentBox) { v + inset_w } else { v })
+        .None => .None
+    }
+    (lo, hi)
+}
+
+priv fn style_min_max_h(s: LayoutStyle, parent_h: Option<f64>, inset_h: f64) -> (Option<f64>, Option<f64>) {
+    let lo: Option<f64> = match s.min_height.resolve(parent_h) {
+        .Some(v) => .Some(if (s.box_sizing == .ContentBox) { v + inset_h } else { v })
+        .None => .None
+    }
+    let hi: Option<f64> = match s.max_height.resolve(parent_h) {
+        .Some(v) => .Some(if (s.box_sizing == .ContentBox) { v + inset_h } else { v })
+        .None => .None
+    }
+    (lo, hi)
+}
+
+priv fn compute_node(
+    mut t: LayoutTree,
+    nid: NodeId,
+    given: LayoutInput,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> LayoutOutput {
+    let idx = nid.index.to_u64()
+    if (t.nodes[idx].style.display == .DisplayNone) {
+        hide_subtree(mut t, nid)
+        return LayoutOutput.zero()
+    }
+
+    // Sizes of the parent that make no difference would only fill the cache with copies.
+    let input = if t.nodes[idx].is_relative { given } else { LayoutInput { parent_width: .None, parent_height: .None, ..given } }
+    // Whoever asks how wide the content is hears of padding and border only.
+    if t.nodes[idx].style.contains_width && input.known_width is .None { input.known_width = contained_width(t.nodes[idx].style, input) }
+
+    // `mark_dirty` clears the cache, so whatever is in it is valid.
+    if (t.nodes[idx].cache.get(input) is .Some(cached)) {
+        t.cache_hits += 1
+        return cached
+    }
+    t.compute_count += 1
+
+    let is_explicit_grid = t.nodes[idx].style.display == .Grid
+        && (!t.nodes[idx].style.grid_template_columns.is_empty() || !t.nodes[idx].style.grid_template_rows.is_empty()
+            || t.nodes[idx].style.grid_repeat_columns is .Some(_) || t.nodes[idx].style.grid_repeat_rows is .Some(_)
+            || t.nodes[idx].style.subgrid_columns || t.nodes[idx].style.subgrid_rows)
+    let out = if (!is_explicit_grid && !t.has_flow_kids(idx)) {
+        compute_leaf(t, nid, input, measurer)
+    } else {
+        match t.nodes[idx].style.display {
+            .Flex => compute_flexbox(mut t, nid, input, measurer)
+            .Grid => compute_grid(mut t, nid, input, measurer)
+            .Table | .TableRow | .TableHeaderGroup | .TableRowGroup | .TableFooterGroup => compute_table(mut t, nid, input, measurer)
+            .Block | .FlowRoot | .TableCell | .TableCaption | .TableColumn | .TableColumnGroup | .Contents => compute_block(mut t, nid, input, measurer)
+            .DisplayNone => LayoutOutput.zero()
+        }
+    }
+
+    // Store clip rect when overflow clips.
+    let clips = t.nodes[idx].style.overflow_x.clips() || t.nodes[idx].style.overflow_y.clips()
+    if (clips) {
+        t.nodes[idx].layout.clip = .Some(ClipRect { x: 0.0, y: 0.0, w: out.width, h: out.height })
+    } else {
+        t.nodes[idx].layout.clip = .None
+    }
+    t.nodes[idx].layout.z_index = t.nodes[idx].style.z_index
+    t.nodes[idx].cache.store(input, out, if input.run_mode == .PerformLayout { t.lacks_baseline(idx, out) } else { !input.wants_baseline })
+    if (input.run_mode == .PerformLayout) {
+        t.nodes[idx].dirty = false
+    }
+    out
+}
+
+/// Whether a layout that is done, `out`, may not know where the baseline is: a text of a known size was not asked for it, here or further in.
+priv fn LayoutTree.lacks_baseline(t: LayoutTree, idx: u64, out: LayoutOutput) -> bool {
+    if t.nodes[idx].children.is_empty() { return t.nodes[idx].is_leaf_measured && out.first_baseline is .None }
+    // Its cells are only measured, for their height.
+    if t.nodes[idx].style.display is .Table | .TableRow | .TableHeaderGroup | .TableRowGroup | .TableFooterGroup { return true }
+    for i in 0..t.nodes[idx].children.len() {
+        let kid = t.nodes[idx].children[i].index.to_u64()
+        if t.nodes[kid].style.display == .Contents && t.has_flow_kids(kid) && t.lacks_baseline(kid, out) { return true }
+        if t.nodes[kid].cache.final_lacks_baseline && !t.nodes[kid].style.position.is_out_of_flow() { return true }
+    }
+    false
+}
+
+/// The width of a box that has none from outside, as if nothing were inside. `None` where its own style says how wide it is.
+priv fn contained_width(s: LayoutStyle, input: LayoutInput) -> Option<f64> {
+    let (_, _, _, inset_w, inset_h) = resolve_insets(s, input.parent_width)
+    if input.sizing_mode != .InherentSize { return .Some(inset_w) }
+    if sized_axes(s, input.parent_width, input.parent_height, inset_w, inset_h).0 is .Some(_) { return .None }
+    let b = ratio_bounds(s, input.parent_width, input.parent_height, inset_w, inset_h)
+    .Some(clamp_opt(inset_w, b.min_w, b.max_w).max(inset_w))
+}
+
+priv fn content_space(a: AvailableSpace, lo: Option<f64>, hi: Option<f64>, inset: f64) -> AvailableSpace {
+    match a {
+        .Definite(v) => .Definite(std.f64.max(clamp_opt(v, lo, hi) - inset, 0.0))
+        _ => a
+    }
+}
+
+priv fn compute_leaf(
+    t: LayoutTree,
+    nid: NodeId,
+    input: LayoutInput,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> LayoutOutput {
+    let idx = nid.index.to_u64()
+    let s = LayoutStyle.clone_style(t.nodes[idx].style)
+    let (pad, brd, _, inset_w, inset_h) = resolve_insets(s, input.parent_width)
+    let bounds = AxisBounds { min_w: .None, max_w: .None, min_h: .None, max_h: .None }
+    let styled_w = input.known_width
+    let styled_h = input.known_height
+    if (input.sizing_mode == .InherentSize) {
+        bounds = ratio_bounds(s, input.parent_width, input.parent_height, inset_w, inset_h)
+        let (sw, sh) = sized_axes(s, input.parent_width, input.parent_height, inset_w, inset_h)
+        styled_w = opt_or(styled_w, sw)
+        styled_h = opt_or(styled_h, sh)
+    }
+
+    if (styled_w is .Some(w) && styled_h is .Some(h)) {
+        let cw = std.f64.max(clamp_opt(w, bounds.min_w, bounds.max_w), inset_w)
+        let ch = std.f64.max(clamp_opt(h, bounds.min_h, bounds.max_h), inset_h)
+        let out = LayoutOutput.from_outer_size(cw, ch)
+        // A text keeps its baseline when it is stretched.
+        if (t.nodes[idx].is_leaf_measured && input.wants_baseline) {
+            let text = measurer(nid, LayoutInput {
+                known_width: .Some(std.f64.max(cw - inset_w, 0.0))
+                known_height: .None
+                available: SizeSpace { width: .Definite(std.f64.max(cw - inset_w, 0.0)), height: .MaxContent }
+                ..input
+            })
+            out.first_baseline = opt_add(text.first_baseline, pad.top + brd.top)
+        }
+        return out
+    }
+
+    let measured = if (t.nodes[idx].is_leaf_measured) {
+        let leaf_in = LayoutInput {
+            run_mode: input.run_mode,
+            sizing_mode: input.sizing_mode,
+            axis: input.axis,
+            // The measurer sees the content box.
+            available: SizeSpace {
+                width: content_space(input.available.width, bounds.min_w, bounds.max_w, inset_w),
+                height: content_space(input.available.height, bounds.min_h, bounds.max_h, inset_h),
+            },
+            known_width: match styled_w {
+                .Some(w) => .Some(std.f64.max(w - inset_w, 0.0))
+                .None => .None
+            },
+            known_height: match styled_h {
+                .Some(h) => .Some(std.f64.max(h - inset_h, 0.0))
+                .None => .None
+            },
+            parent_width: input.parent_width,
+            parent_height: input.parent_height,
+            collapsible_top: false,
+            collapsible_bottom: false,
+        }
+        measurer(nid, leaf_in)
+    } else {
+        LayoutOutput.zero()
+    }
+
+    let raw_w = styled_w ?? (measured.width + inset_w)
+    let raw_h = styled_h ?? (measured.height + inset_h)
+    let final_w = std.f64.max(clamp_opt(raw_w, bounds.min_w, bounds.max_w), inset_w)
+    let final_h = std.f64.max(clamp_opt(raw_h, bounds.min_h, bounds.max_h), inset_h)
+    let bl = opt_add(measured.first_baseline, pad.top + brd.top)
+    LayoutOutput {
+        width: final_w,
+        height: final_h,
+        content_width: final_w,
+        content_height: final_h,
+        first_baseline: bl,
+    }
+}
+
+// ============================================================================
+// Out-of-Flow (`absolute` / `fixed`) child placement
+// ============================================================================
+
+/// Where an out-of-flow child would sit in flow, relative to the containing block's padding box.
+@derive(Copy)
+priv struct StaticPosition {
+    x: AxisStaticPosition,
+    y: AxisStaticPosition,
+}
+
+priv fn StaticPosition.at(x: f64, y: f64) -> StaticPosition {
+    StaticPosition { x: AxisStaticPosition.point(x), y: AxisStaticPosition.point(y) }
+}
+
+/// Inset-modified containing block on one axis.
+priv fn oof_bounds(cb: f64, start: Option<f64>, end: Option<f64>, at: AxisStaticPosition, is_reversed: bool) -> (f64, f64) {
+    let (s, e, end_wins): (f64, f64, bool) = match (start, end) {
+        (.None, .None) => match at.edge {
+            .Start => (at.area_start, cb, false)
+            .End => (0.0, at.area_end, false)
+            .Center => {
+                let center = (at.area_start + at.area_end) / 2.0
+                if (center.abs() <= (cb - center).abs()) { (0.0, 2.0 * center, false) } else { (2.0 * center - cb, cb, false) }
+            }
+        }
+        (.None, .Some(b)) => (0.0, cb - b, true)
+        (.Some(a), .None) => (a, cb, false)
+        (.Some(a), .Some(b)) => (a, cb - b, is_reversed)
+    }
+    if (e >= s) { (s, e) } else if (end_wins) { (e, e) } else { (s, s) }
+}
+
+priv fn align_in_line(start: f64, end: f64, size: f64, edge: AxisStaticEdge) -> f64 {
+    match edge {
+        .Start => start
+        .End => end - size
+        .Center => (start + end - size) / 2.0
+    }
+}
+
+@derive(Copy)
+priv struct OofAxis {
+    lo: f64,
+    hi: f64,
+    start: Option<f64>,
+    end: Option<f64>,
+    margin_start: f64,
+    margin_end: f64,
+    start_auto: bool,
+    end_auto: bool,
+    containing: f64,
+    at: AxisStaticPosition,
+    align: AlignItems,
+    /// The content decides the size.
+    from_content: bool,
+    /// Both auto margins of an overflowing inline axis collapse onto the end.
+    is_inline: bool,
+    /// The containing block runs from right to left along this axis.
+    is_reversed: bool,
+}
+
+priv fn OofAxis.stretches(a: OofAxis) -> bool {
+    !a.from_content && a.start is .Some(_) && a.end is .Some(_) && (a.align == .Normal || a.align == .Stretch)
+}
+
+priv fn OofAxis.stretch_size(a: OofAxis) -> f64 {
+    std.f64.max(a.hi - a.lo - a.margin_start - a.margin_end, 0.0)
+}
+
+/// Border-box start offset for a box of `size`.
+priv fn OofAxis.place(a: OofAxis, size: f64) -> f64 {
+    let outer = size + a.margin_start + a.margin_end
+    match (a.start, a.end) {
+        (.None, .None) => align_in_line(a.at.area_start, a.at.area_end, outer, a.at.edge) + a.margin_start
+        (.Some(_), .None) => a.lo + a.margin_start
+        (.None, .Some(_)) => a.hi - size - a.margin_end
+        (.Some(_), .Some(_)) => {
+            let free = a.hi - a.lo - size
+            if (a.start_auto && a.end_auto) {
+                return a.lo + (if (free < 0.0 && a.is_inline) { if (a.is_reversed) { free } else { 0.0 } } else { free / 2.0 })
+            }
+            if (a.start_auto) { return a.lo + free - a.margin_end }
+            if (a.end_auto) { return a.lo + a.margin_start }
+            let edge: AxisStaticEdge = match a.align {
+                .Center => .Center
+                .End | .FlexEnd => if (a.is_reversed) { .Start } else { .End }
+                _ => if (a.is_reversed) { .End } else { .Start }
+            }
+            let at = align_in_line(a.lo, a.hi, outer, edge)
+            if (a.align == .Normal || outer <= a.hi - a.lo) { return at + a.margin_start }
+            // An overflowing aligned box stays inside the containing block when it fits there.
+            let limit_lo = std.f64.min(a.lo, 0.0)
+            let limit_hi = std.f64.max(a.hi, a.containing)
+            if (outer <= limit_hi - limit_lo) {
+                std.f64.max(std.f64.min(at, limit_hi - outer), limit_lo) + a.margin_start
+            } else if (a.is_reversed) {
+                limit_hi - outer + a.margin_start
+            } else {
+                limit_lo + a.margin_start
+            }
+        }
+    }
+}
+
+priv fn layout_oof_child(
+    mut t: LayoutTree,
+    cid: NodeId,
+    cb_x: f64,
+    cb_y: f64,
+    cb_w: f64,
+    cb_h: f64,
+    at: StaticPosition,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) {
+    let idx = cid.index.to_u64()
+    let s = style_in_room(mut t, cid, .Definite(cb_w), measurer)
+    let pw: Option<f64> = .Some(cb_w)
+    let ph: Option<f64> = .Some(cb_h)
+    let (_, _, margin, inset_w, inset_h) = resolve_insets(s, pw)
+    let b = ratio_bounds(s, pw, ph, inset_w, inset_h)
+    let min_w: Option<f64> = .Some(std.f64.max(b.min_w ?? 0.0, inset_w))
+    let min_h: Option<f64> = .Some(std.f64.max(b.min_h ?? 0.0, inset_h))
+
+    let left = s.inset.left.resolve(pw)
+    let right = s.inset.right.resolve(pw)
+    let top = s.inset.top.resolve(ph)
+    let bottom = s.inset.bottom.resolve(ph)
+    let is_rtl = match t.box_parent(cid) { .Some(p) => t.nodes[p.index.to_u64()].style.dir == .Rtl, .None => false }
+    let (x_lo, x_hi) = oof_bounds(cb_w, left, right, at.x, is_rtl)
+    let (y_lo, y_hi) = oof_bounds(cb_h, top, bottom, at.y, false)
+    let ax = OofAxis {
+        lo: x_lo, hi: x_hi, start: left, end: right,
+        margin_start: margin.left, margin_end: margin.right,
+        start_auto: s.margin.left == .Auto, end_auto: s.margin.right == .Auto,
+        containing: cb_w, at: at.x, align: s.justify_self ?? .Normal, from_content: s.width.is_keyword(), is_inline: true, is_reversed: is_rtl,
+    }
+    let ay = OofAxis {
+        lo: y_lo, hi: y_hi, start: top, end: bottom,
+        margin_start: margin.top, margin_end: margin.bottom,
+        start_auto: s.margin.top == .Auto, end_auto: s.margin.bottom == .Auto,
+        containing: cb_h, at: at.y, align: s.align_self ?? .Normal, from_content: s.height.is_keyword(), is_inline: false, is_reversed: false,
+    }
+
+    let (sw, sh) = sized_axes(s, pw, ph, inset_w, inset_h)
+    let known_w: Option<f64> = match sw { .Some(v) => .Some(clamp_opt(v, min_w, b.max_w)), .None => .None }
+    let known_h: Option<f64> = match sh { .Some(v) => .Some(clamp_opt(v, min_h, b.max_h)), .None => .None }
+    let ratio: Option<f64> = if (ax.stretches() && ay.stretches() && ax.align == .Stretch && ay.align == .Stretch && known_w is .None && known_h is .None) {
+        .None
+    } else {
+        s.aspect_ratio
+    }
+    if (known_w is .None && ax.stretches()) {
+        let (w, h) = apply_ratio(.Some(ax.stretch_size()), known_h, ratio)
+        known_w = match w { .Some(v) => .Some(clamp_opt(v, min_w, b.max_w)), .None => .None }
+        known_h = match h { .Some(v) => .Some(clamp_opt(v, min_h, b.max_h)), .None => .None }
+    }
+    if (known_h is .None && ay.stretches()) {
+        let (w, h) = apply_ratio(known_w, .Some(ay.stretch_size()), ratio)
+        known_w = match w { .Some(v) => .Some(clamp_opt(v, min_w, b.max_w)), .None => .None }
+        known_h = match h { .Some(v) => .Some(clamp_opt(v, min_h, b.max_h)), .None => .None }
+    }
+
+    if (known_w is .None) {
+        let w = keyword_width(mut t, cid, s.width, .Definite(ax.stretch_size()), measurer)
+        known_w = match w { .Some(v) => .Some(clamp_opt(v, min_w, b.max_w)), .None => .None }
+    }
+    let input = LayoutInput {
+        run_mode: .ComputeSize,
+        sizing_mode: .ContentSize,
+        axis: .Both,
+        available: SizeSpace.definite(
+            clamp_opt(ax.stretch_size(), min_w, b.max_w),
+            clamp_opt(ay.stretch_size(), min_h, b.max_h),
+        ),
+        known_width: known_w,
+        known_height: known_h,
+        parent_width: pw,
+        parent_height: ph,
+        collapsible_top: false,
+        collapsible_bottom: false,
+    }
+    let (w, h) = if (known_w is .Some(kw) && known_h is .Some(kh)) {
+        (kw, kh)
+    } else {
+        let got = compute_node(mut t, cid, input, measurer)
+        let (rw, rh) = apply_ratio(known_w, known_h, s.aspect_ratio)
+        (clamp_opt(rw ?? got.width, min_w, b.max_w), clamp_opt(rh ?? got.height, min_h, b.max_h))
+    }
+    input.run_mode = .PerformLayout
+    input.known_width = .Some(w)
+    if (known_h is .Some(_)) { input.known_height = .Some(h) }
+    let out = compute_node(mut t, cid, input, measurer)
+
+    t.nodes[idx].layout.x = cb_x + ax.place(w)
+    t.nodes[idx].layout.y = cb_y + ay.place(h)
+    t.nodes[idx].layout.width = w
+    t.nodes[idx].layout.height = h
+    t.nodes[idx].layout.content_width = out.content_width
+    t.nodes[idx].layout.content_height = out.content_height
+}

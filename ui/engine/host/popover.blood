@@ -1,0 +1,178 @@
+/// Popovers: content in a window of its own. In the tree they are where they are declared, so they inherit text and pass
+/// on keys; in the layout they take no room.
+namespace ui_host
+
+/// On which side of its anchor a popover goes, and which edges line up. It goes to the other side if there is more room.
+@derive(Copy, Eq)
+pub struct Placement { pub side: taffy.OverlaySide = .Bottom, pub align: taffy.OverlayAlign = .Start }
+
+pub fn Placement.packed(p: Placement) -> i64 {
+    let side = match p.side { .Bottom => 0i64, .Top => 1i64, .Left => 2i64, .Right => 3i64 }
+    side * 3i64 + match p.align { .Start => 0i64, .Center => 1i64, .End => 2i64 }
+}
+
+fn Placement.unpacked(n: i64) -> Placement {
+    let side: taffy.OverlaySide = match n / 3i64 { 1i64 => .Top, 2i64 => .Left, 3i64 => .Right, _ => .Bottom }
+    let align: taffy.OverlayAlign = match n % 3i64 { 1i64 => .Center, 2i64 => .End, _ => .Start }
+    Placement { side, align }
+}
+
+/// Where a popover is; the platform hears of it when this changes.
+@derive(Copy, Eq)
+struct Floated { within: u32, at: Frame, placement: Placement, gap: f64, width: f64, height: f64, rtl: bool, hint: bool }
+
+fn Scene.is_hint(s: Scene, node: u32) -> bool { s.nodes[node.to_u64()].hint }
+
+/// The popover that is in the place of the keyboard now, and how high it is.
+pub fn Scene.own_keys(s: Scene) -> Option<(u32, f64)> {
+    if s.keys_room is .None { return .None }
+    let found: Option<(u32, f64)> = .None
+    for n in s.popovers() { if s.nodes[n.to_u64()].own_keys { found = .Some((n, s.nodes[n.to_u64()].frame.height)) } }
+    found
+}
+
+/// The popover that hears of a key before what has the focus: the one opened last of those that listen, as a menu does.
+/// Not while a field in it is typed into. A field elsewhere waits its turn, so that arrows go through its suggestions.
+fn Scene.key_popover(s: Scene) -> Option<u32> {
+    let open = s.popovers_in(s.front())
+    for i in 0..open.len() {
+        let node = open[open.len() - 1 - i]
+        if s.is_hint(node) || !s.handles(node, HANDLES_KEY) { continue }
+        if s.dialog() is .Some(d) && !s.path(node).contains(d) { return .None }
+        if s.focused is .Some(f) && s.is_field(f) && s.path(f).contains(node) { return .None }
+        return .Some(node)
+    }
+    .None
+}
+
+fn Scene.is_popover(s: Scene, node: u32) -> bool { s.nodes[node.to_u64()].kind is .Popover }
+
+/// The popovers that are open, the one opened last at the end.
+pub fn Scene.popovers(s: Scene) -> Vec<u32> { [n for n in s.floats if s.is_shown(n)] }
+
+/// Those in one window.
+fn Scene.popovers_in(s: Scene, window: u32) -> Vec<u32> { [n for n in s.popovers() if s.window_of(n) == window] }
+
+/// The popover or further window `node` is in, or `ROOT`.
+pub fn Scene.surface_of(s: Scene, node: u32) -> u32 {
+    for n in s.path(node) { if s.is_surface(n) { return n } }
+    ROOT
+}
+
+/// What a popover belongs to: the last thing before it that is to be seen, or what it is in.
+pub fn Scene.anchor_of(s: Scene, popover: u32) -> u32 {
+    // Without a box what is before it there is before the popover, and what is in one before it is seen in its place.
+    let parent = s.box_parent(popover) ?? ROOT
+    let found = parent
+    for kid in s.box_kids(parent) {
+        if kid == popover { break }
+        let k = kid.to_u64()
+        if !s.is_surface(kid) && !s.nodes[k].visuals.hidden && s.nodes[k].frame.height > 0.0 { found = kid }
+    }
+    found
+}
+
+/// The box around `node` as it is seen, scrolled and transformed, in its surface.
+pub fn Scene.seen_box(s: Scene, node: u32) -> (u32, Frame) {
+    let f = s.nodes[node.to_u64()].frame
+    let corners: Vec<(f64, f64)> = [(0.0, 0.0), (f.width, 0.0), (0.0, f.height), (f.width, f.height)]
+    let at = node
+    while at != ROOT && !s.is_surface(at) {
+        let n = at.to_u64()
+        let own = s.nodes[n].frame
+        let shape = s.shape_of(at).at(own.width, own.height)
+        let up = s.parent_of(at) ?? ROOT
+        let (dx, dy) = (own.x - s.nodes[up.to_u64()].offset_x, own.y - s.nodes[up.to_u64()].offset_y)
+        for i in 0..4 {
+            let (x, y) = corners[i]
+            let (seen_x, seen_y) = shape.point(x, y)
+            corners[i] = (seen_x + dx, seen_y + dy)
+        }
+        at = up
+    }
+    let (left, top) = corners[0]
+    let (right, bottom) = corners[0]
+    for (x, y) in corners { left = left.min(x); right = right.max(x); top = top.min(y); bottom = bottom.max(y) }
+    (at, Frame { x: left, y: top, width: right - left, height: bottom - top })
+}
+
+/// Tell the platform where the popovers go, outer ones first.
+fn Scene.float_all(mut s: Scene) {
+    for node in s.popovers() {
+        let n = node.to_u64()
+        let (within, at) = s.seen_box(s.anchor_of(node))
+        let f = s.nodes[n].frame
+        let next = Floated { within, at, placement: s.nodes[n].placement, gap: s.nodes[n].gap, width: f.width, height: f.height, rtl: s.nodes[n].visuals.look.rtl, hint: s.nodes[n].hint }
+        if s.nodes[n].floated == .Some(next) { continue }
+        s.nodes[n].floated = .Some(next)
+        s.ops.push(.Float { node, within, at, placement: next.placement, gap: next.gap, hint: next.hint })
+    }
+}
+
+/// It is in the tree now. What it holds came before it, but is above it.
+fn Scene.raise(mut s: Scene, node: u32) {
+    if s.floats.contains(node) { return }
+    if !s.returns.any({ r => r.0 == node }) { s.returns.push((node, if s.focused is .Some(f) { .Some((f, s.nodes[f.to_u64()].uid)) } else { .None })) }
+    let (below, above): (Vec<u32>, Vec<u32>) = ([], [])
+    for n in s.floats { if s.path(n).contains(node) { above.push(n) } else { below.push(n) } }
+    below.push(node)
+    for n in above { below.push(n) }
+    s.floats = below
+}
+
+/// It is no longer to be seen. `Float` shows it again.
+fn Scene.sink(mut s: Scene, node: u32) {
+    s.floats.retain({ n => n != node })
+    s.panes.retain({ n => n != node })
+    s.nodes[node.to_u64()].floated = .None
+    s.nodes[node.to_u64()].window_told = .None
+}
+
+/// `node` is on its way out, and only itself: what floats from it goes at once.
+fn Scene.sink_within(mut s: Scene, node: u32) {
+    for n in s.popovers() {
+        if n == node || !s.path(n).contains(node) { continue }
+        s.sink(n)
+        s.ops.push(.Detach(n))
+    }
+}
+
+// -- In a window --------------------------------------------------------------------
+
+/// The user pressed at this point of `surface`: close the popovers that are not around it, innermost first. Returns whether the press is used up: pressing the button of an open popover closes it, and must not open it again.
+pub fn Window.press_away<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, surface: u32, x: f64, y: f64) -> bool {
+    let hit = w.scene.hit_on(surface, x, y)
+    let used = false
+    let open = w.scene.popovers()
+    for i in 0..open.len() {
+        let node = open[open.len() - 1 - i]
+        if surface == node || w.scene.path(surface).contains(node) { break }
+        // It goes as a keyboard does: the platform knows when.
+        if w.scene.keys_room is .Some(_) && w.scene.nodes[node.to_u64()].own_keys { continue }
+        let anchor = w.scene.anchor_of(node)
+        let on_anchor = match hit { .Some(h) => w.scene.path(h).contains(anchor), .None => false }
+        // The suggestions of a field stay while the user edits it.
+        if on_anchor && hit is .Some(h) && w.scene.is_field(h) { break }
+        // A row of a menu keeps what it opened, and what is around that.
+        if on_anchor && surface != ROOT && w.scene.is_popover(surface) { break }
+        // The button of a hint is any button: the press is for it.
+        let hint = w.scene.is_hint(node)
+        if w.event(node, .Dismiss) && on_anchor && !hint { used = true }
+    }
+    used
+}
+
+/// Escape was typed: in the window that has the keyboard, close the dialog opened last, or the popover opened last if that is in it or there is no dialog.
+/// Returns whether one was open and answered.
+pub fn Window.dismiss<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) -> bool {
+    let open = w.scene.popovers_in(w.scene.front())
+    if w.scene.dialog() is .Some(d) && (open.is_empty() || !w.scene.path(open[open.len() - 1]).contains(d)) { return w.event(d, .Dismiss) }
+    if open.is_empty() { return false }
+    w.event(open[open.len() - 1], .Dismiss)
+}
+
+/// The user went to another app: close every popover.
+pub fn Window.dismiss_all<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) {
+    let open = w.scene.popovers()
+    for i in 0..open.len() { let _ = w.event(open[open.len() - 1 - i], .Dismiss) }
+}

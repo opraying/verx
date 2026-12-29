@@ -1,0 +1,381 @@
+/// Where the time and the money of a run went: a bar for every call, along the time it took or by what it cost.
+namespace ui_agent
+
+/// What a span is.
+@derive(Eq, Copy, bind.Pack)
+pub enum SpanKind { Model, Tool, Agent }
+
+fn SpanKind.says(k: SpanKind, u: ui.Ui) -> str { match k { .Model => u.say("Model call"), .Tool => u.say("Tool call"), .Agent => u.say("Agent") } }
+
+fn SpanKind.icon(k: SpanKind) -> str { match k { .Model => "sparkles", .Tool => "wrench", .Agent => "git-branch" } }
+
+/// The color of its bar. The icon before the name says the same.
+fn SpanKind.fill(k: SpanKind) -> str { match k { .Model => "bg-primary", .Tool => "bg-info", .Agent => "bg-muted-foreground" } }
+
+/// Something a run did, from a moment on and for a while.
+@derive(Eq, bind.Pack)
+pub struct TraceSpan {
+    pub id: str
+    pub name: str
+    pub kind: SpanKind = .Tool
+    /// The id of what it is part of; "" for the run itself.
+    pub parent: str = ""
+    pub state: State = .Done
+    /// In milliseconds from the start of the run, and how long it took, or has taken so far.
+    pub start: u64 = 0
+    pub ms: u64 = 0
+    /// What it cost itself, in hundredths of a cent, without what is part of it.
+    pub cost: u64 = 0
+    pub tokens_in: u64 = 0
+    pub tokens_out: u64 = 0
+    /// A sentence: the model, the command, or what went wrong.
+    pub detail: str = ""
+}
+
+fn TraceSpan.end(s: TraceSpan) -> u64 { s.start + s.ms }
+
+/// What the bars are as long as.
+@derive(Eq, Copy, bind.Pack)
+pub enum TraceBy { Time, Cost }
+
+/// The spans the run waited for, by their ids: had one of them been quicker, the run would have been. From the end back: the one that
+/// ended last, then the one that had ended last when that began, and so on, and the same within each.
+pub fn critical_path(spans: [TraceSpan]) -> Vec<str> {
+    let order = trace_order(spans)
+    let kids: Vec<Vec<u64>> = [[] for _i in 0..spans.len]
+    let tops: Vec<u64> = []
+    for b in order { if b.up is .Some(p) { kids[p].push(b.at) } else { tops.push(b.at) } }
+    let on: Vec<bool> = [false for _i in 0..spans.len]
+    critical_in(tops, spans, kids, mut on)
+    [spans[i].id.clone() for i in 0..spans.len if on[i]]
+}
+
+fn critical_in(among: [u64], spans: [TraceSpan], kids: [Vec<u64>], mut on: Vec<bool>) {
+    let order: Vec<u64> = among.to_vec()
+    order.sort_by_key({ i => spans[i].start + spans[i].ms })
+    // Only what had ended by then can have been waited for.
+    let by = std.u64.MAX
+    for n in 0..order.len() {
+        let i = order[order.len() - 1 - n]
+        if spans[i].end() > by { continue }
+        on[i] = true
+        by = spans[i].start
+        critical_in(kids[i], spans, kids, mut on)
+    }
+}
+
+fn trace_order(spans: [TraceSpan]) -> Vec<Branch> { branch_out([s.id.clone() for s in spans], [s.parent.clone() for s in spans]) }
+
+/// The ids of the `most` spans that cost the most by themselves, the dearest first. What cost nothing is not among them.
+pub fn dearest_spans(spans: [TraceSpan], most: u64) -> Vec<str> {
+    let order: Vec<u64> = [i for i in 0..spans.len if spans[i].cost > 0]
+    order.sort_by_key({ i => spans[i].cost })
+    let out: Vec<str> = []
+    for n in 0..std.num.min(most, order.len()) { out.push(spans[order[order.len() - 1 - n]].id.clone()) }
+    out
+}
+
+/// How many of the dearest stand out where the bars are by cost.
+const TRACE_DEAREST: u64 = 3
+
+/// A row that is seen. `at` is the place of its span among those the app gave. `from` and `long` are its bar, in milliseconds or in
+/// hundredths of a cent; `total` is its cost with all that is part of it.
+@derive(Eq, bind.Pack)
+struct TraceRow { at: u64, depth: u64, kids: u64, open: bool, from: u64, long: u64, total: u64, marked: bool }
+
+/// The rows, and how long all of it is.
+@derive(bind.Pack)
+struct TraceRows { rows: Vec<TraceRow> = [], whole: u64 = 0 }
+
+/// The rows in the order they began, each before what is part of it. By cost a bar begins where the one before
+/// it ends, and what is part of a span lies within its bar, behind what it cost itself.
+fn trace_rows(given: [TraceSpan], by: TraceBy, closed: [str]) -> TraceRows {
+    let turn: Vec<u64> = [i for i in 0..given.len]
+    turn.sort_by({ a, b => if given[a].start == given[b].start { given[b].ms.cmp(given[a].ms) } else { given[a].start.cmp(given[b].start) } })
+    let spans: Vec<TraceSpan> = [given[i].clone() for i in turn]
+    let ids: Vec<str> = [s.id.clone() for s in spans]
+    let order = trace_order(spans)
+    let own: Vec<u64> = [s.cost for s in spans]
+    let totals = branch_sums(order, own)
+    let marks: Vec<str> = if by == .Time { critical_path(spans) } else { dearest_spans(spans, TRACE_DEAREST) }
+    let marked: std.Set<str> = std.Set.new()
+    for id in marks { marked.insert(id.clone()) }
+    let from: Vec<u64> = [s.start for s in spans]
+    let whole: u64 = 0
+    if by == .Time { for s in spans { whole = std.num.max(whole, s.end()) } } else {
+        // Where the next part of each begins.
+        let next: Vec<u64> = [0u64 for _s in spans]
+        for b in order {
+            let i = b.at
+            if b.up is .Some(p) { from[i] = next[p]; next[p] = next[p] + totals[i] } else { from[i] = whole; whole += totals[i] }
+            next[i] = from[i] + own[i]
+        }
+    }
+    let rows: Vec<TraceRow> = []
+    let seen = branches_shown(order, ids, closed)
+    for b in seen {
+        let s = spans[b.at]
+        rows.push(TraceRow {
+            at: turn[b.at], depth: b.depth, kids: b.kids, open: b.kids > 0 && !closed.any({ c => c == s.id })
+            from: from[b.at], long: if by == .Time { s.ms } else { totals[b.at] }, total: totals[b.at], marked: marked.contains(s.id)
+        })
+    }
+    TraceRows { rows, whole }
+}
+
+/// What the trace is like.
+pub struct Trace {
+    /// Read aloud for all of it.
+    pub label: str = "Trace"
+    /// What the bars show at first; the user can change it.
+    pub by: TraceBy = .Time
+    /// Those that are closed at first, and the one that is chosen then, by their ids.
+    pub closed: Vec<str> = []
+    pub chosen: str = ""
+    /// How high the rows are together at most. What does not fit scrolls, and only the rows in sight are there.
+    pub height: f64 = 320.0
+    /// Another text whenever the spans are others: then they are not put in order anew each time something happens. Worth it from
+    /// some hundred spans on. While a run goes on it has to change with every step.
+    pub version: str = ""
+}
+
+/// What the user did: chose a span, or opened one with Return or a second press.
+@derive(Eq)
+pub enum TraceDid { Chose(str), Opened(str) }
+
+/// What the bars show, what is closed and chosen, and the span under the pointer.
+@derive(bind.Pack)
+struct TraceKept { by: TraceBy = .Time, closed: Vec<str> = [], chosen: ui_kit.Chosen = ui_kit.Chosen {}, over: str = "" }
+
+const TRACE_ROW: f64 = 28.0
+/// How wide the numbers at the end are, and what is free around the names and the numbers.
+const TRACE_NUMBER: f64 = 68.0
+const TRACE_FREE: f64 = 32.0
+
+/// How wide the names are, and the bars.
+@derive(Copy)
+struct TraceRoom { name: f64 = 0.0, bars: f64 = 0.0 }
+
+fn TraceRoom.of(wide: f64) -> TraceRoom {
+    if wide <= 0.0 { return TraceRoom { name: 120.0 } }
+    let name = std.f64.round((wide * 0.4).max(112.0).min(280.0))
+    TraceRoom { name, bars: std.f64.floor((wide - name - TRACE_NUMBER - TRACE_FREE).max(0.0)) }
+}
+
+/// Where a bar begins and how wide it is, to half a point. The shortest can still be seen, and none goes over the end.
+fn TraceRoom.bar(r: TraceRoom, from: u64, long: u64, whole: u64) -> (f64, f64) {
+    if whole == 0 || r.bars <= 0.0 { return (0.0, 0.0) }
+    let part = r.bars / whole.to_f64()
+    let wide = (std.f64.round(long.to_f64() * part * 2.0) / 2.0).max(2.0).min(r.bars)
+    let at = std.f64.round(from.to_f64() * part * 2.0) / 2.0
+    (at.min(r.bars - wide).max(0.0), wide)
+}
+
+fn trace_amount(u: ui.Ui, by: TraceBy, n: u64) -> str { if by == .Time { took(u, n) } else { cost(n) } }
+
+/// Why a row stands out, in words.
+fn trace_mark(u: ui.Ui, by: TraceBy) -> str { if by == .Time { u.say("On the critical path") } else { u.say("One of the dearest") } }
+
+/// What a screen reader calls a row. The time of one that runs is left out: the name would change every second.
+fn TraceRow.says(r: TraceRow, u: ui.Ui, s: TraceSpan, by: TraceBy) -> str {
+    let out = "${s.name}, ${s.kind.says(u)}"
+    if s.state != .Done { out = "$out, ${s.state.says(u)}" }
+    if s.state.is_over() { out = "$out, ${took(u, s.ms)}, ${cost(r.total)}" }
+    if s.tokens_in + s.tokens_out > 0 { out = u.say_with("{0}, {1} tokens in, {2} out", ["$out", "${tokens(s.tokens_in)}", "${tokens(s.tokens_out)}"]) }
+    if r.marked { out = "$out, ${std.text.lower(trace_mark(u, by))}" }
+    out
+}
+
+/// A run as rows of bars, what is part of something under it and further in. By time the bars lie where things happened, and those the run
+/// waited for stand out; by cost they are as long as what they cost, and the dearest stand out. What the row under the pointer, or else the
+/// chosen one, says in numbers is below. It is one stop for Tab: the arrows up and down, Page Up and Down, Home, End and letters choose,
+/// those to the sides open, close and lead in and out, Return opens, and Escape lets go. Only the rows in sight are there, so
+/// thousands are fine. It remembers what is closed and chosen.
+///
+/// ```blood
+/// if ui_agent.trace(mut u, s.spans, ui_agent.Trace { height: 400.0 }) is .Some(.Opened(id)) { s.shown = id }
+/// ```
+pub fn trace(mut u: ui.Ui, spans: [TraceSpan], t: Trace) -> Option<TraceDid> {
+    let got: Option<TraceDid> = .None
+    if spans.is_empty() {
+        let _ = ui_kit.empty_state(mut u, ui_kit.Empty { title: u.say("Nothing recorded yet"), detail: u.say("Every call of the run will be here, with its time and its cost"), icon: "activity" })
+        return got
+    }
+    let start = TraceKept { by: t.by, closed: t.closed.clone(), chosen: if t.chosen.is_empty() { ui_kit.Chosen {} } else { ui_kit.Chosen.only(t.chosen) } }
+    u.with_state(start) { mut u, mut k =>
+        let by = k.by
+        let made = if t.version.is_empty() { trace_rows(spans, by, k.closed) } else {
+            u.kept("${t.version}\n${spans.len} ${if by == .Time { "time" } else { "cost" }}\n${std.text.join(k.closed, "\n")}") { => trace_rows(spans, by, k.closed) }
+        }
+        let (rows, whole) = (made.rows, made.whole)
+        u.col("w-full min-w-0 gap-2") { mut u =>
+            u.role("group")
+            u.label(u.say(t.label))
+            if trace_head(mut u, spans, by) is .Some(to) { k.by = to }
+            let room = TraceRoom.of(u.size().0)
+            trace_axis(mut u, room, whole, by)
+            if trace_list(mut u, spans, rows, whole, room, t, mut k) is .Some(did) { got = .Some(did) }
+            let picked = if k.chosen.ids.is_empty() { "" } else { k.chosen.ids[0].clone() }
+            let shown = match trace_row_of(spans, rows, k.over) { .Some(i) => i, .None => trace_row_of(spans, rows, picked) ?? rows.len() }
+            trace_about(mut u, spans, rows, shown, by)
+        }
+    }
+    got
+}
+
+fn trace_row_of(spans: [TraceSpan], rows: [TraceRow], id: str) -> Option<u64> {
+    if id.is_empty() { return .None }
+    for i in 0..rows.len { if spans[rows[i].at].id == id { return .Some(i) } }
+    .None
+}
+
+/// What all of it comes to, and the choice of what the bars show.
+fn trace_head(mut u: ui.Ui, spans: [TraceSpan], by: TraceBy) -> Option<TraceBy> {
+    let got: Option<TraceBy> = .None
+    let (end, spent, used): (u64, u64, u64) = (0, 0, 0)
+    for s in spans {
+        end = std.num.max(end, s.end())
+        spent += s.cost
+        used += s.tokens_in + s.tokens_out
+    }
+    u.row("w-full min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2") { mut u =>
+        u.text(u.say_with("{0} · {1} · {2} tokens", ["${took(u, end)}", "${cost(spent)}", "${tokens(used)}"]), "min-w-0 truncate @label.bold.label.xs tabular-nums")
+        if ui_kit.segments_named(mut u, u.say("What the bars show"), [("time", u.say("Time")), ("cost", u.say("Cost"))], if by == .Time { "time" } else { "cost" }) is .Some(id) {
+            got = .Some(if id == "time" { .Time } else { .Cost })
+        }
+    }
+    got
+}
+
+/// The start, the middle and the end over the bars.
+fn trace_axis(mut u: ui.Ui, room: TraceRoom, whole: u64, by: TraceBy) {
+    let ink = "shrink-0 text-xs text-muted-foreground tabular-nums whitespace-nowrap"
+    u.row("w-full min-w-0 h-5 items-center px-2 gap-2 border-b border-border-soft") { mut u =>
+        u.text(trace_mark(u, by), "w-[${room.name}px] shrink-0 truncate text-xs font-semibold text-foreground")
+        u.row("w-[${room.bars}px] shrink-0 items-center justify-between overflow-hidden") { mut u =>
+            u.text("0", ink)
+            // Three do not fit everywhere.
+            if room.bars >= 180.0 { u.text(trace_amount(u, by, whole / 2), ink) }
+            if room.bars >= 80.0 { u.text(trace_amount(u, by, whole), ink) }
+        }
+    }
+}
+
+/// The rows: a tree, of which only what is in sight is there.
+fn trace_list(mut u: ui.Ui, spans: [TraceSpan], rows: [TraceRow], whole: u64, room: TraceRoom, t: Trace, mut k: TraceKept) -> Option<TraceDid> {
+    let got: Option<TraceDid> = .None
+    let was = k.chosen.ids.clone()
+    let high = std.f64.min(rows.len.to_f64() * TRACE_ROW, std.f64.max(t.height, TRACE_ROW))
+    let pressed = u.pressable("@tree.root w-full min-w-0 gap-0") { mut u =>
+        u.list(ui.ListOptions { estimated: TRACE_ROW, reveal: trace_row_of(spans, rows, k.chosen.wanted()) }, rows.len, "w-full h-[${high}px]", { i => spans[rows[i].at].id.clone() }) { mut u, i =>
+            if trace_line(mut u, spans, rows, i, whole, room, mut k) is .Some(did) { got = .Some(did) }
+        }
+        k.chosen.forget(mut u)
+    }
+    u.role("tree")
+    u.label(u.say_with("{0}, {1} rows", [u.say(t.label), "${rows.len}"]))
+    u.focus_on_press()
+    // Return, for a press between the rows has a pointer.
+    if pressed {
+        u.take()
+        if u.held().clicks == 0 && !k.chosen.ids.is_empty() { got = .Some(.Opened(k.chosen.ids[0].clone())) }
+    }
+    if u.key() is .Some(key) {
+        if key == "Escape" && !k.chosen.ids.is_empty() { k.chosen = ui_kit.Chosen {} } else {
+            let all: Vec<BranchRow> = [BranchRow { id: spans[r.at].id.clone(), label: spans[r.at].name.clone(), depth: r.depth, folds: r.kids > 0, open: r.open } for r in rows]
+            let page = std.num.max(std.f64.floor(high / TRACE_ROW).to_u64(), 1)
+            match branch_key(all, branch_facing(u, key), u.held(), page, mut k.chosen) {
+                .Unused => {}
+                .Used => {
+                    u.take()
+                    // What the keys lead to is what is told about, wherever the pointer lies.
+                    k.over = ""
+                    if k.chosen.ids != was && !k.chosen.ids.is_empty() { got = .Some(.Chose(k.chosen.ids[0].clone())) }
+                }
+                .Turn(id) => { u.take(); k.closed = ui_kit.toggled(k.closed, id) }
+            }
+        }
+    }
+    got
+}
+
+/// One row: the name, as far in as it is deep, its bar and its number.
+fn trace_line(mut u: ui.Ui, spans: [TraceSpan], rows: [TraceRow], i: u64, whole: u64, room: TraceRoom, mut k: TraceKept) -> Option<TraceDid> {
+    let got: Option<TraceDid> = .None
+    let r = rows[i]
+    let s = spans[r.at]
+    let id = s.id.clone()
+    let by = k.by
+    let on = k.chosen.has(id)
+    // Not further in than leaves room for some letters.
+    let far = (r.depth.to_f64() * 12.0).min(room.name - 84.0).max(0.0)
+    let (at, wide) = room.bar(r.from, r.long, whole)
+    let bad = s.state == .Failed
+    let fill = if bad { "bg-destructive" } else { s.kind.fill() }
+    let hit = u.pressable("@tree.row w-full min-w-0 h-[${TRACE_ROW}px] px-2 gap-2 tabindex-[-1] ${if on { "@tree.rowOn" } else { "" }}") { mut u =>
+        u.row("w-[${room.name}px] h-full shrink-0 min-w-0 items-center gap-1.5 ps-[${far}px]") { mut u =>
+            if r.kids > 0 {
+                let turns = u.pressable("@tree.chevron h-5 shrink-0 flex-row items-center justify-center tabindex-[-1]") { mut u => branch_mark(mut u, r.open) }
+                u.label(if r.open { u.say("Close") } else { u.say("Open") })
+                if turns { u.take(); k.closed = ui_kit.toggled(k.closed, id) }
+            } else { u.col("w-4 shrink-0") { _u => () } }
+            u.row(if bad { "shrink-0 text-destructive" } else { "shrink-0 text-muted-foreground" }) { mut u => ui_kit.icon(mut u, if bad { "x-circle" } else { s.kind.icon() }, 13.0) }
+            u.text(s.name, if r.marked { "flex-1 min-w-0 truncate text-xs font-semibold text-foreground" } else { "flex-1 min-w-0 truncate text-xs text-foreground" })
+        }
+        u.col("relative w-[${room.bars}px] h-full shrink-0") { mut u =>
+            if r.long > 0 { u.col("absolute top-[9px] h-[10px] start-[${at}px] w-[${wide}px] rounded-full $fill ${if r.marked || bad { "" } else { "opacity-40" }}") { _u => () } }
+        }
+        u.text(if r.long > 0 { trace_amount(u, by, r.long) } else { "–" }, "w-[${TRACE_NUMBER}px] shrink-0 text-end text-xs text-muted-foreground tabular-nums whitespace-nowrap")
+    }
+    u.role("treeitem")
+    u.label(r.says(u, s, by))
+    if r.kids > 0 { u.expanded(r.open) }
+    u.checked(on)
+    if u.hover() is .Some(over) { if over { k.over = id.clone() } else if k.over == id { k.over = "" } }
+    if hit {
+        u.take()
+        k.chosen.pick([spans[x.at].id.clone() for x in rows], id, .Alone)
+        got = .Some(.Chose(id.clone()))
+    }
+    if u.double_pressed() { got = .Some(.Opened(id.clone())) }
+    got
+}
+
+/// What there is to say of one span. As high with nothing chosen, so that what is below stays where it is.
+fn trace_about(mut u: ui.Ui, spans: [TraceSpan], rows: [TraceRow], at: u64, by: TraceBy) {
+    u.col("w-full min-w-0 min-h-[104px] gap-2 px-2 pt-3 border-t border-border") { mut u =>
+        u.role("group")
+        u.label(u.say("About the span"))
+        if at >= rows.len {
+            u.paragraph(u.say("Point at a row, or choose one with the arrow keys, to see its time, tokens and cost"), "w-full text-start @label.regular.muted.xs")
+        } else {
+            let r = rows[at]
+            let s = spans[r.at].clone()
+            u.row("w-full min-w-0 items-center gap-2") { mut u =>
+                fleet_sign(mut u, s.state, false, 14.0)
+                u.text(s.name, "min-w-0 truncate @label.bold.label.sm")
+            }
+            let line = if r.marked { "${s.kind.says(u)} · ${trace_mark(u, by)}" } else { s.kind.says(u) }
+            u.text(if s.detail.is_empty() { line } else { "$line · ${s.detail}" }, "w-full min-w-0 truncate @label.regular.muted.xs")
+            u.row("w-full min-w-0 flex-wrap gap-x-5 gap-y-1.5") { mut u =>
+                trace_fact(mut u, u.say("Began at"), took(u, s.start))
+                trace_fact(mut u, u.say("Took"), took(u, s.ms))
+                trace_fact(mut u, u.say("Cost"), cost(s.cost))
+                if r.kids > 0 { trace_fact(mut u, u.say("With its parts"), cost(r.total)) }
+                if s.tokens_in + s.tokens_out > 0 {
+                    trace_fact(mut u, u.say("Tokens in"), tokens(s.tokens_in))
+                    trace_fact(mut u, u.say("Tokens out"), tokens(s.tokens_out))
+                }
+            }
+        }
+    }
+}
+
+fn trace_fact(mut u: ui.Ui, name: str, value: str) {
+    u.item(name) { mut u =>
+        u.col("shrink-0 gap-0.5") { mut u =>
+            u.text(name, "@label.regular.muted.xs")
+            u.text(value, "@label.bold.label.xs tabular-nums")
+        }
+    }
+}

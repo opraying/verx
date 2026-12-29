@@ -1,0 +1,88 @@
+namespace wgsl
+
+@derive(Copy, Eq, Data) struct Ball { at: Vec2f, color: Vec3f, size: f32, kind: u32 }
+@derive(Copy, Eq, Data) struct Pair { one: f32, ball: Ball, turn: i32 }
+
+test "a struct lies in memory as the shader has it, and comes back" {
+    let ball = Ball { at: vec2f(1.0, 2.0), color: vec3f(0.25, 0.5, 0.75), size: 9.0, kind: 7 }
+    assert Data.stride(Option<Ball>.None) == 48
+    let bytes = bytes_of(ball).bytes
+    assert bytes.len() == 48
+    assert webgpu.f32s_of(bytes)[0..8] == [1.0, 2.0, 0.0, 0.0, 0.25, 0.5, 0.75, 9.0]
+    assert Data.get<Ball>(bytes, 0) == ball
+    let pair = Pair { one: 3.0, ball, turn: -4 }
+    assert Data.stride(Option<Pair>.None) == 80
+    assert all_of<Pair>(bytes_of_all([pair, pair]).bytes) == [pair, pair]
+}
+@derive(Copy, Data, Effect)
+@Effect(code: r#"
+@fragment fn main(@builtin(position) at: vec4f) -> @location(0) vec4f {
+    let wave = 0.5 + 0.5 * sin(at.x / canvas.size.x * 6.0 + canvas.time * params.speed);
+    return vec4f(params.tint * wave, 1.0);
+}
+"#)
+struct Wave { tint: Vec3f, speed: f32 }
+
+@derive(Copy, Program)
+@Program(code: r#"
+@compute @workgroup_size(64) fn step(@builtin(global_invocation_id) id: vec3u) {
+    if id.x >= arrayLength(&balls) { return; }
+    balls[id.x].at += balls[id.x].color.xy * world.one;
+}
+"#)
+struct Step { world: Uniform<Pair>, balls: Writes<Ball> }
+
+@derive(Copy, Program)
+@Program(code: r#"
+struct Out { @builtin(position) at: vec4f, @location(0) color: vec3f }
+@vertex fn corner(b: Ball, @builtin(vertex_index) i: u32) -> Out {
+    let by = vec2f(f32(i & 1u), f32(i >> 1u)) * b.size;
+    return Out(vec4f(b.at + by, 0.0, 1.0), b.color);
+}
+@fragment fn fill(in: Out) -> @location(0) vec4f { return vec4f(in.color, canvas.time); }
+"#)
+struct Dots { balls: Instances<Ball>, canvas: Uniform<Canvas> }
+
+test "an effect has its code with the struct it is told, and its bytes" {
+    let code = Effect.code(Option<Wave>.None)
+    assert code.contains("struct Wave { tint: vec3f, speed: f32 }") && code.contains("@binding(1) var<uniform> params: Wave;")
+    let g = webgpu.Canvas.numbered(7)
+    g.begin()
+    paint(mut g, Wave { tint: vec3f(1.0, 0.5, 0.25), speed: 2.0 })
+    let .Some(f) = g.finish() else { assert false; return }
+    let wrote = 0u64
+    for op in f.setup { if op is .WriteBuffer { data, .. } { wrote += 1; assert webgpu.f32s_of(data) == [1.0, 0.5, 0.25, 2.0] } }
+    assert wrote == 1
+}
+
+test "a program knows its bindings, who uses them, and what its vertices are" {
+    let step = Program.plan(Option<Step>.None)
+    assert step.bindings == [
+        webgpu.BindGroupLayoutEntry { binding: 0, visibility: webgpu.IN_COMPUTE, ty: webgpu.BindingType.UNIFORM },
+        webgpu.BindGroupLayoutEntry { binding: 1, visibility: webgpu.IN_COMPUTE, ty: webgpu.BindingType.STORAGE },
+    ]
+    let dots = Program.plan(Option<Dots>.None)
+    assert dots.bindings == [webgpu.BindGroupLayoutEntry { binding: 0, visibility: webgpu.IN_FRAGMENT, ty: webgpu.BindingType.UNIFORM }]
+    assert dots.arrays == [webgpu.VertexBufferLayout { array_stride: 48, step_mode: .Instance, attributes: [
+        webgpu.VertexAttribute { format: .Float32x2, offset: 0, shader_location: 0 },
+        webgpu.VertexAttribute { format: .Float32x3, offset: 16, shader_location: 1 },
+        webgpu.VertexAttribute { format: .Float32, offset: 28, shader_location: 2 },
+        webgpu.VertexAttribute { format: .Uint32, offset: 32, shader_location: 3 },
+    ] }]
+}
+
+test "on a canvas a program is made once" {
+    let g = webgpu.Canvas.numbered(7)
+    let ball = Ball { at: vec2f(0.0, 0.0), color: vec3f(1.0, 0.0, 0.0), size: 1.0, kind: 0 }
+    for turn in 0..2u32 {
+        g.begin()
+        let balls = store(mut g, "balls", [ball, ball])
+        let world = uniform(mut g, "world", Pair { one: 1.0, ball, turn: 0 })
+        let step = works(mut g, Step { world, balls: balls.writes() })
+        let canvas = moment(g)
+        let dots = draws(mut g, Dots { balls: balls.instances(), canvas })
+        g.compute() { mut p => step.run(mut p, 1) }
+        g.pass() { mut p => dots.draw(mut p, 3, 2) }
+        assert (g.finish() is .None) == (turn == 1)
+    }
+}

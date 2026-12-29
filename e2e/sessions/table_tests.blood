@@ -1,0 +1,122 @@
+namespace sessions_trial
+
+fn signed_in(user: str, before: str = "") -> str needs { sessions.Sessions } fails { sessions.Broken } { sessions.Sessions.start(user, "a phone", before)?.expose().to_owned() }
+fn user_of(token: str) -> str needs { sessions.Sessions } fails { sessions.Broken } { if sessions.Sessions.who(token)? is .Some(s) { s.user.clone() } else { "nobody" } }
+fn later(seconds: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(seconds)) }
+const DAY: i64 = 86_400
+
+test "sessions: fixation: signing in gives a new token each time, and the one from before is over" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}) } { provide { sessions.Sessions.Table(sessions.Rules {}) } {
+        database.Database.exec_script(sessions.TABLE)?
+        // What somebody slipped to the browser is not taken over.
+        let slipped = "A".repeat(43)
+        let first = signed_in("ann", slipped)?
+        assert first != slipped && first.len() == 43 && user_of(slipped)? == "nobody" && user_of(first)? == "ann"
+        let second = signed_in("bo", first)?
+        assert second != first && user_of(first)? == "nobody" && user_of(second)? == "bo"
+    } }
+}
+
+test "sessions: who reads the database can sign in as nobody" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), database.Sql } { provide { sessions.Sessions.Table(sessions.Rules {}) } {
+        database.Database.exec_script(sessions.TABLE)?
+        let token = signed_in("ann")?
+        let kept = sql.scalar<str>("select hash from sessions", [])?
+        assert !kept.contains(token) && kept.len() == 64
+        assert user_of(kept)? == "nobody" && user_of(kept[0..43].clone())? == "nobody"
+        assert sql.scalar<i64>("select count(*) from sessions where instr(user || device || since || used || hash, ?) > 0", [.Text(token)])? == 0
+    } }
+}
+
+test "sessions: replay: a token that is over stays over, and no other session with it" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}) } { provide { sessions.Sessions.Table(sessions.Rules {}) } {
+        database.Database.exec_script(sessions.TABLE)?
+        let (phone, desk, bo) = (signed_in("ann")?, signed_in("ann")?, signed_in("bo")?)
+        sessions.Sessions.end(phone)?
+        assert user_of(phone)? == "nobody" && user_of(desk)? == "ann" && user_of(bo)? == "bo"
+        // Again, and of one that never was.
+        sessions.Sessions.end(phone)?
+        sessions.Sessions.end("no token")?
+        let phone = signed_in("ann")?
+        sessions.Sessions.end_all("ann")?
+        assert user_of(phone)? == "nobody" && user_of(desk)? == "nobody" && user_of(bo)? == "bo"
+        // It is over for the sessions there were, not for good.
+        assert user_of(signed_in("ann")?)? == "ann" && user_of(phone)? == "nobody"
+    } }
+}
+
+test "sessions: seven days without coming back end it, and thirty days in any case" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}) } { provide { sessions.Sessions.Table(sessions.Rules {}) } {
+        database.Database.exec_script(sessions.TABLE)?
+        let (away, here) = (signed_in("ann")?, signed_in("bo")?)
+        later(6 * DAY)
+        assert user_of(here)? == "bo"
+        later(DAY - 1)
+        assert user_of(away)? == "ann"
+        // It was used just now and has seven days more; the other was used a day before that.
+        later(7 * DAY - 1)
+        assert user_of(away)? == "ann" && user_of(here)? == "nobody"
+        for _ in 0..2 { later(6 * DAY); assert user_of(away)? == "ann" }
+        // 26 days so far, but for two seconds.
+        later(4 * DAY + 1)
+        assert user_of(away)? == "ann"
+        later(1)
+        assert user_of(away)? == "nobody"
+    } }
+}
+
+test "sessions: the times are a setting, and that somebody was here is written once a minute" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), database.Sql } { provide { sessions.Sessions.Table(sessions.Rules { idle: 100, longest: 250, touch: 60, fresh: 10 }) } {
+        database.Database.exec_script(sessions.TABLE)?
+        let token = signed_in("ann")?
+        let from = sql.scalar<i64>("select used from sessions", [])?
+        assert sessions.Sessions.who(token)? is .Some(s) && s.fresh && s.since == from && s.device == "a phone"
+        later(59)
+        assert sessions.Sessions.who(token)? is .Some(s) && !s.fresh
+        assert sql.scalar<i64>("select used from sessions", [])? == from
+        later(1)
+        assert user_of(token)? == "ann" && sql.scalar<i64>("select used from sessions", [])? == from + 60
+        later(99)
+        assert user_of(token)? == "ann"
+        later(100)
+        assert user_of(token)? == "nobody"
+    } }
+}
+
+test "sessions: what is over is taken away when somebody signs in" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), database.Sql } { provide { sessions.Sessions.Table(sessions.Rules {}) } {
+        database.Database.exec_script(sessions.TABLE)?
+        for _ in 0..3 { let _ = signed_in("ann")? }
+        later(7 * DAY)
+        let bo = signed_in("bo")?
+        assert sql.scalar<i64>("select count(*) from sessions", [])? == 1 && user_of(bo)? == "bo"
+    } }
+}
+
+test "sessions: without random numbers nobody signs in" {
+    provide { std.sys.Clock.Test, Short, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}) } { provide { sessions.Sessions.Table(sessions.Rules {}) } {
+        database.Database.exec_script(sessions.TABLE)?
+        assert (try signed_in("ann")) is .Err(_)
+    } }
+}
+layer Short: std.sys.Random { fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { std.rand.stream_bytes(0, n / 2) } }
+
+test "sessions: whoever is thrown out while somebody asks for them does not come back" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}) } { provide { Between } { provide { sessions.Sessions.Table(sessions.Rules {}) } {
+        database.Database.exec_script(sessions.TABLE)?
+        let token = signed_in("ann")?
+        // The row goes away after it was read, and before that it was used is written.
+        later(DAY)
+        let _ = user_of(token)?
+        assert user_of(token)? == "nobody"
+    } } }
+}
+/// Deletes all sessions as soon as one was read.
+layer Between: database.Database needs { database.Database } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let out = database.Database.run(tx, kind, s, params, stmt_id)?
+        if kind is .Query { let _ = database.Database.run(.Auto, .Exec, "delete from sessions", [], 0)? }
+        out
+    }
+    ..
+}

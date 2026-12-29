@@ -1,0 +1,132 @@
+/// Text read as its parts: Effect's `TemplateLiteralParser`.
+///
+///     Doc.template_parser([lit("/user/"), .int(), lit("/"), .string()])?    // "/user/12/ann" to ["/user/",12,"/","ann"]
+///
+/// For a Blood type a tuple takes the parts: with `fn path() -> Link from {} { .. Link.of(parser) .. }` a
+/// field can be `@Schema(wire: path) at: (str, i64, str, str)`.
+namespace fx.schema
+
+priv const PARTS: str = "a string matching template literal parts"
+
+/// Parts may have rules, be written in another way or be parsers themselves, as long as text, a number
+/// or a literal stands in the data. Where the text can be divided in several ways, each part takes as
+/// much as it can, the first one first.
+pub fn Doc.template_parser(move parts: Vec<Doc>) -> Doc fails { BadShape } {
+    let items: Vec<Doc> = []
+    let raw: Vec<Doc> = []
+    let again: Vec<Doc> = []
+    for p in move parts {
+        let (a, b) = two_docs(move p)
+        let e = (move b).to_encoded().pruned()
+        // that exactly one fits is asked of what is read, not of the text it is read from
+        for i in 0..e.nodes.len() { if e.nodes[i].kind is .Union { members, .. } { e.nodes[i].kind = .Union { members: members.clone(), one: false } } }
+        let (x, y) = two_docs(move e)
+        raw.push(x)
+        again.push(y)
+        items.push((move a).to_codec_string_tree())
+    }
+    let rules = template_rules(move raw)?
+    let held = Doc.tuple(move again)
+    let args = held.to_json() catch { DocError { message, .. } => fail BadShape { message } }
+    Doc.string(move rules).decode_to(Doc.tuple(move items), [parser_step(move args, move held)])
+}
+/// The rules of text that is put together from `parts`: a pattern, and the parts themselves where they have rules that a
+/// pattern doesn't have.
+priv fn template_rules(move parts: Vec<Doc>) -> Vec<Check> fails { BadShape } {
+    let exact = true
+    let pattern = ""
+    for p in parts {
+        let one: Option<str> = try { .Some(p.part_pattern(p.root, false)?) } catch { BadShape { .. } => .None }
+        if one is .None { exact = false }
+        pattern.push("(?:${one ?? p.part_pattern(p.root, true)?})")
+    }
+    let made = Pattern.compile("^${pattern}$$") catch { regex.Refused { why, .. } => fail BadShape { message: "The template is no pattern: ${why}" } }
+    let rule = Check.pattern(made.source, "")
+    rule.expected = PARTS.clone()
+    rule.abort = true
+    let rules: Vec<Check> = [move rule]
+    if exact { return rules }
+    let held = Doc.tuple(move parts)
+    let args = held.to_json() catch { DocError { message, .. } => fail BadShape { message } }
+    rules.push(Check { id: "templateLiteralParts", args, expected: PARTS.clone(), run: divides, parts: .Some(held) })
+    rules
+}
+priv fn parser_step(move args: std.json.Value, move doc: Doc) -> Step { Step { id: "templateLiteralParser", args, decode: no_parts, encode: joined_parts, parts: .Some(doc) } }
+/// The step or the rule of a stored parser. Rules of the program's own aren't found again.
+priv fn parts_of(args: std.json.Value) -> Option<Doc> { let d = Doc.from_json(args, Known.library()) catch { DocError { .. } => return .None }; .Some(d) }
+priv fn no_parts(_v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> { .Err(PARTS.clone()) }
+priv fn joined_parts(v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> {
+    let out = ""
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { out.push(x.as_str() ?? "") } }
+    .Ok(.Str { value: out })
+}
+pub fn Doc.parts_in(d: Doc, v: std.json.Value) -> Result<std.json.Value, str> {
+    if v is .Str { value } { if d.segments(value) is .Some(all) { return .Ok(js_list([string(s) for s in all])) } }
+    .Err(PARTS.clone())
+}
+
+/// `s` divided among the parts, the items of `d`.
+pub fn Doc.segments(d: Doc, s: str) -> Option<Vec<str>> {
+    let .Array { items, .. } = d.nodes[d.root].kind else { return .None }
+    let out: Vec<str> = []
+    let dead: Map<u64, bool> = Map.new()
+    if d.divide(items, 0, s, 0, mut out, mut dead) { .Some(out) } else { .None }
+}
+priv fn Doc.divide(d: Doc, items: Vec<u64>, i: u64, s: str, from: u64, mut out: Vec<str>, mut dead: Map<u64, bool>) -> bool {
+    if i == items.len() { return from == s.len() }
+    let place = i * (s.len() + 1) + from
+    if dead.contains(place) { return false }
+    // a text literal has one length, and the last part goes to the end
+    let fixed: Option<u64> = match d.nodes[items[i]].kind { .Literal { value } => .Some((value.as_str() ?? value.encode()).len()), _ => .None }
+    let least = from + (fixed ?? 0)
+    let to = if fixed is .Some(n) { from + n } else { s.len() }
+    if i + 1 == items.len() { if to <= s.len() { least = s.len() } else { dead.insert(place, true); return false } }
+    while to >= least && to <= s.len() {
+        let piece = if s.is_char_boundary(to) { s[from..to].clone() } else { "" }
+        if s.is_char_boundary(to) && d.part_fits(items[i], piece) {
+            out.push(piece)
+            if d.divide(items, i + 1, s, to, mut out, mut dead) { return true }
+            out.truncate(i)
+        }
+        if to == 0 { break }
+        to -= 1
+    }
+    dead.insert(place, true)
+    false
+}
+priv fn Doc.part_fits(d: Doc, at: u64, s: str) -> bool {
+    let n = d.nodes[at]
+    match n.kind {
+        .Text => keeps(n.checks, .Str { value: s.clone() })
+        .Number => { if !is_number_part(s) { return false }; if read_number(s) is .Some(v) { keeps(n.checks, v) } else { false } }
+        .Literal { value } => s == (value.as_str() ?? value.encode())
+        .Union { members, one } => {
+            let n: u64 = 0
+            for m in members { if d.part_fits(m, s) { n += 1; if !one { return true } } }
+            n == 1
+        }
+        .Ref { to } => d.part_fits(to, s)
+        _ => false
+    }
+}
+priv fn keeps(checks: Vec<Check>, v: std.json.Value) -> bool { for c in checks { if !passes(c, v) { return false } }; true }
+priv fn divides(v: std.json.Value, args: std.json.Value) -> bool { if parts_of(args) is .Some(d) { d.segments(v.as_str() ?? "") is .Some(_) } else { false } }
+/// `[+-]?\d*\.?\d+(?:[Ee][+-]?\d+)?`, as in `Doc.template`.
+priv fn is_number_part(s: str) -> bool {
+    let b: [u8] = s
+    let i: u64 = 0
+    if i < b.len && (b[i] == 43 || b[i] == 45) { i += 1 }
+    let start = i
+    while i < b.len && b[i] >= 48 && b[i] <= 57 { i += 1 }
+    let whole = i - start
+    if i < b.len && b[i] == 46 { i += 1; let dot = i; while i < b.len && b[i] >= 48 && b[i] <= 57 { i += 1 }; if i == dot { return false } }
+    else if whole == 0 { return false }
+    if i < b.len && (b[i] == 69 || b[i] == 101) {
+        i += 1
+        if i < b.len && (b[i] == 43 || b[i] == 45) { i += 1 }
+        let digits = i
+        while i < b.len && b[i] >= 48 && b[i] <= 57 { i += 1 }
+        if i == digits { return false }
+    }
+    i == b.len
+}

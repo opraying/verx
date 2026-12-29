@@ -1,0 +1,152 @@
+/// The shelf of a web page: values under names. Two tabs have the same ones, and either may be closed at any time, in the middle of something too. So
+///
+/// - each thing has a name of its own and is written whole. Nothing is read, changed and written back: what the other tab did in between would be lost.
+/// - `kept/7` alone says that 7 is kept, and since when. Nothing but the user takes it away.
+/// - a story is written before what points to it, and what points to nothing is passed over.
+///
+/// | name | what |
+/// |---|---|
+/// | `kept/ID` | when, in seconds since 1970 |
+/// | `seen/ID` | nothing |
+/// | `story/ID` | the story, without its words |
+/// | `words/ID` | its words, once it had any: a list does not always have those that the thread has |
+/// | `thread/ID` | the thread, with the story and all comments |
+/// | `list/NAME` | the numbers of its stories, in their order |
+/// | `setting/NAME` | |
+namespace ui_reader
+
+/// How much stays. What is kept, and what a list has now, stays in any case. Of the rest the oldest goes first, which is the one with the smallest number.
+pub struct Room {
+    /// Stories, a few hundred bytes each. Threads are the large ones, and of those only the ones that are kept or in a list stay, as in the database.
+    pub stories: u64 = 300
+    /// Marks that something was read.
+    pub seen: u64 = 2000
+}
+
+pub layer Shelf.InStore(room: Room): Shelf needs { fx.store.Store, std.sys.Clock } {
+    fn begin() -> Begun fails { NotKept } {
+        try {
+            let dark = fx.store.Store.get("setting/dark")? ?? "system"
+            Begun { kept: ids("kept/")?, seen: ids("seen/")?, dark, server: fx.store.Store.get("setting/server")? ?? "" }
+        } catch { e => fail NotKept { why: "$e" } }
+    }
+    fn server() -> str fails { NotKept } { try { fx.store.Store.get("setting/server")? ?? "" } catch { e => fail NotKept { why: "$e" } } }
+    fn now() -> i64 fails { NotKept } { seconds() }
+    fn list(name: str) -> Vec<reader_api.Story> fails { NotKept } { try { stories_of(if name == "kept" { kept_ones()? } else { pointed("list/$name")? })? } catch { e => fail NotKept { why: "$e" } } }
+    fn put_list(name: str, all: [reader_api.Story]) fails { NotKept } {
+        try {
+            let out: Vec<fx.store.Entry> = []
+            for s in all { entries(s, mut out) }
+            let is_list = !name.starts_with(reader_api.FIND)
+            // Last, so that it never leads to what is not there yet.
+            if is_list { out.push(entry("list/$name", std.json.encode([s.id for s in all]))) }
+            fx.store.Store.write_all(out)?
+            if is_list { tidy(room)? }
+        } catch { e => fail NotKept { why: "$e" } }
+    }
+    fn thread(id: i64) -> Option<reader_api.Thread> fails { NotKept } {
+        try {
+            let whole = whole_thread(id)?
+            match story_of(id)? {
+                .Some(story) => .Some(reader_api.Thread { story, comments: if whole is .Some(t) { t.comments.clone() } else { [] } })
+                .None => whole
+            }
+        } catch { e => fail NotKept { why: "$e" } }
+    }
+    fn put_thread(all: reader_api.Thread) fails { NotKept } {
+        try {
+            let out: Vec<fx.store.Entry> = []
+            entries(all.story, mut out)
+            out.push(entry("thread/${all.story.id}", std.json.encode(all)))
+            fx.store.Store.write_all(out)?
+        } catch { e => fail NotKept { why: "$e" } }
+    }
+    fn put_new(s: reader_api.Story) fails { NotKept } {
+        try {
+            if fx.store.Store.has("story/${s.id}")? || fx.store.Store.has("thread/${s.id}")? { return }
+            let out: Vec<fx.store.Entry> = []
+            entries(s, mut out)
+            fx.store.Store.write_all(out)?
+        } catch { e => fail NotKept { why: "$e" } }
+    }
+    fn keep(id: i64, on: bool) fails { NotKept } { try { if on { fx.store.Store.set("kept/$id", "${seconds()}")? } else { fx.store.Store.remove("kept/$id")? } } catch { e => fail NotKept { why: "$e" } } }
+    fn see(id: i64) fails { NotKept } { try { fx.store.Store.set("seen/$id", "")? } catch { e => fail NotKept { why: "$e" } } }
+    fn set(name: str, value: str) fails { NotKept } { try { fx.store.Store.set("setting/$name", value)? } catch { e => fail NotKept { why: "$e" } } }
+    fn gone() -> Vec<i64> fails { NotKept } {
+        try {
+            let all = fx.store.Store.keys("")?
+            let (stories, threads) = (numbers(all, "story/"), numbers(all, "thread/"))
+            [id for id in numbers(all, "kept/") if !stories.contains(id) && !threads.contains(id)]
+        } catch { e => fail NotKept { why: "$e" } }
+    }
+}
+
+fn seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+fn entry(key: str, text: str) -> fx.store.Entry { fx.store.Entry { key: key.clone(), bytes: std.bytes.of_str(text) } }
+fn entries(s: reader_api.Story, mut out: Vec<fx.store.Entry>) {
+    out.push(entry("story/${s.id}", std.json.encode(reader_api.Story { words: "", ..s.clone() })))
+    if !s.words.is_empty() { out.push(entry("words/${s.id}", s.words)) }
+}
+
+/// Of the names in `all` that begin with `before`, the numbers that follow.
+fn numbers(all: [str], before: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for k in all {
+        if !k.starts_with(before) { continue }
+        let id: Option<i64> = try std.num.parse_i64(k[before.len()..k.len()])
+        if id is .Some(n) { out.push(n) }
+    }
+    out
+}
+fn ids(before: str) -> Vec<i64> needs { fx.store.Store } fails { fx.store.StoreError } { numbers(fx.store.Store.keys(before)?, before) }
+
+/// What cannot be read, as from another version, is as if it were not there: it can be asked for again.
+fn read_as<T: std.Json>(key: str) -> Option<T> needs { fx.store.Store } {
+    let .Ok(.Some(text)) = try fx.store.Store.get(key) else { return .None }
+    (try std.json.decode<T>(text)).ok()
+}
+fn text_of(key: str) -> str needs { fx.store.Store } { match try fx.store.Store.get(key) { .Ok(.Some(t)) => t, _ => "" } }
+fn pointed(key: str) -> Vec<i64> needs { fx.store.Store } fails { fx.store.StoreError } { read_as<Vec<i64>>(key) ?? [] }
+fn whole_thread(id: i64) -> Option<reader_api.Thread> needs { fx.store.Store } fails { fx.store.StoreError } { read_as<reader_api.Thread>("thread/$id") }
+
+/// The last one first, and of two of the same second the one with the greater number.
+fn kept_ones() -> Vec<i64> needs { fx.store.Store } fails { fx.store.StoreError } {
+    let all: Vec<(i64, i64)> = []
+    // One that says no time is kept all the same.
+    for id in ids("kept/")? { all.push((std.num.parse_i64(text_of("kept/$id")) ?? 0, id)) }
+    all.sort()
+    let out = [id for (_, id) in all]
+    out.reverse()
+    out
+}
+fn story_of(id: i64) -> Option<reader_api.Story> needs { fx.store.Store } fails { fx.store.StoreError } {
+    let .Some(s) = read_as<reader_api.Story>("story/$id") else { return .None }
+    .Some(reader_api.Story { words: text_of("words/$id"), ..s })
+}
+fn stories_of(all: [i64]) -> Vec<reader_api.Story> needs { fx.store.Store } fails { fx.store.StoreError } {
+    let out: Vec<reader_api.Story> = []
+    for id in all { if story_of(id)? is .Some(s) { out.push(s) } else if whole_thread(id)? is .Some(t) { out.push(t.story.clone()) } }
+    out
+}
+
+/// After all else, and only what can be read again. The other tab may keep something meanwhile, so that is looked at once more before each.
+/// A list that it writes meanwhile is not: a few of its stories may go, and are missing in it until it is read again.
+fn tidy(room: Room) needs { fx.store.Store } fails { fx.store.StoreError } {
+    let all = fx.store.Store.keys("")?
+    let stay = numbers(all, "kept/")
+    for k in all { if k.starts_with("list/") { for id in pointed(k)? { stay.push(id) } } }
+    for id in numbers(all, "thread/") { if !stay.contains(id) { drop(id, ["thread/"])? } }
+    let loose = [id for id in numbers(all, "story/") if !stay.contains(id)]
+    // The words first: without the story nobody would look for them again.
+    for id in beyond(move loose, room.stories) { drop(id, ["words/", "story/"])? }
+    let read = [id for id in numbers(all, "seen/") if !stay.contains(id)]
+    for id in beyond(move read, room.seen) { drop(id, ["seen/"])? }
+}
+fn drop(id: i64, from: [str]) needs { fx.store.Store } fails { fx.store.StoreError } { for before in from { if !fx.store.Store.has("kept/$id")? { fx.store.Store.remove("$before$id")? } } }
+/// All but the `most` greatest.
+fn beyond(move all: Vec<i64>, most: u64) -> Vec<i64> {
+    let sorted = all
+    sorted.sort()
+    let n = sorted.len()
+    if n <= most { [] } else { sorted[0..n - most].to_vec() }
+}

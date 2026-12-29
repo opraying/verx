@@ -1,0 +1,104 @@
+namespace fx_notes
+
+fn nap(d: std.time.Duration) needs { std.tasks.Tasks } { try { std.tasks.sleep(d)? } catch { std.tasks.Cancelled { .. } => () } }
+
+/// The model after `send` was sent and five seconds went by, as the loop of a platform would run it.
+fn after(move send: Vec<Msg>) -> Model needs { fx.store.Store, Post, std.sys.Clock, std.tasks.Tasks, ui_host.Platform } fails { cache.Error, fx.store.StoreError } {
+    let counted: fx.loader.Loader<str, u64, std.tasks.NoError> = fx.loader.new(cache.Config { max_entries: 8 })?
+    let out = outbox(std.time.millis(100)) catch { e => { counted.release(); fail e } }
+    let line: ui_work.Line<Work, Msg> = ui_work.Line.new()
+    let w: ui_host.Window<ui.Program<Model>, Msg, (), Work> = ui.window(Model {}, 320.0, 400.0, 2.0)
+    scope {
+        let crew = fork { line.serve(4, { c => work(c, counted, out) }, { => () }) }
+        let desk = line.desk()
+        for m in move send { w.send(move m); turn(mut w, mut desk) }
+        for _ in 0..100 { turn(mut w, mut desk); nap(std.time.millis(50)) }
+        let _ = desk.leave(ui_work.Patience {})
+        crew.join_ok()
+    }
+    line.close()
+    counted.release()
+    out.release()
+    w.app.model
+}
+fn turn(mut w: ui_host.Window<ui.Program<Model>, Msg, (), Work>, mut desk: ui_work.Desk<Work, Msg>) needs { ui_host.Platform } {
+    w.render()
+    w.hand_over(mut desk)
+    w.collect(desk)
+}
+/// Keeps what is sent under "sent/". Fails as often as "down" has letters; with "slow" there it takes a minute.
+priv layer PostBox(): Post needs { fx.store.Store, std.tasks.Tasks } {
+    fn send(n: Note) fails { NotSent } {
+        try {
+            if fx.store.Store.has("slow")? { std.tasks.sleep(std.time.seconds(60))? }
+            let down = fx.store.Store.get("down")? ?? ""
+            if down != "" { fx.store.Store.set("down", down[1..].clone())?; fail NotSent { why: "no line" } }
+            fx.store.Store.set("sent/${n.title}", "${fx.store.Store.get("sent/${n.title}")? ?? ""}[${n.text}]")?
+        } catch {
+            std.tasks.Cancelled { .. } => fail NotSent { why: "stopped" }
+            fx.store.StoreError { .. } => fail NotSent { why: "the store" }
+            NotSent { why } => fail NotSent { why: why.clone() }
+        }
+    }
+}
+fn note(title: str, text: str) -> Note { Note { title: title.clone(), text: text.clone(), at: std.time.Timestamp { ns: 0 } } }
+
+test "a note that was written shows up, and stays for the next start" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic, ui_host.Platform.Fake, fx.store.Store.Memory, PostBox } {
+        let m = after([Msg.Write(note("a", "one two  three")), Msg.Write(note("b", "one two"))])?
+        assert m.notes.len() == 2 && m.notes[1] == note("b", "one two") && m.words == 2 && m.trouble == ""
+        // Read at the start and after a write, not at every turn.
+        assert m.reads >= 1 && m.reads <= 3
+        let again = after([])?
+        assert again.notes == m.notes && again.reads == 1
+    }
+}
+test "a note that breaks its rules is not kept, and the reason comes back" {
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic, ui_host.Platform.Fake, fx.store.Store.Memory, PostBox } {
+        let m = after([Msg.Write(note("", "x"))])?
+        assert m.notes.is_empty() && m.trouble.contains("title")
+    }
+}
+test "a shared note is sent once, however often one clicks" (seed: u64) {
+    std.tasks.fiber_seed(seed)
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic, ui_host.Platform.Fake, fx.store.Store.Memory, PostBox } {
+        fx.store.shelf<Note>("note/").set("a", note("a", "one"))?
+        let m = after([Msg.Share(note("a", "one")), Msg.Share(note("a", "one"))])?
+        assert fx.store.Store.get("sent/a")? == .Some("[one]") && m.unsent == 0 && m.trouble == ""
+    }
+}
+test "without a line it is tried again, and the model tells" {
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic, ui_host.Platform.Fake, fx.store.Store.Memory, PostBox } {
+        fx.store.shelf<Note>("note/").set("a", note("a", "one"))?
+        fx.store.Store.set("down", "xx")?
+        let m = after([Msg.Share(note("a", "one"))])?
+        assert fx.store.Store.get("sent/a")? == .Some("[one]") && fx.store.Store.get("down")? == .Some("") && m.unsent == 0 && m.line == ""
+        fx.store.Store.set("down", "xxxxxxxxxx")?
+        let m = after([Msg.Share(note("a", "one").later())])?
+        assert m.unsent == 1 && m.line == "not sent: no line" && m.trouble == "" && fx.store.Store.get("sent/a")? == .Some("[one]")
+    }
+}
+fn Note.later(move n: Note) -> Note { n.at = std.time.Timestamp { ns: n.at.ns + 1 }; n }
+test "closed while sending: the next start sends the note as it is then" {
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic, ui_host.Platform.Fake, fx.store.Store.Memory, PostBox } {
+        fx.store.shelf<Note>("note/").set("a", note("a", "one"))?
+        fx.store.Store.set("slow", "")?
+        let m = after([Msg.Share(note("a", "one"))])?
+        assert m.unsent == 1 && fx.store.Store.get("sent/a")? is .None
+        fx.store.Store.remove("slow")?
+        fx.store.shelf<Note>("note/").set("a", note("a", "two"))?
+        let again = after([])?
+        assert again.unsent == 0 && fx.store.Store.get("sent/a")? == .Some("[two]")
+    }
+}
+test "a draft is kept by itself, and undoing keeps what was before" {
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic, ui_host.Platform.Fake, fx.store.Store.Memory, PostBox } {
+        let m = after([Msg.Open(note("a", "")), Msg.Type("o"), Msg.Type("on"), Msg.Type("one")])?
+        assert m.notes == [note("a", "one")] && m.draft.is_saved() && m.draft.to_undo() == .Some("Typing")
+        let m = after([Msg.Open(note("a", "one")), Msg.Type("one two"), Msg.Undo])?
+        assert m.notes == [note("a", "one")] && m.draft.is_saved() && m.draft.to_redo() == .Some("Typing") && m.reads == 1
+        let m = after([Msg.Open(note("a", "one")), Msg.Type("two"), Msg.Open(note("b", ""))])?
+        assert m.notes == [note("a", "two")]
+    }
+}

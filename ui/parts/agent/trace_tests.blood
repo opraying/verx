@@ -1,0 +1,209 @@
+/// Where the time and the money went: which spans the run waited for, where the bars lie, and that a long run is not drawn as a whole.
+namespace ui_agent
+
+fn trace_small_run() -> Vec<TraceSpan> {
+    [
+        TraceSpan { id: "run", name: "Coder", kind: .Agent, ms: 10000, cost: 10 },
+        TraceSpan { id: "plan", name: "Plan", kind: .Model, parent: "run", ms: 4000, cost: 20, tokens_in: 1200, tokens_out: 300 },
+        TraceSpan { id: "side", name: "Search", parent: "run", start: 1000, ms: 5000 },
+        TraceSpan { id: "help", name: "Helper", kind: .Agent, parent: "run", start: 4000, ms: 5000, cost: 30 },
+        TraceSpan { id: "ask", name: "Ask", kind: .Model, parent: "help", start: 4500, ms: 4500, cost: 5, tokens_in: 800, tokens_out: 90 },
+        TraceSpan { id: "save", name: "Save", parent: "run", start: 9000, ms: 1000, state: .Failed, detail: "The disk is full" },
+    ]
+}
+
+fn trace_long_run(n: u64) -> Vec<TraceSpan> {
+    let out: Vec<TraceSpan> = [TraceSpan { id: "run", name: "Run", kind: .Agent, ms: n * 100 }]
+    for i in 0..n { out.push(TraceSpan { id: "c$i", name: "Call $i", parent: "run", start: i * 100, ms: 100, cost: i % 7 }) }
+    out
+}
+
+fn trace_lines_of(t: TraceRows, spans: [TraceSpan]) -> str { std.text.join(["${spans[r.at].id} ${r.from}+${r.long}" for r in t.rows], ", ") }
+
+test "the critical path is what the run waited for, and not what went on beside it" {
+    assert std.text.join(critical_path(trace_small_run()), " ") == "run plan help ask save"
+    // Quicker by a second, and the one that went on beside it is what was waited for.
+    let other = trace_small_run()
+    other[1].ms = 500
+    other[3].start = 6000
+    other[3].ms = 3000
+    other[4].start = 6000
+    other[4].ms = 3000
+    assert std.text.join(critical_path(other), " ") == "run plan side help ask save"
+    let none: Vec<str> = critical_path([])
+    assert none.is_empty()
+}
+
+test "the dearest are those that cost the most themselves, and what cost nothing is not among them" {
+    assert dearest_spans(trace_small_run(), 2) == ["help", "plan"]
+    assert dearest_spans(trace_small_run(), 10) == ["help", "plan", "run", "ask"]
+}
+
+test "by time bars lie where things happened, by cost one behind the other within what they are part of" {
+    let spans = trace_small_run()
+    let timed = trace_rows(spans, .Time, [])
+    assert timed.whole == 10000
+    assert trace_lines_of(timed, spans) == "run 0+10000, plan 0+4000, side 1000+5000, help 4000+5000, ask 4500+4500, save 9000+1000"
+    let dear = trace_rows(spans, .Cost, [])
+    assert dear.whole == 65
+    assert trace_lines_of(dear, spans) == "run 0+65, plan 10+20, side 30+0, help 30+35, ask 60+5, save 65+0"
+    // Closed, a span still counts what is in it.
+    let closed = trace_rows(spans, .Cost, ["help"]).rows
+    assert closed.len() == 5 && closed[3].total == 35 && !closed[3].open
+    // Given in another order they are in the same rows, and each still finds its span.
+    let mixed: Vec<TraceSpan> = [spans[i].clone() for i in [5u64, 3, 1, 0, 4, 2]]
+    assert trace_lines_of(trace_rows(mixed, .Time, []), mixed) == trace_lines_of(timed, spans)
+}
+
+test "a bar stays within its room, and the shortest can be seen" {
+    let room = TraceRoom { name: 100.0, bars: 200.0 }
+    assert room.bar(0, 100, 100) == (0.0, 200.0) && room.bar(50, 25, 100) == (100.0, 50.0)
+    assert room.bar(100, 0, 100) == (198.0, 2.0) && room.bar(0, 5, 0) == (0.0, 0.0)
+}
+
+test "a row says what it is, and the one under the pointer, or else the chosen one, is told about in numbers" {
+    provide { ui_host.Platform.Fake } {
+        let w = fleet_window(FleetDesk { scene: "trace", spans: trace_small_run() }, 700.0)
+        assert fleet_worded("10 s · ${cost(65)} · ${tokens(2390)} tokens") != 0u32
+        let plan = fleet_called("Plan, Model call, 4.0 s, ${cost(20)}, 1.2k tokens in, 300 out, on the critical path")
+        assert plan != 0u32 && fleet_worded("Began at") == 0u32
+        let _ = w.event(plan, .Hover(true))
+        for _ in 0..3 { w.render() }
+        assert fleet_worded("Began at") != 0u32 && fleet_worded("300") != 0u32
+        let _ = w.event(plan, .Hover(false))
+        for _ in 0..3 { w.render() }
+        assert fleet_worded("Began at") == 0u32
+        fleet_press(mut w, fleet_called("Save, Tool call, Failed, 1.0 s, ${cost(0)}, on the critical path"))
+        assert fleet_log(w) == "chose save" && fleet_worded("Tool call · On the critical path · The disk is full") != 0u32
+        // By cost other rows stand out.
+        fleet_press(mut w, fleet_button("Cost"))
+        assert fleet_worded("One of the dearest") != 0u32 && fleet_worded("On the critical path") == 0u32
+        assert fleet_problems(w) == ""
+    }
+}
+
+test "the keys choose, close, open and let go" {
+    provide { ui_host.Platform.Fake } {
+        let w = fleet_window(FleetDesk { scene: "trace", spans: trace_small_run() }, 700.0)
+        fleet_focus(mut w, fleet_called("Trace, 6 rows"))
+        for key in ["Home", "ArrowDown", "ArrowDown", "ArrowDown", "ArrowLeft"] { assert fleet_key(mut w, key) }
+        assert fleet_called("Trace, 5 rows") != 0u32 && fleet_worded("Ask") == 0u32
+        let _ = w.activate()
+        for _ in 0..3 { w.render() }
+        assert fleet_log(w) == "chose run; chose plan; chose side; chose help; opened help"
+        assert fleet_worded("With its parts") != 0u32
+        assert fleet_key(mut w, "Escape") && fleet_worded("With its parts") == 0u32
+        // With nothing chosen Escape is for somebody else.
+        assert !fleet_key(mut w, "Escape")
+        assert fleet_problems(w) == ""
+    }
+}
+
+test "of a long run only the rows in sight are there, and End leads to the last" {
+    provide { ui_host.Platform.Fake } {
+        let w = fleet_window(FleetDesk { scene: "trace", spans: trace_long_run(600) }, 700.0)
+        let there = ui_host.FakeScreen.views().count({ v => v.live && v.text.starts_with("Call ") })
+        assert there >= 10 && there < 60
+        assert fleet_worded("Call 599") == 0u32
+        fleet_focus(mut w, fleet_called("Trace, 601 rows"))
+        assert fleet_key(mut w, "End")
+        for _ in 0..3 { w.render() }
+        assert fleet_worded("Call 599") != 0u32 && fleet_log(w) == "chose c599"
+        assert fleet_problems(w) == ""
+    }
+}
+
+test "with a version the rows are kept until it changes, and still fold and turn to cost" {
+    provide { ui_host.Platform.Fake } {
+        let w = fleet_window(FleetDesk { scene: "trace", spans: trace_small_run(), trace: Trace { version: "1" } }, 700.0)
+        w.app.model.spans[1].ms = 8000
+        for _ in 0..3 { w.render() }
+        // The app did not say that anything is new.
+        assert fleet_worded("8.0 s") == 0u32 && fleet_worded("4.0 s") != 0u32
+        w.app.model.trace = Trace { version: "2" }
+        for _ in 0..3 { w.render() }
+        assert fleet_worded("8.0 s") != 0u32 && fleet_worded("4.0 s") == 0u32
+        fleet_press(mut w, fleet_button("Helper"))
+        fleet_focus(mut w, fleet_called("Trace, 6 rows"))
+        assert fleet_key(mut w, "ArrowLeft") && fleet_called("Trace, 5 rows") != 0u32
+        fleet_press(mut w, fleet_button("Cost"))
+        assert fleet_worded("One of the dearest") != 0u32 && fleet_worded("8.0 s") == 0u32
+        assert fleet_problems(w) == ""
+    }
+}
+
+/// The bar below a node: nothing else in a row is 10 points high.
+fn trace_bar_in(node: u32) -> Option<ui_host.Frame> needs { ui_host.FakeScreen } {
+    for kid in ui_host.FakeScreen.view(node).children {
+        let f = fleet_box(kid)
+        if f.width > 0.0 && (f.height - 10.0).abs() < 0.1 { return .Some(f) }
+        if trace_bar_in(kid) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+/// Where this stands on the scale, which is above all the rows.
+fn trace_tick(text: str) -> ui_host.Frame needs { ui_host.FakeScreen } {
+    let views = ui_host.FakeScreen.views()
+    let top: Option<ui_host.Frame> = .None
+    for i in 1..views.len() {
+        if !views[i].live || views[i].leaving || views[i].text != text { continue }
+        let f = fleet_box(i.to_u32())
+        if top is .Some(t) && t.y <= f.y { continue }
+        top = .Some(f)
+    }
+    top ?? ui_host.Frame {}
+}
+
+/// The scale and then the bars, from the first tick on.
+fn trace_places() -> Vec<ui_host.Frame> needs { ui_host.FakeScreen } {
+    let out: Vec<ui_host.Frame> = [trace_tick(t) for t in ["0", "5.0 s", "10 s"]]
+    for name in ["Plan", "Search", "Helper", "Ask", "Save"] { out.push(trace_bar_in(fleet_button(name)) ?? ui_host.Frame {}) }
+    out
+}
+
+test "time goes from the start to the end, and from right to left the scale and the bars lie in the mirror" {
+    let width: f64 = 700.0
+    let there: Vec<ui_host.Frame> = []
+    provide { ui_host.Platform.Fake } {
+        let _ = fleet_window(FleetDesk { scene: "trace", spans: trace_small_run() }, width)
+        there = trace_places()
+        for f in there { assert f.width > 0.0 }
+        assert there[0].x < there[1].x && there[1].x < there[2].x
+        // The helper began when the plan was made, and the first bar begins where the scale does.
+        assert (there[5].x - there[3].x - there[3].width).abs() <= 1.0 && (there[3].x - there[0].x).abs() <= 1.0
+    }
+    provide { ui_host.Platform.Fake } {
+        let _ = fleet_window(FleetDesk { scene: "trace", spans: trace_small_run(), rtl: true }, width)
+        let here = trace_places()
+        assert here[0].x > here[1].x && here[1].x > here[2].x && here[3].x > here[5].x
+        // To a point: both are rounded to whole pixels.
+        for i in 0..here.len() { assert here[i].width > 0.0 && (width - here[i].x - here[i].width - there[i].x).abs() <= 1.0 }
+    }
+}
+
+test "in a narrow window nothing reaches out, and before anything happened it says so" {
+    let spans = trace_small_run()
+    spans[4].name = "Ask with a name that goes on for much longer than there is room for"
+    spans[4].detail = "And with as much to say about what it was asked, and what came of it"
+    for width in [320.0f64, 390.0] { provide { ui_host.Platform.Fake } {
+        let w = fleet_window(FleetDesk { scene: "trace", spans: spans.clone(), trace: Trace { chosen: "ask" } }, width)
+        assert fleet_worded("Tokens out") != 0u32
+        assert fleet_outside(width) == "" && fleet_problems(w) == ""
+    } }
+    provide { ui_host.Platform.Fake } {
+        let _ = fleet_window(FleetDesk { scene: "trace" }, 320.0)
+        assert fleet_worded("Nothing recorded yet") != 0u32
+    }
+}
+
+test "the trace is drawn in every skin, light and dark" {
+    let wrong: Vec<str> = []
+    for skin in ui_kit.SKINS { for dark in [false, true] {
+        provide { ui_host.Platform.Fake } {
+            let w = fleet_window(FleetDesk { scene: "trace", spans: trace_small_run(), skin: skin.clone(), dark }, 700.0)
+            if fleet_worded("Helper") == 0u32 || !w.scene.problems.is_empty() { wrong.push("$skin $dark: ${fleet_problems(w)}") }
+        }
+    } }
+    assert std.text.join(wrong, " | ") == ""
+}

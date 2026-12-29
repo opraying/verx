@@ -1,0 +1,160 @@
+/// Calls that tell how far they are, and others that ask a closure.
+namespace gio
+
+const COPIED: u64 = 1
+const COPYING: u64 = 2
+const MOVED: u64 = 3
+const MOVING: u64 = 4
+const BEGIN: u64 = 5
+const BACK: u64 = 6
+const SIZE: u64 = 3000000
+
+/// What was told at last. GLib 2.74 says that 0 of 0 are done when the file system copies all at once, as `gio copy -p` does there.
+fn is_whole(told: [(i64, i64)]) -> bool needs { glib.Runtime } {
+    if told.is_empty() { return false }
+    let (done, of) = told[told.len() - 1]
+    done == of && (done == SIZE.to_i64() || done == 0 && !glib.released_with(44))
+}
+
+/// A file of `SIZE` bytes, and two names next to it that nothing has yet.
+fn made() -> (glib.Owned<File>, glib.Owned<File>, glib.Owned<File>) needs { Gio } fails { glib.GError } {
+    let (file, stream) = File.new_tmp(.Some("bloodXXXXXX"))?
+    let _ = glib.release_some(move stream)
+    let bytes: Vec<u8> = [7u8 for _ in 0..SIZE]
+    let _ = try { file.get().replace_contents(bytes, .None, false, std.Flags.empty(), .None)? } catch { glib.GError { .. } => .None }
+    let path = file.get().path() ?? ""
+    (move file, File.new_for_path("$path-copy"), File.new_for_path("$path-moved"))
+}
+
+fn gone(move f: glib.Owned<File>) needs { Gio } {
+    let _ = try { f.get().delete(.None)?; true } catch { glib.GError { .. } => false }
+    f.release()
+}
+
+test "a copy and a move tell a closure how far they are" {
+    provide { Gio } {
+        let (file, copy, moved) = made()?
+        let copied: Vec<(i64, i64)> = []
+        let refused = ""
+        let is_moved = false
+        // Also within the closure of the loop, which can change what is around it as well.
+        let _ = glib.Loop.after(0, BEGIN)
+        glib.Loop.settle { signal =>
+            if signal.token == BEGIN {
+                let _ = try { file.get().make_copy(copy.get(), std.Flags.empty(), .None, { done, of => copied.push((done, of)) })?; true } catch { glib.GError { .. } => false }
+                // It is there already.
+                let _ = try { file.get().make_copy(copy.get(), std.Flags.empty(), .None, { _, _ => () })?; true } catch { glib.GError { domain, .. } => { refused = domain; false } }
+                is_moved = try { copy.get().move_(moved.get(), std.Flags.empty(), .None, { _, _ => () })?; true } catch { glib.GError { .. } => false }
+            }
+        }
+        let there = (file.get().query_exists(.None), copy.get().query_exists(.None), moved.get().query_exists(.None))
+        gone(move file)
+        gone(move copy)
+        gone(move moved)
+        assert is_whole(copied)
+        assert refused == "g-io-error-quark"
+        assert is_moved
+        assert there == (true, false, true)
+    }
+}
+
+test "a copy and a move that go on by themselves tell of it as signals" {
+    provide { Gio } {
+        let (file, copy, moved) = made()?
+        let copied: Vec<(i64, i64)> = []
+        let ends: Vec<str> = []
+        let moves: u64 = 0
+        let is_late = false
+        file.get().copy_async(copy.get(), std.Flags.empty(), 0, .None, .Some(COPYING), COPIED)
+        glib.Loop.run_for(20000) { signal =>
+            match signal.token {
+                COPYING => {
+                    copied.push(progress_of(signal))
+                    if !ends.is_empty() { is_late = true }
+                }
+                COPIED => {
+                    if result_of(signal) is .Some(r) {
+                        let end: str = try { file.get().copy_finish(r.get())?; "copied" } catch { glib.GError { message, .. } => message }
+                        ends.push(end.clone())
+                        r.release()
+                    }
+                    copy.get().move_async(moved.get(), std.Flags.empty(), 0, .None, .Some(MOVING), MOVED)
+                }
+                MOVING => moves += 1
+                MOVED => {
+                    if result_of(signal) is .Some(r) {
+                        let end: str = try { copy.get().move_finish(r.get())?; "moved" } catch { glib.GError { message, .. } => message }
+                        ends.push(end.clone())
+                        r.release()
+                    }
+                    // Nobody has to be told how far it is.
+                    moved.get().move_async(copy.get(), std.Flags.empty(), 0, .None, .None, BACK)
+                }
+                BACK => {
+                    if result_of(signal) is .Some(r) {
+                        let end: str = try { moved.get().move_finish(r.get())?; "back" } catch { glib.GError { message, .. } => message }
+                        ends.push(end.clone())
+                        r.release()
+                    }
+                    glib.Loop.quit()
+                }
+                _ => {}
+            }
+        }
+        let is_there = copy.get().query_exists(.None)
+        gone(move file)
+        gone(move copy)
+        gone(move moved)
+        assert ends == ["copied", "moved", "back"]
+        assert is_whole(copied) && !is_late
+        assert is_there
+    }
+}
+
+test "how much room something takes" {
+    provide { Gio } {
+        let (file, copy, moved) = made()?
+        let there: (u64, u64, u64) = try { file.get().measure_disk_usage(std.Flags.of(FileMeasureFlags.ApparentSize), .None, { _, _, _, _ => () })? } catch { glib.GError { .. } => (0, 0, 0) }
+        gone(move file)
+        copy.release()
+        moved.release()
+        assert there == (SIZE, 0, 1)
+    }
+}
+
+test "a list store is sorted and searched by closures" {
+    provide { Gio } {
+        let store = ListStore.new(gobject.Object.gtype())
+        for w in ["pear", "fig", "banana"] {
+            let o = gobject.Object.new()
+            o.get().set_state(w.clone())
+            store.get().append(o.get())
+            o.release()
+        }
+        let asked: u64 = 0
+        store.get().sort({ a, b =>
+            asked += 1
+            by_length(a, b)
+        })
+        let kiwi = gobject.Object.new()
+        kiwi.get().set_state("kiwis")
+        let at = store.get().insert_sorted(kiwi.get(), { a, b => by_length(a, b) })
+        kiwi.release()
+        let wanted = gobject.Object.new()
+        wanted.get().set_state("BANANA")
+        let found = store.get().find_with_equal_func_full(wanted.get(), { o, it => word_of(o).len() == word_of(it).len() })
+        wanted.release()
+        let words: Vec<str> = []
+        for i in 0..store.get().as_g_list_model().n_items() {
+            if store.get().as_g_list_model().item(i) is .Some(o) { words.push(word_of(o.get())); o.release() }
+        }
+        store.release()
+        assert asked > 1
+        assert at == 2
+        assert words == ["fig", "pear", "kiwis", "banana"]
+        assert found == .Some(3)
+    }
+}
+
+fn word_of(o: gobject.Object) -> str needs { Gio } { o.state<str>() ?? "" }
+fn by_length(a: gobject.Object, b: gobject.Object) -> i32 needs { Gio } { word_of(a).len().to_i32() - word_of(b).len().to_i32() }

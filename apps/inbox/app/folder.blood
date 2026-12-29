@@ -1,0 +1,82 @@
+/// Where the files come from, and how long what was read of them is good.
+namespace ui_shelf
+
+@derive(Eq, Show)
+pub struct Entry { pub name: str, pub size: u64 }
+
+@derive(Eq)
+pub struct Unread { pub why: str }
+
+/// So many files are in a page.
+pub const PAGE: u64 = 50
+
+/// Asked on other threads; it may take long, and it may fail.
+pub shareable service Folder {
+    /// `PAGE` files in the order of their names, after the one called `after`.
+    fn list(after: Option<str>) -> answers.Page<Entry, str> fails { Unread }
+    fn read(name: str) -> str fails { Unread }
+    fn delete(name: str) fails { Unread }
+}
+
+/// The folder at `path` of the computer. Folders in it and hidden files are left out.
+pub layer Folder.At(path: str): Folder needs { std.sys.Fs } {
+    fn list(after: Option<str>) -> answers.Page<Entry, str> fails { Unread } {
+        try {
+            let names: Vec<str> = []
+            for e in std.sys.Fs.list(path)? { if e.kind is .File && !e.hidden && !e.name.starts_with(".") && (after is .None || order(after ?? "") < order(e.name)) { names.push(e.name.clone()) } }
+            names.sort_by_key({ n => order(n) })
+            let page: answers.Page<Entry, str> = answers.Page { items: [] }
+            for i in 0..std.num.min(names.len(), PAGE) { page.items.push(Entry { name: names[i].clone(), size: std.sys.Fs.stat("$path/${names[i]}")?.len }) }
+            if names.len() > PAGE { page.next = .Some(names[PAGE - 1].clone()) }
+            page
+        } catch { std.sys.IoError { .. } => fail Unread { why: "The folder cannot be read" } }
+    }
+    fn read(name: str) -> str fails { Unread } {
+        try { std.sys.Fs.read_text("$path/$name")? } catch {
+            std.sys.IoError { .. } => fail Unread { why: "The file is gone, or cannot be read" }
+            std.Malformed { .. } => fail Unread { why: "This is not a text" }
+        }
+    }
+    fn delete(name: str) fails { Unread } { try { std.sys.Fs.remove("$path/$name")? } catch { std.sys.IoError { .. } => fail Unread { why: "It cannot be deleted" } } }
+}
+/// Two names that differ in capitals only have an order too.
+fn order(name: str) -> str { "${std.text.lower(name)}/$name" }
+
+/// What was read lately, by how many pages of the list, and by name. Asked again within `good` nothing is read.
+pub struct Kept { lists: fx.loader.Loader<u64, answers.Pages<Entry, str>, Unread>, texts: fx.loader.Loader<str, str, Unread> }
+
+pub fn keep(good: std.time.Duration = std.time.seconds(5)) -> Kept fails { cache.Error } {
+    Kept { lists: fx.loader.new(cache.Config { max_entries: 4 }, .Some(good))?, texts: fx.loader.new(cache.Config { max_entries: 100 }, .Some(good))? }
+}
+pub fn Kept.share(k: Kept) -> Kept { Kept { lists: k.lists.share(), texts: k.texts.share() } }
+pub fn Kept.release(move k: Kept) { let Kept { lists, texts } = move k; lists.release(); texts.release() }
+
+/// What the loop does itself, before it hands over what the model wants: from now on all of it is old, however new it is.
+pub fn Kept.perform(k: Kept, act: Act) -> Option<Msg> { match act { .Again => { k.lists.outdate_all(); k.texts.outdate_all() } }; .None }
+
+/// What a thread does.
+pub fn work(w: Work, kept: Kept) -> Option<Msg> needs { Folder, std.sys.Clock, std.tasks.Tasks } {
+    try {
+        match w {
+            .List(ask) => .Some(.Files(told(kept.lists.try_get(ask.pages, |n: u64| -> Result<answers.Pages<Entry, str>, Unread> { answers.read_pages(n, named, after_that) })?, ask.at)))
+            .More(ask) => {
+                let page = after_that(.Some(ask.after.clone()))
+                .Some(.MoreFiles(ask.clone(), match page { .Ok(p) => .Ok(p.clone()), .Err(w) => .Err(w.why.clone()) }))
+            }
+            .Read(ask) => .Some(.Text(ask.key.clone(), told(kept.texts.try_get(ask.key, |n: str| -> Result<str, Unread> { try Folder.read(n) })?, ask.at)))
+            .Delete(id, name) => {
+                let r = try Folder.delete(name)
+                // What was read before is wrong now, however new it is.
+                kept.lists.outdate_all()
+                kept.texts.forget(name)
+                .Some(.Deleted(id, name.clone(), if r is .Err(w) { w.why.clone() } else { "" }))
+            }
+        }
+    } catch { std.tasks.Cancelled { .. } => .None }
+}
+fn after_that(after: Option<str>) -> Result<answers.Page<Entry, str>, Unread> needs { Folder } { try Folder.list(after) }
+fn named(e: Entry) -> str { e.name.clone() }
+
+fn told<V: std.Clone>(r: Result<V, Unread>, at: u64) -> answers.Told<V> {
+    match r { .Ok(v) => answers.Told { value: .Some(v.clone()), at: .Some(at) }, .Err(w) => answers.Told { wrong: w.why.clone(), at: .Some(at) } }
+}

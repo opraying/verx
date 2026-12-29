@@ -1,0 +1,294 @@
+namespace avfoundation
+
+bundle Live = { objc.Runtime, objc.DarwinAutoreleasePool, AVFoundation }
+
+/// A watch has nothing that writes films.
+bundle LiveNotWatchOs = { objc.Runtime, objc.DarwinAutoreleasePool, AVFoundation, objc.MacOs }
+
+fn there<T: objc.Object>(move o: Option<objc.Owned<T>>) -> objc.Owned<T> needs { objc.Objects } {
+    match o {
+        .Some(x) => x
+        .None => {
+            assert false
+            there(.None)
+        }
+    }
+}
+
+/// A place in the temporary directory with nothing there yet.
+fn fresh(name: str) -> objc.Owned<foundation.NsUrl> needs { AVFoundation } {
+    let files = foundation.NsFileManager.default_manager()
+    defer files.release()
+    let directory = files.get().temporary_directory()
+    defer directory.release()
+    let last = foundation.NsString.from_str(name)
+    defer last.release()
+    let url = there(directory.get().url_by_appending_path_component(last.get()))
+    clear(url.get())
+    url
+}
+
+fn clear(url: foundation.NsUrl) needs { AVFoundation } {
+    let files = foundation.NsFileManager.default_manager()
+    defer files.release()
+    try { files.get().remove_item_at_url(url)? } catch { objc.CocoaError { .. } => {} }
+}
+
+/// Lets the run loop go on for so many seconds.
+fn turn(seconds: f64) needs { AVFoundation } {
+    let end = foundation.NsDate.date_with_time_interval_since_now(seconds)
+    defer end.release()
+    let loop_here = foundation.NsRunLoop.current_run_loop()
+    defer loop_here.release()
+    loop_here.get().run_until_date(end.get())
+}
+
+/// Until the item is ready or has failed.
+fn wait_for_status(item: AvPlayerItem) needs { AVFoundation } fails { objc.NoAnswer } {
+    let changed = objc.Reply.new()
+    defer changed.end()
+    let to = changed.to()
+    let watch = item.as_ns_object().observe("status", std.Flags.of(foundation.NsKeyValueObservingOptions.New), foundation.Blocks.of_object(|_| { to.finish() }))
+    defer watch.end()
+    changed.wait(std.time.seconds(30))?
+}
+
+fn first_of(tracks: foundation.NsArray) -> objc.Owned<AvAssetTrack> needs { AVFoundation } {
+    let first = tracks.object_at_index(0)
+    defer first.release()
+    there(AvAssetTrack.downcast(first.get()))
+}
+
+const SIDE: i64 = 64
+
+/// One picture, all of one colour: blue, green, red.
+fn painted(colour: [u8]) -> objc.Owned<corevideo.CvPixelBuffer> needs { AVFoundation } fails { objc.CocoaError } {
+    let b = corevideo.CvPixelBuffer.create(SIDE.to_u64(), SIDE.to_u64(), corevideo.K_CV_PIXEL_FORMAT_TYPE_32BGRA.to_u32(), .None)?
+    let line: Vec<u8> = []
+    for _ in 0..SIDE {
+        for c in colour { line.push(c) }
+        line.push(255u8)
+    }
+    let whole = true
+    for y in 0..SIDE.to_u64() { whole = b.get().write(0, y * b.get().bytes_per_row(), line) && whole }
+    if !whole {
+        b.release()
+        fail objc.CocoaError { domain: "test", code: 0, message: "the picture is too small" }
+    }
+    b
+}
+
+/// Fails with what the writer has to say, unless it went well.
+fn or_error(writer: AvAssetWriter, went_well: bool) needs { AVFoundation } fails { objc.CocoaError } {
+    if went_well { return }
+    let .Some(e) = writer.error() else { fail objc.CocoaError { domain: "test", code: 0, message: "refused without an error" } }
+    let read = objc.CocoaError.read(e.handle())
+    e.release()
+    fail read
+}
+
+/// Writes a film of one second without sound, thirty pictures: half a second of red, then half a second of blue.
+fn film(url: foundation.NsUrl) needs { AVFoundation, objc.NotWatchOs } fails { objc.CocoaError, objc.NoAnswer } {
+    let kind = there(av_file_type_quick_time_movie())
+    defer kind.release()
+    let writer = AvAssetWriter.with_url(url, kind.get())?
+    defer writer.release()
+
+    let settings = foundation.NsMutableDictionary.new()
+    defer settings.release()
+    let codec = there(av_video_codec_type_h264())
+    defer codec.release()
+    let side = foundation.NsNumber.with_integer(SIDE)
+    defer side.release()
+    let codec_key = there(av_video_codec_key())
+    defer codec_key.release()
+    let width_key = there(av_video_width_key())
+    defer width_key.release()
+    let height_key = there(av_video_height_key())
+    defer height_key.release()
+    settings.get().set_object_for_key(codec.get(), codec_key.get())
+    settings.get().set_object_for_key(side.get(), width_key.get())
+    settings.get().set_object_for_key(side.get(), height_key.get())
+
+    let video = there(av_media_type_video())
+    defer video.release()
+    let input = AvAssetWriterInput.with_media_type(video.get(), .Some(settings.get().as_ns_dictionary()))
+    defer input.release()
+    let pictures = AvAssetWriterInputPixelBufferAdaptor.with_asset_writer_input(input.get(), .None)
+    defer pictures.release()
+    or_error(writer.get(), writer.get().can_add_input(input.get()))?
+    writer.get().add_input(input.get())
+    or_error(writer.get(), writer.get().start_writing())?
+    writer.get().start_session_at_source_time(coremedia.CmTime.zero())
+
+    let red = painted([0u8, 0u8, 255u8])?
+    defer red.release()
+    let blue = painted([255u8, 0u8, 0u8])?
+    defer blue.release()
+    for i in 0i64..30i64 {
+        let waited = 0i64
+        while !input.get().is_ready_for_more_media_data() && waited < 2000 {
+            turn(0.005)
+            waited += 1
+        }
+        let b = if i < 15 { red.get() } else { blue.get() }
+        or_error(writer.get(), pictures.get().append_pixel_buffer(b, coremedia.CmTime.new(i, 30)))?
+    }
+    input.get().mark_as_finished()
+    writer.get().end_session_at_source_time(coremedia.CmTime.new(1, 1))
+    writer.get().finish_writing_with_completion_handler_wait(std.time.seconds(60))?
+    or_error(writer.get(), writer.get().status() is .Completed)?
+}
+
+test "a film is written, and what is in it is found again" {
+    provide { LiveNotWatchOs } {
+        objc.with_autorelease_pool() {
+            let url = fresh("blood-film-written.mov")
+            defer url.release()
+            film(url.get())?
+            defer clear(url.get())
+            let film = AvUrlAsset.with_url(url.get(), .None)
+            defer film.release()
+            let asset = film.get().as_av_asset()
+            let video = there(av_media_type_video())
+            defer video.release()
+            let tracks = there(asset.load_tracks_with_media_type_wait(video.get(), std.time.seconds(30))?)
+            defer tracks.release()
+            assert tracks.get().count() == 1
+            assert asset.duration().seconds() == .Some(1.0)
+            let first = first_of(tracks.get())
+            defer first.release()
+            let size = first.get().natural_size()
+            assert size.width == 64.0 && size.height == 64.0
+            assert first.get().nominal_frame_rate() == 30.0
+        }
+    }
+}
+
+test "every picture of a film is read, in order" {
+    provide { LiveNotWatchOs } {
+        objc.with_autorelease_pool() {
+            let url = fresh("blood-film-read.mov")
+            defer url.release()
+            film(url.get())?
+            defer clear(url.get())
+            let film = AvUrlAsset.with_url(url.get(), .None)
+            defer film.release()
+            let asset = film.get().as_av_asset()
+            let video = there(av_media_type_video())
+            defer video.release()
+            let tracks = there(asset.load_tracks_with_media_type_wait(video.get(), std.time.seconds(30))?)
+            defer tracks.release()
+            let track = first_of(tracks.get())
+            defer track.release()
+
+            let format = foundation.NsMutableDictionary.new()
+            defer format.release()
+            let bgra = foundation.NsNumber.with_integer(corevideo.K_CV_PIXEL_FORMAT_TYPE_32BGRA)
+            defer bgra.release()
+            let key = there(corevideo.cv_pixel_buffer_pixel_format_type_key())
+            defer key.release()
+            format.get().set_object_for_key(bgra.get(), key.get())
+            let reader = AvAssetReader.with_asset(asset)?
+            defer reader.release()
+            let output = AvAssetReaderTrackOutput.with_track(track.get(), .Some(format.get().as_ns_dictionary()))
+            defer output.release()
+            reader.get().add_output(output.get().as_av_asset_reader_output())
+            assert reader.get().start_reading()
+            let seen = 0i64
+            while true {
+                let .Some(sample) = output.get().as_av_asset_reader_output().copy_next_sample_buffer() else { break }
+                defer sample.release()
+                assert coremedia.cm_time_compare(sample.get().presentation_time_stamp(), coremedia.CmTime.new(seen, 30)) == 0
+                let picture = there(sample.get().image_buffer())
+                defer picture.release()
+                let pixel = [0u8 for _ in 0..4]
+                assert picture.get().read(0, picture.get().bytes_per_row() * 32 + 32 * 4, mut pixel)
+                let (strong, weak) = if seen < 15 { (pixel[2], pixel[0]) } else { (pixel[0], pixel[2]) }
+                assert strong > 200u8 && weak < 60u8
+                seen += 1
+            }
+            assert seen == 30
+            assert reader.get().status() is .Completed
+        }
+    }
+}
+
+test "a player gets ready, knows how long the film is, and goes to a time in it" {
+    provide { LiveNotWatchOs } {
+        objc.with_autorelease_pool() {
+            let url = fresh("blood-film-played.mov")
+            defer url.release()
+            film(url.get())?
+            defer clear(url.get())
+            let item = AvPlayerItem.with_url(url.get())
+            defer item.release()
+            // Not known yet.
+            assert item.get().duration().seconds() == .None
+            let player = AvPlayer.with_player_item(.Some(item.get()))
+            defer player.release()
+            wait_for_status(item.get())?
+            assert item.get().status() is .ReadyToPlay
+            assert item.get().duration().seconds() == .Some(1.0)
+            let exactly = coremedia.CmTime.zero()
+            let half = coremedia.CmTime.new(1, 2)
+            assert player.get().seek_to_time_tolerance_before_tolerance_after_completion_handler_wait(half, exactly, exactly, std.time.seconds(30))?
+            assert player.get().current_time().seconds() == .Some(0.5)
+            assert player.get().rate() == 0.0f32
+            player.get().replace_current_item_with_player_item(.None)
+        }
+    }
+}
+
+test "a still is taken out of a film" {
+    provide { LiveOnMac } {
+        objc.with_autorelease_pool() {
+            let url = fresh("blood-film-still.mov")
+            defer url.release()
+            film(url.get())?
+            defer clear(url.get())
+            let film = AvUrlAsset.with_url(url.get(), .None)
+            defer film.release()
+            let stills = AvAssetImageGenerator.with_asset(film.get().as_av_asset())
+            defer stills.release()
+            stills.get().set_requested_time_tolerance_before(coremedia.CmTime.zero())
+            stills.get().set_requested_time_tolerance_after(coremedia.CmTime.zero())
+            let at = coremedia.CmTime.invalid()
+            let still = stills.get().copy_cg_image_at_time_actual_time(coremedia.CmTime.new(20, 30), mut at)?
+            defer still.release()
+            assert still.get().width() == 64 && still.get().height() == 64
+            assert coremedia.cm_time_compare(at, coremedia.CmTime.new(20, 30)) == 0
+        }
+    }
+}
+
+bundle LiveOnMac = { objc.Runtime, objc.DarwinAutoreleasePool, AVFoundation, objc.MacOs }
+
+test "a file that is no film says so" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let url = fresh("blood-film-missing.mov")
+            defer url.release()
+            let film = AvUrlAsset.with_url(url.get(), .None)
+            defer film.release()
+            let video = there(av_media_type_video())
+            defer video.release()
+            let domain = try {
+                let _ = objc.release_some(film.get().as_av_asset().load_tracks_with_media_type_wait(video.get(), std.time.seconds(30))?)
+                ""
+            } catch {
+                objc.CocoaError { domain, .. } => domain
+                objc.NoAnswer { .. } => "no answer"
+            }
+            assert domain == "NSURLErrorDomain" || domain == "AVFoundationErrorDomain"
+        }
+    }
+}
+
+test "a time fits in a value" {
+    provide { Live } {
+        let v = ns_value_value_with_cm_time(coremedia.CmTime.new(7, 600))
+        defer v.release()
+        assert ns_value_cm_time_value(v.get()) == coremedia.CmTime.new(7, 600)
+    }
+}

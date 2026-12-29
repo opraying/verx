@@ -1,0 +1,94 @@
+/// Server-sent events (`text/event-stream`). The words are read by Blood's own `http.SseParser`, the network is that of `http.Client`.
+namespace lasting
+
+pub enum News {
+    /// The server has answered, also after a break.
+    Open
+    Event(http.SseEvent)
+    /// It broke off, and is tried again after so long.
+    Lost { why: str, again_ms: u64 }
+}
+
+/// Why there is nothing more to hear.
+@derive(Eq, Show)
+pub enum Over {
+    /// `tell` answered false, or the job was told to stop.
+    Stopped
+    /// The server says that there will be nothing more (204).
+    Finished
+    /// The server does not want to, or answers with something else.
+    Refused { status: u16, why: str }
+    /// It makes no sense to try again, or has been tried often enough.
+    Failed { why: str }
+}
+
+/// Hears what the server sends until `tell` answers false. When it breaks off it is asked again, with the id of the last event, so that
+/// the server can go on from there; `from` is that id from an earlier run of the app.
+///
+/// Only questions that may be asked twice are: after a `POST` that was answered the end is the end. Without a word for `idle_ms` of the
+/// request the connection counts as lost, so a server that is often silent has to send a comment now and then.
+pub fn follow(move req: http.ClientRequest, patience: Patience = Patience {}, from: str = "", tell: |News| -> bool) -> Over
+    needs { http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if req.timeout == http.ClientTimeout.default() { req.timeout = http.ClientTimeout.streaming() }
+    if !req.headers.contains("Accept") { req.headers.set("Accept", "text/event-stream") ?? () }
+    req.headers.set("Cache-Control", "no-store") ?? ()
+    let last = from.clone()
+    let asked: u64 = 0
+    let failures: u64 = 0
+    loop {
+        if last.is_empty() { req.headers.remove("Last-Event-ID") } else { req.headers.set("Last-Event-ID", last) ?? () }
+        let (end, heard) = once(req, mut last, mut asked, tell)
+        if heard { failures = 0 }
+        failures += 1
+        let (why, least) = match move end { .Over(o) => return o, .Broke { why, least_ms } => (why, least_ms) }
+        let .Some(ms) = patience.wait(failures, std.num.max<u64>(least, asked), chance()) else { return .Failed { why } }
+        if !tell(.Lost { why, again_ms: ms }) || !rest(ms) { return .Stopped }
+    }
+}
+
+enum End { Over(Over), Broke { why: str, least_ms: u64 } }
+
+/// One connection, and whether it brought anything.
+fn once(req: http.ClientRequest, mut last: str, mut asked: u64, tell: |News| -> bool) -> (End, bool) needs { http.Client, std.tasks.Tasks } {
+    let (status, headers, body) = match try http.Client.open(req) {
+        .Ok(o) => http.OpenedResponse.into_parts(move o)
+        .Err(e) => return (failed(e), false)
+    }
+    defer http.Client.close_body_quiet(move body)
+    if status == 204 { return (.Over(.Finished), false) }
+    if http.is_retryable_status(status) { return (.Broke { why: "The server answers $status", least_ms: later(headers) }, false) }
+    let kind = std.text.lower(headers.get("Content-Type") ?? "")
+    if status != 200 { return (.Over(.Refused { status, why: "The server answers $status" }), false) }
+    if !kind.starts_with("text/event-stream") { return (.Over(.Refused { status, why: "These are no events but ${if kind.is_empty() { "something without a name" } else { kind }}" }), false) }
+    if !tell(.Open) { return (.Over(.Stopped), false) }
+    let words = http.SseParser.new()
+    words.last_id = last.clone()
+    let heard = false
+    loop {
+        if is_told_to_stop() { return (.Over(.Stopped), heard) }
+        let c = match try http.Client.read_body(mut body, 65536) { .Ok(c) => c, .Err(e) => return (failed(e), heard) }
+        let at: u64 = 0
+        loop {
+            // What cannot be read is left out: the parser goes on with the next line.
+            let found = words.step(c.data.view_of(), mut at) catch { _ => continue }
+            if words.retry_ms is .Some(ms) { asked = ms }
+            let .Some(e) = found else { break }
+            heard = true
+            last = words.last_id.clone()
+            if !tell(.Event(e)) { return (.Over(.Stopped), true) }
+        }
+        if c.done {
+            let why = "The server has ended it"
+            return (if req.method.is_idempotent() { .Broke { why, least_ms: 0 } } else { .Over(.Finished) }, heard)
+        }
+    }
+}
+
+fn failed(e: http.ClientError) -> End {
+    if e is .Request { kind: .Cancelled, .. } { return .Over(.Stopped) }
+    let why = e.describe()
+    if e.is_retryable() { .Broke { why, least_ms: 0 } } else { .Over(.Failed { why }) }
+}
+
+/// `Retry-After` in seconds. A date is not read.
+fn later(headers: http.ClientHeaders) -> u64 { std.u64.saturating_mul(std.num.parse_u64((headers.get("Retry-After") ?? "").trim()) ?? 0, 1000) }

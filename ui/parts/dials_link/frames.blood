@@ -1,0 +1,117 @@
+/// What goes over a WebSocket (RFC 6455): the greeting, and the frames. No sockets here.
+///
+/// Blood's own `http` has the same, but brings TLS and a scheduler with it.
+namespace dials_link
+
+/// All there is: bytes. Text is turned away.
+const PACKED: u8 = 2
+const CLOSE: u8 = 8
+const PING: u8 = 9
+const PONG: u8 = 10
+
+/// Nothing here is larger than the values of all panels.
+const MOST: u64 = 4194304
+const LONGEST_GREETING: u64 = 16384
+
+struct Frame { last: bool, kind: u8, body: Vec<u8> }
+
+/// What the bytes that came so far are.
+enum Taken<T> {
+    More
+    /// With how many bytes it took.
+    Whole(T, u64)
+    Broken(str)
+}
+
+/// One whole message. `mask` is for the side that called: servers answer without.
+fn framed(kind: u8, body: [u8], mask: Option<[u8; 4]> = .None) -> Vec<u8> {
+    let out: Vec<u8> = [128u8 | kind]
+    let masked = if mask is .Some(_) { 128u8 } else { 0u8 }
+    let n = body.len()
+    if n < 126 { out.push(masked | n.to_u8()) } else if n < 65536 { out.push(masked | 126u8); out.push((n / 256).to_u8()); out.push((n % 256).to_u8()) } else {
+        out.push(masked | 127u8)
+        for i in 0..8u64 { out.push((n >> (56 - i * 8) & 255).to_u8()) }
+    }
+    if mask is .Some(m) {
+        for b in m { out.push(b) }
+        for i in 0..n { out.push(body[i] ^ m[i % 4]) }
+    } else { for b in body { out.push(b) } }
+    out
+}
+
+/// The first frame in `all`. What comes from the side that called has to be masked, as the standard asks.
+fn frame_of(all: [u8], masked: bool) -> Taken<Frame> {
+    if all.len() < 2 { return .More }
+    let (first, second) = (all[0], all[1])
+    if first & 112u8 != 0u8 { return .Broken("extensions were not agreed on") }
+    if (second & 128u8 != 0u8) != masked { return .Broken("the mask is wrong") }
+    let (kind, last) = (first & 15u8, first & 128u8 != 0u8)
+    let (n, at) = ((second & 127u8).to_u64(), 2u64)
+    if kind >= 8u8 && (n > 125 || !last) { return .Broken("a frame that says something of the connection is too long") }
+    if n >= 126 {
+        let more = if n == 126 { 2u64 } else { 8u64 }
+        if all.len() < at + more { return .More }
+        n = 0
+        for i in 0..more {
+            if n > MOST { return .Broken("too long") }
+            n = n * 256 + all[at + i].to_u64()
+        }
+        at += more
+    }
+    if n > MOST { return .Broken("too long") }
+    let key: [u8; 4] = [0u8, 0u8, 0u8, 0u8]
+    if masked {
+        if all.len() < at + 4 { return .More }
+        key = [all[at], all[at + 1], all[at + 2], all[at + 3]]
+        at += 4
+    }
+    if all.len() < at + n { return .More }
+    .Whole(Frame { last, kind, body: [all[at + i] ^ key[i % 4] for i in 0..n] }, at + n)
+}
+
+/// What the server says to the key of the one that called.
+fn accepted(key: str) -> str {
+    let all: Vec<u8> = []
+    for b in std.bytes.of_str(key) { all.push(b) }
+    for b in std.bytes.of_str("258EAFA5-E914-47DA-95CA-C5AB0DC85B11") { all.push(b) }
+    std.enc.base64_str(std.crypto.sha1(all), .Standard)
+}
+
+/// Whether a page from there may turn the dials. Any page in a browser can call a port of this computer, so those from
+/// elsewhere are turned away; a program says no origin at all.
+fn is_welcome(origin: str, others: [str]) -> bool {
+    if origin.is_empty() { return true }
+    for o in others { if o == origin { return true } }
+    for home in ["http://localhost", "https://localhost", "http://127.0.0.1", "https://127.0.0.1", "http://[::1]", "https://[::1]"] {
+        if origin == home || (std.text.starts_with(origin, home) && origin.byte(home.len()) == 58u8) { return true }
+    }
+    false
+}
+
+/// The answer to a greeting that is whole, and whether the connection goes on.
+fn greeted(all: [u8], origins: [str]) -> Taken<(str, bool)> {
+    let end: Option<u64> = .None
+    let i = 3u64
+    while i < all.len() { if all[i] == 10u8 && all[i - 1] == 13u8 && all[i - 2] == 10u8 && all[i - 3] == 13u8 { end = .Some(i + 1); break }; i += 1 }
+    let .Some(size) = end else { return if all.len() > LONGEST_GREETING { .Broken("the greeting is too long") } else { .More } }
+    let words = std.text.from_utf8_slice(all[0..size]) catch { _ => return .Broken("the greeting is not text") }
+    let lines = std.text.split(words, "\r\n")
+    let (key, origin, upgrade, version) = ("", "", "", "")
+    for n in 1..lines.len() {
+        let line = lines[n]
+        let colon = std.text.find(line, ":") catch { _ => continue }
+        let value = "${line[colon + 1..line.len()].trim()}"
+        match std.text.lower("${line[0..colon]}") {
+            "sec-websocket-key" => key = value
+            "sec-websocket-version" => version = value
+            "origin" => origin = value
+            "upgrade" => upgrade = std.text.lower(value)
+            _ => ()
+        }
+    }
+    if !std.text.starts_with(lines[0], "GET ") || upgrade != "websocket" || key.is_empty() || version != "13" { return .Whole((said("400 Bad Request", "This is a WebSocket for the dials of an app."), false), size) }
+    if !is_welcome(origin, origins) { return .Whole((said("403 Forbidden", "Not from this page."), false), size) }
+    .Whole(("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accepted(key)}\r\n\r\n", true), size)
+}
+
+fn said(status: str, why: str) -> str { "HTTP/1.1 $status\r\nContent-Type: text/plain\r\nContent-Length: ${why.len()}\r\nConnection: close\r\n\r\n$why" }

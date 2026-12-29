@@ -1,0 +1,297 @@
+/// Subgrids (CSS Grid level 2, §9): grids whose tracks are those of the grid around them.
+///
+/// Before the parent sizes its tracks, the items of a subgrid come to it as guests and ask for space
+/// themselves. When the tracks have sizes, the parent lends them to the subgrid.
+/// MBT and Taffy have none of this.
+namespace taffy
+
+/// The tracks a subgrid covers, as its parent sees them.
+@derive(Eq)
+struct LentTracks {
+    count: i32,
+    /// Track, gutter, track and so on; empty until the parent knows them.
+    sizes: Vec<f64>,
+    /// The gap of the parent. Gutters can be wider, from `justify-content`.
+    gap: f64,
+    is_rtl: bool,
+}
+
+/// The size of the area of the subgrid.
+fn LentTracks.room(l: LentTracks) -> Option<f64> {
+    if l.sizes.is_empty() { return .None }
+    let sum: f64 = 0.0
+    for v in l.sizes { sum += v }
+    .Some(sum)
+}
+
+priv fn lent_count(l: Option<LentTracks>) -> Option<i32> {
+    match l { .Some(v) => .Some(v.count), .None => .None }
+}
+
+/// Whether `node`, a child of a grid, is a subgrid in this axis.
+priv fn is_subgrid(t: LayoutTree, node: NodeId, axis: u64) -> bool {
+    let s = t.nodes[node.index.to_u64()].style
+    s.display == .Grid && !s.position.is_out_of_flow() && (if axis == COLS { s.subgrid_columns } else { s.subgrid_rows })
+}
+
+/// What the parent lent `node`. Without a grid around it a subgrid is a grid without a template.
+priv fn lent_to(t: LayoutTree, node: NodeId, axis: u64) -> Option<LentTracks> {
+    let i = node.index.to_u64()
+    let .Some(parent) = t.box_parent(node) else { return .None }
+    if t.nodes[parent.index.to_u64()].style.display != .Grid || !is_subgrid(t, node, axis) { return .None }
+    t.nodes[i].lent[axis].clone()
+}
+
+priv fn lend(mut t: LayoutTree, node: NodeId, axis: u64, move tracks: Option<LentTracks>) {
+    let i = node.index.to_u64()
+    if t.nodes[i].lent[axis] == tracks { return }
+    t.nodes[i].lent[axis] = tracks
+    t.nodes[i].cache.clear()
+}
+
+/// Lend the subgrids among `items` the tracks they cover, which have their sizes and offsets.
+priv fn lend_sizes(mut t: LayoutTree, items: Vec<GridItem>, axis: u64, tracks: Vec<SizedTrack>, gap: f64, is_rtl: bool) {
+    for it in items {
+        if it.guest_in is .Some(_) || !it.borrows[axis] { continue }
+        let span = it.spans[axis]
+        let sizes: Vec<f64> = []
+        for i in span.first..span.last {
+            sizes.push(if !tracks[i].is_gutter {
+                tracks[i].size
+            } else if is_rtl {
+                tracks[i - 1].offset - tracks[i + 1].end()
+            } else {
+                tracks[i + 1].offset - tracks[i - 1].end()
+            })
+        }
+        lend(mut t, it.node, axis, .Some(LentTracks { count: ((span.last - span.first + 1) / 2).to_i32(), sizes, gap, is_rtl }))
+    }
+}
+
+/// The gap of a grid. In a subgrid `Auto` is that of the parent.
+priv fn gap_of(s: LayoutStyle, axis: u64, lent: [Option<LentTracks>; 2], basis: Option<f64>) -> f64 {
+    let own = if axis == COLS { s.column_gap } else { s.row_gap }
+    if own == .Auto && lent[axis] is .Some(l) { l.gap } else { own.resolve_or_zero(basis) }
+}
+
+/// A subgrid always fills its area: sizes, limits, auto margins and alignment do not count.
+fn LayoutStyle.fill_area(mut s: LayoutStyle, axis: u64) {
+    s.aspect_ratio = .None
+    if axis == COLS {
+        s.width = .Auto
+        s.min_width = .Auto
+        s.max_width = .Auto
+        if s.margin.left == .Auto { s.margin.left = .Length(0.0) }
+        if s.margin.right == .Auto { s.margin.right = .Length(0.0) }
+        s.justify_self = .Some(.Stretch)
+        s.justify_content = .Start
+    } else {
+        s.height = .Auto
+        s.min_height = .Auto
+        s.max_height = .Auto
+        if s.margin.top == .Auto { s.margin.top = .Length(0.0) }
+        if s.margin.bottom == .Auto { s.margin.bottom = .Length(0.0) }
+        s.align_self = .Some(.Stretch)
+        s.align_content = .Start
+    }
+}
+
+// ── Lines ────────────────────────────────────────────────────────────────────
+
+/// `lines` moved into a grid of `count` tracks. What is beyond the last line goes into the last track.
+priv fn lines_in(lines: IntRange, count: i32) -> IntRange {
+    let first = std.num.max(std.num.min(lines.first, count - 1), 0)
+    IntRange { first, last: std.num.max(std.num.min(lines.last, count), first + 1) }
+}
+
+/// `p`, which is `zero_based`, without implicit lines. In the axis in which rows (or columns) are added,
+/// a span may be too long until everything has its place.
+priv fn keep_in(p: GridPlacement, count: i32, grows: bool) -> GridPlacement {
+    if fixed_lines(p) is .Some(r) {
+        let kept = lines_in(r, count)
+        return GridPlacement { start: .Line(kept.first), end: .Line(kept.last) }
+    }
+    GridPlacement { start: .Span(if grows { span_of(p) } else { std.num.min(span_of(p), count) }), end: .Auto }
+}
+
+// ── Tracks ───────────────────────────────────────────────────────────────────
+
+/// What a subgrid has between its area and its content at the start and the end of an axis.
+priv fn subgrid_edges(s: LayoutStyle, axis: u64, parent_w: Option<f64>) -> (f64, f64) {
+    let (pad, brd, margin, _, _) = resolve_insets(s, parent_w)
+    if axis == ROWS { return (margin.top + brd.top + pad.top, margin.bottom + brd.bottom + pad.bottom) }
+    let left = margin.left + brd.left + pad.left
+    let right = margin.right + brd.right + pad.right
+    if s.dir == .Rtl { (right, left) } else { (left, right) }
+}
+
+/// The tracks of a subgrid: those lent to it, less its edges. What its own gap is wider than a gutter of the parent,
+/// which `space-between` may have widened, comes from the tracks on both sides, or goes to them if it is narrower.
+/// A track may end before it begins: the ones around it still have to be where the lines of the parent are.
+priv fn borrowed_tracks(l: LentTracks, s: LayoutStyle, axis: u64, parent_w: Option<f64>) -> Vec<SizedTrack> {
+    let own = if axis == COLS { s.column_gap } else { s.row_gap }
+    let (start, end) = subgrid_edges(s, axis, parent_w)
+    let n = l.count.to_u64()
+    let out: Vec<SizedTrack> = Vec.with_capacity(2 * n + 1)
+    let nothing: Dimension = .Length(0.0)
+    out.push(new_track(nothing, nothing, true))
+    let mirrored = axis == COLS && l.is_rtl != (s.dir == .Rtl)
+    let last = 2 * n - 2
+    let basis: Option<f64> = match l.room() { .Some(v) => .Some(inside(v, start + end)), .None => .None }
+    for i in 0..last + 1 {
+        let is_gutter = i % 2 == 1
+        if l.sizes.is_empty() {
+            let d: Dimension = if is_gutter { .Length(if own == .Auto { l.gap } else { own.resolve_or_zero(.None) }) } else { .Auto }
+            out.push(new_track(d, d, is_gutter))
+            continue
+        }
+        let at = if mirrored { last - i } else { i }
+        let size = l.sizes[at]
+        if is_gutter {
+            if own != .Auto { size = own.resolve_or_zero(basis) }
+        } else {
+            let gap = own.resolve_or_zero(basis)
+            size -= if i == 0 { start } else if own == .Auto { 0.0 } else { (gap - l.sizes[if mirrored { at + 1 } else { at - 1 }]) / 2.0 }
+            size -= if i == last { end } else if own == .Auto { 0.0 } else { (gap - l.sizes[if mirrored { at - 1 } else { at + 1 }]) / 2.0 }
+        }
+        let track = new_track(nothing, nothing, is_gutter)
+        track.least = .Length(size)
+        track.most = .Length(size)
+        out.push(track)
+    }
+    out.push(new_track(nothing, nothing, true))
+    out
+}
+
+// ── Guests ───────────────────────────────────────────────────────────────────
+
+/// Let the items of every subgrid in `p.axis` ask for space among `items`. Those of an earlier pass go.
+priv fn invite_guests(
+    mut t: LayoutTree, mut items: Vec<GridItem>, p: GridPass, tracks: Vec<SizedTrack>, others: Vec<SizedTrack>, gap: f64, is_rtl: bool,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) {
+    let kept: Vec<GridItem> = []
+    let hosts: Vec<GridItem> = []
+    for it in items {
+        if it.guest_in == .Some(p.axis) { continue }
+        if it.guest_in is .None && it.borrows[p.axis] { hosts.push(it.clone()) }
+        kept.push(it.clone())
+    }
+    for host in hosts { add_guests(mut t, mut kept, host, p, tracks, others, gap, is_rtl, measurer) }
+    items = kept
+}
+
+/// Add what the subgrid `host` needs in `p.axis`, item by item, with spans counted in `tracks`.
+priv fn add_guests(
+    mut t: LayoutTree, mut out: Vec<GridItem>, host: GridItem, p: GridPass, tracks: Vec<SizedTrack>, others: Vec<SizedTrack>, gap: f64, is_rtl: bool,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) {
+    let s = host.style
+    let axis = p.axis
+    let lent = [lent_to(t, host.node, COLS), lent_to(t, host.node, ROWS)]
+    let (area_w, area_h) = host.area(p, others)
+    let (_, _, margin, inset_w, inset_h) = resolve_insets(s, area_w)
+    let outer_w: Option<f64> = if axis == ROWS { .Some(subgrid_width(mut t, host, area_w ?? 0.0, measurer)) } else { .None }
+    let inner_w = opt_inside(outer_w, inset_w)
+    let bx = GridBox { outer_w, outer_h: .None, b: raw_bounds(s, area_w, area_h, inset_w, inset_h), inset_w, inset_h, parent_w: area_w }
+    let g = set_up_grid(mut t, host.node, s, lent, bx, false, measurer)
+    let GridSetup { absolute: _, areas, col_counts, row_counts, col_names: _, row_names: _, columns, rows, items } = move g
+    let own_gap = gap_of(s, axis, lent, .None)
+    let is_own_rtl = s.dir == .Rtl
+
+    // The parent's tracks as the subgrid counts them.
+    let span = host.spans[axis]
+    let mirrored = axis == COLS && is_own_rtl != is_rtl
+    let covered: Vec<SizedTrack> = [new_track(.Length(0.0), .Length(0.0), true)]
+    for i in span.first..span.last { covered.push(tracks[if mirrored { span.last - 1 - (i - span.first) } else { i }].clone()) }
+    covered.push(new_track(.Length(0.0), .Length(0.0), true))
+    for i in 0..areas.len() {
+        items[i].spans[axis] = if axis == COLS { ItemSpan.over(areas[i].cols, col_counts, covered) } else { ItemSpan.over(areas[i].rows, row_counts, covered) }
+    }
+
+    let pass = GridPass { axis, room: p.room, inner_w, inner_h: .None, settled: axis == ROWS }
+    if axis == ROWS {
+        shim_baselines(mut t, mut items, areas, covered, inner_w, .None, measurer)
+        let across = GridPass { axis: COLS, room: .Definite(inner_w ?? 0.0), inner_w, inner_h: .None, settled: false }
+        let col_gap = gap_of(s, COLS, lent, inner_w)
+        invite_guests(mut t, mut items, across, columns, rows, col_gap, is_own_rtl, measurer)
+        size_tracks(mut t, mut items, across, mut columns, rows, (.None, .None), s.justify_content, measurer)
+        align_tracks(mut columns, 0.0, inner_w ?? 0.0, s.justify_content, is_own_rtl)
+        lend_sizes(mut t, items, COLS, columns, col_gap, is_own_rtl)
+        pass.inner_h = p.inner_h
+        invite_guests(mut t, mut items, pass, covered, columns, own_gap, false, measurer)
+    } else {
+        pass.inner_w = p.inner_w
+        invite_guests(mut t, mut items, pass, covered, rows, own_gap, is_own_rtl, measurer)
+    }
+
+    let last = covered.len() - 1
+    let (start, end) = subgrid_edges(s, axis, area_w)
+    let wider = (own_gap - gap) / 2.0
+    for it in items {
+        if !it.counts_in(axis) { continue }
+        let guest = it.clone()
+        let across = if axis == COLS { rows.clone() } else { columns.clone() }
+        let more = (if guest.spans[axis].first == 1 { start } else { wider }) + (if guest.spans[axis].last == last { end } else { wider })
+        let least = grid_item_minimum(mut t, mut guest, pass, covered, across, measurer)
+        let min = grid_item_min_content(mut t, mut guest, pass, across, measurer)
+        let max = grid_item_max_content(mut t, mut guest, pass, across, measurer)
+        guest.guest_in = .Some(axis)
+        guest.seat(span, mirrored, last)
+        guest.ask(least + more, min + more, max + more)
+        out.push(guest)
+    }
+    // The edges need room even where there is no item, or only one that reaches further.
+    let one = last == 2
+    for (at, px) in [(1u64, if one { start + end } else { start }), (last - 1, if one { 0.0 } else { end })] {
+        if px <= 0.0 { continue }
+        let edge = host.clone()
+        edge.style = LayoutStyle.default()
+        edge.guest_in = .Some(axis)
+        edge.is_edge = true
+        edge.spans[axis] = ItemSpan.over(IntRange { first: 0, last: 1 }, TrackCounts { before: 0, explicit: 1, after: 0 }, [covered[0].clone(), covered[at].clone(), covered[0].clone()])
+        edge.spans[axis].first = at
+        edge.spans[axis].last = at + 1
+        edge.seat(span, mirrored, last)
+        edge.ask(px, px, px)
+        out.push(edge)
+    }
+}
+
+/// Count the span of a guest in the tracks of the parent, where its subgrid covers `host`.
+/// `last` is the gutter at the end of the subgrid.
+priv fn GridItem.seat(mut it: GridItem, host: ItemSpan, mirrored: bool, last: u64) {
+    let axis = it.guest_in ?? COLS
+    let (a, b) = (it.spans[axis].first, it.spans[axis].last)
+    if mirrored {
+        let from = last + 1 - b
+        b = last + 1 - a
+        a = from
+    }
+    it.spans[axis].first = host.first + a - 1
+    it.spans[axis].last = host.first + b - 1
+}
+
+priv fn GridItem.ask(mut it: GridItem, minimum: f64, min_content: f64, max_content: f64) {
+    let axis = it.guest_in ?? COLS
+    it.spans[axis].minimum = .Some(minimum)
+    it.spans[axis].min_content = .Some(min_content)
+    it.spans[axis].max_content = .Some(max_content)
+}
+
+/// How wide a subgrid of rows is in an area of this width.
+priv fn subgrid_width(
+    mut t: LayoutTree, it: GridItem, area_w: f64,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> f64 {
+    let s = it.style
+    let (_, _, margin, inset_w, inset_h) = resolve_insets(s, .Some(area_w))
+    let b = raw_bounds(s, .Some(area_w), .None, inset_w, inset_h)
+    let room = inside(area_w, margin.horizontal())
+    let (own, _) = styled_size(s, .Some(area_w), .None, inset_w, inset_h)
+    let stretches = (it.justify == .Stretch || it.justify == .Normal) && !s.width.is_keyword() && s.margin.left != .Auto && s.margin.right != .Auto
+    let width = own ?? if stretches { room } else {
+        keyword_width(mut t, it.node, if s.width.is_keyword() { s.width } else { .FitContent(NO_LIMIT) }, .Definite(room), measurer) ?? room
+    }
+    std.f64.max(clamp_opt(width, b.min_w, b.max_w), inset_w)
+}

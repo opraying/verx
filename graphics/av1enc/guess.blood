@@ -1,0 +1,337 @@
+namespace av1enc
+
+// Which predictions of a block are worth a closer look: the ones that leave little after a cheap transform.
+
+/// What a unit of the sum of a transformed difference counts, against the step: about the bits it takes.
+const ROUGH: f32 = 0.8
+
+/// The sum of the sizes of all coefficients of a Hadamard transform, as large as those of a cosine one.
+@overflow(wrap)
+fn rough(a: [u16], b: [u16], stride: u64, w: u64, h: u64) -> f32 {
+    let sum: i32 = 0
+    if w == 4 || h == 4 {
+        for y in 0..h / 4 { for x in 0..w / 4 { sum += rough_4(a[y * 4 * stride + x * 4..], b[y * 4 * stride + x * 4..], stride) } }
+        return sum.to_f32() / 4.0
+    }
+    for y in 0..h / 8 { for x in 0..w / 8 { sum += rough_8(a[y * 8 * stride + x * 8..], b[y * 8 * stride + x * 8..], stride) } }
+    sum.to_f32() / 8.0
+}
+
+@inline(always)
+@overflow(wrap)
+fn line_of(a: [u16], b: [u16], at: u64) -> simd<i16, 8> {
+    let a = a[at..at + 8]
+    let b = b[at..at + 8]
+    let v: [i16; 8] = [0; 8]
+    for i in 0..8 { v[i] = a[i].to_i16() - b[i].to_i16() }
+    std.simd.i16x8.from_array(v)
+}
+
+@inline(always)
+@overflow(wrap)
+fn waves(v: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 8] {
+    let (a0, a1, a2, a3) = (v[0] + v[4], v[1] + v[5], v[2] + v[6], v[3] + v[7])
+    let (a4, a5, a6, a7) = (v[0] - v[4], v[1] - v[5], v[2] - v[6], v[3] - v[7])
+    let (b0, b1, b2, b3) = (a0 + a2, a1 + a3, a0 - a2, a1 - a3)
+    let (b4, b5, b6, b7) = (a4 + a6, a5 + a7, a4 - a6, a5 - a7)
+    [b0 + b1, b0 - b1, b2 + b3, b2 - b3, b4 + b5, b4 - b5, b6 + b7, b6 - b7]
+}
+
+@inline(always)
+fn zip16_low(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x8.from_array([x[0], y[0], x[1], y[1], x[2], y[2], x[3], y[3]])
+}
+
+@inline(always)
+fn zip16_high(a: simd<i16, 8>, b: simd<i16, 8>) -> simd<i16, 8> {
+    let x = a.to_array()
+    let y = b.to_array()
+    std.simd.i16x8.from_array([x[4], y[4], x[5], y[5], x[6], y[6], x[7], y[7]])
+}
+
+@inline(always)
+fn zip16(v: [simd<i16, 8>; 8]) -> [simd<i16, 8>; 8] {
+    [zip16_low(v[0], v[4]), zip16_high(v[0], v[4]), zip16_low(v[1], v[5]), zip16_high(v[1], v[5]),
+        zip16_low(v[2], v[6]), zip16_high(v[2], v[6]), zip16_low(v[3], v[7]), zip16_high(v[3], v[7])]
+}
+
+@inline(always)
+@overflow(wrap)
+fn sizes(v: simd<i16, 8>) -> simd<i16, 8> {
+    let less = std.simd.i16x8.splat(0) - v
+    std.simd.i16x8.select(v > less, v, less)
+}
+
+@inline(always)
+@overflow(wrap)
+fn total(v: simd<i16, 8>) -> i32 {
+    let a = v.to_array()
+    let sum: i32 = 0
+    for i in 0..8 { sum += a[i].to_u16().to_i32() }
+    sum
+}
+
+@overflow(wrap)
+fn rough_8(a: [u16], b: [u16], stride: u64) -> i32 {
+    let v = [line_of(a, b, 0), line_of(a, b, stride), line_of(a, b, 2 * stride), line_of(a, b, 3 * stride),
+        line_of(a, b, 4 * stride), line_of(a, b, 5 * stride), line_of(a, b, 6 * stride), line_of(a, b, 7 * stride)]
+    let v = waves(zip16(zip16(zip16(waves(v)))))
+    // No size is above 16320, so four fit together.
+    total(sizes(v[0]) + sizes(v[1])) + total(sizes(v[2]) + sizes(v[3])) + total(sizes(v[4]) + sizes(v[5])) + total(sizes(v[6]) + sizes(v[7]))
+}
+
+@overflow(wrap)
+fn rough_4(a: [u16], b: [u16], stride: u64) -> i32 {
+    let d: [i32; 16] = [0; 16]
+    for y in 0..4 { for x in 0..4 { d[y * 4 + x] = a[y * stride + x].to_i32() - b[y * stride + x].to_i32() } }
+    for x in 0..4 {
+        let (p, q, r, s) = (d[x] + d[8 + x], d[4 + x] + d[12 + x], d[x] - d[8 + x], d[4 + x] - d[12 + x])
+        d[x] = p + q
+        d[4 + x] = p - q
+        d[8 + x] = r + s
+        d[12 + x] = r - s
+    }
+    let sum: i32 = 0
+    for y in 0..4 {
+        let (p, q, r, s) = (d[4 * y] + d[4 * y + 2], d[4 * y + 1] + d[4 * y + 3], d[4 * y] - d[4 * y + 2], d[4 * y + 1] - d[4 * y + 3])
+        sum += av1dec.abs(p + q) + av1dec.abs(p - q) + av1dec.abs(r + s) + av1dec.abs(r - s)
+    }
+    sum
+}
+
+/// How the picture slopes in every 8x8 block: the sums of the squares across and down, and of both together.
+@overflow(wrap)
+fn slopes_of(p: av1dec.Plane) -> Vec<[f32; 3]> {
+    let high = p.data.len() / p.stride
+    let out = Vec.with_capacity<[f32; 3]>(p.data.len() / 64)
+    for r in 0..high / 8 {
+        for c in 0..p.stride / 8 {
+            let (xx, yy, xy) = (0i32, 0i32, 0i32)
+            // One sample to every side is needed, so blocks at the end look at their inner part.
+            let y0 = std.num.min(std.num.max(r * 8, 1), high - 9)
+            let x0 = std.num.min(std.num.max(c * 8, 1), p.stride - 9)
+            for y in y0..y0 + 8 {
+                let at = y * p.stride + x0
+                let before = p.data[at - 1..at + 7]
+                let after = p.data[at + 1..at + 9]
+                let above = p.data[at - p.stride..at - p.stride + 8]
+                let below = p.data[at + p.stride..at + p.stride + 8]
+                for i in 0..8 {
+                    let dx = after[i].to_i32() - before[i].to_i32()
+                    let dy = above[i].to_i32() - below[i].to_i32()
+                    xx += dx * dx
+                    yy += dy * dy
+                    xy += dx * dy
+                }
+            }
+            out.push([xx.to_f32(), yy.to_f32(), xy.to_f32()])
+        }
+    }
+    out
+}
+
+/// The angle along which the current block changes least, in degrees from 32 to 212, or None where it has no direction.
+@overflow(wrap)
+fn Maker.lean(m: Maker) -> Option<f32> {
+    let b = m.t.b
+    let across = m.t.stride / 2
+    let s: [f32; 3] = [0.0; 3]
+    for r in b.r / 2..(b.r + b.h4 + 1) / 2 {
+        for one in m.slopes[r * across + b.c / 2..r * across + (b.c + b.w4 + 1) / 2] { for i in 0..3 { s[i] += one[i] } }
+    }
+    let (wide, twice) = (s[0] - s[1], 2.0 * s[2])
+    // How much of all change goes one way.
+    if wide * wide + twice * twice < 0.02 * (s[0] + s[1]) * (s[0] + s[1]) || s[0] + s[1] < 1.0 { return .None }
+    let a = std.f32.atan2(twice, wide) * 28.64789 + 90.0
+    .Some(if a < 32.0 { a + 180.0 } else { a })
+}
+
+/// The mode and its steps for an angle.
+fn mode_of(angle: f32, steps: bool) -> (u64, i32) {
+    let best: u64 = 1
+    for mode in 2u64..9 {
+        if abs(av1dec.MODE_ANGLE[mode].to_f32() - angle) < abs(av1dec.MODE_ANGLE[best].to_f32() - angle) { best = mode }
+    }
+    if !steps { return (best, 0) }
+    let d = (angle - av1dec.MODE_ANGLE[best].to_f32()) / 3.0
+    (best, av1dec.clip((if d < 0.0 { d - 0.5 } else { d + 0.5 }).to_i32(), -3, 3))
+}
+
+/// What the prediction in place leaves of plane `p` of the block, roughly.
+@overflow(wrap)
+fn Maker.left_over(m: Maker, p: u64, place: av1dec.Place) -> f32 {
+    let stride = m.t.planes[p].stride
+    let at = place.y * stride + place.x
+    rough(m.from[p].data[at..], m.t.planes[p].data[at..], stride, place.w, place.h) * 8.0 / m.steps[p].ac * ROUGH * BIT
+}
+
+/// Predicts with a mode that takes the samples around the block as they are.
+fn Maker.plain(mut m: Maker, p: u64, mode: u64, place: av1dec.Place) {
+    if mode == av1dec.PAETH { av1dec.predict_paeth(m.t.edge, mut m.t.planes[p], place) }
+    else if mode >= av1dec.SMOOTH_PRED { av1dec.predict_smooth(m.t.edge, mode, mut m.t.planes[p], place) }
+    else if mode == 0 { av1dec.predict_flat(m.t.edge, mut m.t.planes[p], place) }
+    else { av1dec.predict_angle(m.t.edge, if mode == 1 { 90 } else { 180 }, [0, 0], mut m.t.planes[p], place) }
+}
+
+/// The modes for the luma of the current block, the most promising first.
+fn Maker.guess_luma(mut m: Maker, f: av1dec.Frame, up: Side, left: Side) -> Vec<Guess> {
+    let b = m.t.b
+    let tx = av1dec.TX_MAX[b.size]
+    let place = m.place(0, b.c, b.r, tx)
+    let out = Vec.with_capacity<Guess>(16)
+    m.t.edge.collect(m.t.planes[0], place, false)
+    for mode in [0u64, 9, 10, 11, 12, 1, 2] {
+        m.plain(0, mode, place)
+        let g = Guess { score: 0.0, mode, angle: 0 }
+        g.score = m.left_over(0, place) + m.mode_price(up, left, g)
+        insert(mut out, g)
+    }
+    if m.lean() is .Some(angle) {
+        let steps = b.size >= av1dec.BLOCK_8X8
+        for off in (if steps { [0.0f32, -3.5, 3.5] } else { [0.0f32, -12.0, 12.0] }) {
+            let a = angle + off
+            let (mode, step) = mode_of(if a < 34.0 { a + 180.0 } else if a > 214.0 { a - 180.0 } else { a }, steps)
+            if step == 0 && mode < 3 { continue }
+            let known = false
+            for g in out { known = known || (g.mode == mode && g.angle == step) }
+            if known { continue }
+            m.t.b.mode = mode
+            m.t.b.angle[0] = step
+            m.t.predict_intra(f, 0, place)
+            let g = Guess { score: 0.0, mode, angle: step }
+            g.score = m.left_over(0, place) + m.mode_price(up, left, g)
+            insert(mut out, g)
+        }
+    }
+    out
+}
+
+fn insert(mut v: Vec<Guess>, g: Guess) {
+    v.push(g)
+    let i = v.len() - 1
+    while i > 0 && v[i - 1].score > g.score {
+        v[i] = v[i - 1]
+        i -= 1
+    }
+    v[i] = g
+}
+
+// ---- chroma ----
+
+/// Tries modes for the chroma of the current block, whose luma is there, and leaves the best.
+fn Maker.best_chroma(mut m: Maker, f: av1dec.Frame, before: Before, mut pick: Pick) -> Tried {
+    let b = m.t.b
+    let tx = av1dec.chroma_tx(b.size, m.t.half)
+    let angles = b.size >= av1dec.BLOCK_8X8
+    let cfl = b.w4 <= 8 && b.h4 <= 8
+    let at = if cfl { av1dec.CD_UV_CFL + pick.mode * 14 } else { av1dec.CD_UV + pick.mode * 13 }
+    let tries: Vec<Guess> = []
+    let modes: Vec<u64> = [0, 9, 12, 1, 2]
+    if pick.mode != 0 && pick.mode != 9 && pick.mode != 12 && pick.mode != 1 && pick.mode != 2 { modes.push(pick.mode) }
+    let scores = Vec.filled<f32>(modes.len(), 0.0)
+    let (sx, sy) = m.t.half
+    for p in 1..3 {
+        let place = m.place(p, b.c >> sx, b.r >> sy, tx)
+        m.t.edge.collect(m.t.planes[p], place, false)
+        for i in 0..modes.len() {
+            if modes[i] == 0 || modes[i] >= av1dec.SMOOTH_PRED || modes[i] < 3 && (modes[i] != pick.mode || pick.angle[0] == 0) { m.plain(p, modes[i], place) }
+            else {
+                m.t.b.uv = modes[i]
+                m.t.b.angle[1] = pick.angle[0]
+                m.t.predict_intra(f, p, place)
+            }
+            scores[i] += m.left_over(p, place)
+        }
+    }
+    for i in 0..modes.len() {
+        let mode = modes[i]
+        let g = Guess { score: 0.0, mode, angle: if mode == pick.mode && slanted(mode) { pick.angle[0] } else { 0 } }
+        g.score = scores[i] + m.uv_price(at, angles, g)
+        insert(mut tries, g)
+    }
+    let n = std.num.min(m.how.chroma, tries.len())
+    if cfl {
+        m.scale_luma(f, tx)
+        if m.t.b.cfl[0] != 0 || m.t.b.cfl[1] != 0 { insert(mut tries, Guess { score: -1.0, mode: av1dec.CFL_PRED, angle: 0 }); n += 1 }
+    }
+    let best = Tried { cost: std.f32.MAX }
+    let last = true
+    let k = m.keeps.len() - 1
+    let both = m.t.b.cfl
+    for i in 0..n {
+        let g = tries[i]
+        m.t.b.uv = g.mode
+        m.t.b.angle[1] = g.angle
+        for p in 1..3 { m.back(before, p, b.r, b.c, b.w4, b.h4) }
+        let one = m.chroma(f)
+        one.cost += m.uv_price(at, angles, g)
+        if g.mode == av1dec.CFL_PRED { one.cost += m.cfl_price(both) }
+        if one.cost < best.cost {
+            best = one
+            pick.uv = g.mode
+            pick.angle[1] = g.angle
+            pick.cfl = if g.mode == av1dec.CFL_PRED { both } else { [0, 0] }
+            last = true
+            if i + 1 < n { for p in 1..3 { m.keep(k, p, b.r, b.c, b.w4, b.h4) } }
+        }
+        else { last = false }
+    }
+    if !last { for p in 1..3 { m.again(k, p, b.r, b.c, b.w4, b.h4) } }
+    for p in 1..3 { m.done(p, b.c >> sx, b.r >> sy, tx) }
+    best
+}
+
+fn Maker.uv_price(m: Maker, at: u64, angles: bool, g: Guess) -> f32 {
+    let v = m.prices.of[at + g.mode]
+    if angles && slanted(g.mode) { v += m.prices.of[av1dec.CD_ANGLE + (g.mode - 1) * 7 + (g.angle + 3).to_u64()] }
+    v
+}
+
+/// The symbols of the signs and sizes of chroma from luma: the joint sign, then place and value for each plane.
+fn cfl_symbols(cfl: [i32; 2]) -> (u64, [(u64, u64); 2]) {
+    let signs: [u64; 2] = [0; 2]
+    for i in 0..2 { signs[i] = if cfl[i] == 0 { 0 } else if cfl[i] < 0 { 1 } else { 2 } }
+    let out: [(u64, u64); 2] = [(0, 0); 2]
+    for i in 0..2 {
+        if signs[i] > 0 { out[i] = (av1dec.CD_CFL_ALPHA + ((signs[i] - 1) * 3 + signs[1 - i]) * 16, (av1dec.abs(cfl[i]) - 1).to_u64()) }
+    }
+    (signs[0] * 3 + signs[1] - 1, out)
+}
+
+fn Maker.cfl_price(m: Maker, cfl: [i32; 2]) -> f32 {
+    let (sign, sizes) = cfl_symbols(cfl)
+    let v = m.prices.of[av1dec.CD_CFL_SIGN + sign]
+    for i in 0..2 { if cfl[i] != 0 { v += m.prices.of[sizes[i].0 + sizes[i].1] } }
+    v
+}
+
+/// Works out how much of the shape of luma both planes of chroma have.
+@overflow(wrap)
+fn Maker.scale_luma(mut m: Maker, f: av1dec.Frame, tx: u64) {
+    let _ = f
+    let (sx, sy) = m.t.half
+    let place = m.place(1, m.t.b.c >> sx, m.t.b.r >> sy, tx)
+    m.t.collect_luma(place)
+    let square: f32 = 0.0
+    for y in 0..place.h { for v in m.t.luma[y * 32..y * 32 + place.w] { square += (v * v).to_f32() } }
+    m.t.b.cfl = [0, 0]
+    if square < 1.0 { return }
+    for p in 1..3 {
+        let stride = m.from[p].stride
+        let sum: i64 = 0
+        for y in 0..place.h {
+            let at = (place.y + y) * stride + place.x
+            let row = m.from[p].data[at..at + place.w]
+            let luma = m.t.luma[y * 32..y * 32 + place.w]
+            let part: i32 = 0
+            for x in 0..row.len() { part += luma[x] * row[x].to_i32() }
+            sum += part.to_i64()
+        }
+        let v = sum.to_f32() * 64.0 / square
+        let v = std.num.clamp(v, -16.0, 16.0)
+        m.t.b.cfl[p - 1] = (if v < 0.0 { v - 0.5 } else { v + 0.5 }).to_i32()
+        m.t.b.cfl[p - 1] = av1dec.clip(m.t.b.cfl[p - 1], -16, 16)
+    }
+}

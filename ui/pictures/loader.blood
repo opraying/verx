@@ -1,0 +1,333 @@
+/// Which pictures there are, who shows them, and what is still to be read.
+namespace ui_pictures
+
+/// One of so many pixels is read at once, which takes no longer than a frame. The others would be seen as a hitch.
+const SMALL: u64 = 262_144
+
+/// How many bytes of pixels stay though nobody shows them.
+const SPARE: u64 = 67_108_864
+
+/// What was found out about a file, for the next node that shows it.
+@derive(Copy)
+struct Known { length: u64, changed: u64, look: decoding.Look, wide: u64 = 0, high: u64 = 0 }
+
+/// What is known of a picture as soon as a node has it.
+@derive(Copy, Eq)
+pub enum Found {
+    /// No file, or none that can be opened.
+    Nothing
+    /// Its size as it is to be seen. The pixels come through `Loader.want`.
+    Ours(f64, f64)
+    /// Only the system can read it, if anybody.
+    Foreign
+}
+
+/// What there is to show now.
+pub enum Now<T> {
+    /// It, and how many pixels it has. A finer one may be on its way.
+    Here(T, u64, u64)
+    /// Make one of these for the system, and tell `Loader.keep`.
+    Make(u64, pixels.Pixels)
+    Wait
+    /// What there is of it cannot be read. The system may still try.
+    Broken
+}
+
+/// A picture that was read, or could not be.
+pub struct Landed {
+    pub key: u64
+    pub dots: Option<pixels.Pixels> = .None
+    /// Not 0 if a thread has made what the system draws: `blood_loads_made` gives it, once, and it has about so many pixels.
+    pub job: u32 = 0u32
+    pub wide: u64 = 0
+    pub high: u64 = 0
+}
+
+/// One picture, whoever shows it. `T` is what the system draws.
+struct Sheet<T: std.Copy + std.Storable + std.Clone> {
+    key: u64
+    source: ui_core.ImageSource
+    /// Of the file, so that another one of the same name is another picture.
+    length: u64 = 0
+    changed: u64 = 0
+    facts: decoding.Facts
+    /// The system reads it, on the thread.
+    system: bool = false
+    made: Option<T> = .None
+    wide: u64 = 0
+    high: u64 = 0
+    /// The thread's number for what is being read, and how large that will be.
+    job: u32 = 0u32
+    next_wide: u64 = 0
+    next_high: u64 = 0
+    broken: bool = false
+    nodes: Vec<u32> = []
+    /// When the last one left it.
+    left: u64 = 0
+}
+
+pub struct Loader<T: std.Copy + std.Storable + std.Clone> {
+    priv sheets: Vec<Sheet<T>> = []
+    priv next: u64 = 1
+    priv time: u64 = 0
+    priv spare: u64 = SPARE
+    priv gone: Vec<T> = []
+    /// By path. Reading the beginning of forty files takes as long as a frame.
+    priv known: std.Map<str, Known> = std.Map.new()
+}
+
+pub fn Loader.new<T: std.Copy + std.Storable + std.Clone>() -> Loader<T> { Loader {} }
+
+/// `node` has this picture from now on, and no other.
+pub fn Loader.seat<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, node: u32, source: ui_core.ImageSource) -> Found needs { Threads } {
+    l.leave(node)
+    if source.is_nothing() { return .Nothing }
+    let (length, changed): (u64, u64) = (0, 0)
+    let seen: decoding.Look = match source {
+        .RawBytes(bytes) => decoding.look(bytes)
+        .FilePath(path) => { let .Some(s) = l.look_at(path, mut length, mut changed) else { return .Nothing }; s }
+        .Symbol(_) => return .Foreign
+    }
+    let system = if seen is .Known(k) { k.colors == .Foreign || !k.fits() } else { true }
+    let facts: decoding.Facts = if !system && seen is .Known(k) { k } else if l.sized_by_system(source) is .Some((wide, high)) { decoding.Facts { kind: .Other, wide, high, colors: .Foreign } } else { return .Foreign }
+    for i in 0..l.sheets.len() {
+        let s = l.sheets[i]
+        if s.length == length && s.changed == changed && s.facts == facts && same(s.source, source) {
+            if s.broken { return .Foreign }
+            l.sheets[i].nodes.push(node)
+            return .Ours(facts.wide.to_f64(), facts.high.to_f64())
+        }
+    }
+    l.sheets.push(Sheet { key: l.next, source: source.clone(), length, changed, facts, system, nodes: [node] })
+    l.next += 1
+    .Ours(facts.wide.to_f64(), facts.high.to_f64())
+}
+
+/// Whether it may have more than one frame, for a backend that shows them itself: any GIF might. `.None` if we cannot read it.
+pub fn Loader.may_move<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, source: ui_core.ImageSource) -> Option<bool> needs { Threads } {
+    let (length, changed): (u64, u64) = (0, 0)
+    let seen: decoding.Look = match source {
+        .RawBytes(bytes) => decoding.look(bytes)
+        .FilePath(path) => l.look_at(path, mut length, mut changed)?
+        .Symbol(_) => return .None
+    }
+    if seen is .Known(k) { .Some(k.moves || k.kind == .Gif) } else { .None }
+}
+
+fn same(a: ui_core.ImageSource, b: ui_core.ImageSource) -> bool {
+    match (a, b) {
+        (.FilePath(x), .FilePath(y)) => x == y
+        (.RawBytes(x), .RawBytes(y)) => x == y
+        _ => false
+    }
+}
+
+fn Loader.sized_by_system<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, source: ui_core.ImageSource) -> Option<(u64, u64)> needs { Threads } {
+    let (wide, high): (u64, u64) = (0, 0)
+    if source is .FilePath(path) && std.Map.lookup(l.known, path) is .Some(k) && k.wide > 0 { return .Some((k.wide, k.high)) }
+    let knows = match source {
+        .RawBytes(bytes) => Threads.system_size(.None, bytes, mut wide, mut high)
+        .FilePath(path) => provide { std.mem.Arena } { match try { std.ffi.CStr.from_str(path)? } { .Ok(name) => Threads.system_size(.Some(name), [], mut wide, mut high), .Err(_) => 0i32 } }
+        .Symbol(_) => 0i32
+    }
+    if knows == 0i32 { return .None }
+    if source is .FilePath(path) && std.Map.lookup(l.known, path) is .Some(k) { std.Map.insert(mut l.known, path.clone(), Known { wide, high, ..k }) }
+    .Some((wide, high))
+}
+
+/// The first bytes of most files say all. Some have a small picture before that, or how they lie at their end.
+fn Loader.look_at<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, path: str, mut length: u64, mut changed: u64) -> Option<decoding.Look> needs { Threads } {
+    provide { std.mem.Arena } {
+        let .Ok(name) = try { std.ffi.CStr.from_str(path)? } else { return .None }
+        if std.Map.lookup(l.known, path) is .Some(k) {
+            let none: Vec<u8> = []
+            if Threads.head(name, 0, mut none, mut length, mut changed) == 0 && k.length == length && k.changed == changed { return .Some(k.look) }
+        }
+        let look = look_in(name, mut length, mut changed)?
+        if std.Map.len(l.known) >= 20000 { l.known = std.Map.new() }
+        std.Map.insert(mut l.known, path.clone(), Known { length, changed, look })
+        .Some(look)
+    }
+}
+
+/// `.None` if it cannot be read.
+fn look_in(name: std.ffi.CStr, mut length: u64, mut changed: u64) -> Option<decoding.Look> needs { Threads } {
+    let (room, pieces): (u64, Vec<decoding.Piece>) = (4096, [])
+    loop {
+        let head = std.Vec.zeroed_u8(room)
+        let got = Threads.head(name, 0, mut head, mut length, mut changed)
+        if got < 0 { return .None }
+        let seen = decoding.look(head[0..got.to_u64()])
+        let over = got.to_u64() < room || room >= 1 << 29
+        // A TIFF says where the rest of it is, one thing after the other.
+        while seen is .Part(at, size) {
+            if pieces.is_empty() { pieces.push(decoding.Piece { at: 0, bytes: head[0..got.to_u64()].to_vec() }) }
+            let part = std.Vec.zeroed_u8(std.num.max(size, 4096))
+            if pieces.len() > 64 || size > 1 << 24 { break }
+            let more = Threads.head(name, at, mut part, mut length, mut changed)
+            if more < 0 || more.to_u64() < size { break }
+            pieces.push(decoding.Piece { at, bytes: part[0..more.to_u64()].to_vec() })
+            seen = decoding.look_at(pieces)
+        }
+        if seen != .More || over {
+            return .Some(if seen is .Known(_) { seen } else { .Foreign })
+        }
+        room *= 16
+    }
+}
+
+fn Loader.at<T: std.Copy + std.Storable + std.Clone>(l: Loader<T>, node: u32) -> Option<u64> { for i in 0..l.sheets.len() { if l.sheets[i].nodes.contains(node) { return .Some(i) } }; .None }
+
+/// `node` shows its picture with so many pixels.
+pub fn Loader.want<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, node: u32, shown_wide: f64, shown_high: f64) -> Now<T> needs { Threads } {
+    let .Some(i) = l.at(node) else { return .Wait }
+    if l.sheets[i].broken { return .Broken }
+    let (f, key) = (l.sheets[i].facts, l.sheets[i].key)
+    let small = f.wide * f.high <= SMALL
+    let (wide, high) = if small { (f.wide, f.high) } else { decoding.enough(f.wide, f.high, shown_wide, shown_high) }
+    if l.sheets[i].wide < wide && l.sheets[i].next_wide < wide && (small || (shown_wide > 0.0 && shown_high > 0.0)) {
+        // One with more colors than sRGB has is made by the thread, where that can keep them.
+        if small && !f.packed() && !l.sheets[i].system && (f.colors == .Srgb || Threads.wraps() == 0i32) && l.sheets[i].source is .RawBytes(bytes) {
+            if decoding.read(bytes, 0, 0) is .Some(p) { return .Make(key, p) }
+            l.sheets[i].broken = true
+            return .Broken
+        }
+        if l.sheets[i].job != 0u32 { Threads.drop(l.sheets[i].job) }
+        let job = order(l.sheets[i].source, wide, high, f.wide * f.high, if l.sheets[i].system { 1i32 } else { 0i32 })
+        l.sheets[i].job = job
+        l.sheets[i].next_wide = if job == 0u32 { 0 } else { wide }
+        l.sheets[i].next_high = high
+        if job == 0u32 && l.sheets[i].made is .None { l.sheets[i].broken = true; return .Broken }
+    }
+    match l.sheets[i].made { .Some(t) => .Here(t.clone(), l.sheets[i].wide, l.sheets[i].high), .None => .Wait }
+}
+
+fn order(source: ui_core.ImageSource, wide: u64, high: u64, own: u64, system: i32) -> u32 needs { Threads } {
+    match source {
+        .RawBytes(bytes) => Threads.ask(.None, bytes, wide, high, own, system)
+        .FilePath(path) => provide { std.mem.Arena } { match try { std.ffi.CStr.from_str(path)? } { .Ok(name) => Threads.ask(.Some(name), [], wide, high, own, system), .Err(_) => 0u32 } }
+        .Symbol(_) => 0u32
+    }
+}
+
+/// The next picture that has been read. Tell `keep` or `give_up` what became of it, and ask again until there is none.
+pub fn Loader.landed<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>) -> Option<Landed> needs { Threads } {
+    loop {
+        let good = 0i32
+        let job = Threads.done(mut good)
+        if job == 0u32 { return .None }
+        let mine: Option<u64> = .None
+        for i in 0..l.sheets.len() { if l.sheets[i].job == job { mine = .Some(i) } }
+        let .Some(i) = mine else { Threads.drop(job); continue }
+        let (key, wide, high) = (l.sheets[i].key, l.sheets[i].next_wide, l.sheets[i].next_high)
+        l.sheets[i].job = 0u32
+        l.sheets[i].next_wide = 0
+        if good == 0i32 { Threads.drop(job); return .Some(Landed { key }) }
+        if Threads.wraps() != 0i32 { return .Some(Landed { key, job, wide, high }) }
+        let dots = std.Vec.zeroed_u8(wide * high * 4)
+        let took = Threads.take(job, mut dots) != 0i32
+        return .Some(Landed { key, dots: if took { pixels.Pixels.of(wide, high, move dots) } else { .None } })
+    }
+}
+
+/// The nodes whose pictures wait for a thread, and what `nearer` is to be told of them.
+pub fn Loader.waiting<T: std.Copy + std.Storable + std.Clone>(l: Loader<T>) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0..l.sheets.len() { if l.sheets[i].job != 0u32 && !l.sheets[i].nodes.is_empty() { out.push((l.sheets[i].nodes[0], l.sheets[i].job)) } }
+    out
+}
+
+/// So many points lie between a waiting picture and what is in sight; 0 if it is in sight. The nearest is read first.
+pub fn nearer(job: u32, points: f64) needs { Threads } { Threads.far(job, points) }
+
+/// What the system made of the pixels, for all who show it: these nodes.
+pub fn Loader.keep<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, key: u64, move made: T, wide: u64, high: u64) -> Vec<u32> {
+    for i in 0..l.sheets.len() {
+        if l.sheets[i].key != key { continue }
+        if std.mem.replace(mut l.sheets[i].made, .Some(move made)) is .Some(old) { l.gone.push(old.clone()) }
+        l.sheets[i].wide = wide
+        l.sheets[i].high = high
+        return l.sheets[i].nodes.clone()
+    }
+    l.gone.push(move made)
+    []
+}
+
+/// It cannot be read, or the system makes nothing of it. If there is a coarser one that stays.
+pub fn Loader.give_up<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, key: u64) -> Vec<u32> {
+    for i in 0..l.sheets.len() {
+        if l.sheets[i].key != key { continue }
+        // Not asked for again.
+        if l.sheets[i].made is .Some(_) { l.sheets[i].wide = l.sheets[i].facts.wide; return [] }
+        l.sheets[i].broken = true
+        return l.sheets[i].nodes.clone()
+    }
+    []
+}
+
+/// What `node` has, for the system to try.
+pub fn Loader.source_of<T: std.Copy + std.Storable + std.Clone>(l: Loader<T>, node: u32) -> Option<ui_core.ImageSource> { match l.at(node) { .Some(i) => .Some(l.sheets[i].source.clone()), .None => .None } }
+
+/// `node` is gone, or has another picture.
+pub fn Loader.leave<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, node: u32) needs { Threads } {
+    let .Some(i) = l.at(node) else { return }
+    l.sheets[i].nodes.retain({ n => n != node })
+    if !l.sheets[i].nodes.is_empty() { return }
+    l.time += 1
+    l.sheets[i].left = l.time
+    if l.sheets[i].job != 0u32 { Threads.drop(l.sheets[i].job); l.sheets[i].job = 0u32; l.sheets[i].next_wide = 0 }
+    l.tidy()
+}
+
+fn Sheet.weight<T: std.Copy + std.Storable + std.Clone>(s: Sheet<T>) -> u64 { (if s.made is .Some(_) { s.wide * s.high * 4 } else { 0 }) + (if s.source is .RawBytes(b) { b.len() } else { 0 }) }
+
+/// Those that were left first go first.
+fn Loader.tidy<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>) {
+    loop {
+        let (all, oldest): (u64, Option<u64>) = (0, .None)
+        for i in 0..l.sheets.len() {
+            let s = l.sheets[i]
+            if !s.nodes.is_empty() { continue }
+            all += s.weight()
+            // One without pixels is of no use to anybody.
+            if s.made is .None { oldest = .Some(i); all = l.spare + 1; break }
+            if oldest is .Some(o) && l.sheets[o].left < s.left { continue }
+            oldest = .Some(i)
+        }
+        if all <= l.spare { return }
+        let .Some(o) = oldest else { return }
+        if l.sheets[o].made is .Some(t) { l.gone.push(t.clone()) }
+        try { let _ = l.sheets.remove(o)? } catch { std.NotFound { .. } => return }
+    }
+}
+
+/// How many bytes may stay though nobody shows them; 0 when the system runs out of memory.
+pub fn Loader.set_spare<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, bytes: u64) { l.spare = bytes; l.tidy() }
+
+/// What nobody shows goes now: the system runs out of memory.
+pub fn Loader.shed<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>) { let most = l.spare; l.set_spare(0); l.spare = most }
+
+/// What the system may let go of. Ask after what is shown has been changed.
+pub fn Loader.take_gone<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>) -> Vec<T> { std.mem.take(mut l.gone) }
+
+/// Everything goes. What there was is in `take_gone`.
+pub fn Loader.close<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>) needs { Threads } {
+    for s in move std.mem.replace(mut l.sheets, []) { if s.job != 0u32 { Threads.drop(s.job) }; if s.made is .Some(t) { l.gone.push(t.clone()) } }
+}
+
+/// Waits until everything that was asked for has been read: for a snapshot, and for tests.
+pub fn settle() needs { Threads } { Threads.settle() }
+
+/// How large a picture of `own` size is in a box, as `object-fit` says. What sticks out of the box counts.
+pub fn shown_in(own: (f64, f64), box: (f64, f64), fit: fabric.ObjectFit) -> (f64, f64) {
+    if own.0 <= 0.0 || own.1 <= 0.0 || box.0 <= 0.0 || box.1 <= 0.0 { return (0.0, 0.0) }
+    let (across, down) = (box.0 / own.0, box.1 / own.1)
+    let by = match fit {
+        .Fill => return box
+        .Contain => across.min(down)
+        .Cover => across.max(down)
+        .None => 1.0
+        .ScaleDown => across.min(down).min(1.0)
+    }
+    (own.0 * by, own.1 * by)
+}

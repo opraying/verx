@@ -1,0 +1,167 @@
+/// Services that only the thread of the windows may use, for guests in the background.
+///
+/// ```blood
+/// // On the thread of the windows, once:
+/// let front = guest_host.Front.new()
+/// // Around each guest, on its own thread:
+/// provide { guest_host.Front.Visit(front) } { … r.tell(…) … }
+/// // In the closure that answers the guest there:
+/// else if clipboard.Clipboard.answers(id) { guest_host.Visiting.ask(id, mut ask, beside) }
+/// // Again on the thread of the windows, whenever `Waking.wake` was called: in `perform`
+/// front.answer({ who, id, mut ask, beside =>
+///     provide { file_panel.FilePanels.For(who, panels) } {
+///         try { if clipboard.Clipboard.answers(id) { clipboard.Clipboard.reply(id, mut ask, beside)? } else { file_panel.FilePanels.reply(id, mut ask, beside)? } } catch { _ => [] }
+///     }
+/// }, { who => panels.left(who) })
+/// // Before that thread goes, so that nobody waits for it in vain:
+/// front.end()
+/// ```
+///
+/// The guest does not notice: it asks, and stands still until the answer is there. While the other thread is busy it waits, and `Limits.answer_ms` counts that too. Whoever is told to stop
+/// takes its question back; one that is being answered at that moment is answered to the end, and nobody hears it.
+///
+/// Each `Visit` has a number of its own, never used again. The services on the thread of the windows are those of the app and go on when a guest ends, however it ended, so they are told:
+/// the second closure of `answer` closes what `who` left open there. It is called after the last question of `who`, and only for those who asked something.
+///
+/// Answer quickly: the windows stand still meanwhile. What waits for the user does not belong into one answer; let the service have one operation that begins and one that looks.
+///
+/// The thread that answers must not wait for a guest: `Task.join` may even run the guest there, and then its questions get nothing.
+///
+/// Native code in the background has the same way, with `crossing` alone: `provide { guest_host.Front.Visit(front) } { provide { guest_host.Front.Line } { provide { clipboard.Clipboard.Far } { … } } }`.
+namespace guest_host
+
+/// Wakes the thread of the windows, which then calls `Front.answer`. It is called from any thread, after each question; one turn for several of them is enough, but none
+/// may get lost, or somebody waits for good. With `ui_work` post a message that becomes a command, as `apps/gallery/cmd/ios` does (`Posts`). A bell that a view hears
+/// (`u.rang`) will do only if the view passes it on whatever else happens in that turn.
+pub shareable service Waking { fn wake() }
+
+/// Asks the thread of the windows, as one of those who do.
+pub shareable service Visiting {
+    /// Nothing comes back when nobody answers any more, when the job around it is told to stop, and on the thread that answers: that one would wait for itself, and has the
+    /// services at hand.
+    fn ask(id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8>
+}
+
+struct Asked { n: u64, who: u64, id: u64, ask: crossing.Reader, beside: Vec<u8>, back: std.sync.Sink<Vec<u8>> }
+/// `left`: those who have gone and had asked something.
+struct Queue { last: u64 = 0, guests: u64 = 0, over: bool = false, waiting: Vec<Asked> = [], left: Vec<u64> = [] }
+
+pub struct Front { thread: u64, queue: std.sync.Shared<std.sync.Mutex<Queue>> }
+
+/// Longer than any `Limits.answer_ms`: about four months, in nanoseconds.
+const FOREVER: u64 = 10_000_000_000_000_000
+
+/// On the thread that will answer.
+pub fn Front.new() -> Front { Front { thread: std.perf.thread_id(), queue: std.sync.Shared.new_mutex<Queue>(Queue {}) } }
+pub fn Front.share(f: Front) -> Front { Front { thread: f.thread, queue: f.queue.share() } }
+pub fn Front.release(move f: Front) {
+    let Front { queue, .. } = move f
+    std.sync.Shared.release_mutex_with(move queue) { move q => let Queue { waiting, .. } = move q; for a in move waiting { a.unanswered() } }
+}
+
+/// How many questions wait.
+pub fn Front.waiting(f: Front) -> u64 { std.sync.Shared.with_mutex<Queue, u64>(f.queue, |mut q: Queue| { q.waiting.len() }) }
+
+/// Nobody answers any more. Those who wait, and those who still come, get nothing, which ends a guest.
+pub fn Front.end(f: Front) {
+    let left = std.sync.Shared.with_mutex<Queue, Vec<Asked>>(f.queue, |mut q: Queue| { q.over = true; std.mem.replace(mut q.waiting, []) })
+    for a in move left { a.unanswered() }
+}
+fn Asked.unanswered(move a: Asked) {
+    let Asked { back, .. } = move a
+    let _ = back.try_send([])
+    back.release()
+}
+
+/// Puts the question to the other thread and waits.
+fn Front.ask(f: Front, who: u64, id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8> needs { Waking } {
+    if std.perf.thread_id() == f.thread { return [] }
+    let back: std.sync.Channel<Vec<u8>> = std.sync.Channel.new(1)
+    // A copy of `beside`: when this one is told to stop, its guest goes while the other thread may still read.
+    let a = Asked { n: 0, who, id, ask: std.mem.replace(mut ask, crossing.Reader.of([])), beside: beside.to_vec(), back: back.sink() }
+    let n = f.put(move a)
+    if n > 0 { Waking.wake() }
+    let got = back.recv_timeout(FOREVER)
+    let out: Vec<u8> = match move got { .Ok(bytes) => bytes, .Err(_) => { f.take_back(n); [] } }
+    back.release()
+    out
+}
+fn Front.put(f: Front, move a: Asked) -> u64 {
+    let late: Vec<Asked> = []
+    let n = std.sync.Shared.with_mutex<Queue, u64>(f.queue, |mut q: Queue| {
+        if q.over { late.push(move a); 0 } else {
+            q.last += 1
+            a.n = q.last
+            q.waiting.push(move a)
+            q.last
+        }
+    })
+    for a in move late { a.unanswered() }
+    n
+}
+fn Front.take_back(f: Front, n: u64) {
+    let mine = std.sync.Shared.with_mutex<Queue, Vec<Asked>>(f.queue, |mut q: Queue| {
+        let mine: Vec<Asked> = []
+        for a in move std.mem.replace(mut q.waiting, []) { if a.n == n { mine.push(move a) } else { q.waiting.push(move a) } }
+        mine
+    })
+    for a in move mine { a.unanswered() }
+}
+/// One at a time, so that those behind a slow one can still be taken back.
+fn Front.next(f: Front) -> Vec<Asked> {
+    std.sync.Shared.with_mutex<Queue, Vec<Asked>>(f.queue, |mut q: Queue| {
+        let first: Vec<Asked> = []
+        for a in move std.mem.replace(mut q.waiting, []) { if first.is_empty() { first.push(move a) } else { q.waiting.push(move a) } }
+        first
+    })
+}
+
+/// Answers those that wait now, in their order, and says how many. Those that come meanwhile are for the next turn: a guest that asks and asks does not hold up the windows.
+/// `left` hears of each one who has gone, before the next question: whoever comes after them finds everything closed.
+pub fn Front.answer(f: Front, reply: |u64, u64, mut crossing.Reader, [u8]| -> Vec<u8>, left: |u64| -> ()) -> u64 {
+    let (n, done) = (f.waiting(), 0u64)
+    for _ in 0..n {
+        for who in f.gone() { left(who) }
+        for a in move f.next() {
+            let Asked { who, id, ask, beside, back, .. } = move a
+            let bytes = reply(who, id, mut ask, beside.view_of())
+            // Whoever asked may have gone.
+            let _ = back.try_send(move bytes)
+            back.release()
+            done += 1
+        }
+    }
+    for who in f.gone() { left(who) }
+    done
+}
+fn Front.gone(f: Front) -> Vec<u64> { std.sync.Shared.with_mutex<Queue, Vec<u64>>(f.queue, |mut q: Queue| { std.mem.take(mut q.left) }) }
+
+struct Pass { who: u64, front: Front, asked: std.sync.Atomic<bool> }
+fn enter(f: Front) -> Pass {
+    let who = std.sync.Shared.with_mutex<Queue, u64>(f.queue, |mut q: Queue| { q.guests += 1; q.guests })
+    Pass { who, front: f.share(), asked: std.sync.Atomic.new(false) }
+}
+fn leave(move p: Pass) needs { Waking } {
+    let Pass { who, front, asked } = move p
+    if asked.load(.Acquire) {
+        std.sync.Shared.with_mutex<Queue, ()>(front.queue, |mut q: Queue| { if !q.over { q.left.push(who) } })
+        Waking.wake()
+    }
+    front.release()
+}
+fn Pass.ask(p: Pass, id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8> needs { Waking } { p.asked.store(true, .Release); p.front.ask(p.who, id, mut ask, beside) }
+
+/// Around one guest, or one job of native code.
+pub layer Front.Visit(front: Front): Visiting needs { Waking } {
+    let pass: Pass = enter(front)
+    defer leave(move pass)
+    fn ask(id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8> { pass.ask(id, mut ask, beside) }
+}
+
+/// For native code in the background.
+pub layer Front.Line: crossing.Line needs { Visiting } { fn call(ask: [u8], beside: [u8]) -> Vec<u8> { called(ask, beside) } }
+fn called(ask: [u8], beside: [u8]) -> Vec<u8> needs { Visiting } {
+    let r = crossing.Reader.of(ask.to_vec())
+    let id: u64 = crossing.take(mut r) catch { _ => return [] }
+    Visiting.ask(id, mut r, beside)
+}

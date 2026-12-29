@@ -1,0 +1,192 @@
+/// What fingers do together, what the keyboard on the screen is for, and what the hand feels. After `uikit_gestures.mbt` and
+/// `uikit_platform_props.mbt` of HostUIKit.
+namespace ui_uikit
+
+const PINCH: std.ffi.CStr = c"bloodUiPinch:"
+const TURN: std.ffi.CStr = c"bloodUiTurn:"
+
+/// Two fingers on `surface` came apart by `delta`, 0.1 for a tenth, or together; the point is between them.
+@derive(Copy)
+struct Pinch { phase: ui_core.ZoomPhase, surface: u32, x: f64, y: f64, delta: f64, turns: bool = false, turn: f64 = 0.0 }
+
+/// Tell the queue of `this` what the fingers did since the last call.
+fn pinched(this: objc.Ref, by: objc.Ref) needs { uikit.UIKit, std.Unsafe } {
+    let pinch = by.to<uikit.UiPinchGestureRecognizer>()
+    fingers_did(this, by, pinch.scale() - 1.0, 0.0, false)
+    pinch.set_scale(1.0)
+}
+
+/// The same for how far they turned. UIKit begins with it only once they have turned a little; that much is left out.
+fn turned_by(this: objc.Ref, by: objc.Ref) needs { uikit.UIKit, std.Unsafe, objc.NotTvOs } {
+    let turn = by.to<uikit.UiRotationGestureRecognizer>()
+    let far = if by.to<uikit.UiGestureRecognizer>().state() == .Began { 0.0 } else { turn.rotation() * 180.0 / std.f64.PI }
+    fingers_did(this, by, 0.0, far, true)
+    turn.set_rotation(0.0)
+}
+
+fn fingers_did(this: objc.Ref, by: objc.Ref, delta: f64, turn: f64, turns: bool) needs { uikit.UIKit, std.Unsafe } {
+    let fingers = by.to<uikit.UiGestureRecognizer>()
+    let number: f64 = match fingers.state() { .Began => 0.0, .Changed => 1.0, .Ended => 2.0, .Cancelled => 3.0, _ => return }
+    // One that is left alone would drag the middle to itself.
+    if number == 1.0 && fingers.number_of_touches() < 2 { return }
+    let .Some(who) = kept_some(fingers.view()) else { return }
+    let at = fingers.location_in_view(.None)
+    let list = foundation.NsMutableArray.new()
+    for n in [number, delta, at.x, at.y, turn, if turns { 1.0 } else { 0.0 }] {
+        let boxed = foundation.NsNumber.with_double(n)
+        list.get().add_object(boxed.get().as_ns_object())
+        boxed.release()
+    }
+    list.get().add_object(who.handle().to<foundation.NsObject>())
+    enqueue(this, list.handle())
+    list.release()
+}
+
+/// What `fingers_did` wrote down.
+fn UIKitHost.pinch_in(h: UIKitHost, list: foundation.NsArray) -> Option<Pinch> needs { Kit } {
+    if list.count() != 7 { return .None }
+    let n: Vec<f64> = [kept(list.object_at_index(i)).handle().to<foundation.NsNumber>().double_value() for i in 0..6]
+    let phase: ui_core.ZoomPhase = if n[0] == 0.0 { .Start } else if n[0] == 1.0 { .Move } else if n[0] == 2.0 { .End } else { .Cancel }
+    let (surface, at) = h.place_of(kept(list.object_at_index(6)).handle().to<uikit.UiView>(), n[2], n[3])?
+    .Some(Pinch { phase, surface, x: at.x, y: at.y, delta: n[1], turn: n[4], turns: n[5] != 0.0 })
+}
+
+/// Fingers on `node` make it larger if somebody hears of it: `mask` says so. And what hears how far it is pulled is pulled
+/// itself, not the page around it.
+fn UIKitHost.listen(mut h: UIKitHost, node: u32, mask: u32) needs { Kit } {
+    let v = h.views[node.to_u64()]
+    h.views[node.to_u64()].pulls = mask & ui_host.HANDLES_PULL != 0u32
+    h.hands_on(node)
+    h.open_door(node, mask & ui_host.HANDLES_FILES != 0u32)
+    h.listen_for_turns(node, mask & ui_host.HANDLES_TURN != 0u32)
+    let had = h.pinches.any({ p => p.0 == node })
+    let wants = mask & ui_host.HANDLES_ZOOM != 0u32
+    if had == wants { return }
+    let view = h.views[node.to_u64()].raw.to<uikit.UiView>()
+    if wants {
+        let by = uikit.UiPinchGestureRecognizer.with_target(.Some(h.target.to<foundation.NsObject>()), .Some(objc.Objects.selector(PINCH)))
+        view.add_gesture_recognizer(by.get())
+        // The view keeps it.
+        h.pinches.push((node, by.handle()))
+        by.release()
+        return
+    }
+    for p in h.pinches { if p.0 == node { view.remove_gesture_recognizer(p.1.to<uikit.UiPinchGestureRecognizer>()) } }
+    h.pinches.retain({ p => p.0 != node })
+}
+
+/// Turns come from a recognizer of their own, that goes with the one for pinches.
+fn UIKitHost.listen_for_turns(mut h: UIKitHost, node: u32, wants: bool) needs { Kit } {
+    if h.turners.any({ p => p.0 == node }) == wants { return }
+    let view = h.views[node.to_u64()].raw.to<uikit.UiView>()
+    if wants {
+        let by = uikit.UiRotationGestureRecognizer.with_target(.Some(h.target.to<foundation.NsObject>()), .Some(objc.Objects.selector(TURN)))
+        by.handle().to<uikit.UiGestureRecognizer>().set_delegate(.Some(h.target.to<foundation.NsObject>()))
+        view.add_gesture_recognizer(by.get())
+        h.turners.push((node, by.handle()))
+        by.release()
+        return
+    }
+    for p in h.turners { if p.0 == node { view.remove_gesture_recognizer(p.1.to<uikit.UiGestureRecognizer>()) } }
+    h.turners.retain({ p => p.0 != node })
+}
+
+/// Whether `by` may go on while `other` does: a turn with a pinch on the same view, and what is no turn with everything.
+fn turns_with(by: objc.Ref, other: objc.Ref) -> bool needs { uikit.UIKit, objc.NotTvOs } {
+    if kept_some(uikit.UiRotationGestureRecognizer.downcast(by.to<foundation.NsObject>())) is .None { return true }
+    let (a, b) = (kept_some(by.to<uikit.UiGestureRecognizer>().view()), kept_some(other.to<uikit.UiGestureRecognizer>().view()))
+    kept_some(uikit.UiPinchGestureRecognizer.downcast(other.to<foundation.NsObject>())) is .Some(_) && a is .Some(x) && b is .Some(y) && x.handle() == y.handle()
+}
+
+/// What a scroll view does with what is left at its end: `overscroll-contain` keeps it, and with `overscroll-none` it does not spring back either.
+/// One that is pulled for more needs to.
+fn UIKitHost.hands_on(h: UIKitHost, node: u32) needs { Kit } {
+    let v = h.views[node.to_u64()]
+    if v.role != .Scroll { return }
+    let s = v.raw.to<uikit.UiScrollView>()
+    s.set_transfers_vertical_scrolling_to_parent(v.keeps.down == .Auto && !v.pulls)
+    s.set_transfers_horizontal_scrolling_to_parent(v.keeps.across == .Auto)
+    s.set_bounces_vertically(v.keeps.down != .None || v.pulls)
+    s.set_bounces_horizontally(v.keeps.across != .None)
+}
+
+/// Whether these scroll views take fingers.
+fn UIKitHost.let_scroll(h: UIKitHost, nodes: [u32], may: bool) needs { Kit } {
+    for n in nodes {
+        let v = h.views[n.to_u64()]
+        if !v.live || v.role != .Scroll { continue }
+        let pan = v.raw.to<uikit.UiScrollView>().pan_gesture_recognizer()
+        pan.handle().to<uikit.UiGestureRecognizer>().set_enabled(may)
+        pan.release()
+    }
+}
+
+// -- The keyboard -----------------------------------------------------------------
+
+fn fills_with(name: str) -> Option<objc.Owned<foundation.NsString>> needs { Kit } {
+    match name {
+        "username" => uikit.ui_text_content_type_username()
+        "current-password" => uikit.ui_text_content_type_password()
+        "new-password" => uikit.ui_text_content_type_new_password()
+        "one-time-code" => uikit.ui_text_content_type_one_time_code()
+        "email" => uikit.ui_text_content_type_email_address()
+        "tel" => uikit.ui_text_content_type_telephone_number()
+        "name" => uikit.ui_text_content_type_name()
+        "given-name" => uikit.ui_text_content_type_given_name()
+        "family-name" => uikit.ui_text_content_type_family_name()
+        "organization" => uikit.ui_text_content_type_organization_name()
+        "street-address" => uikit.ui_text_content_type_full_street_address()
+        "postal-code" => uikit.ui_text_content_type_postal_code()
+        "country-name" => uikit.ui_text_content_type_country_name()
+        "cc-number" => uikit.ui_text_content_type_credit_card_number()
+        "url" => uikit.ui_text_content_type_url()
+        _ => .None
+    }
+}
+
+/// Get the keyboard ready for what is typed into `node`.
+fn UIKitHost.prepare(h: UIKitHost, node: u32, what: ui_host.Typing) needs { Kit } {
+    let v = h.views[node.to_u64()]
+    if v.role != .Field && v.role != .Area { return }
+    let t = v.control.to<uikit.UiTextInputTraits>()
+    t.set_keyboard_type(match what.keys { .Text => .Default, .Email => .EmailAddress, .Url => .Url, .Number => .NumberPad, .Decimal => .DecimalPad, .Phone => .PhonePad, .Search => .WebSearch })
+    t.set_return_key_type(match what.enter { .Return => .Default, .Done => .Done, .Next => .Next, .Go => .Go, .Search => .Search, .Send => .Send })
+    // Nobody wants an address or a password to begin with a capital.
+    let plain = what.keys == .Email || what.keys == .Url || one_of_these(what.fills, ["username", "current-password", "new-password", "one-time-code", "email", "url"])
+    t.set_autocapitalization_type(match what.capitals { .Auto => if plain { .None } else { .Sentences }, .Never => .None, .Words => .Words, .Sentences => .Sentences, .All => .AllCharacters })
+    let corrects = what.corrects ?? !plain
+    t.set_autocorrection_type(if corrects { .Default } else { .No })
+    t.set_spell_checking_type(if corrects { .Default } else { .No })
+    match move fills_with(what.fills) {
+        .Some(name) => { t.set_text_content_type(.Some(name.get())); name.release() }
+        .None => t.set_text_content_type(.None)
+    }
+    h.show_bar(node)
+    // One that is up changes only now.
+    let r = v.control.to<uikit.UiResponder>()
+    if r.is_first_responder() { r.reload_input_views() }
+}
+
+fn one_of_these(name: str, names: [str]) -> bool { for n in names { if n == name { return true } }; false }
+
+// -- The hand ---------------------------------------------------------------------
+
+fn feel_it(what: ui_host.Feel) needs { Kit } {
+    match what {
+        .Selection => { let by = uikit.UiSelectionFeedbackGenerator.new(); by.get().selection_changed(); by.release() }
+        .Tap => { let by = uikit.UiImpactFeedbackGenerator.with_style(.Light); by.get().impact_occurred(); by.release() }
+        .Success | .Warning | .Failure => {
+            let by = uikit.UiNotificationFeedbackGenerator.new()
+            by.get().notification_occurred(match what { .Success => .Success, .Warning => .Warning, _ => .Error })
+            by.release()
+        }
+    }
+}
+
+/// How large the user wants text, for one of 1.0: "Text Size" in the settings.
+fn text_scale(traits: uikit.UiTraitCollection) -> f64 needs { Kit } {
+    let body = uikit.UiFontMetrics.default_metrics()
+    let scaled = body.get().scaled_value_for_value_compatible_with_trait_collection(100.0, .Some(traits))
+    body.release()
+    std.f64.round(scaled) / 100.0
+}

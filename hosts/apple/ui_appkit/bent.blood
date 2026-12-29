@@ -1,0 +1,108 @@
+/// AppKit's own controls in something that a class moves, makes larger or turns. AppKit knows nothing of that: it looks for a press, and for all that
+/// a control follows until the pointer comes up, where the control would be without it. So the events are moved there while a control is held.
+namespace ui_appkit
+
+extern service Loops {
+    @objc("sharedApplication")
+    fn shared(class: objc.ObjcClass) -> objc.Ref
+
+    fn super_next(@ptr to: [u64], sel: objc.ObjcSel, mask: u64, until: Option<objc.Ref>, mode: objc.Ref, dequeue: bool) -> Option<objc.Ref> = "objc_msgSendSuper"
+
+    @objc_block("repeatable")
+    fn next(f: |objc.Ref, u64, Option<objc.Ref>, objc.Ref, bool| -> Option<objc.Ref>) -> objc.ObjcBlock<fn(objc.Ref, u64, Option<objc.Ref>, objc.Ref, bool) -> Option<objc.Ref>>
+}
+
+/// The loop of a control asks the application for the next event, whatever the control is.
+fn application_class() -> objc.ObjcClass needs { Kit } {
+    if class_named(c"BloodUiApplication") is .Some(cls) { return cls }
+    let base = appkit.SysA.ns_application_class()
+    let c = objc.Subclass.new("BloodUiApplication", base)
+    c.on(c"nextEventMatchingMask:untilDate:inMode:dequeue:", Loops.next(|this, mask, until, mode, dequeue| {
+        let found = Loops.super_next(this.as_parent(appkit.SysA.ns_application_class()), objc.Objects.selector(c"nextEventMatchingMask:untilDate:inMode:dequeue:"), mask, until, mode, dequeue)
+        match (found, bend_in(this)) { (.Some(e), .Some(b)) => .Some(b.moves(e)), _ => found }
+    }))
+    finished(move c, base)
+}
+
+/// A point of the window with that number goes to where AppKit has what is seen there.
+@derive(Copy)
+struct Bend { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, window: i64 = 0 }
+
+fn Bend.of(b: Bend, x: f64, y: f64) -> (f64, f64) { (b.a * x + b.c * y + b.e, b.b * x + b.d * y + b.f) }
+
+/// What takes `from`, and what is one point to the right of it and one above it, to these places; none if that is where they are, but for the
+/// part of a pixel that a view is moved to stand on one.
+fn Bend.taking(from: (f64, f64), to: (f64, f64), right: (f64, f64), above: (f64, f64)) -> Option<Bend> {
+    let (a, b, c, d) = (right.0 - to.0, right.1 - to.1, above.0 - to.0, above.1 - to.1)
+    let straight = (a - 1.0).abs() < 1.0e-6 && b.abs() < 1.0e-6 && c.abs() < 1.0e-6 && (d - 1.0).abs() < 1.0e-6
+    if straight && (to.0 - from.0).abs() < 1.0 && (to.1 - from.1).abs() < 1.0 { return .None }
+    .Some(Bend { a, b, c, d, e: to.0 - a * from.0 - c * from.1, f: to.1 - b * from.0 - d * from.1 })
+}
+
+/// `event` where AppKit has it; one of the pointer only.
+fn Bend.moves(b: Bend, event: objc.Ref) -> objc.Ref needs { Kit } {
+    let e = event.to<appkit.NsEvent>()
+    let kind = e.type_()
+    if kind != .LeftMouseDown && kind != .LeftMouseDragged && kind != .LeftMouseUp { return event }
+    // The menu that a control opens is a window of its own.
+    if e.window_number() != b.window { return event }
+    let at = e.location_in_window()
+    let (x, y) = b.of(at.x, at.y)
+    match move appkit.NsEvent.mouse_event_with_type(kind, objc.CgPoint.new(x, y), e.modifier_flags(), e.timestamp(), e.window_number(), .None, e.event_number(), e.click_count(), e.pressure()) {
+        .Some(made) => made.autorelease()
+        .None => event
+    }
+}
+
+/// What the application moves events by now.
+fn bend_in(app: objc.Ref) -> Option<Bend> needs { Kit } {
+    let list = app.kept()?.to<foundation.NsArray>()
+    let n: Vec<f64> = [kept(list.object_at_index(i)).handle().to<foundation.NsNumber>().double_value() for i in 0..7]
+    .Some(Bend { a: n[0], b: n[1], c: n[2], d: n[3], e: n[4], f: n[5], window: n[6].to_i64() })
+}
+
+/// All that a control takes from the queue from now on is moved by `bend`.
+fn bend_all(native: objc.Ref, bend: Option<Bend>) needs { Kit } {
+    let .Some(b) = bend else { native.set_kept(.None); return }
+    let list = foundation.NsMutableArray.new()
+    for n in [b.a, b.b, b.c, b.d, b.e, b.f, b.window.to_f64()] {
+        let boxed = foundation.NsNumber.with_double(n)
+        list.get().add_object(boxed.get().as_ns_object())
+        boxed.release()
+    }
+    native.set_kept(.Some(list.handle()))
+    list.release()
+}
+
+/// Hand `event` to AppKit where it has what the pointer went down on. Some controls take the rest from the queue themselves, others wait
+/// until it is sent to them, as a slider does.
+fn send_bent(native: objc.Ref, event: appkit.NsEvent) needs { Kit } {
+    let app = native.to<appkit.NsApplication>()
+    match bend_in(native) { .Some(b) => app.send_event(b.moves(event.handle()).to<appkit.NsEvent>()), .None => app.send_event(event) }
+}
+
+/// The next event for us, where it is seen.
+fn next_unbent(native: objc.Ref, wait: f64) -> Option<objc.Owned<appkit.NsEvent>> needs { Kit } {
+    let bend = bend_in(native)
+    if bend is .Some(_) { bend_all(native, .None) }
+    let found = move next_event(native, wait)
+    if bend is .Some(_) { bend_all(native, bend) }
+    move found
+}
+
+/// How far what the pointer went down on is from where AppKit has it.
+fn bend_for<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(app: ui_host.Window<A, Msg, Cmd, Work>, event: appkit.NsEvent, x: f64, y: f64) -> Option<Bend> needs { Kit, Views } {
+    let node = app.pressing()?
+    let view = Views.view_of(node).to<appkit.NsView>()
+    let (high, flipped) = (view.bounds().size.height, view.is_flipped())
+    let spots: Vec<(f64, f64)> = [(x, y), (x + 1.0, y), (x, y - 1.0)]
+    let put: Vec<(f64, f64)> = []
+    for (sx, sy) in spots {
+        let (px, py) = app.scene.point_in(node, sx, sy)
+        let there = view.convert_point_to_view(objc.CgPoint.new(px, if flipped { py } else { high - py }), .None)
+        put.push((there.x, there.y))
+    }
+    let at = event.location_in_window()
+    let bend = Bend.taking((at.x, at.y), put[0], put[1], put[2])?
+    .Some(Bend { window: event.window_number(), ..bend })
+}

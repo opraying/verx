@@ -1,0 +1,246 @@
+/// Opens an app that was compiled to Wasm (`probes/guest_sqlite`, `probes/guest_complex`), works in it and takes the time.
+namespace guest_trial
+
+pub const GUESTS: [(str, str); 2] = [("sqlite", "SQLite notes"), ("complex", "UI demo")]
+const BASIS: u64 = 1469598103934665603
+const FAILED: u64 = 0
+
+/// Times are in nanoseconds.
+pub struct Outcome {
+    pub guest: str
+    /// Opening the file, before anything of the guest runs.
+    pub open: u64 = 0
+    /// That, and the guest making its app.
+    pub load: u64 = 0
+    /// From the bytes of the file to the first drawing operations.
+    pub first: u64 = 0
+    /// Of that, translating functions.
+    pub translate: u64 = 0
+    /// Fusing instructions, after the first frame.
+    pub settle: u64 = 0
+    pub functions: u64 = 0
+    pub words: u64 = 0
+    pub frames: Vec<u64> = []
+    pub inserts: Vec<u64> = []
+    /// The first twenty together.
+    pub twenty: u64 = 0
+    /// Of the drawing operations: those of the first twenty inserts, or of the first frame.
+    pub print: u64 = 0
+    /// What it should be, as another engine found when the guest was packed; 0: not known.
+    pub wanted: u64 = 0
+    pub trouble: str = ""
+}
+
+/// An open guest with what it exports.
+pub struct App { pub guest: guest_vm.Guest, open: u64 = 0, render: u64, read: u64, event: u64, alloc: u64, free: u64, handle: u64 = 0 }
+
+/// `kernel`: with the loop in C where there is one, else with that in Blood.
+pub fn App.open(move data: Vec<u8>, kernel: bool = true, move kept: Option<Vec<u8>> = .None) -> App needs { guest_vm.Kernel } fails { guest_vm.Unsupported } {
+    // The packer had every function checked, and the file lies in the signed app.
+    let t = std.perf.now_ns()
+    let g = guest_vm.Guest.open_as(move data, move kept, guest_vm.How { kernel, installed: true })?
+    let opened = std.perf.now_ns() - t
+    g.tr.fusing = false
+    let open = g.find("guest_open")?
+    let a = App { render: g.find("guest_render")?, read: g.find("guest_read_ops")?, event: g.find("guest_event")?, alloc: g.find("blood_alloc")?, free: g.find("blood_free")?, guest: g, open: opened }
+    a.handle = a.call(open, [(420.0f64).to_bits(), (360.0f64).to_bits()])?
+    a
+}
+
+fn App.call(mut a: App, f: u64, args: [u64]) -> u64 needs { guest_vm.Kernel } fails { guest_vm.Unsupported } {
+    let how = a.guest.call(f, args)
+    if how != .Done { fail guest_vm.Unsupported { what: "stopped: ${how} ${a.guest.tr.problem}", at: f } }
+    a.guest.result()
+}
+
+/// The drawing operations of one frame.
+pub fn App.frame(mut a: App) -> Vec<u8> needs { guest_vm.Kernel } fails { guest_vm.Unsupported } {
+    let h = a.handle
+    if a.call(a.render, [h])? & 0xffff_ffff == FAILED { fail guest_vm.Unsupported { what: "guest_render", at: a.render } }
+    let cap: u64 = 65536
+    loop {
+        let p = a.call(a.alloc, [cap, 16])? & 0xffff_ffff
+        let n = a.call(a.read, [h, p, cap])? & 0xffff_ffff
+        if n < cap {
+            let out = a.guest.memory.view_range(p, p + n).to_vec()
+            let _ = a.call(a.free, [p, cap])?
+            return out
+        }
+        let _ = a.call(a.free, [p, cap])?
+        cap *= 2
+    }
+}
+
+/// Kinds are those in the README of `probes/guest_complex`.
+pub fn App.send(mut a: App, node: u64, kind: u64, text: str) needs { guest_vm.Kernel } fails { guest_vm.Unsupported } {
+    let bytes = std.bytes.of_str(text)
+    let n = bytes.len()
+    let cap = if n == 0 { 1 } else { n }
+    let p = a.call(a.alloc, [cap, 16])? & 0xffff_ffff
+    if n > 0 { let _ = std.slice.copy_bytes(mut a.guest.memory.slice_mut(p, p + n), bytes.view_of()) }
+    let _ = a.call(a.event, [a.handle, node, kind, 0, 0, p, n])?
+    let _ = a.call(a.free, [p, cap])?
+}
+
+/// The node that was created with this kind, or whose text is this.
+fn node_of(ops: str, kind: str, title: str) -> u64 fails { guest_vm.Unsupported } {
+    let hex = std.bytes.Bytes.new()
+    hex.push_str("h")
+    for b in std.bytes.of_str(title) { hex.push_hex(b.to_u64(), 2, .Lower) }
+    let want = hex.into_str_lossy()
+    for line in ops.split("\n") {
+        let f: Vec<str> = []
+        for x in line.split("\t") { f.push(x.clone()) }
+        if f.len() >= 3 && kind != "" && f[0] == "create" && f[2] == kind { return f[1].parse_u64() ?? 0 }
+        if f.len() >= 4 && kind == "" && f[0] == "prop" && (f[2] == "title" || f[2] == "text") && f[3] == want { return f[1].parse_u64() ?? 0 }
+    }
+    fail guest_vm.Unsupported { what: "no node ${kind}${title}", at: 0 }
+}
+
+fn fnv(from: u64, bytes: Vec<u8>) -> u64 {
+    let h = from
+    for b in bytes { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+
+/// Twenty inserts or more into the notes, or frames of the other app.
+pub fn run(move data: Vec<u8>, move kept: Option<Vec<u8>>, guest: str, rounds: u64, wanted: u64, kernel: bool = true) -> Outcome needs { guest_vm.Kernel } {
+    let o = Outcome { guest: guest.clone(), wanted }
+    try { let _ = work(mut o, move data, move kept, rounds, kernel)? } catch { guest_vm.Unsupported { what, at } => o.trouble = "$what ($at)" }
+    o
+}
+
+fn work(mut o: Outcome, move data: Vec<u8>, move kept: Option<Vec<u8>>, rounds: u64, kernel: bool) -> App needs { guest_vm.Kernel } fails { guest_vm.Unsupported } {
+    let t = std.perf.now_ns()
+    let a = App.open(move data, kernel, move kept)?
+    o.load = std.perf.now_ns() - t
+    o.open = a.open
+    let first = a.frame()?
+    o.first = std.perf.now_ns() - t
+    o.translate = a.guest.tr.nanos
+    let s = std.perf.now_ns()
+    a.guest.tr.settle_down()
+    o.settle = std.perf.now_ns() - s
+    o.print = fnv(BASIS, first)
+    if o.guest == "sqlite" {
+        let ops = std.bytes.Bytes.from_vec(first).into_str_lossy()
+        a.send(0, 21, "")?
+        let _ = a.frame()?
+        let field = node_of(ops, "ui:text_field", "")?
+        let add = node_of(ops, "", "Add")?
+        o.print = BASIS
+        for i in 0..rounds {
+            s = std.perf.now_ns()
+            a.send(field, 2, "bench note $i")?
+            a.send(add, 1, "")?
+            let out = a.frame()?
+            let took = std.perf.now_ns() - s
+            o.inserts.push(took)
+            if i < 20 {
+                o.twenty += took
+                o.print = fnv(o.print, out)
+            }
+        }
+    }
+    for _ in 0..rounds {
+        s = std.perf.now_ns()
+        let _ = a.frame()?
+        o.frames.push(std.perf.now_ns() - s)
+    }
+    o.functions = a.guest.tr.functions
+    o.words = a.guest.tr.code.len()
+    a
+}
+
+/// What an installer does: checks the file, works in the app once, and gives back what was translated for that.
+pub fn kept_of(data: Vec<u8>, guest: str) -> Vec<u8> needs { guest_vm.Kernel } fails { guest_vm.Unsupported } {
+    guest_vm.validate_bytes(data.view_of())?
+    let a = work(mut Outcome { guest: guest.clone() }, data.clone(), .None, 20, true)?
+    a.guest.keep()
+}
+
+/// Whether the guest did what it should. With fewer than twenty inserts nobody can tell.
+pub fn Outcome.right(o: Outcome) -> bool { o.trouble.is_empty() && (o.wanted == 0 || o.guest == "sqlite" && o.inserts.len() < 20 || o.print == o.wanted) }
+
+pub fn shown(ns: u64) -> str { "${ns / 1000000}.${ns / 100000 % 10}${ns / 10000 % 10}" }
+
+/// The time that so many of a hundred do not exceed.
+pub fn part(times: Vec<u64>, percent: u64) -> str {
+    if times.is_empty() { return "-" }
+    let t = times.clone()
+    t.sort()
+    shown(t[(t.len() - 1) * percent / 100])
+}
+
+/// Read by scripts/guest.py.
+pub fn Outcome.line(o: Outcome) -> str {
+    if !o.trouble.is_empty() { return "guest ${o.guest} TROUBLE ${o.trouble}" }
+    let said = "guest ${o.guest} open ${shown(o.open)} load ${shown(o.load)} first ${shown(o.first)} translate ${shown(o.translate)} settle ${shown(o.settle)} frame ${part(o.frames, 50)} slow ${part(o.frames, 95)}"
+    let rest = if o.inserts.is_empty() { "" } else { " twenty ${shown(o.twenty)} insert ${part(o.inserts, 50)} worst ${part(o.inserts, 100)}" }
+    "${said}${rest} functions ${o.functions} words ${o.words} print ${o.print}${if o.right() { "" } else { " WRONG" }}"
+}
+
+/// Frames without a pause for so many seconds: how many, and how long they took. Told again and again it shows whether a device slows down.
+pub fn App.steady(mut a: App, seconds: u64) -> str needs { guest_vm.Kernel } fails { guest_vm.Unsupported } {
+    let whole = std.perf.now_ns()
+    let times: Vec<u64> = []
+    while std.perf.now_ns() - whole < seconds * 1000000000 {
+        let s = std.perf.now_ns()
+        let _ = a.frame()?
+        times.push(std.perf.now_ns() - s)
+    }
+    "${times.len()} frames ${part(times, 0)} ${part(times, 50)} ${part(times, 95)}"
+}
+
+/// A guest, what was kept of it and the number that lies beside it: `guest_NAME.wasm`, `guest_NAME.kept` and `guest_NAME.print` in a folder.
+/// `fresh`: without what was kept, as after an update.
+pub fn fetch(folder: str, guest: str, fresh: bool = false) -> Option<(Vec<u8>, Option<Vec<u8>>, u64)> needs { std.sys.Fs } {
+    let data = try { std.sys.Fs.read("$folder/guest_$guest.wasm")? } catch { _ => { return .None } }
+    let print = std.bytes.Bytes.from_vec(std.sys.Fs.read("$folder/guest_$guest.print") ?? []).into_str_lossy()
+    let kept: Option<Vec<u8>> = if fresh { .None } else { (try std.sys.Fs.read("$folder/guest_$guest.kept")).ok() }
+    .Some((data, kept, print.trim().parse_u64() ?? 0))
+}
+
+/// Translates every function, also those that no test calls: what would be refused once somebody gets there, as reason and how often.
+pub fn refused(data: Vec<u8>) -> Vec<str> needs { guest_vm.Kernel } fails { guest_vm.Unsupported } {
+    let g = guest_vm.Guest.open(data.clone())?
+    g.refused()
+}
+
+/// Runs a guest with both loops side by side, and then twenty thousand times takes and gives back memory of the guest, at random. Empty if both left every
+/// byte of the guest's memory the same, else what was not.
+pub fn compare(data: Vec<u8>, kept: Option<Vec<u8>>) -> str needs { guest_vm.Kernel } fails { guest_vm.Unsupported } {
+    let blood = App.open(data.clone(), false, kept.clone())?
+    let c = App.open(data.clone(), true, kept.clone())?
+    if !c.guest.use_kernel { return "there is no loop in C here" }
+    for round in 0u64..12 {
+        if blood.frame()? != c.frame()? { return "the drawing of frame $round" }
+        if round == 0 { blood.guest.tr.settle_down(); c.guest.tr.settle_down() }
+        if blood.guest.memory != c.guest.memory { return "the memory after frame $round" }
+    }
+    let held: Vec<(u64, u64)> = []
+    let seed: u64 = 88172645463325252
+    for step in 0u64..20000 {
+        seed ^= seed << 13
+        seed ^= seed >> 7
+        seed ^= seed << 17
+        if held.len() > 0 && (seed & 3 == 0 || held.len() > 400) {
+            let k = (seed >> 8) % held.len()
+            let (at, size) = held[k]
+            held[k] = held[held.len() - 1]
+            held.truncate(held.len() - 1)
+            let _ = blood.call(blood.free, [at, size])?
+            let _ = c.call(c.free, [at, size])?
+        } else {
+            // Mostly small, some large; now and then with an alignment of up to 256, or one there is not.
+            let size = if seed >> 20 & 15 == 0 { seed >> 30 & 0xffff } else { seed >> 30 & 255 }
+            let align = if seed >> 24 & 7 == 0 { 1u64 << (seed >> 40 & 7) + 1 } else if seed >> 24 & 255 == 1 { 24 } else { 8 }
+            let one = blood.call(blood.alloc, [size, align])? & 0xffff_ffff
+            if one != c.call(c.alloc, [size, align])? & 0xffff_ffff { return "what step $step was given" }
+            if one != 0 { held.push((one, size)) }
+        }
+        if step % 500 == 0 && blood.guest.memory != c.guest.memory { return "the memory after step $step" }
+    }
+    if blood.guest.memory != c.guest.memory { return "the memory at the end" }
+    ""
+}

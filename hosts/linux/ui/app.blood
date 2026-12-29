@@ -1,0 +1,498 @@
+/// The window and the loop. All signals come to one closure while the loop runs; between two runs the app shows what became of
+/// them, so no callback of GTK ever meets the app at work.
+namespace ui_gtk
+
+/// The app and its window.
+struct Stage {
+    window: glib.Ref
+    told: u64 = 0
+    going: bool = true
+    /// The size shown last.
+    width: i32 = 0
+    height: i32 = 0
+    /// Frames are asked for while something moves.
+    ticking: Option<u32> = .None
+    /// Where the pointer is, and what a pinch has made of the size.
+    surface: u32 = 0
+    x: f64 = 0.0
+    y: f64 = 0.0
+    pinched: f64 = 1.0
+    /// Where the mouse was last, as GTK said it.
+    mouse: Option<(f64, f64)> = .None
+    /// Two fingers are on the trackpad; they swipe, and it runs on.
+    fingers: bool = false
+    swipes: bool = false
+    glide: Option<Glide> = .None
+    touch: Option<Touch> = .None
+    hand: ui_host.Finger = ui_host.Finger {}
+    tug: Option<ui_host.Tug> = .None
+    /// What is pressed is on a popover, but GTK says it is on the window under that.
+    lent: bool = false
+    shape: str = ""
+    shell: ui_host.Shell
+    /// The buttons of a window without a title bar, and how high the part is that moves it.
+    buttons: Option<Buttons> = .None
+    bar: f64 = 0.0
+    /// The app draws the bar if it has one, and it does now.
+    by_app: bool = false
+    headed: bool = false
+    /// The pointer is down where that moves a window: on which surface, and where.
+    grip: Option<(u32, f64, f64)> = .None
+    /// The sizes of the further windows shown last.
+    rooms: Vec<(u32, f64, f64)> = []
+    /// What the app was told last, and whether the user had it at the front once.
+    presence: ui_host.Presence = .Front
+    came: bool = false
+    /// Not the user ends the app; and what waits for that.
+    ending: bool = false
+    waits: Vec<(i32, u32)> = []
+}
+
+const FOREVER: f64 = 1.0e9
+/// How far the pointer goes before that moves a window.
+const SLACK: f64 = 4.0
+/// Outside of everything: a pointer that left points nowhere.
+const NOWHERE: f64 = -1.0e6
+
+/// Milliseconds since the machine started.
+fn clock() -> u64 needs { Kit } { (glib.monotonic_time() / 1000).to_u64() }
+
+/// Show `app` in a window until it is closed. Call it on the main thread. `perform` carries out one command and may answer with a
+/// message. `shell` is a title or a `ui_host.Shell`, of which `remembered` is about the size only. Mistakes in the view are written to standard error.
+pub fn run<A: ui_host.App<Msg, Cmd>, Msg, Cmd, S: ui_host.AsShell>(mut app: ui_host.Window<A, Msg, Cmd>, shell: S, perform: |Cmd| -> Option<Msg> from {})
+    needs { Kit, ui_host.Platform, Views, std.sys.Stdio } {
+    let shell = shell.as_shell()
+    if !Views.move_in(shell.id, if shell.id.is_empty() { [] } else { given_addresses() }) { return }
+    let at = raise(mut app, move shell)
+    while at.going {
+        present(mut app, mut at, perform)
+        tell(app, mut at)
+        turn(mut app, mut at)
+    }
+    // What was asked for just before the window closed.
+    present(mut app, mut at, perform)
+    if at.ending { keep(mut app.scene, at.shell) }
+    tell(app, mut at)
+    finish(mut app, at)
+}
+
+/// `run` for an app that works in the background, as `ui_appkit.run_with`.
+pub fn run_with<A: ui_host.App<Msg, Cmd, Work>, Msg: std.Portable + std.Shareable, Cmd, Work: std.Portable + std.Shareable, S: ui_host.AsShell>(
+    mut app: ui_host.Window<A, Msg, Cmd, Work>, shell: S, mut desk: ui_work.Desk<Work, Msg>, perform: |Cmd| -> Option<Msg> from {},
+) needs { Kit, ui_host.Platform, Views, std.sys.Stdio } {
+    let shell = shell.as_shell()
+    if !Views.move_in(shell.id, if shell.id.is_empty() { [] } else { given_addresses() }) { return }
+    let at = raise(mut app, move shell)
+    while at.going {
+        present(mut app, mut at, perform)
+        app.hand_over(mut desk)
+        app.collect(desk)
+        tell(app, mut at)
+        turn(mut app, mut at)
+    }
+    present(mut app, mut at, perform)
+    app.hand_over(mut desk)
+    if at.ending { keep(mut app.scene, at.shell) }
+    tell(app, mut at)
+    finish(mut app, at)
+}
+
+fn raise<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, move shell: ui_host.Shell) -> Stage needs { Kit, Views } {
+    name_program(shell)
+    if shell.shelves_pictures { ui_pictures.shelve(shell.id) }
+    let env = app.scene.env()
+    let by_app = draws_own(shell, here().desk)
+    let (window, buttons) = open_shell(shell, by_app, env.window_width, env.window_height)
+    for name in ["notify::dark", "notify::high-contrast"] { let _ = gobject.connect(kept(adw.StyleManager.default()), name, token(ui_host.ROOT, WOKEN)) }
+    if kept_some(gtk.Settings.default()) is .Some(s) {
+        for name in ["notify::gtk-xft-dpi", "notify::gtk-font-name", "notify::gtk-enable-animations", "notify::gtk-decoration-layout", "notify::gtk-theme-name"] { let _ = gobject.connect(s, name, token(ui_host.ROOT, WOKEN)) }
+    }
+    glib.Handle.wrap<gtk.Window>(window).present()
+    app.scene.keycaps = .Words
+    app.scene.fades_ink = true
+    if by_app { app.scene.leaves_window_head() } else { app.scene.draws_window_bar() }
+    app.scene.run_on(here())
+    app.tick(clock())
+    if take_kept(shell) is .Some(text) { app.hear(.Resumed(text)) }
+    Views.join_session(if shell.id.is_empty() { app_name(shell) } else { shell.id.clone() })
+    Stage { window, shell, buttons, by_app, waits: wait_for_end() }
+}
+
+fn finish<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, at: Stage) needs { Kit, ui_host.Platform, Views } {
+    Views.keep_places()
+    app.stop()
+    stop_waiting(at.waits)
+    let w = glib.Handle.wrap<gtk.Window>(at.window)
+    if at.ticking is .Some(id) { widget(Views.root()).remove_tick_callback(id) }
+    remember(at.shell, w)
+    if kept_some(widget(Views.root()).parent()) is .Some(p) && kept_some(adw.ToastOverlay.downcast(p)) is .Some(o) { o.set_child(.None) }
+    if at.buttons is .Some(b) {
+        let inside = match kept_some(adw.Window.downcast(w)) { .Some(a) => kept_some(a.content()), .None => kept_some(w.child()) }
+        if inside is .Some(c) && kept_some(gtk.Overlay.downcast(c)) is .Some(o) { o.set_child(.None) }
+        drop_ref<gtk.WindowControls>(b.start)
+        drop_ref<gtk.WindowControls>(b.end)
+    } else { w.set_child(.None) }
+    w.destroy()
+    drop_ref<gtk.Window>(at.window)
+}
+
+/// Show the app, and again after the commands it asked for.
+fn present<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, perform: |Cmd| -> Option<Msg> from {})
+    needs { Kit, ui_host.Platform, Views } {
+    look(mut app, mut at, Views.presence())
+    sync_stage(mut app, mut at)
+    if app.needs_render() { render_stage(mut app, mut at) }
+    while perform_all(mut app, perform) { show(mut app, mut at) }
+    let wanted = (app.cursor() ?? .Default).to_css()
+    if wanted != at.shape { at.shape = wanted.clone(); Views.point(wanted) }
+    let moves = Views.is_playing() || ui_host.Platform.gpu_plays() || at.glide is .Some(_) || at.tug is .Some(_)
+    let root = widget(Views.root())
+    if moves && at.ticking is .None { at.ticking = .Some(root.add_tick(token(ui_host.ROOT, FRAME))) }
+    if !moves && at.ticking is .Some(id) { root.remove_tick_callback(id); at.ticking = .None }
+}
+
+/// The Linux it runs on, and the desktop.
+pub fn here() -> platform.Platform needs { Kit } {
+    let version = platform.Version.parse(glib.os_info("VERSION_ID") ?? "") ?? platform.Version {}
+    platform.Platform { desk: platform.Desk.named(glib.getenv("XDG_CURRENT_DESKTOP") ?? ""), ..platform.Platform.of(.Linux, version) }
+}
+
+/// Match the layout and the classes to the window and the system, without rendering.
+fn sync_stage<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { Kit, ui_host.Platform, Views } {
+    let root = widget(Views.root())
+    let env = app.scene.env()
+    let dark = kept(adw.StyleManager.default()).dark()
+    let calm = match kept_some(gtk.Settings.default()) { .Some(s) => gobject.get_i64(s, c"gtk-enable-animations") == 0, .None => false }
+    let larger = text_scale()
+    let strong = kept(adw.StyleManager.default()).high_contrast()
+    if env.dark != dark || env.reduce_motion != calm || env.text_scale != larger || env.high_contrast != strong {
+        env.dark = dark
+        env.high_contrast = strong
+        env.text_scale = larger
+        Views.repaint_trays()
+        env.reduce_motion = calm
+        app.scene.set_env(move env)
+    }
+    if Views.know_fonts() { app.scene.measure_all() }
+    app.scene.set_accent(Views.chosen())
+    let (width, height) = (root.width(), root.height())
+    // Until it is on the screen it has no size.
+    if width > 0 && height > 0 {
+        at.width = width
+        at.height = height
+        app.scene.resize(width.to_f64(), height.to_f64(), std.num.max(root.scale_factor(), 1).to_f64())
+    }
+    make_room(mut app, mut at)
+    Views.fit_bars()
+    at.rooms = Views.window_sizes()
+    for (node, w, t) in at.rooms { app.scene.resize_window(node, w, t) }
+}
+
+/// Match the layout and the classes to the window and the system, and show the app.
+fn show<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { Kit, ui_host.Platform, Views } {
+    sync_stage(mut app, mut at)
+    render_stage(mut app, mut at)
+}
+
+/// Show the app, and match what is at the top of the window to it.
+fn render_stage<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { Kit, ui_host.Platform, Views } {
+    let had = Views.has_bar(ui_host.ROOT)
+    app.render()
+    Views.paint(app.scene.palette())
+    // The page that is shown now has its things in a bar of the window.
+    if had != Views.has_bar(ui_host.ROOT) { make_room(mut app, mut at); app.render() }
+    if at.by_app { head_window(mut app, mut at) }
+    if at.buttons is .Some(b) { level(b, app.scene.top_bar()) }
+}
+
+/// The window goes without a title bar as long as the app draws one, and is called what the page that is seen is.
+fn head_window<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { Kit, ui_host.Platform, Views } {
+    let now = Views.head()
+    let w = glib.Handle.wrap<gtk.Window>(at.window)
+    let title = match now { .Some(t) => if t.is_empty() { at.shell.title.clone() } else { t.clone() }, .None => at.shell.title.clone() }
+    if w.title() != .Some(title.clone()) { w.set_title(.Some(title)) }
+    if at.headed == (now is .Some(_)) { return }
+    at.headed = now is .Some(_)
+    if !at.shell.bare { wear_head(w, at.headed) }
+    make_room(mut app, mut at)
+    app.render()
+}
+
+/// What is to stay clear at the top. A bar of the window has buttons of its own, and lies on nothing.
+fn make_room<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { Kit, ui_host.Platform, Views } {
+    let has = Views.has_bar(ui_host.ROOT)
+    let lie = !has && (at.shell.bare || at.headed)
+    if at.buttons is .Some(b) { widget(b.start).set_visible(lie); widget(b.end).set_visible(lie) }
+    let (bar, before, after): (f64, f64, f64) = if !lie { (0.0, 0.0, 0.0) } else { covered(at.buttons) }
+    at.bar = bar
+    app.scene.keep_clear(bar, 0.0, 0.0, 0.0, before, after)
+}
+
+/// How much larger than usual the user wants text. The desktops say it as the resolution of fonts, which is 96 dots as a rule.
+fn text_scale() -> f64 needs { Kit } {
+    let .Some(s) = kept_some(gtk.Settings.default()) else { return 1.0 }
+    let dots = gobject.get_i64(s, c"gtk-xft-dpi")
+    if dots <= 0 { return 1.0 }
+    (std.f64.round(dots.to_f64() / 1024.0 / 96.0 * 100.0) / 100.0).clamp(0.5, 3.0)
+}
+
+/// Write the mistakes found since the last call.
+fn tell<A, Msg, Cmd, Work>(app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { std.sys.Stdio } {
+    for what in app.scene.problems.view_of()[at.told..] { std.sys.Stdio.eprintln("ui: $what") }
+    at.told = app.scene.problems.len()
+}
+
+/// Perform the waiting commands. Returns whether there were any.
+fn perform_all<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, perform: |Cmd| -> Option<Msg> from {}) -> bool {
+    let cmds = move app.todo.cmds
+    app.todo.cmds = []
+    for c in cmds { if perform(c) is .Some(msg) { app.send(move msg) } }
+    !cmds.is_empty()
+}
+
+/// How long to wait when nothing happens, in milliseconds.
+fn patience(due: Option<u64>) -> f64 needs { Kit } {
+    let .Some(at) = due else { return FOREVER }
+    let now = clock()
+    if at > now { (at - now).to_f64() } else { 0.0 }
+}
+
+/// Wait for something to happen, and take it in.
+fn turn<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { Kit, ui_host.Platform, Views } {
+    let wait = if app.has_mail() { 0.0 } else { patience(app.due()).min(if app.scene.is_going() { 16.0 } else { FOREVER }).min(finger_due(at)) }
+    glib.Loop.run_for(std.f64.ceil(wait).to_u32()) { signal =>
+        if Views.draw(signal) {
+            let root = widget(Views.root())
+            // The window has another size.
+            if signal.token % KINDS == UNDER && (root.width() != at.width || root.height() != at.height || Views.window_sizes() != at.rooms) { glib.Loop.quit() }
+        } else {
+            take(mut app, mut at, signal)
+            deliver(mut app)
+            glib.Loop.quit()
+        }
+    }
+    finger_waits(mut app, mut at)
+    deliver(mut app)
+    app.tick(clock())
+}
+
+/// What the controls did goes to the app.
+fn deliver<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>) needs { Views } {
+    for what in Views.take_news() { app.hear(what) }
+    let events = Views.take_events()
+    app.scene.brought_up(Views.front())
+    for e in events { if e.1 is .KeyDown(k) { let _ = app.key(k) } else { let _ = app.event(e.0, e.1) } }
+}
+
+fn take<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, signal: glib.Signal) needs { Kit, ui_host.Platform, Views } {
+    let (surface, what) = ((signal.token / KINDS).to_u32(), signal.token % KINDS)
+    match what {
+        QUIT if surface == ui_host.ROOT => { signal.answer(true); at.going = false }
+        FRAME => if kept_some(widget(Views.root()).frame_clock()) is .Some(c) {
+            let now = c.frame_time().to_f64() / 1.0e6
+            let _ = Views.play(now)
+            if ui_host.Platform.gpu_plays() { app.play_gpu(now) }
+            glide(mut app, mut at, now)
+            goes_back(mut at)
+        }
+        WOKEN => {}
+        ABROAD => { Views.hear_abroad(signal); if Views.is_over() { at.ending = true; at.going = false } }
+        ENDS => {
+            // Its source is gone with that.
+            at.waits.retain({ w => w.0 != surface.to_i32() })
+            at.ending = true
+            at.going = false
+        }
+        RUNG | BUS_RUNG | DONE_RUNG | JUST_RUNG | CALL_RUNG => Views.hear_bell(signal)
+        KEYED => signal.answer(pressed_key(mut app, mut at, signal))
+        UNKEYED => {
+            let (value, _, _) = gtk.EventControllerKey.key_released_from(signal)
+            if key_name(value) == "Space" { let _ = app.space_up() }
+        }
+        // GTK has the pointer come where a finger goes down, and tells once more where the mouse is after each layout.
+        MOVED => if !by_finger(signal) && !(at.touch is .Some(_)) && !(app.scene.by_touch && at.mouse == .Some((signal.f64_at(1), signal.f64_at(2)))) {
+            at.mouse = .Some((signal.f64_at(1), signal.f64_at(2)))
+            let (surface, x, y) = meant(app, at, surface, signal.f64_at(1), signal.f64_at(2))
+            at.surface = surface
+            at.x = x
+            at.y = y
+            if moves_window(mut app, mut at, surface, signal) { return }
+            app.scene.by_touch = false
+            app.note(clock().to_f64(), held_with(signal, 0))
+            app.moved_on(surface, at.x, at.y)
+        }
+        // While something is dragged, what is under the pointer does not count.
+        // It may come after the pointer is known to be on another.
+        LEFT => if surface == at.surface && at.touch is .None && app.drags_on() is .None && !app.is_pressing() {
+            // A popover that opens beside the pointer may say so too, for a moment.
+            let (x, y) = Views.pointer_still_on(surface) ?? (NOWHERE, NOWHERE)
+            app.moved_on(surface, x, y)
+        }
+        PRESSED => press(mut app, mut at, surface, signal)
+        TOUCHED => if at.touch is .Some(t) && by_finger(signal) {
+            if at.grip is .Some(_) && glib.Handle.wrap<gtk.Gesture>(t.gesture).bounding_box_center() is .Some((x, y)) { at.x = x; at.y = y }
+            if !moves_window(mut app, mut at, surface, signal) { finger_moved(mut app, mut at) }
+        }
+        RELEASED => {
+            at.grip = .None
+            if by_finger(signal) {
+                let (_, x, y) = gtk.GestureClick.released_from(signal)
+                app.note(clock().to_f64(), ui_host.Held { clicks: 1 })
+                finger_up(mut app, mut at, x, y)
+                return
+            }
+            let (count, x, y) = gtk.GestureClick.released_from(signal)
+            let (surface, x, y) = meant(app, at, surface, x, y)
+            at.lent = false
+            app.note(clock().to_f64(), held_with(signal, count.to_i64()))
+            app.moved_on(surface, x, y)
+            app.up_on(surface, x, y)
+        }
+        BROKEN => if at.touch is .Some(_) { at.grip = .None; finger_gone(mut app, mut at) } else { at.grip = .None; let _ = app.let_go(surface, at.x, at.y) }
+        WHEELED => signal.answer(wheel(mut app, mut at, signal))
+        FINGERS_DOWN => fingers_down(mut app, mut at)
+        FINGERS_UP => fingers_up(mut app, mut at)
+        FLUNG => flung(mut at, signal)
+        ZOOM_BEGAN => {
+            if at.touch is .Some(_) {
+                finger_gone(mut app, mut at)
+                if signal.object_at<gtk.Gesture>(0) is .Some(g) { if g.get().bounding_box_center() is .Some((x, y)) { at.surface = surface; at.x = x; at.y = y }; g.release() }
+            }
+            at.pinched = 1.0; let _ = app.zoom(at.surface, at.x, at.y, .Start, .Pinch, 0.0)
+        }
+        ZOOMED => {
+            let now = gtk.GestureZoom.scale_changed_from(signal)
+            let part = now / at.pinched - 1.0
+            at.pinched = now
+            let _ = app.zoom(at.surface, at.x, at.y, .Move, .Pinch, part)
+        }
+        HELD => signal.answer_i64(if app.files_over(surface, signal.f64_at(1), signal.f64_at(2)) { 1 } else { 0 })
+        HELD_OFF => app.files_left()
+        LET_GO => {
+            let (value, x, y) = gtk.DropTarget.drop_from(signal)
+            let .Some(v) = move value else { return }
+            signal.answer(app.files_dropped(surface, x, y, paths_in(v.get())))
+            v.release()
+        }
+        ZOOM_ENDED => { let _ = app.zoom(at.surface, at.x, at.y, .End, .Pinch, 0.0) }
+        _ => { let _ = Views.hear(signal) }
+    }
+}
+
+/// Where the pointer really is. When a window is laid out again GTK takes the pointer to be on it, also if a popover is over it
+/// there, and sends what follows to the window until the pointer moves.
+fn meant<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(app: ui_host.Window<A, Msg, Cmd, Work>, at: Stage, surface: u32, x: f64, y: f64) -> (u32, f64, f64) needs { Views } {
+    // What was pressed on the window keeps the pointer.
+    if !at.lent && (app.drags_on() is .Some(_) || app.is_pressing()) { return (surface, x, y) }
+    Views.over(surface) ?? (surface, x, y)
+}
+
+fn press<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, surface: u32, signal: glib.Signal) needs { Kit, ui_host.Platform, Views } {
+    let (count, x, y) = gtk.GestureClick.pressed_from(signal)
+    let under = surface
+    let (surface, x, y) = meant(app, at, surface, x, y)
+    at.lent = surface != under
+    at.surface = surface
+    at.x = x
+    at.y = y
+    app.note(clock().to_f64(), held_with(signal, count.to_i64()))
+    let button = match signal.object_at<gtk.GestureSingle>(0) { .Some(g) => { let b = g.get().current_button(); g.release(); b }, .None => 1u32 }
+    if button == 3u32 && app.ask_on(surface, x, y) { return }
+    if (button == 2u32 || button == 3u32) && surface == ui_host.ROOT && app.scene.is_grip(x, y, at.bar) { Views.title_pressed(surface, signal, button) }
+    if button == 3u32 { return }
+    // Those at the side for the thumb.
+    if button == 8u32 { let _ = app.back(.Done); return }
+    if button == 9u32 { let _ = app.forward(); return }
+    if button != 1u32 { return }
+    let finger = by_finger(signal)
+    if finger { finger_down(mut app, mut at, signal) } else { app.scene.by_touch = false; app.moved_on(surface, x, y) }
+    let control = if finger { at.touch is .Some(t) && t.held } else { app.down_on(surface, x, y) }
+    // As in a browser, a press beside a field ends typing. A popover may only help with that.
+    if !finger && !control && app.scene.focused() is .Some(_) { Views.unfocus(surface) }
+    if !finger && !held_with(signal, 0).shift { Views.unselect() }
+    if app.moves_window() || (surface == ui_host.ROOT && y < at.bar && !control && !app.is_pressing() && !app.is_selecting()) {
+        if count == 2 { let _ = app.cancel(); Views.title_pressed_twice(surface) } else { at.grip = .Some((surface, x, y)) }
+    }
+}
+
+/// Whether the desktop moves the window from here on, because it was taken where that does.
+fn moves_window<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, surface: u32, signal: glib.Signal) -> bool needs { Kit, Views } {
+    let .Some((on, x, y)) = at.grip else { return false }
+    if on != surface || (at.x - x).abs() + (at.y - y).abs() <= SLACK { return false }
+    at.grip = .None
+    at.touch = .None
+    // The pointer coming up is not reported.
+    let _ = app.cancel()
+    Views.move_window(surface, signal)
+    true
+}
+
+/// What is held down with an event. Control does here what Command does on a Mac.
+fn held_with(signal: glib.Signal, clicks: i64) -> ui_host.Held needs { Kit } {
+    let .Some(from) = signal.object_at<gtk.EventController>(0) else { return ui_host.Held { clicks } }
+    let keys = from.get().current_event_state()
+    from.release()
+    ui_host.Held { cmd: keys.contains(.ControlMask), ctrl: false, alt: keys.contains(.AltMask), shift: keys.contains(.ShiftMask), clicks }
+}
+
+fn key_name(value: u32) -> str needs { Kit } {
+    match gdk.keyval_name(value) ?? "" {
+        "Return" | "KP_Enter" | "ISO_Enter" => "Enter"
+        "Tab" | "ISO_Left_Tab" | "KP_Tab" => "Tab"
+        "space" | "KP_Space" => "Space"
+        "BackSpace" => "Backspace"
+        "Escape" => "Escape"
+        "Home" | "KP_Home" => "Home"
+        "End" | "KP_End" => "End"
+        "Page_Up" | "KP_Page_Up" | "Prior" => "PageUp"
+        "Page_Down" | "KP_Page_Down" | "Next" => "PageDown"
+        "Delete" | "KP_Delete" => "Delete"
+        "Left" | "KP_Left" => "ArrowLeft"
+        "Right" | "KP_Right" => "ArrowRight"
+        "Up" | "KP_Up" => "ArrowUp"
+        "Down" | "KP_Down" => "ArrowDown"
+        "XF86Back" => "BrowserBack"
+        "XF86Forward" => "BrowserForward"
+        _ => { let c = gdk.keyval_to_unicode(value); if c == 0u32 { "" } else { std.text.from_scalar(c) } }
+    }
+}
+
+/// Whether the app took the key, so that nothing else gets it. In the order of `ui_appkit`.
+fn pressed_key<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, signal: glib.Signal) -> bool needs { Kit, ui_host.Platform, Views } {
+    // A dialog of the system lies over the content, in the same window.
+    if Views.is_focus_elsewhere() { return false }
+    let (value, _, keys) = gtk.EventControllerKey.key_pressed_from(signal)
+    let key = key_name(value)
+    let name = gdk.keyval_name(value) ?? ""
+    if (name == "Menu" || name == "F10" && keys.contains(.ShiftMask)) && app.ask_by_key() { return true }
+    // In an app that says what filling the screen is to it.
+    if name == "F11" && !(keys.contains(.ControlMask) || keys.contains(.AltMask) || keys.contains(.ShiftMask)) && app.scene.wants_full() is .Some(_) { Views.turn_full(); return true }
+    // Return and Escape too: they end the word, not the dialog.
+    if key.is_empty() || Views.is_composing() { return false }
+    let chord = ui_host.Chord { cmd: keys.contains(.ControlMask), ctrl: false, alt: keys.contains(.AltMask), shift: keys.contains(.ShiftMask), key: std.text.lower(key) }
+    app.note(clock().to_f64(), ui_host.Held { cmd: chord.cmd, ctrl: false, alt: chord.alt, shift: chord.shift, clicks: 0 })
+    let plain = !(chord.cmd || chord.alt)
+    if plain && key == "Escape" && (app.cancel() || app.dismiss()) { return true }
+    // It has every key but shortcuts for itself.
+    if app.scene.is_browsing() && !chord.cmd { return false }
+    if app.text_key(chord) || chord.as_ctrl() is .Some(c) && app.text_key(c) { return true }
+    // A plain key is for what has the focus, and a shortcut only when nothing is typed into.
+    if (!plain || (app.scene.focused() is .None && !app.has_key_popover())) && (app.chord(chord) || chord.as_ctrl() is .Some(c) && app.chord(c)) { return true }
+    if app.back_by_key(chord) { return true }
+    if chord.cmd && chord.key == "c" && Views.copy_selected() { return true }
+    if chord.cmd && chord.key == "w" && app.scene.front() != ui_host.ROOT { let _ = app.event(app.scene.front(), .Dismiss); return true }
+    if chord.cmd && (chord.key == "q" || chord.key == "w") { at.going = false; return true }
+    if app.key(key) { return true }
+    if plain && key == "Escape" && Views.is_sheet(app.scene.front()) { let _ = app.event(app.scene.front(), .Dismiss); return true }
+    // GTK does not know that a dialog is in front of the rest of the window.
+    if plain && key == "Tab" && app.scene.tab_stop(chord.shift) is .Some(n) { Views.tab_to(n); return true }
+    if plain && key == "Space" && app.space_down() { return true }
+    if plain && key == "Enter" && app.scene.focused() is .Some(f) && app.scene.is_button(f) { let _ = app.activate(); return true }
+    app.scroll_by_key(key)
+}
+
+/// Only what may be called on any thread, so that background work can end the wait of the loop.
+pub shareable extern service WakeSys { fn after(ms: u32, token: u64) -> u32 = "blood_glib_after" }
+
+/// End the wait of `run` or `run_with`. For any thread, once the app is running.
+pub fn wake() needs { WakeSys } { let _ = WakeSys.after(0u32, token(ui_host.ROOT, WOKEN)) }

@@ -1,0 +1,262 @@
+/// For a window that draws all of its content by itself: tells programs for people who cannot see what is in it. Of buttons and
+/// fields of Windows' own they know without.
+///
+///     let told = automation.Drawn.new(hwnd)?
+///     told.show([automation.Part { id: 1, kind: .ButtonControlTypeId, name: "Play", at: around, can_press: true }])
+///
+///     // in the closure of the loop
+///     if told.hears(m) { return }
+///     if automation.pressed(m) is .Some(id) { … }
+///
+/// `show` anew whenever something else is drawn.
+namespace automation
+
+/// Something that a person could point to.
+pub struct Part {
+    /// A number of your own that stays the same for as long as it is the same thing. Not 0.
+    pub id: i32,
+    /// The part that it is in, which comes before it in the list. 0 is the window.
+    pub within: i32 = 0,
+    pub kind: ControlTypeId,
+    pub name: str,
+    /// What is in it, as the text of a field.
+    pub value: str = "",
+    /// In dots, from the upper left of the inside of the window.
+    pub at: win32.Rect,
+    pub can_press: bool = false,
+    pub can_focus: bool = false,
+    pub is_enabled: bool = true,
+}
+
+@derive(bind.Pack) struct Told { id: i32, within: i32, kind: i32, name: str, value: str, left: i32, top: i32, right: i32, bottom: i32, can_press: bool, can_focus: bool, is_enabled: bool }
+
+/// Kept with the object that stands for the window.
+@derive(bind.Pack) struct Whole { hwnd: u64, part: win32.Made, all: Vec<Told>, focus: i32 }
+
+/// Kept with one that stands for a part: which one, and the address of the window's, which it keeps alive.
+@derive(bind.Pack) struct One { id: i32, whole: u64 }
+
+pub linear struct Drawn { priv root: win32.Owned<IRawElementProviderSimple>, priv hwnd: win32.Hwnd }
+
+const PRESSED: u64 = 0xFFFF_FFFF_0000_0101
+const FOCUSED: u64 = 0xFFFF_FFFF_0000_0102
+
+/// The part that such a program pressed, for its user.
+pub fn pressed(m: windowing.Message) -> Option<i32> { if m.id == windowing.TOLD && m.wparam == PRESSED { .Some(m.lparam.to_i32()) } else { .None } }
+
+/// The part that is to have the focus. Say with `Drawn.focus` that it has it.
+pub fn focused(m: windowing.Message) -> Option<i32> { if m.id == windowing.TOLD && m.wparam == FOCUSED { .Some(m.lparam.to_i32()) } else { .None } }
+
+/// On a thread where `com.start` was called. The window can have only one.
+pub fn Drawn.new(hwnd: win32.Hwnd) -> Drawn needs { Automation, std.Unsafe } fails { win32.Error } {
+    let made = try { (window_class()?, part_class()?) } catch { win32.ClassError { .. } => fail win32.Error { code: E_FAIL } }
+    let root = made.0.make<IRawElementProviderSimple>()?
+    let _ = win32.set_state(root.get(), Whole { hwnd: hwnd.raw, part: made.1, all: [], focus: 0 })
+    Drawn { root: move root, hwnd }
+}
+
+/// What is in the window now, in the order in which it is to be read.
+pub fn Drawn.show(d: Drawn, parts: [Part]) needs { Automation, std.Unsafe } {
+    let w = whole_of(d.root.get()) ?? return
+    let all = [Told {
+        id: p.id, within: p.within, kind: p.kind.to_raw(), name: p.name.clone(), value: p.value.clone(),
+        left: p.at.left, top: p.at.top, right: p.at.right, bottom: p.at.bottom,
+        can_press: p.can_press, can_focus: p.can_focus, is_enabled: p.is_enabled,
+    } for p in parts]
+    let is_new = [(t.id, t.within) for t in all] != [(t.id, t.within) for t in w.all]
+    w.all = all
+    let _ = win32.set_state(d.root.get(), w)
+    if is_new && clients_are_listening() {
+        let none = 0i32
+        // If nobody hears it, nothing is lost.
+        try { raise_structure_changed_event(d.root.get(), .ChildrenInvalidated, mut none, 0)? } catch { win32.Error { .. } => {} }
+    }
+}
+
+/// Says that a part has the focus now, or with 0 that none has.
+pub fn Drawn.focus(d: Drawn, id: i32) needs { Automation, std.Unsafe } {
+    let w = whole_of(d.root.get()) ?? return
+    w.focus = id
+    let _ = win32.set_state(d.root.get(), w)
+    if !clients_are_listening() || id == 0 { return }
+    try {
+        let part = part_of(d.root.get(), id)?
+        defer part.release()
+        let simple = win32.needed(win32.cast<IRawElementProviderSimple, IRawElementProviderFragment>(part.get()))?
+        defer simple.release()
+        raise_automation_event(simple.get(), .AutomationFocusChangedEventId)?
+    } catch { win32.Error { .. } => {} }
+}
+
+/// Answers such a program that asks for the window. For every message, or at least `WM_GETOBJECT`.
+pub fn Drawn.hears(d: Drawn, m: windowing.Message) -> bool needs { Automation } {
+    if m.id != windowing.WM_GETOBJECT || m.hwnd != d.hwnd || (m.lparam & 0xFFFF_FFFF) != (UiaRootObjectId.to_i64() & 0xFFFF_FFFF) { return false }
+    m.answer(return_raw_element_provider(m.hwnd, m.wparam, m.lparam, d.root.get()))
+    true
+}
+
+/// When the window goes, at `WM_DESTROY`.
+pub fn Drawn.close(move d: Drawn) needs { Automation } {
+    let Drawn { root, hwnd } = d
+    // Those that still have it are told to let go.
+    try { disconnect_provider(root.get())? } catch { win32.Error { .. } => {} }
+    root.release()
+}
+
+// The window
+
+fn whole_of<T: win32.Interface>(this: T) -> Option<Whole> needs { win32.Classes } { win32.state<Whole, T>(this) }
+
+fn window_class() -> win32.Made needs { Automation, std.Unsafe } fails { win32.ClassError } {
+    let c = win32.Class.new()
+    IRawElementProviderSimple.when_provider_options(mut c, { _ => .Ok(HERE) })
+    IRawElementProviderSimple.when_pattern_provider(mut c, { _, _ => .Ok(.None) })
+    // Windows knows the title, and all else there is to say of a window.
+    IRawElementProviderSimple.when_property_value(mut c, { _, _ => .Ok(com.Variant.zero()) })
+    IRawElementProviderSimple.when_host_raw_element_provider(mut c, { this => try {
+        let w = whole_of(this) ?? fail gone()
+        .Some(host_provider_from_hwnd(win32.Hwnd { raw: w.hwnd })?)
+    } })
+    IRawElementProviderFragment.when_navigate(mut c, { this, to => try {
+        let w = whole_of(this) ?? fail gone()
+        beside(this, w, 0, to)?
+    } })
+    IRawElementProviderFragment.when_runtime_id(mut c, { _, out => win32.put<u64>(out, 0); .Ok(()) })
+    IRawElementProviderFragment.when_bounding_rectangle(mut c, { _ => .Ok(UiaRect.ZERO) })
+    IRawElementProviderFragment.when_embedded_fragment_roots(mut c, { _, out => win32.put<u64>(out, 0); .Ok(()) })
+    IRawElementProviderFragment.when_set_focus(mut c, { _ => .Ok(()) })
+    IRawElementProviderFragment.when_fragment_root(mut c, { this => try { win32.needed(win32.cast<IRawElementProviderFragmentRoot, IRawElementProviderFragment>(this))? } })
+    IRawElementProviderFragmentRoot.when_element_provider_from_point(mut c, { this, x, y => try {
+        let w = whole_of(this) ?? fail gone()
+        let p = win32.Point { x: x.to_i32(), y: y.to_i32() }
+        if !gdi.screen_to_client(win32.Hwnd { raw: w.hwnd }, mut p) { fail gone() }
+        let found = 0
+        // What comes later is above what comes before, or in it.
+        for t in w.all { if p.x >= t.left && p.x < t.right && p.y >= t.top && p.y < t.bottom { found = t.id } }
+        if found == 0 { .None } else { .Some(part_of(this, found)?) }
+    } })
+    IRawElementProviderFragmentRoot.when_focus(mut c, { this => try {
+        let w = whole_of(this) ?? fail gone()
+        if w.focus == 0 { .None } else { .Some(part_of(this, w.focus)?) }
+    } })
+    c.finish()?
+}
+
+/// The calls come on the thread of the window, when it hears its messages.
+const HERE: std.Flags<ProviderOptions> = std.Flags.of(ProviderOptions.ServerSideProvider).with(.UseComThreading)
+
+const E_FAIL: i32 = -2147467259
+
+/// What is asked of is there no more.
+fn gone() -> win32.Error { win32.Error { code: -2147220991 } }
+
+/// An object for a part. Windows tells by the numbers whether two are the same.
+fn part_of<T: win32.Interface>(whole: T, id: i32) -> win32.Owned<IRawElementProviderFragment> needs { win32.Win32 } fails { win32.Error } {
+    let w = whole_of(whole) ?? fail gone()
+    let part = w.part.make<IRawElementProviderFragment>()?
+    defer part.release()
+    let kept = win32.needed(win32.cast<IRawElementProviderFragmentRoot, T>(whole))?
+    let _ = win32.set_state(part.get(), One { id, whole: kept.into_ref().address() })
+    part.share()
+}
+
+/// The one that is there from `id`. Of the window only what is in it is asked: Windows knows what is around.
+fn beside<T: win32.Interface>(whole: T, w: Whole, id: i32, to: NavigateDirection) -> Option<win32.Owned<IRawElementProviderFragment>> needs { win32.Win32 } fails { win32.Error } {
+    let within = 0
+    for t in w.all { if t.id == id { within = t.within } }
+    if to is .Parent {
+        if id == 0 { return .None }
+        if within == 0 { return win32.cast<IRawElementProviderFragment, T>(whole) }
+        return .Some(part_of(whole, within)?)
+    }
+    let is_down = to is .FirstChild | .LastChild
+    if id == 0 && !is_down { return .None }
+    let row: Vec<i32> = []
+    for t in w.all { if t.within == (if is_down { id } else { within }) { row.push(t.id) } }
+    let at = 0i64
+    for i in 0..row.len() { if row[i] == id { at = i.to_i64() } }
+    let i = match to {
+        .FirstChild => 0i64
+        .LastChild => row.len().to_i64() - 1
+        .NextSibling => at + 1
+        _ => at - 1
+    }
+    if i < 0 || i >= row.len().to_i64() { return .None }
+    .Some(part_of(whole, row[i.to_u64()])?)
+}
+
+// What is in it
+
+fn part_class() -> win32.Made needs { Automation, std.Unsafe } fails { win32.ClassError } {
+    let c = win32.Class.new()
+    IRawElementProviderSimple.when_provider_options(mut c, { _ => .Ok(HERE) })
+    IRawElementProviderSimple.when_pattern_provider(mut c, { this, asked => try {
+        let (_, t) = told_of(this)?
+        if asked is .InvokePatternId && t.can_press || asked is .ValuePatternId && !t.value.is_empty() { win32.cast<win32.IUnknown, IRawElementProviderSimple>(this) } else { .None }
+    } })
+    IRawElementProviderSimple.when_property_value(mut c, { this, asked => try {
+        let (w, t) = told_of(this)?
+        match asked {
+            .ControlTypePropertyId => com.Variant.of_i32(t.kind)
+            .NamePropertyId => com.Variant.of_str(t.name)
+            .IsEnabledPropertyId => com.Variant.of_bool(t.is_enabled)
+            .IsKeyboardFocusablePropertyId => com.Variant.of_bool(t.can_focus)
+            .HasKeyboardFocusPropertyId => com.Variant.of_bool(w.focus == t.id)
+            _ => com.Variant.zero()
+        }
+    } })
+    IRawElementProviderSimple.when_host_raw_element_provider(mut c, { _ => .Ok(.None) })
+    IRawElementProviderFragment.when_navigate(mut c, { this, to => try {
+        let (w, t) = told_of(this)?
+        beside(whole_at(this)?, w, t.id, to)?
+    } })
+    IRawElementProviderFragment.when_runtime_id(mut c, { this, out => try {
+        let (_, t) = told_of(this)?
+        let numbers = Arrays.new(3, 0, 2)
+        let _ = Arrays.put(numbers, [0], [UiaAppendRuntimeId.to_i32()])
+        let _ = Arrays.put(numbers, [1], [t.id])
+        win32.put<u64>(out, numbers)
+    } })
+    IRawElementProviderFragment.when_bounding_rectangle(mut c, { this => try {
+        let (w, t) = told_of(this)?
+        let p = win32.Point { x: t.left, y: t.top }
+        if !gdi.client_to_screen(win32.Hwnd { raw: w.hwnd }, mut p) { fail gone() }
+        UiaRect { left: p.x.to_f64(), top: p.y.to_f64(), width: (t.right - t.left).to_f64(), height: (t.bottom - t.top).to_f64() }
+    } })
+    IRawElementProviderFragment.when_embedded_fragment_roots(mut c, { _, out => win32.put<u64>(out, 0); .Ok(()) })
+    IRawElementProviderFragment.when_set_focus(mut c, { this => try {
+        let (_, t) = told_of(this)?
+        windowing.tell(this, FOCUSED, t.id.to_i64())
+    } })
+    IRawElementProviderFragment.when_fragment_root(mut c, { this => try { win32.keep(whole_at(this)?) } })
+    IInvokeProvider.when_invoke(mut c, { this => try {
+        let (_, t) = told_of(this)?
+        if !t.is_enabled { fail win32.Error { code: -2147220992 } }
+        windowing.tell(this, PRESSED, t.id.to_i64())
+    } })
+    IValueProvider.when_value(mut c, { this => try { let (_, t) = told_of(this)?; t.value.clone() } })
+    IValueProvider.when_is_read_only(mut c, { _ => .Ok(true) })
+    IValueProvider.when_set_value(mut c, { _, _ => .Err(win32.Error { code: -2147220992 }) })
+    c.when_gone({ this => if win32.state<One, win32.IUnknown>(this) is .Some(o) {
+        win32.adopted<win32.IUnknown>(win32.Ref.from_address(o.whole)).release()
+    } })
+    c.finish()?
+}
+
+fn whole_at<T: win32.Interface>(part: T) -> IRawElementProviderFragmentRoot needs { win32.Classes, std.Unsafe } fails { win32.Error } {
+    let o = win32.state<One, T>(part) ?? fail gone()
+    win32.Interface.wrap(win32.Ref.from_address(o.whole))
+}
+
+/// What the program said last of it. It may have said that there is none any more.
+fn told_of<T: win32.Interface>(part: T) -> (Whole, Told) needs { win32.Classes, std.Unsafe } fails { win32.Error } {
+    let o = win32.state<One, T>(part) ?? fail gone()
+    let w = whole_of(whole_at(part)?) ?? fail gone()
+    for t in w.all { if t.id == o.id { let found = t.clone(); return (w, found) } }
+    fail gone()
+}
+
+extern service Arrays {
+    fn new(vt: u16, from: i32, count: u32) -> u64 = "SafeArrayCreateVector"
+    fn put(array: u64, @ptr index: [i32], @ptr value: [i32]) -> i32 = "SafeArrayPutElement"
+}

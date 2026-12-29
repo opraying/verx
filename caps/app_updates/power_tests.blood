@@ -1,0 +1,178 @@
+/// The power goes at each step of all that is done, and then comes back.
+namespace app_updates
+
+struct Power { at: u64, how: u64, n: std.sync.Atomic<u64> }
+/// 0: it is done; 1: it is not; 2: half of it is; 3: it is done, and nobody hears of it.
+fn Power.step(p: Power) -> u64 { let n = p.n.fetch_add(1, .AcqRel) + 1; if n < p.at { 0 } else if n > p.at { 1 } else { p.how } }
+fn Power.before(p: Power) fails { std.sys.IoError } { let k = p.step(); if k != 0 { fail gone() } }
+fn gone() -> std.sys.IoError { std.sys.io(.Invalid, "the power is gone") }
+
+layer Cut(p: Power): std.sys.Fs needs { std.sys.Fs } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { p.before()?; std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let k = p.step()
+        if k == 1 { fail gone() }
+        std.sys.Fs.write_all(fd, if k == 2 { bytes[0..bytes.len() / 2] } else { bytes })?
+        if k != 0 { fail gone() }
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { let k = p.step(); if k == 1 || k == 2 { fail gone() }; std.sys.Fs.rename(from, to)?; if k == 3 { fail gone() } }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { let k = p.step(); if k == 1 || k == 2 { fail gone() }; std.sys.Fs.rename_os(from, to)?; if k == 3 { fail gone() } }
+    fn exchange(a: str, b: str) fails { std.sys.IoError } { let k = p.step(); if k == 1 || k == 2 { fail gone() }; std.sys.Fs.exchange(a, b)?; if k == 3 { fail gone() } }
+    fn symlink(target: str, link: str) fails { std.sys.IoError } { p.before()?; std.sys.Fs.symlink(target, link)? }
+    fn remove(path: str) fails { std.sys.IoError } { p.before()?; std.sys.Fs.remove(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } {
+        let k = p.step()
+        if k == 1 { fail gone() }
+        // Who the app is goes first, and most of it stays.
+        if k == 2 { std.sys.Fs.remove("$path/other.app/about") ?? (); fail gone() }
+        std.sys.Fs.remove_tree(path)?
+        if k == 3 { fail gone() }
+    }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { p.before()?; std.sys.Fs.make_dir_all(path)? }
+    ..
+}
+
+@derive(Eq, Copy, Show)
+enum Work { Fetch, FetchAgain, Renew, Live, Die }
+
+fn struck(work: Work, bad: u64, power: Power) needs { http.Client, std.sys.Clock, std.sys.Fs, System } {
+    provide { Cut(power) } { match work {
+        .Fetch | .FetchAgain => { let _ = why() }
+        .Renew => { let _ = renews() }
+        .Live | .Die => { let _ = opened(bad) }
+    } }
+}
+
+/// One interruption and the life after it. False when the work was done before the power went.
+fn interrupted(work: Work, cut: u64, how: u64) -> bool needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Fs, System } fails { std.sys.IoError, tar.Error } {
+    let bad: u64 = if work == .Die { 3 } else { 0 }
+    lay_first()?
+    if work == .FetchAgain { serves_app(2)?; assert why() == "ready 2" }
+    serves_app(3)?
+    if work == .Renew || work == .Live || work == .Die { assert why() == "ready 3" }
+    if work == .Live || work == .Die { assert renews() is .Ok(_) }
+    let power = Power { at: cut, how, n: std.sync.Atomic.new(0u64) }
+    struck(work, bad, power)
+    let was_cut = power.n.load(.Acquire) >= cut
+    comes_back()
+    // Whatever happened, there is one whole app, and it can be opened.
+    let first = runs()
+    assert first == 1 || first == 3
+    if work == .Fetch || work == .FetchAgain { assert first == 1 }
+    let then = opened(bad)
+    assert then == 1 || then == 3 && bad == 0
+    if work == .Live { assert then == 3 && tidy() }
+    if work == .Die { assert then == 1 && tidy() && why() == "nothing" && opened(bad) == 1 && Place.new(DATA).failed() == .Some("1.3.0") }
+    // One that did not get there can still come.
+    if then == 1 && bad == 0 { assert why() == "ready 3" && renews() is .Ok(_) && opened(bad) == 3 && tidy() }
+    was_cut
+}
+
+fn all_of(work: Work, held: bool = false) needs { http.Client, http.ClientStubCtrl, std.sys.Clock, std.sys.Fs, System } fails { std.sys.IoError, tar.Error } {
+    for how in 1..4u64 {
+        let cut: u64 = 1
+        loop {
+            let went_on = if held { provide { std.sys.MemFs } { provide { Plain(false) } { provide { Fake } { provide { Held } { interrupted(work, cut, how)? } } } } } else { provide { std.sys.MemFs } { provide { Fake } { interrupted(work, cut, how)? } } }
+            if !went_on { break }
+            cut += 1
+        }
+        assert cut > 3
+    }
+}
+
+test "the power goes while a version is fetched" { provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } { provide { Fake } { all_of(.Fetch)?; all_of(.FetchAgain)? } } }
+test "the power goes while a version is put in place" { provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } { provide { Fake } { all_of(.Renew)? } } }
+test "the power goes while a version shows that it is well" { provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } { provide { Fake } { all_of(.Live)? } } }
+test "the power goes while a version falls and the old one is put back" { provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } { provide { Fake } { all_of(.Die)? } } }
+
+test "the power goes while a copy puts a version in place" { provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } { provide { Fake } { all_of(.Renew, true)?; all_of(.Live, true)? } } }
+test "the power goes while a copy puts the old one back" { provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } { provide { Fake } { all_of(.Die, true)? } } }
+
+/// A volume that cannot exchange, and where nobody moves the app while `/running` is there. `stubborn`: and does not let the new one in either.
+layer Plain(stubborn: bool): std.sys.Fs needs { std.sys.Fs } {
+    fn exchange(_a: str, b: str) fails { std.sys.IoError } { fail std.sys.io_of(std.os.ENOTSUP, b) }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { if stubborn && from.ends_with("other.app") || from == APP && there("/running") { fail gone() }; std.sys.Fs.rename(from, to)? }
+    ..
+}
+
+test "a volume that cannot exchange gets there with two steps, and back when the second fails" {
+    for stubborn in [false, true] {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } { provide { Plain(stubborn) } { provide { Fake } {
+            lay_first()?
+            serves_app(3)?
+            assert why() == "ready 3"
+            if stubborn { assert renews() is .Err(.Disk(_)) && runs() == 1 && opened(0) == 1 && Place.new(DATA).ready() == .Some("1.3.0") } else { assert renews() is .Ok(_) && runs() == 3 && opened(3) == 1 && tidy() }
+        } } }
+    }
+}
+
+test "a hidden room beside the app" { assert other_of("/Apps/My Notes.app") == "/Apps/.My Notes.app.update/other.app" && room_of("/A.app") == "/.A.app.update" }
+
+test "what is said to be ready is on the disk, also when the power goes right then" {
+    for seed in 0..40u64 {
+        provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sim.SimDisk } {
+            provide { std.sys.SimFs } { provide { Fake } {
+                lay_first()?
+                for f in ["$APP/about", "$APP/run"] { std.sys.Fs.write_durable(f, std.sys.Fs.read(f)?, .Stable)? }
+                for d in [APP, "/Apps", "/data", DATA, "/"] { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(d))? }
+                let f = packed([at("New.app/"), at("New.app/about", about(3)), at("New.app/run", "program")])?
+                serves(signed(release(3, f)), 3, f)
+                assert why() == "ready 3"
+                if seed % 2 == 1 { assert renews() is .Ok(_) }
+            } }
+            std.sim.Disk.crash(seed)
+            provide { std.sys.SimFs } { provide { Fake } {
+                assert runs() == (if seed % 2 == 1 { 3u64 } else { 1u64 })
+                if seed % 2 == 0 { assert renews() is .Ok(_) }
+                assert opened(0) == 3 && tidy()
+            } }
+        }
+    }
+}
+
+test "an app that holds its folder is exchanged by a copy, once it has ended" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } { provide { Plain(false) } { provide { Fake } { provide { Held } {
+        lay_first()?
+        serves_app(2)?
+        assert why() == "ready 2"
+        // It cannot start the copy: nothing has changed.
+        std.sys.Fs.write("/Apps/sick", [])?
+        assert (try Place.new(DATA).renew(true)) is .Err(.Disk(_)) && Place.new(DATA).ready() == .Some("1.2.0")
+        std.sys.Fs.remove("/Apps/sick")?
+        assert (try Place.new(DATA).renew(true)) == .Ok(.Restarts) && runs() == 1
+        assert std.sys.Fs.read_text("/started")? == "$DATA/watcher/app/run --look-after-update $DATA 7 open" && std.sys.Fs.read_text("$DATA/watcher/app/about")? == about(1)
+        look_after(DATA, 7, false)
+        assert runs() == 2 && !there("/reminder")
+        // Reminded although it was done: the two are not exchanged once more.
+        look_after(DATA, 0, false)
+        assert runs() == 2 && opened(0) == 2 && tidy()
+        lives(0)
+        assert !there("$DATA/watcher")
+        serves_app(3)?
+        assert why() == "ready 3" && renews() is .Ok(_) && runs() == 3 && opened(3) == 2 && tidy() && Place.new(DATA).failed() == .Some("1.3.0")
+    } } } }
+}
+
+test "an app that something holds for too long stays as it is" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } { provide { Plain(false) } { provide { Fake } { provide { Held } {
+        lay_first()?
+        serves_app(3)?
+        std.sys.Fs.write("/running", [])?
+        assert why() == "ready 3" && renews() is .Ok(_) && runs() == 1 && Place.new(DATA).ready() == .Some("1.3.0") && !there("/reminder")
+        std.sys.Fs.remove("/running")?
+        assert renews() is .Ok(_) && runs() == 3
+        // The new one falls, and cannot be moved: it stays, as an app that opens.
+        std.sys.Fs.write("/running", [])?
+        assert opened(3) == 3 && !there("/reminder")
+    } } } }
+}
+
+test "a start in the middle of it counts: the copy lets the old one run" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()), std.sys.Clock.Test, std.sys.MemFs } { provide { Plain(false) } { provide { Fake } { provide { Held } {
+        lay_first()?
+        serves_app(2)?
+        assert why() == "ready 2" && (try Place.new(DATA).renew(false)) is .Ok(_) && begin_as(Place.new(DATA)).leave is .None
+        look_after(DATA, 7, false)
+        assert runs() == 1 && Place.new(DATA).ready() == .Some("1.2.0")
+    } } } }
+}

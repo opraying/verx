@@ -1,0 +1,164 @@
+/// The notifications of the desktop, over the bus.
+///
+/// ```blood
+/// provide { ui_gtk.NoPages, ui_gtk.GTK, notices_fdo.Bus } { app() }
+/// ```
+///
+/// A click on a message brings the window to the front, as elsewhere. An app in a sandbox (Flatpak) has to ask its portal instead, which is not here yet.
+namespace notices_fdo
+
+const NAME: str = "org.freedesktop.Notifications"
+const PATH: str = "/org/freedesktop/Notifications"
+/// What the desktop calls a click on the message itself.
+const CLICK: str = "default"
+
+pub layer Bus: notices.Notices needs { ui_gtk.Kit, ui_gtk.Views } {
+    let board: std.sync.Mutex<Board> = std.sync.Mutex.new(Board {});
+    defer closed(board);
+    fn post(n: notices.Notice) { board.with { mut b => b.post(n) } }
+    fn news() -> Vec<notices.News> { board.with { mut b => b.news() } }
+    fn remove(id: str) { board.with { mut b => b.remove(.Some(id.clone())) } }
+    fn remove_all() { board.with { mut b => b.remove(.None) } }
+}
+
+fn closed(board: std.sync.Mutex<Board>) needs { ui_gtk.Kit } { board.with { mut b => b.close() } }
+
+struct Board {
+    desk: Option<glib.Ref> = .None
+    /// The bus was asked for `desk`.
+    asked: bool = false
+    waiting: Vec<notices.Notice> = []
+    /// The one the desktop has not answered yet. The next one waits for that, so that one knows whose the answer is.
+    flying: Option<str> = .None
+    /// It is not wanted any more.
+    recalled: bool = false
+    /// What the desktop calls those that are there.
+    shown: Vec<(str, i32)> = []
+    out: Vec<notices.News> = []
+    /// The leave to come to the front that came with the click after it.
+    leave: str = ""
+}
+
+fn Board.post(mut b: Board, n: notices.Notice) needs { ui_gtk.Kit } {
+    b.waiting.retain { w => w.id != n.id }
+    b.waiting.push(n.clone())
+    b.go_on()
+}
+
+fn Board.go_on(mut b: Board) needs { ui_gtk.Kit } {
+    let .Some(raw) = b.desk else {
+        if !b.asked && !b.waiting.is_empty() {
+            b.asked = true
+            gio.DBusProxy.new_for_bus(.Session, std.Flags.of(gio.DBusProxyFlags.DoNotLoadProperties), .None, NAME, PATH, NAME, .None, ui_gtk.rings_when_done(notices.NEWS))
+        }
+        return
+    }
+    if b.flying is .Some(_) || b.waiting.is_empty() { return }
+    let n = b.waiting[0].clone()
+    let _ = try b.waiting.remove(0)
+    let before = 0
+    for (id, number) in b.shown { if id == n.id { before = number } }
+    // Without the first pair a click on the message says nothing.
+    let actions: Vec<str> = ["'$CLICK'", "''"]
+    for (id, words) in n.actions { actions.push(ui_gtk.quoted(id)); actions.push(ui_gtk.quoted(words)) }
+    let hints = if n.sound { "'sound-name': <'message-new-instant'>" } else { "'suppress-sound': <true>" }
+    // The desktop knows by that which app it is, if there is an id.
+    if glib.prgname() is .Some(name) { hints = "$hints, 'desktop-entry': <${ui_gtk.quoted(name)}>" }
+    let app = glib.application_name() ?? glib.prgname() ?? ""
+    let text = "(${ui_gtk.quoted(app)}, ${before.to_u32()}, '', ${ui_gtk.quoted(n.title)}, ${ui_gtk.quoted(glib.markup_escape_text(n.body))}, [${std.text.join(actions, ", ")}], {$hints}, -1)"
+    let .Some(v) = ui_gtk.value_of("(susssasa{sv}i)", text) else { b.out.push(.Not(n.id, trouble.failed("it cannot be written"))); return }
+    glib.Handle.wrap<gio.DBusProxy>(raw).call("Notify", .Some(v.get()), std.Flags.empty(), -1, .None, ui_gtk.rings_when_done(notices.NEWS))
+    v.release()
+    b.flying = .Some(n.id)
+}
+
+fn Board.news(mut b: Board) -> Vec<notices.News> needs { ui_gtk.Kit, ui_gtk.Views } {
+    for s in ui_gtk.Views.said(notices.NEWS) {
+        if s.result is .Some(raw) {
+            let r: glib.Owned<gio.AsyncResult> = glib.adopted(raw)
+            if b.desk is .Some(_) { b.answered(r.get()) } else { b.arrived(r.get()) }
+            r.release()
+        } else { b.hear(s.name, s.about) }
+    }
+    b.go_on()
+    std.mem.take(mut b.out)
+}
+
+/// The way to the desktop is there, or there is none.
+fn Board.arrived(mut b: Board, r: gio.AsyncResult) needs { ui_gtk.Kit } {
+    b.asked = false
+    try {
+        let desk = gio.DBusProxy.for_bus_finish(r)?.into_ref()
+        let _ = glib.Handle.wrap<gio.DBusProxy>(desk).connect_g_signal(ui_gtk.rings_from_bus(notices.NEWS))
+        b.desk = .Some(desk)
+    } catch { glib.GError { message, .. } => {
+        for n in b.waiting { b.out.push(.Not(n.id.clone(), trouble.failed(message))) }
+        b.waiting.clear()
+    } }
+}
+
+/// The desktop took the one that was flying, or did not.
+fn Board.answered(mut b: Board, r: gio.AsyncResult) needs { ui_gtk.Kit } {
+    let (Option.Some(desk), .Some(id)) = (b.desk, std.mem.take(mut b.flying)) else { return }
+    try {
+        let v = glib.Handle.wrap<gio.DBusProxy>(desk).call_finish(r)?
+        let number = ui_gtk.number_in(v.get(), 0)
+        v.release()
+        b.shown.retain { s => s.0 != id }
+        b.shown.push((id.clone(), number))
+        if b.recalled { b.close_one(number) } else { b.out.push(.Shown(id)) }
+    } catch { glib.GError { message, .. } => if !b.recalled { b.out.push(.Not(id, trouble.failed(message))) } }
+    b.recalled = false
+}
+
+fn Board.id_of(b: Board, number: i32) -> Option<str> { for (id, n) in b.shown { if n == number { return .Some(id.clone()) } }; .None }
+
+/// The desktop tells all apps of all messages.
+fn Board.hear(mut b: Board, name: str, about: str) needs { ui_gtk.Kit, ui_gtk.Views } {
+    let kind = match name { "ActionInvoked" | "ActivationToken" => "(us)", "NotificationClosed" => "(uu)", _ => return }
+    let .Some(v) = ui_gtk.value_of(kind, about) else { return }
+    defer v.release()
+    let number = ui_gtk.number_in(v.get(), 0)
+    let .Some(id) = b.id_of(number) else { return }
+    if kind == "(us)" {
+        let action = ui_gtk.text_in(v.get(), 1)
+        if name == "ActivationToken" { b.leave = action; return }
+        let leave = std.mem.take(mut b.leave)
+        if action == CLICK && ui_gtk.front_window() is .Some(w) {
+            if !leave.is_empty() { w.set_startup_id(leave) }
+            w.present()
+        }
+        b.out.push(if action == CLICK { .Opened(id) } else { .Chosen(id, action) })
+        return
+    }
+    b.shown.retain { s => s.1 != number }
+    // 1 is that its time was over, 3 that the app took it back.
+    if ui_gtk.number_in(v.get(), 1) == 2 { b.out.push(.Dismissed(id)) }
+}
+
+fn Board.close_one(b: Board, number: i32) needs { ui_gtk.Kit } {
+    let .Some(desk) = b.desk else { return }
+    let .Some(v) = ui_gtk.value_of("(u)", "($number,)") else { return }
+    glib.Handle.wrap<gio.DBusProxy>(desk).call("CloseNotification", .Some(v.get()), std.Flags.empty(), -1, .None, ui_gtk.UNHEARD)
+    v.release()
+}
+
+/// One, or all.
+fn Board.remove(mut b: Board, id: Option<str>) needs { ui_gtk.Kit } {
+    b.waiting.retain { w => id is .Some(one) && one != w.id }
+    if b.flying is .Some(f) && (id is .None || id == .Some(f.clone())) { b.recalled = true }
+    for (one, number) in b.shown { if id is .None || id == .Some(one.clone()) { b.close_one(number) } }
+    b.shown.retain { s => id is .Some(one) && one != s.0 }
+}
+
+fn Board.close(mut b: Board) needs { ui_gtk.Kit } {
+    if b.desk is .Some(d) {
+        let old: glib.Owned<gio.DBusProxy> = glib.adopted(d)
+        // What was said last goes out before the program ends.
+        let bus = old.get().connection()
+        let _ = try bus.get().flush_sync(.None)
+        bus.release()
+        old.release()
+    }
+    b.desk = .None
+}

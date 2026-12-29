@@ -1,0 +1,689 @@
+/// One function as Blood has it: what is asked for, what is given to C, and what comes back.
+namespace windows_bindgen
+
+struct Call {
+    generics: Vec<str>,
+    /// In the function's own list.
+    params: Vec<str>,
+    /// In the service's.
+    raw: Vec<str>,
+    args: Vec<str>,
+    before: Vec<str>,
+    /// What it gives: the type, and how to say it.
+    gives: Vec<(str, str)>,
+    notes: Vec<str>,
+    is_unsafe: bool,
+    runtime: bool,
+    fails: bool,
+}
+
+/// What an array's length goes to.
+struct Counter { of: u64, by_bytes: bool }
+
+fn Model.package_at(m: Model, name: str) -> u64 fails { Unsupported } {
+    m.at.lookup(name) ?? fail Unsupported { why: "${last_part(name)}, which is in ${space_of(name)}" }
+}
+
+/// A kind's name as the package being written has to say it.
+fn Writer.name_of(w: Writer, m: Model, kind: str) -> str fails { Unsupported } {
+    let at = m.package_at(kind)?
+    if m.without.lookup(kind) is .Some(why) { fail Unsupported { why } }
+    if at > w.at { fail Unsupported { why: "${last_part(kind)}, which is in the later package ${m.packages[at].name}" } }
+    let label = m.labels.lookup(kind) ?? last_part(kind)
+    if at == w.at { label } else { "${m.packages[at].name}.$label" }
+}
+
+fn Writer.win32(w: Writer, name: str) -> str { if w.at == 0 { name.clone() } else { "win32.$name" } }
+
+/// The trait of whatever is a `kind`, and its one method.
+fn Writer.trait_of(w: Writer, m: Model, kind: str) -> str fails { Unsupported } {
+    let name = w.name_of(m, kind)?
+    let from = std.text.rfind(name, ".") ?? return "As$name"
+    "${name[0..from + 1]}As${name[from + 1..name.len()]}"
+}
+
+pub fn as_name(kind: str) -> str { "as_${interface_snake(last_part(kind))}" }
+
+/// `ID2D1Factory` is `d2d1_factory`: that it is an interface goes without saying.
+pub fn interface_snake(name: str) -> str { snake(if name.len() > 2 && name.starts_with("I") && emit.is_upper(name.byte(1)) { name[1..name.len()].clone() } else { name.clone() }) }
+
+fn Model.base_of(m: Model, kind: str) -> str { match m.kinds.lookup(kind) { .Some(k) => k.base.name.clone(), .None => "i32" } }
+
+/// How C has a value: by the type of its number.
+fn Writer.raw_type(w: Writer, m: Model, s: Shape) -> str fails { Unsupported } {
+    match s {
+        .Bool(t) | .Number(t) => t.clone()
+        .Enum(k) | .Flags(k) => m.base_of(k)
+        .Handle(k) | .Struct(k) => w.name_of(m, k)?
+        .Hresult => "i32"
+        .Code => "u32"
+        .Guid => w.win32("Guid")
+        .Text | .Narrow | .Bstr | .Callback(_) | .Address | .Void => "u64"
+        .Interface(_) | .Object => w.win32("Ref")
+    }
+}
+
+/// How Blood has it.
+fn Writer.type_(w: Writer, m: Model, s: Shape) -> str fails { Unsupported } {
+    match s {
+        .Bool(_) => "bool"
+        .Enum(k) => w.name_of(m, k)?
+        .Flags(k) => "std.Flags<${w.name_of(m, k)?}>"
+        _ => w.raw_type(m, s)?
+    }
+}
+
+fn Writer.zero(w: Writer, m: Model, s: Shape) -> str fails { Unsupported } {
+    match s {
+        .Number(t) => if t.starts_with("f") { "0.0" } else { "0" }
+        .Handle(k) => "${w.name_of(m, k)?}.NONE"
+        .Struct(k) => if m.has_union(k) { "${w.name_of(m, k)?}.zero()" } else { "${w.name_of(m, k)?}.ZERO" }
+        .Guid => w.win32("Guid.ZERO")
+        .Interface(_) | .Object => w.win32("Ref.NONE")
+        _ => "0"
+    }
+}
+
+fn Writer.to_raw(w: Writer, m: Model, s: Shape, value: str) -> str {
+    match s {
+        .Bool("i16") => "if $value { -1 } else { 0 }"
+        .Bool(_) => "if $value { 1 } else { 0 }"
+        .Enum(_) => "$value.to_raw()"
+        .Flags(k) => match m.base_of(k) { "u64" => "$value.bits()", "i32" => "$value.bits().to_u32().to_i32()", t => "$value.bits().to_$t()" }
+        _ => value.clone()
+    }
+}
+
+fn Writer.from_raw(w: Writer, m: Model, s: Shape, value: str) -> str fails { Unsupported } {
+    match s {
+        .Bool(_) => "$value != 0"
+        .Enum(k) => "${w.name_of(m, k)?}.from_raw($value)"
+        .Flags(k) => {
+            let bits = match m.base_of(k) { "i32" => "$value.to_u32().to_u64()", "u64" => value.clone(), _ => "$value.to_u64()" }
+            "std.Flags.from_bits_truncate<${w.name_of(m, k)?}>($bits)"
+        }
+        _ => value.clone()
+    }
+}
+
+/// What lies in a row at an address, as C has it.
+fn Writer.element(w: Writer, m: Model, a: Arg, s: Shape) -> str fails { Unsupported } {
+    let stars = a.ty.stars
+    match s {
+        .Text | .Narrow => if stars == 0 { if s == Shape.Text { "u16" } else { "u8" } } else { "u64" }
+        .Void => if stars == 1 { "u8" } else { "u64" }
+        .Interface(_) | .Object => if stars == 2 { w.win32("Ref") } else { "u64" }
+        _ => if stars == 1 { w.raw_type(m, s)? } else { "u64" }
+    }
+}
+
+fn is_plain_number(s: Shape) -> bool { match s { .Number(t) => !t.starts_with("f"), _ => false } }
+
+/// Which arguments say only how long another one is.
+fn Writer.counters(w: Writer, m: Model, f: Function) -> Map<u64, Vec<Counter>> fails { Unsupported } {
+    let out: Map<u64, Vec<Counter>> = Map.new()
+    for i in 0..f.args.len() {
+        let a = f.args[i]
+        let by_bytes = a.counted_by is .None
+        let at = a.counted_by ?? a.sized_by ?? continue
+        if at >= f.args.len() || at == i || a.reserved { continue }
+        let s = m.shape(a.ty.name)?
+        if s is .Callback(_) || w.element(m, a, s)? == "u64" && !(s is .Number(_)) { continue }
+        let c = f.args[at]
+        if !is_plain_number(m.shape(c.ty.name)?) || c.ty.stars > 1 { continue }
+        // Where C says how many there were, it does not ask how many fit.
+        if c.ty.stars == 1 && !(c.is_in && c.is_out) { continue }
+        let all = out.lookup(at) ?? []
+        all.push(Counter { of: i, by_bytes })
+        out.insert(at, all)
+    }
+    out
+}
+
+/// `method` is the place in the table of `receiver`, a kind's name, or of no meaning if that is empty.
+fn Writer.function(mut w: Writer, m: Model, f: Function, receiver: str, method: u64, service: str, name: str) -> (str, Vec<str>) fails { Unsupported } {
+    if f.is_open { fail Unsupported { why: "any number of arguments" } }
+    let c = Call { generics: [], params: [], raw: [], args: [], before: [], gives: [], notes: [], is_unsafe: false, runtime: false, fails: false }
+    let names = emit.Taken.new()
+    // A name of the function's own would hide a package, or a function of this one.
+    for own in ["this", "result", "code", "at", "bstr", "wide", "narrow", "bits"] { let _ = names.claim(own) }
+    for p in m.packages { let _ = names.claim(p.name) }
+    if !receiver.is_empty() {
+        let own = w.name_of(m, receiver)?
+        c.params.push("this: $own")
+        c.raw.push("at: u64")
+        c.raw.push("this: ${w.win32("Ref")}")
+        c.args.push("${w.win32("method")}(this.handle(), $method)")
+        c.args.push("this.handle()")
+        c.runtime = true
+    }
+    // The number of what was chosen, though it is declared as a `BOOL`.
+    let shape = if f.name == "TrackPopupMenu" || f.name == "TrackPopupMenuEx" { Shape.Number("i32") } else { m.shape(f.result.ty.name)? }
+    let by_room = false
+    if !receiver.is_empty() && f.result.ty.stars == 0 && shape is .Struct(_) {
+        // C++ has methods write a struct to room that the caller has, whatever its size.
+        by_room = true
+    }
+    let labels: Vec<str> = []
+    for a in f.args { labels.push(claim_plain(mut names, a.name)) }
+    let counters = w.counters(m, f)?
+    let kind_of = asked_kind(f)
+    let skip: Set<u64> = Set.new()
+    let outs: Vec<(str, str)> = []
+    let out_names: Vec<str> = []
+    if by_room {
+        let t = w.type_(m, shape)?
+        c.before.push("let result: $t = ${w.zero(m, shape)?}")
+        c.raw.push("mut result: $t")
+        c.args.push("mut result")
+        outs.push((t, "result"))
+    }
+    for i in 0..f.args.len() {
+        if skip.contains(i) { continue }
+        let a = f.args[i]
+        let label = labels[i].clone()
+        let s = m.shape(a.ty.name)?
+        if counters.lookup(i) is .Some(of) {
+            let n = w.length(m, f, of, labels)?
+            let t = w.raw_type(m, s)?
+            if a.ty.stars == 0 {
+                c.raw.push("$label: $t")
+                c.args.push(if t == "u64" { n } else { "$n.to_$t()" })
+            } else {
+                c.before.push("let $label: $t = ${if t == "u64" { n } else { "$n.to_$t()" }}")
+                c.raw.push("mut $label: $t")
+                c.args.push("mut $label")
+                outs.push((t, label.clone()))
+                out_names.push(label)
+            }
+            continue
+        }
+        if a.reserved {
+            c.raw.push("$label: ${if a.ty.stars > 0 { "u64" } else { w.raw_type(m, s)? }}")
+            c.args.push(if a.ty.stars > 0 { "0" } else { w.zero(m, s)? })
+            continue
+        }
+        if kind_of is .Some((asked, given)) {
+            if i == asked {
+                c.raw.push("$label: ${w.win32("Guid")}")
+                c.args.push("T.iid()")
+                continue
+            }
+            if i == given {
+                c.generics.push("T: ${w.win32("Interface")}")
+                w.object_out(mut c, a, f, shape, label, "T", mut outs)
+                out_names.push(label)
+                continue
+            }
+        }
+        if a.is_array || a.sized_by is .Some(_) {
+            if w.array(m, a, s, label, counters, i, mut c, mut outs)? { if a.fixed is .Some(_) && a.is_out && !a.is_in { out_names.push(label) }; continue }
+        }
+        if a.ty.stars == 0 {
+            if s is .Callback(k) {
+                if w.closure(m, f, i, k, label, labels, mut c, mut skip)? { continue }
+            }
+            w.value(m, a, s, label, mut c)?
+            continue
+        }
+        if a.ty.stars == 1 && (s is .Interface(_) || s == Shape.Object) && !a.is_out {
+            w.object_in(m, a, s, label, mut c)?
+            continue
+        }
+        if a.ty.stars == 2 && a.is_out && !a.is_in && (s is .Interface(_) || s == Shape.Object) {
+            let t = match s { .Interface(k) => w.name_of(m, k)?, _ => w.win32("IUnknown") }
+            w.object_out(mut c, a, f, shape, label, t, mut outs)
+            out_names.push(label)
+            continue
+        }
+        if a.is_out && !a.is_in {
+            w.out(m, a, s, label, mut c, mut outs)?
+            out_names.push(label)
+            continue
+        }
+        if a.ty.stars == 1 && is_kept(a.ty.name) {
+            w.address(a, label, mut c)
+            continue
+        }
+        if a.ty.stars == 1 && s != Shape.Void && !a.is_out && !(s is .Interface(_)) && !(s is .Callback(_)) {
+            if s is .Struct(k) {
+                let t = w.name_of(m, k)?
+                let asked = if a.optional { "Option<$t>" } else { t }
+                c.params.push("$label: $asked")
+                c.raw.push("$label: $asked")
+                c.args.push(label)
+                if m.has_address(Ty { name: k.clone(), stars: 0, count: .None }) { c.is_unsafe = true }
+                continue
+            }
+            if s == Shape.Guid {
+                let t = if a.optional { "Option<${w.win32("Guid")}>" } else { w.win32("Guid") }
+                c.params.push("$label: $t")
+                c.raw.push("$label: $t")
+                c.args.push(label)
+                continue
+            }
+            if s == Shape.Number("u8") {
+                // Nobody asks for the address of a single byte: it is where many begin, and the metadata does not say how many.
+                c.params.push("$label: ${if a.optional { "Option<[u8]>" } else { "[u8]" }}")
+                c.raw.push("@ptr $label: ${if a.optional { "Option<[u8]>" } else { "[u8]" }}")
+                c.args.push(label.clone())
+                c.notes.push("The metadata does not say how long `$label` has to be.")
+                c.is_unsafe = true
+                continue
+            }
+            if !a.optional && s != Shape.Text && s != Shape.Narrow && s != Shape.Bstr {
+                let t = w.raw_type(m, s)?
+                c.params.push("$label: ${w.type_(m, s)?}")
+                c.before.push("let ${label}_at: [$t; 1] = [${w.to_raw(m, s, label)}]")
+                c.raw.push("@ptr $label: [$t]")
+                c.args.push("${label}_at")
+                continue
+            }
+        }
+        if a.ty.stars == 1 && a.is_in && a.is_out && !a.optional {
+            let t = match s { .Struct(_) | .Handle(_) | .Number(_) | .Guid | .Bool(_) | .Enum(_) | .Flags(_) | .Hresult | .Code => w.raw_type(m, s)?, _ => "" }
+            if !t.is_empty() {
+                c.params.push("mut $label: $t")
+                c.raw.push("mut $label: $t")
+                c.args.push("mut $label")
+                if s is .Enum(k) { c.notes.push("`$label` is the number of a `${w.name_of(m, k)?}`.") }
+                if m.has_address(Ty { name: a.ty.name.clone(), stars: 0, count: .None }) { c.is_unsafe = true }
+                continue
+            }
+        }
+        w.address(a, label, mut c)
+    }
+    w.result(m, f, shape, by_room, receiver, move outs, out_names, move c, service, name)?
+}
+
+/// The place of the argument that says which interface is wanted, and of the object that comes: `REFIID riid, void **ppv`.
+fn asked_kind(f: Function) -> Option<(u64, u64)> {
+    for i in 0..f.args.len() {
+        if !f.args[i].com_out { continue }
+        let at = i
+        while at > 0 {
+            at -= 1
+            if f.args[at].ty.name == "guid" && f.args[at].ty.stars == 1 && f.args[at].name.contains("iid") { return .Some((at, i)) }
+        }
+    }
+    .None
+}
+
+/// How many there are in the arrays that are to be equally long: as many as the shortest has.
+fn Writer.length(w: Writer, m: Model, f: Function, of: [Counter], labels: [str]) -> str fails { Unsupported } {
+    let out = ""
+    // Those that have to be there come first: they say how many there are.
+    for must in [true, false] {
+        for c in of {
+            let a = f.args[c.of]
+            let s = m.shape(a.ty.name)?
+            let is_maybe = a.optional && !a.is_out
+            if is_maybe == must { continue }
+            let label = labels[c.of].clone()
+            let is_text = !a.is_out && a.ty.stars == 0 && (s == Shape.Text || s == Shape.Narrow)
+            let n = if is_maybe { "${w.win32("length_of")}($label)" } else if is_text { "${label}_w.len()" } else { "$label.len()" }
+            if c.by_bytes {
+                if s is .Struct(k) { n = "std.mem.size_of<${w.name_of(m, k)?}>()" } else {
+                    let t = w.element(m, a, s)?
+                    if t != "u8" { n = "$n * std.mem.size_of<$t>()" }
+                }
+            }
+            out = if out.is_empty() { n } else if is_maybe { "${w.win32("fewer")}($out, $label)" } else { "std.num.min($out, $n)" }
+        }
+    }
+    if out.contains(" * ") { "($out)" } else { out }
+}
+
+fn Writer.value(w: Writer, m: Model, a: Arg, s: Shape, label: str, mut c: Call) fails { Unsupported } {
+    match s {
+        .Text | .Narrow => {
+            if a.is_out { w.address(a, label, mut c); return }
+            let (make, t) = if s == Shape.Text { ("wide", "u16") } else { ("narrow", "u8") }
+            if a.optional {
+                c.params.push("$label: Option<str>")
+                c.before.push("let ${label}_w = ${w.win32("${make}_some")}($label)")
+                c.raw.push("@ptr $label: Option<[$t]>")
+                c.args.push("${w.win32(if t == "u16" { "units_of" } else { "bytes_of" })}(${label}_w)")
+            } else {
+                c.params.push("$label: str")
+                c.before.push("let ${label}_w = ${w.win32(make)}($label)")
+                c.raw.push("@ptr $label: [$t]")
+                c.args.push("${label}_w")
+            }
+        }
+        .Bstr => {
+            c.params.push("$label: str")
+            c.before.push("let ${label}_b = ${w.win32("bstr")}($label)")
+            c.before.push("defer ${w.win32("Runtime.free_bstr")}(${label}_b)")
+            c.raw.push("$label: u64")
+            c.args.push("${label}_b")
+            c.runtime = true
+        }
+        .Callback(_) | .Address | .Void => w.address(a, label, mut c)
+        .Struct(k) => {
+            let t = w.name_of(m, k)?
+            c.params.push("$label: $t")
+            c.raw.push("move $label: $t")
+            c.args.push(label.clone())
+            if m.has_address(a.ty) { c.is_unsafe = true }
+        }
+        .Interface(_) | .Object => fail Unsupported { why: "an object that is no address" }
+        _ => {
+            c.params.push("$label: ${w.type_(m, s)?}")
+            c.raw.push("$label: ${w.raw_type(m, s)?}")
+            c.args.push(w.to_raw(m, s, label))
+        }
+    }
+}
+
+/// What Blood cannot look after: the caller has to say `std.Unsafe`.
+fn Writer.address(w: Writer, a: Arg, label: str, mut c: Call) {
+    c.params.push("$label: u64")
+    c.raw.push("$label: u64")
+    c.args.push(label.clone())
+    c.is_unsafe = true
+    c.notes.push("`$label` is an address${if a.optional { ", or 0" } else { "" }}: see `${w.win32("Room")}`.")
+}
+
+fn Writer.object_in(w: Writer, m: Model, a: Arg, s: Shape, label: str, mut c: Call) fails { Unsupported } {
+    let ref = w.win32("Ref")
+    if a.optional {
+        let t = match s { .Interface(k) => w.name_of(m, k)?, _ => w.win32("IUnknown") }
+        c.params.push("$label: Option<view $t>")
+        c.raw.push("$label: Option<$ref>")
+        c.args.push("${w.win32("handle_of")}($label)")
+        return
+    }
+    let g = if label == "t" { "Object" } else { camel(label) }
+    match s {
+        .Interface(k) => {
+            c.generics.push("$g: ${w.trait_of(m, k)?}")
+            c.args.push("$label.${as_name(k)}().handle()")
+        }
+        _ => {
+            c.generics.push("$g: ${w.win32("Interface")}")
+            c.args.push("$label.handle()")
+        }
+    }
+    c.params.push("$label: $g")
+    c.raw.push("$label: $ref")
+}
+
+fn camel(label: str) -> str {
+    let out = ""
+    for w in label.split("_") { if !w.is_empty() { out.push("${emit.uppercase(w[0..1])}${w[1..w.len()]}") } }
+    if out.is_empty() || emit.is_digit(out.byte(0)) { "N$out" } else { out }
+}
+
+/// An object that C gives with a reference of the caller's.
+fn Writer.object_out(w: Writer, mut c: Call, a: Arg, f: Function, result: Shape, label: str, t: str, mut outs: Vec<(str, str)>) {
+    c.before.push("let $label: Option<${w.win32("Ref")}> = .None")
+    c.raw.push("mut $label: Option<${w.win32("Ref")}>")
+    c.args.push("mut $label")
+    // Without a code nobody says whether there is one.
+    let is_sure = result == Shape.Hresult && !a.optional && !f.many_good
+    if is_sure {
+        c.fails = true
+        outs.push(("${w.win32("Owned")}<$t>", "${w.win32("made")}<$t>($label)?"))
+    } else { outs.push(("Option<${w.win32("Owned")}<$t>>", "${w.win32("adopted_some")}<$t>($label)")) }
+}
+
+fn Writer.out(w: Writer, m: Model, a: Arg, s: Shape, label: str, mut c: Call, mut outs: Vec<(str, str)>) fails { Unsupported } {
+    if a.ty.stars == 1 && s == Shape.Bstr || a.ty.stars == 1 && s == Shape.Text && a.free_with == "CoTaskMemFree" {
+        c.before.push("let $label: u64 = 0")
+        c.raw.push("mut $label: u64")
+        c.args.push("mut $label")
+        c.runtime = true
+        outs.push(("str", "${w.win32(if s == Shape.Bstr { "take_bstr" } else { "take_text" })}($label)"))
+        return
+    }
+    if a.ty.stars > 1 || a.ty.stars == 1 && (s == Shape.Text || s == Shape.Narrow || s is .Callback(_)) {
+        if s is .Interface(_) || s == Shape.Object { fail Unsupported { why: "an array of objects of unknown length" } }
+        c.before.push("let $label: u64 = 0")
+        c.raw.push("mut $label: u64")
+        c.args.push("mut $label")
+        outs.push(("u64", label.clone()))
+        c.notes.push("`$label` is an address${if a.free_with.is_empty() { "" } else { ", to be freed with `${a.free_with}`" }}.")
+        return
+    }
+    if s == Shape.Void || s is .Interface(_) || s == Shape.Object { w.address(a, label, mut c); return }
+    let t = w.raw_type(m, s)?
+    c.before.push("let $label: $t = ${w.zero(m, s)?}")
+    c.raw.push("mut $label: $t")
+    c.args.push("mut $label")
+    outs.push((w.type_(m, s)?, w.from_raw(m, s, label)?))
+}
+
+/// Whether it can be had as an array.
+fn Writer.array(
+    w: Writer, m: Model, a: Arg, s: Shape, label: str, counters: Map<u64, Vec<Counter>>, i: u64, mut c: Call, mut outs: Vec<(str, str)>,
+) -> bool fails { Unsupported } {
+    let t = w.element(m, a, s)?
+    let is_objects = t == w.win32("Ref") && a.is_out
+    if is_objects { t = "u64" } else if t == "u64" && !(s is .Number(_)) || s is .Callback(_) { return false }
+    if s is .Struct(k) && m.has_address(Ty { name: k.clone(), stars: 0, count: .None }) && !a.is_out { c.is_unsafe = true }
+    if a.fixed is .Some(n) && a.counted_by is .None {
+        if n < 2 || a.optional { return false }
+        if a.is_out && !a.is_in {
+            c.before.push("let $label: [$t; $n] = [${w.zero(m, s)?}; $n]")
+            c.raw.push("@ptr mut $label: [$t]")
+            c.args.push("mut $label")
+            outs.push(("[$t; $n]", label.clone()))
+        } else {
+            c.params.push("${if a.is_out { "mut " } else { "" }}$label: [$t; $n]")
+            c.raw.push("@ptr ${if a.is_out { "mut " } else { "" }}$label: [$t]")
+            c.args.push(if a.is_out { "mut $label" } else { label.clone() })
+        }
+        return true
+    }
+    let is_counted = false
+    for k in counters.keys_view() { for x in counters.get(k) ?? [] { if x.of == i { is_counted = true } } }
+    if !is_counted { return false }
+    // A struct with its size beside it is one struct.
+    if a.counted_by is .None && s is .Struct(_) { return false }
+    if a.is_out {
+        c.params.push("mut $label: [$t]")
+        c.raw.push("@ptr mut $label: [$t]")
+        c.args.push("mut $label")
+        if is_objects { c.notes.push("`$label` gets the addresses of objects, each with a reference that is the caller's: `${w.win32("adopted")}` with `${w.win32("Ref.from_address")}`.") }
+        return true
+    }
+    if (s == Shape.Text || s == Shape.Narrow) && a.ty.stars == 0 {
+        if a.optional {
+            c.params.push("$label: Option<[$t]>")
+            c.raw.push("@ptr $label: Option<[$t]>")
+            c.args.push(label.clone())
+        } else {
+            c.params.push("$label: str")
+            c.before.push("let ${label}_w = ${if s == Shape.Text { "std.utf16.utf8_to_utf16($label)" } else { "std.bytes.of_str($label)" }}")
+            c.raw.push("@ptr $label: [$t]")
+            c.args.push("${label}_w")
+        }
+        return true
+    }
+    if s is .Enum(k) { c.notes.push("`$label` has the numbers of `${w.name_of(m, k)?}`.") }
+    let asked = if a.optional { "Option<[$t]>" } else { "[$t]" }
+    c.params.push("$label: $asked")
+    c.raw.push("@ptr $label: $asked")
+    c.args.push(label.clone())
+    true
+}
+
+/// A function that C calls while the call lasts: a closure. Others would outlive it, and are addresses.
+fn Writer.closure(w: Writer, m: Model, f: Function, i: u64, kind: str, label: str, labels: [str], mut c: Call, mut skip: Set<u64>) -> bool fails { Unsupported } {
+    if !f.name.starts_with("Enum") || f.args[i].optional { return false }
+    let k = m.kinds.lookup(kind) ?? return false
+    if k.methods.is_empty() { return false }
+    let of = k.methods[0]
+    let types: Vec<str> = []
+    let raws: Vec<str> = []
+    let binds: Vec<str> = []
+    let gives: Vec<str> = []
+    let names = emit.Taken.new()
+    let _ = names.claim(label)
+    for x in 0..of.args.len() {
+        let a = of.args[x]
+        let s = m.shape(a.ty.name)?
+        let is_data = x + 1 == of.args.len() && of.args.len() > 0 && (a.ty.stars == 1 && s == Shape.Void || a.ty.stars == 0 && s == Shape.Number("i64"))
+        if is_data {
+            raws.push(if a.ty.stars == 1 { "u64" } else { "i64" })
+            binds.push("_")
+            continue
+        }
+        let n = claim_plain(mut names, if a.name.is_empty() { "value" } else { a.name.clone() })
+        binds.push(n.clone())
+        if a.ty.stars == 0 && s != Shape.Text && s != Shape.Narrow {
+            if s is .Struct(_) || s is .Callback(_) { return false }
+            types.push(w.type_(m, s)?)
+            raws.push(w.raw_type(m, s)?)
+            gives.push(w.from_raw(m, s, n)?)
+        } else {
+            raws.push("u64")
+            if a.ty.stars == 0 && s == Shape.Text {
+                types.push("str")
+                gives.push("${w.win32("text_at")}($n) ?? \"\"")
+                c.runtime = true
+            } else {
+                types.push("u64")
+                gives.push(n)
+            }
+        }
+    }
+    let r = m.shape(of.result.ty.name)?
+    if of.result.ty.stars > 0 { return false }
+    let (t, rt) = if r == Shape.Void { ("()", "()") } else { (w.type_(m, r)?, w.raw_type(m, r)?) }
+    c.params.push("$label: |${std.text.join(types, ", ")}| -> $t")
+    c.raw.push("$label: |${std.text.join(raws, ", ")}| -> $rt")
+    c.args.push("{ ${std.text.join(binds, ", ")} => ${w.to_raw(m, r, "$label(${std.text.join(gives, ", ")})")} }")
+    // What the closure would be told of the caller, it knows.
+    if i + 1 < f.args.len() {
+        let a = f.args[i + 1]
+        let s = m.shape(a.ty.name)?
+        if a.ty.stars == 1 && s == Shape.Void || a.ty.stars == 0 && s == Shape.Number("i64") {
+            let _ = skip.insert(i + 1)
+            c.raw.push("${labels[i + 1]}: ${if a.ty.stars == 1 { "u64" } else { "i64" }}")
+            c.args.push("0")
+        }
+    }
+    true
+}
+
+fn Writer.result(
+    mut w: Writer, m: Model, f: Function, shape: Shape, by_room: bool, receiver: str, move outs: Vec<(str, str)>, out_names: [str], move c: Call, service: str, name: str,
+) -> (str, Vec<str>) fails { Unsupported } {
+    let label = snake_symbol(f.name)
+    let called = emit.listed("", "$service.$label", c.args, "")
+    if called.contains("\n") { called = called.replace("\n", "\n    ") }
+    let raw = ""
+    let after: Vec<str> = []
+    let first: Vec<(str, str)> = []
+    let is_plain = true
+    if f.result.ty.stars > 0 {
+        if shape is .Interface(_) || shape == Shape.Object { fail Unsupported { why: "an object that nobody says the owner of" } }
+        raw = "u64"
+        first.push(("u64", "@@"))
+        c.notes.push("It gives an address.")
+    } else if !by_room {
+        match shape {
+            .Void => {}
+            .Hresult => {
+                raw = "i32"
+                is_plain = false
+                c.fails = true
+                if f.many_good {
+                    first.push(("i32", "@@"))
+                    c.notes.push("The number tells the ways to go well apart: `S_OK`, `S_FALSE` and others.")
+                }
+                after.push("${w.win32("check")}(code)?")
+            }
+            .Code => {
+                raw = "u32"
+                is_plain = false
+                c.fails = true
+                after.push("if code != 0 { fail ${w.win32("Error")}.of(code) }")
+            }
+            .Bool(t) => {
+                raw = t.clone()
+                if f.sets_error {
+                    is_plain = false
+                    c.fails = true
+                    c.runtime = true
+                    after.push("if code == 0 { fail ${w.win32("Error")}.last() }")
+                } else { first.push(("bool", "@@ != 0")) }
+            }
+            .Handle(k) => {
+                raw = w.raw_type(m, shape)?
+                first.push((raw.clone(), "@@"))
+                if f.sets_error {
+                    is_plain = false
+                    c.fails = true
+                    c.runtime = true
+                    after.push("if !code.is_some() { fail ${w.win32("Error")}.last() }")
+                }
+            }
+            .Text => {
+                raw = "u64"
+                c.runtime = true
+                first.push(("Option<str>", "${w.win32("text_at")}(@@)"))
+            }
+            .Narrow | .Bstr | .Callback(_) | .Address => {
+                raw = "u64"
+                first.push(("u64", "@@"))
+                c.notes.push("It gives an address.")
+            }
+            .Interface(_) | .Object => fail Unsupported { why: "an object that is no address" }
+            _ => {
+                raw = w.raw_type(m, shape)?
+                first.push((w.type_(m, shape)?, w.from_raw(m, shape, "@@")?))
+                if f.sets_error && shape is .Number(_) { c.notes.push("If it gives 0, `${w.win32("check_last")}` tells whether it failed.") }
+            }
+        }
+    }
+    let all: Vec<(str, str)> = []
+    let told: Vec<str> = []
+    for x in first { all.push(x.clone()); if !outs.is_empty() { told.push(if f.many_good { "the number" } else { "what it returns" }) } }
+    for x in outs { all.push(x.clone()) }
+    for n in out_names { told.push("`$n`") }
+    if all.len() > 1 { c.notes.push("It gives ${std.text.join(told, ", ")}.") }
+    // The body.
+    let body = ""
+    for b in c.before { body.push("    $b\n") }
+    let uses_code = !after.is_empty() || !first.is_empty()
+    let values: Vec<str> = []
+    let types: Vec<str> = []
+    for (t, v) in all { types.push(t.clone()); values.push(v.clone()) }
+    let given = if values.is_empty() { "" } else if values.len() == 1 { values[0].clone() } else { "(${std.text.join(values, ", ")})" }
+    if after.is_empty() && outs.is_empty() && uses_code && is_plain {
+        body.push("    ${given.replace("@@", called)}\n")
+    } else {
+        if uses_code { body.push("    let code = $called\n") } else { body.push("    $called\n") }
+        for a in after { body.push("    $a\n") }
+        if !given.is_empty() { body.push("    ${given.replace("@@", "code")}\n") }
+    }
+    let gives = if types.is_empty() { "" } else if types.len() == 1 { " -> ${types[0]}" } else { " -> (${std.text.join(types, ", ")})" }
+    let needs: Vec<str> = [service.clone()]
+    if c.runtime { needs.push(w.win32("Runtime")) }
+    if c.is_unsafe { needs.push("std.Unsafe") }
+    let ends = "$gives needs { ${std.text.join(needs, ", ")} }${if c.fails { " fails { ${w.win32("Error")} }" } else { "" }} {"
+    let generics = if c.generics.is_empty() { "" } else { "<${std.text.join(c.generics, ", ")}>" }
+    let code = "${emit.listed("", "pub fn $name$generics", c.params, ends)}\n$body}"
+    // The call itself.
+    let returns = if raw.is_empty() { "" } else { " -> $raw" }
+    if receiver.is_empty() {
+        w.declare(service, "${emit.listed("    ", "fn $label", c.raw, "$returns = \"${f.symbol}\"")}\n", label, f.symbol)
+        w.libraries.insert(m.moved.lookup(f.symbol) ?? library_of(f.library), true)
+    } else {
+        // Two methods of one interface may have one name in C++.
+        let unique = w.declare_method(service, "${emit.listed("    ", "@indirect fn $label", c.raw, returns)}\n", label)
+        if unique != label { code = code.replace("$service.$label(", "$service.$unique(") }
+    }
+    (code, c.notes.clone())
+}
+
+fn snake_symbol(name: str) -> str { not_reserved(snake(name)) }
+
+/// `USER32.dll` is `user32`.
+pub fn library_of(name: str) -> str {
+    let low = emit.lowercase(name)
+    if low.ends_with(".dll") || low.ends_with(".drv") || low.ends_with(".cpl") { low[0..low.len() - 4].clone() } else { low }
+}

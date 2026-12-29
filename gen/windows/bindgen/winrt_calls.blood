@@ -1,0 +1,398 @@
+/// How a method of the Windows Runtime is called: every one gives an `HRESULT`, and what it makes goes through a pointer.
+namespace windows_bindgen
+
+struct RtCall {
+    generics: Vec<str>,
+    params: Vec<str>,
+    /// What the call is given, the types of that, and the words that tell the shape of it.
+    args: Vec<str>,
+    raw: Vec<str>,
+    /// With a mark in front for what the call gives.
+    shape: Vec<str>,
+    before: str,
+    after: str,
+    /// What is done when the call has gone well.
+    late: str,
+    notes: Vec<str>,
+    outs: Vec<RtOut>,
+}
+
+/// One result: its type, the expression for it, and whether somebody has to release it.
+struct RtOut { ty: str, value: str, is_owned: bool }
+
+fn RtCall.new() -> RtCall { RtCall { generics: [], params: [], args: [], raw: [], shape: [], before: "", after: "", late: "", notes: [], outs: [] } }
+
+/// Something of the package `winrt`.
+fn RtWriter.rt(w: RtWriter, name: str) -> str { if w.at == 0 { name.clone() } else { "winrt.$name" } }
+
+fn RtWriter.name_of(w: RtWriter, m: RtModel, key: str) -> str {
+    let at = m.at.lookup(key) ?? w.at
+    let label = m.labels.lookup(key) ?? last_part(key)
+    if at == w.at { label } else { "${m.packages[at].name}.$label" }
+}
+
+fn RtWriter.trait_of(w: RtWriter, m: RtModel, key: str) -> str {
+    let at = m.at.lookup(key) ?? w.at
+    let label = m.labels.lookup(key) ?? last_part(key)
+    if at == w.at { "As$label" } else { "${m.packages[at].name}.As$label" }
+}
+
+/// `as_ui_element`; an interface is `as_closable`.
+fn RtModel.as_name(m: RtModel, key: str) -> str { "as_${m.name_in_snake(m.labels.lookup(key) ?? last_part(key))}" }
+
+/// `IClosable` is `closable`, unless there is a class `Closable`.
+fn RtModel.name_in_snake(m: RtModel, label: str) -> str {
+    if label.len() < 3 || !label.starts_with("I") || !emit.is_upper(label.byte(1)) || m.classes.contains(label) { return snake(label) }
+    let short = label[1..label.len()].clone()
+    if m.classes.contains(short) { "i_${snake(short)}" } else { snake(short) }
+}
+
+/// The type that goes over the wire, and a word for it.
+fn RtWriter.raw_of(w: RtWriter, m: RtModel, s: RtShape) -> (str, str) {
+    match s {
+        .Bool => ("u8", "u8")
+        .Number(t) => (t.clone(), t.clone())
+        .Text => ("u64", "text")
+        .Guid => ("win32.Guid", "guid")
+        .Enum(_) => ("i32", "i32")
+        .Flags(_) => ("u32", "u32")
+        .Struct(k) => {
+            let label = w.name_of(m, k)
+            (label.clone(), snake(last_part(label)))
+        }
+        _ => ("win32.Ref", "ref")
+    }
+}
+
+fn RtWriter.type_of(w: RtWriter, m: RtModel, s: RtShape) -> str fails { Unsupported } {
+    match s {
+        .Bool => "bool"
+        .Text => "str"
+        .Enum(k) | .Kind(k) | .Delegate(k) => w.name_of(m, k)
+        .Flags(k) => "std.Flags<${w.name_of(m, k)}>"
+        .Object => w.rt("IInspectable")
+        .Maybe(t) => "Option<${w.type_of(m, w.value_shape(m, t)?)?}>"
+        _ => w.raw_of(m, s).0
+    }
+}
+
+/// What may be missing is a plain value.
+fn RtWriter.value_shape(w: RtWriter, m: RtModel, t: RtType) -> RtShape fails { Unsupported } {
+    let s = m.shape(t, w.at)?
+    match s {
+        .Bool | .Number(_) | .Guid | .Struct(_) | .Enum(_) | .Flags(_) => s
+        _ => fail Unsupported { why: "a reference to ${t.show()}" }
+    }
+}
+
+fn RtWriter.zero_of(w: RtWriter, m: RtModel, s: RtShape) -> str {
+    match s {
+        .Number(t) => if t.starts_with("f") { "0.0" } else { "0" }
+        .Guid => "win32.Guid.ZERO"
+        .Struct(k) => "${w.name_of(m, k)}.ZERO"
+        .Bool | .Text | .Enum(_) | .Flags(_) => "0"
+        _ => ".None"
+    }
+}
+
+fn RtWriter.given(w: RtWriter, m: RtModel, s: RtShape, value: str) -> str {
+    match s {
+        .Bool => "if $value { 1 } else { 0 }"
+        .Enum(_) => "$value.to_raw()"
+        .Flags(_) => "win32.bits($value)"
+        _ => value.clone()
+    }
+}
+
+fn RtWriter.taken(w: RtWriter, m: RtModel, s: RtShape, value: str) -> str {
+    match s {
+        .Bool => "$value != 0"
+        .Enum(k) => "${w.name_of(m, k)}.from_raw($value)"
+        .Flags(k) => "std.Flags.from_bits_truncate<${w.name_of(m, k)}>($value.to_u64())"
+        _ => value.clone()
+    }
+}
+
+/// The names of arguments, none twice and none that is in use around them.
+fn rt_arg_names(x: RtMethod) -> Vec<str> {
+    let taken = emit.Taken.new()
+    for own in ["this", "part", "code", "out", "win32", "winrt", "std", "windows", "winui"] { let _ = taken.claim(own) }
+    [taken.claim(if a.name.is_empty() { "value" } else { not_reserved(snake(a.name)) }) for a in x.args]
+}
+
+fn RtWriter.take(mut w: RtWriter, m: RtModel, x: RtMethod, i: u64, label: str, optional: bool, mut c: RtCall, mut iids: RtIids) fails { Unsupported } {
+    let ty = x.args[i].ty.clone()
+    if ty.is_array { return w.take_array(m, ty, label, mut c)? }
+    let s = m.shape(ty, w.at)?
+    let (raw, word) = w.raw_of(m, s)
+    c.shape.push(word)
+    let at = "${label}_in"
+    match s {
+        .Text => {
+            c.params.push("$label: str")
+            c.raw.push("$label: u64")
+            c.before.push("    let $at = ${w.rt("text")}($label)\n")
+            c.after.push("    ${w.rt("free_text")}($at)\n")
+            c.args.push(at)
+        }
+        .Object | .Kind(_) | .Delegate(_) => {
+            c.raw.push("$label: Option<win32.Ref>")
+            let as_what = match s { .Kind(k) | .Delegate(k) => ".${m.as_name(k)}()", _ => "" }
+            if s is .Delegate(k) && !m.at.contains(k) { fail Unsupported { why: "a ${ty.show()}" } }
+            if optional {
+                c.params.push("$label: Option<view ${w.type_of(m, s)?}>")
+                c.before.push("    let $at = ${w.rt("given_some")}($label)\n")
+            } else {
+                let g = camel(label)
+                // The name of a type would hide that.
+                if m.classes.contains(g) { g = "Any$g" }
+                c.generics.push("$g: ${match s { .Kind(k) | .Delegate(k) => w.trait_of(m, k), _ => "win32.Interface" }}")
+                c.params.push("$label: $g")
+                c.before.push("    let $at = ${w.rt(if as_what.is_empty() { "given_object" } else { "given" })}($label$as_what)\n")
+            }
+            c.after.push("    ${w.rt("done")}($at)\n")
+            c.args.push(at)
+        }
+        .Maybe(t) => {
+            let of = w.value_shape(m, t)?
+            c.raw.push("$label: Option<win32.Ref>")
+            c.params.push("$label: ${w.type_of(m, s)?}")
+            let (inner, inner_word) = w.raw_of(m, of)
+            let box = "box_$inner_word"
+            w.declare_c(box, "mut value: $inner, size: u32, iid: win32.Guid, sort: i32", " -> win32.Ref", "blood_winrt_boxed")
+            c.before.push("    let $at: Option<win32.Ref> = .None\n    if $label is .Some(value) {\n        let raw: $inner = ${w.given(m, of, "value")}\n        $at = .Some(${w.service}.$box(mut raw, ${m.room(t).size}, ${iids.name("BOX_OF_${m.part_label(t)}", m.iid(ty))}, ${sort_of(t)}))\n    }\n")
+            c.after.push("    ${w.rt("done")}($at)\n")
+            c.args.push(at)
+        }
+        .Many(t) => {
+            let of = m.shape(t, w.at)?
+            let item = match of {
+                .Text => "str"
+                .Object => "view ${w.rt("IInspectable")}"
+                .Kind(_) => "view ${w.type_of(m, of)?}"
+                _ => fail Unsupported { why: "any number of ${t.show()}" }
+            }
+            c.raw.push("$label: Option<win32.Ref>")
+            c.params.push("$label: [$item]")
+            let iterator = RtType { name: "${COLLECTIONS}IIterator`1", args: ty.args.clone(), is_array: false, by_ref: false }
+            let many = "${m.part_label(t)}Iterable"
+            let one = "${m.part_label(t)}Iterator"
+            c.before.push("    let $at = ${w.rt(if of == RtShape.Text { "given_texts" } else { "given_all" })}($label, ${iids.name(many, m.iid(ty))}, ${iids.name(one, m.iid(iterator))})\n")
+            c.after.push("    ${w.rt("done")}($at)\n")
+            c.args.push(at)
+        }
+        .Struct(_) | .Guid => {
+            c.params.push("move $label: $raw")
+            c.raw.push("move $label: $raw")
+            c.args.push("move $label")
+        }
+        _ => {
+            c.params.push("$label: ${w.type_of(m, s)?}")
+            c.raw.push("$label: $raw")
+            c.args.push(w.given(m, s, label))
+        }
+    }
+}
+
+/// How `IPropertyValue` numbers what a reference has in it.
+fn sort_of(t: RtType) -> u64 {
+    match t.name {
+        "u8" => 1
+        "i16" => 2
+        "u16" => 3
+        "i32" => 4
+        "u32" => 5
+        "i64" => 6
+        "u64" => 7
+        "f32" => 8
+        "f64" => 9
+        "char" => 10
+        "bool" => 11
+        "Windows.Foundation.DateTime" => 14
+        "Windows.Foundation.TimeSpan" => 15
+        "guid" => 16
+        "Windows.Foundation.Point" => 17
+        "Windows.Foundation.Size" => 18
+        "Windows.Foundation.Rect" => 19
+        _ => 20
+    }
+}
+
+fn RtWriter.take_array(w: RtWriter, m: RtModel, ty: RtType, label: str, mut c: RtCall) fails { Unsupported } {
+    let s = m.shape(RtType { name: ty.name.clone(), args: ty.args.clone(), is_array: false, by_ref: false }, w.at)?
+    match s {
+        .Number(_) | .Struct(_) | .Guid => {
+            let (raw, word) = w.raw_of(m, s)
+            c.shape.push("${word}s")
+            c.params.push("$label: [$raw]")
+            c.raw.push("${label}_count: u32")
+            c.raw.push("@ptr $label: [$raw]")
+            c.args.push("$label.len().to_u32()")
+            c.args.push(label.clone())
+        }
+        .Text => {
+            c.shape.push("texts")
+            c.params.push("$label: [str]")
+            c.raw.push("${label}_count: u32")
+            c.raw.push("@ptr $label: [u64]")
+            c.before.push("    let ${label}_in = [${w.rt("text")}(t) for t in $label]\n")
+            c.after.push("    for t in ${label}_in { ${w.rt("free_text")}(t) }\n")
+            c.args.push("${label}_in.len().to_u32()")
+            c.args.push("${label}_in")
+        }
+        _ => fail Unsupported { why: "an array of ${ty.name}" }
+    }
+}
+
+/// Something that the call gives, by way of a pointer.
+fn RtWriter.give(mut w: RtWriter, m: RtModel, ty: RtType, label: str, optional: bool, mut c: RtCall, mut iids: RtIids) fails { Unsupported } {
+    let one = RtType { name: ty.name.clone(), args: ty.args.clone(), is_array: false, by_ref: false }
+    // A list of anything is an object like others when it is given.
+    let s = m.shape(one, w.at)?
+    let (raw, word) = w.raw_of(m, s)
+    if ty.is_array {
+        c.shape.push(">${word}s")
+        match s { .Maybe(_) | .Many(_) | .Delegate(_) => fail Unsupported { why: "an array of ${ty.name}" }, _ => {} }
+        c.raw.push("mut ${label}_count: u32")
+        c.raw.push("mut $label: u64")
+        c.before.push("    let ${label}_count: u32 = 0\n    let $label: u64 = 0\n")
+        c.args.push("mut ${label}_count")
+        c.args.push("mut $label")
+        if s == RtShape.Text { c.outs.push(RtOut { ty: "Vec<str>", value: "${w.rt("take_texts")}($label, ${label}_count)", is_owned: false }); return }
+        if s is .Object | .Kind(_) {
+            let t = w.type_of(m, s)?
+            c.outs.push(RtOut { ty: "Vec<win32.Owned<$t>>", value: "${w.rt("take_objects")}<$t>($label, ${label}_count)", is_owned: true })
+            return
+        }
+        let read = "read_$word"
+        let size = m.room(one).size
+        w.declare_c(read, "mut to: $raw, from: u64, size: u64", " -> u64", "memcpy")
+        c.late.push("    let ${label}_all: Vec<${w.type_of(m, s)?}> = []\n    for i in 0..${label}_count.to_u64() {\n        let one: $raw = ${w.zero_of(m, s)}\n        let _ = ${w.service}.$read(mut one, $label + i * $size, $size)\n        ${label}_all.push(${w.taken(m, s, "one")})\n    }\n    ${w.rt("free_row")}($label)\n")
+        c.outs.push(RtOut { ty: "Vec<${w.type_of(m, s)?}>", value: "${label}_all", is_owned: false })
+        return
+    }
+    c.shape.push(">$word")
+    match s {
+        .Object | .Kind(_) | .Maybe(_) | .Delegate(_) => {
+            c.raw.push("mut $label: Option<win32.Ref>")
+            c.before.push("    let $label: Option<win32.Ref> = .None\n")
+        }
+        _ => {
+            c.raw.push("mut $label: $raw")
+            c.before.push("    let $label: $raw = ${w.zero_of(m, s)}\n")
+        }
+    }
+    c.args.push("mut $label")
+    match s {
+        .Text => c.outs.push(RtOut { ty: "str", value: "${w.rt("take_text")}($label)", is_owned: false })
+        .Maybe(t) => {
+            let of = w.value_shape(m, t)?
+            let (inner, inner_word) = w.raw_of(m, of)
+            let open = "unbox_$inner_word"
+            w.declare_c(open, "box: Option<win32.Ref>, iid: win32.Guid, mut to: $inner", " -> i32", "blood_winrt_unboxed")
+            let v = if label == "out" { "value" } else { "${label}_value" }
+            c.late.push("    let $v: $inner = ${w.zero_of(m, of)}\n    let has_$v = ${w.service}.$open($label, ${iids.name("BOX_OF_${m.part_label(t)}", m.iid(ty))}, mut $v) != 0\n")
+            c.outs.push(RtOut { ty: w.type_of(m, s)?, value: "if has_$v { .Some(${w.taken(m, of, v)}) } else { .None }", is_owned: false })
+        }
+        .Object | .Kind(_) | .Delegate(_) => {
+            if s is .Delegate(k) && !m.at.contains(k) { fail Unsupported { why: "a ${ty.show()}" } }
+            let t = w.type_of(m, s)?
+            c.outs.push(if optional { RtOut { ty: "Option<win32.Owned<$t>>", value: "win32.adopted_some<$t>($label)", is_owned: true } } else { RtOut { ty: "win32.Owned<$t>", value: "win32.made<$t>($label)?", is_owned: true } })
+        }
+        _ => c.outs.push(RtOut { ty: w.type_of(m, s)?, value: w.taken(m, s, label), is_owned: false })
+    }
+}
+
+/// The code of a method. `from` gives the part of the object or class that has it; `this` is empty for one of the class.
+fn RtWriter.method(mut w: RtWriter, m: RtModel, x: RtMethod, name: str, from: str, this: str, about: str, composes: str, mut iids: RtIids) -> (str, Vec<str>) fails { Unsupported } {
+    let c = RtCall.new()
+    if !this.is_empty() { c.params.push("this: $this") }
+    let labels = rt_arg_names(x)
+    let n = if !composes.is_empty() { x.args.len() - 2 } else { x.args.len() }
+    let optional = m.optional.contains(about)
+    let given: Vec<RtOut> = []
+    for i in 0..n {
+        let a = x.args[i].clone()
+        if a.is_out && (a.ty.by_ref || !a.ty.is_array) {
+            w.give(m, a.ty, labels[i], true, mut c, mut iids)?
+            continue
+        }
+        if a.is_out {
+            // A room of the caller's.
+            let s = m.shape(RtType { name: a.ty.name.clone(), args: a.ty.args.clone(), is_array: false, by_ref: false }, w.at)?
+            match s { .Number(_) | .Struct(_) | .Guid => {}, _ => fail Unsupported { why: "room for ${a.ty.show()}" } }
+            let (raw, word) = w.raw_of(m, s)
+            c.shape.push("room_of_$word")
+            c.params.push("mut ${labels[i]}: [$raw]")
+            c.raw.push("${labels[i]}_count: u32")
+            c.raw.push("@ptr mut ${labels[i]}: [$raw]")
+            c.args.push("${labels[i]}.len().to_u32()")
+            c.args.push("mut ${labels[i]}")
+            continue
+        }
+        w.take(m, x, i, labels[i], optional && x.role == .Setter || m.optional.contains("$about.${a.name}"), mut c, mut iids)?
+    }
+    if !composes.is_empty() {
+        let wraps = composes == "compose"
+        if wraps { c.params.insert(0, "made: win32.Made") ?? () }
+        c.shape.push("outer")
+        c.shape.push(">inner")
+        c.raw.push("outer: Option<win32.Ref>")
+        c.raw.push("mut inner: Option<win32.Ref>")
+        if wraps { c.before.push("    let outer = ${w.rt("outer")}(made, part)?\n") }
+        c.before.push("    let inner: Option<win32.Ref> = .None\n")
+        c.args.push(if wraps { ".Some(outer)" } else { ".None" })
+        c.args.push("mut inner")
+        c.after.push(if wraps { "    ${w.rt("wrapped")}(outer, inner)\n" } else { "    ${w.rt("done")}(inner)\n" })
+    }
+    if x.result.name != "void" {
+        // The result comes first, though C has it last.
+        let before = c.outs.clone()
+        c.outs = []
+        w.give(m, x.result, "out", optional || !before.is_empty(), mut c, mut iids)?
+        for o in before { c.outs.push(o.clone()) }
+    }
+    let call = w.shape_name(c)
+    w.declare_call(call, emit.listed("    ", "@indirect fn $call", behind("at: u64", "this: win32.Ref", c.raw), " -> i32"))
+    let result = if c.outs.is_empty() { "" } else if c.outs.len() == 1 { " -> ${c.outs[0].ty}" } else { " -> (${std.text.join([o.ty.clone() for o in c.outs], ", ")})" }
+    let generics = if c.generics.is_empty() { "" } else { "<${std.text.join(c.generics, ", ")}>" }
+    let code = emit.listed("", "pub fn $name$generics", c.params, "$result needs { ${w.service}, ${w.rt("Runtime")}${if composes == "compose" { ", win32.Classes" } else { "" }} } fails { win32.Error } {")
+    code.push("\n    let part = $from?\n${c.before}")
+    let line = emit.listed("    ", "let code = ${w.service}.$call", behind("part.at", "part.this", c.args), "")
+    code.push("$line\n${c.after}    part.end(code)?\n${c.late}")
+    if c.outs.len() == 1 { code.push("    ${c.outs[0].value}\n") }
+    if c.outs.len() > 1 { code.push("    (${std.text.join([o.value.clone() for o in c.outs], ", ")})\n") }
+    code.push("}")
+    (code, c.notes)
+}
+
+fn behind(a: str, b: str, rest: [str]) -> Vec<str> {
+    let out: Vec<str> = [a.clone(), b.clone()]
+    for r in rest { out.push(r.clone()) }
+    out
+}
+
+/// `takes_text_u32_gives_ref`: calls of one shape are one function, for a program can only have so many.
+fn RtWriter.shape_name(w: RtWriter, c: RtCall) -> str {
+    let out = ""
+    let was = ""
+    for s in c.shape {
+        let is_given = s.starts_with(">")
+        let now = if is_given { "gives" } else { "takes" }
+        if !out.is_empty() { out.push("_") }
+        if now != was { out.push("${now}_") }
+        out.push(if is_given { s[1..s.len()] } else { s[0..s.len()] })
+        was = now
+    }
+    if out.is_empty() { "plain" } else { emit.shortened(out, 120) }
+}
+
+fn RtWriter.declare_call(mut w: RtWriter, name: str, code: str) {
+    let _ = w.symbols.insert("@indirect")
+    if !w.calls.contains(name) { w.calls.insert(name.clone(), code.clone()) }
+}
+/// The same function in C under a name of its own for each type.
+fn RtWriter.declare_c(mut w: RtWriter, name: str, params: str, returns: str, symbol: str) {
+    let _ = w.symbols.insert(symbol.clone())
+    if !w.calls.contains(name) { w.calls.insert(name.clone(), "    fn $name($params)$returns = \"$symbol\"") }
+}

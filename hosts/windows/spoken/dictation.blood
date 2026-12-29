@@ -1,0 +1,147 @@
+/// The other direction: what the microphone hears, as words.
+namespace spoken_win
+
+const READY: u32 = 1
+const GUESS: u32 = 2
+const SENTENCE: u32 = 3
+const OVER: u32 = 4
+const BEGUN: u32 = 5
+const BELLS: u32 = 8
+
+pub layer Dictation: spoken.Ear needs { ui_winui.Kit, ui_winui.Views } {
+    let ear: std.sync.Mutex<Hearing> = std.sync.Mutex.new(Hearing {});
+    defer deaf(ear);
+    fn listen(language: str, alone: bool) { ear.with { mut h => h.listen(language, alone) } }
+    fn stop() { ear.with { mut h => h.stop() } }
+    fn end() { ear.with { mut h => { h.drop_all(); h.news = [] } } }
+    fn hear() -> Vec<spoken.Heard> { ear.with { mut h => { h.go_on(); std.mem.take(mut h.news) } } }
+}
+
+fn deaf(ear: std.sync.Mutex<Hearing>) needs { ui_winui.Kit } { ear.with { mut h => h.drop_all() } }
+
+/// It owns a reference to each. `whole` are the sentences that are certain.
+struct Hearing { turn: u32 = 0, writer: Option<win32.Ref> = .None, session: Option<win32.Ref> = .None, waits: Option<win32.Ref> = .None, whole: str = "", news: Vec<spoken.Heard> = [] }
+
+fn as_session(r: win32.Ref) -> windows_media.SpeechContinuousRecognitionSession { win32.Interface.wrap<windows_media.SpeechContinuousRecognitionSession>(r) }
+fn as_writer(r: win32.Ref) -> windows_media.SpeechRecognizer { win32.Interface.wrap<windows_media.SpeechRecognizer>(r) }
+
+fn Hearing.bell(h: Hearing, kind: u32) -> u64 needs { ui_winui.Kit } { ui_winui.rings(spoken.HEARD, (h.turn & 0x0FFF_FFFF) * BELLS + kind) }
+
+fn Hearing.drop_all(mut h: Hearing) needs { ui_winui.Kit } {
+    h.turn += 1
+    if h.waits is .Some(o) { let_go(o) }
+    if h.session is .Some(s) { let_go(s) }
+    if h.writer is .Some(w) { let _ = try winrt.AsIClosable.as_closable(as_writer(w)).close(); let_go(w) }
+    h.waits = .None
+    h.session = .None
+    h.writer = .None
+    h.whole = ""
+}
+
+fn Hearing.over(mut h: Hearing, why: Option<trouble.Trouble>) needs { ui_winui.Kit } { h.drop_all(); h.news.push(.Over(why.clone())) }
+
+fn Hearing.listen(mut h: Hearing, language: str, alone: bool) needs { ui_winui.Kit } {
+    h.drop_all()
+    h.news = []
+    if alone { h.refuse(trouble.missing("Windows cannot write down what it hears without sending it to Microsoft")); return }
+    if (try h.open(language)) is .Err(e) { h.refuse(why_not(e.code, e.message())) }
+}
+
+/// The app hears of it with the next turn of the loop.
+fn Hearing.refuse(mut h: Hearing, why: trouble.Trouble) needs { ui_winui.Kit } { h.over(.Some(why.clone())); windowing.ring(h.bell(0), 0) }
+
+fn Hearing.open(mut h: Hearing, language: str) needs { ui_winui.Kit } fails { win32.Error } {
+    let writer = if language.is_empty() { windows_media.SpeechRecognizer.new()? } else {
+        let l = windows_core.Language.new(language)?
+        defer l.release()
+        windows_media.SpeechRecognizer.new_2(l.get())?
+    }
+    h.writer = .Some(writer.share().into_ref())
+    defer writer.release()
+    let session = writer.get().continuous_recognition_session()?
+    h.session = .Some(session.share().into_ref())
+    defer session.release()
+    let _ = writer.get().on_hypothesis_generated(h.bell(GUESS))?
+    let _ = session.get().on_result_generated(h.bell(SENTENCE))?
+    let _ = session.get().on_completed(h.bell(OVER))?
+    // Without rules of its own it takes dictation.
+    let o = writer.get().compile_constraints_async()?
+    h.waits = .Some(o.share().into_ref())
+    defer o.release()
+    o.get().tell(h.bell(READY))?
+}
+
+/// By the numbers of the errors, as Windows writes them.
+fn why_not(code: i32, usual: str) -> trouble.Trouble {
+    match code.to_i64() & 0xFFFF_FFFF {
+        0x80070005 => trouble.refused("Programs may not use the microphone on this computer")
+        0x80045509 => trouble.refused("The settings of Windows do not allow it to send what is said to Microsoft")
+        0x8004503A => trouble.missing("There is no microphone")
+        0x800455BC | 0x80045077 => trouble.missing("Windows cannot take dictation in this language")
+        _ => trouble.failed(usual)
+    }
+}
+
+fn Hearing.go_on(mut h: Hearing) needs { ui_winui.Kit, ui_winui.Views } {
+    for s in ui_winui.Views.said(spoken.HEARD) {
+        if s.number / BELLS == h.turn & 0x0FFF_FFFF { if (try h.heard(s.number % BELLS, s.with)) is .Err(e) { h.over(.Some(why_not(e.code, e.message()))) } }
+        if s.with is .Some(r) { let_go(r) }
+    }
+}
+
+fn Hearing.heard(mut h: Hearing, kind: u32, with: Option<win32.Ref>) needs { ui_winui.Kit } fails { win32.Error } {
+    match kind {
+        READY => {
+            let .Some(o) = h.waits else { return }
+            let r = win32.Interface.wrap<windows_media.SpeechRecognitionCompilationResultOperation>(o).results()?
+            defer r.release()
+            let_go(o)
+            h.waits = .None
+            if !(r.get().status()? is .Success) { h.over(.Some(trouble.missing("Windows cannot take dictation in this language"))); return }
+            let .Some(at) = h.session else { return }
+            let begins = as_session(at).start_async()?
+            h.waits = .Some(begins.share().into_ref())
+            defer begins.release()
+            begins.get().tell(h.bell(BEGUN))?
+        }
+        BEGUN => {
+            let .Some(o) = h.waits else { return }
+            win32.Interface.wrap<winrt.IAsyncAction>(o).results()?
+            let_go(o)
+            h.waits = .None
+            h.news.push(.Began)
+        }
+        GUESS => {
+            let .Some(r) = with else { return }
+            let one = win32.Interface.wrap<windows_media.SpeechRecognitionHypothesisGeneratedEventArgs>(r).hypothesis()?
+            defer one.release()
+            h.news.push(.Words(joined(h.whole, one.get().text()?)))
+        }
+        SENTENCE => {
+            let .Some(r) = with else { return }
+            let one = win32.Interface.wrap<windows_media.SpeechContinuousRecognitionResultGeneratedEventArgs>(r).result()?
+            defer one.release()
+            h.whole = joined(h.whole, one.get().text()?)
+            h.news.push(.Words(h.whole.clone()))
+        }
+        OVER => {
+            let well = if with is .Some(r) { let s = win32.Interface.wrap<windows_media.SpeechContinuousRecognitionCompletedEventArgs>(r).status()?; s is .Success || s is .TimeoutExceeded || s is .UserCanceled } else { true }
+            h.over(if well { .None } else { .Some(trouble.failed("Windows could not go on listening")) })
+        }
+        _ => {}
+    }
+}
+
+/// Chinese and Japanese have no spaces between sentences.
+fn joined(before: str, next: str) -> str {
+    if before.is_empty() || next.is_empty() { return "$before$next" }
+    if before.byte(before.len() - 1) >= 128 && next.byte(0) >= 128 { "$before$next" } else { "$before $next" }
+}
+
+fn Hearing.stop(mut h: Hearing) needs { ui_winui.Kit } {
+    let .Some(at) = h.session else { return }
+    match try as_session(at).stop_async() { .Ok(o) => o.release(), .Err(_) => h.refuse_quietly() }
+}
+
+/// It had not begun.
+fn Hearing.refuse_quietly(mut h: Hearing) needs { ui_winui.Kit } { h.over(.None); windowing.ring(h.bell(0), 0) }

@@ -1,0 +1,102 @@
+/// The way of a request to the host and of its answer back.
+///
+/// ```blood
+/// // The guest target
+/// guest_side.need([guest_http.Requests.ops(), …])
+/// provide { guest_http.Requests.Far } { provide { guest_http.ToHost } { app() } }       // app() needs { http.Client }
+/// // The host, around each guest, in the client it has for itself
+/// provide { guest_http.ForGuest } { … }
+/// ```
+///
+/// `http.Client` itself cannot cross: the body of an answer is something that must be closed, and it stays where the connection is. The guest gets a number for it, and reads it
+/// piece by piece, only as fast as it asks. A guest that ends without closing one leaves it to `ForGuest`.
+///
+/// How long a request may take is watched by the host, and a guest that is stopped while it waits gives the request up. `http.Client.Redirects`, `Retry` and `Cookies` go around the client
+/// on either side; in the host they are not in the guest's file, and what they repeat does not cross twice.
+///
+/// A guest reaches what the host's client reaches. One from elsewhere wants a layer between that refuses.
+namespace guest_http
+
+@derive(Copy, Eq)
+pub enum Kind { Empty, Bytes, Text, Json }
+
+/// A request without its body.
+@derive(Eq)
+pub struct Ask {
+    pub method: http.Method
+    pub url: str
+    pub headers: Vec<http.ClientHeader>
+    pub kind: Kind
+    pub timeout: http.ClientTimeout
+    /// The largest answer that is wanted.
+    pub most: u64
+}
+
+@derive(Eq)
+pub struct Head { pub status: u16, pub headers: Vec<http.ClientHeader>, pub body: u64 }
+pub struct Chunk { pub data: Vec<u8>, pub done: bool }
+pub struct Whole { pub status: u16, pub headers: Vec<http.ClientHeader>, pub body: Vec<u8>, pub method: http.Method, pub url: str }
+
+/// `http.ClientError`. It has many shapes, so it is read in one place (it has a `Wire` of its own, which a private field brings about) and not again in every operation:
+/// that is 25 KB of a guest.
+@derive(Eq, crossing.Wire)
+pub struct Failure { priv why: Why }
+/// The same with headers that are not closed to others.
+@derive(Eq)
+priv enum Why {
+    Request { method: http.Method, url: str, kind: http.RequestError }
+    Response { method: http.Method, url: str, status: u16, headers: Vec<http.ClientHeader>, body: Vec<u8>, kind: http.ResponseError }
+}
+pub enum Came { Whole(Whole), Not(Failure) }
+
+@derive(crossing.Crosses)
+pub shareable service Requests {
+    fn open(ask: Ask, body: [u8]) -> Head fails { Failure }
+    /// The next piece of the body, of so many bytes at most.
+    fn read(body: u64, most: u64) -> Chunk fails { Failure }
+    fn close(body: u64) fails { Failure }
+    fn all(asks: Vec<(Ask, Vec<u8>)>, at_once: u64) -> Vec<Came>
+}
+
+fn asked(r: http.ClientRequest) -> Ask {
+    let kind: Kind = match r.body { .Empty => .Empty, .Bytes { .. } => .Bytes, .Text { .. } => .Text, .Json { .. } => .Json }
+    Ask { method: r.method, url: r.url.clone(), headers: r.headers.entries().to_vec(), kind, timeout: r.timeout, most: r.max_response_bytes }
+}
+fn bytes_of(b: http.ClientBody) -> Vec<u8> { match b { .Empty => [], .Bytes { data } => data.clone(), .Text { data } | .Json { data } => std.bytes.of_str(data) } }
+
+fn request_of(a: Ask, body: [u8]) -> http.ClientRequest fails { http.InvalidHeader } {
+    let r = http.ClientRequest.new(a.method, a.url)
+    for h in a.headers { r.headers.append_bytes(h.name, h.value.view_of())? }
+    r.timeout = a.timeout
+    r.max_response_bytes = a.most
+    // What is said to be text and is none goes out as the bytes it is.
+    r.body = match (a.kind, try std.bytes.to_str(body)) {
+        (.Empty, _) => .Empty
+        (.Text, .Ok(data)) => .Text { data }
+        (.Json, .Ok(data)) => .Json { data }
+        _ => .Bytes { data: body.to_vec() }
+    }
+    r
+}
+
+/// Those that the other side let through already.
+fn headers_of(all: [http.ClientHeader]) -> http.ClientHeaders {
+    let out = http.ClientHeaders.new()
+    for h in all { out.append_bytes(h.name, h.value.view_of()) ?? () }
+    out
+}
+
+fn refused(ask: Ask, kind: http.RequestError) -> Failure { Failure { why: .Request { method: ask.method, url: ask.url.clone(), kind: kind.clone() } } }
+fn to_failure(e: http.ClientError) -> Failure {
+    let why: Why = match e {
+        .Request { method, url, kind } => .Request { method, url: url.clone(), kind: kind.clone() }
+        .Response { method, url, status, headers, body, kind } => .Response { method, url: url.clone(), status, headers: headers.entries().to_vec(), body: body.clone(), kind: kind.clone() }
+    }
+    Failure { why }
+}
+fn to_error(f: Failure) -> http.ClientError {
+    match f.why {
+        .Request { method, url, kind } => .Request { method, url: url.clone(), kind: kind.clone() }
+        .Response { method, url, status, headers, body, kind } => .Response { method, url: url.clone(), status, headers: headers_of(headers.view_of()), body: body.clone(), kind: kind.clone() }
+    }
+}

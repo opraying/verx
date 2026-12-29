@@ -1,0 +1,1357 @@
+/// Zero-alloc-key conflict-group Tailwind v4 class deduplicator (`cn_merge`)
+/// preserving canonicalized chained variant prefixes and `!important` precedence.
+/// Ported from `opraying/tailwind/TailwindMerge`.
+namespace tailwind
+
+priv const MERGE_BUCKETS: u64 = 64
+
+priv fn is_arbitrary_color_str(s: str) -> bool {
+    s.starts_with("[#") ||
+    s.starts_with("[rgb") ||
+    s.starts_with("[hsl") ||
+    s.starts_with("[oklch") ||
+    s.starts_with("[oklab") ||
+    s.starts_with("[lab") ||
+    s.starts_with("[lch") ||
+    s.starts_with("[hwb") ||
+    s.starts_with("[color:") ||
+    s.starts_with("[color-mix")
+}
+
+priv fn is_nonneg_num_str(s: str) -> bool {
+    let n = s.len()
+    if (n == 0) { return false }
+    let seen_digit = false
+    let seen_dot = false
+    for i in 0..n {
+        let b = s.byte(i)
+        if (is_digit_byte(b)) {
+            seen_digit = true
+        } else if (b == '.' && !seen_dot) {
+            seen_dot = true
+        } else {
+            return false
+        }
+    }
+    seen_digit
+}
+
+priv fn is_length_unit_str(u: str) -> bool {
+    match u {
+        "" | "px" | "rem" | "em" | "pt" | "pc" | "in" | "cm" | "mm" | "q"
+        | "ch" | "ex" | "cap" | "ic" | "lh" | "rlh"
+        | "vw" | "vh" | "vi" | "vb" | "vmin" | "vmax"
+        | "svw" | "svh" | "svi" | "svb" | "svmin" | "svmax"
+        | "lvw" | "lvh" | "lvi" | "lvb" | "lvmin" | "lvmax"
+        | "dvw" | "dvh" | "dvi" | "dvb" | "dvmin" | "dvmax"
+        | "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax" | "%" => true,
+        _ => false,
+    }
+}
+
+priv fn is_arbitrary_length_str(s: str) -> bool {
+    let n = s.len()
+    if (n < 3) { return false }
+    if (s.starts_with("(length:") && s.byte(n - 1) == ')') { return true }
+    if (s.byte(0) != '[' || s.byte(n - 1) != ']') { return false }
+    let inner = s[1..(n - 1)]
+    if (inner.starts_with("length:") ||
+        inner.starts_with("calc(") ||
+        inner.starts_with("min(") ||
+        inner.starts_with("max(") ||
+        inner.starts_with("clamp(")) {
+        return true
+    }
+    let ilen = inner.len()
+    let i: u64 = 0
+    if (i < ilen && (inner.byte(i) == '-' || inner.byte(i) == '+')) {
+        i = i + 1
+    }
+    let seen_digit = false
+    let seen_dot = false
+    while (i < ilen) {
+        let b = inner.byte(i)
+        if (is_digit_byte(b)) {
+            seen_digit = true
+            i = i + 1
+        } else if (b == '.' && !seen_dot) {
+            seen_dot = true
+            i = i + 1
+        } else {
+            break
+        }
+    }
+    if (!seen_digit) { return false }
+    is_length_unit_str(inner[i..ilen])
+}
+
+priv fn is_text_size_base(base: str) -> bool {
+    match base {
+        "xs" | "sm" | "base" | "lg" | "xl" | "2xl" | "3xl" | "4xl"
+        | "5xl" | "6xl" | "7xl" | "8xl" | "9xl" => true,
+        _ => is_arbitrary_length_str(base),
+    }
+}
+
+priv fn classify_text_body(rest: str) -> str {
+    match rest {
+        "left" | "center" | "right" | "start" | "end" | "justify" => return "text-align",
+        "wrap" | "nowrap" | "balance" | "pretty" => return "text-wrap",
+        "ellipsis" | "clip" => return "truncate",
+        _ => (),
+    }
+    let slash = find_top_level_slash(rest)
+    if (slash >= 0i64) {
+        let base = rest[0..slash.to_u64()]
+        if (is_text_size_base(base)) { return "text-size" }
+        return "text-color"
+    }
+    if (is_text_size_base(rest)) { "text-size" } else { "text-color" }
+}
+
+priv fn unmark_important(body: str) -> str {
+    let n = body.len()
+    if (n > 1 && body.byte(0) == '!') {
+        body[1..n].clone()
+    } else if (n > 1 && body.byte(n - 1) == '!') {
+        body[0..(n - 1)].clone()
+    } else {
+        body.clone()
+    }
+}
+
+priv fn is_important_body(body: str) -> bool {
+    let n = body.len()
+    n > 1 && (body.byte(0) == '!' || body.byte(n - 1) == '!')
+}
+
+priv fn has_text_lh_modifier(body: str) -> bool {
+    let unm = unmark_important(body)
+    let bare = if (unm.len() > 1 && unm.byte(0) == '-') { unm[1..unm.len()].clone() } else { unm.clone() }
+    bare.starts_with("text-") && find_top_level_slash(bare[5..bare.len()]) >= 0i64
+}
+
+priv fn is_ring_width_rest(rest: str) -> bool {
+    rest.is_empty() || is_nonneg_num_str(rest) || is_arbitrary_length_str(rest)
+}
+
+priv fn is_border_width_part(part: str) -> bool {
+    part.is_empty() || is_nonneg_num_str(part) || is_arbitrary_length_str(part)
+}
+
+priv fn is_shadow_size_rest(rest: str) -> bool {
+    match rest {
+        "" | "2xs" | "xs" | "sm" | "md" | "lg" | "xl" | "2xl" | "none" | "inner" => true,
+        _ => rest.starts_with("(") || (rest.starts_with("[") && !is_arbitrary_color_str(rest)),
+    }
+}
+
+priv fn is_inset_shadow_size_rest(rest: str) -> bool {
+    match rest {
+        "2xs" | "xs" | "sm" | "none" => true,
+        _ => rest.starts_with("(") || (rest.starts_with("[") && !is_arbitrary_color_str(rest)),
+    }
+}
+
+priv fn is_text_shadow_size_rest(rest: str) -> bool {
+    match rest {
+        "2xs" | "xs" | "sm" | "md" | "lg" | "none" => true,
+        _ => rest.starts_with("[") && !is_arbitrary_color_str(rest),
+    }
+}
+
+priv fn is_drop_shadow_size_rest(rest: str) -> bool {
+    match rest {
+        "xs" | "sm" | "md" | "lg" | "xl" | "2xl" | "none" => true,
+        _ => rest.starts_with("[") && !is_arbitrary_color_str(rest),
+    }
+}
+
+priv fn rounded_family(bare: str) -> str {
+    if (bare.len() <= 8) { return "rounded" }
+    let rest = bare[8..bare.len()]
+    let rlen = rest.len()
+    if (rlen >= 2 && (rlen == 2 || rest.byte(2) == '-')) {
+        let b0 = rest.byte(0)
+        let b1 = rest.byte(1)
+        if (b0 == 't' && b1 == 'l') { return "rounded-tl" }
+        if (b0 == 't' && b1 == 'r') { return "rounded-tr" }
+        if (b0 == 'b' && b1 == 'r') { return "rounded-br" }
+        if (b0 == 'b' && b1 == 'l') { return "rounded-bl" }
+        if (b0 == 's' && b1 == 's') { return "rounded-ss" }
+        if (b0 == 's' && b1 == 'e') { return "rounded-se" }
+        if (b0 == 'e' && b1 == 's') { return "rounded-es" }
+        if (b0 == 'e' && b1 == 'e') { return "rounded-ee" }
+    }
+    if (rlen >= 1 && (rlen == 1 || rest.byte(1) == '-')) {
+        match rest.byte(0) {
+            't' => return "rounded-t",
+            'r' => return "rounded-r",
+            'b' => return "rounded-b",
+            'l' => return "rounded-l",
+            's' => return "rounded-s",
+            'e' => return "rounded-e",
+            _ => (),
+        }
+    }
+    "rounded"
+}
+
+priv fn border_side_family(sc: u8, is_color: bool) -> str {
+    if (is_color) {
+        match sc {
+            'x' => "border-x-color", 'y' => "border-y-color",
+            't' => "border-t-color", 'r' => "border-r-color",
+            'b' => "border-b-color", 'l' => "border-l-color",
+            's' => "border-s-color", _ => "border-e-color",
+        }
+    } else {
+        match sc {
+            'x' => "border-x", 'y' => "border-y",
+            't' => "border-t", 'r' => "border-r",
+            'b' => "border-b", 'l' => "border-l",
+            's' => "border-s", _ => "border-e",
+        }
+    }
+}
+
+priv fn arbitrary_prop_family(prop: str) -> str {
+    match prop {
+        "padding" => "p", "padding-inline" => "px", "padding-block" => "py",
+        "padding-top" => "pt", "padding-right" => "pr", "padding-bottom" => "pb", "padding-left" => "pl",
+        "padding-inline-start" => "ps", "padding-inline-end" => "pe",
+        "margin" => "m", "margin-inline" => "mx", "margin-block" => "my",
+        "margin-top" => "mt", "margin-right" => "mr", "margin-bottom" => "mb", "margin-left" => "ml",
+        "margin-inline-start" => "ms", "margin-inline-end" => "me",
+        "color" => "text-color", "background-color" => "bg",
+        "background-size" => "bg-size", "background-position" => "bg-pos",
+        "background-repeat" => "bg-repeat", "background-attachment" => "bg-attachment",
+        "background-clip" => "bg-clip", "background-origin" => "bg-origin",
+        "background-blend-mode" => "bg-blend",
+        "width" => "w", "height" => "h",
+        "min-width" => "min-w", "max-width" => "max-w",
+        "min-height" => "min-h", "max-height" => "max-h",
+        "display" => "display", "position" => "position", "z-index" => "z", "opacity" => "opacity",
+        "font-size" => "text-size", "font-weight" => "font-weight",
+        "font-family" => "font-family", "font-stretch" => "font-stretch",
+        "line-height" => "leading", "letter-spacing" => "tracking",
+        "text-align" => "text-align", "text-shadow" => "text-shadow",
+        "border-radius" => "rounded", "border-width" => "border",
+        "border-color" => "border-color", "border-style" => "border-style",
+        "border-collapse" => "border-collapse", "border-spacing" => "border-spacing",
+        "gap" => "gap", "row-gap" => "gap-y", "column-gap" => "gap-x",
+        "top" => "top", "right" => "right", "bottom" => "bottom", "left" => "left", "inset" => "inset",
+        "overflow" => "overflow", "overflow-x" => "overflow-x", "overflow-y" => "overflow-y",
+        "overscroll-behavior" => "overscroll", "overscroll-behavior-x" => "overscroll-x", "overscroll-behavior-y" => "overscroll-y",
+        "box-shadow" => "shadow",
+        "mask-image" => "mask-image", "mask-size" => "mask-size", "mask-position" => "mask-pos",
+        "mask-repeat" => "mask-repeat", "mask-clip" => "mask-clip", "mask-origin" => "mask-origin",
+        "mask-composite" => "mask-composite", "mask-mode" => "mask-mode",
+        "cursor" => "cursor", "pointer-events" => "pointer-events", "user-select" => "select",
+        "list-style-type" => "list-type", "list-style-position" => "list-pos",
+        "float" => "float", "clear" => "clear", "columns" => "columns",
+        "table-layout" => "table-layout", "caption-side" => "caption-side",
+        "content" => "content", "hyphens" => "hyphens", "font-feature-settings" => "font-features", "field-sizing" => "field-sizing",
+        "color-scheme" => "scheme", "backface-visibility" => "backface",
+        "transform-style" => "transform-style", "perspective-origin" => "perspective-origin",
+        "scroll-behavior" => "scroll-behavior", "touch-action" => "touch",
+        "forced-color-adjust" => "forced-color-adjust",
+        _ => std.text.concat("[", std.text.concat(prop, "]")),
+    }
+}
+
+priv fn classify_v4_family(bare: str) -> Option<str> {
+    if (bare.len() < 4) { return .None }
+    match bare.byte(0) {
+        'b' => {
+            if (bare.starts_with("backdrop-")) {
+                if (bare == "backdrop-grayscale" || bare.starts_with("backdrop-grayscale-")) { return .Some("backdrop-grayscale") }
+                if (bare == "backdrop-invert" || bare.starts_with("backdrop-invert-")) { return .Some("backdrop-invert") }
+                if (bare == "backdrop-sepia" || bare.starts_with("backdrop-sepia-")) { return .Some("backdrop-sepia") }
+                if (bare.starts_with("backdrop-brightness-")) { return .Some("backdrop-brightness") }
+                if (bare.starts_with("backdrop-contrast-")) { return .Some("backdrop-contrast") }
+                if (bare.starts_with("backdrop-hue-rotate-")) { return .Some("backdrop-hue-rotate") }
+                if (bare.starts_with("backdrop-opacity-")) { return .Some("backdrop-opacity") }
+                if (bare.starts_with("backdrop-saturate-")) { return .Some("backdrop-saturate") }
+                return .None
+            }
+            if (bare.starts_with("bg-")) {
+                match bare {
+                    "bg-auto" | "bg-cover" | "bg-contain" => return .Some("bg-size"),
+                    "bg-center" | "bg-top" | "bg-bottom" | "bg-left" | "bg-right"
+                    | "bg-left-top" | "bg-left-bottom" | "bg-right-top" | "bg-right-bottom"
+                    | "bg-top-left" | "bg-top-right" | "bg-bottom-left" | "bg-bottom-right" => return .Some("bg-pos"),
+                    "bg-repeat" | "bg-no-repeat" | "bg-repeat-x" | "bg-repeat-y"
+                    | "bg-repeat-round" | "bg-repeat-space" => return .Some("bg-repeat"),
+                    "bg-fixed" | "bg-local" | "bg-scroll" => return .Some("bg-attachment"),
+                    "bg-clip-border" | "bg-clip-padding" | "bg-clip-content" | "bg-clip-text" => return .Some("bg-clip"),
+                    "bg-origin-border" | "bg-origin-padding" | "bg-origin-content" => return .Some("bg-origin"),
+                    _ => {
+                        if (bare.starts_with("bg-blend-")) { return .Some("bg-blend") }
+                        if (bare.starts_with("bg-size-") || bare.starts_with("bg-[length:") || bare.starts_with("bg-[size:") || bare.starts_with("bg-[bg-size:")) { return .Some("bg-size") }
+                        if (bare.starts_with("bg-[position:") || bare.starts_with("bg-[percentage:")) { return .Some("bg-pos") }
+                        if (bare.starts_with("bg-position-")) { return .Some("bg-pos") }
+                    },
+                }
+                return .None
+            }
+            if (bare == "border-collapse" || bare == "border-separate") { return .Some("border-collapse") }
+            if (bare.starts_with("border-spacing-x-")) { return .Some("border-spacing-x") }
+            if (bare.starts_with("border-spacing-y-")) { return .Some("border-spacing-y") }
+            if (bare.starts_with("border-spacing-")) { return .Some("border-spacing") }
+            if (bare.starts_with("break-before-")) { return .Some("break-before") }
+            if (bare.starts_with("break-after-")) { return .Some("break-after") }
+            if (bare.starts_with("break-inside-")) { return .Some("break-inside") }
+            .None
+        },
+        'c' => {
+            if (bare.starts_with("columns-")) { .Some("columns") }
+            else if (bare.starts_with("clear-")) { .Some("clear") }
+            else if (bare == "caption-top" || bare == "caption-bottom") { .Some("caption-side") }
+            else { .None }
+        },
+        'd' => {
+            if (bare.starts_with("drop-shadow-")) {
+                let rest = bare[12..bare.len()]
+                .Some(if (is_drop_shadow_size_rest(rest)) { "drop-shadow" } else { "drop-shadow-color" })
+            } else { .None }
+        },
+        'f' => {
+            if (bare.starts_with("float-")) { .Some("float") }
+            else if (bare.starts_with("font-stretch-")) { .Some("font-stretch") }
+            else if (bare.starts_with("font-features-")) { .Some("font-features") }
+            else if (bare.starts_with("field-sizing-")) { .Some("field-sizing") }
+            else if (bare.starts_with("forced-color-adjust-")) { .Some("forced-color-adjust") }
+            else { .None }
+        },
+        'h' => if (bare.starts_with("hyphens-")) { .Some("hyphens") } else { .None },
+        'l' => {
+            if (bare.starts_with("list-")) {
+                if (bare == "list-inside" || bare == "list-outside") { .Some("list-pos") } else { .Some("list-type") }
+            } else { .None }
+        },
+        'm' => {
+            if (bare.starts_with("mask-")) {
+                match bare {
+                    "mask-auto" | "mask-cover" | "mask-contain" => .Some("mask-size"),
+                    "mask-center" | "mask-top" | "mask-bottom" | "mask-left" | "mask-right"
+                    | "mask-top-left" | "mask-top-right" | "mask-bottom-left" | "mask-bottom-right" => .Some("mask-pos"),
+                    "mask-repeat" | "mask-no-repeat" | "mask-repeat-x" | "mask-repeat-y"
+                    | "mask-repeat-round" | "mask-repeat-space" => .Some("mask-repeat"),
+                    "mask-no-clip" => .Some("mask-clip"),
+                    "mask-add" | "mask-subtract" | "mask-intersect" | "mask-exclude" => .Some("mask-composite"),
+                    "mask-alpha" | "mask-luminance" | "mask-match" | "mask-match-source" => .Some("mask-mode"),
+                    "mask-circle" | "mask-ellipse" => .Some("mask-shape"),
+                    _ => {
+                        if (bare.starts_with("mask-size-")) { .Some("mask-size") }
+                        else if (bare.starts_with("mask-position-")) { .Some("mask-pos") }
+                        else if (bare.starts_with("mask-clip-")) { .Some("mask-clip") }
+                        else if (bare.starts_with("mask-origin-")) { .Some("mask-origin") }
+                        else if (bare.starts_with("mask-composite-")) { .Some("mask-composite") }
+                        // These go with each other.
+                        else if (starts_with_any(bare, ["mask-t-", "mask-r-", "mask-b-", "mask-l-", "mask-x-", "mask-y-", "mask-linear-", "mask-radial-", "mask-conic-"])) { .None }
+                        else { .Some("mask-image") }
+                    },
+                }
+            } else { .None }
+        },
+        'n' => if (bare == "not-sr-only") { .Some("sr") } else { .None },
+        'o' => {
+            if (bare.starts_with("overscroll-x-")) { .Some("overscroll-x") }
+            else if (bare.starts_with("overscroll-y-")) { .Some("overscroll-y") }
+            else if (bare.starts_with("overscroll-")) { .Some("overscroll") }
+            else { .None }
+        },
+        'p' => if (bare.starts_with("perspective-origin-")) { .Some("perspective-origin") } else { .None },
+        'r' => if (bare.starts_with("rotate-z-")) { .Some("rotate-z") } else { .None },
+        's' => {
+            if (bare == "sr-only") { .Some("sr") }
+            else if (bare.starts_with("scroll-")) {
+                if (bare == "scroll-auto" || bare == "scroll-smooth") { .Some("scroll-behavior") }
+                else if (bare.starts_with("scroll-mx-")) { .Some("scroll-mx") }
+                else if (bare.starts_with("scroll-my-")) { .Some("scroll-my") }
+                else if (bare.starts_with("scroll-mt-")) { .Some("scroll-mt") }
+                else if (bare.starts_with("scroll-mr-")) { .Some("scroll-mr") }
+                else if (bare.starts_with("scroll-mb-")) { .Some("scroll-mb") }
+                else if (bare.starts_with("scroll-ml-")) { .Some("scroll-ml") }
+                else if (bare.starts_with("scroll-ms-")) { .Some("scroll-ms") }
+                else if (bare.starts_with("scroll-me-")) { .Some("scroll-me") }
+                else if (bare.starts_with("scroll-m-")) { .Some("scroll-m") }
+                else if (bare.starts_with("scroll-px-")) { .Some("scroll-px") }
+                else if (bare.starts_with("scroll-py-")) { .Some("scroll-py") }
+                else if (bare.starts_with("scroll-pt-")) { .Some("scroll-pt") }
+                else if (bare.starts_with("scroll-pr-")) { .Some("scroll-pr") }
+                else if (bare.starts_with("scroll-pb-")) { .Some("scroll-pb") }
+                else if (bare.starts_with("scroll-pl-")) { .Some("scroll-pl") }
+                else if (bare.starts_with("scroll-ps-")) { .Some("scroll-ps") }
+                else if (bare.starts_with("scroll-pe-")) { .Some("scroll-pe") }
+                else if (bare.starts_with("scroll-p-")) { .Some("scroll-p") }
+                else { .None }
+            } else if (bare.starts_with("snap-")) {
+                match bare {
+                    "snap-none" | "snap-x" | "snap-y" | "snap-both" => .Some("snap-type"),
+                    "snap-mandatory" | "snap-proximity" => .Some("snap-strictness"),
+                    "snap-start" | "snap-end" | "snap-center" | "snap-align-none" => .Some("snap-align"),
+                    "snap-normal" | "snap-always" => .Some("snap-stop"),
+                    _ => .None,
+                }
+            } else if (bare.starts_with("scale-z-")) { .Some("scale-z") }
+            else if (bare.starts_with("scheme-")) { .Some("scheme") }
+            else { .None }
+        },
+        't' => {
+            if (bare.starts_with("text-shadow-")) {
+                let rest = bare[12..bare.len()]
+                .Some(if (is_text_shadow_size_rest(rest)) { "text-shadow" } else { "text-shadow-color" })
+            } else if (bare.starts_with("touch-")) { .Some("touch") }
+            else if (bare == "table-auto" || bare == "table-fixed") { .Some("table-layout") }
+            else if (bare == "transform-3d" || bare == "transform-flat") { .Some("transform-style") }
+            else { .None }
+        },
+        _ => .None,
+    }
+}
+
+/// Classify a Tailwind v4 utility body (without variant prefix) into its conflict family.
+pub fn body_family(body: str) -> str {
+    let unm = unmark_important(body)
+    let bare = if (unm.len() > 1 && unm.byte(0) == '-') { unm[1..unm.len()].clone() } else { unm.clone() }
+    let n = bare.len()
+    if (n == 0) { return "" }
+    let b0 = bare.byte(0)
+    if (b0 == '[' && bare.byte(n - 1) == ']') {
+        let colon = find_byte(bare, ':')
+        if (colon > 1i64) {
+            return arbitrary_prop_family(bare[1..colon.to_u64()])
+        }
+        return bare.clone()
+    }
+    match classify_v4_family(bare) {
+        .Some(fam) => return fam,
+        .None => (),
+    }
+    match b0 {
+        'a' => {
+            match bare {
+                "absolute" => "position",
+                "antialiased" | "subpixel-antialiased" => "font-smoothing",
+                "appearance-none" | "appearance-auto" => "appearance",
+                _ => {
+                    if (bare.starts_with("aspect-")) { "aspect" }
+                    else if (bare.starts_with("animate-")) { "animate" }
+                    else if (bare.starts_with("align-")) { "align" }
+                    else if (bare.starts_with("accent-")) { "accent" }
+                    else if (bare.starts_with("auto-cols-")) { "auto-cols" }
+                    else if (bare.starts_with("auto-rows-")) { "auto-rows" }
+                    else if (bare.starts_with("arc-start-")) { "arc-start" }
+                    else if (bare.starts_with("arc-sweep-")) { "arc-sweep" }
+                    else if (bare.starts_with("arc-width-")) { "arc-width" }
+                    else { bare.clone() }
+                },
+            }
+        },
+        'b' => {
+            match bare {
+                "block" => "display",
+                "border" => "border",
+                "box-border" | "box-content" => "box-sizing",
+                "blur" => "blur",
+                "backdrop-blur" => "backdrop-blur",
+                "break-normal" => "break-normal",
+                "break-words" => "overflow-wrap",
+                "break-all" | "break-keep" => "word-break",
+                _ => {
+                    if (bare.starts_with("bg-")) {
+                        if (bare.starts_with("bg-gradient-to-") ||
+                            bare.starts_with("bg-linear-") ||
+                            bare.starts_with("bg-radial") ||
+                            bare.starts_with("bg-conic") ||
+                            bare == "bg-none" ||
+                            bare.starts_with("bg-[url(") ||
+                            bare.starts_with("bg-[image:") ||
+                            bare.starts_with("bg-(image:") ||
+                            bare.starts_with("bg-[linear-gradient(") ||
+                            bare.starts_with("bg-[radial-gradient(") ||
+                            bare.starts_with("bg-[conic-gradient(")) {
+                            "bg-gradient"
+                        } else {
+                            "bg"
+                        }
+                    } else if (bare.starts_with("border-")) {
+                        let rest = bare[7..n]
+                        let rlen = rest.len()
+                        if (rlen >= 1 && (rlen == 1 || rest.byte(1) == '-')) {
+                            let sc = rest.byte(0)
+                            if (sc == 'x' || sc == 'y' || sc == 't' || sc == 'r' ||
+                                sc == 'b' || sc == 'l' || sc == 's' || sc == 'e') {
+                                let part = if (rlen > 2) { rest[2..rlen] } else { "" }
+                                return border_side_family(sc, !is_border_width_part(part))
+                            }
+                        }
+                        match rest {
+                            "solid" | "dashed" | "dotted" | "double" | "hidden" | "none" => "border-style",
+                            _ => if (is_border_width_part(rest)) { "border" } else { "border-color" },
+                        }
+                    } else if (bare.starts_with("basis-")) { "basis" }
+                    else if (bare.starts_with("bottom-")) { "bottom" }
+                    else if (bare.starts_with("blur-")) { "blur" }
+                    else if (bare.starts_with("backdrop-blur-")) { "backdrop-blur" }
+                    else if (bare.starts_with("brightness-")) { "brightness" }
+                    else if (bare.starts_with("backface-")) { "backface" }
+                    else { bare.clone() }
+                },
+            }
+        },
+        'c' => {
+            match bare {
+                "contents" => "display",
+                "capitalize" => "text-transform",
+                "collapse" => "visibility",
+                _ => {
+                    if (bare.starts_with("col-span-")) { "col-span" }
+                    else if (bare.starts_with("col-start-")) { "col-start" }
+                    else if (bare.starts_with("col-end-")) { "col-end" }
+                    // The same property as the span.
+                    else if (bare.starts_with("col-")) { "col-span" }
+                    else if (bare.starts_with("content-")) { "content" }
+                    else if (bare.starts_with("cursor-")) { "cursor" }
+                    else if (bare.starts_with("caret-")) { "caret" }
+                    else if (bare.starts_with("contrast-")) { "contrast" }
+                    else if (bare.starts_with("corner-")) { "corner-curve" }
+                    else { bare.clone() }
+                },
+            }
+        },
+        'd' => {
+            match bare {
+                "divide-x" => "divide-x",
+                "divide-y" => "divide-y",
+                "divide-x-reverse" => "divide-x-reverse",
+                "divide-y-reverse" => "divide-y-reverse",
+                "divide-solid" | "divide-dashed" | "divide-dotted" | "divide-double" | "divide-none" => "divide-style",
+                "diagonal-fractions" => "fvn-fraction",
+                _ => {
+                    if (bare.starts_with("divide-x-")) { "divide-x" }
+                    else if (bare.starts_with("divide-y-")) { "divide-y" }
+                    else if (bare.starts_with("divide-")) { "divide-color" }
+                    else if (bare.starts_with("decoration-")) {
+                        let rest = bare[11..n]
+                        match rest {
+                            "solid" | "double" | "dotted" | "dashed" | "wavy" => "decoration-style",
+                            "auto" | "from-font" => "decoration-thickness",
+                            _ => if (is_nonneg_num_str(rest) || is_arbitrary_length_str(rest)) { "decoration-thickness" } else { "decoration-color" },
+                        }
+                    } else if (bare.starts_with("duration-")) { "duration" }
+                    else if (bare.starts_with("delay-")) { "delay" }
+                    else { bare.clone() }
+                },
+            }
+        },
+        'e' => {
+            if (bare.starts_with("end-")) { "end" }
+            else if (bare.starts_with("ease-")) { "ease" }
+            else { bare.clone() }
+        },
+        'f' => {
+            match bare {
+                "flex" | "flow-root" => "display",
+                "fixed" => "position",
+                "flex-row" | "flex-col" | "flex-row-reverse" | "flex-col-reverse" => "flex-dir",
+                "flex-wrap" | "flex-nowrap" | "flex-wrap-reverse" => "flex-wrap",
+                "flex-1" | "flex-auto" | "flex-initial" | "flex-none" => "flex-basis",
+                "font-thin" | "font-extralight" | "font-light" | "font-normal" | "font-medium"
+                | "font-semibold" | "font-bold" | "font-extrabold" | "font-black" => "font-weight",
+                "font-sans" | "font-mono" | "font-serif" | "font-display" => "font-family",
+                _ => {
+                    if (bare.starts_with("from-")) {
+                        if (bare.ends_with("%")) { "from-pos" } else { "from" }
+                    } else if (bare.starts_with("fill-")) { "fill" }
+                    else if (bare.starts_with("font-")) {
+                        let rest = bare[5..n]
+                        if (rest.len() >= 3 && rest.byte(0) == '[' && rest.byte(rest.len() - 1) == ']' &&
+                            is_nonneg_num_str(rest[1..(rest.len() - 1)])) {
+                            "font-weight"
+                        } else {
+                            "font-family"
+                        }
+                    } else { bare.clone() }
+                },
+            }
+        },
+        'g' => {
+            match bare {
+                "grid" => "display",
+                "grow" => "grow",
+                "glass" => "glass",
+                "grayscale" => "grayscale",
+                _ => {
+                    if (bare.starts_with("gap-x-")) { "gap-x" }
+                    else if (bare.starts_with("gap-y-")) { "gap-y" }
+                    else if (bare.starts_with("gap-")) { "gap" }
+                    else if (bare.starts_with("grow-")) { "grow" }
+                    else if (bare.starts_with("grid-cols-")) { "grid-cols" }
+                    else if (bare.starts_with("grid-rows-")) { "grid-rows" }
+                    else if (bare.starts_with("grid-flow-")) { "grid-flow" }
+                    else if (bare.starts_with("grayscale-")) { "grayscale" }
+                    else if (bare.starts_with("glass-")) { "glass" }
+                    else { bare.clone() }
+                },
+            }
+        },
+        'h' => {
+            if (bare == "hidden") { "display" }
+            else if (bare.starts_with("h-")) { "h" }
+            else if (bare.starts_with("hue-rotate-")) { "hue-rotate" }
+            else { bare.clone() }
+        },
+        'i' => {
+            match bare {
+                "inline" | "inline-block" | "inline-flex" | "inline-grid" => "display",
+                "italic" => "font-style",
+                "invisible" => "visibility",
+                "isolate" | "isolation-auto" => "isolation",
+                "invert" => "invert",
+                "inset-ring" => "inset-ring-width",
+                _ => {
+                    if (bare.starts_with("inset-ring-")) {
+                        if (is_ring_width_rest(bare[11..n])) { "inset-ring-width" } else { "inset-ring-color" }
+                    } else if (bare.starts_with("inset-shadow-")) {
+                        if (is_inset_shadow_size_rest(bare[13..n])) { "inset-shadow" } else { "inset-shadow-color" }
+                    } else if (bare.starts_with("inset-x-")) { "inset-x" }
+                    else if (bare.starts_with("inset-y-")) { "inset-y" }
+                    else if (bare.starts_with("inset-s-")) { "start" }
+                    else if (bare.starts_with("inset-e-")) { "end" }
+                    else if (bare.starts_with("inset-")) { "inset" }
+                    else if (bare.starts_with("items-")) { "items" }
+                    else if (bare.starts_with("indent-")) { "indent" }
+                    else if (bare.starts_with("invert-")) { "invert" }
+                    else { bare.clone() }
+                },
+            }
+        },
+        'j' => {
+            if (bare.starts_with("justify-items-")) { "justify-items" }
+            else if (bare.starts_with("justify-self-")) { "justify-self" }
+            else if (bare.starts_with("justify-")) { "justify" }
+            else { bare.clone() }
+        },
+        'l' => {
+            match bare {
+                "lowercase" => "text-transform",
+                "ltr" => "direction",
+                "line-through" | "no-line-through" => "underline",
+                "lining-nums" => "fvn-figure",
+                _ => {
+                    if (bare.starts_with("leading-")) { "leading" }
+                    else if (bare.starts_with("left-")) { "left" }
+                    else if (bare.starts_with("line-clamp-")) { "line-clamp" }
+                    else { bare.clone() }
+                },
+            }
+        },
+        'm' => {
+            if (n >= 2 && bare.byte(1) == '-') { "m" }
+            else if (bare.starts_with("mx-")) { "mx" }
+            else if (bare.starts_with("my-")) { "my" }
+            else if (bare.starts_with("mt-")) { "mt" }
+            else if (bare.starts_with("mr-")) { "mr" }
+            else if (bare.starts_with("mb-")) { "mb" }
+            else if (bare.starts_with("ml-")) { "ml" }
+            else if (bare.starts_with("ms-")) { "ms" }
+            else if (bare.starts_with("me-")) { "me" }
+            else if (bare.starts_with("min-w-")) { "min-w" }
+            else if (bare.starts_with("min-h-")) { "min-h" }
+            else if (bare.starts_with("max-w-")) { "max-w" }
+            else if (bare.starts_with("max-h-")) { "max-h" }
+            else if (bare.starts_with("mix-blend-")) { "mix-blend" }
+            else { bare.clone() }
+        },
+        'n' => {
+            match bare {
+                "no-underline" => "underline",
+                "not-italic" => "font-style",
+                "normal-case" => "text-transform",
+                "normal-nums" => "fvn-normal",
+                _ => bare.clone(),
+            }
+        },
+        'o' => {
+            match bare {
+                "overline" => "underline",
+                "ordinal" => "fvn-ordinal",
+                "oldstyle-nums" => "fvn-figure",
+                "outline" => "outline-width",
+                "overflow-ellipsis" => "truncate",
+                _ => {
+                    if (bare.starts_with("opacity-")) { "opacity" }
+                    else if (bare.starts_with("overflow-x-")) { "overflow-x" }
+                    else if (bare.starts_with("overflow-y-")) { "overflow-y" }
+                    else if (bare.starts_with("overflow-")) { "overflow" }
+                    else if (bare.starts_with("origin-")) { "origin" }
+                    else if (bare.starts_with("order-")) { "order" }
+                    else if (bare.starts_with("outline-offset-")) { "outline-offset" }
+                    else if (bare.starts_with("outline-")) {
+                        let rest = bare[8..n]
+                        match rest {
+                            "solid" | "dashed" | "dotted" | "double" | "none" | "hidden" => "outline-style",
+                            _ => if (is_nonneg_num_str(rest) || is_arbitrary_length_str(rest)) { "outline-width" } else { "outline-color" },
+                        }
+                    } else if (bare.starts_with("object-")) {
+                        match bare[7..n] {
+                            "contain" | "cover" | "fill" | "none" | "scale-down" => "object-fit",
+                            _ => "object-position",
+                        }
+                    } else { bare.clone() }
+                },
+            }
+        },
+        'p' => {
+            match bare {
+                "p-safe" | "p-safe-0" => "p-safe",
+                "px-safe" | "px-safe-0" => "px-safe",
+                "py-safe" | "py-safe-0" => "py-safe",
+                "pt-safe" | "pt-safe-0" => "pt-safe",
+                "pr-safe" | "pr-safe-0" => "pr-safe",
+                "pb-safe" | "pb-safe-0" => "pb-safe",
+                "pl-safe" | "pl-safe-0" => "pl-safe",
+                "ps-safe" | "ps-safe-0" => "ps-safe",
+                "pe-safe" | "pe-safe-0" => "pe-safe",
+                _ => {
+                    if (n >= 2 && bare.byte(1) == '-') { "p" }
+                    else if (bare.starts_with("px-")) { "px" }
+                    else if (bare.starts_with("py-")) { "py" }
+                    else if (bare.starts_with("pt-")) { "pt" }
+                    else if (bare.starts_with("pr-")) { "pr" }
+                    else if (bare.starts_with("pb-")) { "pb" }
+                    else if (bare.starts_with("pl-")) { "pl" }
+                    else if (bare.starts_with("ps-")) { "ps" }
+                    else if (bare.starts_with("pe-")) { "pe" }
+                    else if (bare.starts_with("place-content-")) { "place-content" }
+                    else if (bare.starts_with("place-items-")) { "place-items" }
+                    else if (bare.starts_with("place-self-")) { "place-self" }
+                    else if (bare.starts_with("pointer-events-")) { "pointer-events" }
+                    else if (bare.starts_with("perspective-")) { "perspective" }
+                    else if (bare == "proportional-nums") { "fvn-spacing" }
+                    else { bare.clone() }
+                },
+            }
+        },
+        'r' => {
+            match bare {
+                "relative" => "position",
+                "rtl" => "direction",
+                "ring" => "ring-width",
+                "ring-inset" => "ring-inset",
+                "rounded" => "rounded",
+                "resize" | "resize-none" | "resize-x" | "resize-y" => "resize",
+                _ => {
+                    if (bare.starts_with("rounded-")) { rounded_family(bare) }
+                    else if (bare.starts_with("ring-offset-")) {
+                        let rest = bare[12..n]
+                        if (is_nonneg_num_str(rest) || is_arbitrary_length_str(rest)) { "ring-offset" } else { "ring-offset-color" }
+                    } else if (bare.starts_with("ring-")) {
+                        if (is_ring_width_rest(bare[5..n])) { "ring-width" } else { "ring-color" }
+                    } else if (bare.starts_with("right-")) { "right" }
+                    else if (bare.starts_with("rotate-x-")) { "rotate-x" }
+                    else if (bare.starts_with("rotate-y-")) { "rotate-y" }
+                    else if (bare.starts_with("rotate-")) { "rotate" }
+                    else if (bare.starts_with("row-span-")) { "row-span" }
+                    else if (bare.starts_with("row-start-")) { "row-start" }
+                    else if (bare.starts_with("row-end-")) { "row-end" }
+                    else if (bare.starts_with("row-")) { "row-span" }
+                    else { bare.clone() }
+                },
+            }
+        },
+        's' => {
+            match bare {
+                "static" | "sticky" => "position",
+                "subpixel-antialiased" => "font-smoothing",
+                "shrink" => "shrink",
+                "shadow" => "shadow",
+                "sepia" => "sepia",
+                "slashed-zero" => "fvn-slashed",
+                "stacked-fractions" => "fvn-fraction",
+                "space-x-reverse" => "space-x-reverse",
+                "space-y-reverse" => "space-y-reverse",
+                "select-none" | "select-text" | "select-all" | "select-auto" => "select",
+                _ => {
+                    if (bare.starts_with("shadow-")) {
+                        if (is_shadow_size_rest(bare[7..n])) { "shadow" } else { "shadow-color" }
+                    } else if (bare.starts_with("size-")) { "size" }
+                    else if (bare.starts_with("space-x-")) { "space-x" }
+                    else if (bare.starts_with("space-y-")) { "space-y" }
+                    else if (bare.starts_with("self-")) { "self" }
+                    else if (bare.starts_with("shrink-")) { "shrink" }
+                    else if (bare.starts_with("start-")) { "start" }
+                    else if (bare.starts_with("scale-x-")) { "scale-x" }
+                    else if (bare.starts_with("scale-y-")) { "scale-y" }
+                    else if (bare.starts_with("scale-")) { "scale" }
+                    else if (bare.starts_with("skew-x-")) { "skew-x" }
+                    else if (bare.starts_with("skew-y-")) { "skew-y" }
+                    else if (bare.starts_with("saturate-")) { "saturate" }
+                    else if (bare.starts_with("sepia-")) { "sepia" }
+                    else if (bare.starts_with("stroke-")) {
+                        let rest = bare[7..n]
+                        if (is_nonneg_num_str(rest) || is_arbitrary_length_str(rest) || rest.starts_with("[number:")) {
+                            "stroke-width"
+                        } else {
+                            "stroke-color"
+                        }
+                    } else { bare.clone() }
+                },
+            }
+        },
+        't' => {
+            match bare {
+                "table" | "table-row" | "table-cell" | "table-caption" | "table-column" | "table-column-group"
+                | "table-header-group" | "table-row-group" | "table-footer-group" => "display",
+                "truncate" => "truncate",
+                "tabular-nums" => "fvn-spacing",
+                "transition" | "transition-all" | "transition-colors" | "transition-opacity"
+                | "transition-shadow" | "transition-transform" | "transition-none" => "transition",
+                _ => {
+                    if (bare.starts_with("text-")) { classify_text_body(bare[5..n]) }
+                    else if (bare.starts_with("top-")) { "top" }
+                    else if (bare.starts_with("tabindex-") || bare.starts_with("tab-index-")) { "tabindex" }
+                    else if (bare.starts_with("tracking-")) { "tracking" }
+                    else if (bare.starts_with("transition-[")) { "transition" }
+                    else if (bare.starts_with("translate-x-")) { "translate-x" }
+                    else if (bare.starts_with("translate-y-")) { "translate-y" }
+                    else if (bare.starts_with("translate-z-")) { "translate-z" }
+                    else if (bare.starts_with("translate-")) { "translate" }
+                    else if (bare.starts_with("to-")) {
+                        if (bare.ends_with("%")) { "to-pos" } else { "to" }
+                    } else { bare.clone() }
+                },
+            }
+        },
+        'u' => {
+            match bare {
+                "underline" => "underline",
+                "uppercase" => "text-transform",
+                _ => if (bare.starts_with("underline-offset-")) { "underline-offset" } else { bare.clone() },
+            }
+        },
+        'v' => {
+            if (bare == "visible") { "visibility" }
+            else if (bare.starts_with("via-")) {
+                if (bare.ends_with("%")) { "via-pos" } else { "via" }
+            } else { bare.clone() }
+        },
+        'w' => {
+            match bare {
+                "wrap-break-word" | "wrap-anywhere" | "wrap-normal" => "overflow-wrap",
+                _ => {
+                    if (bare.starts_with("w-")) { "w" }
+                    else if (bare.starts_with("whitespace-")) { "whitespace" }
+                    else if (bare.starts_with("will-change-")) { "will-change" }
+                    else { bare.clone() }
+                },
+            }
+        },
+        'z' => if (bare.starts_with("z-")) { "z" } else { bare.clone() },
+        _ => bare.clone(),
+    }
+}
+
+// ── Supersede table (static slices; zero allocation on hot loop) ─────────────
+
+priv fn drop_superseded_family(
+    mut st: MergeState,
+    canon: str,
+    target: str,
+    incoming: bool,
+) {
+    let b = key_bucket(canon, target)
+    if (st.head[b] < 0) { return }
+    let other = st.find(canon, target, b)
+    if (other >= 0 && !merge_blocked(MergeFlags { existing_important: st.is_important_at(other.to_u64()), incoming_important: incoming })) {
+        st.drop_at(other.to_u64())
+    }
+}
+
+priv fn apply_supersede(
+    mut st: MergeState,
+    canon: str,
+    family: str,
+    has_text_lh: bool,
+    incoming: bool,
+) {
+    if (has_text_lh && family == "text-size") {
+        drop_superseded_family(mut st, canon, "leading", incoming)
+        return
+    }
+    match family {
+        "size" => {
+            drop_superseded_family(mut st, canon, "w", incoming)
+            drop_superseded_family(mut st, canon, "h", incoming)
+        },
+        "p" => {
+            drop_superseded_family(mut st, canon, "px", incoming)
+            drop_superseded_family(mut st, canon, "py", incoming)
+            drop_superseded_family(mut st, canon, "pt", incoming)
+            drop_superseded_family(mut st, canon, "pr", incoming)
+            drop_superseded_family(mut st, canon, "pb", incoming)
+            drop_superseded_family(mut st, canon, "pl", incoming)
+            drop_superseded_family(mut st, canon, "ps", incoming)
+            drop_superseded_family(mut st, canon, "pe", incoming)
+        },
+        "px" => {
+            drop_superseded_family(mut st, canon, "pr", incoming)
+            drop_superseded_family(mut st, canon, "pl", incoming)
+        },
+        "py" => {
+            drop_superseded_family(mut st, canon, "pt", incoming)
+            drop_superseded_family(mut st, canon, "pb", incoming)
+        },
+        "p-safe" => {
+            drop_superseded_family(mut st, canon, "px-safe", incoming)
+            drop_superseded_family(mut st, canon, "py-safe", incoming)
+            drop_superseded_family(mut st, canon, "pt-safe", incoming)
+            drop_superseded_family(mut st, canon, "pr-safe", incoming)
+            drop_superseded_family(mut st, canon, "pb-safe", incoming)
+            drop_superseded_family(mut st, canon, "pl-safe", incoming)
+            drop_superseded_family(mut st, canon, "ps-safe", incoming)
+            drop_superseded_family(mut st, canon, "pe-safe", incoming)
+        },
+        "px-safe" => {
+            drop_superseded_family(mut st, canon, "pr-safe", incoming)
+            drop_superseded_family(mut st, canon, "pl-safe", incoming)
+        },
+        "py-safe" => {
+            drop_superseded_family(mut st, canon, "pt-safe", incoming)
+            drop_superseded_family(mut st, canon, "pb-safe", incoming)
+        },
+        "m" => {
+            drop_superseded_family(mut st, canon, "mx", incoming)
+            drop_superseded_family(mut st, canon, "my", incoming)
+            drop_superseded_family(mut st, canon, "mt", incoming)
+            drop_superseded_family(mut st, canon, "mr", incoming)
+            drop_superseded_family(mut st, canon, "mb", incoming)
+            drop_superseded_family(mut st, canon, "ml", incoming)
+            drop_superseded_family(mut st, canon, "ms", incoming)
+            drop_superseded_family(mut st, canon, "me", incoming)
+        },
+        "mx" => {
+            drop_superseded_family(mut st, canon, "mr", incoming)
+            drop_superseded_family(mut st, canon, "ml", incoming)
+        },
+        "my" => {
+            drop_superseded_family(mut st, canon, "mt", incoming)
+            drop_superseded_family(mut st, canon, "mb", incoming)
+        },
+        "gap" => {
+            drop_superseded_family(mut st, canon, "gap-x", incoming)
+            drop_superseded_family(mut st, canon, "gap-y", incoming)
+        },
+        "overflow" => {
+            drop_superseded_family(mut st, canon, "overflow-x", incoming)
+            drop_superseded_family(mut st, canon, "overflow-y", incoming)
+        },
+        "inset" => {
+            drop_superseded_family(mut st, canon, "inset-x", incoming)
+            drop_superseded_family(mut st, canon, "inset-y", incoming)
+            drop_superseded_family(mut st, canon, "top", incoming)
+            drop_superseded_family(mut st, canon, "right", incoming)
+            drop_superseded_family(mut st, canon, "bottom", incoming)
+            drop_superseded_family(mut st, canon, "left", incoming)
+            drop_superseded_family(mut st, canon, "start", incoming)
+            drop_superseded_family(mut st, canon, "end", incoming)
+        },
+        "inset-x" => {
+            drop_superseded_family(mut st, canon, "right", incoming)
+            drop_superseded_family(mut st, canon, "left", incoming)
+        },
+        "inset-y" => {
+            drop_superseded_family(mut st, canon, "top", incoming)
+            drop_superseded_family(mut st, canon, "bottom", incoming)
+        },
+        "border" => {
+            drop_superseded_family(mut st, canon, "border-x", incoming)
+            drop_superseded_family(mut st, canon, "border-y", incoming)
+            drop_superseded_family(mut st, canon, "border-t", incoming)
+            drop_superseded_family(mut st, canon, "border-r", incoming)
+            drop_superseded_family(mut st, canon, "border-b", incoming)
+            drop_superseded_family(mut st, canon, "border-l", incoming)
+            drop_superseded_family(mut st, canon, "border-s", incoming)
+            drop_superseded_family(mut st, canon, "border-e", incoming)
+        },
+        "border-x" => {
+            drop_superseded_family(mut st, canon, "border-r", incoming)
+            drop_superseded_family(mut st, canon, "border-l", incoming)
+        },
+        "border-y" => {
+            drop_superseded_family(mut st, canon, "border-t", incoming)
+            drop_superseded_family(mut st, canon, "border-b", incoming)
+        },
+        "border-color" => {
+            drop_superseded_family(mut st, canon, "border-x-color", incoming)
+            drop_superseded_family(mut st, canon, "border-y-color", incoming)
+            drop_superseded_family(mut st, canon, "border-t-color", incoming)
+            drop_superseded_family(mut st, canon, "border-r-color", incoming)
+            drop_superseded_family(mut st, canon, "border-b-color", incoming)
+            drop_superseded_family(mut st, canon, "border-l-color", incoming)
+            drop_superseded_family(mut st, canon, "border-s-color", incoming)
+            drop_superseded_family(mut st, canon, "border-e-color", incoming)
+        },
+        "border-x-color" => {
+            drop_superseded_family(mut st, canon, "border-r-color", incoming)
+            drop_superseded_family(mut st, canon, "border-l-color", incoming)
+        },
+        "border-y-color" => {
+            drop_superseded_family(mut st, canon, "border-t-color", incoming)
+            drop_superseded_family(mut st, canon, "border-b-color", incoming)
+        },
+        "rounded" => {
+            drop_superseded_family(mut st, canon, "rounded-t", incoming)
+            drop_superseded_family(mut st, canon, "rounded-r", incoming)
+            drop_superseded_family(mut st, canon, "rounded-b", incoming)
+            drop_superseded_family(mut st, canon, "rounded-l", incoming)
+            drop_superseded_family(mut st, canon, "rounded-tl", incoming)
+            drop_superseded_family(mut st, canon, "rounded-tr", incoming)
+            drop_superseded_family(mut st, canon, "rounded-br", incoming)
+            drop_superseded_family(mut st, canon, "rounded-bl", incoming)
+            drop_superseded_family(mut st, canon, "rounded-s", incoming)
+            drop_superseded_family(mut st, canon, "rounded-e", incoming)
+            drop_superseded_family(mut st, canon, "rounded-ss", incoming)
+            drop_superseded_family(mut st, canon, "rounded-se", incoming)
+            drop_superseded_family(mut st, canon, "rounded-es", incoming)
+            drop_superseded_family(mut st, canon, "rounded-ee", incoming)
+        },
+        "rounded-t" => {
+            drop_superseded_family(mut st, canon, "rounded-tl", incoming)
+            drop_superseded_family(mut st, canon, "rounded-tr", incoming)
+        },
+        "rounded-r" => {
+            drop_superseded_family(mut st, canon, "rounded-tr", incoming)
+            drop_superseded_family(mut st, canon, "rounded-br", incoming)
+        },
+        "rounded-b" => {
+            drop_superseded_family(mut st, canon, "rounded-br", incoming)
+            drop_superseded_family(mut st, canon, "rounded-bl", incoming)
+        },
+        "rounded-l" => {
+            drop_superseded_family(mut st, canon, "rounded-tl", incoming)
+            drop_superseded_family(mut st, canon, "rounded-bl", incoming)
+        },
+        "rounded-s" => {
+            drop_superseded_family(mut st, canon, "rounded-ss", incoming)
+            drop_superseded_family(mut st, canon, "rounded-es", incoming)
+        },
+        "rounded-e" => {
+            drop_superseded_family(mut st, canon, "rounded-se", incoming)
+            drop_superseded_family(mut st, canon, "rounded-ee", incoming)
+        },
+        "break-normal" => {
+            drop_superseded_family(mut st, canon, "overflow-wrap", incoming)
+            drop_superseded_family(mut st, canon, "word-break", incoming)
+        },
+        "fvn-normal" => {
+            drop_superseded_family(mut st, canon, "fvn-ordinal", incoming)
+            drop_superseded_family(mut st, canon, "fvn-slashed", incoming)
+            drop_superseded_family(mut st, canon, "fvn-figure", incoming)
+            drop_superseded_family(mut st, canon, "fvn-spacing", incoming)
+            drop_superseded_family(mut st, canon, "fvn-fraction", incoming)
+        },
+        "scroll-m" => {
+            drop_superseded_family(mut st, canon, "scroll-mx", incoming)
+            drop_superseded_family(mut st, canon, "scroll-my", incoming)
+            drop_superseded_family(mut st, canon, "scroll-mt", incoming)
+            drop_superseded_family(mut st, canon, "scroll-mr", incoming)
+            drop_superseded_family(mut st, canon, "scroll-mb", incoming)
+            drop_superseded_family(mut st, canon, "scroll-ml", incoming)
+            drop_superseded_family(mut st, canon, "scroll-ms", incoming)
+            drop_superseded_family(mut st, canon, "scroll-me", incoming)
+        },
+        "scroll-mx" => {
+            drop_superseded_family(mut st, canon, "scroll-mr", incoming)
+            drop_superseded_family(mut st, canon, "scroll-ml", incoming)
+        },
+        "scroll-my" => {
+            drop_superseded_family(mut st, canon, "scroll-mt", incoming)
+            drop_superseded_family(mut st, canon, "scroll-mb", incoming)
+        },
+        "scroll-p" => {
+            drop_superseded_family(mut st, canon, "scroll-px", incoming)
+            drop_superseded_family(mut st, canon, "scroll-py", incoming)
+            drop_superseded_family(mut st, canon, "scroll-pt", incoming)
+            drop_superseded_family(mut st, canon, "scroll-pr", incoming)
+            drop_superseded_family(mut st, canon, "scroll-pb", incoming)
+            drop_superseded_family(mut st, canon, "scroll-pl", incoming)
+            drop_superseded_family(mut st, canon, "scroll-ps", incoming)
+            drop_superseded_family(mut st, canon, "scroll-pe", incoming)
+        },
+        "scroll-px" => {
+            drop_superseded_family(mut st, canon, "scroll-pr", incoming)
+            drop_superseded_family(mut st, canon, "scroll-pl", incoming)
+        },
+        "scroll-py" => {
+            drop_superseded_family(mut st, canon, "scroll-pt", incoming)
+            drop_superseded_family(mut st, canon, "scroll-pb", incoming)
+        },
+        "overscroll" => {
+            drop_superseded_family(mut st, canon, "overscroll-x", incoming)
+            drop_superseded_family(mut st, canon, "overscroll-y", incoming)
+        },
+        "border-spacing" => {
+            drop_superseded_family(mut st, canon, "border-spacing-x", incoming)
+            drop_superseded_family(mut st, canon, "border-spacing-y", incoming)
+        },
+        _ => (),
+    }
+}
+
+// ── Variant-prefix scanning & canonicalization ───────────────────────────────
+
+priv fn scan_top_level_colons(token: str) -> (i64, bool) {
+    let n = token.len()
+    let depth: i32 = 0
+    let last_colon: i64 = -1i64
+    let multi = false
+    for i in 0..n {
+        let b = token.byte(i)
+        if (b == '[' || b == '(') {
+            depth = depth + 1
+        } else if (b == ']' || b == ')') {
+            if (depth > 0) { depth = depth - 1 }
+        } else if (b == ':' && depth == 0) {
+            if (last_colon >= 0i64) { multi = true }
+            last_colon = i.to_i64()
+        }
+    }
+    (last_colon, multi)
+}
+
+priv fn cmp_str_lex(a: str, b: str) -> i32 {
+    let na = a.len()
+    let nb = b.len()
+    let n = if (na < nb) { na } else { nb }
+    for i in 0..n {
+        let ba = a.byte(i)
+        let bb = b.byte(i)
+        if (ba < bb) { return -1 }
+        if (ba > bb) { return 1 }
+    }
+    if (na < nb) { -1 } else if (na > nb) { 1 } else { 0 }
+}
+
+priv fn canonicalize_prefix_colon(prefix: str) -> str {
+    let n = prefix.len()
+    let segs: Vec<str> = Vec.with_capacity(4)
+    let seg_start: u64 = 0
+    let depth: i32 = 0
+    for i in 0..n {
+        let b = prefix.byte(i)
+        if (b == '[' || b == '(') {
+            depth = depth + 1
+        } else if (b == ']' || b == ')') {
+            if (depth > 0) { depth = depth - 1 }
+        } else if (b == ':' && depth == 0) {
+            segs.push(prefix[seg_start..i].clone())
+            seg_start = i + 1
+        }
+    }
+    segs.push(prefix[seg_start..n].clone())
+    // Insertion sort (chained variants typically have 2-4 segments)
+    let slen = segs.len()
+    let i: u64 = 1
+    while (i < slen) {
+        let j = i
+        while (j > 0 && cmp_str_lex(segs[j - 1], segs[j]) > 0) {
+            segs.swap(j - 1, j)
+            j = j - 1
+        }
+        i = i + 1
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 1)
+    for k in 0..slen {
+        out.push_str(segs[k])
+        out.push_byte(':')
+    }
+    ascii_str(out)
+}
+
+@inline
+priv fn key_byte(canon: str, family: str, i: u64) -> u64 {
+    let cl = canon.len()
+    if (i < cl) { canon.byte(i).to_u64() } else { family.byte(i - cl).to_u64() }
+}
+
+@inline
+priv fn key_bucket(canon: str, family: str) -> u64 {
+    let len = canon.len() + family.len()
+    if (len == 0) { return 0 }
+    let h = len * 31 +
+        key_byte(canon, family, 0) +
+        key_byte(canon, family, len >> 1) * 13 +
+        key_byte(canon, family, len - 1) * 7 +
+        (if (len > 1) { key_byte(canon, family, len - 2) * 3 } else { 0 })
+    h & (MERGE_BUCKETS - 1)
+}
+
+priv fn key_eq_at(st: MergeState, at: u64, canon: str, family: str) -> bool {
+    let ca = st.canon[at]
+    let fa = st.family[at]
+    let len = ca.len() + fa.len()
+    if (len != canon.len() + family.len()) { return false }
+    if (ca.len() == canon.len()) {
+        return ca == canon && fa == family
+    }
+    for i in 0..len {
+        if (key_byte(ca, fa, i) != key_byte(canon, family, i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv struct MergeState {
+    kept: Vec<str>,
+    canon: Vec<str>,
+    family: Vec<str>,
+    meta: Vec<i32>,
+    head: [i32; 64],
+    live: u64,
+    had_drop: bool,
+}
+
+priv fn MergeState.new(cap: u64) -> MergeState {
+    MergeState {
+        kept: Vec.with_capacity(cap),
+        canon: Vec.with_capacity(cap),
+        family: Vec.with_capacity(cap),
+        meta: Vec.with_capacity(cap),
+        head: [-1; 64],
+        live: 0,
+        had_drop: false,
+    }
+}
+
+priv fn MergeState.find(st: MergeState, canon: str, family: str, bucket: u64) -> i32 {
+    let j = st.head[bucket]
+    while (j >= 0) {
+        let ju = j.to_u64()
+        let m = st.meta[ju]
+        if ((m & 1) != 0 && key_eq_at(st, ju, canon, family)) {
+            return j
+        }
+        j = (m >> 2) - 1
+    }
+    -1
+}
+
+@inline
+priv fn MergeState.is_important_at(st: MergeState, at: u64) -> bool {
+    (st.meta[at] & 2) != 0
+}
+
+priv fn MergeState.drop_at(mut st: MergeState, at: u64) {
+    st.meta[at] = st.meta[at] & -2
+    st.live = st.live - 1
+    st.had_drop = true
+}
+
+priv fn MergeState.push(
+    mut st: MergeState,
+    move token: str,
+    move canon: str,
+    move family: str,
+    bucket: u64,
+    important: bool,
+) {
+    let at = st.kept.len().to_i32()
+    let prev_head = st.head[bucket]
+    st.kept.push(move token)
+    st.canon.push(move canon)
+    st.family.push(move family)
+    let imp_bit = if (important) { 2 } else { 0 }
+    st.meta.push(((prev_head + 1) << 2) | imp_bit | 1)
+    st.head[bucket] = at
+    st.live = st.live + 1
+}
+
+priv fn merge_into(input: str, mut st: MergeState) -> bool {
+    let n = input.len()
+    let i: u64 = 0
+    let norm_ws = true
+    let prev_end: i64 = -1i64
+    while (i < n) {
+        let ws_start = i
+        while (i < n && is_ws_byte(input.byte(i))) {
+            i = i + 1
+        }
+        if (i >= n) {
+            if (i > ws_start) { norm_ws = false }
+            break
+        }
+        if (prev_end < 0i64) {
+            if (i > 0) { norm_ws = false }
+        } else {
+            let pe = prev_end.to_u64()
+            if (i - pe != 1 || input.byte(pe) != ' ') {
+                norm_ws = false
+            }
+        }
+        let start = i
+        while (i < n && !is_ws_byte(input.byte(i))) {
+            i = i + 1
+        }
+        prev_end = i.to_i64()
+        let token = input[start..i]
+        let (colon, multi) = scan_top_level_colons(token)
+        let body = if (colon >= 0i64) { token[(colon + 1i64).to_u64()..token.len()].clone() } else { token.clone() }
+        let canon_owned = if (colon <= 0i64) {
+            ""
+        } else if (multi) {
+            canonicalize_prefix_colon(token[0..colon.to_u64()])
+        } else {
+            token[0..(colon + 1i64).to_u64()].clone()
+        }
+        let incoming = is_important_body(body)
+        let family = body_family(body)
+        let bucket = key_bucket(canon_owned, family)
+        let found = st.find(canon_owned, family, bucket)
+        if (found >= 0) {
+            let fu = found.to_u64()
+            if (merge_blocked(MergeFlags { existing_important: st.is_important_at(fu), incoming_important: incoming })) {
+                st.had_drop = true
+                continue
+            }
+            st.drop_at(fu)
+        }
+        let has_lh = family == "text-size" && has_text_lh_modifier(body)
+        apply_supersede(mut st, canon_owned, family, has_lh, incoming)
+        st.push(token.clone(), move canon_owned, move family, bucket, incoming)
+    }
+    norm_ws
+}
+
+priv fn join_kept(st: MergeState, size_hint: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(size_hint)
+    let first = true
+    let n = st.kept.len()
+    for i in 0..n {
+        if ((st.meta[i] & 1) != 0) {
+            if (!first) { out.push_byte(' ') }
+            out.push_str(st.kept[i])
+            first = false
+        }
+    }
+    ascii_str(out)
+}
+
+/// Deduplicate conflicting Tailwind utility classes in a whitespace-separated string.
+pub fn cn_merge(input: str) -> str {
+    if (input.is_empty()) { return "" }
+    let est = input.len() / 4 + 4
+    let st = MergeState.new(est)
+    let norm_ws = merge_into(input, mut st)
+    if (st.live == 0) {
+        ""
+    } else if (norm_ws && !st.had_drop) {
+        input.clone()
+    } else {
+        join_kept(st, input.len())
+    }
+}

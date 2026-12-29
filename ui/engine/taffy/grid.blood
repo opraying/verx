@@ -1,0 +1,1655 @@
+/// CSS Grid (level 1; `subgrid.blood` adds subgrids): which cells every item takes, how large tracks become, and where children end up.
+/// Ported from `opraying/taffy/Taffy/grid_*.mbt`. Section numbers are those of the CSS specification.
+///
+/// Unlike MBT this follows CSS where the two differ: items are placed by `order`, and `float` has no effect on them.
+namespace taffy
+
+// ============================================================================
+// Placement (§8). Lines are counted from 0 at the start of the explicit grid; implicit ones before it are negative.
+// ============================================================================
+
+/// The tracks of one axis: `explicit` ones, with implicit ones before and after them.
+@derive(Eq, Copy)
+priv struct TrackCounts {
+    before: i32,
+    explicit: i32,
+    after: i32,
+}
+
+priv fn TrackCounts.len(c: TrackCounts) -> i32 { c.before + c.explicit + c.after }
+
+/// The number of `line` counted from the first track, or none outside of the grid.
+priv fn TrackCounts.line(c: TrackCounts, line: i32) -> Option<u64> {
+    if line < -c.before || line > c.explicit + c.after { .None } else { .Some((line + c.before).to_u64()) }
+}
+
+@derive(Copy)
+priv struct GridArea {
+    cols: IntRange,
+    rows: IntRange,
+}
+
+// ── Lines ────────────────────────────────────────────────────────────────────
+
+/// `p` with lines counted from 0. Line 0 does not exist in CSS and counts as `auto`.
+priv fn zero_based(p: GridPlacement, explicit: i32) -> GridPlacement {
+    let start = zero_based_line(p.start, explicit)
+    let end = zero_based_line(p.end, explicit)
+    // Of two spans the first counts.
+    if start is .Span(_) && end is .Span(_) { end = .Auto }
+    GridPlacement { start, end }
+}
+
+priv fn zero_based_line(l: GridLine, explicit: i32) -> GridLine {
+    match l {
+        .Line(0) => .Auto
+        .Line(n) => .Line(grid_clamp_oz_line(if n > 0 { n - 1 } else { explicit + 1 + n }))
+        .Span(n) => .Span(grid_normalize_span(n))
+        .Auto => .Auto
+    }
+}
+
+/// The lines `p` names, or none when it has to be placed.
+priv fn fixed_lines(p: GridPlacement) -> Option<IntRange> {
+    match (p.start, p.end) {
+        (.Line(a), .Line(b)) => .Some(grid_resolve_line_pair(a, b))
+        (.Line(a), .Span(n)) => .Some(IntRange { first: a, last: a + n })
+        (.Line(a), .Auto) => .Some(IntRange { first: a, last: a + 1 })
+        (.Span(n), .Line(b)) => .Some(IntRange { first: b - n, last: b })
+        (.Auto, .Line(b)) => .Some(IntRange { first: b - 1, last: b })
+        _ => .None
+    }
+}
+
+/// How many tracks an item without fixed lines takes.
+priv fn span_of(p: GridPlacement) -> i32 {
+    match (p.start, p.end) {
+        (.Span(n), _) => n
+        (_, .Span(n)) => n
+        _ => 1
+    }
+}
+
+/// The lines around an absolutely positioned child; `None` is the edge of the container.
+priv fn absolute_lines(p: GridPlacement) -> (Option<i32>, Option<i32>) {
+    match (p.start, p.end) {
+        (.Line(a), .Auto) => (.Some(a), .None)
+        (.Auto, .Line(b)) => (.None, .Some(b))
+        _ => match fixed_lines(p) {
+            .Some(r) => (.Some(r.first), .Some(r.last))
+            .None => (.None, .None)
+        }
+    }
+}
+
+/// The tracks the fixed lines of all items need, and the widest item.
+priv fn counts_for(places: Vec<GridPlacement>, explicit: i32) -> TrackCounts {
+    let before: i32 = 0
+    let end = explicit
+    // Without items there is no implicit track.
+    let widest: i32 = if places.is_empty() { 0 } else { 1 }
+    for p in places {
+        match fixed_lines(p) {
+            .Some(r) => {
+                before = std.num.max(before, -r.first)
+                end = std.num.max(end, r.last)
+            }
+            .None => { widest = std.num.max(widest, span_of(p)) }
+        }
+    }
+    TrackCounts { before, explicit, after: std.num.max(end, widest - before) - explicit }
+}
+
+// ── Cells taken ──────────────────────────────────────────────────────────────
+
+/// One row of `grid-auto-flow: row`, or one column of `column`.
+priv struct Lane {
+    taken: Vec<IntRange>,
+    /// Behind the last item that was placed into it.
+    cursor: Option<i32>,
+}
+
+priv struct Occupancy {
+    lanes: Vec<Lane>,
+    /// The line of the first lane.
+    first: i32,
+    /// The ends of the grid along the lanes.
+    start: i32,
+    end: i32,
+}
+
+/// Where to go on past what is in the way of an item in `lanes` along `run`.
+priv fn Occupancy.past(o: Occupancy, lanes: IntRange, run: IntRange) -> Option<i32> {
+    let next: Option<i32> = .None
+    for lane in lanes.first..std.num.min(lanes.last, o.first + o.lanes.len().to_i32()) {
+        for taken in o.lanes[(lane - o.first).to_u64()].taken {
+            if taken.first < run.last && taken.last > run.first { next = .Some(std.num.max(next ?? taken.last, taken.last)) }
+        }
+    }
+    next
+}
+
+/// The first of `lanes`, moved on until an item along `run` fits.
+priv fn Occupancy.free_lanes(o: Occupancy, lanes: IntRange, run: IntRange) -> IntRange {
+    let at = lanes
+    while o.past(at, run) is .Some(_) { at = IntRange { first: at.first + 1, last: at.last + 1 } }
+    at
+}
+
+priv fn Occupancy.take(mut o: Occupancy, lanes: IntRange, run: IntRange) {
+    while o.first + o.lanes.len().to_i32() < lanes.last { o.lanes.push(Lane { taken: [], cursor: .None }) }
+    o.end = std.num.max(o.end, run.last)
+    for lane in lanes.first..lanes.last {
+        let at = (lane - o.first).to_u64()
+        let n = o.lanes[at].taken.len()
+        if n > 0 && o.lanes[at].taken[n - 1].last == run.first {
+            o.lanes[at].taken[n - 1].last = run.last
+        } else {
+            o.lanes[at].taken.push(run)
+        }
+    }
+}
+
+// ── Placement ────────────────────────────────────────────────────────────────
+
+/// §8.5. Places items with `cols` and `rows`, which are `zero_based`, in this order.
+priv fn place_grid_items(
+    cols: Vec<GridPlacement>,
+    rows: Vec<GridPlacement>,
+    flow: GridAutoFlow,
+    explicit_cols: i32,
+    explicit_rows: i32,
+) -> (Vec<GridArea>, TrackCounts, TrackCounts) {
+    let by_column = flow == .Column || flow == .ColumnDense
+    let dense = flow == .RowDense || flow == .ColumnDense
+    let col_counts = counts_for(cols, explicit_cols)
+    let row_counts = counts_for(rows, explicit_rows)
+    let (along, across) = if by_column { (row_counts, col_counts) } else { (col_counts, row_counts) }
+    let o = Occupancy { lanes: [], first: -across.before, start: -along.before, end: along.explicit + along.after }
+    let nowhere = IntRange { first: 0, last: 1 }
+    let runs: Vec<IntRange> = Vec.with_capacity(cols.len())
+    let lanes: Vec<IntRange> = Vec.with_capacity(cols.len())
+    for i in 0..cols.len() {
+        let (run, lane) = if by_column { (fixed_lines(rows[i]), fixed_lines(cols[i])) } else { (fixed_lines(cols[i]), fixed_lines(rows[i])) }
+        if run is .Some(r) && lane is .Some(l) { o.take(l, r) }
+        runs.push(run ?? nowhere)
+        lanes.push(lane ?? nowhere)
+    }
+    // Items that name their lane only.
+    for i in 0..cols.len() {
+        let (p, q) = if by_column { (rows[i], cols[i]) } else { (cols[i], rows[i]) }
+        if !(fixed_lines(p) is .None && fixed_lines(q) is .Some(_)) { continue }
+        let span = span_of(p)
+        let at = (lanes[i].first - o.first).to_u64()
+        let from = if !dense && at < o.lanes.len() { o.lanes[at].cursor ?? o.start } else { o.start }
+        let run = IntRange { first: from, last: from + span }
+        while o.past(lanes[i], run) is .Some(next) { run = IntRange { first: next, last: next + span } }
+        o.take(lanes[i], run)
+        o.lanes[at].cursor = .Some(run.last)
+        runs[i] = run
+    }
+    // The others, from the cursor on.
+    let run_at = o.start
+    let lane_at = o.first
+    for i in 0..cols.len() {
+        let (p, q) = if by_column { (rows[i], cols[i]) } else { (cols[i], rows[i]) }
+        if fixed_lines(q) is .Some(_) { continue }
+        if dense {
+            run_at = o.start
+            lane_at = o.first
+        }
+        let deep = span_of(q)
+        if fixed_lines(p) is .Some(run) {
+            if run.first < run_at { lane_at += 1 }
+            let lane = o.free_lanes(IntRange { first: lane_at, last: lane_at + deep }, run)
+            o.take(lane, run)
+            lanes[i] = lane
+            run_at = run.last
+            lane_at = lane.first
+            continue
+        }
+        let span = span_of(p)
+        loop {
+            // Items that are longer than the grid start at its edge.
+            if run_at + span > o.end && run_at > o.start {
+                run_at = o.start
+                lane_at += 1
+                continue
+            }
+            let lane = IntRange { first: lane_at, last: lane_at + deep }
+            let run = IntRange { first: run_at, last: run_at + span }
+            if o.past(lane, run) is .Some(next) {
+                run_at = next
+                continue
+            }
+            o.take(lane, run)
+            runs[i] = run
+            lanes[i] = lane
+            run_at = run.last
+            break
+        }
+    }
+
+    let out: Vec<GridArea> = Vec.with_capacity(cols.len())
+    for i in 0..cols.len() {
+        let run = grid_clamp_oz_span_range(runs[i].first, runs[i].last)
+        let lane = grid_clamp_oz_span_range(lanes[i].first, lanes[i].last)
+        out.push(if by_column { GridArea { cols: lane, rows: run } } else { GridArea { cols: run, rows: lane } })
+        grow_counts(mut col_counts, out[i].cols)
+        grow_counts(mut row_counts, out[i].rows)
+    }
+    (out, col_counts, row_counts)
+}
+
+priv fn grow_counts(mut c: TrackCounts, taken: IntRange) {
+    c.before = std.num.min(std.num.max(c.before, -taken.first), GRID_MAX_TRACKS)
+    c.after = std.num.min(std.num.max(c.after, taken.last - c.explicit), GRID_MAX_TRACKS)
+}
+
+// ============================================================================
+// Track sizing (§11)
+// ============================================================================
+
+/// Stands for no limit.
+priv const UNLIMITED: f64 = 1.0e308
+
+priv fn is_unlimited(v: f64) -> bool { v >= 1.0e300 }
+
+/// Indices into `GridItem.spans` and `GridPass.axis`.
+priv const COLS: u64 = 0
+priv const ROWS: u64 = 1
+
+// ── Tracks ───────────────────────────────────────────────────────────────────
+
+/// A track, or the gutter between two. A list of them begins and ends with a gutter of size 0, so that
+/// track `n` is at `2 * n + 1` and line `n` at `2 * n`.
+struct SizedTrack {
+    is_gutter: bool,
+    /// An empty `auto-fit` track, or a gutter next to one.
+    is_collapsed: bool,
+    least: Dimension,
+    most: Dimension,
+    size: f64,
+    growth_limit: f64,
+    /// The argument of `fit-content()`.
+    fit: f64,
+    /// Whether `growth_limit` was unlimited before this step (§11.5.1).
+    grows_freely: bool,
+    /// Extra space given while one item is distributed, and the most any item of a step asked for.
+    gained: f64,
+    planned: f64,
+    /// An item of this step counts for the limit, even if it asked for nothing more.
+    is_asked: bool,
+    offset: f64,
+}
+
+priv fn new_track(least: Dimension, most: Dimension, is_gutter: bool) -> SizedTrack {
+    SizedTrack {
+        is_gutter, is_collapsed: false,
+        // Not valid as a minimum.
+        least: if least is .Fr(_) || least is .FitContent(_) { .Auto } else { not_negative(least) },
+        most: not_negative(most),
+        size: 0.0, growth_limit: 0.0,
+        fit: if most is .FitContent(px) { std.f64.max(px, 0.0) } else { UNLIMITED },
+        grows_freely: false, gained: 0.0, planned: 0.0, is_asked: false, offset: 0.0,
+    }
+}
+
+priv fn not_negative(d: Dimension) -> Dimension {
+    match d {
+        .Length(v) => .Length(std.f64.max(v, 0.0))
+        .Percent(v) => .Percent(std.f64.max(v, 0.0))
+        _ => d
+    }
+}
+
+priv fn SizedTrack.collapse(mut t: SizedTrack) {
+    t.is_collapsed = true
+    t.least = .Length(0.0)
+    t.most = .Length(0.0)
+    t.fit = UNLIMITED
+}
+
+priv fn SizedTrack.is_flexible(t: SizedTrack) -> bool { t.most is .Fr(_) }
+
+priv fn SizedTrack.fr(t: SizedTrack) -> f64 {
+    if t.most is .Fr(f) { std.f64.max(f, 0.0) } else { 0.0 }
+}
+
+/// Its fixed sizes, less than 0 only in a subgrid. A gutter always has one: a percentage of a size that is not known counts as 0.
+priv fn SizedTrack.fixed_least(t: SizedTrack, basis: Option<f64>) -> Option<f64> {
+    let v = t.least.resolve(basis)
+    if t.is_gutter { .Some(v ?? 0.0) } else { v }
+}
+
+priv fn SizedTrack.fixed_most(t: SizedTrack, basis: Option<f64>) -> Option<f64> {
+    let v = t.most.resolve(basis)
+    if t.is_gutter { .Some(v ?? 0.0) } else { v }
+}
+
+priv fn SizedTrack.is_intrinsic(t: SizedTrack) -> bool { is_content_size(t.least) || is_content_size(t.most) }
+
+/// Whether `auto` as a maximum lets it take what is left (§11.8).
+priv fn SizedTrack.stretches(t: SizedTrack) -> bool { !t.is_gutter && !t.is_collapsed && t.most == .Auto }
+
+priv fn SizedTrack.uses_percent(t: SizedTrack) -> bool { t.least is .Percent(_) || t.most is .Percent(_) }
+
+/// Whether the largest content counts for its maximum.
+priv fn SizedTrack.wants_max_content(t: SizedTrack, basis: Option<f64>) -> bool {
+    match t.most {
+        .Auto | .MaxContent | .FitContent(_) => true
+        .Percent(_) => basis is .None && !t.is_gutter
+        _ => false
+    }
+}
+
+fn SizedTrack.end(t: SizedTrack) -> f64 { t.offset + t.size }
+
+priv fn is_content_size(d: Dimension) -> bool {
+    match d {
+        .Auto | .MinContent | .MaxContent | .FitContent(_) => true
+        .Length(_) | .Percent(_) | .Fr(_) => false
+    }
+}
+
+priv fn fixed_size(d: Dimension, basis: Option<f64>) -> Option<f64> { opt_floor(d.resolve(basis), 0.0) }
+
+priv fn sum_sizes(tracks: Vec<SizedTrack>) -> f64 {
+    let sum: f64 = 0.0
+    for t in tracks { sum += t.size }
+    sum
+}
+
+/// The tracks of a template with its `auto-fill` or `auto-fit` written out, and the run `auto-fit` made.
+/// `room` is the size of the container if there is one; `fits` when that is not only its least size.
+priv fn explicit_tracks(template: Vec<GridTrack>, repeat: Option<GridRepeat>, room: Option<f64>, fits: bool, gap: f64) -> (Vec<GridTrack>, Option<(u64, u64)>) {
+    let out = template.clone()
+    let .Some(r) = repeat else { return (out, .None) }
+    if r.tracks.is_empty() { return (out, .None) }
+    // Both together make a template valid only when every track has a fixed size on one side.
+    let (used, per_repeat): (f64, f64) = (0.0, 0.0)
+    for t in template { used += gap + (repeat_size(t, room) ?? { return ([], .None) }) }
+    for t in r.tracks { per_repeat += gap + (repeat_size(t, room) ?? { return ([], .None) }) }
+    let times: f64 = 1.0
+    if room is .Some(all) {
+        let left = all - (used + per_repeat - gap)
+        // Five times 20% may be a little more than all of it.
+        let slack: f64 = 0.0001
+        if left >= 0.0 - slack {
+            times = if per_repeat <= 0.0 { GRID_MAX_TRACKS.to_f64() } else { 1.0 + (if fits { ((left + slack) / per_repeat).floor() } else { std.f64.max(((left - slack) / per_repeat).ceil(), 0.0) }) }
+        }
+    }
+    let at = std.num.min(r.at, template.len())
+    let most = (GRID_MAX_TRACKS.to_f64() / r.tracks.len().to_f64()).ceil()
+    let made: Vec<GridTrack> = []
+    for _ in 0..std.f64.min(times, most).to_u64() {
+        for t in r.tracks { made.push(t) }
+    }
+    out = []
+    for i in 0..at { out.push(template[i]) }
+    for t in made { out.push(t) }
+    for i in at..template.len() { out.push(template[i]) }
+    (out, if r.collapses { .Some((at, at + made.len())) } else { .None })
+}
+
+priv fn is_fixed(d: Dimension) -> bool { d is .Length(_) || d is .Percent(_) }
+
+/// The size a track has for counting repeats: the maximum if fixed, but not below the minimum.
+priv fn repeat_size(t: GridTrack, room: Option<f64>) -> Option<f64> {
+    if !is_fixed(t.min_dim) && !is_fixed(t.max_dim) { return .None }
+    let least = fixed_size(t.min_dim, room) ?? 0.0
+    .Some(std.f64.max(fixed_size(t.max_dim, room) ?? least, least))
+}
+
+/// All tracks with their gutters. Implicit ones repeat `auto`. `used` tells which tracks have items.
+priv fn lay_tracks(
+    explicit: Vec<GridTrack>,
+    collapsing: Option<(u64, u64)>,
+    auto: Vec<GridTrack>,
+    gap: Dimension,
+    counts: TrackCounts,
+    used: Vec<bool>,
+) -> Vec<SizedTrack> {
+    let between: Dimension = match gap { .Length(_) | .Percent(_) => gap, _ => .Length(0.0) }
+    let n = counts.len().to_u64()
+    let before = counts.before.to_u64()
+    // Areas may make the explicit grid larger than its template.
+    let after = before + explicit.len()
+    let out: Vec<SizedTrack> = Vec.with_capacity(2 * n + 1)
+    out.push(new_track(between, between, true))
+    for i in 0..n {
+        let def = if i >= before && i < after {
+            explicit[i - before]
+        } else if auto.is_empty() {
+            GridTrack.auto()
+        } else if i < before {
+            // The last of them is next to the explicit grid.
+            auto[(i + auto.len() - before % auto.len()) % auto.len()]
+        } else {
+            auto[(i - after) % auto.len()]
+        }
+        let track = new_track(def.min_dim, def.max_dim, false)
+        let gutter = new_track(between, between, true)
+        if collapsing is .Some(run) && i >= before + run.0 && i < before + run.1 && !used[i] {
+            track.collapse()
+            gutter.collapse()
+        }
+        out.push(track)
+        out.push(gutter)
+    }
+    // No gutter at the ends, nor between the last track that is left and collapsed ones.
+    let last = out.len() - 1
+    out[0].collapse()
+    out[last].collapse()
+    if collapsing is .Some(run) && before + run.1 == n {
+        while last > 0 && (out[last].is_gutter || out[last].is_collapsed) {
+            out[last].collapse()
+            last -= 1
+        }
+    }
+    out
+}
+
+// ── Giving out space (§11.5.1) ───────────────────────────────────────────────
+
+/// A track that takes part: it has `from` and may get to `limit`.
+@derive(Copy)
+priv struct Share {
+    track: u64,
+    from: f64,
+    limit: f64,
+    weight: f64,
+}
+
+/// Gives `space` to all shares alike, by weight, each up to its limit. Adds to `gained`; returns what is left.
+priv fn give_out(mut tracks: Vec<SizedTrack>, shares: Vec<Share>, space: f64) -> f64 {
+    let left = space
+    for _ in 0..shares.len() + 1 {
+        if left <= 0.001 { break }
+        let weights: f64 = 0.0
+        let step = UNLIMITED
+        for s in shares {
+            let room = s.limit - s.from - tracks[s.track].gained
+            if room > 0.0 && s.weight > 0.0 {
+                weights += s.weight
+                step = std.f64.min(step, room / s.weight)
+            }
+        }
+        if weights <= 0.0 { break }
+        step = std.f64.min(step, left / weights)
+        if step <= 0.0 { break }
+        for s in shares {
+            let more = step * s.weight
+            if more > 0.0 && s.from + tracks[s.track].gained + more <= s.limit + 0.001 {
+                tracks[s.track].gained += more
+                left -= more
+            }
+        }
+    }
+    left
+}
+
+/// Which tracks an item makes larger, by their minimum.
+@derive(Eq, Copy)
+priv enum Affects { Unfixed, ContentSized, MaxContent, Auto }
+
+/// How far they grow before all others do.
+@derive(Eq, Copy)
+priv enum GrowsTo { FitLimit, Limit, Any }
+
+@derive(Copy)
+priv struct Growth {
+    affects: Affects,
+    to: GrowsTo,
+    /// Only flexible tracks, by their `fr`.
+    flexible: bool,
+    /// Past their limits, all content sized tracks grow; otherwise those of `max-content` do.
+    is_minimum: bool,
+}
+
+priv fn Growth.takes(g: Growth, t: SizedTrack, basis: Option<f64>) -> bool {
+    if g.flexible && !t.is_flexible() { return false }
+    match g.affects {
+        .Unfixed => t.fixed_least(basis) is .None
+        .ContentSized => t.least == .MinContent || t.least == .MaxContent
+        .MaxContent => t.least == .MaxContent
+        .Auto => t.least == .Auto && t.most != .MinContent
+    }
+}
+
+/// Plans larger sizes for the tracks in `first..last`, so that they hold `space`.
+priv fn grow_sizes(mut tracks: Vec<SizedTrack>, first: u64, last: u64, space: f64, g: Growth, basis: Option<f64>) {
+    let extra = space
+    let shares: Vec<Share> = []
+    let weights: f64 = 0.0
+    for i in first..last {
+        extra -= tracks[i].size
+        if g.takes(tracks[i], basis) {
+            let t = tracks[i]
+            let limit = match g.to { .FitLimit => std.f64.min(t.fit, t.growth_limit), .Limit => t.growth_limit, .Any => UNLIMITED }
+            shares.push(Share { track: i, from: t.size, limit, weight: if g.flexible { t.fr() } else { 1.0 } })
+            weights += t.fr()
+        }
+    }
+    if shares.is_empty() || extra <= 0.0 { return }
+    if g.flexible && weights <= 0.0 {
+        for s in mut shares { s.weight = 1.0 }
+    }
+    let left = give_out(mut tracks, shares, extra)
+    if left > 0.000001 {
+        let beyond: Vec<Share> = []
+        for s in mut shares {
+            s.limit = tracks[s.track].fit
+            let most = tracks[s.track].most
+            let grows = if g.is_minimum { is_content_size(most) } else { most == .MaxContent || most is .FitContent(_) }
+            if grows { beyond.push(s) }
+        }
+        let _ = give_out(mut tracks, if beyond.is_empty() { shares } else { beyond }, left)
+    }
+    keep_gains(mut tracks, first, last)
+}
+
+/// The same for growth limits. `max_only`: only tracks that go by their largest content.
+priv fn grow_limits(mut tracks: Vec<SizedTrack>, first: u64, last: u64, space: f64, max_only: bool, basis: Option<f64>) {
+    let extra = space
+    let free: Vec<Share> = []
+    let all: Vec<Share> = []
+    for i in first..last {
+        let t = tracks[i]
+        let from = if is_unlimited(t.growth_limit) { t.size } else { t.growth_limit }
+        extra -= from
+        if !(if max_only { t.wants_max_content(basis) } else { t.fixed_most(basis) is .None }) { continue }
+        let s = Share { track: i, from, limit: t.fit, weight: 1.0 }
+        all.push(s)
+        if t.grows_freely || is_unlimited(t.growth_limit) { free.push(s) }
+        tracks[i].is_asked = true
+    }
+    if all.is_empty() || extra <= 0.0 { return }
+    let left = give_out(mut tracks, free, extra)
+    if left > 0.0 { let _ = give_out(mut tracks, all, left) }
+    keep_gains(mut tracks, first, last)
+}
+
+priv fn keep_gains(mut tracks: Vec<SizedTrack>, first: u64, last: u64) {
+    for i in first..last {
+        tracks[i].planned = std.f64.max(tracks[i].planned, tracks[i].gained)
+        tracks[i].gained = 0.0
+    }
+}
+
+priv fn apply_to_sizes(mut tracks: Vec<SizedTrack>) {
+    for t in mut tracks {
+        t.size += t.planned
+        t.planned = 0.0
+    }
+}
+
+priv fn apply_to_limits(mut tracks: Vec<SizedTrack>, grows_freely: bool) {
+    for t in mut tracks {
+        let more = t.planned
+        t.planned = 0.0
+        let is_new = t.is_asked && is_unlimited(t.growth_limit)
+        t.is_asked = false
+        t.grows_freely = grows_freely && (more > 0.0 || is_new)
+        if more > 0.0 || is_new { t.growth_limit = more + (if is_unlimited(t.growth_limit) { t.size } else { t.growth_limit }) }
+    }
+}
+
+/// §11.7.1: the largest `fr` with which the tracks in `first..last` do not overflow `space`.
+priv fn fr_size(tracks: Vec<SizedTrack>, first: u64, last: u64, space: f64) -> f64 {
+    if space <= 0.0 { return 0.0 }
+    let fr = UNLIMITED
+    for _ in first..last + 1 {
+        let left = space
+        let factors: f64 = 0.0
+        for i in first..last {
+            let t = tracks[i]
+            if t.is_flexible() && t.fr() * fr >= t.size { factors += t.fr() } else { left -= t.size }
+        }
+        let before = fr
+        fr = left / std.f64.max(factors, 1.0)
+        // Done when no other track turned out to be larger than its share.
+        let settled = true
+        for i in first..last {
+            let t = tracks[i]
+            if t.is_flexible() && t.fr() * fr < t.size && t.fr() * before >= t.size { settled = false }
+        }
+        if settled { break }
+    }
+    std.f64.max(fr, 0.0)
+}
+
+// ── Items ────────────────────────────────────────────────────────────────────
+
+/// The tracks an item covers in one axis, inner gutters included, and what it needs there.
+struct ItemSpan {
+    first: u64,
+    last: u64,
+    is_flexible: bool,
+    is_intrinsic: bool,
+    min_content: Option<f64>,
+    max_content: Option<f64>,
+    minimum: Option<f64>,
+}
+
+fn ItemSpan.over(lines: IntRange, counts: TrackCounts, tracks: Vec<SizedTrack>) -> ItemSpan {
+    let first = (lines.first + counts.before).to_u64() * 2 + 1
+    let last = (lines.last + counts.before).to_u64() * 2
+    let s = ItemSpan { first, last, is_flexible: false, is_intrinsic: false, min_content: .None, max_content: .None, minimum: .None }
+    for i in first..last {
+        s.is_flexible = s.is_flexible || tracks[i].is_flexible()
+        s.is_intrinsic = s.is_intrinsic || tracks[i].is_intrinsic()
+    }
+    s
+}
+
+priv fn ItemSpan.forget(mut s: ItemSpan) {
+    s.min_content = .None
+    s.max_content = .None
+    s.minimum = .None
+}
+
+struct GridItem {
+    node: NodeId,
+    style: LayoutStyle,
+    align: AlignItems,
+    justify: AlignItems,
+    /// By `COLS` and `ROWS`.
+    spans: [ItemSpan; 2],
+    /// From its top to its first baseline, and what to add above it to share a baseline with others.
+    baseline: Option<f64>,
+    shim: f64,
+    y: f64,
+    /// The axes in which it is a subgrid. Its own items ask for space there instead of it.
+    borrows: [bool; 2],
+    /// An item of a subgrid, here only to ask for space in this axis.
+    guest_in: Option<u64>,
+    /// A guest that stands for the padding, border and margin of a subgrid and not for an item.
+    is_edge: bool,
+}
+
+/// Whether the tracks of this axis depend on it.
+fn GridItem.counts_in(it: GridItem, axis: u64) -> bool {
+    match it.guest_in { .Some(a) => a == axis, .None => !it.borrows[axis] }
+}
+
+priv fn GridItem.is_scroller(it: GridItem, axis: u64) -> bool {
+    let o = if axis == COLS { it.style.overflow_x } else { it.style.overflow_y }
+    o == .Hidden || o == .Scroll
+}
+
+priv fn GridItem.shares_baseline(it: GridItem) -> bool {
+    let s = it.style
+    // A percentage of a height that depends on the item is not known in time.
+    let is_cyclic = s.height is .Percent(_) && (it.spans[ROWS].is_intrinsic || it.spans[ROWS].is_flexible)
+    it.align == .Baseline && s.margin.top != .Auto && s.margin.bottom != .Auto && !is_cyclic
+}
+
+/// What track sizing works with, in one axis.
+@derive(Copy)
+priv struct GridPass {
+    axis: u64,
+    room: AvailableSpace,
+    inner_w: Option<f64>,
+    inner_h: Option<f64>,
+    /// The tracks of the other axis have their sizes and offsets.
+    settled: bool,
+}
+
+priv fn GridPass.inner(p: GridPass, axis: u64) -> Option<f64> { if axis == COLS { p.inner_w } else { p.inner_h } }
+
+@derive(Eq, Copy)
+priv enum KnownBy { FixedMaximum, FitLimit }
+
+/// The size of the tracks in `s`, if it is known for all of them.
+priv fn known_span(tracks: Vec<SizedTrack>, s: ItemSpan, by: KnownBy, basis: Option<f64>) -> Option<f64> {
+    let sum: f64 = 0.0
+    for i in s.first..s.last {
+        sum += match by {
+            .FixedMaximum => tracks[i].fixed_most(basis) ?? { return .None }
+            .FitLimit => if tracks[i].most is .FitContent(_) { tracks[i].fit } else { tracks[i].fixed_most(basis) ?? { return .None } }
+        }
+    }
+    .Some(sum)
+}
+
+/// Its grid area as far as it is known: the size in the other axis.
+fn GridItem.area(it: GridItem, p: GridPass, others: Vec<SizedTrack>) -> (Option<f64>, Option<f64>) {
+    let other = 1 - p.axis
+    let s = it.spans[other]
+    let size: Option<f64> = if p.settled {
+        // Where the tracks are: `space-between` and the like leave room between them that is part of the area.
+        let (a, b) = (others[s.first], others[s.last - 1])
+        .Some(std.f64.max(std.f64.max(a.end(), b.end()) - std.f64.min(a.offset, b.offset), 0.0))
+    } else {
+        known_span(others, s, .FixedMaximum, p.inner(other))
+    }
+    if p.axis == COLS { (.None, size) } else { (size, .None) }
+}
+
+/// Border box sizes the style gives, before `min` and `max`.
+priv fn styled_size(s: LayoutStyle, w: Option<f64>, h: Option<f64>, inset_w: f64, inset_h: f64) -> (Option<f64>, Option<f64>) {
+    let is_content = s.box_sizing == .ContentBox
+    let (sw, sh) = apply_ratio(s.width.resolve(w), s.height.resolve(h), s.aspect_ratio)
+    (opt_add(sw, if is_content { inset_w } else { 0.0 }), opt_add(sh, if is_content { inset_h } else { 0.0 }))
+}
+
+priv fn opt_clamp(v: Option<f64>, lo: Option<f64>, hi: Option<f64>) -> Option<f64> {
+    match v { .Some(x) => .Some(clamp_opt(x, lo, hi)), .None => .None }
+}
+
+/// The room left for a box between margins.
+priv fn inside(size: f64, margins: f64) -> f64 { std.f64.max(size - margins, 0.0) }
+
+/// The outer size of `it` in an axis that offers `room`.
+priv fn grid_item_content(
+    mut t: LayoutTree,
+    it: GridItem,
+    p: GridPass,
+    others: Vec<SizedTrack>,
+    room: AvailableSpace,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> f64 {
+    let s = it.style
+    let is_inline = p.axis == COLS
+    let (area_w, area_h) = it.area(p, others)
+    let (_, _, margin, inset_w, inset_h) = resolve_insets(s, area_w)
+    let b = raw_bounds(s, area_w, area_h, inset_w, inset_h)
+    let (w, h) = styled_size(s, area_w, area_h, inset_w, inset_h)
+    let known_width = opt_clamp(w, b.min_w, b.max_w)
+    let known_height = opt_clamp(h, b.min_h, b.max_h)
+    // An item that will be stretched is measured at that width.
+    let stretches = (it.justify == .Stretch || it.justify == .Normal) && !s.width.is_keyword() && s.aspect_ratio is .None
+        && s.margin.left != .Auto && s.margin.right != .Auto
+    if !is_inline && known_width is .None && stretches && area_w is .Some(aw) {
+        known_width = .Some(std.f64.max(clamp_opt(inside(aw, margin.horizontal()), b.min_w, b.max_w), inset_w))
+    }
+    if !is_inline && known_width is .None && s.aspect_ratio is .None {
+        // Any other is as wide as its content, within its own bounds; its height is that at this width.
+        let offered: AvailableSpace = match area_w { .Some(v) => .Definite(inside(v, margin.horizontal())), .None => .MaxContent }
+        let dim: Dimension = if s.width.is_keyword() || area_w is .None { s.width } else { .FitContent(NO_LIMIT) }
+        if keyword_width(mut t, it.node, dim, offered, measurer) is .Some(v) { known_width = .Some(std.f64.max(clamp_opt(v, b.min_w, b.max_w), inset_w)) }
+    }
+    let (dim, known, inset, lo, hi, margins) = if is_inline {
+        (s.width, known_width, inset_w, b.min_w, b.max_w, margin.horizontal())
+    } else {
+        (s.height, known_height, inset_h, b.min_h, b.max_h, margin.vertical() + it.shim)
+    }
+    if !is_inline && known is .None && s.aspect_ratio is .Some(_) && keyword_space(s.width, match area_w { .Some(v) => definite_floor(inside(v, margin.horizontal())), .None => .MaxContent }) is .Some(space) {
+        // The ratio needs the width that the content gives.
+        let got = compute_node(mut t, it.node, LayoutInput {
+            run_mode: .ComputeSize,
+            sizing_mode: .InherentSize,
+            axis: .Horizontal,
+            available: SizeSpace { width: space, height: .MaxContent },
+            known_width: .None,
+            known_height: .None,
+            parent_width: area_w,
+            parent_height: area_h,
+            collapsible_top: false,
+            collapsible_bottom: false,
+        }, measurer)
+        let (_, tall) = apply_ratio(.Some(std.f64.max(clamp_opt(got.width, b.min_w, b.max_w), inset_w)), .None, s.aspect_ratio)
+        known = opt_clamp(tall, lo, hi)
+    }
+    if known is .Some(v) { return std.f64.max(v, inset) + margins }
+    let along: AvailableSpace = if is_inline { keyword_space(dim, room) ?? room } else { .MaxContent }
+    let across: AvailableSpace = if is_inline {
+        match area_h { .Some(v) => .Definite(inside(v, margin.vertical() + it.shim)), .None => .MaxContent }
+    } else {
+        match area_w { .Some(v) => .Definite(inside(v, margin.horizontal())), .None => .MaxContent }
+    }
+    let got = compute_node(mut t, it.node, LayoutInput {
+        run_mode: .ComputeSize,
+        sizing_mode: .InherentSize,
+        axis: if is_inline { .Horizontal } else { .Vertical },
+        available: if is_inline { SizeSpace { width: along, height: across } } else { SizeSpace { width: across, height: along } },
+        known_width,
+        known_height,
+        parent_width: area_w,
+        parent_height: area_h,
+        collapsible_top: false,
+        collapsible_bottom: false,
+    }, measurer)
+    std.f64.max(clamp_opt(if is_inline { got.width } else { got.height }, lo, hi), inset) + margins
+}
+
+priv fn grid_item_min_content(
+    mut t: LayoutTree, mut it: GridItem, p: GridPass, others: Vec<SizedTrack>,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> f64 {
+    if it.spans[p.axis].min_content is .Some(v) { return v }
+    let v = grid_item_content(mut t, it, p, others, .MinContent, measurer)
+    it.spans[p.axis].min_content = .Some(v)
+    v
+}
+
+priv fn grid_item_max_content(
+    mut t: LayoutTree, mut it: GridItem, p: GridPass, others: Vec<SizedTrack>,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> f64 {
+    if it.spans[p.axis].max_content is .Some(v) { return v }
+    let v = grid_item_content(mut t, it, p, others, .MaxContent, measurer)
+    it.spans[p.axis].max_content = .Some(v)
+    v
+}
+
+/// The least outer size `it` accepts, with the automatic minimum of §6.6.
+priv fn grid_item_minimum(
+    mut t: LayoutTree, mut it: GridItem, p: GridPass, tracks: Vec<SizedTrack>, others: Vec<SizedTrack>,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> f64 {
+    if it.spans[p.axis].minimum is .Some(v) { return v }
+    let is_inline = p.axis == COLS
+    let basis = p.inner(p.axis)
+    let (area_w, _) = it.area(p, others)
+    let (_, _, margin, inset_w, inset_h) = resolve_insets(it.style, area_w)
+    let (inset, margins) = if is_inline { (inset_w, margin.horizontal()) } else { (inset_h, margin.vertical() + it.shim) }
+    let (size, least, most) = if is_inline { (it.style.width, it.style.min_width, it.style.max_width) } else { (it.style.height, it.style.min_height, it.style.max_height) }
+    let extra = if it.style.box_sizing == .ContentBox { inset } else { 0.0 }
+    // Percentages are of the area, as far as that is known; a minimum counts as 0 otherwise.
+    let area = known_span(tracks, it.spans[p.axis], .FixedMaximum, basis)
+    let lo = opt_add(least.resolve(area), extra)
+    if lo is .None && least is .Percent(_) { lo = .Some(extra) }
+    let hi = opt_add(most.resolve(area), extra)
+    let v = if size.resolve(area) is .Some(px) {
+        std.f64.max(clamp_opt(px + extra, lo, hi), inset) + margins
+    } else if size.is_keyword() {
+        grid_item_min_content(mut t, mut it, p, others, measurer)
+    } else if lo is .Some(px) {
+        std.f64.max(px, inset) + margins
+    } else if it.is_scroller(p.axis) || !has_content_minimum(tracks, it.spans[p.axis], basis) {
+        inset + margins
+    } else {
+        let content = grid_item_min_content(mut t, mut it, p, others, measurer)
+        if hi is .Some(px) { content = std.f64.min(content, px + margins) }
+        if known_span(tracks, it.spans[p.axis], .FixedMaximum, basis) is .Some(px) { content = std.f64.min(content, px) }
+        std.f64.max(content, inset + margins)
+    }
+    it.spans[p.axis].minimum = .Some(v)
+    v
+}
+
+/// §6.6: whether the automatic minimum is that of the content and not 0.
+priv fn has_content_minimum(tracks: Vec<SizedTrack>, s: ItemSpan, basis: Option<f64>) -> bool {
+    for i in s.first..s.last {
+        let t = tracks[i]
+        if !t.is_gutter && (t.least == .Auto || (t.least is .Percent(_) && basis is .None)) { return s.last - s.first == 1 || !s.is_flexible }
+    }
+    false
+}
+
+// ── Track sizing ─────────────────────────────────────────────────────────────
+
+/// Whether `holds` is true for a track in `s`.
+priv fn covers(tracks: Vec<SizedTrack>, s: ItemSpan, holds: |SizedTrack| -> bool) -> bool {
+    for i in s.first..s.last {
+        if holds(tracks[i]) { return true }
+    }
+    false
+}
+
+/// §11.5 for items that cover one track only, and that is not flexible.
+priv fn size_for_single(
+    mut t: LayoutTree, mut it: GridItem, p: GridPass, mut tracks: Vec<SizedTrack>, others: Vec<SizedTrack>,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) {
+    let at = it.spans[p.axis].first
+    let basis = p.inner(p.axis)
+    let need = match tracks[at].least {
+        .MinContent => grid_item_min_content(mut t, mut it, p, others, measurer)
+        .MaxContent => grid_item_max_content(mut t, mut it, p, others, measurer)
+        _ => if tracks[at].fixed_least(basis) is .None { grid_item_minimum(mut t, mut it, p, tracks, others, measurer) } else { 0.0 }
+    }
+    tracks[at].size = std.f64.max(tracks[at].size, need)
+    // The track still grows as one without items does.
+    if it.is_edge { return }
+    let limit: f64 = 0.0
+    if tracks[at].most is .FitContent(_) {
+        limit = std.f64.min(grid_item_max_content(mut t, mut it, p, others, measurer), tracks[at].fit)
+        if !it.is_scroller(p.axis) { limit = std.f64.max(limit, grid_item_min_content(mut t, mut it, p, others, measurer)) }
+    } else if tracks[at].wants_max_content(basis) {
+        limit = grid_item_max_content(mut t, mut it, p, others, measurer)
+    } else if tracks[at].most == .MinContent {
+        limit = grid_item_min_content(mut t, mut it, p, others, measurer)
+    }
+    tracks[at].planned = std.f64.max(tracks[at].planned, limit)
+    if !is_unlimited(limit) && tracks[at].fixed_most(basis) is .None && !tracks[at].is_flexible() { tracks[at].is_asked = true }
+}
+
+/// §11.5 for the items in `batch`, which cover equally many tracks, or `flexible` ones.
+///
+/// The specification makes `auto` tracks larger still while the container is sized by its content. Browsers do not:
+/// a title over two columns would make a grid wider than any of its items.
+priv fn size_for_batch(
+    mut t: LayoutTree, mut items: Vec<GridItem>, batch: Vec<u64>, p: GridPass, mut tracks: Vec<SizedTrack>, others: Vec<SizedTrack>, flexible: bool,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) {
+    if batch.is_empty() { return }
+    let basis = p.inner(p.axis)
+    // Minimums.
+    for i in batch {
+        if !covers(tracks, items[i].spans[p.axis], |t| t.fixed_least(basis) is .None) { continue }
+        let need = grid_item_minimum(mut t, mut items[i], p, tracks, others, measurer)
+        let to: GrowsTo = if items[i].is_scroller(p.axis) { .FitLimit } else { .Limit }
+        grow_sizes(mut tracks, items[i].spans[p.axis].first, items[i].spans[p.axis].last, need, Growth { affects: .Unfixed, to, flexible, is_minimum: true }, basis)
+    }
+    apply_to_sizes(mut tracks)
+    // Tracks of `min-content` and `max-content`.
+    for i in batch {
+        if !covers(tracks, items[i].spans[p.axis], |t| t.least == .MinContent || t.least == .MaxContent) { continue }
+        let need = grid_item_min_content(mut t, mut items[i], p, others, measurer)
+        let to: GrowsTo = if items[i].is_scroller(p.axis) { .FitLimit } else { .Limit }
+        grow_sizes(mut tracks, items[i].spans[p.axis].first, items[i].spans[p.axis].last, need, Growth { affects: .ContentSized, to, flexible, is_minimum: true }, basis)
+    }
+    apply_to_sizes(mut tracks)
+    for i in batch {
+        if !covers(tracks, items[i].spans[p.axis], |t| t.least == .MaxContent) { continue }
+        let need = grid_item_max_content(mut t, mut items[i], p, others, measurer)
+        grow_sizes(mut tracks, items[i].spans[p.axis].first, items[i].spans[p.axis].last, need, Growth { affects: .MaxContent, to: .Limit, flexible, is_minimum: false }, basis)
+    }
+    apply_to_sizes(mut tracks)
+    for track in mut tracks { track.growth_limit = std.f64.max(track.growth_limit, track.size) }
+    if flexible { return }
+    // Growth limits.
+    for i in batch {
+        if !covers(tracks, items[i].spans[p.axis], |t| t.fixed_most(basis) is .None) { continue }
+        let need = grid_item_min_content(mut t, mut items[i], p, others, measurer)
+        grow_limits(mut tracks, items[i].spans[p.axis].first, items[i].spans[p.axis].last, need, false, basis)
+    }
+    apply_to_limits(mut tracks, true)
+    for i in batch {
+        if !covers(tracks, items[i].spans[p.axis], |t| t.wants_max_content(basis)) { continue }
+        let need = grid_item_max_content(mut t, mut items[i], p, others, measurer)
+        grow_limits(mut tracks, items[i].spans[p.axis].first, items[i].spans[p.axis].last, need, true, basis)
+    }
+    apply_to_limits(mut tracks, false)
+}
+
+/// §11.3 to §11.8 for one axis. `bounds` are the least and greatest content size of the container.
+/// Returns the size the container wants: that of the tracks, or more where shares of less than 1 leave room.
+priv fn size_tracks(
+    mut t: LayoutTree, mut items: Vec<GridItem>, p: GridPass, mut tracks: Vec<SizedTrack>, others: Vec<SizedTrack>,
+    bounds: (Option<f64>, Option<f64>), align: AlignContent,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> f64 {
+    let basis = p.inner(p.axis)
+    let (lo, hi) = bounds
+    // Shares do not make the container larger than what it is offered.
+    if p.room is .Definite(v) { hi = .Some(std.f64.min(hi ?? v, v)) }
+    // Start sizes.
+    let all_fixed = true
+    for track in mut tracks {
+        let least = track.fixed_least(basis)
+        track.size = least ?? 0.0
+        track.growth_limit = std.f64.max(track.fixed_most(basis) ?? UNLIMITED, track.size)
+        if least is .None || track.growth_limit != track.size { all_fixed = false }
+    }
+    if all_fixed { return sum_sizes(tracks) }
+
+    // Sizes from content: items of one track, then those of more and more, then those over flexible tracks.
+    let by_span: Vec<u64> = []
+    let flexible: Vec<u64> = []
+    for i in 0..items.len() {
+        if !items[i].counts_in(p.axis) { continue }
+        let s = items[i].spans[p.axis]
+        if s.is_flexible {
+            flexible.push(i)
+        } else if s.last - s.first == 1 {
+            size_for_single(mut t, mut items[i], p, mut tracks, others, measurer)
+        } else {
+            by_span.push(i)
+        }
+    }
+    for track in mut tracks {
+        let limit = track.planned
+        track.planned = 0.0
+        if (limit > 0.0 || track.is_asked) && (is_unlimited(track.growth_limit) || limit > track.growth_limit) { track.growth_limit = limit }
+        track.is_asked = false
+        track.growth_limit = std.f64.max(track.growth_limit, track.size)
+    }
+    let size: u64 = 1
+    while !by_span.is_empty() {
+        let batch: Vec<u64> = []
+        let rest: Vec<u64> = []
+        let next: u64 = std.u64.MAX
+        for i in by_span {
+            let n = items[i].spans[p.axis].last - items[i].spans[p.axis].first
+            if n == size { batch.push(i) } else {
+                rest.push(i)
+                next = std.num.min(next, n)
+            }
+        }
+        size_for_batch(mut t, mut items, batch, p, mut tracks, others, false, measurer)
+        by_span = rest
+        size = next
+    }
+    size_for_batch(mut t, mut items, flexible, p, mut tracks, others, true, measurer)
+    for i in 0..tracks.len() {
+        if is_unlimited(tracks[i].growth_limit) { tracks[i].growth_limit = tracks[i].size }
+    }
+
+    // §11.6: up to the growth limits.
+    match p.room {
+        .MaxContent => { for track in mut tracks { track.size = std.f64.max(track.size, std.f64.min(track.fit, track.growth_limit)) } }
+        .Definite(room) => {
+            let shares: Vec<Share> = []
+            for i in 0..tracks.len() {
+                shares.push(Share { track: i, from: tracks[i].size, limit: std.f64.min(tracks[i].fit, tracks[i].growth_limit), weight: 1.0 })
+            }
+            let _ = give_out(mut tracks, shares, room - sum_sizes(tracks))
+            for track in mut tracks {
+                track.size += track.gained
+                track.gained = 0.0
+            }
+        }
+        .MinContent => ()
+    }
+
+    // §11.7: flexible tracks.
+    let fr: Option<f64> = .None
+    let wanted: f64 = 0.0
+    if basis is .Some(room) {
+        if sum_sizes(tracks) < room { fr = .Some(fr_size(tracks, 0, tracks.len(), room)) }
+    } else if p.room != .MinContent || p.axis == ROWS {
+        let best: f64 = 0.0
+        for i in 0..tracks.len() {
+            if tracks[i].is_flexible() { best = std.f64.max(best, tracks[i].size / std.f64.max(tracks[i].fr(), 1.0)) }
+        }
+        for i in flexible {
+            let need = grid_item_max_content(mut t, mut items[i], p, others, measurer)
+            best = std.f64.max(best, fr_size(tracks, items[i].spans[p.axis].first, items[i].spans[p.axis].last, need))
+        }
+        let sum: f64 = 0.0
+        for i in 0..tracks.len() { sum += std.f64.max(tracks[i].size, tracks[i].fr() * best) }
+        wanted = if hi is .Some(v) { std.f64.min(sum, v) } else { sum }
+        fr = .Some(if lo is .Some(v) && sum < v { fr_size(tracks, 0, tracks.len(), v) } else if hi is .Some(v) && sum > v { fr_size(tracks, 0, tracks.len(), v) } else { best })
+    }
+    if fr is .Some(one) {
+        for i in 0..tracks.len() {
+            if tracks[i].is_flexible() { tracks[i].size = std.f64.max(tracks[i].size, tracks[i].fr() * one) }
+        }
+    }
+
+    // §11.8: `auto` tracks share the rest.
+    let size = sum_sizes(tracks)
+    wanted = std.f64.max(wanted, size)
+    if align != .Stretch && align != .Normal { return wanted }
+    let stretching: f64 = 0.0
+    for i in 0..tracks.len() {
+        if tracks[i].stretches() { stretching += 1.0 }
+    }
+    let free = match opt_or(basis, lo) { .Some(v) => v - size, .None => 0.0 }
+    if stretching == 0.0 || free <= 0.0 { return wanted }
+    for i in 0..tracks.len() {
+        if tracks[i].stretches() { tracks[i].size += free / stretching }
+    }
+    std.f64.max(wanted, size + free)
+}
+
+// ============================================================================
+// The container
+// ============================================================================
+
+// ── Alignment ────────────────────────────────────────────────────────────────
+
+/// Sets the offset of every track within `room`, which begins at `origin`. Collapsed tracks take no share.
+priv fn align_tracks(mut tracks: Vec<SizedTrack>, origin: f64, room: f64, align: AlignContent, is_rtl: bool) {
+    let count: u64 = 0
+    for t in tracks {
+        if !t.is_gutter && !t.is_collapsed { count += 1 }
+    }
+    let free = room - sum_sizes(tracks)
+    let (lead, between) = flex_distribute(free, count, 0.0, align, false)
+    // From right to left the space at the end comes first.
+    if is_rtl { lead = free - lead - (if count > 1 { between * (count - 1).to_f64() } else { 0.0 }) }
+    let at = origin + (if count == 0 { lead } else { 0.0 })
+    let is_first = true
+    for step in 0..tracks.len() {
+        let i = if is_rtl { tracks.len() - 1 - step } else { step }
+        if !tracks[i].is_gutter && !tracks[i].is_collapsed {
+            at += if is_first { lead } else { between }
+            is_first = false
+        }
+        tracks[i].offset = at
+        at += tracks[i].size
+    }
+}
+
+/// Where a box of `size` starts in an area of `room`, margins excluded.
+priv fn align_in_area(room: f64, size: f64, start: f64, end: f64, start_auto: bool, end_auto: bool, is_rtl: bool, align: AlignItems) -> f64 {
+    let free = room - size - start - end
+    if start_auto || end_auto {
+        // What does not fit sticks out at the end.
+        if free <= 0.0 { return if is_rtl { start + free } else { start } }
+        if !start_auto { return start }
+        return if end_auto { free / 2.0 } else { free }
+    }
+    start + match align {
+        .End | .FlexEnd => free
+        .Center => free / 2.0
+        _ => 0.0
+    }
+}
+
+/// `align` as seen from the left when the start is on the right.
+priv fn AlignItems.mirrored(align: AlignItems) -> AlignItems {
+    match align {
+        .Center => .Center
+        .End | .FlexEnd => .Start
+        _ => .End
+    }
+}
+
+/// §11.5.1: items of one row that share a baseline get a shim above, so that they line up.
+priv fn shim_baselines(
+    mut t: LayoutTree, mut items: Vec<GridItem>, areas: Vec<GridArea>, rows: Vec<SizedTrack>, inner_w: Option<f64>, inner_h: Option<f64>,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) {
+    for i in 0..items.len() {
+        items[i].shim = 0.0
+        if !items[i].shares_baseline() { continue }
+        let alone = true
+        for j in 0..items.len() {
+            if j != i && areas[j].rows.first == areas[i].rows.first && items[j].shares_baseline() { alone = false }
+        }
+        if alone { continue }
+        let got = compute_node(mut t, items[i].node, LayoutInput {
+            run_mode: .ComputeSize,
+            sizing_mode: .InherentSize,
+            axis: .Both,
+            available: SizeSpace.min_content(),
+            known_width: .None,
+            known_height: .None,
+            parent_width: inner_w,
+            parent_height: known_span(rows, items[i].spans[ROWS], .FixedMaximum, inner_h),
+            collapsible_top: false,
+            collapsible_bottom: false,
+            wants_baseline: true,
+        }, measurer)
+        let top = items[i].style.margin.top.resolve_or_zero(inner_w)
+        items[i].baseline = .Some(top + clip_baseline(got.first_baseline ?? got.height, got.height, items[i].style))
+    }
+    for i in 0..items.len() {
+        let .Some(own) = items[i].baseline else { continue }
+        let lowest = own
+        for j in 0..items.len() {
+            if areas[j].rows.first == areas[i].rows.first && items[j].baseline is .Some(b) { lowest = std.f64.max(lowest, b) }
+        }
+        items[i].shim = lowest - own
+    }
+}
+
+// ── Items in their areas ─────────────────────────────────────────────────────
+
+/// Sizes `it` in its area at (`x`, `y`), lays it out and puts it there. Returns how far right and down it reaches.
+priv fn place_in_area(
+    mut t: LayoutTree, mut it: GridItem, area: Rect, is_rtl: bool, mode: RunMode, wants_baseline: bool, order: u32,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> Point {
+    let s = it.style
+    let (w, h): (Option<f64>, Option<f64>) = (.Some(area.w), .Some(area.h))
+    let (_, _, margin, inset_w, inset_h) = resolve_insets(s, w)
+    let (own_w, own_h) = styled_size(s, w, h, inset_w, inset_h)
+    let raw = raw_bounds(s, w, h, inset_w, inset_h)
+    let ratio = ratio_bounds(s, w, h, inset_w, inset_h)
+    let min_w: Option<f64> = .Some(std.f64.max(raw.min_w ?? 0.0, inset_w))
+    let min_h: Option<f64> = .Some(std.f64.max(raw.min_h ?? 0.0, inset_h))
+    let kept_w = own_w is .Some(_) || s.width.is_keyword()
+    let kept_h = own_h is .Some(_) || s.height.is_keyword() || s.aspect_ratio is .Some(_)
+    let justify: AlignItems = if it.justify == .Normal { if kept_w { .Start } else { .Stretch } } else { it.justify }
+    let align: AlignItems = if it.align == .Normal { if kept_h { .Start } else { .Stretch } } else { it.align }
+    let auto_x = s.margin.left == .Auto || s.margin.right == .Auto
+    let auto_y = s.margin.top == .Auto || s.margin.bottom == .Auto
+    let room_w = inside(area.w, margin.horizontal())
+    let room_h = inside(area.h, margin.vertical() + it.shim)
+    let ask = LayoutInput {
+        run_mode: .ComputeSize,
+        sizing_mode: .InherentSize,
+        axis: .Horizontal,
+        available: SizeSpace.definite(room_w, room_h),
+        known_width: .None,
+        known_height: .None,
+        parent_width: w,
+        parent_height: h,
+        collapsible_top: false,
+        collapsible_bottom: false,
+    }
+
+    let width = own_w
+    if width is .None {
+        if keyword_space(s.width, ask.available.width) is .Some(space) {
+            ask.available.width = space
+            width = .Some(compute_node(mut t, it.node, ask, measurer).width)
+        } else if justify == .Stretch && !auto_x {
+            width = .Some(room_w)
+        } else if s.aspect_ratio is .None {
+            // A block would fill the area.
+            width = keyword_width(mut t, it.node, .FitContent(NO_LIMIT), .Definite(room_w), measurer)
+        }
+    }
+    let height = own_h
+    let height_is_definite = true
+    if height is .None {
+        if keyword_space(s.height, ask.available.height) is .Some(space) {
+            ask.axis = .Vertical
+            ask.known_width = width
+            ask.available = SizeSpace { width: .Definite(width ?? room_w), height: space }
+            height = .Some(compute_node(mut t, it.node, ask, measurer).height)
+            height_is_definite = false
+        } else if align == .Stretch && !auto_y {
+            height = .Some(room_h)
+        }
+    }
+    let (rw, rh) = apply_ratio(width, height, s.aspect_ratio)
+    width = opt_clamp(rw, min_w, ratio.max_w)
+    height = opt_clamp(rh, min_h, ratio.max_h)
+    ask.run_mode = mode
+    ask.axis = .Both
+    ask.wants_baseline = wants_baseline
+    ask.known_width = width
+    ask.known_height = if height_is_definite { height } else { .None }
+    ask.available = SizeSpace.definite(width ?? room_w, height ?? room_h)
+    let out = compute_node(mut t, it.node, ask, measurer)
+
+    let fw = width ?? clamp_opt(out.width, min_w, ratio.max_w)
+    let fh = height ?? clamp_opt(out.height, min_h, ratio.max_h)
+    let x = area.x + align_in_area(area.w, fw, margin.left, margin.right, s.margin.left == .Auto, s.margin.right == .Auto, is_rtl, if is_rtl { justify.mirrored() } else { justify })
+    it.y = area.y + it.shim + align_in_area(area.h - it.shim, fh, margin.top, margin.bottom, s.margin.top == .Auto, s.margin.bottom == .Auto, false, align)
+    it.baseline = .Some(clip_baseline(out.first_baseline ?? fh, fh, s))
+    let (dx, dy) = relative_offset(s, area.w, area.h, is_rtl)
+    if mode == .PerformLayout {
+        let i = it.node.index.to_u64()
+        t.nodes[i].layout.x = x + dx
+        t.nodes[i].layout.y = it.y + dy
+        t.nodes[i].layout.width = fw
+        t.nodes[i].layout.height = fh
+        t.nodes[i].layout.content_width = out.content_width
+        t.nodes[i].layout.content_height = out.content_height
+        t.nodes[i].layout.order = order
+    }
+    Point {
+        x: x + dx + (if s.overflow_x == .Visible { std.f64.max(fw, out.content_width) } else { fw })
+        y: it.y + dy + (if s.overflow_y == .Visible { std.f64.max(fh, out.content_height) } else { fh })
+    }
+}
+
+/// The box over the tracks in `s`.
+priv fn span_box(tracks: Vec<SizedTrack>, s: ItemSpan, is_reversed: bool) -> (f64, f64) {
+    let (a, b) = if is_reversed { (s.last - 1, s.first) } else { (s.first, s.last - 1) }
+    (tracks[a].offset, std.f64.max(tracks[b].end() - tracks[a].offset, 0.0))
+}
+
+/// The baseline of the first row: that of the first item that aligns by it, else of the first item.
+priv fn grid_baseline(items: Vec<GridItem>, areas: Vec<GridArea>) -> Option<f64> {
+    let best: Option<u64> = .None
+    for i in 0..areas.len() {
+        let .Some(b) = best else { best = .Some(i); continue }
+        let (row, top) = (areas[i].rows.first, areas[b].rows.first)
+        if row < top || (row == top && items[i].shares_baseline() && !items[b].shares_baseline()) { best = .Some(i) }
+    }
+    let .Some(i) = best else { return .None }
+    opt_add(items[i].baseline, items[i].y)
+}
+
+// ── Absolutely positioned children ───────────────────────────────────────────
+
+/// The tracks as absolutely positioned children and tools see them: without gutters.
+priv fn detailed(tracks: Vec<SizedTrack>, counts: TrackCounts) -> DetailedGridTracksInfo {
+    let positions: Vec<DetailedGridTrackPos> = []
+    let collapsed_runs: Vec<(u64, u64)> = []
+    for i in 0..tracks.len() / 2 {
+        let track = tracks[2 * i + 1]
+        positions.push(DetailedGridTrackPos { start: track.offset, end: track.end() })
+        if !track.is_collapsed { continue }
+        let n = collapsed_runs.len()
+        if n > 0 && collapsed_runs[n - 1].1 == i { collapsed_runs[n - 1] = (collapsed_runs[n - 1].0, i + 1) } else { collapsed_runs.push((i, i + 1)) }
+    }
+    DetailedGridTracksInfo {
+        negative_implicit: counts.before, explicit: counts.explicit, positive_implicit: counts.after,
+        empty_axis_line: if positions.is_empty() { .Some(tracks[0].offset) } else { .None },
+        positions, collapsed_runs,
+    }
+}
+
+/// §9: from where to where the containing block of an absolutely positioned child reaches in one axis.
+/// `edges` are those of the padding box, for `auto` lines and lines outside of the grid.
+priv fn absolute_area(info: DetailedGridTracksInfo, place: GridPlacement, edges: (f64, f64), is_reversed: bool) -> (f64, f64) {
+    let counts = TrackCounts { before: info.negative_implicit, explicit: info.explicit, after: info.positive_implicit }
+    let (first, last) = absolute_lines(zero_based(place, info.explicit))
+    let first: Option<u64> = match first { .Some(l) => counts.line(l), .None => .None }
+    let last: Option<u64> = match last { .Some(l) => counts.line(l), .None => .None }
+    let n = info.positions.len()
+    let (lo, hi) = edges
+    if info.empty_axis_line is .Some(line) {
+        let (at_left, at_right) = if is_reversed { (last, first) } else { (first, last) }
+        if at_left is .Some(_) { lo = line }
+        if at_right is .Some(_) { hi = line }
+        return (lo, std.f64.max(lo, hi))
+    }
+    let start: Option<f64> = match first {
+        .Some(l) => .Some(if l < n { info.abs_start_edge(l, is_reversed) } else if is_reversed { info.positions[n - 1].start } else { info.positions[n - 1].end })
+        .None => .None
+    }
+    let end: Option<f64> = match last {
+        .Some(l) => .Some(if l > 0 { info.abs_end_edge(l - 1, is_reversed) } else if is_reversed { info.positions[0].end } else { info.positions[0].start })
+        .None => .None
+    }
+    if is_reversed {
+        let right = start ?? hi
+        (std.f64.min(end ?? lo, right), right)
+    } else {
+        let left = start ?? lo
+        (left, std.f64.max(end ?? hi, left))
+    }
+}
+
+priv fn static_edge(align: AlignItems, is_reversed: bool) -> AxisStaticEdge {
+    match if is_reversed { align.mirrored() } else { align } {
+        .Center => .Center
+        .End | .FlexEnd => .End
+        _ => .Start
+    }
+}
+
+// ── Container ────────────────────────────────────────────────────────────────
+
+/// The content room of the container in one axis.
+priv fn grid_room(outer: Option<f64>, available: AvailableSpace, lo: Option<f64>, hi: Option<f64>, inset: f64) -> AvailableSpace {
+    if outer is .Some(v) { return .Definite(inside(v, inset)) }
+    match available {
+        .Definite(v) => .Definite(inside(clamp_opt(v, lo, hi), inset))
+        _ => available
+    }
+}
+
+priv fn opt_inside(v: Option<f64>, inset: f64) -> Option<f64> { opt_floor(opt_add(v, 0.0 - inset), 0.0) }
+
+/// The outer size of a grid as far as it is known.
+@derive(Copy)
+priv struct GridBox {
+    outer_w: Option<f64>,
+    outer_h: Option<f64>,
+    b: AxisBounds,
+    inset_w: f64,
+    inset_h: f64,
+    parent_w: Option<f64>,
+}
+
+/// The items of a grid in their cells, and tracks that have no size yet.
+priv struct GridSetup {
+    absolute: Vec<NodeId>,
+    areas: Vec<GridArea>,
+    col_counts: TrackCounts,
+    row_counts: TrackCounts,
+    col_names: NamedLines,
+    row_names: NamedLines,
+    columns: Vec<SizedTrack>,
+    rows: Vec<SizedTrack>,
+    items: Vec<GridItem>,
+}
+
+priv fn set_up_grid(
+    mut t: LayoutTree, nid: NodeId, s: LayoutStyle, lent: [Option<LentTracks>; 2], bx: GridBox, is_final: bool,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> GridSetup {
+    let idx = nid.index.to_u64()
+    let GridBox { outer_w, outer_h, b, inset_w, inset_h, parent_w } = bx
+    let inner_w = opt_inside(outer_w, inset_w)
+    let inner_h = opt_inside(outer_h, inset_h)
+    // Tracks of the template.
+    let repeat_w = opt_inside(opt_floor(opt_clamp(opt_or(outer_w, opt_or(b.max_w, b.min_w)), b.min_w, b.max_w), inset_w), inset_w)
+    let repeat_h = opt_inside(opt_floor(opt_clamp(opt_or(outer_h, opt_or(b.max_h, b.min_h)), b.min_h, b.max_h), inset_h), inset_h)
+    let (template_cols, fit_cols) = explicit_tracks(s.grid_template_columns, s.grid_repeat_columns, repeat_w, outer_w is .Some(_) || b.max_w is .Some(_), s.column_gap.resolve_or_zero(inner_w))
+    let (template_rows, fit_rows) = explicit_tracks(s.grid_template_rows, s.grid_repeat_rows, repeat_h, outer_h is .Some(_) || b.max_h is .Some(_), s.row_gap.resolve_or_zero(inner_h))
+    let explicit_cols = lent_count(lent[COLS]) ?? explicit_count(s, COLS, template_cols.len())
+    let explicit_rows = lent_count(lent[ROWS]) ?? explicit_count(s, ROWS, template_rows.len())
+    let col_names = named_lines(s, COLS, template_cols.len(), explicit_cols)
+    let row_names = named_lines(s, ROWS, template_rows.len(), explicit_rows)
+
+    // In-flow items in `order`, ties in document order.
+    let kids = t.flow_kids(idx)
+    let flow: Vec<NodeId> = []
+    let absolute: Vec<NodeId> = []
+    for kid in kids {
+        let ks = t.nodes[kid.index.to_u64()].style
+        if ks.display == .DisplayNone {
+            if is_final { hide_subtree(mut t, kid) }
+            continue
+        }
+        if ks.position.is_out_of_flow() {
+            absolute.push(kid)
+            continue
+        }
+        let at = flow.len()
+        let rank = ks.order
+        flow.push(kid)
+        while at > 0 && t.nodes[flow[at - 1].index.to_u64()].style.order > rank {
+            flow[at] = flow[at - 1]
+            at -= 1
+        }
+        flow[at] = kid
+    }
+
+    // Cells, then tracks around them.
+    let by_column = s.grid_auto_flow == .Column || s.grid_auto_flow == .ColumnDense
+    let col_places: Vec<GridPlacement> = []
+    let row_places: Vec<GridPlacement> = []
+    for kid in flow {
+        let ks = t.nodes[kid.index.to_u64()].style
+        let (col, row) = (zero_based(placed_in(ks, COLS, col_names), explicit_cols), zero_based(placed_in(ks, ROWS, row_names), explicit_rows))
+        col_places.push(if lent[COLS] is .Some(_) { keep_in(col, explicit_cols, by_column) } else { col })
+        row_places.push(if lent[ROWS] is .Some(_) { keep_in(row, explicit_rows, !by_column) } else { row })
+    }
+    let (areas, col_counts, row_counts) = place_grid_items(col_places, row_places, s.grid_auto_flow, explicit_cols, explicit_rows)
+    // A subgrid has no implicit tracks.
+    if lent[COLS] is .Some(_) {
+        for a in mut areas { a.cols = lines_in(a.cols, explicit_cols) }
+        col_counts = TrackCounts { before: 0, explicit: explicit_cols, after: 0 }
+    }
+    if lent[ROWS] is .Some(_) {
+        for a in mut areas { a.rows = lines_in(a.rows, explicit_rows) }
+        row_counts = TrackCounts { before: 0, explicit: explicit_rows, after: 0 }
+    }
+    let used_cols: Vec<bool> = []
+    let used_rows: Vec<bool> = []
+    for _ in 0..col_counts.len() { used_cols.push(false) }
+    for _ in 0..row_counts.len() { used_rows.push(false) }
+    for a in areas {
+        for c in a.cols.first..a.cols.last { used_cols[(c + col_counts.before).to_u64()] = true }
+        for r in a.rows.first..a.rows.last { used_rows[(r + row_counts.before).to_u64()] = true }
+    }
+    let columns = if lent[COLS] is .Some(l) { borrowed_tracks(l, s, COLS, parent_w) } else { lay_tracks(template_cols, fit_cols, s.grid_auto_columns, s.column_gap, col_counts, used_cols) }
+    let rows = if lent[ROWS] is .Some(l) { borrowed_tracks(l, s, ROWS, parent_w) } else { lay_tracks(template_rows, fit_rows, s.grid_auto_rows, s.row_gap, row_counts, used_rows) }
+    let items: Vec<GridItem> = []
+    for i in 0..flow.len() {
+        let borrows = [is_subgrid(t, flow[i], COLS), is_subgrid(t, flow[i], ROWS)]
+        // How many tracks there are has to be known before it is measured.
+        if borrows[COLS] { lend(mut t, flow[i], COLS, .Some(LentTracks { count: areas[i].cols.last - areas[i].cols.first, sizes: [], gap: gap_of(s, COLS, lent, inner_w), is_rtl: s.dir == .Rtl })) }
+        if borrows[ROWS] { lend(mut t, flow[i], ROWS, .Some(LentTracks { count: areas[i].rows.last - areas[i].rows.first, sizes: [], gap: gap_of(s, ROWS, lent, inner_h), is_rtl: false })) }
+        let cs = style_in_room(mut t, flow[i], .MaxContent, measurer)
+        for axis in [COLS, ROWS] { if borrows[axis] { cs.fill_area(axis) } }
+        items.push(GridItem {
+            node: flow[i],
+            align: cs.align_self ?? s.align_items, justify: cs.justify_self ?? s.justify_items,
+            style: cs,
+            spans: [ItemSpan.over(areas[i].cols, col_counts, columns), ItemSpan.over(areas[i].rows, row_counts, rows)],
+            baseline: .None, shim: 0.0, y: 0.0, borrows, guest_in: .None, is_edge: false,
+        })
+    }
+    GridSetup { absolute, areas, col_counts, row_counts, col_names, row_names, columns, rows, items }
+}
+
+priv fn compute_grid(
+    mut t: LayoutTree,
+    nid: NodeId,
+    input: LayoutInput,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> LayoutOutput {
+    let idx = nid.index.to_u64()
+    let s = LayoutStyle.clone_style(t.nodes[idx].style)
+    let lent = [lent_to(t, nid, COLS), lent_to(t, nid, ROWS)]
+    for axis in [COLS, ROWS] { if lent[axis] is .Some(_) { s.fill_area(axis) } }
+    let is_final = input.run_mode == .PerformLayout
+    let is_rtl = s.dir == .Rtl
+    let parent_w = opt_or(input.parent_width, input.available.width.into_option())
+    let parent_h = opt_or(input.parent_height, input.available.height.into_option())
+    let (pad, brd, margin, inset_w, inset_h) = resolve_insets(s, parent_w)
+    let b = ratio_bounds(s, parent_w, parent_h, inset_w, inset_h)
+    let known_w = input.known_width
+    let known_h = input.known_height
+    if input.sizing_mode == .InherentSize {
+        let (w, h) = styled_size(s, parent_w, parent_h, inset_w, inset_h)
+        known_w = opt_or(known_w, w)
+        known_h = opt_or(known_h, h)
+    }
+    if lent[COLS] is .Some(l) && l.room() is .Some(v) { known_w = .Some(inside(v, margin.horizontal())) }
+    if lent[ROWS] is .Some(l) && l.room() is .Some(v) { known_h = .Some(inside(v, margin.vertical())) }
+    let outer_w = opt_floor(opt_clamp(known_w, b.min_w, b.max_w), inset_w)
+    let outer_h = opt_floor(opt_clamp(known_h, b.min_h, b.max_h), inset_h)
+    if !is_final && !input.wants_baseline && outer_w is .Some(w) {
+        if outer_h is .Some(h) { return LayoutOutput.from_outer_size(w, h) }
+        if input.axis == .Horizontal { return LayoutOutput.from_outer_size(w, 0.0) }
+    }
+
+    let inner_w = opt_inside(outer_w, inset_w)
+    let inner_h = opt_inside(outer_h, inset_h)
+    let g = set_up_grid(mut t, nid, s, lent, GridBox { outer_w, outer_h, b, inset_w, inset_h, parent_w }, is_final, measurer)
+    let GridSetup { absolute, areas, col_counts, row_counts, col_names, row_names, columns, rows, items } = move g
+    let has_baselines = false
+    let has_subgrids = false
+    for it in items {
+        has_baselines = has_baselines || it.shares_baseline()
+        has_subgrids = has_subgrids || it.borrows[COLS] || it.borrows[ROWS]
+    }
+
+    // §11.1: columns, then rows with the columns known.
+    let col_bounds = (opt_inside(b.min_w, inset_w), opt_inside(b.max_w, inset_w))
+    let row_bounds = (opt_inside(b.min_h, inset_h), opt_inside(b.max_h, inset_h))
+    let room_w = grid_room(outer_w, input.available.width, b.min_w, b.max_w, inset_w)
+    // The height that content gives does not depend on what is offered, and rows do not shrink to `max-height`:
+    // the specification says they do (§11.6), but in every browser they overflow, or scroll.
+    let room_h: AvailableSpace = match outer_h { .Some(v) => .Definite(inside(v, inset_h)), .None => .MaxContent }
+    if has_baselines { shim_baselines(mut t, mut items, areas, rows, inner_w, inner_h, measurer) }
+    let gaps = (gap_of(s, COLS, lent, inner_w), gap_of(s, ROWS, lent, inner_h))
+    if has_subgrids { invite_guests(mut t, mut items, GridPass { axis: COLS, room: room_w, inner_w, inner_h, settled: false }, columns, rows, gaps.0, is_rtl, measurer) }
+    let sum_w = size_tracks(mut t, mut items, GridPass { axis: COLS, room: room_w, inner_w, inner_h, settled: false }, mut columns, rows, col_bounds, s.justify_content, measurer)
+    let width = outer_w ?? std.f64.max(clamp_opt(sum_w + inset_w, b.min_w, b.max_w), inset_w)
+    if !is_final && input.axis == .Horizontal { return LayoutOutput.from_outer_size(width, 0.0) }
+    // With the width known, what depends on it is different: percentages, repetitions and shares of the room.
+    if outer_w is .None && lent[COLS] is .None {
+        let depends = s.grid_repeat_columns is .Some(_)
+        for c in columns { depends = depends || c.uses_percent() || c.is_flexible() }
+        if depends {
+            let settled = input
+            settled.known_width = .Some(width)
+            return compute_grid(mut t, nid, settled, measurer)
+        }
+    }
+    let inner_w: Option<f64> = .Some(inner_w ?? sum_w)
+    align_tracks(mut columns, 0.0, inside(width, inset_w), s.justify_content, is_rtl)
+    if has_subgrids {
+        lend_sizes(mut t, items, COLS, columns, gaps.0, is_rtl)
+        invite_guests(mut t, mut items, GridPass { axis: ROWS, room: room_h, inner_w, inner_h, settled: true }, rows, columns, gaps.1, false, measurer)
+    }
+    let sum_h = size_tracks(mut t, mut items, GridPass { axis: ROWS, room: room_h, inner_w, inner_h, settled: true }, mut rows, columns, row_bounds, s.align_content, measurer)
+    let height = outer_h ?? std.f64.max(clamp_opt(sum_h + inset_h, b.min_h, b.max_h), inset_h)
+    if !is_final && !input.wants_baseline { return LayoutOutput.from_outer_size(width, height) }
+    let answer = LayoutOutput.from_outer_size(width, height)
+
+    // Again where the size of the container, or that of the rows, changes what the first pass assumed.
+    let content_h: Option<f64> = .Some(inside(height, inset_h))
+    let pct_rows = false
+    let fr_rows = false
+    for r in rows { pct_rows = pct_rows || r.uses_percent(); fr_rows = fr_rows || r.is_flexible() }
+    let again_rows = outer_h is .None && (pct_rows || fr_rows)
+    let rows_changed = false
+    align_tracks(mut rows, 0.0, inside(height, inset_h), s.align_content, false)
+    let pass = GridPass { axis: COLS, room: room_w, inner_w, inner_h: content_h, settled: true }
+    let cols_changed = content_changed(mut t, mut items, pass, rows, measurer)
+    if cols_changed {
+        for it in mut items { it.spans[COLS].forget() }
+        if has_subgrids { invite_guests(mut t, mut items, pass, columns, rows, gaps.0, is_rtl, measurer) }
+        let _ = size_tracks(mut t, mut items, pass, mut columns, rows, col_bounds, s.justify_content, measurer)
+        align_tracks(mut columns, 0.0, inside(width, inset_w), s.justify_content, is_rtl)
+        if has_subgrids { lend_sizes(mut t, items, COLS, columns, gaps.0, is_rtl) }
+        pass.axis = ROWS
+        if !again_rows { rows_changed = content_changed(mut t, mut items, pass, columns, measurer) || has_subgrids }
+    }
+    if again_rows || rows_changed {
+        for it in mut items { it.spans[ROWS].forget() }
+        let room: AvailableSpace = if again_rows { .Definite(inside(height, inset_h)) } else { room_h }
+        if has_subgrids { invite_guests(mut t, mut items, GridPass { axis: ROWS, room, inner_w, inner_h: content_h, settled: true }, rows, columns, gaps.1, false, measurer) }
+        let _ = size_tracks(mut t, mut items, GridPass { axis: ROWS, room, inner_w, inner_h: content_h, settled: true }, mut rows, columns, row_bounds, s.align_content, measurer)
+    }
+    if cols_changed && outer_w is .None { width = std.f64.max(clamp_opt(sum_sizes(columns) + inset_w, b.min_w, b.max_w), inset_w) }
+    if rows_changed && !pct_rows && outer_h is .None { height = std.f64.max(clamp_opt(sum_sizes(rows) + inset_h, b.min_h, b.max_h), inset_h) }
+
+    // §10: tracks in the container, items in their areas.
+    align_tracks(mut columns, pad.left + brd.left, inside(width, inset_w), s.justify_content, is_rtl)
+    align_tracks(mut rows, pad.top + brd.top, inside(height, inset_h), s.align_content, false)
+    if has_subgrids {
+        lend_sizes(mut t, items, COLS, columns, gaps.0, is_rtl)
+        lend_sizes(mut t, items, ROWS, rows, gaps.1, false)
+    }
+    let client_w = inside(width, brd.horizontal())
+    let client_h = inside(height, brd.vertical())
+    let content = Point { x: client_w, y: client_h }
+    for i in 0..areas.len() {
+        let (x, w) = span_box(columns, items[i].spans[COLS], is_rtl)
+        let (y, h) = span_box(rows, items[i].spans[ROWS], false)
+        let reach = place_in_area(mut t, mut items[i], Rect { x, y, w, h }, is_rtl, input.run_mode, input.wants_baseline, i.to_u32(), measurer)
+        content = content.max(Point { x: reach.x - brd.left, y: reach.y - brd.top })
+    }
+    let first_baseline = grid_baseline(items, areas)
+    if !is_final { return LayoutOutput { width: answer.width, height: answer.height, content_width: answer.width, content_height: answer.height, first_baseline } }
+
+    if !absolute.is_empty() {
+        let col_info = detailed(columns, col_counts)
+        let row_info = detailed(rows, row_counts)
+        for kid in absolute {
+            let ks = t.nodes[kid.index.to_u64()].style
+            let (column, row) = (placed_in(ks, COLS, col_names), placed_in(ks, ROWS, row_names))
+            let has_area = ks.position == .Absolute && (column != GridPlacement.auto() || row != GridPlacement.auto())
+            let (x0, x1) = (brd.left, brd.left + client_w)
+            let (y0, y1) = (brd.top, brd.top + client_h)
+            if has_area {
+                let (left, right) = absolute_area(col_info, column, (x0, x1), is_rtl)
+                let (top, bottom) = absolute_area(row_info, row, (y0, y1), false)
+                x0 = left
+                x1 = right
+                y0 = top
+                y1 = bottom
+            }
+            let at = StaticPosition {
+                x: AxisStaticPosition { area_start: 0.0, area_end: x1 - x0, edge: static_edge(ks.justify_self ?? s.justify_items, is_rtl), safe: false },
+                y: AxisStaticPosition { area_start: 0.0, area_end: y1 - y0, edge: static_edge(ks.align_self ?? s.align_items, false), safe: false },
+            }
+            // Where the grid is not the containing block, it is its content box that counts.
+            if s.position == .Static {
+                at.x.area_start = brd.left + pad.left - x0
+                at.x.area_end = brd.left + client_w - pad.right - x0
+                at.y.area_start = brd.top + pad.top - y0
+                at.y.area_end = brd.top + client_h - pad.bottom - y0
+            }
+            layout_oof_child(mut t, kid, x0, y0, x1 - x0, y1 - y0, at, measurer)
+        }
+    }
+    LayoutOutput { width, height, content_width: content.x, content_height: content.y, first_baseline }
+}
+
+/// Measures the smallest contents anew, now that the other axis is known. Whether one is different.
+priv fn content_changed(
+    mut t: LayoutTree, mut items: Vec<GridItem>, p: GridPass, others: Vec<SizedTrack>,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> bool {
+    let changed = false
+    for i in 0..items.len() {
+        if items[i].guest_in is .Some(_) || items[i].borrows[p.axis] || !items[i].spans[p.axis].is_intrinsic { continue }
+        let before = items[i].spans[p.axis].min_content
+        items[i].spans[p.axis].forget()
+        let now = grid_item_min_content(mut t, mut items[i], p, others, measurer)
+        if before is .Some(v) && v != now { changed = true }
+    }
+    changed
+}

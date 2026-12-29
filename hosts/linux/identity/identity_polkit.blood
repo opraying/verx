@@ -1,0 +1,125 @@
+/// Whether it is the owner who sits at a computer with Linux. polkit asks, in a window of the desktop, for the finger if one is known here
+/// and else for the password; the app sees neither.
+///
+/// ```blood
+/// provide { ui_gtk.NoPages, ui_gtk.GTK, identity_polkit.Polkit } { app() }
+/// ```
+///
+/// polkit only asks what was announced to it. So an app has to install `/usr/share/polkit-1/actions/<id>.policy` with the action
+/// `<id>.identity`, as in `probes/abilities/cmd/linux`. The words of that window are in there too: an app cannot choose them later, and
+/// `why` is not seen. In Flatpak there is no way to install it.
+namespace identity_polkit
+
+const POLKIT: str = "org.freedesktop.PolicyKit1"
+const FPRINT: str = "net.reactivated.Fprint"
+const ACTIONS: str = "/usr/share/polkit-1/actions"
+
+pub layer Polkit: identity.Identity needs { ui_gtk.Kit, ui_gtk.Views, ui_gtk.WakeSys } {
+    let door: std.sync.Mutex<Door> = std.sync.Mutex.new(Door {});
+    defer closed(door);
+    fn way() -> Option<identity.By> { door.with { mut d => { d.go_on(); d.way() } } }
+    fn ask(_: str) { door.with { mut d => d.ask() } }
+    fn answer() -> identity.Answer { door.with { mut d => { d.go_on(); d.answer.clone() } } }
+    fn end() { door.with { mut d => d.end() } }
+}
+
+fn closed(door: std.sync.Mutex<Door>) needs { ui_gtk.Kit } { door.with { mut d => { d.end(); if d.reader is .Some(r) { r.leave() }; d = Door {} } } }
+
+struct Door {
+    /// Each question has its own, so that nobody takes an old answer for the new one.
+    polkit: Option<ui_gtk.Other> = .None
+    /// polkit was asked for, and there is a question for it.
+    wanted: bool = false
+    /// How many there were.
+    count: u64 = 0
+    answer: identity.Answer = .Waiting
+    /// First the service for fingers, then its reader.
+    reader: Option<ui_gtk.Other> = .None
+    looked: bool = false
+    finger: bool = false
+}
+
+fn action() -> str needs { ui_gtk.Kit } { "${glib.prgname() ?? ""}.identity" }
+
+/// By custom the file is called like the app.
+fn announced() -> bool needs { ui_gtk.Kit } {
+    let f = gio.File.new_for_path("$ACTIONS/${glib.prgname() ?? ""}.policy")
+    defer f.release()
+    f.get().query_exists(.None)
+}
+
+/// The first time it may say `.Password` where a finger is enough: `identity.ANSWERED` rings when that is known.
+fn Door.way(mut d: Door) -> Option<identity.By> needs { ui_gtk.Kit } {
+    if !announced() { return .None }
+    if !d.looked { d.looked = true; ui_gtk.meet(.System, FPRINT, "/net/reactivated/Fprint/Manager", "$FPRINT.Manager", identity.ANSWERED) }
+    .Some(if d.finger { .Finger } else { .Password })
+}
+
+fn Door.ask(mut d: Door) needs { ui_gtk.Kit, ui_gtk.WakeSys } {
+    d.end()
+    if !announced() { d.answer = .Not(trouble.refused("This app is not installed so that it could ask who you are")); ui_gtk.ring(identity.ANSWERED); return }
+    d.count += 1
+    d.wanted = true
+    ui_gtk.meet(.System, POLKIT, "/${std.text.replace(POLKIT, ".", "/")}/Authority", "$POLKIT.Authority", identity.ANSWERED)
+}
+
+fn Door.go_on(mut d: Door) needs { ui_gtk.Kit, ui_gtk.Views } {
+    for s in ui_gtk.Views.said(identity.ANSWERED) {
+        let .Some(r) = s.result else { continue }
+        try {
+            if d.polkit is .Some(p) && p.is_from(r) { d.hear(p.answered(r)?) }
+            else if d.reader is .Some(f) && f.is_from(r) { d.hear_reader(f, f.answered(r)?) }
+            else { let other = ui_gtk.met(r, identity.ANSWERED)?; d.arrived(other) }
+        } catch { glib.GError { message, .. } => if message != ui_gtk.LATE && !message.contains(FPRINT) && d.answer == .Waiting && (d.wanted || d.polkit is .Some(_)) { d.settle(.Not(trouble.failed(message))) } }
+    }
+}
+
+fn Door.arrived(mut d: Door, other: ui_gtk.Other) needs { ui_gtk.Kit } {
+    if other.kind().starts_with(FPRINT) {
+        if !other.is_here() { other.leave(); return }
+        if d.reader is .Some(old) { old.leave() }
+        d.reader = .Some(other)
+        // Without a name it is about who asks.
+        if other.kind() == "$FPRINT.Manager" { other.ask("GetDefaultDevice", "", "", identity.ANSWERED) } else { other.ask("ListEnrolledFingers", "(s)", "('',)", identity.ANSWERED) }
+    } else if !d.wanted { other.leave() } else if !other.is_here() { other.leave(); d.settle(.Not(trouble.missing("polkit does not run here, which could ask"))) } else {
+        d.wanted = false
+        d.polkit = .Some(other)
+        // 1: it may ask the user, who has as long as they need.
+        other.ask("CheckAuthorization", "((sa{sv})sa{ss}us)", "(('system-bus-name', {'name': <${ui_gtk.quoted(other.own_name())}>}), ${ui_gtk.quoted(action())}, @a{ss} {}, 1, '${d.ticket()}')", identity.ANSWERED, 2147483647)
+    }
+}
+
+/// What the question is called when it is taken back.
+fn Door.ticket(d: Door) -> str { "identity-${d.count}" }
+
+fn Door.hear_reader(mut d: Door, f: ui_gtk.Other, move v: glib.Owned<glib.Variant>) needs { ui_gtk.Kit } {
+    if f.kind() == "$FPRINT.Manager" { ui_gtk.meet(.System, FPRINT, ui_gtk.text_in(v.get(), 0), "$FPRINT.Device", identity.ANSWERED) } else {
+        let all = v.get().child_value(0)
+        d.finger = all.get().n_children() > 0
+        all.release()
+    }
+    v.release()
+}
+
+/// `((bba{ss}))`: whether it is them, whether they would have to be asked, and more.
+fn Door.hear(mut d: Door, move v: glib.Owned<glib.Variant>) needs { ui_gtk.Kit } {
+    let about = v.get().print(false)
+    v.release()
+    d.settle(meaning(about))
+}
+
+fn meaning(about: str) -> identity.Answer {
+    if about.starts_with("((true,") { .Yes } else if about.contains("'polkit.dismissed': 'true'") { .Not(trouble.cancelled()) } else if about.starts_with("((false, true,") { .Not(trouble.missing("Nobody here can ask: the desktop has no window for polkit")) } else { .Not(trouble.failed("That was somebody else")) }
+}
+
+fn Door.settle(mut d: Door, a: identity.Answer) needs { ui_gtk.Kit } {
+    d.answer = a.clone()
+    d.wanted = false
+    if d.polkit is .Some(p) { p.leave() }
+    d.polkit = .None
+}
+
+fn Door.end(mut d: Door) needs { ui_gtk.Kit } {
+    if d.polkit is .Some(p) { p.ask("CancelCheckAuthorization", "(s)", "('${d.ticket()}',)", "") }
+    d.settle(.Waiting)
+}

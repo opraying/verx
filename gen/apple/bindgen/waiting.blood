@@ -1,0 +1,96 @@
+/// For methods that answer through a completion handler: the same method, waiting for the answer.
+namespace apple_bindgen
+
+/// How one value gets from the handler's thread to the one that waits.
+struct Carried { put: str, taken: str, ty: str }
+
+fn Writer.carried(w: Writer, m: Model, i: u64, a: Mapped) -> Option<Carried> {
+    match a.ty {
+        .Class(_) | .Protocol(_) | .AnyObject => {
+            let object = match a.ty { .Class(c) | .Protocol(c) => w.name_of(m, c), _ => w.name_of(m, "NSObject") }
+            .Some(Carried {
+                put: if a.optional { "to.put($i, a$i)" } else { "to.put($i, .Some(a$i))" },
+                taken: "reply.take<$object>($i)",
+                ty: "Option<objc.Owned<$object>>"
+            })
+        }
+        .Plain("bool") => .Some(Carried { put: "to.put_bool($i, a$i)", taken: "reply.bool_at($i)", ty: "bool" })
+        .Plain("f64") => .Some(Carried { put: "to.put_f64($i, a$i)", taken: "reply.f64_at($i)", ty: "f64" })
+        .Plain("i64") => .Some(Carried { put: "to.put_i64($i, a$i)", taken: "reply.i64_at($i)", ty: "i64" })
+        .Plain("u64") => .Some(Carried { put: "to.put_u64($i, a$i)", taken: "reply.u64_at($i)", ty: "u64" })
+        .Enum(group) => {
+            let number = m.enum_number(group)
+            if number != "i64" && number != "u64" { return .None }
+            let ends = w.from_raw(m, a.ty)
+            .Some(Carried { put: "to.put_$number($i, a$i)", taken: "${ends.0}reply.${number}_at($i)${ends.1}", ty: w.enum_type(m, group) })
+        }
+        _ => .None
+    }
+}
+
+/// `code` is the method itself. Nothing is written unless the method returns nothing (a task that is returned has to be
+/// started first) and the last argument is a handler that ends with an error, or is called `completionHandler`:
+/// others may be called more than once. Nor if the handler has to answer something itself.
+fn Writer.write_waiting(mut w: Writer, mut m: Model, place: Place, d: Declared, code: str, mut page: emit.Page, mut taken: emit.Taken) {
+    let x = d.method.clone()
+    if x.args.is_empty() || x.result.encode != "v" { return }
+    // A protocol's methods are for the framework to call.
+    if m.classes.lookup(place.class) is .Some(k) && k.is_protocol { return }
+    let last = x.args[x.args.len() - 1].clone()
+    let fails = last.ty.encode.ends_with("NSError * _Nullable")
+    // `LAContext` calls it `reply`, and `finishWritingWithCompletionHandler:` has the word in the selector and calls the argument `handler`.
+    if !last.name.ends_with(if fails { "andler" } else { "ompletionHandler" }) && !(fails && last.name == "reply") && !x.selector.ends_with("ompletionHandler:") { return }
+    let mapped = try { m.map(last.ty, place.class, w.package)? } catch { _ => return }
+    let .Block(parts) = mapped.ty else { return }
+    if fails && parts.len() < 2 { return }
+    if !m.wire(parts[parts.len() - 1]).word.is_empty() { return }
+    let error = parts.len() - if fails { 2 } else { 1 }
+    let carried: Vec<Carried> = []
+    for i in 0..error { carried.push(w.carried(m, i, parts[i]) ?? return) }
+
+    let call = Call.new()
+    let names = emit.Taken.new()
+    for reserved in ["this", "class", "error", "r", "within", "reply", "to"] { let _ = names.claim(reserved) }
+    let handed: Vec<str> = []
+    if !x.on_class { call.params.push("this: ${place.receiver}") }
+    if !x.on_class { handed.push("this") }
+    for i in 0..x.args.len() - 1 {
+        let a = x.args[i].clone()
+        let given = try { m.map_argument(a, place.class, w.package)? } catch { _ => return }
+        if given.ty is .Block(_) | .Pointer(_) { return }
+        let name = names.claim(if emit.is_identifier(a.name) { emit.not_reserved(snake(a.name)) } else { "arg_$i" })
+        w.add_argument(m, mut call, name, given)
+        handed.push(name)
+    }
+    call.params.push("within: std.time.Duration")
+    let shape = w.block_shape(m, parts)
+    handed.push(if mapped.optional { ".Some(move handler)" } else { "move handler" })
+
+    let own = emit.quoted_between(code, "pub fn ", "(") ?? return
+    let own_name = own[0..own.find("<") ?? own.len()].clone()
+    let name = taken.claim("${own_name[place.prefix.len()..own_name.len()]}_wait")
+    let types: Vec<str> = []
+    let values: Vec<str> = []
+    let inputs: Vec<str> = []
+    let puts = ""
+    for i in 0..error {
+        types.push(carried[i].ty.clone())
+        values.push(carried[i].taken.clone())
+        inputs.push("a$i")
+        puts.push("        ${carried[i].put}\n")
+    }
+    if fails { inputs.push("failed") }
+    let result = if error == 0 { "" } else if error == 1 { " -> ${types[0]}" } else { " -> (${std.text.join(types, ", ")})" }
+    let asked = emit.quoted_between(code, " needs { ", " }") ?? ""
+    let needs = needs_of("Blocks.make objc.Replies.put objc.Objects.release ${asked.replace(",", ".x")}.x")
+    let out = emit.listed("", "pub fn ${place.prefix}$name${call.generics_text()}", call.params, "$result$needs fails { ${if fails { "objc.CocoaError, " } else { "" }}objc.NoAnswer } {")
+    out.push("\n    let reply = objc.Reply.new()\n    defer reply.end()\n    let to = reply.to()\n")
+    out.push("    let handler = Blocks.${shape.maker}${if inputs.is_empty() { "()" } else { "" }} {${if inputs.is_empty() { "" } else { " ${std.text.join(inputs, ", ")} =>" }}\n$puts${if fails { "        to.put($error, failed)\n" } else { "" }}        to.finish()\n    }\n")
+    out.push(emit.listed("    ", own_name, handed, ""))
+    out.push("\n    reply.wait(within)?")
+    if fails { out.push("\n    reply.check($error)?") }
+    if error == 1 { out.push("\n    ${values[0]}") }
+    if error > 1 { out.push("\n    (${std.text.join(values, ", ")})") }
+    out.push("\n}")
+    page.define(["`$own_name`, waiting for the answer. On the main thread the run loop goes on meanwhile."], out)
+}

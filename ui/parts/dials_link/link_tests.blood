@@ -1,0 +1,121 @@
+namespace dials_link
+
+struct Card { radius: f64 = 8.0 }
+impl dials.Tuned for Card { fn tune(mut c: Card, mut d: dials.Dials) { d.slider("radius", mut c.radius, 0.0, 40.0, 1.0, "px") } }
+fn bench() -> dials.Desk { let desk = dials.Desk {}; desk.add("card", "Card", Card {}); desk }
+
+test "the key and the frames are as the standard has them" {
+    assert accepted("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    // From the examples of the standard.
+    let hello: Vec<u8> = [0x81u8, 0x85u8, 0x37u8, 0xfau8, 0x21u8, 0x3du8, 0x7fu8, 0x9fu8, 0x4du8, 0x51u8, 0x58u8]
+    assert framed(1u8, std.bytes.of_str("Hello"), .Some([0x37u8, 0xfau8, 0x21u8, 0x3du8])) == hello
+    let .Whole(f, size) = frame_of(hello, true) else { assert false; return }
+    assert f.last && f.kind == 1u8 && size == 11 && f.body == [72u8, 101u8, 108u8, 108u8, 111u8]
+    for n in 0..11u64 { assert frame_of(hello[0..n], true) is .More }
+    assert frame_of(hello, false) is .Broken(_)
+    for n in [0u64, 125u64, 126u64, 65535u64, 65536u64] {
+        let body: Vec<u8> = [(i % 251).to_u8() for i in 0..n]
+        let .Whole(f, _) = frame_of(framed(PACKED, body), false) else { assert false; return }
+        assert f.body == body && f.kind == PACKED
+    }
+    assert frame_of([0x82u8, 0xffu8, 0x7fu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8, 0xffu8], true) is .Broken(_)
+}
+
+test "pages from elsewhere are turned away" {
+    assert is_welcome("", []) && is_welcome("http://localhost:5173", []) && is_welcome("http://127.0.0.1", []) && is_welcome("https://dials.example", ["https://dials.example"])
+    for bad in ["https://dials.example", "http://localhost.example", "http://127.0.0.1.example", "null", "file://"] { assert !is_welcome(bad, []) }
+    let .Whole((text, on), _) = greeted(std.bytes.of_str(greeting("http://evil.example")), []) else { assert false; return }
+    assert !on && std.text.starts_with(text, "HTTP/1.1 403")
+    let .Whole((text, on), _) = greeted(std.bytes.of_str("GET / HTTP/1.1\r\nHost: x\r\n\r\n"), []) else { assert false; return }
+    assert !on && std.text.starts_with(text, "HTTP/1.1 400") && greeted(std.bytes.of_str("GET / HTTP/1.1\r\n"), []) is .More
+}
+
+fn greeting(origin: str) -> str { "GET / HTTP/1.1\r\nHost: localhost\r\nupgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n${if origin.is_empty() { "" } else { "Origin: $origin\r\n" }}\r\n" }
+
+/// One that calls, as a browser would.
+struct Caller { fd: std.os.Fd, came: Vec<u8> = [] }
+
+fn Caller.send(c: Caller, kind: u8, body: [u8]) needs { std.sys.Net } fails { std.sys.IoError } { std.sys.Net.send(c.fd, framed(kind, body, .Some([1u8, 2u8, 3u8, 4u8])))? }
+
+/// Lets the link work until a whole message came.
+fn Caller.wait(mut c: Caller, mut l: Link, mut desk: dials.Desk) -> Option<Frame> needs { std.sys.Net } fails { std.sys.IoError } {
+    for _ in 0..2000u64 {
+        let _ = l.serve(mut desk)
+        if std.sys.Net.readable(c.fd)? > 0 {
+            let into = std.bytes.Bytes.new()
+            let _ = std.sys.Net.recv(c.fd, mut into)?
+            for b in into.view_of() { c.came.push(b) }
+        }
+        if frame_of(c.came, false) is .Whole(f, size) { c.came = [c.came[i] for i in size..c.came.len()]; return .Some(f) }
+    }
+    .None
+}
+
+/// Two that call; what they do is whole when nothing of it fails.
+fn talk(mut l: Link, mut desk: dials.Desk, mut one: Caller, mut two: Caller) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.send(one.fd, std.bytes.of_str(greeting("")))?
+    std.sys.Net.send(two.fd, std.bytes.of_str(greeting("http://localhost:3000")))?
+    if !one.is_in(mut l, mut desk)? || !two.is_in(mut l, mut desk)? || l.count() != 2 { return false }
+    // In two parts, with a question in between that asks whether we are there.
+    let ask = turned(7, 12)
+    let (first, second) = (framed(PACKED, ask[0..20], .Some([9u8, 8u8, 7u8, 6u8])), framed(0u8, ask[20..ask.len()], .Some([5u8, 5u8, 5u8, 5u8])))
+    first[0] = PACKED
+    std.sys.Net.send(one.fd, first)?
+    one.send(PING, std.bytes.of_str("there?"))?
+    std.sys.Net.send(one.fd, second)?
+    let .Some(pong) = one.wait(mut l, mut desk)? else { return false }
+    if !(pong.kind == PONG && std.text.from_utf8_lossy(pong.body) == "there?") { return false }
+    let .Some(got) = one.wait(mut l, mut desk)? else { return false }
+    if !(says(got.body, "\"id\":7") && desk.tuned("card", Card {}).radius == 12.0) { return false }
+    let .Some(news) = two.wait(mut l, mut desk)? else { return false }
+    if !(says(news.body, "DialsChanged")) { return false }
+    two.send(PACKED, turned(8, 20))?
+    let .Some(got) = two.wait(mut l, mut desk)? else { return false }
+    if !(says(got.body, "\"id\":8") && desk.tuned("card", Card {}).radius == 20.0) { return false }
+    // One goes, the other stays until it writes text.
+    one.send(CLOSE, [3u8, 232u8])?
+    for _ in 0..2000u64 { let _ = l.serve(mut desk); if l.count() == 1 { break } }
+    if l.count() != 1 { return false }
+    two.send(1u8, std.bytes.of_str("{}"))?
+    // The news of its own change comes first.
+    for _ in 0..3u64 {
+        let .Some(bye) = two.wait(mut l, mut desk)? else { return false }
+        if bye.kind == CLOSE { return bye.body == [3u8, 235u8] }
+    }
+    false
+}
+
+fn turned(id: u64, to: u64) -> Vec<u8> { dials.packed(std.json.Value.parse("{\"id\":$id,\"method\":\"SetDialValue\",\"params\":{\"panel\":\"card\",\"path\":\"radius\",\"value\":$to}}") catch { _ => .Null }) }
+fn says(body: [u8], what: str) -> bool { match dials.unpacked(body) { .Some(v) => v.encode().contains(what), .None => false } }
+
+/// Whether it was let in.
+fn Caller.is_in(c: Caller, mut l: Link, mut desk: dials.Desk) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let hello = std.bytes.Bytes.new()
+    for _ in 0..2000u64 {
+        let _ = l.serve(mut desk)
+        if std.sys.Net.readable(c.fd)? > 0 { let _ = std.sys.Net.recv(c.fd, mut hello)?; break }
+    }
+    std.text.starts_with(std.text.from_utf8_lossy(hello.view_of()), "HTTP/1.1 101")
+}
+
+test "a dial is turned over the wire, the others hear of it, and text is turned away" {
+    provide { std.sys.Net.Live } {
+        let desk = bench()
+        let l = open(0, [])?
+        let went = try {
+            let one = Caller { fd: std.sys.Net.connect(std.sys.SocketAddr.localhost(l.port), .None)? }
+            let done = try {
+                let two = Caller { fd: std.sys.Net.connect(std.sys.SocketAddr.localhost(l.port), .None)? }
+                let done = try { talk(mut l, mut desk, mut one, mut two)? } catch { _ => false }
+                std.sys.Net.close_quiet(move two.fd)
+                done
+            } catch { _ => false }
+            std.sys.Net.close_quiet(move one.fd)
+            done
+        } catch { _ => false }
+        let left = 9u64
+        for _ in 0..2000u64 { let _ = l.serve(mut desk); left = l.count(); if left == 0 { break } }
+        (move l).close()
+        assert went && left == 0
+    }
+}

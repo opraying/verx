@@ -1,0 +1,1257 @@
+namespace guest_vm
+
+// Whether a file is WebAssembly as the specification has it, for what we can run: 1.0, vectors, several results, memory.copy and memory.fill. It has its own reader and
+// trusts nothing. Module and Translator do trust the file: they only see what passed here. What is refused says why, and how:
+//   "unsupported: …"               imports other than functions, references, several tables or memories, segments copied later, all of 3.0, and what is over our limits
+//   "malformed: …", "invalid: …"   what the specification refuses
+
+priv const V_ANY: u8 = 0x00
+priv const V_I32: u8 = 0x7f
+priv const V_I64: u8 = 0x7e
+priv const V_F32: u8 = 0x7d
+priv const V_F64: u8 = 0x7c
+priv const V_V128: u8 = 0x7b
+
+priv const MAX_PARAMS: u64 = 1000
+priv const MAX_RESULTS: u64 = 1000
+priv const MAX_LOCALS: u64 = 50000
+priv const MAX_SLOTS: u64 = 65000
+priv const MAX_TABLE_INIT: u64 = 1000000
+/// Memory a guest can have, in pages of 64 KiB: 256 MiB. More makes iOS end the app.
+pub const MAX_PAGES: u64 = 4096
+/// Programs that Blood makes have some hundred.
+priv const MAX_TYPES: u64 = 100000
+priv const MAX_EXPORTS: u64 = 10000
+// Compared each with each.
+priv const MAX_NATIVES: u64 = 64
+priv const MAX_BR_TABLE: u64 = 65536
+priv const MAX_CTRL_DEPTH: u64 = 1024
+
+// Packed numeric/compare/convert table for opcodes 0x45..0xc4 (128 entries):
+// bits 0..7: pop_top (RHS), bits 8..15: pop_2nd (LHS, 0 if unary), bits 16..23: push_ty
+priv const U_I32_I32: u32 = 0x7f_00_7f
+priv const U_I64_I32: u32 = 0x7f_00_7e
+priv const U_I32_I64: u32 = 0x7e_00_7f
+priv const U_I64_I64: u32 = 0x7e_00_7e
+priv const U_F32_F32: u32 = 0x7d_00_7d
+priv const U_F64_F64: u32 = 0x7c_00_7c
+priv const U_F32_I32: u32 = 0x7f_00_7d
+priv const U_F64_I32: u32 = 0x7f_00_7c
+priv const U_F32_I64: u32 = 0x7e_00_7d
+priv const U_F64_I64: u32 = 0x7e_00_7c
+priv const U_I32_F32: u32 = 0x7d_00_7f
+priv const U_I64_F32: u32 = 0x7d_00_7e
+priv const U_F64_F32: u32 = 0x7d_00_7c
+priv const U_I32_F64: u32 = 0x7c_00_7f
+priv const U_I64_F64: u32 = 0x7c_00_7e
+priv const U_F32_F64: u32 = 0x7c_00_7d
+priv const B_I32_I32: u32 = 0x7f_7f_7f
+priv const B_I64_I32: u32 = 0x7f_7e_7e
+priv const B_F32_I32: u32 = 0x7f_7d_7d
+priv const B_F64_I32: u32 = 0x7f_7c_7c
+priv const B_I64_I64: u32 = 0x7e_7e_7e
+priv const B_F32_F32: u32 = 0x7d_7d_7d
+priv const B_F64_F64: u32 = 0x7c_7c_7c
+
+priv const OP_TAB: [u32; 128] = [
+    // 0x45..0x4f: i32.eqz, i32 cmp x10
+    U_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32,
+    // 0x50..0x5a: i64.eqz, i64 cmp x10
+    U_I64_I32, B_I64_I32, B_I64_I32, B_I64_I32, B_I64_I32, B_I64_I32, B_I64_I32, B_I64_I32, B_I64_I32, B_I64_I32, B_I64_I32,
+    // 0x5b..0x60: f32 cmp x6
+    B_F32_I32, B_F32_I32, B_F32_I32, B_F32_I32, B_F32_I32, B_F32_I32,
+    // 0x61..0x66: f64 cmp x6
+    B_F64_I32, B_F64_I32, B_F64_I32, B_F64_I32, B_F64_I32, B_F64_I32,
+    // 0x67..0x69: i32 unop x3
+    U_I32_I32, U_I32_I32, U_I32_I32,
+    // 0x6a..0x78: i32 binop x15
+    B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32, B_I32_I32,
+    // 0x79..0x7b: i64 unop x3
+    U_I64_I64, U_I64_I64, U_I64_I64,
+    // 0x7c..0x8a: i64 binop x15
+    B_I64_I64, B_I64_I64, B_I64_I64, B_I64_I64, B_I64_I64, B_I64_I64, B_I64_I64, B_I64_I64, B_I64_I64, B_I64_I64, B_I64_I64, B_I64_I64, B_I64_I64, B_I64_I64, B_I64_I64,
+    // 0x8b..0x91: f32 unop x7
+    U_F32_F32, U_F32_F32, U_F32_F32, U_F32_F32, U_F32_F32, U_F32_F32, U_F32_F32,
+    // 0x92..0x98: f32 binop x7
+    B_F32_F32, B_F32_F32, B_F32_F32, B_F32_F32, B_F32_F32, B_F32_F32, B_F32_F32,
+    // 0x99..0x9f: f64 unop x7
+    U_F64_F64, U_F64_F64, U_F64_F64, U_F64_F64, U_F64_F64, U_F64_F64, U_F64_F64,
+    // 0xa0..0xa6: f64 binop x7
+    B_F64_F64, B_F64_F64, B_F64_F64, B_F64_F64, B_F64_F64, B_F64_F64, B_F64_F64,
+    // 0xa7..0xb1: wrap, trunc_f32/f64, extend_i32_s/u, trunc_f32/f64
+    U_I64_I32, U_F32_I32, U_F32_I32, U_F64_I32, U_F64_I32, U_I32_I64, U_I32_I64, U_F32_I64, U_F32_I64, U_F64_I64, U_F64_I64,
+    // 0xb2..0xbb: f32.convert x4, f32.demote_f64, f64.convert x4, f64.promote_f32
+    U_I32_F32, U_I32_F32, U_I64_F32, U_I64_F32, U_F64_F32, U_I32_F64, U_I32_F64, U_I64_F64, U_I64_F64, U_F32_F64,
+    // 0xbc..0xbf: reinterprets
+    U_F32_I32, U_F64_I64, U_I32_F32, U_I64_F64,
+    // 0xc0..0xc4: sign-extensions
+    U_I32_I32, U_I32_I32, U_I64_I64, U_I64_I64, U_I64_I64,
+]
+
+// Memory load/store table for 0x28..0x3e (23 entries):
+// bits 0..7: max_align, bits 8..15: val_ty, bit 16: is_store
+priv const MEM_TAB: [u32; 23] = [
+    // 0x28..0x35 loads
+    0x00_7f_02, 0x00_7e_03, 0x00_7d_02, 0x00_7c_03,
+    0x00_7f_00, 0x00_7f_00, 0x00_7f_01, 0x00_7f_01,
+    0x00_7e_00, 0x00_7e_00, 0x00_7e_01, 0x00_7e_01,
+    0x00_7e_02, 0x00_7e_02,
+    // 0x36..0x3e stores
+    0x01_7f_02, 0x01_7e_03, 0x01_7d_02, 0x01_7c_03,
+    0x01_7f_00, 0x01_7f_01, 0x01_7e_00, 0x01_7e_01, 0x01_7e_02,
+]
+
+// Full Wasm SIMD 1.0 opcode table for 0xfd 0..255:
+// 0 = illegal, 1 = V128->V128, 2 = (V128,V128)->V128, 3 = (V128,I32)->V128, 4 = V128->I32, 5 = special (immediates/memarg/lanes/splat)
+priv const SIMD_TAB: [u8; 256] = [
+    // 0..15: loads(0..10), store(11), const(12), shuffle(13), swizzle(14), i8x16.splat(15)
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 2, 5,
+    // 16..31: splats(16..20), extract/replace lanes(21..31)
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    // 32..47: lanes(32..34), i8x16 cmp(35..44), i16x8 cmp(45..47)
+    5, 5, 5, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    // 48..63: i16x8 cmp(48..54), i32x4 cmp(55..63)
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    // 64..79: i32x4 cmp(64), f32x4 cmp(65..70), f64x2 cmp(71..76), v128.not(77), and/andnot(78..79)
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 2, 2,
+    // 80..95: or/xor(80..81), bitselect(82), any_true(83), load/store_lane(84..91), load_zero(92..93), demote/promote(94..95)
+    2, 2, 5, 4, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 1, 1,
+    // 96..111: i8x16 abs/neg/popcnt(96..98), all_true/bitmask(99..100), narrow(101..102), f32x4 ceil..nearest(103..106), i8x16 shl/shr(107..109), add/add_sat_s(110..111)
+    1, 1, 1, 4, 4, 2, 2, 1, 1, 1, 1, 3, 3, 3, 2, 2,
+    // 112..127: add_sat_u..sub_sat_u(112..115), f64x2 ceil/floor(116..117), i8x16 min/max(118..121), f64x2.trunc(122), i8x16.avgr_u(123), extadd_pairwise(124..127)
+    2, 2, 2, 2, 1, 1, 2, 2, 2, 2, 1, 2, 1, 1, 1, 1,
+    // 128..143: i16x8 abs/neg(128..129), q15mulr(130), all_true/bitmask(131..132), narrow(133..134), extend(135..138), shifts(139..141), add/add_sat_s(142..143)
+    1, 1, 2, 4, 4, 2, 2, 1, 1, 1, 1, 3, 3, 3, 2, 2,
+    // 144..159: add_sat_u..sub_sat_u(144..147), f64x2.nearest(148), i16x8 mul/min/max(149..153), 154=unused, avgr_u(155), extmul(156..159)
+    2, 2, 2, 2, 1, 2, 2, 2, 2, 2, 0, 2, 2, 2, 2, 2,
+    // 160..175: i32x4 abs/neg(160..161), 162=0, all_true/bitmask(163..164), 165..166=0, extend(167..170), shifts(171..173), add(174), 175=0
+    1, 1, 0, 4, 4, 0, 0, 1, 1, 1, 1, 3, 3, 3, 2, 0,
+    // 176..191: 176=0, sub(177), 178..180=0, mul/min/max/dot(181..186), 187=0, extmul(188..191)
+    0, 2, 0, 0, 0, 2, 2, 2, 2, 2, 2, 0, 2, 2, 2, 2,
+    // 192..207: i64x2 abs/neg(192..193), 194=0, all_true/bitmask(195..196), 197..198=0, extend(199..202), shifts(203..205), add(206), 207=0
+    1, 1, 0, 4, 4, 0, 0, 1, 1, 1, 1, 3, 3, 3, 2, 0,
+    // 208..223: 208=0, sub(209), 210..212=0, mul(213), cmp(214..219), extmul(220..223)
+    0, 2, 0, 0, 0, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2,
+    // 224..239: f32x4 abs/neg(224..225), 226=0, sqrt(227), binops(228..235), f64x2 abs/neg(236..237), 238=0, sqrt(239)
+    1, 1, 0, 1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 0, 1,
+    // 240..255: f64x2 binops(240..247), trunc_sat/convert(248..255)
+    2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1,
+]
+
+@derive(Copy)
+priv struct ValSig {
+    p_from: u32
+    p_len: u32
+    r_from: u32
+    r_len: u32
+}
+
+@derive(Copy)
+priv struct ValGlobal {
+    ty: u8
+    mutable: bool
+}
+
+/// Control frame kind: 0 = func, 1 = block, 2 = loop, 3 = if, 4 = else.
+@derive(Copy)
+priv struct Ctrl {
+    kind: u8
+    single_res: u8
+    p_from: u32
+    p_len: u32
+    r_from: u32
+    r_len: u32
+    height: u32
+    unreachable: bool
+}
+
+/// Decoupled parsed module index owned by validate.blood.
+pub struct ValidatedIndex {
+    types: Vec<ValSig> = []
+    funcs: Vec<u32> = []
+    /// How many of them, the first, are of the host. They have an empty place in body and end.
+    imports: u64 = 0
+    body: Vec<u32> = []
+    end: Vec<u32> = []
+    globals: Vec<ValGlobal> = []
+    has_table: bool = false
+    table_min: u64 = 0
+    has_memory: bool = false
+    mem_pages: u64 = 0
+    has_data_count: bool = false
+    data_count: u64 = 0
+    seg_count: u64 = 0
+}
+
+/// Reusable scratch buffers for validating function bodies with zero per-function allocations.
+pub struct Validator {
+    vals: Vec<u8> = []
+    ctrls: Vec<Ctrl> = []
+    locals: Vec<u8> = []
+}
+
+pub fn Validator.new() -> Validator {
+    Validator {
+        vals: Vec.filled(MAX_SLOTS, 0u8),
+        ctrls: Vec.filled(MAX_CTRL_DEPTH, Ctrl { kind: 0, single_res: 0, p_from: 0, p_len: 0, r_from: 0, r_len: 0, height: 0, unreachable: false }),
+        locals: Vec.with_capacity(256),
+    }
+}
+
+// ---- Checked primitive decoders ----
+
+@inline(always)
+pub fn read_u8(d: [u8], mut p: u64, end: u64) -> u8 fails { Unsupported } {
+    if p >= end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+    let b = d[p]
+    p += 1
+    b
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_u32(d: [u8], mut p: u64, end: u64) -> u64 fails { Unsupported } {
+    if p >= end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+    let b = d[p].to_u64()
+    p += 1
+    if b < 128 { return b }
+    let r = b & 127
+    let s: u64 = 7
+    while s < 28 {
+        if p >= end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+        b = d[p].to_u64()
+        p += 1
+        r |= (b & 127) << s
+        if b < 128 { return r }
+        s += 7
+    }
+    if p >= end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+    b = d[p].to_u64()
+    p += 1
+    if b >= 128 { fail Unsupported { what: "malformed: integer representation too long", at: p - 1 } }
+    if b >= 16 { fail Unsupported { what: "malformed: integer too large", at: p - 1 } }
+    r | b << 28
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_i32(d: [u8], mut p: u64, end: u64) -> u64 fails { Unsupported } {
+    if p >= end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+    let b = d[p].to_u64()
+    p += 1
+    if b < 128 { return if b & 64 != 0 { b | ~127u64 } else { b } }
+    let r = b & 127
+    let s: u64 = 7
+    while s < 28 {
+        if p >= end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+        b = d[p].to_u64()
+        p += 1
+        r |= (b & 127) << s
+        s += 7
+        if b < 128 {
+            if b & 64 != 0 { r |= ~0u64 << s }
+            return r
+        }
+    }
+    if p >= end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+    b = d[p].to_u64()
+    p += 1
+    if b >= 128 { fail Unsupported { what: "malformed: integer representation too long", at: p - 1 } }
+    let top = b & 0x78
+    if top != 0 && top != 0x78 { fail Unsupported { what: "malformed: integer too large", at: p - 1 } }
+    r |= (b & 15) << 28
+    if b & 8 != 0 { r |= ~0u64 << 32 }
+    r
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn read_i64(d: [u8], mut p: u64, end: u64) -> u64 fails { Unsupported } {
+    if p >= end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+    let b = d[p].to_u64()
+    p += 1
+    if b < 128 { return if b & 64 != 0 { b | ~127u64 } else { b } }
+    let r = b & 127
+    let s: u64 = 7
+    while s < 63 {
+        if p >= end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+        b = d[p].to_u64()
+        p += 1
+        r |= (b & 127) << s
+        s += 7
+        if b < 128 {
+            if b & 64 != 0 { r |= ~0u64 << s }
+            return r
+        }
+    }
+    if p >= end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+    b = d[p].to_u64()
+    p += 1
+    if b >= 128 { fail Unsupported { what: "malformed: integer representation too long", at: p - 1 } }
+    if b != 0 && b != 0x7f { fail Unsupported { what: "malformed: integer too large", at: p - 1 } }
+    r | (b & 1) << 63
+}
+
+@overflow(wrap)
+priv fn read_s33(d: [u8], mut p: u64, end: u64) -> i64 fails { Unsupported } {
+    if p >= end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+    let b = d[p].to_u64()
+    p += 1
+    if b < 128 { return (if b & 64 != 0 { b | ~127u64 } else { b }).to_i64() }
+    let r = b & 127
+    let s: u64 = 7
+    while s < 28 {
+        if p >= end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+        b = d[p].to_u64()
+        p += 1
+        r |= (b & 127) << s
+        s += 7
+        if b < 128 {
+            if b & 64 != 0 { r |= ~0u64 << s }
+            return r.to_i64()
+        }
+    }
+    if p >= end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+    b = d[p].to_u64()
+    p += 1
+    if b >= 128 { fail Unsupported { what: "malformed: integer representation too long", at: p - 1 } }
+    let top = b & 0x70
+    if top != 0 && top != 0x70 { fail Unsupported { what: "malformed: integer too large", at: p - 1 } }
+    r |= (b & 31) << 28
+    if b & 16 != 0 { r |= ~0u64 << 33 }
+    r.to_i64()
+}
+
+pub fn check_utf8(d: [u8], from: u64, len: u64) fails { Unsupported } {
+    let end = from + len
+    let i = from
+    while i < end {
+        let b = d[i]
+        if b < 0x80 { i += 1; continue }
+        if b >= 0xc2 && b <= 0xdf {
+            if i + 2 > end || (d[i + 1] & 0xc0) != 0x80 { fail Unsupported { what: "malformed: invalid UTF-8", at: i } }
+            i += 2; continue
+        }
+        if b == 0xe0 {
+            if i + 3 > end || d[i + 1] < 0xa0 || d[i + 1] > 0xbf || (d[i + 2] & 0xc0) != 0x80 { fail Unsupported { what: "malformed: invalid UTF-8", at: i } }
+            i += 3; continue
+        }
+        if (b >= 0xe1 && b <= 0xec) || b == 0xee || b == 0xef {
+            if i + 3 > end || (d[i + 1] & 0xc0) != 0x80 || (d[i + 2] & 0xc0) != 0x80 { fail Unsupported { what: "malformed: invalid UTF-8", at: i } }
+            i += 3; continue
+        }
+        if b == 0xed {
+            if i + 3 > end || d[i + 1] < 0x80 || d[i + 1] > 0x9f || (d[i + 2] & 0xc0) != 0x80 { fail Unsupported { what: "malformed: invalid UTF-8", at: i } }
+            i += 3; continue
+        }
+        if b == 0xf0 {
+            if i + 4 > end || d[i + 1] < 0x90 || d[i + 1] > 0xbf || (d[i + 2] & 0xc0) != 0x80 || (d[i + 3] & 0xc0) != 0x80 { fail Unsupported { what: "malformed: invalid UTF-8", at: i } }
+            i += 4; continue
+        }
+        if b >= 0xf1 && b <= 0xf3 {
+            if i + 4 > end || (d[i + 1] & 0xc0) != 0x80 || (d[i + 2] & 0xc0) != 0x80 || (d[i + 3] & 0xc0) != 0x80 { fail Unsupported { what: "malformed: invalid UTF-8", at: i } }
+            i += 4; continue
+        }
+        if b == 0xf4 {
+            if i + 4 > end || d[i + 1] < 0x80 || d[i + 1] > 0x8f || (d[i + 2] & 0xc0) != 0x80 || (d[i + 3] & 0xc0) != 0x80 { fail Unsupported { what: "malformed: invalid UTF-8", at: i } }
+            i += 4; continue
+        }
+        fail Unsupported { what: "malformed: invalid UTF-8", at: i }
+    }
+}
+
+priv fn check_valtype(b: u8, at: u64) fails { Unsupported } {
+    if b == V_I32 || b == V_I64 || b == V_F32 || b == V_F64 || b == V_V128 { return }
+    if b == 0x70 || b == 0x6f || b == 0x69 || b == 0x63 || b == 0x64 { fail Unsupported { what: "unsupported: reference value type", at } }
+    fail Unsupported { what: "malformed: invalid value type", at }
+}
+
+priv fn check_limits(d: [u8], mut p: u64, end: u64, max_allowed: u64) -> (u64, u64) fails { Unsupported } {
+    let flags = read_u8(d, mut p, end)?
+    if flags == 4 || flags == 5 { fail Unsupported { what: "unsupported: 64-bit limits", at: p - 1 } }
+    if flags != 0 && flags != 1 { fail Unsupported { what: "malformed: invalid limits flag", at: p - 1 } }
+    let lo = read_u32(d, mut p, end)?
+    if lo > max_allowed { fail Unsupported { what: "invalid: limits exceed maximum", at: p } }
+    let hi = if flags == 1 {
+        let h = read_u32(d, mut p, end)?
+        if h > max_allowed { fail Unsupported { what: "invalid: limits exceed maximum", at: p } }
+        if lo > h { fail Unsupported { what: "invalid: size minimum must not be greater than maximum", at: p } }
+        h
+    } else { max_allowed }
+    (lo, hi)
+}
+
+/// Validates a constant expression producing expected value type `want` (supports i32/i64/f32/f64/v128).
+/// `prior_globals` is the number of imported/prior immutable globals visible (0 for no imports).
+priv fn check_const_expr(d: [u8], mut p: u64, end: u64, want: u8, globals: [ValGlobal]) -> u64 fails { Unsupported } {
+    let op = read_u8(d, mut p, end)?
+    let got: u8 = 0
+    let val: u64 = 0
+    match op {
+        0x41 => { val = read_i32(d, mut p, end)? & 0xffff_ffff; got = V_I32 }
+        0x42 => { val = read_i64(d, mut p, end)?; got = V_I64 }
+        0x43 => {
+            if p + 4 > end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+            p += 4; got = V_F32
+        }
+        0x44 => {
+            if p + 8 > end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+            p += 8; got = V_F64
+        }
+        0xfd => {
+            let k = read_u32(d, mut p, end)?
+            if k != 12 { fail Unsupported { what: "invalid: constant expression required", at: p } }
+            if p + 16 > end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+            p += 16; got = V_V128
+        }
+        0x23 => {
+            let idx = read_u32(d, mut p, end)?
+            // 3.0 allows those before it in the file. Before that only imported ones, and we have none of those.
+            if idx >= globals.len() { fail Unsupported { what: "unsupported: a global in a constant expression, or it is unknown", at: p } }
+            if globals[idx].mutable { fail Unsupported { what: "invalid: global.get of mutable global in constant expression", at: p } }
+            got = globals[idx].ty
+        }
+        _ => { fail Unsupported { what: "invalid: constant expression required", at: p - 1 } }
+    }
+    let term = read_u8(d, mut p, end)?
+    if term == 0x41 || term == 0x42 || term == 0x23 || term == 0x6a || term == 0x6b || term == 0x6c || term == 0x7c || term == 0x7d || term == 0x7e {
+        fail Unsupported { what: "unsupported: extended constant expression", at: p - 1 }
+    }
+    if term != 0x0b { fail Unsupported { what: "malformed: constant expression missing end", at: p - 1 } }
+    if got != want { fail Unsupported { what: "invalid: type mismatch in constant expression", at: p - 1 } }
+    val
+}
+
+priv fn section_rank(id: u8) -> u8 {
+    match id {
+        1 => 1
+        2 => 2
+        3 => 3
+        4 => 4
+        5 => 5
+        13 => 6
+        6 => 7
+        7 => 8
+        8 => 9
+        9 => 10
+        12 => 11
+        10 => 12
+        11 => 13
+        _ => 0
+    }
+}
+
+// ---- Public validation entry points ----
+
+/// Validates module structure (magic, version, section order & sizes, LEB128, UTF-8, limits,
+/// indices, exports, segments, blood.native). Does NOT scan function bodies.
+/// Runs at every start, in Module.read.
+pub fn validate_structure(d: [u8]) fails { Unsupported } {
+    let _ = ValidatedIndex.parse(d)?
+}
+
+/// Validates the ENTIRE module (all sections + all function bodies) from raw Wasm bytes.
+/// Intended for install-time validation when downloading/storing a guest module.
+pub fn validate_bytes(d: [u8]) fails { Unsupported } {
+    let vi = ValidatedIndex.parse(d)?
+    let v = Validator.new()
+    for f in vi.imports..vi.funcs.len() {
+        vi.check_func(mut v, d, f)?
+    }
+}
+
+/// Parses and validates all module-level sections without touching Module's fields.
+pub fn ValidatedIndex.parse(d: [u8]) -> ValidatedIndex fails { Unsupported } {
+    let vi = ValidatedIndex {}
+    if d.len() < 8 { fail Unsupported { what: "malformed: unexpected end", at: 0 } }
+    if d[0] != 0x00 || d[1] != 0x61 || d[2] != 0x73 || d[3] != 0x6d {
+        fail Unsupported { what: "malformed: magic header not detected", at: 0 }
+    }
+    if d[4] != 0x01 || d[5] != 0x00 || d[6] != 0x00 || d[7] != 0x00 {
+        fail Unsupported { what: "malformed: unknown binary version", at: 4 }
+    }
+    let p: u64 = 8
+    let last_rank: u8 = 0
+    let seen_native = false
+    let native_from: u64 = 0
+    let native_end: u64 = 0
+    while p < d.len() {
+        let id = d[p]
+        p += 1
+        if id != 0 {
+            let rank = section_rank(id)
+            if rank == 0 { fail Unsupported { what: "malformed: invalid section id", at: p - 1 } }
+            if rank <= last_rank { fail Unsupported { what: "malformed: unexpected section order", at: p - 1 } }
+            last_rank = rank
+        }
+        let size = read_u32(d, mut p, d.len())?
+        if size > d.len() - p { fail Unsupported { what: "malformed: unexpected end", at: p } }
+        let next = p + size
+        if id == 0 {
+            let cp = p
+            let nl = read_u32(d, mut cp, next)?
+            if nl > next - cp { fail Unsupported { what: "malformed: unexpected end", at: cp } }
+            check_utf8(d, cp, nl)?
+            if d[cp..cp + nl] == std.bytes.of_str("blood.native").view_of() {
+                if seen_native { fail Unsupported { what: "invalid: duplicate blood.native section", at: p } }
+                seen_native = true
+                native_from = cp + nl
+                native_end = next
+            }
+        } else {
+            check_section(mut vi, d, id, p, next)?
+        }
+        p = next
+    }
+    if vi.funcs.len() != vi.body.len() {
+        fail Unsupported { what: "malformed: function and code section have inconsistent lengths", at: d.len() }
+    }
+    if vi.has_data_count && vi.data_count != vi.seg_count {
+        fail Unsupported { what: "malformed: data count and data section have inconsistent lengths", at: d.len() }
+    }
+    if seen_native {
+        check_native_section(vi, d, native_from, native_end)?
+    }
+    vi
+}
+
+priv fn sig_matches(vi: ValidatedIndex, d: [u8], f: u64, params: [u8], res: [u8]) -> bool {
+    if f >= vi.funcs.len() { return false }
+    let s = vi.types[vi.funcs[f].to_u64()]
+    s.p_len.to_u64() == params.len() && s.r_len.to_u64() == res.len()
+        && d[s.p_from.to_u64()..s.p_from.to_u64() + s.p_len.to_u64()] == params
+        && d[s.r_from.to_u64()..s.r_from.to_u64() + s.r_len.to_u64()] == res
+}
+
+priv fn check_native_section(vi: ValidatedIndex, d: [u8], start: u64, end: u64) fails { Unsupported } {
+    let p = start
+    let count = read_u32(d, mut p, end)?
+    if count > end - p { fail Unsupported { what: "malformed: blood.native count too large", at: p } }
+    if count > MAX_NATIVES { fail Unsupported { what: "unsupported: too many functions in blood.native", at: p } }
+    let seen: Vec<u64> = Vec.with_capacity(if count > 16 { 16 } else { count })
+    let has_alloc = false
+    let has_free = false
+    for _ in 0..count {
+        let f = read_u32(d, mut p, end)?
+        let which = read_u32(d, mut p, end)?
+        if f < vi.imports || f >= vi.funcs.len() { fail Unsupported { what: "invalid: blood.native function out of range", at: p } }
+        if which == 0 { fail Unsupported { what: "invalid: blood.native zero kind", at: p } }
+        for prev in seen { if prev == f { fail Unsupported { what: "invalid: duplicate blood.native entry", at: p } } }
+        seen.push(f)
+        if which == 1 {
+            if !sig_matches(vi, d, f, [V_I32, V_I32, V_I32], [V_I32]) { fail Unsupported { what: "invalid: blood.native memcmp signature", at: p } }
+        } else if which == 2 {
+            if !sig_matches(vi, d, f, [V_I32, V_I64, V_I64, V_I64, V_I64], []) { fail Unsupported { what: "invalid: blood.native multi3 signature", at: p } }
+        } else if which == 3 {
+            if !sig_matches(vi, d, f, [V_I32, V_I32], [V_I32]) { fail Unsupported { what: "invalid: blood.native alloc signature", at: p } }
+            has_alloc = true
+        } else if which == 4 {
+            if !sig_matches(vi, d, f, [V_I32], []) { fail Unsupported { what: "invalid: blood.native free signature", at: p } }
+            has_free = true
+        } else if which == 5 || which == 7 {
+            // 5 is the one of guests that were made with Blood 0.0.23, whose tables of names are others: they run their own.
+            if !sig_matches(vi, d, f, [V_I32, V_I32, V_I64, V_I32, V_I32, V_I32, V_I64, V_I32], []) { fail Unsupported { what: "invalid: blood.native json_next signature", at: p } }
+        } else if which == 6 {
+            if !sig_matches(vi, d, f, [V_I32, V_I64, V_I64], [V_I64]) { fail Unsupported { what: "invalid: blood.native json_stop signature", at: p } }
+        }
+    }
+    let heap = read_u32(d, mut p, end)?
+    if p != end { fail Unsupported { what: "malformed: blood.native trailing bytes", at: p } }
+    if has_alloc != has_free { fail Unsupported { what: "invalid: incomplete blood.native allocator pair", at: end } }
+    if has_alloc {
+        if !vi.has_memory { fail Unsupported { what: "invalid: blood.native allocator without memory", at: end } }
+        if (heap & 3) != 0 || heap + 240 > (vi.mem_pages << 16) {
+            fail Unsupported { what: "invalid: blood.native heap address out of range", at: end }
+        }
+    }
+}
+
+priv fn check_section(mut vi: ValidatedIndex, d: [u8], id: u8, start: u64, end: u64) fails { Unsupported } {
+    let p = start
+    match id {
+        1 => {
+            let n = read_u32(d, mut p, end)?
+            if n > end - p { fail Unsupported { what: "malformed: type count too large", at: p } }
+            if n > MAX_TYPES { fail Unsupported { what: "unsupported: too many types", at: p } }
+            for _ in 0..n {
+                let tag = read_u8(d, mut p, end)?
+                if tag != 0x60 { fail Unsupported { what: "malformed: invalid functype tag", at: p - 1 } }
+                let plen = read_u32(d, mut p, end)?
+                if plen > end - p { fail Unsupported { what: "malformed: unexpected end", at: p } }
+                if plen > MAX_PARAMS { fail Unsupported { what: "unsupported: too many parameters", at: p } }
+                let pfrom = p
+                for j in 0..plen { check_valtype(d[pfrom + j], pfrom + j)? }
+                p += plen
+                let rlen = read_u32(d, mut p, end)?
+                if rlen > end - p { fail Unsupported { what: "malformed: unexpected end", at: p } }
+                if rlen > MAX_RESULTS { fail Unsupported { what: "unsupported: too many results", at: p } }
+                let rfrom = p
+                for j in 0..rlen { check_valtype(d[rfrom + j], rfrom + j)? }
+                p += rlen
+                vi.types.push(ValSig { p_from: pfrom.to_u32(), p_len: plen.to_u32(), r_from: rfrom.to_u32(), r_len: rlen.to_u32() })
+            }
+        }
+        2 => {
+            let n = read_u32(d, mut p, end)?
+            if n > end - p { fail Unsupported { what: "malformed: import count too large", at: p } }
+            for _ in 0..n {
+                for _ in 0u64..2 {
+                    let l = read_u32(d, mut p, end)?
+                    if l > end - p { fail Unsupported { what: "malformed: unexpected end", at: p } }
+                    check_utf8(d, p, l)?
+                    p += l
+                }
+                let kind = read_u8(d, mut p, end)?
+                if kind != 0 {
+                    // 4 and the two others are of 3.0.
+                    if kind > 4 && kind != 0x7f && kind != 0x7e { fail Unsupported { what: "malformed: invalid import kind", at: p - 1 } }
+                    fail Unsupported { what: "unsupported: imports of something else than functions", at: start }
+                }
+                let t = read_u32(d, mut p, end)?
+                if t >= vi.types.len() { fail Unsupported { what: "invalid: unknown type", at: p } }
+                let s = vi.types[t]
+                if s.r_len > 1 || s.p_len > 64 { fail Unsupported { what: "unsupported: imports with so many values", at: p } }
+                for ty in [d[s.p_from.to_u64()..s.p_from.to_u64() + s.p_len.to_u64()], d[s.r_from.to_u64()..s.r_from.to_u64() + s.r_len.to_u64()]] {
+                    for x in ty { if x == 0x7b { fail Unsupported { what: "unsupported: imports with vectors", at: p } } }
+                }
+                vi.funcs.push(t.to_u32())
+                vi.body.push(0)
+                vi.end.push(0)
+                vi.imports += 1
+            }
+        }
+        3 => {
+            let n = read_u32(d, mut p, end)?
+            if n > end - p { fail Unsupported { what: "malformed: function count too large", at: p } }
+            for _ in 0..n {
+                let t = read_u32(d, mut p, end)?
+                if t >= vi.types.len() { fail Unsupported { what: "invalid: unknown type", at: p } }
+                vi.funcs.push(t.to_u32())
+            }
+        }
+        4 => {
+            let n = read_u32(d, mut p, end)?
+            if n > end - p { fail Unsupported { what: "malformed: table count too large", at: p } }
+            if n > 1 { fail Unsupported { what: "unsupported: tables", at: p } }
+            if n == 1 {
+                let et = read_u8(d, mut p, end)?
+                if et == 0x6f || et == 0x40 || et == 0x63 || et == 0x64 || et == 0x69 {
+                    fail Unsupported { what: "unsupported: table elemtype", at: p - 1 }
+                }
+                if et != 0x70 { fail Unsupported { what: "malformed: invalid table elemtype", at: p - 1 } }
+                let (lo, _) = check_limits(d, mut p, end, 0xffff_ffff)?
+                if lo > MAX_TABLE_INIT { fail Unsupported { what: "unsupported: table too large", at: p } }
+                vi.has_table = true
+                vi.table_min = lo
+            }
+        }
+        5 => {
+            let n = read_u32(d, mut p, end)?
+            if n > end - p { fail Unsupported { what: "malformed: memory count too large", at: p } }
+            if n > 1 { fail Unsupported { what: "unsupported: memories", at: p } }
+            if n == 1 {
+                let (lo, _) = check_limits(d, mut p, end, 65536)?
+                vi.has_memory = true
+                vi.mem_pages = lo
+            }
+        }
+        6 => {
+            let n = read_u32(d, mut p, end)?
+            if n > end - p { fail Unsupported { what: "malformed: global count too large", at: p } }
+            // With no imports, Wasm 1.0/2.0 global init exprs cannot reference locally-defined globals.
+            let empty_g: Vec<ValGlobal> = []
+            for _ in 0..n {
+                let ty = read_u8(d, mut p, end)?
+                check_valtype(ty, p - 1)?
+                let mutability = read_u8(d, mut p, end)?
+                if mutability > 1 { fail Unsupported { what: "malformed: invalid mutability", at: p - 1 } }
+                let _ = check_const_expr(d, mut p, end, ty, empty_g.view_of())?
+                vi.globals.push(ValGlobal { ty, mutable: mutability == 1 })
+            }
+        }
+        7 => {
+            let n = read_u32(d, mut p, end)?
+            if n > end - p { fail Unsupported { what: "malformed: export count too large", at: p } }
+            if n > MAX_EXPORTS { fail Unsupported { what: "unsupported: too many exports", at: p } }
+            let seen: Map<str, bool> = Map.new()
+            for _ in 0..n {
+                let l = read_u32(d, mut p, end)?
+                if l > end - p { fail Unsupported { what: "malformed: unexpected end", at: p } }
+                check_utf8(d, p, l)?
+                let name = std.bytes.Bytes.from_vec(d[p..p + l].to_vec()).into_str_lossy()
+                if seen.contains(name) { fail Unsupported { what: "invalid: duplicate export name", at: p } }
+                seen.insert(name, true)
+                p += l
+                let k = read_u8(d, mut p, end)?
+                let index = read_u32(d, mut p, end)?
+                match k {
+                    0 => { if index >= vi.funcs.len() { fail Unsupported { what: "invalid: unknown exported function", at: p } } }
+                    1 => { if !vi.has_table || index != 0 { fail Unsupported { what: "invalid: unknown exported table", at: p } } }
+                    2 => { if !vi.has_memory || index != 0 { fail Unsupported { what: "invalid: unknown exported memory", at: p } } }
+                    3 => { if index >= vi.globals.len() { fail Unsupported { what: "invalid: unknown exported global", at: p } } }
+                    _ => { fail Unsupported { what: "malformed: invalid export kind", at: p - 1 } }
+                }
+            }
+        }
+        8 => {
+            let f = read_u32(d, mut p, end)?
+            if f >= vi.funcs.len() { fail Unsupported { what: "invalid: unknown start function", at: p } }
+            let sig = vi.types[vi.funcs[f].to_u64()]
+            if sig.p_len != 0 || sig.r_len != 0 { fail Unsupported { what: "invalid: start function type mismatch", at: p } }
+        }
+        9 => {
+            let n = read_u32(d, mut p, end)?
+            if n > end - p { fail Unsupported { what: "malformed: element count too large", at: p } }
+            let empty_g: Vec<ValGlobal> = []
+            for _ in 0..n {
+                let flags = read_u32(d, mut p, end)?
+                if flags > 7 { fail Unsupported { what: "malformed: invalid element flags", at: p } }
+                if flags != 0 { fail Unsupported { what: "unsupported: element segment flags", at: p } }
+                if !vi.has_table { fail Unsupported { what: "invalid: unknown table", at: p } }
+                let _ = check_const_expr(d, mut p, end, V_I32, empty_g.view_of())?
+                let count = read_u32(d, mut p, end)?
+                if count > end - p { fail Unsupported { what: "malformed: element func count too large", at: p } }
+                for _ in 0..count {
+                    let f = read_u32(d, mut p, end)?
+                    if f >= vi.funcs.len() { fail Unsupported { what: "invalid: unknown function in element segment", at: p } }
+                }
+            }
+        }
+        12 => {
+            vi.data_count = read_u32(d, mut p, end)?
+            vi.has_data_count = true
+        }
+        13 => { fail Unsupported { what: "unsupported: tag section", at: start } }
+        10 => {
+            let n = read_u32(d, mut p, end)?
+            if n > end - p { fail Unsupported { what: "malformed: code count too large", at: p } }
+            if n != vi.funcs.len() - vi.imports { fail Unsupported { what: "malformed: function and code section have inconsistent lengths", at: p } }
+            for _ in 0..n {
+                let l = read_u32(d, mut p, end)?
+                if l > end - p { fail Unsupported { what: "malformed: unexpected end", at: p } }
+                vi.body.push(p.to_u32())
+                p += l
+                vi.end.push(p.to_u32())
+            }
+        }
+        11 => {
+            let n = read_u32(d, mut p, end)?
+            if n > end - p { fail Unsupported { what: "malformed: data count too large", at: p } }
+            let empty_g: Vec<ValGlobal> = []
+            for _ in 0..n {
+                let flags = read_u32(d, mut p, end)?
+                if flags > 2 { fail Unsupported { what: "malformed: invalid data flags", at: p } }
+                if flags != 0 { fail Unsupported { what: "unsupported: passive or indexed data segment", at: p } }
+                if !vi.has_memory { fail Unsupported { what: "invalid: unknown memory", at: p } }
+                let _ = check_const_expr(d, mut p, end, V_I32, empty_g.view_of())?
+                let l = read_u32(d, mut p, end)?
+                if l > end - p { fail Unsupported { what: "malformed: unexpected end", at: p } }
+                p += l
+            }
+            vi.seg_count = n
+        }
+        _ => { fail Unsupported { what: "malformed: invalid section id", at: start } }
+    }
+    if p != end { fail Unsupported { what: "malformed: section size mismatch", at: p } }
+}
+
+// ---- Function body validator (full Wasm 1.0 + multi-value + sign-ext + nontrapping + bulk copy/fill + full SIMD) ----
+
+@inline(always)
+priv fn vcells(ty: u8) -> u64 { if ty == V_V128 { 2u64 } else { 1u64 } }
+
+@inline(always)
+priv fn fast_u32(d: [u8], mut p: u64, end: u64) -> u64 fails { Unsupported } {
+    if p < end {
+        let b = d[p].to_u64()
+        if b < 128 { p += 1; return b }
+    }
+    read_u32(d, mut p, end)?
+}
+
+@inline(always)
+priv fn fast_memarg(has_mem: bool, d: [u8], mut p: u64, end: u64, max_align: u64) fails { Unsupported } {
+    if !has_mem { fail Unsupported { what: "invalid: unknown memory", at: p } }
+    let align = fast_u32(d, mut p, end)?
+    if align > max_align { fail Unsupported { what: "invalid: alignment must not be larger than natural", at: p } }
+    let _ = fast_u32(d, mut p, end)?
+}
+
+@inline(always)
+priv fn vpop(vals: [u8], mut sp: u64, top_h: u64, unreach: bool, expect: u8, at: u64) fails { Unsupported } {
+    if sp > top_h {
+        sp -= 1
+        let a = vals[sp]
+        if a != expect && a != V_ANY { fail Unsupported { what: "invalid: type mismatch", at } }
+    } else if !unreach { fail Unsupported { what: "invalid: type mismatch (stack underflow)", at } }
+}
+
+priv fn pop_slice_rev(vals: [u8], mut sp: u64, top_h: u64, unreach: bool, d: [u8], from: u64, len: u64, single: u8, at: u64) fails { Unsupported } {
+    if len == 0 { return }
+    if single != 0 {
+        vpop(vals, mut sp, top_h, unreach, single, at)?
+        return
+    }
+    let k = len
+    while k > 0 {
+        k -= 1
+        vpop(vals, mut sp, top_h, unreach, d[from + k], at)?
+    }
+}
+
+priv fn push_slice_fwd(mut vals: [u8], mut sp: u64, max_sp_cap: u64, d: [u8], from: u64, len: u64, single: u8, at: u64) fails { Unsupported } {
+    if len == 0 { return }
+    if sp + len > max_sp_cap { fail Unsupported { what: "unsupported: large frame", at } }
+    if single != 0 {
+        vals[sp] = single
+        sp += 1
+        return
+    }
+    for k in 0..len {
+        vals[sp] = d[from + k]
+        sp += 1
+    }
+}
+
+priv fn label_eq(d: [u8], a_from: u64, a_len: u64, a_single: u8, b_from: u64, b_len: u64, b_single: u8) -> bool {
+    if a_len != b_len { return false }
+    if a_len == 0 { return true }
+    if a_len == 1 {
+        let ta = if a_single != 0 { a_single } else { d[a_from] }
+        let tb = if b_single != 0 { b_single } else { d[b_from] }
+        return ta == tb
+    }
+    d[a_from..a_from + a_len] == d[b_from..b_from + b_len]
+}
+
+@overflow(wrap)
+pub fn ValidatedIndex.check_func(vi: ValidatedIndex, mut v: Validator, d: [u8], f: u64) fails { Unsupported } {
+    if f < vi.imports || f >= vi.funcs.len() { fail Unsupported { what: "invalid: unknown function", at: 0 } }
+    let sig = vi.types[vi.funcs[f].to_u64()]
+    let p = vi.body[f].to_u64()
+    let end = vi.end[f].to_u64()
+    v.locals.clear()
+    let base_slots: u64 = 2
+    for i in 0..sig.p_len.to_u64() {
+        let ty = d[sig.p_from.to_u64() + i]
+        v.locals.push(ty)
+        base_slots += vcells(ty)
+    }
+    let groups = fast_u32(d, mut p, end)?
+    if groups > end - p { fail Unsupported { what: "malformed: local group count too large", at: p } }
+    let total_locals: u64 = 0
+    for _ in 0..groups {
+        let n = fast_u32(d, mut p, end)?
+        let ty = read_u8(d, mut p, end)?
+        check_valtype(ty, p - 1)?
+        total_locals += n
+        if total_locals > 0xffff_ffff { fail Unsupported { what: "malformed: too many locals", at: p } }
+        if total_locals > MAX_LOCALS { fail Unsupported { what: "unsupported: too many locals", at: p } }
+        let c = vcells(ty)
+        if base_slots + n * c > MAX_SLOTS { fail Unsupported { what: "unsupported: large frame", at: p } }
+        base_slots += n * c
+        for _ in 0..n { v.locals.push(ty) }
+    }
+    let max_sp_cap = (MAX_SLOTS - base_slots) / 2
+    let locs: [u8] = v.locals.view_of()
+    let nlocs = locs.len()
+    let vals: [u8] = v.vals.slice_mut(0, MAX_SLOTS)
+    let ctrls: [Ctrl] = v.ctrls.slice_mut(0, MAX_CTRL_DEPTH)
+    let sp: u64 = 0
+    let cp: u64 = 1
+    let top_h: u64 = 0
+    let unreach = false
+    ctrls[0] = Ctrl { kind: 0, single_res: 0, p_from: 0, p_len: 0, r_from: sig.r_from, r_len: sig.r_len, height: 0, unreachable: false }
+
+    while p < end {
+        let o = d[p]
+        p += 1
+        // Fast path 1: 1-byte numeric/compare/convert opcodes 0x45..0xc4
+        if o >= 0x45 && o <= 0xc4 {
+            let info = OP_TAB[(o - 0x45).to_u64()]
+            let t1 = (info & 255).to_u8()
+            if sp > top_h { sp -= 1; let a = vals[sp]; if a != t1 && a != V_ANY { fail Unsupported { what: "invalid: type mismatch", at: p - 1 } } }
+            else if !unreach { fail Unsupported { what: "invalid: type mismatch (stack underflow)", at: p - 1 } }
+            let t2 = (info >> 8 & 255).to_u8()
+            if t2 != 0 {
+                if sp > top_h { sp -= 1; let a = vals[sp]; if a != t2 && a != V_ANY { fail Unsupported { what: "invalid: type mismatch", at: p - 1 } } }
+                else if !unreach { fail Unsupported { what: "invalid: type mismatch (stack underflow)", at: p - 1 } }
+            }
+            if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p - 1 } }
+            vals[sp] = (info >> 16 & 255).to_u8()
+            sp += 1
+            continue
+        }
+        // Fast path 2: memory loads/stores 0x28..0x3e
+        if o >= 0x28 && o <= 0x3e {
+            let info = MEM_TAB[(o - 0x28).to_u64()]
+            if !vi.has_memory { fail Unsupported { what: "invalid: unknown memory", at: p - 1 } }
+            let align = if p < end && d[p] < 128 { let b = d[p].to_u64(); p += 1; b } else { read_u32(d, mut p, end)? }
+            if align > (info & 255).to_u64() { fail Unsupported { what: "invalid: alignment must not be larger than natural", at: p } }
+            if p < end && d[p] < 128 { p += 1 } else { let _ = read_u32(d, mut p, end)? }
+            let ty = (info >> 8 & 255).to_u8()
+            if (info >> 16 & 1) != 0 {
+                if sp > top_h { sp -= 1; let a = vals[sp]; if a != ty && a != V_ANY { fail Unsupported { what: "invalid: type mismatch", at: p } } }
+                else if !unreach { fail Unsupported { what: "invalid: type mismatch (stack underflow)", at: p } }
+                if sp > top_h { sp -= 1; let a = vals[sp]; if a != V_I32 && a != V_ANY { fail Unsupported { what: "invalid: type mismatch", at: p } } }
+                else if !unreach { fail Unsupported { what: "invalid: type mismatch (stack underflow)", at: p } }
+            } else {
+                if sp > top_h { sp -= 1; let a = vals[sp]; if a != V_I32 && a != V_ANY { fail Unsupported { what: "invalid: type mismatch", at: p } } }
+                else if !unreach { fail Unsupported { what: "invalid: type mismatch (stack underflow)", at: p } }
+                if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }
+                vals[sp] = ty
+                sp += 1
+            }
+            continue
+        }
+        // Fast path 3: locals & i32.const
+        if o == 0x20 {
+            let x = if p < end && d[p] < 128 { let b = d[p].to_u64(); p += 1; b } else { read_u32(d, mut p, end)? }
+            if x >= nlocs { fail Unsupported { what: "invalid: unknown local", at: p } }
+            if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }
+            vals[sp] = locs[x]; sp += 1
+            continue
+        }
+        if o == 0x21 {
+            let x = if p < end && d[p] < 128 { let b = d[p].to_u64(); p += 1; b } else { read_u32(d, mut p, end)? }
+            if x >= nlocs { fail Unsupported { what: "invalid: unknown local", at: p } }
+            let want = locs[x]
+            if sp > top_h { sp -= 1; let a = vals[sp]; if a != want && a != V_ANY { fail Unsupported { what: "invalid: type mismatch", at: p } } }
+            else if !unreach { fail Unsupported { what: "invalid: type mismatch (stack underflow)", at: p } }
+            continue
+        }
+        if o == 0x22 {
+            let x = if p < end && d[p] < 128 { let b = d[p].to_u64(); p += 1; b } else { read_u32(d, mut p, end)? }
+            if x >= nlocs { fail Unsupported { what: "invalid: unknown local", at: p } }
+            let want = locs[x]
+            if sp > top_h { sp -= 1; let a = vals[sp]; if a != want && a != V_ANY { fail Unsupported { what: "invalid: type mismatch", at: p } } }
+            else if !unreach { fail Unsupported { what: "invalid: type mismatch (stack underflow)", at: p } }
+            if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }
+            vals[sp] = want; sp += 1
+            continue
+        }
+        if o == 0x41 {
+            if p < end && d[p] < 128 { p += 1 } else { let _ = read_i32(d, mut p, end)? }
+            if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }
+            vals[sp] = V_I32; sp += 1
+            continue
+        }
+        match o {
+            0x00 => { sp = top_h; unreach = true }
+            0x01 => {}
+            0x02 | 0x03 | 0x04 => {
+                // block (kind=1), loop (kind=2), if (kind=3) with full multi-value blocktype support
+                let bt = read_u8(d, mut p, end)?
+                let pf: u32 = 0; let pl: u32 = 0; let rf: u32 = 0; let rl: u32 = 0; let sr: u8 = 0
+                if bt == 0x40 {
+                    // empty blocktype
+                } else if bt == V_I32 || bt == V_I64 || bt == V_F32 || bt == V_F64 || bt == V_V128 {
+                    sr = bt; rl = 1
+                } else if bt == 0x70 || bt == 0x6f || bt == 0x69 || bt == 0x63 || bt == 0x64 {
+                    fail Unsupported { what: "unsupported: reference value type", at: p - 1 }
+                } else {
+                    p -= 1
+                    let idx = read_s33(d, mut p, end)?
+                    if idx < 0 || idx.to_u64() >= vi.types.len() { fail Unsupported { what: "invalid: unknown block type", at: p } }
+                    let bsig = vi.types[idx.to_u64()]
+                    pf = bsig.p_from; pl = bsig.p_len; rf = bsig.r_from; rl = bsig.r_len
+                }
+                if o == 0x04 {
+                    vpop(vals, mut sp, top_h, unreach, V_I32, p)?
+                }
+                if pl > 0 { pop_slice_rev(vals, mut sp, top_h, unreach, d, pf.to_u64(), pl.to_u64(), 0, p)? }
+                if cp >= MAX_CTRL_DEPTH { fail Unsupported { what: "unsupported: control nesting too deep", at: p } }
+                ctrls[cp - 1].unreachable = unreach
+                let kind: u8 = if o == 0x02 { 1 } else if o == 0x03 { 2 } else { 3 }
+                ctrls[cp] = Ctrl { kind, single_res: sr, p_from: pf, p_len: pl, r_from: rf, r_len: rl, height: sp.to_u32(), unreachable: false }
+                cp += 1
+                top_h = sp
+                unreach = false
+                if pl > 0 { push_slice_fwd(mut vals, mut sp, max_sp_cap, d, pf.to_u64(), pl.to_u64(), 0, p)? }
+            }
+            0x05 => {
+                // else: must match an open `if` (kind == 3)
+                let c = ctrls[cp - 1]
+                if c.kind != 3 { fail Unsupported { what: "invalid: unexpected else", at: p - 1 } }
+                pop_slice_rev(vals, mut sp, top_h, unreach, d, c.r_from.to_u64(), c.r_len.to_u64(), c.single_res, p - 1)?
+                if sp != top_h { fail Unsupported { what: "invalid: type mismatch (extra values on stack)", at: p - 1 } }
+                c.kind = 4
+                c.unreachable = false
+                ctrls[cp - 1] = c
+                unreach = false
+                if c.p_len > 0 { push_slice_fwd(mut vals, mut sp, max_sp_cap, d, c.p_from.to_u64(), c.p_len.to_u64(), 0, p - 1)? }
+            }
+            0x0b => {
+                cp -= 1
+                let c = ctrls[cp]
+                if c.kind == 3 {
+                    // `if` without `else`: params must equal results
+                    if !label_eq(d, c.p_from.to_u64(), c.p_len.to_u64(), 0, c.r_from.to_u64(), c.r_len.to_u64(), c.single_res) {
+                        fail Unsupported { what: "invalid: if without else type mismatch", at: p - 1 }
+                    }
+                }
+                pop_slice_rev(vals, mut sp, top_h, unreach, d, c.r_from.to_u64(), c.r_len.to_u64(), c.single_res, p - 1)?
+                if sp != top_h { fail Unsupported { what: "invalid: type mismatch (extra values on stack)", at: p - 1 } }
+                if cp == 0 {
+                    if p != end { fail Unsupported { what: "malformed: trailing bytes after function end", at: p } }
+                    return
+                }
+                let parent = ctrls[cp - 1]
+                top_h = parent.height.to_u64()
+                unreach = parent.unreachable
+                push_slice_fwd(mut vals, mut sp, max_sp_cap, d, c.r_from.to_u64(), c.r_len.to_u64(), c.single_res, p - 1)?
+            }
+            0x0c => {
+                let depth = fast_u32(d, mut p, end)?
+                if depth >= cp { fail Unsupported { what: "invalid: unknown label", at: p } }
+                let tgt = ctrls[cp - 1 - depth]
+                if tgt.kind == 2 {
+                    pop_slice_rev(vals, mut sp, top_h, unreach, d, tgt.p_from.to_u64(), tgt.p_len.to_u64(), 0, p)?
+                } else {
+                    pop_slice_rev(vals, mut sp, top_h, unreach, d, tgt.r_from.to_u64(), tgt.r_len.to_u64(), tgt.single_res, p)?
+                }
+                sp = top_h
+                unreach = true
+            }
+            0x0d => {
+                let depth = fast_u32(d, mut p, end)?
+                if depth >= cp { fail Unsupported { what: "invalid: unknown label", at: p } }
+                let tgt = ctrls[cp - 1 - depth]
+                vpop(vals, mut sp, top_h, unreach, V_I32, p)?
+                if tgt.kind == 2 {
+                    pop_slice_rev(vals, mut sp, top_h, unreach, d, tgt.p_from.to_u64(), tgt.p_len.to_u64(), 0, p)?
+                    push_slice_fwd(mut vals, mut sp, max_sp_cap, d, tgt.p_from.to_u64(), tgt.p_len.to_u64(), 0, p)?
+                } else {
+                    pop_slice_rev(vals, mut sp, top_h, unreach, d, tgt.r_from.to_u64(), tgt.r_len.to_u64(), tgt.single_res, p)?
+                    push_slice_fwd(mut vals, mut sp, max_sp_cap, d, tgt.r_from.to_u64(), tgt.r_len.to_u64(), tgt.single_res, p)?
+                }
+            }
+            0x0e => {
+                let n = fast_u32(d, mut p, end)?
+                if n > end - p { fail Unsupported { what: "malformed: unexpected end", at: p } }
+                if n > MAX_BR_TABLE { fail Unsupported { what: "unsupported: br_table too large", at: p } }
+                let targets_start = p
+                let first_len: u64 = 0
+                let last_d: u64 = 0
+                for idx in 0..n + 1 {
+                    let y = fast_u32(d, mut p, end)?
+                    if y >= cp { fail Unsupported { what: "invalid: unknown label", at: p } }
+                    let tg = ctrls[cp - 1 - y]
+                    let yl = if tg.kind == 2 { tg.p_len.to_u64() } else { tg.r_len.to_u64() }
+                    if idx == 0 { first_len = yl }
+                    else if yl != first_len { fail Unsupported { what: "invalid: br_table target arity mismatch", at: p } }
+                    last_d = y
+                }
+                vpop(vals, mut sp, top_h, unreach, V_I32, p)?
+                // Check every target's label types against the operand stack (handles polymorphic unreachable stack!).
+                let tp = targets_start
+                for _ in 0..n {
+                    let y = fast_u32(d, mut tp, end)?
+                    let tg = ctrls[cp - 1 - y]
+                    let saved_sp = sp
+                    if tg.kind == 2 {
+                        pop_slice_rev(vals, mut sp, top_h, unreach, d, tg.p_from.to_u64(), tg.p_len.to_u64(), 0, p)?
+                    } else {
+                        pop_slice_rev(vals, mut sp, top_h, unreach, d, tg.r_from.to_u64(), tg.r_len.to_u64(), tg.single_res, p)?
+                    }
+                    sp = saved_sp
+                }
+                let tlast = ctrls[cp - 1 - last_d]
+                if tlast.kind == 2 {
+                    pop_slice_rev(vals, mut sp, top_h, unreach, d, tlast.p_from.to_u64(), tlast.p_len.to_u64(), 0, p)?
+                } else {
+                    pop_slice_rev(vals, mut sp, top_h, unreach, d, tlast.r_from.to_u64(), tlast.r_len.to_u64(), tlast.single_res, p)?
+                }
+                sp = top_h
+                unreach = true
+            }
+            0x0f => {
+                pop_slice_rev(vals, mut sp, top_h, unreach, d, sig.r_from.to_u64(), sig.r_len.to_u64(), 0, p - 1)?
+                sp = top_h
+                unreach = true
+            }
+            0x10 => {
+                let g = fast_u32(d, mut p, end)?
+                if g >= vi.funcs.len() { fail Unsupported { what: "invalid: unknown function", at: p } }
+                let csig = vi.types[vi.funcs[g].to_u64()]
+                pop_slice_rev(vals, mut sp, top_h, unreach, d, csig.p_from.to_u64(), csig.p_len.to_u64(), 0, p)?
+                push_slice_fwd(mut vals, mut sp, max_sp_cap, d, csig.r_from.to_u64(), csig.r_len.to_u64(), 0, p)?
+            }
+            0x11 => {
+                let g = fast_u32(d, mut p, end)?
+                let tbl = fast_u32(d, mut p, end)?
+                if !vi.has_table || tbl != 0 { fail Unsupported { what: "invalid: unknown table", at: p } }
+                if g >= vi.types.len() { fail Unsupported { what: "invalid: unknown type", at: p } }
+                vpop(vals, mut sp, top_h, unreach, V_I32, p)?
+                let csig = vi.types[g]
+                pop_slice_rev(vals, mut sp, top_h, unreach, d, csig.p_from.to_u64(), csig.p_len.to_u64(), 0, p)?
+                push_slice_fwd(mut vals, mut sp, max_sp_cap, d, csig.r_from.to_u64(), csig.r_len.to_u64(), 0, p)?
+            }
+            0x1a => {
+                if sp > top_h { sp -= 1 }
+                else if !unreach { fail Unsupported { what: "invalid: type mismatch (stack underflow)", at: p - 1 } }
+            }
+            0x1b => {
+                vpop(vals, mut sp, top_h, unreach, V_I32, p - 1)?
+                let t1 = if sp > top_h { sp -= 1; vals[sp] } else if unreach { V_ANY } else { fail Unsupported { what: "invalid: type mismatch (stack underflow)", at: p - 1 } }
+                let t2 = if sp > top_h { sp -= 1; vals[sp] } else if unreach { V_ANY } else { fail Unsupported { what: "invalid: type mismatch (stack underflow)", at: p - 1 } }
+                if t1 != t2 && t1 != V_ANY && t2 != V_ANY { fail Unsupported { what: "invalid: type mismatch in select", at: p - 1 } }
+                if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p - 1 } }
+                vals[sp] = if t1 == V_ANY { t2 } else { t1 }
+                sp += 1
+            }
+            0x1c => {
+                let n = fast_u32(d, mut p, end)?
+                if n > end - p { fail Unsupported { what: "malformed: unexpected end", at: p } }
+                if n != 1 { fail Unsupported { what: "invalid: typed select arity", at: p } }
+                let ty = read_u8(d, mut p, end)?
+                check_valtype(ty, p - 1)?
+                vpop(vals, mut sp, top_h, unreach, V_I32, p)?
+                vpop(vals, mut sp, top_h, unreach, ty, p)?
+                vpop(vals, mut sp, top_h, unreach, ty, p)?
+                if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }
+                vals[sp] = ty; sp += 1
+            }
+            0x23 => {
+                let x = fast_u32(d, mut p, end)?
+                if x >= vi.globals.len() { fail Unsupported { what: "invalid: unknown global", at: p } }
+                if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }
+                vals[sp] = vi.globals[x].ty; sp += 1
+            }
+            0x24 => {
+                let x = fast_u32(d, mut p, end)?
+                if x >= vi.globals.len() { fail Unsupported { what: "invalid: unknown global", at: p } }
+                if !vi.globals[x].mutable { fail Unsupported { what: "invalid: global is immutable", at: p } }
+                vpop(vals, mut sp, top_h, unreach, vi.globals[x].ty, p)?
+            }
+            0x3f => {
+                if !vi.has_memory { fail Unsupported { what: "invalid: unknown memory", at: p } }
+                if read_u8(d, mut p, end)? != 0 { fail Unsupported { what: "malformed: zero byte expected", at: p - 1 } }
+                if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }
+                vals[sp] = V_I32; sp += 1
+            }
+            0x40 => {
+                if !vi.has_memory { fail Unsupported { what: "invalid: unknown memory", at: p } }
+                if read_u8(d, mut p, end)? != 0 { fail Unsupported { what: "malformed: zero byte expected", at: p - 1 } }
+                vpop(vals, mut sp, top_h, unreach, V_I32, p)?
+                if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }
+                vals[sp] = V_I32; sp += 1
+            }
+            0x42 => {
+                if p < end && d[p] < 128 { p += 1 } else { let _ = read_i64(d, mut p, end)? }
+                if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }
+                vals[sp] = V_I64; sp += 1
+            }
+            0x43 => {
+                if p + 4 > end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+                p += 4
+                if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }
+                vals[sp] = V_F32; sp += 1
+            }
+            0x44 => {
+                if p + 8 > end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+                p += 8
+                if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }
+                vals[sp] = V_F64; sp += 1
+            }
+            0xfc => {
+                let k = fast_u32(d, mut p, end)?
+                match k {
+                    0 | 1 => { vpop(vals, mut sp, top_h, unreach, V_F32, p)?; if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }; vals[sp] = V_I32; sp += 1 }
+                    2 | 3 => { vpop(vals, mut sp, top_h, unreach, V_F64, p)?; if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }; vals[sp] = V_I32; sp += 1 }
+                    4 | 5 => { vpop(vals, mut sp, top_h, unreach, V_F32, p)?; if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }; vals[sp] = V_I64; sp += 1 }
+                    6 | 7 => { vpop(vals, mut sp, top_h, unreach, V_F64, p)?; if sp >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }; vals[sp] = V_I64; sp += 1 }
+                    10 => {
+                        if !vi.has_memory { fail Unsupported { what: "invalid: unknown memory", at: p } }
+                        if read_u8(d, mut p, end)? != 0 || read_u8(d, mut p, end)? != 0 {
+                            fail Unsupported { what: "malformed: zero byte expected", at: p - 1 }
+                        }
+                        vpop(vals, mut sp, top_h, unreach, V_I32, p)?
+                        vpop(vals, mut sp, top_h, unreach, V_I32, p)?
+                        vpop(vals, mut sp, top_h, unreach, V_I32, p)?
+                    }
+                    11 => {
+                        if !vi.has_memory { fail Unsupported { what: "invalid: unknown memory", at: p } }
+                        if read_u8(d, mut p, end)? != 0 { fail Unsupported { what: "malformed: zero byte expected", at: p - 1 } }
+                        vpop(vals, mut sp, top_h, unreach, V_I32, p)?
+                        vpop(vals, mut sp, top_h, unreach, V_I32, p)?
+                        vpop(vals, mut sp, top_h, unreach, V_I32, p)?
+                    }
+                    8 | 9 | 12 | 13 | 14 | 15 | 16 | 17 => { fail Unsupported { what: "unsupported: 0xfc $k", at: p } }
+                    _ => { fail Unsupported { what: "malformed: illegal 0xfc opcode $k", at: p } }
+                }
+            }
+            0xfd => {
+                if sp + 2 >= max_sp_cap { fail Unsupported { what: "unsupported: large frame", at: p } }
+                validate_simd(mut vals, mut sp, top_h, unreach, vi.has_memory, d, mut p, end)?
+            }
+            0x06 | 0x07 | 0x08 | 0x0a | 0x12 | 0x13 | 0x14 | 0x15 | 0x1f | 0x25 | 0x26 |
+            0xd0 | 0xd1 | 0xd2 | 0xd3 | 0xd4 | 0xd5 | 0xd6 | 0xfb | 0xfe => { fail Unsupported { what: "unsupported: instruction $o", at: p - 1 } }
+            _ => { fail Unsupported { what: "malformed: illegal opcode $o", at: p - 1 } }
+        }
+    }
+    fail Unsupported { what: "malformed: unexpected end of function", at: end }
+}
+
+@overflow(wrap)
+priv fn validate_simd(mut vals: [u8], mut sp: u64, top_h: u64, unreach: bool, has_mem: bool, d: [u8], mut p: u64, end: u64) fails { Unsupported } {
+    let k = fast_u32(d, mut p, end)?
+    if k > 255 && k < 276 { fail Unsupported { what: "unsupported: relaxed vectors", at: p } }
+    if k > 255 { fail Unsupported { what: "malformed: illegal vector opcode $k", at: p } }
+    let kind = SIMD_TAB[k]
+    match kind {
+        0 => { fail Unsupported { what: "malformed: illegal vector opcode $k", at: p } }
+        1 => { vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_V128; sp += 1 }
+        2 => { vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_V128; sp += 1 }
+        3 => { vpop(vals, mut sp, top_h, unreach, V_I32, p)?; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_V128; sp += 1 }
+        4 => { vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_I32; sp += 1 }
+        _ => {
+            match k {
+                0 => { fast_memarg(has_mem, d, mut p, end, 4)?; vpop(vals, mut sp, top_h, unreach, V_I32, p)?; vals[sp] = V_V128; sp += 1 }
+                1 | 2 | 3 | 4 | 5 | 6 | 10 | 93 => { fast_memarg(has_mem, d, mut p, end, 3)?; vpop(vals, mut sp, top_h, unreach, V_I32, p)?; vals[sp] = V_V128; sp += 1 }
+                7 => { fast_memarg(has_mem, d, mut p, end, 0)?; vpop(vals, mut sp, top_h, unreach, V_I32, p)?; vals[sp] = V_V128; sp += 1 }
+                8 => { fast_memarg(has_mem, d, mut p, end, 1)?; vpop(vals, mut sp, top_h, unreach, V_I32, p)?; vals[sp] = V_V128; sp += 1 }
+                9 | 92 => { fast_memarg(has_mem, d, mut p, end, 2)?; vpop(vals, mut sp, top_h, unreach, V_I32, p)?; vals[sp] = V_V128; sp += 1 }
+                11 => { fast_memarg(has_mem, d, mut p, end, 4)?; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vpop(vals, mut sp, top_h, unreach, V_I32, p)? }
+                12 => {
+                    if p + 16 > end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+                    p += 16; vals[sp] = V_V128; sp += 1
+                }
+                13 => {
+                    if p + 16 > end { fail Unsupported { what: "malformed: unexpected end", at: p } }
+                    for i in 0u64..16 { if d[p + i] >= 32 { fail Unsupported { what: "invalid: invalid lane index", at: p + i } } }
+                    p += 16
+                    vpop(vals, mut sp, top_h, unreach, V_V128, p)?
+                    vpop(vals, mut sp, top_h, unreach, V_V128, p)?
+                    vals[sp] = V_V128; sp += 1
+                }
+                15 | 16 | 17 => { vpop(vals, mut sp, top_h, unreach, V_I32, p)?; vals[sp] = V_V128; sp += 1 }
+                18 => { vpop(vals, mut sp, top_h, unreach, V_I64, p)?; vals[sp] = V_V128; sp += 1 }
+                19 => { vpop(vals, mut sp, top_h, unreach, V_F32, p)?; vals[sp] = V_V128; sp += 1 }
+                20 => { vpop(vals, mut sp, top_h, unreach, V_F64, p)?; vals[sp] = V_V128; sp += 1 }
+                21 | 22 => { if read_u8(d, mut p, end)? >= 16 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_I32; sp += 1 }
+                23 => { if read_u8(d, mut p, end)? >= 16 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_I32, p)?; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_V128; sp += 1 }
+                24 | 25 => { if read_u8(d, mut p, end)? >= 8 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_I32; sp += 1 }
+                26 => { if read_u8(d, mut p, end)? >= 8 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_I32, p)?; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_V128; sp += 1 }
+                27 => { if read_u8(d, mut p, end)? >= 4 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_I32; sp += 1 }
+                28 => { if read_u8(d, mut p, end)? >= 4 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_I32, p)?; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_V128; sp += 1 }
+                29 => { if read_u8(d, mut p, end)? >= 2 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_I64; sp += 1 }
+                30 => { if read_u8(d, mut p, end)? >= 2 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_I64, p)?; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_V128; sp += 1 }
+                31 => { if read_u8(d, mut p, end)? >= 4 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_F32; sp += 1 }
+                32 => { if read_u8(d, mut p, end)? >= 4 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_F32, p)?; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_V128; sp += 1 }
+                33 => { if read_u8(d, mut p, end)? >= 2 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_F64; sp += 1 }
+                34 => { if read_u8(d, mut p, end)? >= 2 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_F64, p)?; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_V128; sp += 1 }
+                82 => { vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vals[sp] = V_V128; sp += 1 }
+                84 => { fast_memarg(has_mem, d, mut p, end, 0)?; if read_u8(d, mut p, end)? >= 16 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vpop(vals, mut sp, top_h, unreach, V_I32, p)?; vals[sp] = V_V128; sp += 1 }
+                85 => { fast_memarg(has_mem, d, mut p, end, 1)?; if read_u8(d, mut p, end)? >= 8 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vpop(vals, mut sp, top_h, unreach, V_I32, p)?; vals[sp] = V_V128; sp += 1 }
+                86 => { fast_memarg(has_mem, d, mut p, end, 2)?; if read_u8(d, mut p, end)? >= 4 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vpop(vals, mut sp, top_h, unreach, V_I32, p)?; vals[sp] = V_V128; sp += 1 }
+                87 => { fast_memarg(has_mem, d, mut p, end, 3)?; if read_u8(d, mut p, end)? >= 2 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vpop(vals, mut sp, top_h, unreach, V_I32, p)?; vals[sp] = V_V128; sp += 1 }
+                88 => { fast_memarg(has_mem, d, mut p, end, 0)?; if read_u8(d, mut p, end)? >= 16 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vpop(vals, mut sp, top_h, unreach, V_I32, p)? }
+                89 => { fast_memarg(has_mem, d, mut p, end, 1)?; if read_u8(d, mut p, end)? >= 8 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vpop(vals, mut sp, top_h, unreach, V_I32, p)? }
+                90 => { fast_memarg(has_mem, d, mut p, end, 2)?; if read_u8(d, mut p, end)? >= 4 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vpop(vals, mut sp, top_h, unreach, V_I32, p)? }
+                91 => { fast_memarg(has_mem, d, mut p, end, 3)?; if read_u8(d, mut p, end)? >= 2 { fail Unsupported { what: "invalid: invalid lane index", at: p - 1 } }; vpop(vals, mut sp, top_h, unreach, V_V128, p)?; vpop(vals, mut sp, top_h, unreach, V_I32, p)? }
+                _ => { fail Unsupported { what: "malformed: illegal vector opcode $k", at: p } }
+            }
+        }
+    }
+}

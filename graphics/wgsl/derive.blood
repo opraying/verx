@@ -1,0 +1,286 @@
+/// What the compiler runs to write the WGSL of a struct, and to check a shader against it.
+namespace wgsl
+
+fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+/// A type as WGSL has it, by the rules of the standard for what lies in memory.
+struct Shape { name: str, size: u64, align: u64 }
+
+fn round_up(x: u64, to: u64) -> u64 { (x + to - 1) / to * to }
+
+/// The type `ty`, and before it in `decls` the structs it needs, each once.
+fn shape_of(s: std.meta.Schema, ty: std.meta.Ty, field: str, mut decls: Vec<(str, str)>) -> Shape fails { std.meta.Refused } {
+    match std.meta.ty_node(s, ty) {
+        .Scalar { kind: .F32 } => Shape { name: "f32", size: 4, align: 4 }
+        .Scalar { kind: .U32 } => Shape { name: "u32", size: 4, align: 4 }
+        .Scalar { kind: .I32 } => Shape { name: "i32", size: 4, align: 4 }
+        .Scalar { .. } | .Bool => fail refuse(field, "a shader has f32, u32 and i32 only")
+        .Named { def, .. } => {
+            let info = std.meta.def_info(s, def)
+            match info.path {
+                "wgsl.Vec2f" => Shape { name: "vec2f", size: 8, align: 8 }
+                "wgsl.Vec3f" => Shape { name: "vec3f", size: 12, align: 16 }
+                "wgsl.Vec4f" => Shape { name: "vec4f", size: 16, align: 16 }
+                "wgsl.Vec2u" => Shape { name: "vec2u", size: 8, align: 8 }
+                "wgsl.Vec4u" => Shape { name: "vec4u", size: 16, align: 16 }
+                "wgsl.Vec2i" => Shape { name: "vec2i", size: 8, align: 8 }
+                "wgsl.Vec4i" => Shape { name: "vec4i", size: 16, align: 16 }
+                "wgsl.Mat4f" => Shape { name: "mat4x4f", size: 64, align: 16 }
+                "wgsl.Atomic" => Shape { name: "atomic<u32>", size: 4, align: 4 }
+                _ => {
+                    let .Struct { fields, .. } = info.shape else { fail refuse(field, "`${info.path}` cannot be in a buffer") }
+                    Shape { name: info.name.clone(), ..record(s, info.name, fields, mut decls)?.0 }
+                }
+            }
+        }
+        _ => fail refuse(field, "this cannot be in a buffer: a shader has numbers, vectors, and structs with `wgsl.Data`")
+    }
+}
+
+/// A struct, and where its fields are. Each field has a location too, for when it is what a vertex has; in a buffer that means nothing.
+fn record(s: std.meta.Schema, name: str, fields: Vec<std.meta.Field>, mut decls: Vec<(str, str)>, located: bool = false, first: u64 = 0) -> (Shape, Vec<u64>, Vec<Shape>) fails { std.meta.Refused } {
+    if fields.is_empty() { fail refuse("", "a struct without fields has nothing for a shader") }
+    let text = ""
+    let (end, align) = (0u64, 4u64)
+    let offsets: Vec<u64> = []
+    let shapes: Vec<Shape> = []
+    for f in fields {
+        let one = shape_of(s, f.ty, f.name, mut decls)?
+        let at = round_up(end, one.align)
+        end = at + one.size
+        if one.align > align { align = one.align }
+        let where_ = if located { "@location(${first + offsets.len()}) " } else { "" }
+        text.push("${if text.is_empty() { "" } else { ", " }}$where_${f.name}: ${one.name}")
+        offsets.push(at)
+        shapes.push(one)
+    }
+    let known = false
+    for d in decls { if d.0 == name { known = true } }
+    if !known { decls.push((name.clone(), "struct $name { $text }")) }
+    (Shape { name: name.clone(), size: round_up(end, align), align }, offsets, shapes)
+}
+
+fn trait_named(s: std.meta.Schema, path: str) -> std.meta.Def fails { std.meta.Refused } { std.meta.declared_use(s, path)? }
+
+pub fn derive_data(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info = std.meta.def_info(s, s.target)
+        let .Struct { linear: false, fields } = info.shape else { fail refuse("", "only a struct can be in a buffer") }
+        let decls: Vec<(str, str)> = []
+        let (shape, offsets, _) = record(s, info.name, fields, mut decls)?
+        let b = std.meta.builder(s)
+        let puts: Vec<std.meta.Expr> = []
+        let gets: Vec<std.meta.FieldInit> = []
+        for i in 0..fields.len() {
+            let f = fields[i].clone()
+            let by = offsets[i]
+            let x = std.meta.param(mut b, 0)
+            let value = std.meta.field_expr(mut b, x, f.name)
+            let out = std.meta.param(mut b, 1)
+            let at = std.meta.param(mut b, 2)
+            let place = quote { $at + $by }
+            puts.push(std.meta.trait_call(mut b, s.trait_def, "put", [std.meta.read_arg(value), std.meta.inout_arg(out), std.meta.read_arg(place)]))
+            let bytes = std.meta.param(mut b, 0)
+            let from = std.meta.param(mut b, 1)
+            let spot = quote { $from + $by }
+            let got = std.meta.trait_call_typed(mut b, s.trait_def, "get", [f.ty], [std.meta.read_arg(bytes), std.meta.read_arg(spot)])
+            gets.push(std.meta.FieldInit { name: f.name.clone(), value: got })
+        }
+        let put = std.meta.block_stmts(mut b, puts)
+        let get = std.meta.quote_record(mut b, s.target, gets)
+        let size = std.meta.u64_lit(mut b, shape.size)
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "put", overflow: .Default, body: put },
+            std.meta.ImplFn { name: "get", overflow: .Default, body: get },
+            std.meta.ImplFn { name: "stride", overflow: .Default, body: size },
+        ])
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+// -- Shaders ----------------------------------------------------------------------
+
+/// The code of the attribute.
+fn code_of(s: std.meta.Schema) -> str fails { std.meta.Refused } {
+    let code = std.meta.attr_str(std.meta.def_attrs(s, s.target), "code", "")?
+    if std.text.trim(code).is_empty() { fail refuse("", "there is no code: write `@wgsl.${std.meta.def_info(s, s.trait_def).name}(code: ..)` above the struct") }
+    code
+}
+/// What was written stands behind what the app wrote, so that a line is the line it has in the app.
+fn with_decls(code: str, decls: [(str, str)], more: str) -> str {
+    let out = code.clone()
+    for d in decls { out.push("\n${d.1}") }
+    out.push(more)
+    out
+}
+
+/// Read and check it as the GPU will, by the rules every device keeps to.
+fn checked(code: str) -> (bnaga.Module, bnaga.ModuleInfo) fails { std.meta.Refused } {
+    let m = try { bnaga.parse_str(code)? } catch { e => fail refuse("", e.emit_to_string(code)) }
+    let info = try { bnaga.validate(m, bnaga.ValidationOptions { capabilities: bnaga.CAP_DEFAULT })? } catch { e => fail refuse("", e.emit_to_string(code)) }
+    (move m, move info)
+}
+
+@budget(max_steps: 4000000000)
+pub fn derive_effect(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info = std.meta.def_info(s, s.target)
+        let .Struct { linear: false, fields } = info.shape else { fail refuse("", "only a struct can be an effect") }
+        let decls: Vec<(str, str)> = []
+        let more = ""
+        if !fields.is_empty() {
+            let _ = record(s, info.name, fields, mut decls)?
+            more = "\n@group(0) @binding(1) var<uniform> params: ${info.name};"
+        }
+        let code = with_decls(code_of(s)?, decls, more)
+        let (m, _) = checked(webgpu.effect_code(code))?
+        let paints = 0u64
+        for e in m.entry_points { if e.stage is .Fragment { paints += 1 } }
+        if paints != 1 { fail refuse("", "an effect has one `@fragment` function, and this has $paints") }
+        let b = std.meta.builder(s)
+        let x = std.meta.param(mut b, 0)
+        let out = std.meta.param(mut b, 1)
+        let lay = if fields.is_empty() { std.meta.unit(mut b) } else { std.meta.fn_call(mut b, std.meta.declared_use(s, "wgsl.lay_out")?, [std.meta.read_arg(x), std.meta.inout_arg(out)]) }
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "code", overflow: .Default, body: quote { $code } },
+            std.meta.ImplFn { name: "lay", overflow: .Default, body: lay },
+        ])
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+/// What a field of a program is.
+enum Kind { Bound { kind: u64, decl: str }, Array { item: std.meta.Ty, instances: bool } }
+
+fn kind_of(s: std.meta.Schema, f: std.meta.Field, mut decls: Vec<(str, str)>) -> Kind fails { std.meta.Refused } {
+    let .Named { def, args } = std.meta.ty_node(s, f.ty) else { fail refuse(f.name, "a program is told things by `wgsl.Uniform`, `Reads`, `Writes`, `Vertices`, `Instances`, `Picture` and `webgpu.Sampler`") }
+    let info = std.meta.def_info(s, def)
+    let of = if info.generic_path.is_empty() { info.path } else { info.generic_path }
+    // The compiler has the type either way: as a type of its own, or as a generic and what it is for.
+    let items = if args.is_empty() { info.type_args.clone() } else { args.clone() }
+    match of {
+        "wgsl.Vertices" => return .Array { item: items[0], instances: false }
+        "wgsl.Instances" => return .Array { item: items[0], instances: true }
+        "wgsl.Picture" => return .Bound { kind: 3, decl: "var ${f.name}: texture_2d<f32>;" }
+        "webgpu.Sampler" => return .Bound { kind: 4, decl: "var ${f.name}: sampler;" }
+        _ => {}
+    }
+    let kind = match of { "wgsl.Uniform" => 0u64, "wgsl.Reads" => 1u64, "wgsl.Writes" => 2u64, _ => fail refuse(f.name, "`$of` cannot be told to a shader: use `wgsl.Uniform`, `Reads`, `Writes`, `Vertices`, `Instances`, `Picture` or `webgpu.Sampler`") }
+    let item = shape_of(s, items[0], f.name, mut decls)?.name
+    let decl = match kind { 0 => "var<uniform> ${f.name}: $item;", 1 => "var<storage, read> ${f.name}: array<$item>;", _ => "var<storage, read_write> ${f.name}: array<$item>;" }
+    .Bound { kind, decl }
+}
+
+/// What an attribute of a vertex is made of, for `Plan.attribute`.
+fn lanes_of(name: str, field: str) -> (u64, u64) fails { std.meta.Refused } {
+    match name {
+        "f32" => (0, 1), "vec2f" => (0, 2), "vec3f" => (0, 3), "vec4f" => (0, 4)
+        "u32" => (1, 1), "vec2u" => (1, 2), "vec4u" => (1, 4)
+        "i32" => (2, 1), "vec2i" => (2, 2), "vec4i" => (2, 4)
+        _ => fail refuse(field, "a vertex has numbers and vectors, and not a `$name`")
+    }
+}
+
+@budget(max_steps: 4000000000)
+pub fn derive_program(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info = std.meta.def_info(s, s.target)
+        let .Struct { linear: false, fields } = info.shape else { fail refuse("", "only a struct can be a program") }
+        let decls: Vec<(str, str)> = []
+        let more = ""
+        let kinds: Vec<u64> = []
+        let names: Vec<str> = []
+        // Of each array its stride and whether it is for instances, and of each attribute: array, kind, lanes, offset, location.
+        let arrays: Vec<(u64, bool)> = []
+        let attributes: Vec<(u64, u64, u64, u64, u64)> = []
+        let located: Vec<(str, str)> = []
+        for f in fields {
+            match kind_of(s, f, mut decls)? {
+                .Bound { kind, decl } => {
+                    more.push("\n@group(0) @binding(${kinds.len()}) $decl")
+                    kinds.push(kind)
+                    names.push(f.name.clone())
+                }
+                .Array { item, instances } => {
+                    let .Named { def, .. } = std.meta.ty_node(s, item) else { fail refuse(f.name, "a vertex is a struct with `wgsl.Data`") }
+                    let one = std.meta.def_info(s, def)
+                    let .Struct { fields: own, .. } = one.shape else { fail refuse(f.name, "a vertex is a struct with `wgsl.Data`") }
+                    for l in located { if l.0 == one.name { fail refuse(f.name, "`${one.name}` is there twice: a shader needs a struct for each array of vertices") } }
+                    let first = attributes.len()
+                    let (shape, offsets, shapes) = record(s, one.name, own, mut located, true, first)?
+                    for i in 0..offsets.len() {
+                        let (kind, lanes) = lanes_of(shapes[i].name, f.name)?
+                        attributes.push((arrays.len(), kind, lanes, offsets[i], first + i))
+                    }
+                    arrays.push((shape.size, instances))
+                }
+            }
+        }
+        // A struct that is in a buffer too is declared once, with its locations.
+        let all: Vec<(str, str)> = located.clone()
+        for d in decls {
+            let there = false
+            for l in located { if l.0 == d.0 { there = true } }
+            if !there { all.push(d.clone()) }
+        }
+        let code = with_decls(code_of(s)?, all, more)
+        let (m, found) = checked(code)?
+        let stages = seen_by(m, found, names, kinds)?
+
+        let b = std.meta.builder(s)
+        let start = std.meta.declared_use(s, "wgsl.Plan.start")?
+        let binding = std.meta.declared_use(s, "wgsl.Plan.binding")?
+        let array = std.meta.declared_use(s, "wgsl.Plan.array")?
+        let attribute = std.meta.declared_use(s, "wgsl.Plan.attribute")?
+        let part = std.meta.declared_use(s, "wgsl.Part")?
+        let name = info.name.clone()
+        let plan = quote { $start($name, $code) }
+        for i in 0..kinds.len() {
+            let args: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: .Move, value: plan }, numbered(mut b, kinds[i]), numbered(mut b, stages[i])]
+            plan = std.meta.fn_call(mut b, binding, args)
+        }
+        for i in 0..arrays.len() {
+            let each = std.meta.bool_lit(mut b, arrays[i].1)
+            let args: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: .Move, value: plan }, numbered(mut b, arrays[i].0), std.meta.read_arg(each)]
+            plan = std.meta.fn_call(mut b, array, args)
+            for a in attributes {
+                if a.0 != i { continue }
+                let more_args: Vec<std.meta.CallArg> = [std.meta.CallArg { convention: .Move, value: plan }, numbered(mut b, a.1), numbered(mut b, a.2), numbered(mut b, a.3), numbered(mut b, a.4)]
+                plan = std.meta.fn_call(mut b, attribute, more_args)
+            }
+        }
+        let gives: Vec<std.meta.Expr> = []
+        for f in fields {
+            let x = std.meta.param(mut b, 0)
+            let value = std.meta.field_expr(mut b, x, f.name)
+            let out = std.meta.param(mut b, 1)
+            gives.push(std.meta.trait_call(mut b, part, "give", [std.meta.read_arg(value), std.meta.inout_arg(out)]))
+        }
+        let parts = std.meta.block_stmts(mut b, gives)
+        std.meta.emit(b, [
+            std.meta.ImplFn { name: "plan", overflow: .Default, body: plan },
+            std.meta.ImplFn { name: "parts", overflow: .Default, body: parts },
+        ])
+    } catch { std.meta.Refused { field, reason } => .Refuse { field, reason } }
+}
+
+fn numbered(mut b: std.meta.Builder, x: u64) -> std.meta.CallArg {
+    let e = std.meta.u64_lit(mut b, x)
+    std.meta.read_arg(e)
+}
+
+/// The stages that use each binding, as `webgpu.IN_VERTEX` and the others.
+fn seen_by(m: bnaga.Module, info: bnaga.ModuleInfo, names: [str], kinds: [u64]) -> Vec<u64> fails { std.meta.Refused } {
+    let out: Vec<u64> = []
+    for i in 0..names.len() {
+        let stages = 0u64
+        for g in 0..m.globals.len() {
+            if !(m.globals[g].binding is .Some(at)) || at.binding.to_u64() != i { continue }
+            for e in 0..m.entry_points.len() {
+                if info.entry_points[e].global_uses[g] == 0 { continue }
+                let one = match m.entry_points[e].stage { .Vertex => webgpu.IN_VERTEX, .Fragment => webgpu.IN_FRAGMENT, _ => webgpu.IN_COMPUTE }
+                stages = stages | one.to_u64()
+            }
+        }
+        if kinds[i] == 2 && stages & webgpu.IN_VERTEX.to_u64() != 0 { fail refuse(names[i], "a vertex function cannot write: give it `wgsl.Reads`") }
+        out.push(stages)
+    }
+    out
+}

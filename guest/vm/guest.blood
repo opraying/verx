@@ -1,0 +1,549 @@
+namespace guest_vm
+
+/// A 16-bit slot number plus what an instruction may touch above it: no such number leaves a window of this length,
+/// so the loop reads and writes slots without a check.
+pub const WINDOW: u64 = 65540
+
+@derive(Copy, Eq, Show)
+pub enum Stop { Done, BadCode, OutOfBounds, StackOverflow, BadIndirectCall, Unreachable, Trapped, Interrupted, Asks }
+
+/// Native C tail-call interpreter kernel (generated alongside run.blood by gen/guest_vm/gen.py).
+/// Allocates nothing; returns a stop/yield code so Blood handles prepare, memory.grow and cold ops.
+pub shareable extern service Kernel {
+    priv fn available() -> i32 = "guest_vm_available"
+    priv fn run(
+        code: [u64],
+        ent: [u32],
+        mut stack: [u64],
+        mut mem: [u8],
+        table: [u32],
+        kind: [u32],
+        mut state: [u64],
+    ) -> i32 = "guest_vm_run"
+}
+
+/// Whether the loop of kernel.c is in this program. A C compiler that lacks what it needs leaves it out, and then guests run on the slower one.
+pub fn is_fast() -> bool needs { Kernel } { Kernel.available() != 0 }
+
+/// One running module. After any stop but Done, Asks and Interrupted it is dead: drop it.
+pub struct Guest {
+    pub m: Module
+    pub tr: Translator
+    pub memory: Vec<u8>
+    pub use_kernel: bool
+    stack: Vec<u64>
+    state: Vec<u64>
+    global: u64
+    /// How many calls and jumps back it may still make: the one that would use up the last ends with .Interrupted, so that a guest that works for long can be
+    /// looked after. Give it more and Guest.go_on goes on as if nothing had been, or throw it away. Not set, it is as good as endless.
+    pub fuel: u64 = 0xffff_ffff_ffff_ffff
+    /// It called a function of the host and waits for Guest.answer.
+    waits: bool = false
+    /// It ran out of fuel and waits for Guest.go_on.
+    paused: bool = false
+    /// It ended badly in the loop in C, and `state` says where.
+    ended: bool = false
+}
+
+/// How to open a file.
+@derive(Copy)
+pub struct How {
+    /// With kernel.c, where there is one; otherwise with the loop in Blood.
+    pub kernel: bool = true
+    /// The file passed `validate_bytes` when it was installed or packed, and cannot have been changed since: see `Guest.open_installed`.
+    pub installed: bool = false
+    /// The most memory it may have, in pages of 64 KiB, from the beginning.
+    pub pages: u64 = MAX_PAGES
+}
+/// `kept`: what `keep` gave of the same file at an earlier start, from a place where only the app writes. If it is of another file, damaged, or of another version of the translator, the file is
+/// checked and translated as if nothing had been kept.
+pub fn Guest.open_as(move data: Vec<u8>, move kept: Option<Vec<u8>>, how: How) -> Guest needs { Kernel } fails { Unsupported } {
+    // Code that was kept came of a file that had been checked.
+    let fits = if kept is .Some(k) { is_kept_of(k.view_of(), data.view_of()) } else { false }
+    if !fits && !how.installed { validate_bytes(data.view_of())? }
+    let m = Module.read(move data)?
+    m.max_pages = std.num.min(m.max_pages, how.pages)
+    let tr = Translator.new(m.of.len())
+    let resumed = if fits && kept is .Some(k) { tr.resume(k.view_of()) } else { false }
+    if fits && !resumed && !how.installed { validate_bytes(m.data.view_of())? }
+    begin(move m, move tr, how.kernel && Kernel.available() != 0)?
+}
+
+pub fn Guest.open(move data: Vec<u8>) -> Guest needs { Kernel } fails { Unsupported } {
+    Guest.open_as(move data, .None, How {})?
+}
+
+/// Opens a guest with an explicit choice of loop: true for kernel.c (when available), false for portable run.blood.
+/// Every function is checked first, which takes about as long as the first frame: for a file that comes from elsewhere.
+pub fn Guest.open_with(move data: Vec<u8>, use_kernel: bool) -> Guest needs { Kernel } fails { Unsupported } {
+    Guest.open_as(move data, .None, How { kernel: use_kernel })?
+}
+
+/// The same for a file that passed `validate_bytes` when it was installed or packed, and cannot have been changed since. Its sections are still checked, its code is not:
+/// a damaged function can end the app.
+pub fn Guest.open_installed(move data: Vec<u8>, use_kernel: bool) -> Guest needs { Kernel } fails { Unsupported } {
+    Guest.open_as(move data, .None, How { kernel: use_kernel, installed: true })?
+}
+
+/// How much was translated so far. It never gets less.
+pub fn Guest.translated(g: Guest) -> u64 { g.tr.code.len() }
+
+/// Another one of the same file, as if just opened: with a memory of its own, and all that was translated so far.
+pub fn Guest.again(g: Guest) -> Guest needs { Kernel } fails { Unsupported } { g.again_with(MAX_PAGES)? }
+/// With no more than so many pages of memory, and no more than this one may have.
+pub fn Guest.again_with(g: Guest, pages: u64) -> Guest needs { Kernel } fails { Unsupported } {
+    let m = g.m.clone()
+    m.max_pages = std.num.min(m.max_pages, pages)
+    begin(move m, g.tr.clone(), g.use_kernel)?
+}
+
+priv fn begin(move m: Module, move tr: Translator, use_kernel: bool) -> Guest needs { Kernel } fails { Unsupported } {
+    // Before it has any, and before its start runs.
+    if m.pages > m.max_pages { fail Unsupported { what: "unsupported: initial memory exceeds limit", at: 0 } }
+    let mem_bytes = m.pages << 16
+    let memory: Vec<u8> = Vec.with_capacity_u8(if mem_bytes > (64 << 20) { mem_bytes } else { 64 << 20 })
+    memory.resize_u8(mem_bytes, 0)
+    for s in m.segments {
+        let (from, to, at) = s
+        let len = to - from
+        if len > 0 {
+            let _ = std.slice.copy_bytes(mut memory.slice_mut(at, at + len), m.data.view_range(from, to))
+        }
+    }
+    let global = m.global
+    let g = Guest {
+        m, tr, memory,
+        use_kernel,
+        stack: Vec.filled((1u64 << 20) + WINDOW + m.first.len(), 0u64),
+        state: Vec.filled(7, 0u64),
+        global,
+    }
+    for i in 0..g.m.first.len() { g.stack[i] = g.m.first[i] }
+    if g.m.start != 0 {
+        g.fuel = 1 << 28
+        let how = g.call(g.m.start - 1, [])
+        g.fuel = 0xffff_ffff_ffff_ffff
+        if how == .Asks { fail Unsupported { what: "unsupported: imports used by the start", at: 0 } }
+        if how != .Done { fail Unsupported { what: "its start ends with $how ${g.tr.problem}", at: 0 } }
+    }
+    g
+}
+
+/// Translates every function, also those that nobody calls yet: what would be refused once somebody gets there, with the reason.
+pub fn Guest.refused(mut g: Guest) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in 0..g.m.kind.len() { try { translate(mut g.tr, g.m, f)? } catch { Unsupported { what, at } => out.push("$what at $at in function $f") } }
+    out
+}
+
+/// What is in a section of the file that is not WebAssembly's own, by its name; the first one if there are more.
+pub fn Guest.section(g: Guest, name: str) -> Option<Vec<u8>> {
+    let d = g.m.data.view_of()
+    let p: u64 = 8
+    while p < d.len() {
+        let id = d[p]
+        p += 1
+        let size = leb(d, mut p)
+        let next = p + size
+        if id == 0 {
+            let n = leb(d, mut p)
+            if d[p..p + n] == std.bytes.of_str(name).view_of() { return .Some(d[p + n..next].to_vec()) }
+        }
+        p = next
+    }
+    .None
+}
+
+pub fn Guest.find(g: Guest, name: str) -> u64 fails { Unsupported } {
+    for e in g.m.exports { if e.name == name { return e.index } }
+    fail Unsupported { what: "no such export", at: 0 }
+}
+
+/// Calls function f. Its result, if any, is in result(). It may stop with Asks at any time if the guest has imports: see Guest.serve.
+pub fn Guest.call(mut g: Guest, f: u64, args: [u64]) -> Stop needs { Kernel } {
+    if g.waits || g.paused || f >= g.m.of.len() { return .BadCode }
+    g.ended = false
+    let t = g.tr.entry[f].to_u64()
+    if t == 0 { t = prepare(mut g.tr, g.m, f) }
+    if t == 0 { return .BadCode }
+    let h = g.tr.code[t]
+    let p = h & 65535
+    if p != args.len() { return .BadIndirectCall }
+    let base = g.m.first.len()
+    for i in 0..args.len() { g.stack[base + i] = args[i] }
+    // word 0 of the code is a halt
+    g.stack[base + p] = 0
+    g.stack[base + p + 1] = base
+    let z = h >> 32 & 65535
+    for i in z..z + (h >> 48) { g.stack[base + i] = 0 }
+    g.go(t + 1, base)
+}
+
+priv fn Guest.go(mut g: Guest, pc: u64, base: u64) -> Stop needs { Kernel } {
+    let how = if g.use_kernel {
+        run_kernel(pc, mut g.stack, mut g.memory, mut g.tr, g.m, mut g.global, mut g.state, base, mut g.fuel)
+    } else {
+        run(pc, mut g.stack, mut g.memory, mut g.tr, g.m, mut g.global, base, mut g.fuel)
+    }
+    g.waits = how == .Asks
+    g.paused = how == .Interrupted
+    g.ended = g.use_kernel && how != .Done && !g.waits && !g.paused
+    how
+}
+
+/// Goes on after Interrupted, with the fuel it was given since.
+pub fn Guest.go_on(mut g: Guest) -> Stop needs { Kernel } {
+    if !g.paused || g.fuel == 0 { return .BadCode }
+    let (pc, base) = (g.tr.paused_pc, g.tr.paused_base)
+    g.go(pc, base)
+}
+
+/// Which function of the host it called, a place in m.imports. Only after Asks.
+pub fn Guest.asked(g: Guest) -> u64 { g.tr.asked }
+
+/// Argument i of that call. Those of 32 bits are in the lower half, and the rest is 0.
+pub fn Guest.arg(g: Guest, i: u64) -> u64 {
+    let v = g.stack[g.tr.asked_base + i]
+    if i < 64 && g.m.imports[g.tr.asked].narrow >> i & 1 != 0 { v & 0xffff_ffff } else { v }
+}
+
+/// Goes on after Asks with what the function gives back, 0 if that is nothing. It need not be at once: the guest does not notice how long it waited.
+pub fn Guest.answer(mut g: Guest, value: u64) -> Stop needs { Kernel } {
+    if !g.waits { return .BadCode }
+    let base = g.tr.asked_base
+    let what = g.m.imports[g.tr.asked]
+    let (pc, back) = (g.stack[base + what.params], g.stack[base + what.params + 1])
+    match what.gives {
+        0 => {}
+        0x7f | 0x7d => { g.stack[base] = value & 0xffff_ffff }
+        _ => { g.stack[base] = value }
+    }
+    g.go(pc, back)
+}
+
+/// Calls function f and answers every question at once. host gets the place of the function in m.imports; the arguments are in Guest.arg.
+pub fn Guest.serve(mut g: Guest, f: u64, args: [u64], host: |mut Guest, u64| -> u64) -> Stop needs { Kernel } {
+    let how = g.call(f, args)
+    while how == .Asks {
+        let v = host(mut g, g.tr.asked)
+        how = g.answer(v)
+    }
+    how
+}
+
+/// Whether n bytes from at on are all in the guest's memory.
+pub fn Guest.has(g: Guest, at: u64, n: u64) -> bool { n <= g.memory.len() && at <= g.memory.len() - n }
+
+/// A piece of the guest's memory; none if it is not all inside.
+pub fn Guest.read(g: Guest, at: u64, n: u64) -> Option<Vec<u8>> {
+    if n > g.memory.len() || at > g.memory.len() - n { return .None }
+    .Some(g.memory.view_range(at, at + n).to_vec())
+}
+
+/// Puts bytes into the guest's memory. False if they do not fit there; then nothing was changed.
+pub fn Guest.write(mut g: Guest, at: u64, bytes: [u8]) -> bool {
+    let n = bytes.len()
+    if n > g.memory.len() || at > g.memory.len() - n { return false }
+    if n > 0 { let _ = std.slice.copy_bytes(mut g.memory.slice_mut(at, at + n), bytes) }
+    true
+}
+
+/// Runs the C tail-call kernel, handling lazy translation, memory.grow and cold instructions in Blood.
+@overflow(wrap)
+priv fn run_kernel(
+    start: u64,
+    mut stack: Vec<u64>,
+    mut memory: Vec<u8>,
+    mut tr: Translator,
+    m: Module,
+    mut global: u64,
+    mut state: Vec<u64>,
+    first: u64,
+    mut fuel: u64,
+) -> Stop needs { Kernel } {
+    state[0] = start
+    state[1] = first
+    state[2] = global
+    state[3] = 0
+    state[4] = 0
+    state[5] = m.heap
+    state[6] = fuel
+    let limit = stack.len() - WINDOW
+    loop {
+        let rc = Kernel.run(
+            tr.code.view_of(),
+            tr.entry.view_of(),
+            mut stack.slice_mut(0, stack.len()),
+            mut memory.slice_mut(0, memory.len()),
+            m.table.view_of(),
+            m.kind.view_of(),
+            mut state.slice_mut(0, 7),
+        )
+        global = state[2]
+        fuel = state[6]
+        match rc {
+            0 => return .Done
+            1 => return .BadCode
+            2 => return .OutOfBounds
+            3 => return .StackOverflow
+            4 => return .BadIndirectCall
+            5 => return .Unreachable
+            6 => return .Trapped
+            7 => return stop_interrupted(mut tr, state[0], state[1])
+            16 => {
+                // STOP_PREPARE: state[0]=ret_pc, state[1]=caller_base, state[3]=f, state[4]=slot
+                let f = state[3]
+                let t = prepare(mut tr, m, f)
+                if t == 0 { return .BadCode }
+                let h = tr.code[t]
+                let back = state[1]
+                let n = back + state[4]
+                if n + (h >> 16 & 65535) > limit { return .StackOverflow }
+                let p = h & 65535
+                stack[n + p] = state[0]
+                stack[n + p + 1] = back
+                let z = h >> 32 & 65535
+                let k = h >> 48
+                while k > 0 {
+                    stack[n + (z & 65535)] = 0
+                    z += 1
+                    k -= 1
+                }
+                state[0] = t + 1
+                state[1] = n
+            }
+            17 => {
+                // STOP_GROW: state[0]=next_pc, state[1]=base, state[3]=pages, state[4]=dst_slot
+                let old = grow(mut memory, state[3], m.max_pages)
+                if state[3] != 0 && old != 0xffff_ffff { state[6] = spent(state[6], memory.len()) }
+                stack[state[1] + state[4]] = old
+            }
+            18 => {
+                // STOP_COLD: state[0]=pc_after_word, state[1]=base, state[3]=w
+                let k = cold(state[3], tr.code.view_of(), state[0], mut stack, state[1], mut memory)
+                if k == 255 { return .Trapped }
+                if k == 254 { return .OutOfBounds }
+                if k == 253 {
+                    tr.asked = state[3] >> 32
+                    tr.asked_base = state[1]
+                    return .Asks
+                }
+                state[0] = state[0] + k.to_u64()
+            }
+            -1 => {
+                let from = state[0]
+                // That loop does not say where it ended.
+                state[0] = 0
+                return run(from, mut stack, mut memory, mut tr, m, mut global, first, mut fuel)
+            }
+            _ => return .BadCode
+        }
+    }
+}
+
+pub fn Guest.result(g: Guest) -> u64 { g.stack[g.m.first.len()] }
+/// Word i of several results; one of 128 bits is two words.
+pub fn Guest.result_at(g: Guest, i: u64) -> u64 { g.stack[g.m.first.len() + i] }
+
+/// The code of a function, translated at its first call. 0: it cannot be translated.
+@cold
+priv fn prepare(mut tr: Translator, m: Module, f: u64) -> u64 {
+    let from = std.perf.now_ns()
+    try { translate(mut tr, m, f)? } catch {
+        Unsupported { what, at } => {
+            tr.problem = "$what at $at in function $f"
+            return 0
+        }
+    }
+    tr.nanos += std.perf.now_ns() - from
+    tr.entry[f].to_u64()
+}
+
+/// What is left of `fuel` after one instruction went over so many bytes: 256 of them count as much as a call or a jump back. At least 1, for the pause comes at the next of those.
+priv fn spent(fuel: u64, bytes: u64) -> u64 { let cost = bytes >> 8; if cost < fuel { fuel - cost } else { 1 } }
+
+@cold
+priv fn grow(mut memory: Vec<u8>, pages: u64, most: u64) -> u64 {
+    let old = memory.len() >> 16
+    if old + pages > most { return 0xffff_ffff }
+    memory.resize_u8((old + pages) << 16, 0)
+    old
+}
+
+@cold
+@overflow(wrap)
+priv fn move_bytes(mut memory: Vec<u8>, to: u64, from: u64, n: u64) -> bool {
+    let mem: [u8] = memory.slice_mut(0, memory.len())
+    if to + n > mem.len() || from + n > mem.len() { return false }
+    if to - from >= n {
+        let i: u64 = 0
+        while i + 16 <= n {
+            let v = std.simd.u8x16.load(mem, from + i)
+            v.store_slice(mut mem, to + i)
+            i += 16
+        }
+        while i < n {
+            mem[to + i] = mem[from + i]
+            i += 1
+        }
+    } else {
+        let i = n
+        while i >= 16 {
+            i -= 16
+            let v = std.simd.u8x16.load(mem, from + i)
+            v.store_slice(mut mem, to + i)
+        }
+        while i > 0 {
+            i -= 1
+            mem[to + i] = mem[from + i]
+        }
+    }
+    true
+}
+
+@cold
+@overflow(wrap)
+priv fn fill_bytes(mut memory: Vec<u8>, at: u64, x: u8, n: u64) -> bool {
+    let mem: [u8] = memory.slice_mut(0, memory.len())
+    if at + n > mem.len() { return false }
+    let v = std.simd.u8x16.splat(x)
+    let i: u64 = 0
+    while i + 16 <= n {
+        v.store_slice(mut mem, at + i)
+        i += 16
+    }
+    while i < n {
+        mem[at + i] = x
+        i += 1
+    }
+    true
+}
+
+// ---- parts of the rare instructions
+
+/// 255 in each byte that is equal in both.
+@overflow(wrap)
+priv fn same8(x: u64, y: u64) -> u64 {
+    let d = x ^ y
+    let low = 0x7f7f_7f7f_7f7f_7f7fu64
+    let zero = ~((d & low) + low | d | low)
+    (zero >> 7) * 255
+}
+
+@overflow(wrap)
+priv fn bits8(x: u64) -> u64 { (x >> 7 & 0x0101_0101_0101_0101) * 0x0102_0408_1020_4080 >> 56 }
+
+/// 128 in each byte that is 16 or more, so that pick() gives 0 for it.
+priv fn over16(x: u64) -> u64 { ~same8(x & 0xf0f0_f0f0_f0f0_f0f0, 0) & 0x8080_8080_8080_8080 }
+
+@overflow(wrap)
+priv fn pick(x0: u64, x1: u64, y0: u64, y1: u64, how: u64) -> u64 {
+    let z: u64 = 0
+    let i: u64 = 0
+    while i < 64 {
+        let k = how >> i & 255
+        let w = if k & 16 == 0 { if k & 8 == 0 { x0 } else { x1 } } else { if k & 8 == 0 { y0 } else { y1 } }
+        if k < 32 { z |= (w >> ((k & 7) * 8) & 255) << i }
+        i += 8
+    }
+    z
+}
+
+@overflow(wrap)
+priv fn narrow(x: u64) -> u64 {
+    let z: u64 = 0
+    let i: u64 = 0
+    while i < 4 {
+        let v = (x >> (i * 16)).to_i16()
+        let n: u64 = if v < 0 { 0 } else { if v > 255 { 255 } else { v.to_u64() } }
+        z |= n << (i * 8)
+        i += 1
+    }
+    z
+}
+
+@overflow(wrap)
+priv fn dot(x: u64, y: u64) -> u64 {
+    let lo = x.to_i16().to_i32() * y.to_i16().to_i32() + (x >> 16).to_i16().to_i32() * (y >> 16).to_i16().to_i32()
+    let hi = (x >> 32).to_i16().to_i32() * (y >> 32).to_i16().to_i32() + (x >> 48).to_i16().to_i32() * (y >> 48).to_i16().to_i32()
+    lo.to_u32().to_u64() | hi.to_u32().to_u64() << 32
+}
+
+priv fn sat_i32(x: f64) -> u64 {
+    if x != x { return 0 }
+    if x <= -2147483648.0 { return 0x8000_0000 }
+    if x >= 2147483647.0 { return 0x7fff_ffff }
+    x.to_i32().to_u32().to_u64()
+}
+priv fn sat_u32(x: f64) -> u64 { if !(x > 0.0) { 0 } else { if x >= 4294967295.0 { 0xffff_ffff } else { x.to_u32().to_u64() } } }
+priv fn sat_i64(x: f64) -> u64 {
+    if x != x { return 0 }
+    if x <= -9223372036854775808.0 { return 0x8000_0000_0000_0000 }
+    if x >= 9223372036854775808.0 { return 0x7fff_ffff_ffff_ffff }
+    x.to_i64().to_u64()
+}
+priv fn sat_u64(x: f64) -> u64 { if !(x > 0.0) { 0 } else { if x >= 18446744073709551616.0 { 0xffff_ffff_ffff_ffff } else { x.to_u64() } } }
+
+priv fn between(x: i32, low: i32, high: i32) -> i32 { if x < low { low } else { if x > high { high } else { x } } }
+
+/// The highest bit of each lane of w bits.
+@overflow(wrap)
+priv fn signs(x: u64, w: u64) -> u64 {
+    let z: u64 = 0
+    let i: u64 = 0
+    while i * w < 64 {
+        z |= (x >> (i * w + w - 1) & 1) << i
+        i += 1
+    }
+    z
+}
+
+/// The nearest whole number, the even one of two. Beyond 2^52 there are no others.
+priv fn nearest(x: f64) -> f64 {
+    let big = 4503599627370496.0
+    if x != x { return std.f64.from_bits(x.to_bits() | 0x8_0000_0000_0000) }
+    if !(std.f64.abs(x) < big) { return x }
+    let n = if x.to_bits() >> 63 == 0 { x + big - big } else { x - big + big }
+    std.f64.from_bits(n.to_bits() & 0x7fff_ffff_ffff_ffff | x.to_bits() & 0x8000_0000_0000_0000)
+}
+
+// Not a number if one of the two is not; -0 is less than 0.
+priv fn least(x: f64, y: f64) -> f64 { if x != x || y != y { x + y } else { if x == y { std.f64.from_bits(x.to_bits() | y.to_bits()) } else { if x < y { x } else { y } } } }
+priv fn most(x: f64, y: f64) -> f64 { if x != x || y != y { x + y } else { if x == y { std.f64.from_bits(x.to_bits() & y.to_bits()) } else { if x > y { x } else { y } } } }
+priv fn least32(x: f32, y: f32) -> f32 { if x != x || y != y { x + y } else { if x == y { std.f32.from_bits(x.to_bits() | y.to_bits()) } else { if x < y { x } else { y } } } }
+priv fn most32(x: f32, y: f32) -> f32 { if x != x || y != y { x + y } else { if x == y { std.f32.from_bits(x.to_bits() & y.to_bits()) } else { if x > y { x } else { y } } } }
+
+priv const APART: u64 = 0xffff_ffff_ffff_ffff
+
+/// memcmp as the guest has it: the difference of the first two bytes that differ, as an i32. APART: it would have read outside the memory.
+@inline(never)
+@overflow(wrap)
+priv fn compare(mem: [u8], a: u64, b: u64, n: u64) -> u64 {
+    let far = if a > b { a } else { b }
+    let i: u64 = 0
+    while i + 8 <= n && far + i + 8 <= mem.len() {
+        let x = std.bytes.load_u64_le(mem, a + i) ^ std.bytes.load_u64_le(mem, b + i)
+        if x != 0 {
+            i += x.trailing_zeros() >> 3
+            return (mem[a + i].to_u32() - mem[b + i].to_u32()).to_u64()
+        }
+        i += 8
+    }
+    while i < n {
+        if far + i >= mem.len() { return APART }
+        if mem[a + i] != mem[b + i] { return (mem[a + i].to_u32() - mem[b + i].to_u32()).to_u64() }
+        i += 1
+    }
+    0
+}
+
+// The ends of the loop. Written there as values, LLVM puts them in registers at every instruction.
+@cold priv fn stop_done() -> Stop { .Done }
+@cold priv fn stop_bad_code() -> Stop { .BadCode }
+@cold priv fn stop_oob() -> Stop { .OutOfBounds }
+@cold priv fn stop_overflow() -> Stop { .StackOverflow }
+@cold priv fn stop_indirect() -> Stop { .BadIndirectCall }
+@cold priv fn stop_unreachable() -> Stop { .Unreachable }
+@cold priv fn stop_interrupted(mut tr: Translator, pc: u64, base: u64) -> Stop { tr.paused_pc = pc; tr.paused_base = base; .Interrupted }
+@cold priv fn stop_trapped() -> Stop { .Trapped }
+@cold priv fn stop_asks() -> Stop { .Asks }

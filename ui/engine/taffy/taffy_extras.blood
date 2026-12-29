@@ -1,0 +1,468 @@
+/// Caret location & page-walk measurement, scoped layout-animation bookkeeping,
+/// debug `print_tree`, CSS 2.1 `table-layout: fixed` column hints, `border-collapse`
+/// conflict resolution, and `visibility: collapse` track helpers.
+/// Ported from `opraying/taffy/Taffy/{measure_caret,layout_scope,print_tree,table_compute_fixed,table_compute_paint,table_compute_visibility}.mbt`.
+namespace taffy
+
+// ── Caret location & page-position walk ──────────────────────────────────────
+
+pub fn measurement_valid(frame: Rect) -> bool {
+    !(std.f64.is_nan(frame.x) || std.f64.is_nan(frame.y) ||
+      std.f64.is_nan(frame.w) || std.f64.is_nan(frame.h))
+}
+
+@derive(Eq, Copy)
+pub struct MeasurementReport {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub width: f64,
+    pub height: f64,
+    pub page_x: f64,
+    pub page_y: f64,
+}
+
+@derive(Eq, Copy)
+pub struct CaretLocated {
+    pub bounds_x: f64,
+    pub bounds_y: f64,
+    pub bounds_w: f64,
+    pub bounds_h: f64,
+    pub page_x: f64,
+    pub page_y: f64,
+    pub page_w: f64,
+    pub page_h: f64,
+}
+
+pub fn locate_caret(page: Point, caret: Option<Rect>) -> CaretLocated {
+    let c = match caret {
+        .Some(b) => b,
+        .None => Rect.zero(),
+    }
+    CaretLocated {
+        bounds_x: c.x, bounds_y: c.y, bounds_w: c.w, bounds_h: c.h,
+        page_x: page.x + c.x, page_y: page.y + c.y, page_w: c.w, page_h: c.h,
+    }
+}
+
+@derive(Eq, Copy)
+pub struct MeasureWalkStep {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub valid: bool,
+    pub breaks_page: bool,
+    pub scroll_zoom: Option<f64>,
+    pub scroll_ox: f64,
+    pub scroll_oy: f64,
+}
+
+pub fn measure_page_walk(steps: [MeasureWalkStep]) -> Point {
+    let x = 0.0
+    let y = 0.0
+    for s in steps {
+        if (s.valid) {
+            x = x + s.origin_x
+            y = y + s.origin_y
+        }
+        if (s.breaks_page) { break }
+        match s.scroll_zoom {
+            .Some(z) => {
+                x = x * z - s.scroll_ox
+                y = y * z - s.scroll_oy
+            },
+            .None => (),
+        }
+    }
+    Point.new(x, y)
+}
+
+// ── Scoped layout-animation transition bookkeeping ───────────────────────────
+
+pub struct LayoutScope {
+    pub key: i32,
+    pub ancestors: Vec<i32>,
+    pub transition: i32,
+    pub own_only: bool,
+}
+
+priv fn parent_lookup(parents: [i32], key: i32) -> i32 {
+    if (key < 0) { return -1 }
+    let idx = key.to_u64()
+    if (idx < parents.len()) { parents[idx] } else { -1 }
+}
+
+pub fn layout_scope_ancestors(key: i32, parents: [i32], own_only: bool) -> Vec<i32> {
+    let out: Vec<i32> = Vec.new()
+    if (own_only) { return out }
+    let k = parent_lookup(parents, key)
+    while (k >= 0) {
+        out.push(k)
+        k = parent_lookup(parents, k)
+    }
+    out
+}
+
+priv fn sorted_has_i32(vals: [i32], target: i32) -> bool {
+    let lo: u64 = 0
+    let hi = vals.len()
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2
+        let x = vals[mid]
+        if (x == target) { return true }
+        if (x < target) { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+pub fn layout_scope_moves(scope: LayoutScope, key: i32, parents: [i32], resized: [i32]) -> bool {
+    let k = key
+    let carried = true
+    while (k >= 0) {
+        if (k == scope.key) { return true }
+        let p = parent_lookup(parents, k)
+        if (p < 0) { return false }
+        if (carried) {
+            for a in scope.ancestors {
+                if (a == p) { return true }
+            }
+        }
+        carried = carried && sorted_has_i32(resized, p)
+        k = p
+    }
+    false
+}
+
+pub fn layout_scope_wanted(scopes: [LayoutScope], key: i32, parents: [i32], resized: [i32]) -> Option<i32> {
+    for s in scopes {
+        if (layout_scope_moves(s, key, parents, resized)) {
+            return .Some(s.transition)
+        }
+    }
+    .None
+}
+
+@derive(Eq, Copy)
+pub struct PendingScope {
+    pub key: i32,
+    pub transition: i32,
+    pub own_only: bool,
+}
+
+pub struct LayoutScopeBook {
+    pending: Vec<PendingScope>,
+    resized: Vec<i32>,
+}
+
+pub fn LayoutScopeBook.new() -> LayoutScopeBook {
+    LayoutScopeBook { pending: Vec.new(), resized: Vec.new() }
+}
+
+pub fn LayoutScopeBook.scope_layout(mut b: LayoutScopeBook, key: i32, transition: i32) {
+    b.pending.push(PendingScope { key, transition, own_only: false })
+}
+
+pub fn LayoutScopeBook.scope_frame(mut b: LayoutScopeBook, key: i32, transition: i32) {
+    b.pending.push(PendingScope { key, transition, own_only: true })
+}
+
+pub fn LayoutScopeBook.note_resized(mut b: LayoutScopeBook, key: i32, resized: bool) {
+    if (resized && !b.pending.is_empty()) {
+        b.resized.push(key)
+    }
+}
+
+pub fn LayoutScopeBook.take_scopes(mut b: LayoutScopeBook, parents: [i32]) -> (Vec<LayoutScope>, Vec<i32>) {
+    let req = std.mem.replace(mut b.pending, Vec.new())
+    let rz = std.mem.replace(mut b.resized, Vec.new())
+    rz.sort()
+    let deduped: Vec<i32> = Vec.with_capacity(rz.len())
+    for v in rz {
+        if (deduped.is_empty() || deduped[deduped.len() - 1] != v) {
+            deduped.push(v)
+        }
+    }
+    let scopes: Vec<LayoutScope> = Vec.with_capacity(req.len())
+    for item in req {
+        let ancestors = layout_scope_ancestors(item.key, parents, item.own_only)
+        scopes.push(LayoutScope { key: item.key, ancestors, transition: item.transition, own_only: item.own_only })
+    }
+    (scopes, deduped)
+}
+
+@derive(Eq, Copy)
+pub enum ScopedItem {
+    ScopedFrame(i32),
+    ScopedOther,
+}
+
+@derive(Eq, Copy)
+pub enum ScopedOut {
+    ScopedLead(Option<i32>),
+    ScopedKeep(ScopedItem),
+}
+
+pub fn layout_scope_split_frames(
+    items: [ScopedItem],
+    scopes: [LayoutScope],
+    parents: [i32],
+    resized: [i32],
+    already_has_root_anim: bool,
+) -> Vec<ScopedOut> {
+    let out: Vec<ScopedOut> = Vec.with_capacity(items.len() + 2)
+    if (scopes.is_empty() || already_has_root_anim) {
+        for it in items { out.push(.ScopedKeep(it)) }
+        return out
+    }
+    let current: Option<i32> = .None
+    let started = false
+    for it in items {
+        match it {
+            .ScopedFrame(key) => {
+                let wanted = layout_scope_wanted(scopes, key, parents, resized)
+                if (!started || wanted != current) {
+                    out.push(.ScopedLead(wanted))
+                    current = wanted
+                    started = true
+                }
+                out.push(.ScopedKeep(it))
+            },
+            .ScopedOther => out.push(.ScopedKeep(it)),
+        }
+    }
+    out
+}
+
+// ── Debug print_tree formatter ───────────────────────────────────────────────
+
+priv fn display_label(t: LayoutTree, nid: NodeId) -> str {
+    let idx = nid.index.to_u64()
+    if (idx >= t.nodes.len()) { return "NONE" }
+    let d = t.nodes[idx].style.display
+    if (d == .DisplayNone) { return "NONE" }
+    if (t.nodes[idx].children.is_empty()) { return "LEAF" }
+    match d {
+        .Flex => "FLEX",
+        .Grid => "GRID",
+        .Block => "BLOCK",
+        .FlowRoot => "FLOW_ROOT",
+        .Table => "TABLE",
+        .TableRow => "TABLE_ROW",
+        .TableCell => "TABLE_CELL",
+        .TableCaption => "TABLE_CAPTION",
+        .TableHeaderGroup => "TABLE_HEADER_GROUP",
+        .TableRowGroup => "TABLE_ROW_GROUP",
+        .TableFooterGroup => "TABLE_FOOTER_GROUP",
+        .TableColumn => "TABLE_COLUMN",
+        .TableColumnGroup => "TABLE_COLUMN_GROUP",
+        .Contents => "CONTENTS",
+        .DisplayNone => "NONE",
+    }
+}
+
+priv fn write_tree_node(t: LayoutTree, nid: NodeId, has_sibling: bool, prefix: str, mut buf: std.bytes.Bytes) {
+    let l = t.unrounded_layout(nid)
+    let label = display_label(t, nid)
+    buf.push_str(prefix)
+    buf.push_str(if (has_sibling) { "|-- " } else { "`-- " })
+    buf.push_str(label)
+    buf.push_str(" [x: ")
+    buf.push_str(std.text.show(l.x))
+    buf.push_str(" y: ")
+    buf.push_str(std.text.show(l.y))
+    buf.push_str(" w: ")
+    buf.push_str(std.text.show(l.width))
+    buf.push_str(" h: ")
+    buf.push_str(std.text.show(l.height))
+    buf.push_str("] (NodeId(")
+    buf.push_str(std.text.show(nid.index))
+    buf.push_str("))\n")
+    let next_prefix = std.text.concat(prefix, if (has_sibling) { "|   " } else { "    " })
+    let idx = nid.index.to_u64()
+    if (idx < t.nodes.len()) {
+        let kids = t.nodes[idx].children
+        let n = kids.len()
+        for i in 0..n {
+            write_tree_node(t, kids[i], i + 1 < n, next_prefix, mut buf)
+        }
+    }
+}
+
+pub fn LayoutTree.print_tree(t: LayoutTree, root: NodeId) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_str("TREE\n")
+    write_tree_node(t, root, false, "", mut buf)
+    buf.to_str() ?? ""
+}
+
+// ── CSS 2.1 table-layout: fixed, border-collapse & visibility: collapse ──────
+
+@derive(Eq, Copy)
+pub enum TableColHintKind { ColAuto, ColLength, ColPercent }
+
+pub fn table_fixed_assign_columns(
+    col_dims: [Dimension],
+    min_widths: [f64],
+    assignable: Option<f64>,
+) -> Vec<f64> {
+    let n = col_dims.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    if (n == 0) { return out }
+    let kinds: Vec<TableColHintKind> = Vec.with_capacity(n)
+    let hints: Vec<f64> = Vec.with_capacity(n)
+    let basis = assignable ?? 0.0
+    for i in 0..n {
+        let dim = col_dims[i]
+        let mw = if (i < min_widths.len()) { min_widths[i] } else { 0.0 }
+        let kind = match dim {
+            .Length(_) => TableColHintKind.ColLength,
+            .Percent(_) => TableColHintKind.ColPercent,
+            _ => TableColHintKind.ColAuto,
+        }
+        let h = match dim {
+            .Length(v) => if (v < 0.0) { 0.0 } else { v },
+            .Percent(p) => match assignable {
+                .Some(_) => {
+                    let v = p * basis
+                    if (v < 0.0) { 0.0 } else { v }
+                },
+                .None => 0.0,
+            },
+            _ => 0.0,
+        }
+        if (h < mw && kind == .ColLength) {
+            h = mw
+        } else if (kind == .ColAuto && mw > 0.0 && assignable is .None) {
+            h = mw
+        }
+        kinds.push(kind)
+        hints.push(h)
+    }
+    match assignable {
+        .None => return hints,
+        .Some(target) => {
+            let sum_len = 0.0
+            let sum_pct = 0.0
+            let n_auto: u64 = 0
+            for i in 0..n {
+                match kinds[i] {
+                    .ColLength => { sum_len = sum_len + hints[i] },
+                    .ColPercent => { sum_pct = sum_pct + hints[i] },
+                    .ColAuto => { n_auto = n_auto + 1 },
+                }
+            }
+            let rem = std.f64.max(target - sum_len, 0.0)
+            if (sum_pct > rem && sum_pct > 0.0) {
+                let scale = rem / sum_pct
+                for i in 0..n {
+                    if (kinds[i] == .ColPercent) { hints[i] = hints[i] * scale }
+                }
+                rem = 0.0
+            } else {
+                rem = std.f64.max(rem - sum_pct, 0.0)
+            }
+            if (n_auto > 0) {
+                let each = rem / n_auto.to_f64()
+                for i in 0..n {
+                    if (kinds[i] == .ColAuto) { hints[i] = each }
+                }
+            } else if (rem > 0.0) {
+                if (sum_len > 0.0) {
+                    for i in 0..n {
+                        if (kinds[i] == .ColLength) { hints[i] = hints[i] + rem * (hints[i] / sum_len) }
+                    }
+                } else if (sum_pct > 0.0) {
+                    let pct_now = 0.0
+                    for i in 0..n {
+                        if (kinds[i] == .ColPercent) { pct_now = pct_now + hints[i] }
+                    }
+                    if (pct_now > 0.0) {
+                        for i in 0..n {
+                            if (kinds[i] == .ColPercent) { hints[i] = hints[i] + rem * (hints[i] / pct_now) }
+                        }
+                    }
+                } else {
+                    let each = rem / n.to_f64()
+                    for i in 0..n { hints[i] = hints[i] + each }
+                }
+            }
+            hints
+        },
+    }
+}
+
+@derive(Eq, Copy)
+pub enum TableBorderStyle {
+    BorderNone,
+    BorderHidden,
+    Double,
+    Solid,
+    Dashed,
+    Dotted,
+    Ridge,
+    Outset,
+    Groove,
+    Inset,
+}
+
+@derive(Eq, Copy)
+pub struct TableBorderPaint {
+    pub width: f64,
+    pub style: TableBorderStyle,
+    pub color: u32,
+}
+
+priv fn table_border_style_rank(s: TableBorderStyle) -> i32 {
+    match s {
+        .BorderHidden => 100,
+        .Double => 80,
+        .Solid => 70,
+        .Dashed => 60,
+        .Dotted => 50,
+        .Ridge => 40,
+        .Outset => 30,
+        .Groove => 20,
+        .Inset => 10,
+        .BorderNone => 0,
+    }
+}
+
+priv fn rgba_luminance(rgba: u32) -> f64 {
+    let r = ((rgba >> 24) & 0xFFu32).to_i32().to_f64() / 255.0
+    let g = ((rgba >> 16) & 0xFFu32).to_i32().to_f64() / 255.0
+    let b = ((rgba >> 8) & 0xFFu32).to_i32().to_f64() / 255.0
+    let hi = std.f64.max(std.f64.max(r, g), b)
+    let lo = std.f64.min(std.f64.min(r, g), b)
+    (hi + lo) * 0.5
+}
+
+pub fn table_border_conflict(a: TableBorderPaint, b: TableBorderPaint) -> TableBorderPaint {
+    if (a.style == .BorderHidden) { return a }
+    if (b.style == .BorderHidden) { return b }
+    if (a.style == .BorderNone && b.style == .BorderNone) { return a }
+    if (a.style == .BorderNone) { return b }
+    if (b.style == .BorderNone) { return a }
+    if (a.width > b.width) { return a }
+    if (b.width > a.width) { return b }
+    let ra = table_border_style_rank(a.style)
+    let rb = table_border_style_rank(b.style)
+    if (ra > rb) { return a }
+    if (rb > ra) { return b }
+    if (rgba_luminance(a.color) < rgba_luminance(b.color)) { a }
+    else if (rgba_luminance(b.color) < rgba_luminance(a.color)) { b }
+    else { a }
+}
+
+pub fn table_used_tracks(ghost: [f64], collapsed: [bool]) -> Vec<f64> {
+    let n = ghost.len()
+    let out: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        let col = if (i < collapsed.len()) { collapsed[i] } else { false }
+        out.push(if (col) { 0.0 } else { ghost[i] })
+    }
+    out
+}
+
+pub fn table_sum_used(vals: [f64]) -> f64 {
+    let s = 0.0
+    for v in vals { s = s + v }
+    s
+}

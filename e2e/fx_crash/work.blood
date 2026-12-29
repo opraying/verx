@@ -1,0 +1,115 @@
+/// The program that gets killed, and what must be true of it afterwards.
+namespace fx_crash
+
+@derive(fx.schema.Schema)
+struct Item { n: i64 }
+
+/// `Fresh` puts all jobs in and does them. `Again` puts in those with a name once more, as a client would that got no answer. `Rest` only does what is there.
+@derive(Eq, Show, Copy)
+pub enum Mode { Fresh, Again, Rest }
+
+/// The jobs with a name of their own, and their numbers. The result of a job is the square of its number.
+/// `c` fails the first time, `bad` until somebody allows it, and `later` is prepared before it is started.
+pub const NAMED: [(str, i64); 5] = [("a", 1), ("b", 2), ("c", 3), ("bad", 4), ("later", 6)]
+priv const AUTO: i64 = 5
+/// In a queue of its own, which is tidied.
+priv const OLD: i64 = 7
+fn number_of(id: str) -> i64 { for (name, n) in NAMED { if name == id { return n } }; if id == "old" { OLD } else if id_of(id) == "auto" { AUTO } else { 0 } }
+
+fn short(tries: u64) -> fx.jobs.Config { fx.jobs.Config { most_tries: tries, wait: std.time.millis(1), longest_wait: std.time.millis(1) } }
+
+/// Says `added ID` once `add` has answered, `ran ID` when the work begins, `did ID` once the queue has answered that it is done.
+pub fn work(mode: Mode, tries: u64) needs { fx.store.Store, Told, std.sys.Clock, std.tasks.Tasks } fails { fx.store.StoreError, fx.schema.SchemaError, std.tasks.Cancelled } {
+    let jobs = fx.jobs.open<Item>("crash", short(tries))?
+    defer (move jobs).release()
+    if mode != .Rest {
+        for (id, n) in NAMED {
+            if id == "later" { continue }
+            let _ = jobs.add(Item { n }, fx.jobs.New { id: id.clone() })?
+            Told.say("added ${id}")
+        }
+        let later = jobs.prepare(Item { n: number_of("later") }, fx.jobs.New { id: "later" })?
+        Told.say("added ${jobs.start(later)}")
+    }
+    if mode == .Fresh { let id = jobs.add(Item { n: AUTO })?; Told.say("added ${id}") }
+    do_all(jobs)?
+    for g in jobs.failed() {
+        // None of the others fails so often.
+        if g.id != "bad" { Told.say("lost ${g.id}: ${g.why}") }
+        fx.store.Store.set("allowed", "yes")?
+        let _ = jobs.retry(g.id)?
+    }
+    do_all(jobs)?
+    let c = jobs.counts()
+    Told.say("left ${c.waiting + c.running + c.failed}")
+
+    let old = fx.jobs.open<Item>("old", short(tries))?
+    defer (move old).release()
+    if mode == .Fresh { let _ = old.add(Item { n: OLD }, fx.jobs.New { id: "old" })?; Told.say("added old") }
+    do_all(old)?
+    let _ = old.tidy(std.time.Duration { ns: 0 })?
+}
+priv fn do_all(jobs: fx.jobs.Jobs<Item>) needs { fx.store.Store, Told, std.sys.Clock, std.tasks.Tasks } fails { fx.store.StoreError, std.tasks.Cancelled } {
+    while jobs.counts().waiting > 0 {
+        match jobs.try_take_now(|x: Item, job: fx.jobs.Job| -> Result<str, str> { done(x.n, job) })? {
+            .Some(.Ok(id)) => Told.say("did ${id}")
+            .Some(.Err(_)) => ()
+            .None => std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+}
+priv fn done(n: i64, job: fx.jobs.Job) -> Result<str, str> needs { fx.store.Store, Told } {
+    Told.say("ran ${job.id}")
+    if job.id == "c" && job.tries == 1 { return .Err("the first time") }
+    try {
+        if job.id == "bad" && !fx.store.Store.has("allowed")? { return .Err("not allowed") }
+        fx.store.Store.set("result/${job.id}", "${n * n}")?
+        .Ok(job.id.clone())
+    } catch { e => .Err("$e") }
+}
+
+/// The results that are there, with the ids of their jobs.
+pub fn results() -> Vec<(str, str)> needs { fx.store.Store } fails { fx.store.StoreError } {
+    let out: Vec<(str, str)> = []
+    for key in fx.store.Store.keys("result/")? { out.push((key[7..].clone(), fx.store.Store.get(key)? ?? "")) }
+    out
+}
+priv fn named(found: Vec<(str, str)>, id: str) -> bool { for f in found { if f.0 == id { return true } }; false }
+priv fn has(lines: Vec<str>, line: str) -> bool { for l in lines { if l == line { return true } }; false }
+priv fn times(lines: Vec<str>, line: str) -> u64 { let n: u64 = 0; for l in lines { if l == line { n += 1 } }; n }
+
+/// What is wrong once a run has come to its end, in words. `lines` are those of all runs on these files, in their order.
+/// `cut` is the job whose write was cut off: it may be there though nobody was told, and may have run once more than it had to. None if several were.
+pub fn wrongs(lines: Vec<str>, found: Vec<(str, str)>, cut: Option<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    // Nothing lost.
+    for l in lines {
+        if l.starts_with("added ") {
+            let id = l[6..].clone()
+            if !named(found, id) { out.push("${id} was taken in and has no result") }
+        }
+        if l.starts_with("left ") && l != "left 0" { out.push("the queue still has jobs: ${l}") }
+        if l.starts_with("lost ") { out.push(l.clone()) }
+    }
+    // Nothing made up.
+    for (id, text) in found {
+        let n = number_of(id)
+        if n == 0 || text != "${n * n}" { out.push("${id} has the result ${text}") }
+        if !has(lines, "ran ${id}") { out.push("${id} has a result but never ran") }
+        if cut is .Some(c) && id_of(id) != c && !has(lines, "added ${id}") { out.push("${id} has a result but was never taken in") }
+    }
+    // Nothing twice.
+    let finished: Vec<str> = []
+    for l in lines {
+        if l.starts_with("did ") { finished.push(l[4..].clone()) }
+        if l.starts_with("ran ") && has(finished, l[4..].clone()) { out.push("${l[4..]} ran again after it was done") }
+    }
+    if cut is .Some(c) {
+        for (id, _) in found {
+            let most: u64 = if id == "c" { 2 } else { 1 }
+            // How often `bad` fails before it is allowed is not what this is about.
+            if id != "bad" && times(lines, "ran ${id}") > most + (if id_of(id) == c { 1 } else { 0 }) { out.push("${id} ran ${times(lines, "ran ${id}")} times") }
+        }
+    }
+    out
+}

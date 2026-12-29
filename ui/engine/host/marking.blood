@@ -1,0 +1,279 @@
+/// What goes to the place of something else: a mark that glides to what was chosen, and one thing that is shown in two places in turn.
+namespace ui_host
+
+// -- Marks -----------------------------------------------------------------------
+
+/// The first one in `node` that is chosen. One in a part with a mark of its own is for that.
+fn Scene.chosen_in(s: Scene, node: u32) -> Option<u32> {
+    for i in 0..s.layout.child_count(nid(node)) {
+        let kid = s.layout.child_at(nid(node), i).index
+        if s.is_surface(kid) || s.nodes[kid.to_u64()].visuals.hidden { continue }
+        if s.nodes[kid.to_u64()].chosen { return .Some(kid) }
+        if s.has_mark(kid) { continue }
+        if s.chosen_in(kid) is .Some(found) { return .Some(found) }
+    }
+    .None
+}
+
+fn Scene.has_mark(s: Scene, node: u32) -> bool {
+    for i in 0..s.layout.child_count(nid(node)) { if s.nodes[s.layout.child_at(nid(node), i).index.to_u64()].marks is .Some(_) { return true } }
+    false
+}
+
+fn Scene.set_chosen(mut s: Scene, node: u32, on: bool) {
+    if s.nodes[node.to_u64()].chosen == on { return }
+    s.nodes[node.to_u64()].chosen = on
+    // No box is another one, and still the marks have to go.
+    for m in s.marking { if s.contains(m) { s.layout.mark_dirty(nid(m)) } }
+}
+
+fn Scene.set_marking(mut s: Scene, node: u32, name: reconciler.Prop, value: str) {
+    let at = node.to_u64()
+    if name == SHARED {
+        s.nodes[at].shared = value.clone()
+        if !value.is_empty() && !s.sharing.contains(node) { s.sharing.push(node) }
+        return
+    }
+    s.nodes[at].marks = if value.is_empty() { .None } else { .Some(value.clone()) }
+    if !s.marking.contains(node) { s.marking.push(node) }
+    s.invalidate(node, ALL_DEPS)
+    s.layout.mark_dirty(nid(node))
+}
+
+/// What `mark` goes to now. A design may hide it.
+fn Scene.marked_by(s: Scene, mark: u32) -> Option<u32> { if s.nodes[mark.to_u64()].visuals.hidden { .None } else { s.chosen_in(s.parent_of(mark)?) } }
+
+/// The frame of `mark` in `boxes`: that of what is chosen, as far as it is to follow that. `own` is what its class says.
+fn Scene.mark_frame(s: Scene, mark: u32, chosen: u32, own: Frame, boxes: [taffy.LayoutBox]) -> Frame {
+    let b = boxes[chosen.to_u64()]
+    let (x, y) = (b.x, b.y)
+    let (up, stop) = (s.parent_of(chosen), s.parent_of(mark))
+    while up is .Some(n) && up != stop { x += boxes[n.to_u64()].x; y += boxes[n.to_u64()].y; up = s.parent_of(n) }
+    match s.nodes[mark.to_u64()].marks ?? "" {
+        "x" => Frame { x, y: own.y, width: b.width, height: own.height }
+        "y" => Frame { x: own.x, y, width: own.width, height: b.height }
+        _ => Frame { x, y, width: b.width, height: b.height }
+    }
+}
+
+/// Give the marks with something in them the size of what they go to, so that it is laid out for that. Whether one had another.
+fn Scene.size_marks(mut s: Scene) -> bool {
+    let changed = false
+    let marks = [n for n in s.marking if s.contains(n) && s.nodes[n.to_u64()].marks is .Some(_)]
+    s.marking = marks.clone()
+    for mark in marks {
+        if s.layout.child_count(nid(mark)) == 0 || !s.is_shown(mark) { continue }
+        let .Some(chosen) = s.marked_by(mark) else { continue }
+        let (is, was) = (s.layout.unrounded_layout(nid(chosen)), s.layout.unrounded_layout(nid(mark)))
+        let axis = s.nodes[mark.to_u64()].marks.clone() ?? ""
+        let (wide, high) = (axis != "y" && (is.width - was.width).abs() > 0.01, axis != "x" && (is.height - was.height).abs() > 0.01)
+        if !wide && !high { continue }
+        let .Some(style) = s.fitting(mark) else { continue }
+        if axis != "y" { style.width = .Length(is.width) }
+        if axis != "x" { style.height = .Length(is.height) }
+        s.layout.set_style(nid(mark), move style)
+        changed = true
+    }
+    changed
+}
+
+/// How `node`, a mark that goes to `chosen`, gets there: as its class says when that is another one than before, and otherwise along
+/// with it, for then only what is around has changed. It is not seen coming from where it had nothing to mark, and does not
+/// make one wait who goes on key by key.
+fn Scene.mark_moves(mut s: Scene, node: u32, chosen: Option<u32>) -> Option<tailwind.TransitionSpec> {
+    let at = node.to_u64()
+    let before = std.mem.replace(mut s.nodes[at].led_to, chosen)
+    let .Some(to) = chosen else { return .None }
+    if before is .None { s.nodes[at].placed = false; return .None }
+    if before == chosen { s.nodes[to.to_u64()].transition.clone() } else if s.keyed { .None } else { s.nodes[at].transition.clone() }
+}
+
+// -- One thing in two places --------------------------------------------------------
+
+/// Something that is shown under a name: where in its window it was and how it looked when everything was last in its place.
+/// The number of a node that is gone goes to another one, so `uid` says which it was.
+struct Share { name: str, node: u32, uid: u64, surface: u32, around: Vec<(u32, u64)> = [], box: Frame, visuals: fabric.NodeVisuals, flights: Vec<(ui_motion.Change, u64)> = [], pace: Option<(u64, ui_motion.Curve)> = .None, hold: Option<Hold> = .None }
+
+/// Where `node` is in the window or the popover it is in, scrolled as it is now, and which one that is.
+fn Scene.box_in_window(s: Scene, node: u32, unled: bool = false) -> (Frame, u32) {
+    let box = s.nodes[node.to_u64()].frame
+    let at = node
+    while !s.is_surface(at) && s.parent_of(at) is .Some(p) {
+        let n = p.to_u64()
+        if s.nodes[n].kind is .Scroll { box.x -= s.nodes[n].offset_x; box.y -= s.nodes[n].offset_y }
+        if !(unled && s.leds.contains(p)) { box = s.turned_by(p, box) }
+        if p != ROOT && !s.is_surface(p) { box.x += s.nodes[n].frame.x; box.y += s.nodes[n].frame.y }
+        at = p
+    }
+    (box, at)
+}
+
+fn Scene.still_has(s: Scene, share: Share) -> bool { s.is_shown(share.node) && s.nodes[share.node.to_u64()].uid == share.uid }
+
+/// `share` as it is now, if it is still there.
+fn Scene.look_again(s: Scene, mut share: Share) {
+    if !s.still_has(share) { return }
+    let (box, surface) = s.box_in_window(share.node, share.hold is .Some(_))
+    share.pace = s.pace_of(share.node)
+    share.box = box
+    share.surface = surface
+    share.around = s.boxes_around(share.node)
+    share.visuals = s.nodes[share.node.to_u64()].visuals.clone()
+}
+
+/// Before `node` goes: where what is shared in it is, for what takes its place.
+fn Scene.remember_shares(mut s: Scene, node: u32) {
+    let all = std.mem.take(mut s.shares)
+    for one in mut all { if s.still_has(one) && s.path(one.node).contains(node) { s.look_again(mut one) } }
+    s.shares = all
+}
+
+/// The seconds between two times in milliseconds.
+fn past(began: u64, now: u64) -> f64 { ((now.to_f64() - began.to_f64()) / 1000.0).max(0.0) }
+
+/// Where it is seen now, with what still plays, and how fast that moves.
+fn Share.seen(share: Share, now: u64) -> (Frame, ui_motion.Sample, ui_motion.Sample) {
+    let out = share.box
+    let still: ui_motion.Sample = .Pair { x: 0.0, y: 0.0 }
+    let speeds = (still, still)
+    for (change, began) in share.flights {
+        let t = past(began, now)
+        let .Pair { x, y } = change.at(t).less(change.to) else { continue }
+        if change.channel == .Position {
+            out.x += x; out.y += y
+            speeds.0 = speeds.0.add(change.speed_at(t), 1.0)
+        } else {
+            out.width += x; out.height += y
+            speeds.1 = speeds.1.add(change.speed_at(t), 1.0)
+        }
+    }
+    (out, speeds.0, speeds.1)
+}
+
+/// What has the name of something that was elsewhere comes from there, with the look that had.
+fn Scene.hand_over(mut s: Scene) {
+    let left = [n for n in s.sharing if s.contains(n) && !s.nodes[n.to_u64()].shared.is_empty()]
+    s.sharing = left
+    if s.sharing.is_empty() { s.shares = []; return }
+    let before = std.mem.take(mut s.shares)
+    let after: Vec<Share> = []
+    let come: Vec<u32> = []
+    let begun: Vec<HostOp> = []
+    let stopped: Vec<HostOp> = []
+    // Who was there before stays before those who came later.
+    let who = [b.node for b in before if s.still_has(b) && s.sharing.contains(b.node)]
+    for n in s.sharing { if !who.contains(n) { who.push(n) } }
+    for node in who {
+        if !s.is_shown(node) { continue }
+        let at = node.to_u64()
+        let name = s.nodes[at].shared.clone()
+        let now = Share { name: name.clone(), node, uid: s.nodes[at].uid, surface: ROOT, box: Frame {}, visuals: fabric.NodeVisuals.default() }
+        for b in before { if b.uid == now.uid && b.name == name { now.hold = b.hold.clone() } }
+        s.look_again(mut now)
+        let last: Option<u64> = .None
+        let own: Option<u64> = .None
+        for i in 0..before.len() {
+            if before[i].name != name { continue }
+            last = .Some(i)
+            if before[i].uid == now.uid { own = .Some(i) }
+        }
+        if own is .Some(i) { now.flights = before[i].flights.clone() }
+        now.flights.retain({ f => past(f.1, s.now) < f.0.lasts() })
+        // It was there already: then only the one that went from above it is of interest, and only if nobody else came for that.
+        let from: Option<u64> = if last == own { .None } else if own is .None { last } else {
+            let i = last ?? 0
+            let comes = who.any({ n => s.nodes[n.to_u64()].shared == name && !before.any({ b => b.uid == s.nodes[n.to_u64()].uid && b.name == name }) })
+            if s.still_has(before[i]) || comes { .None } else { last }
+        }
+        // The box it was in is something else now, and does not fly on by itself.
+        if from is .Some(i) && s.still_has(before[i]) && !before[i].flights.is_empty() && s.nodes[before[i].node.to_u64()].shared != name {
+            stopped.push(.Animate { node: before[i].node, changes: stands_at(s.nodes[before[i].node.to_u64()].frame) })
+        }
+        if from is .Some(i) && before[i].surface == now.surface && !s.resized && !s.env.reduce_motion {
+            let (seen, going, growing) = before[i].seen(s.now)
+            let changes = s.flight(node, now, before[i], seen, s.as_told(going), s.as_told(growing))
+            for c in changes { if c.channel is .Position | .Size { now.flights.push((s.kept(c), s.now)) } }
+            come.push(node)
+            if !changes.is_empty() {
+                let goes = changes.any({ c => c.channel is .Position | .Size })
+                begun.push(.Animate { node, changes })
+                let left = before[i].node
+                // Without the name it is something else now, maybe the very box this one is in.
+                let from: Option<u32> = if left != node && left.to_u64() < s.nodes.len() && s.nodes[left.to_u64()].live && s.nodes[left.to_u64()].uid == before[i].uid && s.nodes[left.to_u64()].shared == name { .Some(left) } else { .None }
+                if goes { begun.push(.Lift { node, over: s.meets_in(node, before[i].around), from, held: false }) }
+            }
+        }
+        after.push(now)
+    }
+    s.go_only_there(come)
+    // Before what it may do by itself in this round.
+    if !stopped.is_empty() {
+        let own = std.mem.take(mut s.ops)
+        for op in move own { stopped.push(op) }
+        s.ops = stopped
+    }
+    for op in move begun { s.ops.push(op) }
+    s.shares = after
+}
+
+/// Ends what plays on the place and the size of a box.
+fn stands_at(f: Frame) -> Vec<ui_motion.Change> {
+    let (at, size): (ui_motion.Sample, ui_motion.Sample) = (.Pair { x: f.x, y: f.y }, .Pair { x: f.width, y: f.height })
+    [ui_motion.Change { channel: .Position, from: at, to: at, curve: .Instant, mode: .Replace }, ui_motion.Change { channel: .Size, from: size, to: size, curve: .Instant, mode: .Replace }]
+}
+
+/// The way of `node` from where `old` was `seen`. What its class does not say goes as the design lets things settle.
+fn Scene.flight(s: Scene, node: u32, now: Share, old: Share, seen: Frame, going: ui_motion.Sample, growing: ui_motion.Sample) -> Vec<ui_motion.Change> {
+    let at = node.to_u64()
+    let usual = if old.hold is .Some(_) { GOES_ON } else { s.pace_between(now, old) ?? s.motion_at(node, "settle") }
+    let own = s.nodes[at].transition.clone()
+    let out: Vec<ui_motion.Change> = []
+    let frame = s.nodes[at].frame
+    let start = Frame { x: frame.x + seen.x - now.box.x, y: frame.y + seen.y - now.box.y, width: seen.width, height: seen.height }
+    for change in frame_changes(own, .Some(usual), start, frame) {
+        let speed = if change.channel == .Position { going } else { growing }
+        out.push(change.taking_over(change.from, speed))
+    }
+    for (channel, was, to) in differences(old.visuals, now.visuals, frame) {
+        let from = old.held_at(channel) ?? was
+        // How it comes into sight and how it is turned is its own matter.
+        if channel == .Opacity || channel == .Transform || from == to { continue }
+        let curve: ui_motion.Curve = match own { .Some(t) => t.on(channel), .None => .Instant }
+        out.push(ui_motion.Change { channel, from, to, curve: if curve is .Instant { usual } else { curve } })
+    }
+    out
+}
+
+// -- Motions ----------------------------------------------------------------------
+
+/// How `name` moves in the design that what was declared with `uid` is in.
+pub fn Scene.motion(s: Scene, uid: u64, name: str) -> ui_motion.Curve { s.motion_at(s.find(uid) ?? ROOT, name) }
+
+/// How `name` moves in the design `node` is in.
+fn Scene.motion_at(s: Scene, node: u32, name: str) -> ui_motion.Curve {
+    let own = match s.theme_around(node) { .Some(i) => s.themes.parts[i].compiler.design.motion(name), .None => s.styles.compiler.design.motion(name) }
+    own ?? .Timing { duration: 0.2, ease: .Out, delay: 0.0 }
+}
+
+fn number_in(text: str) -> Option<f64> { try { .Some(std.num.parse_f64(text)?) } catch { std.Malformed { .. } => .None } }
+
+/// `changes` as they are to be seen. Who wants less motion has things fade and change color, but not go anywhere, whatever the class says.
+fn Scene.calmly(s: Scene, move changes: Vec<ui_motion.Change>) -> Vec<ui_motion.Change> {
+    if s.env.reduce_motion { changes.retain({ c => !(c.channel is .Position | .Size | .Transform) }) }
+    changes
+}
+
+/// How long something fades that would slide, in seconds.
+const CALM_FADE: f64 = 0.2
+
+/// `calmly` for what comes or goes: where only a move would have shown that, it fades from the opacity `from` to `to` instead of being there
+/// or gone all at once.
+fn Scene.calmly_passing(s: Scene, move changes: Vec<ui_motion.Change>, from: f64, to: f64) -> Vec<ui_motion.Change> {
+    if !s.env.reduce_motion { return changes }
+    let moves = changes.any({ c => c.channel is .Position | .Size | .Transform })
+    let out = s.calmly(move changes)
+    if moves && from != to && !out.any({ c => c.channel == .Opacity }) {
+        out.push(ui_motion.Change { channel: .Opacity, from: .Number(from), to: .Number(to), curve: .Timing { duration: CALM_FADE, ease: .Out, delay: 0.0 } })
+    }
+    out
+}

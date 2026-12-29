@@ -1,0 +1,117 @@
+namespace av1enc
+
+// The symbol coder: writes what `av1dec.Symbols` reads, with the same probabilities.
+
+struct Coder {
+    /// The bytes so far, each with what is still to be carried into the one before.
+    out: Vec<u16> = []
+    low: u64 = 0
+    range: u64 = 0x8000
+    /// Bits in `low` past the next byte.
+    count: i64 = -9
+}
+
+/// Keeps the part of the range that lies from `u` down to `v`.
+@inline(always)
+@overflow(wrap)
+fn Coder.narrow(mut c: Coder, u: u64, v: u64) {
+    let low = c.low + (c.range - u)
+    let range = u - v
+    let d = range.leading_zeros() - 48
+    let count = c.count + d.to_i64()
+    if count >= 0 {
+        let k = (c.count + 16).to_u64()
+        if count >= 8 {
+            c.out.push((low >> k).to_u16())
+            low &= (1u64 << k) - 1
+            k -= 8
+        }
+        c.out.push((low >> k).to_u16())
+        low &= (1u64 << k) - 1
+        count = k.to_i64() + d.to_i64() - 24
+    }
+    c.low = low << d
+    c.range = range << d
+    c.count = count
+}
+
+/// Writes the value `v` of a symbol of `n` values, whose probabilities start at `at`, and adapts them.
+@inline
+@overflow(wrap)
+fn Coder.symbol(mut c: Coder, mut probs: Vec<u16>, at: u64, n: u64, v: u64) {
+    let r = c.range >> 8
+    let last = n - 1
+    let p = probs.slice_mut(at, at + n)
+    let high = if v == 0 { c.range } else { ((r * (p[v - 1].to_u64() >> 6)) >> 1) + 4 * (n - v) }
+    let low = if v == last { 0 } else { ((r * (p[v].to_u64() >> 6)) >> 1) + 4 * (last - v) }
+    c.narrow(high, low)
+    av1dec.adapt(mut p, v, last)
+}
+
+@inline
+fn Coder.flag(mut c: Coder, mut probs: Vec<u16>, at: u64, one: bool) { c.symbol(mut probs, at, 2, if one { 1 } else { 0 }) }
+
+/// Writes a flag that is set with the odds `p`, which do not adapt.
+@inline(always)
+@overflow(wrap)
+fn Coder.odds(mut c: Coder, p: u64, one: bool) {
+    let v = (((c.range >> 8) * (p >> 6)) >> 1) + 4
+    if one { c.narrow(v, 0) } else { c.narrow(c.range, v) }
+}
+
+/// Writes the lowest `n` bits of `v`, the highest of them first.
+fn Coder.bits(mut c: Coder, v: u64, n: u64) {
+    for i in 0..n { c.odds(16384, (v >> (n - 1 - i)) & 1 == 1) }
+}
+
+/// Writes a number from 0 with its length in front, as many zeros as it has bits less one.
+fn Coder.golomb(mut c: Coder, v: u64) {
+    let n = 63 - (v + 1).leading_zeros()
+    c.bits(0, n)
+    c.bits(v + 1, n + 1)
+}
+
+/// The bytes of the tile.
+@overflow(wrap)
+fn Coder.finish(mut c: Coder) -> Vec<u8> {
+    let k = c.count
+    let e = ((c.low + 0x3fff) & ~0x3fffu64) | 0x4000
+    let s = k + 10
+    let mask = (1u64 << (k + 16).to_u64()) - 1
+    while s > 0 {
+        c.out.push((e >> (k + 16).to_u64()).to_u16())
+        e &= mask
+        s -= 8
+        k -= 8
+        mask = mask >> 8
+    }
+    let out = Vec.filled<u8>(c.out.len(), 0)
+    let carry: u64 = 0
+    let i = c.out.len()
+    while i > 0 {
+        i -= 1
+        carry += c.out[i].to_u64()
+        out[i] = (carry & 255).to_u8()
+        carry = carry >> 8
+    }
+    out
+}
+
+/// Plain bits, for the headers.
+struct Plain {
+    out: Vec<u8> = []
+    used: u64 = 0
+}
+
+fn Plain.put(mut b: Plain, v: u64, n: u64) {
+    for i in 0..n {
+        if b.used & 7 == 0 { b.out.push(0) }
+        if (v >> (n - 1 - i)) & 1 == 1 { b.out[b.used >> 3] |= 128u8 >> (b.used & 7).to_u8() }
+        b.used += 1
+    }
+}
+
+fn Plain.flag(mut b: Plain, one: bool) { b.put(if one { 1 } else { 0 }, 1) }
+
+/// Fills the last byte up with zeros.
+fn Plain.align(mut b: Plain) { b.used = b.out.len() * 8 }

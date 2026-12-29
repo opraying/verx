@@ -1,0 +1,177 @@
+/// Forms and query strings: entries whose keys are paths, as in user[name] or tags[], and the object
+/// they stand for. All leaves are text.
+namespace fx.schema
+
+priv enum Branch {
+    Leaf { value: std.json.Value },
+    Object,
+    /// Made from numbered or empty segments; next is the place of the next one. It becomes an array
+    /// at the end, if not too many places are empty.
+    Numbered { next: u64 },
+    /// The same path more than once.
+    Several,
+}
+priv struct Twig { kind: Branch, keys: Vec<str> = [], kids: Vec<u64> = [] }
+priv struct Tree { all: Vec<Twig> }
+
+priv fn Tree.add(mut t: Tree, move kind: Branch) -> u64 { t.all.push(Twig { kind }); t.all.len() - 1 }
+priv fn Tree.find(t: Tree, at: u64, key: str) -> Option<u64> { for i in 0..t.all[at].keys.len() { if t.all[at].keys[i] == key { return .Some(i) } }; .None }
+priv fn Tree.set(mut t: Tree, at: u64, key: str, kid: u64) {
+    if t.find(at, key) is .Some(i) { t.all[at].kids[i] = kid } else { t.all[at].keys.push(key.clone()); t.all[at].kids.push(kid) }
+}
+priv fn Tree.next(t: Tree, at: u64) -> Option<u64> { match t.all[at].kind { .Numbered { next } => .Some(next), _ => .None } }
+
+/// An array index written the one usual way.
+priv fn index_in(s: str) -> Option<u64> {
+    if s == "" || s.len() > 10 || (s.len() > 1 && s.starts_with("0")) { return .None }
+    for i in 0..s.len() { if !std.text.is_ascii_digit(std.text.byte(s, i)) { return .None } }
+    let n = std.text.parse_u64(s) catch { std.Malformed { .. } => return .None, std.Overflow {} => return .None }
+    if n < 4294967295 { .Some(n) } else { .None }
+}
+/// a[b].c to a, b, c. A bracket that isn't closed is part of a name.
+priv fn segments(path: str) -> Vec<str> {
+    if path == "" { return [""] }
+    let out: Vec<str> = []
+    let name = ""
+    let inside: Option<str> = .None
+    let start = true
+    for c in path.chars() {
+        let mark = std.text.from_scalar(c)
+        if inside is .Some(s) {
+            if c == ']' {
+                // A path that starts with a bracket has nothing before it.
+                if !(out.len() == 0 && name == "" && start) { out.push(name) }
+                start = false
+                let parts = s.split(".")
+                for i in 0..parts.len() - 1 { out.push(parts[i].clone()) }
+                name = parts[parts.len() - 1].clone()
+                inside = .None
+            } else if c == '\n' || c == '\r' || c == 0x2028 || c == 0x2029 { name = "${name}[${s}${mark}"; inside = .None; start = false }
+            else { inside = .Some("${s}${mark}") }
+        } else if c == '[' { inside = .Some("") }
+        else if c == '.' { if !(out.len() == 0 && name == "" && start) { out.push(name) }; start = false; name = "" }
+        else { name.push(mark); start = false }
+    }
+    if inside is .Some(s) { name = "${name}[${s}" }
+    out.push(name)
+    out
+}
+
+priv fn Tree.enter(mut t: Tree, path: str, move leaf: std.json.Value) {
+    let names = segments(path)
+    let value = t.add(.Leaf { value: leaf })
+    let at: u64 = 0
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        if t.next(at) is .Some(next) {
+            if name == "" { name = "${next}" }
+            if index_in(name) is .Some(n) { if n + 1 > next { t.all[at].kind = .Numbered { next: n + 1 } } }
+            else if names[i] == "" { t.all[at].kind = .Numbered { next: next + 1 } }
+        }
+        let there: Option<u64> = match t.find(at, name) { .Some(k) => .Some(t.all[at].kids[k]), .None => .None }
+        if i + 1 == names.len() {
+            let .Some(old) = there else { t.set(at, name, value); return }
+            if t.next(old) is .Some(next) { t.set(old, "${next}", value); t.all[old].kind = .Numbered { next: next + 1 } }
+            else if t.all[old].kind is .Several { t.all[old].kids.push(value) }
+            else { let both = t.add(.Several); t.all[both].kids = [old, value]; t.set(at, name, both) }
+            return
+        }
+        let numbered = names[i + 1] == "" || index_in(names[i + 1]) is .Some(_)
+        let same_kind = if there is .Some(old) { match t.all[old].kind { .Object => !numbered, .Numbered { .. } => numbered, _ => false } } else { false }
+        if same_kind { at = there ?? 0; continue }
+        let made = t.add(if numbered { .Numbered { next: 0 } } else { .Object })
+        t.set(at, name, made)
+        at = made
+    }
+}
+priv const MAX_HOLES: u64 = 20
+priv fn Tree.value(t: Tree, at: u64) -> std.json.Value {
+    let twig = t.all[at]
+    match twig.kind {
+        .Leaf { value } => value.clone()
+        .Several => { let items = std.buf.new<std.json.Value>(); for k in twig.kids { items.push(t.value(k)) }; .List { items } }
+        .Numbered { next } if next <= twig.keys.len() + MAX_HOLES => {
+            let items = std.buf.new<std.json.Value>()
+            for i in 0..next { items.push(match t.find(at, "${i}") { .Some(k) => t.value(twig.kids[k]), .None => .Null }) }
+            .List { items }
+        }
+        _ => { let o = Obj.new(); for i in 0..twig.keys.len() { o.put(twig.keys[i], t.value(twig.kids[i])) }; o.finish() }
+    }
+}
+/// Entries [path, value] as one object. Places of an array that were skipped are null.
+priv fn tree_from(entries: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let t = Tree { all: [Twig { kind: .Object }] }
+    for (path, value) in entries { t.enter(path, value.clone()) }
+    t.value(0)
+}
+
+priv fn append(path: str, v: std.json.Value, mut out: Vec<(str, str)>) {
+    match v {
+        .Str { value } => out.push((path.clone(), value.clone()))
+        .Null => ()
+        .List { items } => {
+            let flat = true
+            for i in 0..items.len() { if items[i].is_array() || items[i].is_object() || items[i].is_null() { flat = false } }
+            for i in 0..items.len() { append(if flat { path } else { "${path}[${i}]" }, items[i], mut out) }
+        }
+        .Object { keys, values } => for i in 0..keys.len() { append(if path == "" { keys[i] } else { "${path}[${keys[i]}]" }, values[i], mut out) }
+        _ => out.push((path.clone(), v.encode()))
+    }
+}
+/// The entries of an object. Numbers and booleans are written as text; null is left out.
+priv fn entries_of(v: std.json.Value) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if v is .Object { keys, values } { for i in 0..keys.len() { append(keys[i], values[i], mut out) } }
+    if v is .List { items } { for i in 0..items.len() { append("${i}", items[i], mut out) } }
+    out
+}
+
+priv fn s_form(v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> {
+    let .List { items } = v else { return .Err("an array of entries") }
+    let all: Vec<(str, std.json.Value)> = []
+    for i in 0..items.len() {
+        let .Some(k) = items[i].at_view(0) else { return .Err("an array of entries") }
+        let .Some(x) = items[i].at_view(1) else { return .Err("an array of entries") }
+        let .Str { value: path } = k else { return .Err("an array of entries") }
+        all.push((path.clone(), x.to_owned()))
+    }
+    .Ok(tree_from(all))
+}
+priv fn s_to_form(v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> {
+    let items = std.buf.new<std.json.Value>()
+    for (path, value) in entries_of(v) {
+        let pair = std.buf.new<std.json.Value>()
+        pair.push(string(path))
+        pair.push(string(value))
+        items.push(.List { items: pair })
+    }
+    .Ok(.List { items })
+}
+priv fn s_query(v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> {
+    let .Str { value } = v else { return .Err("string") }
+    let all: Vec<(str, std.json.Value)> = []
+    for part in (if value.starts_with("?") { value[1..value.len()].clone() } else { value.clone() }).split("&") {
+        if part == "" { continue }
+        let at = std.text.find(part, "=") catch { std.NotFound {} => part.len() }
+        let k = ""
+        let x = ""
+        std.enc.push_percent_decode_form_lossy(mut k, part[0..at])
+        if at < part.len() { std.enc.push_percent_decode_form_lossy(mut x, part[at + 1..part.len()]) }
+        all.push((k, .Str { value: x }))
+    }
+    .Ok(tree_from(all))
+}
+priv fn s_to_query(v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> {
+    let out = ""
+    for (path, value) in entries_of(v) {
+        if out != "" { out.push("&") }
+        std.enc.push_percent(mut out, path, .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, value, .Form)
+    }
+    .Ok(.Str { value: out })
+}
+/// Between the entries of a form, [["user[name]","Ada"],["tags","a"],["tags","b"]], and an object.
+pub fn Step.from_form_data() -> Step { step("fromFormData", .Null, s_form, s_to_form) }
+/// Between a query string and an object.
+pub fn Step.from_url_search_params() -> Step { step("fromURLSearchParams", .Null, s_query, s_to_query) }

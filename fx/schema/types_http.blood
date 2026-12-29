@@ -1,0 +1,381 @@
+/// What stands in the headers and the address of an HTTP request: cookies, headers, `Retry-After`, `Link`
+/// and the parameters of a URL. HTTP dates are in `types_zones.blood`.
+namespace fx.schema
+
+// cookies
+
+pub enum CookiePriority { Low, Medium, High }
+pub enum SameSite { Lax, Strict, None }
+
+/// A cookie as a server sets it. `value` is the text itself; in the header it stands percent-encoded.
+pub struct Cookie {
+    pub name: str,
+    pub value: str,
+    /// As it stood in the header, if it came from one; otherwise it is made from `value`.
+    pub value_encoded: Option<str> = .None,
+    /// In seconds. Zero or less deletes the cookie.
+    pub max_age: Option<i64> = .None,
+    pub expires: Option<std.time.Timestamp> = .None,
+    pub domain: str = "",
+    pub path: str = "",
+    pub priority: Option<CookiePriority> = .None,
+    pub same_site: Option<SameSite> = .None,
+    pub http_only: bool = false,
+    pub secure: bool = false,
+    pub partitioned: bool = false,
+}
+/// From a `Set-Cookie` header. Attributes that aren't known or make no sense are left out, as browsers do.
+pub fn Cookie.parse(header: str) -> Option<Cookie> {
+    let parts = [p.trim().clone() for p in header.split(";") if p.trim() != ""]
+    if parts.len() == 0 { return .None }
+    let at = std.text.find(parts[0], "=") catch { std.NotFound {} => return .None }
+    let head = parts[0][0..at].clone()
+    let name = blanks_off(head)
+    if !is_token(name) { return .None }
+    let tail = parts[0][at + 1..].clone()
+    let encoded = blanks_off(tail)
+    let value = percent_off(encoded) ?? encoded.clone()
+    let c = Cookie { name, value, value_encoded: .Some(encoded) }
+    for i in 1..parts.len() {
+        let p = parts[i]
+        let eq = std.text.find(p, "=") catch { std.NotFound {} => p.len() }
+        let key = std.text.lower(p[0..eq].trim())
+        match key { "httponly" => c.http_only = true, "secure" => c.secure = true, "partitioned" => c.partitioned = true, _ => () }
+        if eq == p.len() { continue }
+        let x = p[eq + 1..].trim().clone()
+        let low = std.text.lower(x)
+        match key {
+            "domain" => { let d = if x.starts_with(".") { x[1..].clone() } else { x.clone() }; if d != "" { c.domain = d } }
+            // some servers still write 21-Oct-2015
+            "expires" => if http_date_in(if x.contains("day,") { x.clone() } else { x.replace("-", " ") }) is .Some(t) { c.expires = .Some(t) }
+            "max-age" => if whole_seconds(x) is .Some(n) { c.max_age = .Some(n) }
+            "path" => if x.starts_with("/") { c.path = x }
+            "priority" => match low { "low" => c.priority = .Some(.Low), "medium" => c.priority = .Some(.Medium), "high" => c.priority = .Some(.High), _ => () }
+            "samesite" => match low { "lax" => c.same_site = .Some(.Lax), "strict" => c.same_site = .Some(.Strict), "none" => c.same_site = .Some(.None), _ => () }
+            _ => ()
+        }
+    }
+    .Some(c)
+}
+/// The value of a `Set-Cookie` header. `.None` if a name, domain or path would not hold in one.
+pub fn Cookie.text(c: Cookie) -> Option<str> {
+    let encoded = c.value_encoded ?? to_component(c.value)
+    if !is_token(c.name) || !header_text(encoded, true) || !header_text(c.domain, false) || !header_text(c.path, false) || !all_ascii(c.path) { return .None }
+    let s = "${c.name}=${encoded}"
+    if c.max_age is .Some(n) { s.push("; Max-Age=${n}") }
+    if c.domain != "" { s.push("; Domain=${c.domain}") }
+    if c.path != "" { s.push("; Path=${c.path}") }
+    if c.priority is .Some(p) { s.push(match p { .Low => "; Priority=Low", .Medium => "; Priority=Medium", .High => "; Priority=High" }) }
+    if c.expires is .Some(t) { s.push("; Expires=${http_date_text(t)}") }
+    if c.http_only { s.push("; HttpOnly") }
+    if c.secure { s.push("; Secure") }
+    if c.partitioned { s.push("; Partitioned") }
+    if c.same_site is .Some(x) { s.push(match x { .Lax => "; SameSite=Lax", .Strict => "; SameSite=Strict", .None => "; SameSite=None" }) }
+    .Some(s)
+}
+priv fn http_date_in(s: str) -> Option<std.time.Timestamp> { .Some(parse_http_date(s) catch { std.Malformed { .. } => return .None }) }
+priv fn blanks_off(s: str) -> str from {} { std.text.trim_matches(s, " \t").clone() }
+priv fn percent_off(s: str) -> Option<str> { let out = ""; std.enc.push_percent_decode(mut out, s) catch { std.Malformed { .. } => return .None }; .Some(out) }
+priv fn to_component(s: str) -> str { if s_to_uri(string(s), .Null) is .Ok(v) { v.as_str() ?? "" } else { "" } }
+priv fn is_token(s: str) -> bool { let b: [u8] = s; for c in b { if !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 94 && c <= 122) || c == 124 || c == 126 || c == 33 || (c >= 35 && c <= 39) || c == 42 || c == 43 || c == 45 || c == 46) { return false } }; b.len > 0 }
+/// No control characters but the tab, and none above U+00FF; a `;` only where asked for.
+priv fn header_text(s: str, semicolon: bool) -> bool { for c: u32 in s.chars() { if (c < 32 && c != 9) || c == 127 || c > 255 || (c == ';' && !semicolon) { return false } }; true }
+/// Too many seconds are as many as fit.
+priv fn whole_seconds(s: str) -> Option<i64> {
+    let minus = s.starts_with("-")
+    if !digits(if minus { s[1..] } else { s[0..] }) { return .None }
+    .Some(std.text.parse_i64(s) catch { std.Malformed { .. } => return .None, std.Overflow {} => if minus { std.i64.MIN } else { std.i64.MAX } })
+}
+
+/// The cookies of a response. In JSON a list of `Set-Cookie` values; those that can't be read are left out.
+pub struct Cookies { priv all: Vec<Cookie> }
+pub fn Cookies.of(headers: Vec<str>) -> Cookies { let out = Cookies { all: [] }; for h in headers { if Cookie.parse(h) is .Some(c) { out.set(c) } }; out }
+priv fn bare_domain(s: str) -> str { let d = std.text.lower(s); if d.starts_with(".") { d[1..].clone() } else { d } }
+/// Takes the place of the one with the same name, domain and path.
+pub fn Cookies.set(mut x: Cookies, move c: Cookie) {
+    for i in 0..x.all.len() {
+        let same = x.all[i].name == c.name && x.all[i].path == c.path && bare_domain(x.all[i].domain) == bare_domain(c.domain)
+        if same { let _ = x.all.try_remove(i); break }
+    }
+    x.all.push(move c)
+}
+pub fn Cookies.all(x: Cookies) -> view Vec<Cookie> from { x } { x.all }
+/// The value of the last one of that name.
+pub fn Cookies.get(x: Cookies, name: str) -> Option<str> { let out: Option<str> = .None; for c in x.all { if c.name == name { out = .Some(c.value.clone()) } }; out }
+impl Schema for Cookies {
+    fn describe(mut d: Doc, at: u64) { let text = d.add(.Text); d.nodes[at].kind = .Array { items: [], optional: 0, rest: .Some(text) } }
+    fn decode(v: std.json.Value, mut cx: Cx) -> Cookies fails { Stop } { Cookies.of(take<Vec<str>>(v, mut cx)?) }
+    fn encode(x: Cookies, mut cx: Cx) -> std.json.Value fails { Stop } {
+        let out = std.buf.new<std.json.Value>()
+        let start = cx.mark()
+        for i in 0..x.all.len() {
+            let mark = cx.mark()
+            // never with its value, which may let someone in
+            if x.all[i].text() is .Some(s) { out.push(string(s)) } else { cx.add(Issue { problem: .InvalidValue { expected: "a valid cookie" } }) }
+            cx.under_index(mark, i)
+            if cx.over() { fail Stop {} }
+        }
+        if cx.clean(start) { .List { items: out } } else { fail Stop {} }
+    }
+}
+
+priv fn cookies_in(v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> {
+    let headers = [t.as_str() ?? "" for t in Sheet.with("all", v.clone()).list("all")]
+    let out = Sheet.new()
+    for c in Cookies.of(headers).all { out.put(c.name, string(c.value)) }
+    .Ok(out.value())
+}
+priv fn cookies_out(v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> {
+    let items = std.buf.new<std.json.Value>()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            let .Some(s) = Cookie { name: keys[i].clone(), value: values[i].as_str() ?? "" }.text() else { return .Err("names that hold in a cookie") }
+            items.push(string(s))
+        }
+    }
+    .Ok(.List { items })
+}
+priv fn list_of(move item: Doc) -> Link { Link.of(Doc.array(item)) }
+/// Effect's `RecordFromCookies`: names and values out of a list of `Set-Cookie` headers.
+pub fn record_from_cookies() -> Link from {} { list_of(Doc.string()).then(Step { id: "recordFromCookies", decode: cookies_in, encode: cookies_out }) }
+
+// headers
+
+/// Headers by name, in lower case.
+@derive(Eq)
+pub struct Headers { priv names: Vec<str>, priv values: Vec<str> }
+pub fn Headers.new() -> Headers { Headers { names: [], values: [] } }
+pub fn Headers.get(h: Headers, name: str) -> Option<str> { let n = std.text.lower(name); for i in 0..h.names.len() { if h.names[i] == n { return .Some(h.values[i].clone()) } }; .None }
+pub fn Headers.set(mut h: Headers, name: str, value: str) {
+    let n = std.text.lower(name)
+    for i in 0..h.names.len() { if h.names[i] == n { h.values[i] = value.clone(); return } }
+    h.names.push(n)
+    h.values.push(value.clone())
+}
+/// Another value for the same header, after a comma.
+pub fn Headers.append(mut h: Headers, name: str, value: str) { if h.get(name) is .Some(old) { h.set(name, "${old}, ${value}") } else { h.set(name, value) } }
+pub fn Headers.len(h: Headers) -> u64 { h.names.len() }
+impl Schema for Headers {
+    fn describe(mut d: Doc, at: u64) { let text = d.add(.Text); d.nodes[at].kind = .Object { fields: [], rest: .Some(text) } }
+    fn decode(v: std.json.Value, mut cx: Cx) -> Headers fails { Stop } {
+        let all = take<Map<str, str>>(v, mut cx)?
+        let out = Headers.new()
+        let values = all.values_view()
+        let names = all.keys_view()
+        for i in 0..names.len { out.set(names[i], values[i]) }
+        out
+    }
+    fn encode(x: Headers, mut _cx: Cx) -> std.json.Value fails { Stop } { let o = Obj.new(); for i in 0..x.names.len() { o.put(x.names[i], string(x.values[i])) }; o.finish() }
+}
+
+// Retry-After
+
+/// When to try again: after a while, or at a time. In JSON `{"_tag":"Duration","duration":..}` or
+/// `{"_tag":"DateTime","dateTime":..}`; `wire: retry_after_from_string` reads the header.
+@derive(Eq, Schema)
+@fx.schema.Schema(tag: "_tag")
+pub enum RetryAfter {
+    Duration { @fx.schema.Schema(rules: not_negative) duration: std.time.Duration },
+    DateTime { @fx.schema.Schema(rename: "dateTime") date_time: std.time.Timestamp },
+}
+priv const FORWARD: str = "a finite, non-negative duration"
+priv fn is_forward(v: std.json.Value, _a: std.json.Value) -> bool { (length_in(v) ?? 0) >= 0 }
+priv fn not_negative_check() -> Check { Check { id: "nonNegativeDuration", expected: FORWARD, run: is_forward } }
+priv fn not_negative(mut r: Rules) { r.test({ v => is_forward(v, .Null) }, { => not_negative_check() }) }
+
+priv const SECOND: i64 = 1000000000
+/// `120` or an HTTP date.
+pub fn RetryAfter.parse(s: str) -> RetryAfter fails { std.Malformed } {
+    let t = trim_space(s)
+    if !digits(t) { return .DateTime { date_time: parse_http_date(t)? } }
+    let n = std.text.parse_i64(t) catch { _ => fail std.Malformed { at: 0 } }
+    .Duration { duration: std.time.Duration { ns: std.i64.checked_mul(n, SECOND) catch { std.Overflow => fail std.Malformed { at: 0 } } } }
+}
+/// Parts of a second are rounded up.
+pub fn RetryAfter.text(x: RetryAfter) -> str {
+    match x { .Duration { duration } => if duration.ns <= 0 { "0" } else { "${(duration.ns - 1) / SECOND + 1}" }, .DateTime { date_time } => http_date_text(date_time) }
+}
+/// How long it still is, never less than nothing.
+pub fn RetryAfter.delay(x: RetryAfter, now: std.time.Timestamp) -> std.time.Duration {
+    let ns = match x { .Duration { duration } => duration.ns, .DateTime { date_time } => std.i64.saturating_sub(date_time.ns, now.ns) }
+    std.time.Duration { ns: if ns < 0 { 0 } else { ns } }
+}
+priv fn retry_in(v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> {
+    let x = RetryAfter.parse(v.as_str() ?? "") catch { std.Malformed { .. } => return .Err("whole non-negative seconds or an HTTP date (RFC 9110 §10.2.3)") }
+    .Ok(encode<RetryAfter>(x) catch { SchemaError { .. } => return .Err(FORWARD.clone()) })
+}
+priv fn retry_out(v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> { let x = decode<RetryAfter>(v) catch { SchemaError { .. } => return .Err(FORWARD.clone()) }; .Ok(string(x.text())) }
+pub fn retry_after_from_string() -> Link from {} { text_from("a Retry-After header value").then(Step { id: "retryAfterFromString", decode: retry_in, encode: retry_out }) }
+
+// Link
+
+/// One link of a `Link` header: `</items?page=2>; rel="next"`.
+@derive(Schema)
+pub struct HttpLink { pub target: str, pub rel: Vec<str> = [], pub params: Map<str, str> = Map.new() }
+
+/// The links that can be read. What follows after something malformed is left out.
+pub fn parse_link(s: str) -> Vec<HttpLink> {
+    let b: [u8] = s
+    let links: Vec<HttpLink> = []
+    let i: u64 = 0
+    while true {
+        while i < b.len && (is_blank(b[i]) || b[i] == 44) { i += 1 }
+        if i >= b.len || b[i] != 60 { break }
+        let end = i + 1
+        while end < b.len && b[end] != 62 { end += 1 }
+        if end == b.len { break }
+        let link = HttpLink { target: s[i + 1..end].clone() }
+        i = end + 1
+        let plain = Sheet.new()
+        let extended: Vec<(str, Option<str>)> = []
+        while true {
+            while i < b.len && is_blank(b[i]) { i += 1 }
+            if i >= b.len || b[i] != 59 { break }
+            i += 1
+            while i < b.len && is_blank(b[i]) { i += 1 }
+            let from = i
+            while i < b.len && b[i] != 61 && b[i] != 59 && b[i] != 44 && !is_blank(b[i]) { i += 1 }
+            let name = std.text.lower(s[from..i])
+            while i < b.len && is_blank(b[i]) { i += 1 }
+            let value = ""
+            if i < b.len && b[i] == 61 {
+                i += 1
+                while i < b.len && is_blank(b[i]) { i += 1 }
+                if i < b.len && b[i] == 34 {
+                    i += 1
+                    let start = i
+                    while i < b.len && b[i] != 34 { if b[i] == 92 { value.push(s[start..i]); start = i + 1; i += 2 } else { i += 1 } }
+                    if i > b.len { i = b.len }
+                    if start < i { value.push(s[start..i]) }
+                    i += 1
+                } else {
+                    let start = i
+                    while i < b.len && b[i] != 59 && b[i] != 44 { i += 1 }
+                    value = trim_space(s[start..i])
+                }
+            }
+            if name.len() > 1 && name.ends_with("*") {
+                let base = name[0..name.len() - 1].clone()
+                if !extended.any({ e => e.0 == base }) { extended.push((base, extended_value(value))) }
+            } else if name != "" && !plain.has(name) { plain.put(name, string(value)) }
+        }
+        let params = plain.value()
+        if text_at(params, "rel") is .Some(rel) { for r in std.text.lower(rel).replace("\t", " ").split(" ") { if r != "" { link.rel.push(r.clone()) } } }
+        if params is .Object { keys, values } { for k in 0..keys.len() { if keys[k] != "rel" { link.params.insert(keys[k].clone(), values[k].as_str() ?? "") } } }
+        for (name, value) in move extended { if name != "rel" { if value is .Some(x) { link.params.insert(name, x) } } }
+        links.push(link)
+    }
+    links
+}
+priv fn is_blank(c: u8) -> bool { c == 32 || c == 9 }
+priv const EXTENDED: Pattern = Pattern.of("^(?:utf-8|iso-8859-1)'[a-z0-9-]*'(?:%[0-9a-f]{2}|[!#$$&+.^_`|~0-9a-z-])*$$", "i")
+/// `UTF-8''Gr%C3%BC%C3%9Fe` of RFC 8187.
+priv fn extended_value(s: str) -> Option<str> {
+    if !EXTENDED.matches(s) { return .None }
+    let parts = s.split("'")
+    if std.text.lower(parts[0]) == "utf-8" { return percent_off(parts[2]) }
+    let bytes = std.enc.percent_decode_bytes(parts[2]) catch { std.Malformed { .. } => return .None }
+    let out = ""
+    for c in bytes { out.push(std.text.from_scalar(c.to_u32())) }
+    .Some(out)
+}
+pub fn format_link(links: Vec<HttpLink>) -> str {
+    let out = ""
+    for l in links {
+        if out != "" { out.push(", ") }
+        out.push("<${l.target}>")
+        if l.rel.len() > 0 { out.push("; rel=\"${std.text.join([relation(r) for r in l.rel], " ")}\"") }
+        let names = l.params.keys_view()
+        let values = l.params.values_view()
+        for i in 0..names.len {
+            if std.text.lower(names[i]) == "rel" { continue }
+            out.push("; ${names[i]}")
+            if values[i] == "" { continue }
+            if quotable(values[i]) { out.push("=\"${values[i].replace("\\", "\\\\").replace("\"", "\\\"")}\"") }
+            else { out.push("*=UTF-8''"); let x = ""; std.enc.push_percent(mut x, values[i], .Component); out.push(x) }
+        }
+    }
+    out
+}
+priv fn quotable(s: str) -> bool { let b: [u8] = s; for c in b { if c != 9 && (c < 32 || c > 126) { return false } }; true }
+/// A name or a URL without what would end it.
+priv fn relation(s: str) -> str {
+    let out = ""
+    for c: u32 in s.chars() { let one = std.text.from_scalar(c); if c > 32 && c < 127 && c != 34 && c != 92 { out.push(one) } else { std.enc.push_percent(mut out, one, .Component) } }
+    out
+}
+priv fn links_in(v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> { .Ok(encode<Vec<HttpLink>>(parse_link(v.as_str() ?? "")) catch { SchemaError { .. } => return .Err("a Link header value") }) }
+priv fn links_out(v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> { .Ok(string(format_link(decode<Vec<HttpLink>>(v) catch { SchemaError { .. } => return .Err("a list of links") }))) }
+/// For a `Vec<HttpLink>`.
+pub fn link_header_from_string() -> Link from {} { text_from("a Link header value").then(Step { id: "linkHeaderFromString", decode: links_in, encode: links_out }) }
+
+// the parameters of a URL
+
+/// Names and values in order; a name may come more than once. In JSON a list of pairs.
+@derive(Eq, Schema)
+@fx.schema.Schema(transparent: true)
+pub struct UrlParams { pub params: Vec<(str, str)> }
+/// From what follows the `?` of a URL.
+pub fn UrlParams.parse(query: str) -> UrlParams {
+    let out: Vec<(str, str)> = []
+    for part in (if query.starts_with("?") { query[1..].clone() } else { query.clone() }).split("&") {
+        if part == "" { continue }
+        let at = std.text.find(part, "=") catch { std.NotFound {} => part.len() }
+        let k = ""
+        let x = ""
+        std.enc.push_percent_decode_form_lossy(mut k, part[0..at])
+        if at < part.len() { std.enc.push_percent_decode_form_lossy(mut x, part[at + 1..]) }
+        out.push((k, x))
+    }
+    UrlParams { params: out }
+}
+pub fn UrlParams.text(x: UrlParams) -> str {
+    let out = ""
+    for (k, v) in x.params {
+        if out != "" { out.push("&") }
+        std.enc.push_percent(mut out, k, .Form)
+        out.push("=")
+        std.enc.push_percent(mut out, v, .Form)
+    }
+    out
+}
+pub fn UrlParams.first(x: UrlParams, name: str) -> Option<str> { for (k, v) in x.params { if k == name { return .Some(v.clone()) } }; .None }
+pub fn UrlParams.all(x: UrlParams, name: str) -> Vec<str> { let out: Vec<str> = []; for (k, v) in x.params { if k == name { out.push(v.clone()) } }; out }
+
+priv fn pairs_link() -> Link from {} { list_of(Doc.tuple([Doc.string(), Doc.string()])) }
+priv fn field_in(v: std.json.Value, name: std.json.Value) -> Result<std.json.Value, str> {
+    let want = name.as_str() ?? ""
+    for pair in Sheet.with("all", v.clone()).list("all") { if pair.at_view(0) is .Some(k) && (k.as_str() ?? "") == want { if pair.at_view(1) is .Some(x) { return .Ok(x.to_owned()) } } }
+    .Err("a parameter named ${want}")
+}
+priv fn pair_json(k: str, v: str) -> std.json.Value { let pair = std.buf.new<std.json.Value>(); pair.push(string(k)); pair.push(string(v)); .List { items: pair } }
+priv fn field_out(v: std.json.Value, name: std.json.Value) -> Result<std.json.Value, str> { let items = std.buf.new<std.json.Value>(); items.push(pair_json(name.as_str() ?? "", v.as_str() ?? "")); .Ok(.List { items }) }
+/// A value that stands as JSON in one parameter: `fn filter() -> Link from {} { json_from_url_params_field("filter") }`.
+pub fn json_from_url_params_field(name: str) -> Link from {} { pairs_link().then(url_params_field(name)).then(Step.from_json_string()) }
+priv fn url_params_field(name: str) -> Step { Step { id: "urlParamsField", args: string(name), decode: field_in, encode: field_out } }
+
+priv fn params_in(v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> {
+    let out = Sheet.new()
+    for pair in Sheet.with("all", v.clone()).list("all") {
+        let k = if pair.at_view(0) is .Some(a) { a.as_str() ?? "" } else { "" }
+        let .Some(x) = pair.at_view(1) else { continue }
+        let .Some(old) = out.get(k) else { out.put(k, x.to_owned()); continue }
+        let more: Vec<std.json.Value> = if old.is_array() { out.list(k) } else { [old] }
+        more.push(x.to_owned())
+        out.put(k, js_list(more))
+    }
+    .Ok(out.value())
+}
+priv fn params_out(v: std.json.Value, _a: std.json.Value) -> Result<std.json.Value, str> {
+    let items = std.buf.new<std.json.Value>()
+    if v is .Object { keys, values } {
+        for i in 0..keys.len() {
+            if values[i] is .Str { value } { items.push(pair_json(keys[i], value)); continue }
+            let .List { items: many } = values[i] else { return .Err("text or a list of text for every name") }
+            for k in 0..many.len() { items.push(pair_json(keys[i], many[k].as_str() ?? "")) }
+        }
+    }
+    .Ok(.List { items })
+}
+/// An object by name: text, or a list of it if the name comes more than once.
+pub fn record_from_url_params() -> Link from {} { pairs_link().then(Step { id: "recordFromUrlParams", decode: params_in, encode: params_out }) }

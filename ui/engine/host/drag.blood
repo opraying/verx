@@ -1,0 +1,410 @@
+/// Dragging: the pointer goes down on a node and moves. After `dispatch_container_pan_mouse` of HostAppKit and `pan_scroll.mbt`.
+namespace ui_host
+
+/// How a node is dragged.
+@derive(Copy, Eq)
+pub struct Grip {
+    /// The way it goes. The other way does not begin a drag.
+    pub axis: ui_core.PanAxis = .Any
+    /// How far the pointer has to move first, in points. Until then it may still be a press.
+    pub threshold: f64 = 4.0
+    /// Near an edge the scroll view around it that goes that way scrolls on, down and sideways. What it scrolls counts as movement.
+    pub scrolls: bool = false
+    /// A finger has to rest on it first: it lies in something that scrolls when a finger moves, as the rows of a list do.
+    pub rests: bool = false
+    /// The way it is for, where `axis` does not say: a slider begins with the press and follows any way, but a finger that goes
+    /// up or down on a level one is there to scroll the page. As `touch-action: pan-y` of a browser has it.
+    pub along: ui_core.PanAxis = .Any
+}
+
+/// The way a finger has to go that means this and not what scrolls around it.
+fn Grip.way(g: Grip) -> ui_core.PanAxis { if g.axis == .Any { g.along } else { g.axis } }
+
+/// Which movements of a finger are for this, in a word for the style sheet of a page: the others are left to the browser.
+pub fn Grip.fingers(g: Grip) -> str { if g.rests { "rests" } else { match g.way() { .Any => "xy", .Horizontal => "x", .Vertical => "y" } } }
+
+fn axis_number(a: ui_core.PanAxis) -> i64 { match a { .Any => 0, .Horizontal => 1, .Vertical => 2 } }
+fn axis_of(n: i64) -> ui_core.PanAxis { match n { 1 => .Horizontal, 2 => .Vertical, _ => .Any } }
+
+/// As one number, for `DRAG`.
+pub fn Grip.packed(g: Grip) -> i64 {
+    axis_number(g.axis) + (if g.scrolls { 4 } else { 0 }) + (if g.rests { 8 } else { 0 }) + axis_number(g.along) * 16 + std.f64.round(g.threshold.max(0.0) * 8.0).to_i64() * 64
+}
+
+pub fn Grip.unpacked(n: i64) -> Grip {
+    Grip {
+        axis: axis_of(n % 4)
+        threshold: (n / 64).to_f64() / 8.0
+        scrolls: n / 4 % 2 == 1
+        rests: n / 8 % 2 == 1
+        along: axis_of(n / 16 % 4)
+    }
+}
+
+/// What the user held down when something happened.
+@derive(Copy, Eq)
+pub struct Held {
+    /// As in `Chord`: Command on a Mac, Control everywhere else, where `ctrl` is never set.
+    pub cmd: bool = false
+    pub ctrl: bool = false
+    pub alt: bool = false
+    pub shift: bool = false
+    /// Which press in quick succession at one place this is: 2 for a double-click, 0 without the pointer.
+    pub clicks: i64 = 0
+    /// How the pen is held that points, if it is one.
+    pub pen: Option<Stylus> = .None
+}
+
+/// A pen on the screen or on a tablet. `Pen` is what a canvas draws with.
+@derive(Copy, Eq)
+pub struct Stylus {
+    /// From 0, where it only hovers, to 1.
+    pub pressure: f64 = 0.0
+    /// How far it leans to the right and towards the user, in degrees from upright: -90 to 90.
+    pub tilt_x: f64 = 0.0
+    pub tilt_y: f64 = 0.0
+    /// It is turned around, or its button for this is held.
+    pub eraser: bool = false
+}
+
+/// So far a finger goes, in points, before its way tells whether it drags or scrolls: a little less than the systems wait themselves.
+const TELLS: f64 = 6.0
+
+/// How near to an edge it begins to scroll.
+const EDGE: f64 = 32.0
+/// Points per millisecond at the edge; twice that well beyond it.
+const EDGE_SPEED: f64 = 0.7
+/// Milliseconds between two steps.
+const STEP_MS: f64 = 16.0
+
+/// A scroll view around what is dragged: where it was scrolled at the start, when it moved last and when it may again.
+@derive(Copy)
+struct Belt { view: Spot, from: f64, moved: f64, due: Option<f64> = .None }
+
+/// The pointer is down on a node that can be dragged.
+struct Dragged {
+    who: Spot
+    surface: u32
+    /// From points of the surface to points of the node.
+    left: f64
+    top: f64
+    pan: ui_core.PanRecognizer
+    /// Where the pointer is, once it moved far enough.
+    last: Option<ui_core.PanGesture> = .None
+    belt: Option<Belt> = .None
+    /// The same for the one that goes sideways, which may be another.
+    aside: Option<Belt> = .None
+    grip: Grip = Grip {}
+    /// A finger is on it, and did not rest yet: nothing is dragged until it does.
+    waits: bool = false
+    /// A finger is on it that may be about to scroll what is around, and went nowhere yet: where it came down.
+    asks: Option<(f64, f64)> = .None
+    /// It rested, at this point of the surface, and whether it went away from there since.
+    lifted: Option<(f64, f64)> = .None
+    went: bool = false
+    /// What it has no room for goes to others.
+    beyond: Option<Beyond> = .None
+}
+
+/// Tell the window when the next event happened, in milliseconds of the clock of `tick`, and what was held down.
+pub fn Window.note<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, now: f64, held: Held) {
+    w.now = now
+    w.scene.now = now.to_u64()
+    let was = w.scene.held
+    w.scene.held = held
+    // What shows the keys that are held down does so at once, without another key.
+    if was.cmd != held.cmd || was.ctrl != held.ctrl || was.alt != held.alt || was.shift != held.shift { w.dirty = true }
+}
+
+/// The keys Shift, Alt and so on are these from now on: say so whenever one goes down or up, and when the window comes to the front or is
+/// left, for one that is let go elsewhere is not heard.
+pub fn Window.holds<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, held: Held) {
+    let now = Held { cmd: held.cmd, ctrl: held.ctrl, alt: held.alt, shift: held.shift }
+    if w.scene.holding == now { return }
+    w.scene.holding = now
+    if w.scene.reads_holding { w.dirty = true }
+}
+
+/// The surface something is dragged on. Until the pointer is up its points are on that one, wherever it is.
+pub fn Window.drags_on<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> Option<u32> { match w.drag { .Some(d) if !d.waits && d.asks is .None => .Some(d.surface), _ => .None } }
+
+/// Whether the pointer went down on a text that can be selected.
+pub fn Window.is_selecting<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> bool { !w.held.is_empty() && w.scene.is_selectable(w.held[0].node) }
+
+/// Whether the pointer is down on something that answers to that.
+pub fn Window.is_pressing<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> bool {
+    w.drag is .Some(_) || w.held.any({ s => w.scene.is_control(s.node) || w.scene.is_button(s.node) || w.scene.handles(s.node, HANDLES_PRESS) })
+}
+
+/// Whether the pointer went down where that moves the window: on a node that says so, and on nothing in it that answers to
+/// the pointer itself.
+pub fn Window.moves_window<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> bool {
+    for s in w.held {
+        let n = s.node
+        if !w.alive(s) || w.scene.is_surface(n) || w.scene.is_control(n) || w.scene.is_button(n) || w.scene.is_selectable(n) { return false }
+        if w.scene.handles(n, HANDLES_PRESS) || w.scene.nodes[n.to_u64()].grip is .Some(_) { return false }
+        if w.scene.nodes[n.to_u64()].moves_window { return true }
+    }
+    false
+}
+
+/// The cursor a class asks for where the pointer is; none if that is up to the platform.
+pub fn Window.cursor<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> Option<fabric.CursorMode> {
+    let dragging = match w.drag { .Some(d) => d.last is .Some(_), .None => false }
+    if !dragging && w.link_under() is .Some(_) { return .Some(.Pointer) }
+    for s in if dragging { w.held.view_of() } else { w.under.view_of() } {
+        if !w.alive(s) { continue }
+        if w.scene.nodes[s.node.to_u64()].visuals.cursor is .Some(c) { return if c == .Auto { .None } else { .Some(c) } }
+        if w.scene.takes_input(s.node) || w.scene.is_selectable(s.node) { return .None }
+    }
+    .None
+}
+
+/// After the pointer went down: the innermost node that can be dragged waits for it to move.
+fn Window.grab<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, surface: u32, x: f64, y: f64) {
+    w.drag = .None
+    // What scrolls between the finger and what it would drag.
+    let (across, down) = (false, false)
+    for s in w.held.clone() {
+        let node = w.scene.nodes[s.node.to_u64()]
+        let .Some(grip) = node.grip else {
+            if w.scene.by_touch && node.kind is .Scroll {
+                across = across || node.across && node.content.width > node.frame.width
+                down = down || node.down && node.content.height > node.frame.height
+            }
+            continue
+        }
+        if !grip.rests && (across && grip.axis != .Vertical || down && grip.axis != .Horizontal) { return }
+        if w.scene.is_disabled(s.node) { return }
+        let box = w.scene.seen_box(s.node).1
+        let belt: Option<Belt> = .None
+        let aside: Option<Belt> = .None
+        if grip.scrolls {
+            for n in w.scene.path(s.node) {
+                let v = w.scene.nodes[n.to_u64()]
+                // One that shows everything leaves it to the page around it.
+                if n == s.node || !(v.kind is .Scroll) { continue }
+                let view = Spot { node: n, uid: w.scene.uid(n) ?? 0u64 }
+                if belt is .None && v.down && v.content.height > v.frame.height { belt = .Some(Belt { view, from: v.offset_y, moved: w.now }) }
+                if aside is .None && grip.axis != .Vertical && v.across && v.content.width > v.frame.width { aside = .Some(Belt { view, from: v.offset_x, moved: w.now }) }
+            }
+        }
+        let pan = ui_core.PanRecognizer.new(ui_core.PanConfig { threshold: grip.threshold, axis: grip.axis, ..ui_core.PanConfig.default() })
+        let waits = w.scene.by_touch && grip.rests
+        let asks: Option<(f64, f64)> = if w.scene.by_touch && !waits && w.scene.scrolls_across(s.node, grip.way()) { .Some((x, y)) } else { .None }
+        let begun: Option<ui_core.PanResult> = if asks is .Some(_) { .None } else { pan.on_down(x - box.x, y - box.y, w.now) }
+        w.drag = .Some(Dragged { who: s, surface, left: box.x, top: box.y, pan: move pan, belt, aside, grip, waits, asks })
+        if begun is .Some(r) && !waits { w.dragged(r) }
+        return
+    }
+}
+
+/// Whether something around `node` scrolls the other way than `way`. How much is in it does not matter: a page that happens to fit
+/// is no reason for a slider to follow a finger that goes up.
+/// Whether something can be dragged by this node.
+pub fn Scene.is_draggable(s: Scene, node: u32) -> bool { s.nodes[node.to_u64()].grip is .Some(_) }
+fn Scene.scrolls_across(s: Scene, node: u32, way: ui_core.PanAxis) -> bool {
+    if way == .Any { return false }
+    for n in s.path(node) {
+        let v = s.nodes[n.to_u64()]
+        if n != node && v.kind is .Scroll && (if way == .Horizontal { v.down } else { v.across }) { return true }
+        // What is around a popover does not scroll under a finger in it.
+        if s.is_surface(n) { break }
+    }
+    false
+}
+
+/// A finger rested. What waited for that is in the hand now, which feels it, and hears of `.Start` before it moves. Whether something did.
+fn Window.lift<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, x: f64, y: f64) -> bool {
+    let now = w.now
+    let .Some(d) = move std.mem.replace(mut w.drag, .None) else { return false }
+    let waited = d.waits
+    let first: Option<ui_core.PanResult> = .None
+    if waited {
+        d.waits = false
+        d.lifted = .Some((x, y))
+        d.pan = ui_core.PanRecognizer.new(ui_core.PanConfig { threshold: 0.0, axis: .Any, ..ui_core.PanConfig.default() })
+        first = d.pan.on_down(x - d.left, y - d.top, now)
+    }
+    w.drag = .Some(move d)
+    if !waited { return false }
+    w.scene.feel(.Tap)
+    // Nobody reads the name of what is carried away.
+    for s in std.mem.take(mut w.under) { if w.alive(s) { let _ = w.event(s.node, .Hover(false)) } }
+    if first is .Some(r) { w.dragged(r) }
+    true
+}
+
+/// Report a phase of the drag. What the view was scrolled counts as movement.
+fn Window.dragged<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, r: ui_core.PanResult) {
+    let .Some(d) = move std.mem.replace(mut w.drag, .None) else { return }
+    // It went away on the way, and nobody is left to tell.
+    if !w.alive(d.who) { return }
+    d.last = .Some(r.gesture)
+    let by = match d.belt { .Some(b) if w.alive(b.view) => w.scene.offset(b.view.node) - b.from, _ => 0.0 }
+    let by_x = match d.aside { .Some(b) if w.alive(b.view) => w.scene.nodes[b.view.node.to_u64()].offset_x - b.from, _ => 0.0 }
+    let who = d.who.node
+    if r.phase == .Start { d.beyond = match w.scene.nodes[who.to_u64()].drag_room { .Some(room) => .Some(Beyond { room }), .None => .None } }
+    let beyond = d.beyond
+    if r.phase != .End && r.phase != .Cancel { w.drag = .Some(move d) }
+    let g = ui_core.PanGesture { move_x: r.gesture.move_x + by_x, move_y: r.gesture.move_y + by, dx: r.gesture.dx + by_x, dy: r.gesture.dy + by, ..r.gesture }
+    if beyond is .Some(given) {
+        let b = given
+        g = w.hand_on(who, mut b, r.phase, g)
+        if w.drag is .Some(_) { w.keep_beyond(b) }
+        if !w.scene.contains(who) { return }
+    }
+    // What is moved about tells `Hauled` instead, and nothing on the way.
+    if !w.haul(who, r.phase, g) { let _ = w.event(who, .Pan(r.phase, g)) }
+}
+
+fn Window.keep_beyond<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, b: Beyond) {
+    let .Some(d) = move std.mem.replace(mut w.drag, .None) else { return }
+    d.beyond = .Some(b)
+    w.drag = .Some(move d)
+}
+
+/// The pointer moved. Returns whether that is a drag; then it is over nothing else.
+fn Window.drag_to<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, x: f64, y: f64) -> bool {
+    let now = w.now
+    let .Some(d) = move std.mem.replace(mut w.drag, .None) else { return false }
+    if d.waits { w.drag = .Some(move d); return false }
+    if d.asks is .Some((x0, y0)) {
+        let (across, down) = ((x - x0).abs(), (y - y0).abs())
+        if across.max(down) < TELLS { w.drag = .Some(move d); return false }
+        // It goes the other way: that scrolls, and this was never touched.
+        if (d.grip.way() == .Horizontal) != (across >= down) { return false }
+        d.asks = .None
+        let begun = d.pan.on_down(x0 - d.left, y0 - d.top, now)
+        w.drag = .Some(move d)
+        if begun is .Some(first) { w.dragged(first) }
+        let .Some(on) = move std.mem.replace(mut w.drag, .None) else { return false }
+        d = move on
+    }
+    if d.lifted is .Some((x0, y0)) && (x - x0).abs().max((y - y0).abs()) >= TELLS { d.went = true }
+    let r = d.pan.on_move(x - d.left, y - d.top, now)
+    w.drag = .Some(move d)
+    let .Some(got) = r else { return false }
+    w.dragged(got)
+    w.wake_belt(false)
+    w.wake_belt(true)
+    w.drag is .Some(_)
+}
+
+/// The pointer is up. Returns whether something was dragged; then it is no press.
+fn Window.drop<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, x: f64, y: f64) -> bool {
+    let now = w.now
+    let .Some(d) = move std.mem.replace(mut w.drag, .None) else { return false }
+    if d.waits { return false }
+    if d.asks is .Some((x0, y0)) {
+        // It went nowhere: what a press does, now that it is one.
+        d.asks = .None
+        let begun = d.pan.on_down(x0 - d.left, y0 - d.top, now)
+        w.drag = .Some(move d)
+        if begun is .Some(first) { w.dragged(first) }
+        let .Some(on) = move std.mem.replace(mut w.drag, .None) else { return false }
+        d = move on
+    }
+    // Lifted, and put down where it was: nothing was moved.
+    let back = d.lifted is .Some(_) && !d.went
+    let r = if back { d.pan.cancel() } else { d.pan.on_up(x - d.left, y - d.top, now) }
+    w.drag = .Some(move d)
+    if r is .Some(got) { w.dragged(got) }
+    w.drag = .None
+    r is .Some(_) && !back
+}
+
+/// Take back the press, the drag or the swipe that is going on, as for Escape: letting go does nothing then. Returns whether there was one.
+pub fn Window.cancel<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) -> bool {
+    let held = std.mem.take(mut w.held)
+    for s in held { if w.alive(s) { w.scene.observe(s.node, .PressOut) } }
+    let swiped = w.end_swipe()
+    if move std.mem.replace(mut w.drag, .None) is .Some(d) {
+        let r = d.pan.cancel()
+        w.drag = .Some(move d)
+        if r is .Some(got) { w.dragged(got) }
+        w.drag = .None
+    }
+    swiped || !held.is_empty()
+}
+
+/// The scroll view that goes this way around what is dragged.
+fn Dragged.belt_of(d: Dragged, across: bool) -> Option<Belt> { if across { d.aside } else { d.belt } }
+
+/// Points per millisecond the view that goes this way is to scroll now, negative towards its start.
+fn Window.belt_speed<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>, across: bool) -> f64 {
+    let .Some(d) = w.drag else { return 0.0 }
+    let .Some(b) = d.belt_of(across) else { return 0.0 }
+    let .Some(g) = d.last else { return 0.0 }
+    if !w.alive(b.view) { return 0.0 }
+    let v = b.view.node
+    let f = w.scene.seen_box(v).1
+    let content = w.scene.nodes[v.to_u64()].content
+    let (at, start) = if across { (d.left + g.move_x, d.left + g.x0) } else { (d.top + g.move_y, d.top + g.y0) }
+    let (from, room, whole) = if across { (f.x, f.width, content.width) } else { (f.y, f.height, content.height) }
+    let edge = EDGE.min(room / 4.0)
+    let (above, below) = (from + edge - at, at - (from + room - edge))
+    let now = w.scene.along(v, across)
+    // Only the way the drag went: taking a row at the edge inwards scrolls nothing. And only as far as there is something.
+    if above > 0.0 && at < start && now > 0.0 { return -(above / edge).min(2.0) * EDGE_SPEED }
+    if below > 0.0 && at > start && now < whole - room { return (below / edge).min(2.0) * EDGE_SPEED }
+    0.0
+}
+
+/// Start to scroll if the pointer is near an edge now.
+fn Window.wake_belt<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, across: bool) {
+    let runs = w.belt_speed(across) != 0.0
+    let now = w.now
+    let .Some(d) = move std.mem.replace(mut w.drag, .None) else { return }
+    if d.belt_of(across) is .Some(b) && b.due is .None && runs {
+        let next: Option<Belt> = .Some(Belt { view: b.view, from: b.from, moved: now, due: .Some(now + STEP_MS) })
+        if across { d.aside = next } else { d.belt = next }
+    }
+    w.drag = .Some(move d)
+}
+
+/// When it scrolls next, either way.
+fn Window.belt_due<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> Option<u64> {
+    let .Some(d) = w.drag else { return .None }
+    let soon: Option<f64> = .None
+    for across in [false, true] {
+        if d.belt_of(across) is .Some(b) && b.due is .Some(t) { soon = .Some(match soon { .Some(s) => s.min(t), .None => t }) }
+    }
+    match soon { .Some(t) => .Some(std.f64.ceil(t).to_u64()), .None => .None }
+}
+
+/// Scroll on, if it is time.
+fn Window.run_belt<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) {
+    w.run_belt_along(false)
+    w.run_belt_along(true)
+}
+
+fn Window.run_belt_along<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, across: bool) {
+    let speed = w.belt_speed(across)
+    let now = w.now
+    let .Some(d) = move std.mem.replace(mut w.drag, .None) else { return }
+    let .Some(b) = d.belt_of(across) else { w.drag = .Some(move d); return }
+    let ready = b.due is .Some(t) && t <= now
+    if !ready { w.drag = .Some(move d); return }
+    let view = b.view.node
+    let was = if speed == 0.0 { 0.0 } else { w.scene.along(view, across) }
+    let there = was
+    if speed != 0.0 {
+        let to = was + speed * (now - b.moved).min(100.0)
+        there = if across { w.scene.scroll_across(view, to) } else { w.scene.scroll_to(view, to) }
+    }
+    let next: Option<Belt> = .Some(Belt { view: b.view, from: b.from, moved: if there == was { b.moved } else { now }, due: if speed == 0.0 { .None } else { .Some(now + STEP_MS) } })
+    if across { d.aside = next } else { d.belt = next }
+    w.drag = .Some(move d)
+    // The platform does not report what it was told to do.
+    if there != was { let _ = w.event(view, .Scroll(w.scene.nodes[view.to_u64()].offset_x, w.scene.offset(view))) }
+}
+
+/// The content of `view` moved under the pointer: that is a move of what is dragged.
+fn Window.moved_under<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, view: u32) {
+    let last: Option<ui_core.PanGesture> = match w.drag {
+        .Some(d) => if d.belt is .Some(b) && b.view.node == view || d.aside is .Some(a) && a.view.node == view { d.last } else { .None }
+        .None => .None
+    }
+    if last is .Some(g) { w.dragged(ui_core.PanResult { phase: .Move, gesture: g }) }
+}

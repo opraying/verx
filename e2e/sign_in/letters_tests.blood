@@ -1,0 +1,132 @@
+namespace sign_in_trial
+
+const SITE: str = "https://notes.example.com"
+const KEY: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+const PROXY: str = "X-Forwarded-For"
+const RULES: sign_in.Rules = sign_in.Rules { letters: 2 }
+
+/// `app`: the ticket and the token come in the body, for there is no browser to keep them.
+@derive(std.Json)
+struct Asked { email: str, app: bool }
+@derive(std.Json)
+struct Typed { code: str, ticket: str, device: str }
+
+@derive(http.Api)
+service Door {
+    @http.post(path: "/sign-in/code", body_plan: .Worker)
+    @http.body(what)
+    fn ask(what: Asked) -> http.Response
+    @http.post(path: "/sign-in", body_plan: .Worker)
+    @http.body(what)
+    fn prove(what: Typed) -> http.Response
+    @http.get(path: "/me", body_plan: .Worker)
+    fn me() -> http.Response
+}
+
+layer Real(site: sessions.Site, source: str, ticket: str): Door needs { sign_in.SignIn, sessions.Me, sessions.Sessions } {
+    fn ask(what: Asked) -> http.Response {
+        match try sign_in.SignIn.ask(what.email, source, ticket) {
+            .Ok(made) => if what.app { http.Response.ok(made.expose().to_owned()) } else { sign_in.with_ticket(http.Response.no_content(), site, made, RULES) }
+            .Err(no) => no.response()
+        }
+    }
+    fn prove(what: Typed) -> http.Response {
+        let app = !what.ticket.is_empty()
+        let user = match try sign_in.SignIn.prove(if app { what.ticket.clone() } else { ticket.clone() }, what.code) { .Ok(u) => u, .Err(no) => return no.response() }
+        let token = sessions.Sessions.start(user, what.device, sessions.Me.token().expose().to_owned()) catch { _ => return http.Response.status(503) }
+        if app { return http.Response.ok(token.expose().to_owned()) }
+        sign_in.without_ticket(sessions.with_cookie(http.Response.no_content(), site, token, sessions.Rules {}), site)
+    }
+    fn me() -> http.Response { match try sessions.Me.session() { .Ok(s) => http.Response.ok(s.user.clone()), .Err(no) => no.response() } }
+}
+
+layer Hands(site: sessions.Site): http.WorkerHandler needs { sign_in.SignIn, sessions.Sessions } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        let came = sessions.come_in(req, site) catch { no => return .Reply(no.response()) }
+        let (source, ticket) = (sign_in.source_of(req, PROXY), sign_in.ticket_in(req, site))
+        provide { sessions.Me.Of(came) } { provide { Real(site, source, ticket) } { provide { Door.Http.App } { .Reply(sessions.no_store(http.App.handle(mut req))) } } }
+    }
+}
+
+struct Said { status: u16, text: str, cookies: Vec<str>, later: str }
+fn ask(port: u16, path: str, by: [(str, str)], body: str = "") -> Said needs { http.Client } {
+    let r = http.ClientRequest.new(if body.is_empty() { .Get } else { .Post }, "http://127.0.0.1:$port$path")
+    if !body.is_empty() { r = r.with_json_body(body) }
+    for (name, value) in by { r.headers.set(name, value) ?? () }
+    match try http.Client.execute(r) {
+        .Ok(got) => Said { status: got.status, text: got.text() ?? "", cookies: got.headers.get_all("set-cookie"), later: got.header("retry-after") ?? "" }
+        .Err(e) => Said { status: 0, text: "$e", cookies: [], later: "" }
+    }
+}
+fn page(cookie: str = "") -> Vec<(str, str)> { let out = [("Origin", SITE.clone()), ("Sec-Fetch-Site", "same-origin"), ("X-Forwarded-For", "192.0.2.1")]; if !cookie.is_empty() { out.push(("Cookie", cookie.clone())) }; out }
+fn app(token: str = "") -> Vec<(str, str)> { let out = [("X-Forwarded-For", "192.0.2.2")]; if !token.is_empty() { out.push(("Authorization", "Bearer $token")) }; out }
+/// As the browser sends it back: "name=value", or "".
+fn cookie(s: Said, name: str) -> str { for c in s.cookies { if c.starts_with("$name=") { return c[0..c.find(";") ?? c.len()].clone() } }; "" }
+fn code() -> str needs { sign_in.Sent } { let all = sign_in.Sent.all(); if all.is_empty() { "none" } else { all[all.len() - 1].1.clone() } }
+fn typed(code: str, ticket: str = "") -> str { "{\"code\":\"$code\",\"ticket\":\"$ticket\",\"device\":\"a device\"}" }
+fn wants(email: str, app: bool) -> str { "{\"email\":\"$email\",\"app\":$app}" }
+
+fn see(mut all: Vec<str>, claim: str, got: Said, status: u16) { if got.status != status { all.push("$claim: ${got.status} ${got.text}") } }
+
+/// What is not as it has to be; and what the log must not have, after "secret ".
+fn tried(port: u16) -> Vec<str> needs { http.Client, sign_in.Sent } {
+    let wrong: Vec<str> = []
+
+    // A page.
+    let sent = ask(port, "/sign-in/code", page(), wants("ann@example.com", false))
+    see(mut wrong, "a page asks", sent, 204)
+    let ticket = cookie(sent, "__Host-sign-in")
+    let first = code()
+    see(mut wrong, "the digits without the ticket", ask(port, "/sign-in", page(), typed(first)), 401)
+    see(mut wrong, "from the page of another site", ask(port, "/sign-in", [("Cookie", ticket.clone()), ("Origin", "https://evil.example"), ("Sec-Fetch-Site", "cross-site")], typed(first)), 403)
+    see(mut wrong, "from who does not say where it is", ask(port, "/sign-in", [("Cookie", ticket.clone())], typed(first)), 401)
+    let got = ask(port, "/sign-in", page(ticket), typed(first))
+    see(mut wrong, "a page signs in", got, 204)
+    let session = cookie(got, "__Host-session")
+    if cookie(got, "__Host-sign-in") != "__Host-sign-in=" { wrong.push("the browser keeps the ticket") }
+    let ann = ask(port, "/me", page(session))
+    see(mut wrong, "the page is somebody", ann, 200)
+    see(mut wrong, "once more", ask(port, "/sign-in", page(ticket), typed(first)), 401)
+
+    // An app of the same one, with its own ticket.
+    let sent = ask(port, "/sign-in/code", app(), wants(" Ann@Example.com", true))
+    see(mut wrong, "an app asks", sent, 200)
+    let second = code()
+    see(mut wrong, "the digits of the app in a page", ask(port, "/sign-in", page(ticket), typed(second)), 401)
+    let got = ask(port, "/sign-in", app(), typed(second, sent.text))
+    see(mut wrong, "an app signs in", got, 200)
+    if ask(port, "/me", app(got.text)).text != ann.text { wrong.push("the app is somebody else") }
+
+    // The third letter is one too many, for the one with an account as for the one without.
+    let known = ask(port, "/sign-in/code", app(), wants("ann@example.com", true))
+    for _ in 0..2 { see(mut wrong, "somebody new asks", ask(port, "/sign-in/code", app(), wants("new@example.com", true)), 200) }
+    let new = ask(port, "/sign-in/code", app(), wants("new@example.com", true))
+    see(mut wrong, "too many letters", known, 429)
+    see(mut wrong, "too many letters to somebody new", new, 429)
+    if known.text != new.text || known.later.is_empty() || new.later.is_empty() { wrong.push("one can tell who has an account: ${known.text} ${new.text} ${known.later} ${new.later}") }
+    see(mut wrong, "no address", ask(port, "/sign-in/code", app(), wants("ann", true)), 400)
+    for s in [first, second, sent.text, got.text, "ann@example.com"] { wrong.push("secret $s") }
+    for s in [ticket, session] { wrong.push("secret ${s[(s.find("=") ?? 0) + 1..s.len()]}") }
+    wrong
+}
+
+test "one address, from a page and from an app, and what others try with the digits" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Dns.Live, std.sys.TlsRoots.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks, database_sqlite.Engine } {
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), database_sqlite.Memory(database_sqlite.Options {}), sign_in.Post.Memory } {
+            database.Database.exec_script("${sessions.TABLE}; ${sign_in.TABLE}")?
+            let site = sessions.Site.of(SITE)?
+            let key = sign_in.Key.of(KEY)?
+            let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+            defer handle.release()
+            let all = scope {
+                let asking = fork { let all = tried(handle.port()); handle.shutdown(); all }
+                provide { sessions.Sessions.Table(sessions.Rules {}), sign_in.SignIn.Table(RULES, key), sessions.Me.Nobody } { provide { Real(site, "", "") } { provide { Door.Http.App, http.Exchange.FromApp, serving.Access, Hands(site), serving.Always } { serving.serve(move server) catch { _ => {} } } } }
+                asking.join_ok()
+            }
+            assert [a.clone() for a in all if !a.starts_with("secret ")] == []
+            let log = std.sys.Stdio.Capture.stderr_text()?
+            assert log.contains("/sign-in/code")
+            for a in all { if a.starts_with("secret ") { assert a.len() > 12 && !log.contains(a["secret ".len()..a.len()].clone()) } }
+        }
+    }
+}

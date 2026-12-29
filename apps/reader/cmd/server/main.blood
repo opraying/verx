@@ -1,0 +1,96 @@
+namespace reader_server
+
+@derive(config.Config)
+struct Settings {
+    /// The file with what was heard. It may be deleted while the server does not run.
+    @config.Config(key: "READER_DB")
+    db: str
+    @config.Config(key: "READER_PORT")
+    port: u16
+    /// Unless this says otherwise only this machine reaches it: a proxy that does the TLS stands before it.
+    @config.Config(key: "READER_HOST")
+    host: str = "127.0.0.1"
+    /// For how many seconds what was heard is new.
+    @config.Config(key: "READER_LIST_SECONDS")
+    list: i64 = 60
+    @config.Config(key: "READER_THREAD_SECONDS")
+    thread: i64 = 120
+    @config.Config(key: "READER_SEARCH_SECONDS")
+    found: i64 = 300
+    /// Where this machine may look at what the requests did, see `traces.beside`. 0: nothing is remembered of them, and there is no such port.
+    @config.Config(key: "READER_TRACES_PORT")
+    traces: u16 = 0
+    /// The folder with the page of the Reader, as `scripts/web.py build` makes it. Empty: only what the app asks is answered.
+    @config.Config(key: "READER_PAGES")
+    pages: str = ""
+}
+const NAMES: [str; 8] = ["READER_DB", "READER_PORT", "READER_HOST", "READER_LIST_SECONDS", "READER_THREAD_SECONDS", "READER_SEARCH_SECONDS", "READER_TRACES_PORT", "READER_PAGES"]
+/// What the page draws itself, besides `/`. The other addresses of the `News` are not among them.
+const FRONTS: [str; 3] = ["/stories", "/stories/{id}", "/settings"]
+
+const STEPS: [(i64, str, str); 1] = [(1, "cached", cached.TABLE)]
+
+layer Hands: http.WorkerHandler needs { reader_api.News } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { provide { reader_api.News.Http.App } { .Reply(http.App.handle(mut req)) } }
+}
+
+/// So that the time Hacker News takes is told from that of this server. What it was asked for is not said.
+layer Told: reader_api.News needs { reader_api.News, traces.Traces } {
+    fn list(name: str) -> reader_api.Listed fails { reader_api.Wrong } {
+        let span = began()
+        let got = reader_api.News.list(name) catch { e => { over(move span, true); fail e } }
+        over(move span, false)
+        got
+    }
+    fn thread(id: i64) -> reader_api.Threaded fails { reader_api.Wrong } {
+        let span = began()
+        let got = reader_api.News.thread(id) catch { e => { over(move span, true); fail e } }
+        over(move span, false)
+        got
+    }
+}
+fn began() -> Option<otel.Span> needs { traces.Traces } { traces.Traces.begin("Hacker News", .Client, .Some(traces.Traces.at()?)) }
+fn over(move span: Option<otel.Span>, wrong: bool) needs { traces.Traces } { if move span is .Some(s) { let it = s; if wrong { it.set_status(.Error) }; traces.Traces.end(move it) } }
+
+fn serve(s: Settings, ip: std.sys.Ipv4Addr, pages: Option<serving.Pages>) needs { traces.Traces, database.Database, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } fails { serving_data.Refused, std.sys.IoError } {
+    // Before `traces.beside`, which makes the first other thread.
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { error => fail serving_data.Refused.Net { error } }
+    defer { signals.close() ?? () }
+    let rules = reader_cache.Rules { list: s.list, thread: s.thread, found: s.found }
+    let steps = [sql.Migration { version, name: name.clone(), up: up.clone() } for (version, name, up) in STEPS]
+    // It goes only where `Direct` says: no other scheme than https, no address of this network, and no way that an answer points to.
+    provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig {}) } { provide { reader_cache.Hurried } { provide { traces_data.Queries, reader_api.Direct } { provide { Told, cached.Cached.Table(cached.Room { entries: 2000 }) } { provide { reader_cache.Keeping(rules) } {
+        provide { reader_api.News.Http.App, http.Exchange.FromApp, serving.WithPages(pages), serving.Access, traces.Answering, Hands, serving.PagesByHand(pages), traces.Working, serving_data.Asks } {
+            traces.beside<serving_data.Refused>(s.traces, { => serving_data.attend_on(signals, steps, http.ServerConfig { addr: ip.bits(), port: s.port, drain_ms: 10_000 })? })?
+        }
+    } } } } }
+}
+
+/// What went wrong, or nothing.
+fn tried(s: Settings, ip: std.sys.Ipv4Addr, pages: Option<serving.Pages>) -> str needs { traces.Traces, database.Database, std.sys.Clock, std.sys.Dns, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.TlsRoots, std.tasks.Tasks } {
+    try { serve(s, ip, pages)?; "" } catch { std.sys.IoError { kind, .. } => "the traces cannot be shown at port ${s.traces}: ${kind.message()}", e => "$e" }
+}
+
+/// Without root certificates no other one can be checked, and every question to Hacker News would fail.
+fn no_roots() -> Option<str> needs { std.sys.TlsRoots } {
+    match try std.sys.TlsRoots.system_roots() { .Ok(_) => .None, .Err(_) => .Some("this machine has no root certificates, so Hacker News cannot be asked: install ca-certificates, or give the container /etc/ssl/certs/ca-certificates.crt") }
+}
+
+/// 0: it was told to stop and did; 1: it could not start; 2: what it was given does not do.
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let s = config.Loader.new().with_env_keys([n.clone() for n in NAMES]).decode<Settings>() catch { e => { std.sys.Stdio.eprintln("$e"); return 2 } }
+        let ip = std.sys.Ipv4Addr.parse(s.host) catch { _ => { std.sys.Stdio.eprintln("READER_HOST is the address to answer at, 127.0.0.1 or in a container 0.0.0.0, not \"${s.host}\""); return 2 } }
+        let pages: Option<serving.Pages> = if s.pages.is_empty() { .None } else { .Some(serving.Pages.open(s.pages, FRONTS, [s.db.clone()]) catch { e => { std.sys.Stdio.eprintln("READER_PAGES: $e"); return 2 } }) }
+        if no_roots() is .Some(why) { std.sys.Stdio.eprintln(why); return 1 }
+        let how = try { provide { database_sqlite.Engine } { provide { database_sqlite.File(s.db.clone(), database_sqlite.Options {}) } {
+            if s.traces == 0 { provide { traces.Off } { tried(s, ip, pages) } } else { provide { traces.Kept("reader server", traces.Limits {}) } { tried(s, ip, pages) } }
+        } } }
+        match how {
+            .Ok("") => return 0
+            .Ok(why) => std.sys.Stdio.eprintln(why)
+            .Err(e) => std.sys.Stdio.eprintln("the database cannot be opened: $e")
+        }
+        1
+    }
+}

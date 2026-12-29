@@ -1,0 +1,371 @@
+/// The network of Windows behind `http.Client`.
+///
+/// ```blood
+/// provide { std.tasks.PoolTasks, http_win.Keeping, http.Client.Redirects(http.RedirectConfig {}) } { app() }
+/// // In a job, never on the thread of the windows: it waits.
+/// let repo = http.Client.get("https://api.github.com/repos/$name")?.filter_status_ok()?.json<Repo>()?
+/// ```
+///
+/// The same as `http_apple`, by `Windows.Web.Http`. It takes one step at a time, so `http.Client.Redirects` and `http.Client.Retry` go
+/// around it, and `http.Client.Cookies` for one that signs in. A job that is told to stop ends its request within a moment. Tests take
+/// `http.Client.Stub`.
+///
+/// Windows does not say that an answer broke off which comes in chunks, over HTTP/1.1: it seems to have ended there. Where the server says
+/// how long the answer is, it is an error here.
+namespace http_win
+
+/// What it calls. All of it may be called on any thread.
+pub bundle Net = { win32.Runtime, win32.Unknown, com.ComCalls, winrt.Runtime, winrt.WinRtCalls, windows_core.WindowsCoreCalls, windows_web.WindowsWebCalls }
+
+/// So many milliseconds a wait goes on before it looks whether anybody still wants the answer.
+const SLICE: u32 = 50
+/// So much is read at once at most.
+const PIECE: u64 = 1 << 16
+
+/// An answer whose body is still to be read. All of it belongs to it. `left` is what is still to come, where the server said how much.
+@derive(Copy)
+struct Open { answer: win32.Ref, from: win32.Ref, reading: Option<win32.Ref> = .None, how: http.Method, idle: u64, total: u64, began: u64, left: Option<u64> }
+
+struct Place { gen: u32 = 0, open: Option<Open> = .None, url: str = "" }
+
+struct Desk { keeps: bool, cap: http.BodyMintCap, client: Option<win32.Ref> = .None, places: Vec<Place> = [] }
+
+/// Answers are kept on disk as their server allows, and are given again without the network or after asking whether they still hold.
+pub layer Keeping: http.Client needs { Net, std.tasks.Tasks, std.sys.Clock } {
+    let desk: std.sync.Mutex<Desk> = new_desk(true)
+    defer close(desk)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { opened(desk, req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { more(desk, handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { shut(desk, move handle) }
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { every(desk, reqs) }
+}
+/// Nothing of it stays.
+pub layer Forgetting: http.Client needs { Net, std.tasks.Tasks, std.sys.Clock } {
+    let desk: std.sync.Mutex<Desk> = new_desk(false)
+    defer close(desk)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { opened(desk, req)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { more(desk, handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { shut(desk, move handle) }
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { every(desk, reqs) }
+}
+
+fn new_desk(keeps: bool) -> std.sync.Mutex<Desk> needs { Net } {
+    // For the threads of jobs, which have not begun with COM. It holds until the program ends.
+    let _ = try com.co_increment_mta_usage()
+    std.sync.Mutex.new(Desk { keeps, cap: http.next_client_issuer() })
+}
+
+fn close(desk: std.sync.Mutex<Desk>) needs { Net } {
+    desk.with { mut d =>
+        for p in d.places { if p.open is .Some(o) { o.end() } }
+        d.places.clear()
+        if d.client is .Some(c) { drop_ref(c) }
+        d.client = .None
+    }
+}
+
+fn drop_ref(r: win32.Ref) needs { Net } { win32.adopted<win32.IUnknown>(r).release() }
+
+fn give_up(what: winrt.IAsyncInfo) needs { Net } { let _ = try what.cancel() }
+
+fn refused(how: http.Method, url: str, move kind: http.RequestError) -> http.ClientError { .Request { method: how, url: url.clone(), kind } }
+
+fn is_told_to_stop() -> bool needs { std.tasks.Tasks } { scope { std.tasks.scope_token().is_cancelled() } }
+
+/// To get through and to be answered; 0 for as long as it takes.
+fn both(connect: u64, headers: u64) -> u64 { if connect == 0 || headers == 0 { 0 } else { connect + headers } }
+
+fn now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+// -- Asking --------------------------------------------------------------------------
+
+fn opened(desk: std.sync.Mutex<Desk>, req: http.ClientRequest) -> http.OpenedResponse needs { Net, std.tasks.Tasks, std.sys.Clock } fails { http.ClientError } {
+    let began = now()
+    let asking = try begin(desk, req)
+    let op = match move asking {
+        .Ok(.Some(it)) => it
+        .Ok(.None) => fail refused(req.method, req.url, .InvalidUrl { detail: "not an address" })
+        .Err(e) => fail refused(req.method, req.url, wrong(e, req.url, false))
+    }
+    defer op.release()
+    errdefer give_up(op.get().as_async_info())
+    let within = both(req.timeout.connect_ms, req.timeout.headers_ms)
+    loop {
+        let is_done = try { op.get().wait(SLICE)? } catch { e => fail refused(req.method, req.url, wrong(e, req.url, false)) }
+        if is_done { break }
+        if is_told_to_stop() { fail refused(req.method, req.url, .Cancelled) }
+        let age = now() - began
+        if req.timeout.total_ms != 0 && age >= req.timeout.total_ms { fail refused(req.method, req.url, .Timeout { phase: .Total }) }
+        if within != 0 && age >= within { fail refused(req.method, req.url, .Timeout { phase: .Header }) }
+    }
+    let (status, heads, o) = try { answered(op.get(), req, began)? } catch { e => fail refused(req.method, req.url, wrong(e, req.url, false)) }
+    let (cap, slot, gen) = desk.with { mut d => d.seat(o, req.url) }
+    http.OpenedResponse.new(status, move heads, http.BodyHandle.mint(cap, slot, gen))
+}
+
+/// None if it goes nowhere that one could ask.
+fn begin(desk: std.sync.Mutex<Desk>, req: http.ClientRequest) -> Option<win32.Owned<windows_web.HttpResponseMessageOperationWithHttpProgress>> needs { Net } fails { win32.Error } {
+    let url = try { winrt.Uri.new(req.url)? } catch { _ => return .None }
+    defer url.release()
+    let scheme = url.get().scheme_name()?
+    if url.get().host()?.is_empty() || !(scheme == "https" || scheme == "http") { return .None }
+    let how = windows_web.HttpMethod.new(http.method_name(req.method))?
+    defer how.release()
+    let q = windows_web.HttpRequestMessage.new_2(how.get(), url.get())?
+    defer q.release()
+    fill(q.get(), req)?
+    let client: Result<win32.Ref, win32.Error> = desk.with { mut d => try d.client_of() }
+    .Some(win32.Interface.wrap<windows_web.HttpClient>(client?).send_request_with_option_async(q.get(), .ResponseHeadersRead)?)
+}
+
+fn fill(q: windows_web.HttpRequestMessage, req: http.ClientRequest) needs { Net } fails { win32.Error } {
+    let bytes: [u8] = match req.body { .Empty => [], .Bytes { data } => data.view_of(), .Text { data } | .Json { data } => std.bytes.of_str(data) }
+    let heads = q.headers()?
+    defer heads.release()
+    // What is said of a body goes with the body.
+    let has_body = bytes.len > 0 || req.method is .Post | .Put | .Patch
+    if has_body {
+        let raw = if bytes.len > 0 { windows_core.CryptographicBuffer.create_from_byte_array(bytes)?.into_ref() } else { windows_core.Buffer.new(1)?.into_ref() }
+        let buffer = win32.adopted<windows_core.IBuffer>(raw)
+        defer buffer.release()
+        let content = windows_web.HttpBufferContent.from_buffer(buffer.get())?
+        defer content.release()
+        q.set_content(content.get())?
+        let about = content.get().as_http_content().headers()?
+        defer about.release()
+        for h in req.headers.entries() {
+            let low = std.text.lower(h.name)
+            if low.starts_with("content-") && low != "content-length" { let _ = about.get().try_append_without_validation(h.name, std.bytes.to_str(h.value.view_of()) ?? "")? }
+        }
+        if !req.headers.contains("Content-Type") && req.body.default_content_type() is .Some(t) { let _ = about.get().try_append_without_validation("Content-Type", t)? }
+    }
+    // Windows says nothing of its own here, and some servers turn away who does not say what they are.
+    if !req.headers.contains("User-Agent") { let _ = heads.get().try_append_without_validation("User-Agent", "Blood (Windows)")? }
+    for h in req.headers.entries() {
+        if !std.text.lower(h.name).starts_with("content-") { let _ = heads.get().try_append_without_validation(h.name, std.bytes.to_str(h.value.view_of()) ?? "")? }
+    }
+}
+
+fn Desk.client_of(mut d: Desk) -> win32.Ref needs { Net } fails { win32.Error } {
+    if d.client is .Some(c) { return c }
+    let f = windows_web.HttpBaseProtocolFilter.new()?
+    defer f.release()
+    // One step at a time: where it leads is for the caller to follow. Cookies are the business of a layer around this one, if of anybody.
+    f.get().set_allow_auto_redirect(false)?
+    f.get().set_allow_ui(false)?
+    f.get().set_cookie_usage_behavior(.NoCookies)?
+    if !d.keeps {
+        let c = f.get().cache_control()?
+        defer c.release()
+        c.get().set_read_behavior(.NoCache)?
+        c.get().set_write_behavior(.NoCache)?
+    }
+    let made = windows_web.HttpClient.new(f.get())?.into_ref()
+    d.client = .Some(made)
+    made
+}
+
+fn Desk.seat(mut d: Desk, o: Open, url: str) -> (http.BodyMintCap, u32, u32) {
+    let free = d.places.len()
+    for i in 0..d.places.len() { if d.places[i].open is .None { free = i; break } }
+    if free == d.places.len() { d.places.push(Place {}) }
+    let gen = d.places[free].gen + 1
+    d.places[free] = Place { gen, open: .Some(o), url: url.clone() }
+    (d.cap, free.to_u32(), gen)
+}
+
+// -- The answer ----------------------------------------------------------------------
+
+fn answered(op: windows_web.HttpResponseMessageOperationWithHttpProgress, req: http.ClientRequest, began: u64) -> (u16, http.ClientHeaders, Open) needs { Net } fails { win32.Error } {
+    let answer = op.results()?
+    errdefer answer.release()
+    let status = answer.get().status_code()?.to_raw().to_u16()
+    let content = answer.get().content()?
+    defer content.release()
+    let all: Vec<(str, str)> = []
+    {
+        let h = answer.get().headers()?
+        defer h.release()
+        pairs(h.get().first()?, mut all)?
+        let c = content.get().headers()?
+        defer c.release()
+        pairs(c.get().first()?, mut all)?
+    }
+    // The system unpacks it, and then its length was another one.
+    let packed = false
+    for (name, _) in all { if std.text.lower(name) == "content-encoding" { packed = true } }
+    let heads = http.ClientHeaders.new()
+    let left: Option<u64> = .None
+    for (name, value) in all {
+        let low = std.text.lower(name)
+        if packed && (low == "content-encoding" || low == "content-length") { continue }
+        if low == "content-length" && !(req.method is .Head) && status != 204 && status != 304 { left = try std.num.parse_u64(value) }
+        // One that nobody may send is left out.
+        let values: Vec<str> = if low == "set-cookie" { cookies(value) } else { [value.clone()] }
+        for v in values { try { heads.append(name, v)? } catch { _ => {} } }
+    }
+    // It is there at once, for only the head was waited for.
+    let getting = content.get().read_as_input_stream_async()?
+    defer getting.release()
+    while !getting.get().wait(1000)? {}
+    let from = getting.get().results()?
+    (status, move heads, Open { answer: answer.into_ref(), from: from.into_ref(), how: req.method, idle: req.timeout.idle_ms, total: req.timeout.total_ms, began, left })
+}
+
+fn pairs(move from: win32.Owned<winrt.TextTextPairIterator>, mut to: Vec<(str, str)>) needs { Net } fails { win32.Error } {
+    defer from.release()
+    let is_there = from.get().has_current()?
+    while is_there {
+        let p = from.get().current()?
+        defer p.release()
+        to.push((p.get().key()?, p.get().value()?))
+        is_there = from.get().move_next()?
+    }
+}
+
+/// Several cookies come as one header. A comma is between two of them if a name and "=" come after it, which is not so in a date.
+fn cookies(all: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in std.text.split(all, ",") {
+        let name = std.text.split(piece, ";")[0]
+        let first = name.contains("=") && !std.text.trim(std.text.split(name, "=")[0]).contains(" ")
+        if first || out.is_empty() { out.push(std.text.trim(piece).clone()) } else { let n = out.len() - 1; out[n].push(","); out[n].push(piece) }
+    }
+    out
+}
+
+test "a comma in a date is not between two cookies" {
+    assert cookies("a=1; Expires=Wed, 21 Oct 2099 07:28:00 GMT, b=2, c=x=y; Path=/") == ["a=1; Expires=Wed, 21 Oct 2099 07:28:00 GMT", "b=2", "c=x=y; Path=/"]
+    assert cookies("a=1") == ["a=1"]
+}
+
+fn Open.end(o: Open) needs { Net } {
+    if o.reading is .Some(r) {
+        let op = win32.adopted<windows_core.BufferOperationWithU32>(r)
+        give_up(op.get().as_async_info())
+        op.release()
+    }
+    drop_ref(o.from)
+    drop_ref(o.answer)
+}
+
+fn Desk.at(d: Desk, who: Option<(u32, u32)>) -> Option<u64> {
+    let .Some((slot, gen)) = who else { return .None }
+    let i = slot.to_u64()
+    if i < d.places.len() && d.places[i].gen == gen && d.places[i].open is .Some(_) { .Some(i) } else { .None }
+}
+
+fn more(desk: std.sync.Mutex<Desk>, handle: http.BodyHandle, most: u64) -> http.ClientBodyChunk needs { Net, std.tasks.Tasks, std.sys.Clock } fails { http.ClientError } {
+    let found: Option<(u64, Open, str)> = desk.with { mut d =>
+        let i = d.at(http.BodyHandle.parts(d.cap, handle)) ?? return .None
+        let o = d.places[i].open ?? return .None
+        .Some((i, o, d.places[i].url.clone()))
+    }
+    let .Some((i, o, url)) = found else { fail http.invalid_body_handle_error(.Get, "", "this is not open here") }
+    // Whoever has the handle is the only one to read, so nobody else changes it meanwhile.
+    let op = o.reading ?? {
+        let r = try { o.read(most)? } catch { e => fail refused(o.how, url, wrong(e, url, true)) }
+        o.reading = .Some(r)
+        desk.with { mut d => d.places[i].open = .Some(o) }
+        r
+    }
+    let since = now()
+    loop {
+        let is_done = try { win32.Interface.wrap<windows_core.BufferOperationWithU32>(op).wait(SLICE)? } catch { e => fail refused(o.how, url, wrong(e, url, true)) }
+        if is_done { break }
+        if is_told_to_stop() { fail refused(o.how, url, .Cancelled) }
+        let t = now()
+        if o.total != 0 && t - o.began >= o.total { fail refused(o.how, url, .Timeout { phase: .Total }) }
+        if o.idle != 0 && t - since >= o.idle { fail refused(o.how, url, .Timeout { phase: .Idle }) }
+    }
+    let data = try { read(op)? } catch { e => fail refused(o.how, url, wrong(e, url, true)) }
+    // At its end one may ask again and is told the same.
+    if data.is_empty() {
+        if o.left is .Some(n) && n > 0 { fail refused(o.how, url, .BodyRead { detail: "it broke off, $n bytes before its end" }) }
+        return http.ClientBodyChunk { done: true }
+    }
+    drop_ref(op)
+    o.reading = .None
+    if o.left is .Some(n) { o.left = .Some(if n > data.len() { n - data.len() } else { 0 }) }
+    desk.with { mut d => d.places[i].open = .Some(o) }
+    http.ClientBodyChunk { data }
+}
+
+/// Asks for the next piece.
+fn Open.read(o: Open, most: u64) -> win32.Ref needs { Net } fails { win32.Error } {
+    let n = std.num.min(std.num.max(most, 1), PIECE).to_u32()
+    let into = windows_core.Buffer.new(n)?
+    defer into.release()
+    win32.Interface.wrap<windows_core.IInputStream>(o.from).read_async(into.get(), n, std.Flags.of(windows_core.InputStreamOptions.Partial))?.into_ref()
+}
+
+fn read(op: win32.Ref) -> Vec<u8> needs { Net } fails { win32.Error } {
+    let b = win32.Interface.wrap<windows_core.BufferOperationWithU32>(op).results()?
+    defer b.release()
+    if b.get().length()? == 0 { [] } else { windows_core.CryptographicBuffer.copy_to_byte_array(b.get())? }
+}
+
+fn shut(desk: std.sync.Mutex<Desk>, move handle: http.BodyHandle) needs { Net } {
+    let o: Option<Open> = desk.with { mut d =>
+        let i = d.at(http.BodyHandle.unpack(d.cap, move handle)) ?? return .None
+        let o = d.places[i].open
+        d.places[i] = Place { gen: d.places[i].gen }
+        o
+    }
+    if o is .Some(it) { it.end() }
+}
+
+/// The errors of WinINet have no words in the list of the system.
+fn said(e: win32.Error) -> str needs { Net } {
+    let text = e.message()
+    if !text.is_empty() { return text }
+    let more = std.text.trim(winrt.why())
+    if more.is_empty() { "error ${e.code.to_u32() & 0xFFFF} of Windows" } else { more.clone() }
+}
+
+/// What the system says went wrong, in the words of `http`: `is_retryable` and `http.Client.Retry` go by them. The numbers are those of
+/// WinINet, `ERROR_INTERNET_…`.
+fn wrong(e: win32.Error, url: str, reading: bool) -> http.RequestError needs { Net } {
+    let detail = said(e)
+    // Another part of the system than WinINet.
+    if e.code.to_u32() >> 16 != 0x8007 { return if e.is(0x80004004) { .Cancelled } else if reading { .BodyRead { detail } } else { .Transport { detail } } }
+    match e.code.to_u32() & 0xFFFF {
+        12017 | 1223 | 995 => .Cancelled
+        12005 | 12006 => .InvalidUrl { detail }
+        12002 => .Timeout { phase: if reading { .Idle } else { .Header } }
+        12007 => .Dns { host: host_of(url), detail }
+        12029 | 12163 | 12164 => .Connect { detail }
+        12157 | 12175 => .Tls { kind: .Handshake, detail }
+        12037 => .Tls { kind: .Expired, detail }
+        12038 => .Tls { kind: .HostnameMismatch, detail }
+        12045 => .Tls { kind: .UnknownCa, detail }
+        12055 | 12169 | 12170 => .Tls { kind: .BadCert, detail }
+        _ => if reading { .BodyRead { detail } } else { .Transport { detail } }
+    }
+}
+
+fn host_of(url: str) -> str { try { http.parse_url(url)?.host } catch { _ => "" } }
+
+/// One after the other. For several at once use several jobs, or `fork`.
+fn every(desk: std.sync.Mutex<Desk>, reqs: [http.ClientRequest]) -> Vec<Result<http.ClientResponse, http.ClientError>> needs { Net, std.tasks.Tasks, std.sys.Clock } {
+    let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+    let kept: u64 = 0
+    for r in reqs {
+        let one = try whole(desk, r, kept)
+        if one is .Ok(a) { kept += a.body.len() }
+        out.push(move one)
+    }
+    out
+}
+
+fn whole(desk: std.sync.Mutex<Desk>, req: http.ClientRequest, kept: u64) -> http.ClientResponse needs { Net, std.tasks.Tasks, std.sys.Clock } fails { http.ClientError } {
+    let (status, headers, handle) = http.OpenedResponse.into_parts(opened(desk, req)?)
+    defer shut(desk, move handle)
+    let body: Vec<u8> = []
+    loop {
+        let c = more(desk, handle, http.client_batch_next_read(http.client_batch_budget(req, body.len(), kept)))?
+        http.client_batch_append(req, status, headers, kept, mut body, c.data.view_of())?
+        if c.done { break }
+    }
+    http.ClientResponse { status, headers, body, method: req.method, url: req.url.clone() }
+}

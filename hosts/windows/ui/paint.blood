@@ -1,0 +1,237 @@
+/// What a box shows by itself and WinUI's `Border` cannot, in the order of CSS: shadows, background, shadows inside, border, outline. As in
+/// `ui_gtk`, with Direct2D in place of GSK.
+namespace ui_winui
+
+/// `fine` is how many pixels there are to a unit.
+fn Hand.paint_box(h: Hand, v: fabric.NodeVisuals, box: Area, fine: f64) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let corners = Corners.of(v, box.width, box.height)
+    let shape = h.outline(false, { s => trace_box(s, box, corners) })?
+    defer let_go(shape)
+    h.shadows_around(v, box, corners)?
+    if is_seen(v.background) { h.fill_with(shape, v.background)? }
+    if v.gradient is .Some(g) { h.fade(g, shape, box, fine)? }
+    if v.paint is .Some(p) { h.wash(p, shape, box, fine)? }
+    let edges = border_of(v)
+    h.shadows_inside(v, box.within(edges), corners.within(edges))?
+    h.edge(v, box, corners)?
+    h.outline_around(v, box, corners)?
+}
+
+fn Hand.shadows_around(h: Hand, v: fabric.NodeVisuals, box: Area, corners: Corners) needs { Kit, std.Unsafe } fails { win32.Error } {
+    if !v.shadows.any({ s => !s.inset && is_seen(s.color) }) { return }
+    // There is none below the box, which matters only where light goes through it.
+    let open = (v.background & 255u32) != 255u32
+    if open {
+        let beside = h.outline(true, { s => trace_box(s, box.grown(1.0e5), Corners { tl: 0.0, tr: 0.0, br: 0.0, bl: 0.0 }); trace_box(s, box, corners) })?
+        h.enter(beside)
+        let_go(beside)
+    }
+    let done = try {
+        for i in 0..v.shadows.len() {
+            // The first in CSS is on top.
+            let one = v.shadows[v.shadows.len() - 1 - i]
+            if one.inset || !is_seen(one.color) { continue }
+            let shape = h.outline(false, { s => trace_box(s, box.grown(one.spread).moved(one.dx, one.dy), corners.grown(one.spread)) })?
+            defer let_go(shape)
+            h.blurred(shape, one.color, one.blur.max(0.0) / 2.0)?
+        }
+    }
+    if open { h.leave() }
+    if done is .Err(e) { fail e }
+}
+
+fn Hand.shadows_inside(h: Hand, v: fabric.NodeVisuals, box: Area, corners: Corners) needs { Kit, std.Unsafe } fails { win32.Error } {
+    if !v.shadows.any({ s => s.inset && is_seen(s.color) }) { return }
+    let mask = h.outline(false, { s => trace_box(s, box, corners) })?
+    h.enter(mask)
+    let_go(mask)
+    let done = try {
+        for i in 0..v.shadows.len() {
+            let one = v.shadows[v.shadows.len() - 1 - i]
+            if !one.inset || !is_seen(one.color) { continue }
+            // What throws it is all that is around the hole.
+            let far = one.blur.max(0.0) * 2.0 + one.spread.abs() + one.dx.abs() + one.dy.abs() + 8.0
+            let shape = h.outline(true, { s =>
+                trace_box(s, box.grown(far), Corners { tl: 0.0, tr: 0.0, br: 0.0, bl: 0.0 })
+                trace_box(s, box.grown(-one.spread).moved(one.dx, one.dy), corners.grown(-one.spread))
+            })?
+            defer let_go(shape)
+            h.blurred(shape, one.color, one.blur.max(0.0) / 2.0)?
+        }
+    }
+    h.leave()
+    if done is .Err(e) { fail e }
+}
+
+/// Stops between 0 and 1, none before the one in front of it.
+fn in_order(stops: [(u32, f64)]) -> Vec<(u32, f64)> {
+    let out: Vec<(u32, f64)> = []
+    let last: f64 = 0.0
+    for (color, place) in fabric.css_gradient_stops(stops) {
+        last = last.max(place).min(1.0)
+        out.push((color, last))
+    }
+    out
+}
+
+fn Hand.fade(h: Hand, g: fabric.Gradient, shape: win32.Ref, box: Area, fine: f64) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let stops = in_order([(p.color, p.position) for p in g.stops])
+    if stops.is_empty() || box.width <= 0.0 || box.height <= 0.0 { return }
+    match g.shape {
+        .Linear { degrees } => h.wash_along(degrees, stops, shape, box)?
+        .Corner { right, down } => h.wash_along(fabric.corner_degrees(right, down, box.width, box.height), stops, shape, box)?
+        .Radial { circle, size, x, y } => {
+            let (cx, cy) = (x.at(box.width, box.height), y.at(box.width, box.height))
+            let (rx, ry) = fabric.gradient_radii(circle, size, cx, cy, box.width, box.height)
+            h.wash_around(cx, cy, rx, ry, stops, shape, box)?
+        }
+        .Conic { degrees, x, y } => {
+            // Direct2D has none.
+            let part = fine.min(1024.0 / box.width.max(box.height))
+            let (columns, rows) = (std.f64.ceil(box.width * part).to_u64(), std.f64.ceil(box.height * part).to_u64())
+            let bitmap = h.bitmap(ui_host.around_pixels([ui_host.Stop { at: s.1, color: s.0 } for s in stops], (degrees - 90.0) / 180.0 * std.f64.PI, x.at(box.width, box.height) * part, y.at(box.width, box.height) * part, columns, rows), columns, rows)?
+            defer bitmap.release()
+            let brush = h.tiled(bitmap.get(), box.x, box.y, part)?
+            h.fill(shape, brush)
+            let_go(brush)
+        }
+    }
+}
+
+fn Hand.wash_along(h: Hand, degrees: f64, stops: [(u32, f64)], shape: win32.Ref, box: Area) needs { Kit } fails { win32.Error } {
+    let (from, to) = fabric.gradient_line(degrees, box.width, box.height)
+    let brush = h.along((box.x + from.0, box.y + from.1), (box.x + to.0, box.y + to.1), stops, 1.0)?
+    h.fill(shape, brush)
+    let_go(brush)
+}
+
+fn Hand.wash_around(h: Hand, x: f64, y: f64, rx: f64, ry: f64, stops: [(u32, f64)], shape: win32.Ref, box: Area) needs { Kit } fails { win32.Error } {
+    if rx <= 0.0 || ry <= 0.0 { h.fill_with(shape, stops[stops.len() - 1].0)?; return }
+    let brush = h.around(box.x + x, box.y + y, rx, ry, stops, 1.0)?
+    h.fill(shape, brush)
+    let_go(brush)
+}
+
+/// Several images, the first on top, or one that repeats.
+fn Hand.wash(h: Hand, p: fabric.BackgroundPaint, shape: win32.Ref, box: Area, fine: f64) needs { Kit, std.Unsafe } fails { win32.Error } {
+    if box.width <= 0.0 || box.height <= 0.0 { return }
+    if p.tile_size() is .Some((width, height)) {
+        // A very large one is painted coarser and stretched, or it would take a second.
+        let part = fine.min(std.f64.sqrt(4.0e6 / (width * height).max(1.0)))
+        let (columns, rows) = (std.f64.round(width * part).to_u64(), std.f64.round(height * part).to_u64())
+        if columns == 0 || rows == 0 { return }
+        let bitmap = h.bitmap(p.rasterize(columns, rows, part), columns, rows)?
+        defer bitmap.release()
+        let brush = h.tiled(bitmap.get(), box.x, box.y, part)?
+        h.fill(shape, brush)
+        let_go(brush)
+        return
+    }
+    for i in 0..p.layers.len() {
+        let l = p.layers[p.layers.len() - 1 - i]
+        let stops = in_order(l.full_stops(box.width, box.height))
+        if stops.is_empty() { continue }
+        match l.degrees_in(box.width, box.height) {
+            .Some(degrees) => h.wash_along(degrees, stops, shape, box)?
+            .None => { let (x, y, rx, ry) = l.radial_geometry(box.width, box.height); h.wash_around(x, y, rx, ry, stops, shape, box)? }
+        }
+    }
+}
+
+fn Hand.edge(h: Hand, v: fabric.NodeVisuals, box: Area, corners: Corners) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let e = border_of(v)
+    let c = v.border_color
+    let (colors, style): (Vec<u32>, tailwind.BorderLineStyle) = match v.border_sides { .Some(b) => ([b.top_color, b.right_color, b.bottom_color, b.left_color], b.style), .None => ([c, c, c, c], .Solid) }
+    match style {
+        .None | .Hidden => {}
+        .Dashed | .Dotted => h.dashes(box, corners, e, colors, style)?
+        .Double => {
+            let line = taffy.Edges { top: stripe_of(e.top), right: stripe_of(e.right), bottom: stripe_of(e.bottom), left: stripe_of(e.left) }
+            let inner = taffy.Edges { top: e.top - line.top, right: e.right - line.right, bottom: e.bottom - line.bottom, left: e.left - line.left }
+            h.frame(box, corners, line, colors)?
+            h.frame(box.within(inner), corners.within(inner), line, colors)?
+        }
+        .Solid => h.frame(box, corners, e, colors)?
+    }
+}
+
+/// Lines along the inside of the four sides, in the order top, right, bottom, left. Where two colors meet, they do so from corner to corner.
+fn Hand.frame(h: Hand, box: Area, corners: Corners, e: taffy.Edges, colors: [u32]) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let widths = [e.top, e.right, e.bottom, e.left]
+    let color: Option<u32> = .None
+    let same = true
+    for i in 0..4 { if widths[i] > 0.0 { if color is .Some(c) && c != colors[i] { same = false }; color = .Some(colors[i]) } }
+    let .Some(first) = color else { return }
+    let ring = h.outline(true, { s => trace_box(s, box, corners); trace_box(s, box.within(e), corners.within(e)) })?
+    defer let_go(ring)
+    if same { if is_seen(first) { h.fill_with(ring, first)? }; return }
+    // How often the border fits until the lines from two corners meet.
+    let most: f64 = 1.0e9
+    let k = most.min(box.width / (e.left + e.right).max(1.0e-9)).min(box.height / (e.top + e.bottom).max(1.0e-9))
+    let (l, t, r, b) = (box.x, box.y, box.right(), box.bottom())
+    let inner = [(l + e.left * k, t + e.top * k), (r - e.right * k, t + e.top * k), (r - e.right * k, b - e.bottom * k), (l + e.left * k, b - e.bottom * k)]
+    let outer = [(l, t), (r, t), (r, b), (l, b)]
+    for i in 0..4 {
+        if widths[i] <= 0.0 || !is_seen(colors[i]) { continue }
+        let j = (i + 1) % 4
+        let side = h.outline(false, { s => trace_line(s, [outer[i], outer[j], inner[j], inner[i]], true) })?
+        h.enter(side)
+        let_go(side)
+        let done = try { h.fill_with(ring, colors[i])? }
+        h.leave()
+        if done is .Err(e) { fail e }
+    }
+}
+
+/// One stroke in the width of the widest side where all have a line, else one along each.
+fn Hand.dashes(h: Hand, box: Area, corners: Corners, e: taffy.Edges, colors: [u32], style: tailwind.BorderLineStyle) needs { Kit } fails { win32.Error } {
+    let widths = [e.top, e.right, e.bottom, e.left]
+    let (width, color): (f64, u32) = (0.0, 0u32)
+    let all = true
+    for i in 0..4 {
+        if widths[i] <= 0.0 { all = false }
+        if widths[i] > width && is_seen(colors[i]) { width = widths[i]; color = colors[i] }
+    }
+    if width <= 0.0 { return }
+    let half = width / 2.0
+    let line = if all { h.outline(false, { s => trace_box(s, box.grown(-half), corners.grown(-half)) })? } else {
+        let (l, t, r, b) = (box.x, box.y, box.right(), box.bottom())
+        let sides = [((l, t + half), (r, t + half)), ((r - half, t), (r - half, b)), ((l, b - half), (r, b - half)), ((l + half, t), (l + half, b))]
+        h.outline(false, { s => for i in 0..4 { if widths[i] > 0.0 { trace_line(s, [sides[i].0, sides[i].1], false) } } })?
+    }
+    defer let_go(line)
+    h.dash_along(line, width, color, style)?
+}
+
+/// Dashes are as long as Chromium's.
+fn Hand.dash_along(h: Hand, line: win32.Ref, width: f64, color: u32, style: tailwind.BorderLineStyle) needs { Kit } fails { win32.Error } {
+    let brush = h.solid(color, 1.0)?
+    defer let_go(brush)
+    if style is .Dotted { h.stroke(line, brush, width, .Round, .Round, [0.0, width * 2.0])? }
+    else { h.stroke(line, brush, width, .Butt, .Miter, if width >= 3.0 { [width * 2.0, width] } else { [width * 3.0, width * 2.0] })? }
+}
+
+/// `outline-…`: outside of the box. What is in the box is above it, which shows only if the offset is below zero.
+fn Hand.outline_around(h: Hand, v: fabric.NodeVisuals, box: Area, corners: Corners) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let .Some(o) = v.outline else { return }
+    if o.width <= 0.0 || !is_seen(o.color) { return }
+    let out = o.offset + o.width
+    let c = [o.color, o.color, o.color, o.color]
+    match o.style {
+        .None | .Hidden => {}
+        .Dashed | .Dotted => {
+            let far = out - o.width / 2.0
+            let line = h.outline(false, { s => trace_box(s, box.grown(far), corners.grown(far)) })?
+            defer let_go(line)
+            h.dash_along(line, o.width, o.color, o.style)?
+        }
+        .Double => {
+            let line = stripe_of(o.width)
+            h.frame(box.grown(out), corners.grown(out), even_edges(line), c)?
+            h.frame(box.grown(o.offset + line), corners.grown(o.offset + line), even_edges(line), c)?
+        }
+        .Solid => h.frame(box.grown(out), corners.grown(out), even_edges(o.width), c)?
+    }
+}
+
+fn even_edges(w: f64) -> taffy.Edges { taffy.Edges { top: w, right: w, bottom: w, left: w } }

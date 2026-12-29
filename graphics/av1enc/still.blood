@@ -1,0 +1,293 @@
+namespace av1enc
+
+// A whole picture: its headers, its tiles, and the filters that make up for the seams of the blocks.
+
+/// A picture of eight bits: luma, and with colors two planes of chroma of half the size both ways. Rows have no gaps.
+pub struct Picture {
+    pub wide: u64
+    pub high: u64
+    pub planes: Vec<Vec<u8>>
+}
+
+/// How a picture is written.
+@derive(Copy)
+pub struct How {
+    /// From 0 to 255: how coarse the levels are.
+    pub coarse: u64 = 100
+    /// What the numbers of the colors mean, as ISO 23091-2 lists it. Theirs is the full range.
+    pub primaries: u64 = 1
+    pub transfer: u64 = 13
+    pub matrix: u64 = 6
+    /// Whether the seams of blocks are smoothed.
+    pub smooth: bool = true
+    /// Takes three times as long for files a little smaller.
+    pub careful: bool = false
+}
+
+/// The picture as a stream of AV1, a sequence header and one frame.
+pub fn still(p: Picture, how: How) -> Vec<u8> needs { std.tasks.Tasks } { made(p, how).0 }
+
+/// The stream, and the tiles it was made from.
+fn made(p: Picture, how: How) -> (Vec<u8>, Vec<Job>) needs { std.tasks.Tasks } {
+    let f = frame_of(p, how)
+    let jobs: Vec<Job> = []
+    for y in 0..f.h.tile_rows {
+        for x in 0..f.h.tile_cols {
+            let r1 = std.num.min(f.h.row_starts[y + 1] * 16, f.h.mi_rows)
+            let c1 = std.num.min(f.h.col_starts[x + 1] * 16, f.h.mi_cols)
+            jobs.push(Job { m: new_maker(f, p, f.h.row_starts[y] * 16, r1, f.h.col_starts[x] * 16, c1) })
+        }
+    }
+    // What is usual is so for the whole picture, or its tiles would differ in quality.
+    let (sum, n) = (0.0f32, 0.0f32)
+    for j in jobs {
+        let one = usual_of(j.m.slopes, j.m.t.stride / 2)
+        sum += one.0
+        n += one.1
+    }
+    for j in mut jobs {
+        j.m.usual = std.f32.exp(sum / n)
+        if how.careful { j.m.how = CAREFUL }
+    }
+    std.tasks.par_for_chunks_mut(mut jobs, 1, |_, mut c| { c[0].m.run(f) })
+    let tiles: Vec<Vec<u8>> = []
+    for j in mut jobs { tiles.push(j.m.out.finish()) }
+    let out: Vec<u8> = []
+    unit(mut out, av1dec.OBU_SEQUENCE, sequence_bits(f.s))
+    unit(mut out, av1dec.OBU_FRAME, frame_bits(f, tiles))
+    (out, jobs)
+}
+
+// How strongly the seams of blocks are smoothed, and lines cleaned along their direction, by the step alone. The blocks do not
+// depend on it, for no picture follows that is predicted from this one.
+fn filters(mut h: av1dec.Header, mono: bool) {
+    let q = av1dec.AC_Q8[h.base_q.to_u64()].to_f32()
+    let seams = av1dec.clip(((q * 17563.0 - 290502.0) / 262144.0).to_i32(), 0, 63)
+    h.lf = [seams, seams, if mono { 0 } else { seams }, if mono { 0 } else { seams }]
+    h.cdef_damping = 3 + (h.base_q >> 6)
+    let main = std.num.clamp((q * q * 0.0000033731974 + q * 0.008070594 + 0.5187634).to_u64(), 0, 15)
+    let side = std.num.clamp((q * q * 0.0000029167343 + q * 0.0027798624 + 0.5079405).to_u64(), 0, 3)
+    h.cdef_y[0] = main * 4 + side
+    let main = std.num.clamp((q * 0.012892405 - q * q * 0.0000130790995 + 0.4925161).to_u64(), 0, 15)
+    let side = std.num.clamp((q * q * 0.0000032651783 + q * 0.00035520183 + 0.50228092).to_u64(), 0, 3)
+    h.cdef_uv[0] = main * 4 + side
+}
+
+struct Job { m: Maker }
+
+fn frame_of(p: Picture, how: How) -> av1dec.Frame {
+    let s = av1dec.Seq {
+        still: true, reduced: true, w: p.wide, h: p.high, screen: 2, integer_mv: 2, mono: p.planes.len() == 1, edge_filter: true, cdef: true,
+        primaries: how.primaries, transfer: how.transfer, matrix: how.matrix, full_range: true
+    }
+    s.w_bits = 64 - std.num.max(p.wide - 1, 1).leading_zeros()
+    s.h_bits = 64 - std.num.max(p.high - 1, 1).leading_zeros()
+    let h = av1dec.Header { w: p.wide, h: p.high, up_w: p.wide, render_w: p.wide, render_h: p.high, base_q: std.num.clamp(how.coarse, 1, 255).to_i32(), tx_select: true, delta_q: true, delta_q_shift: 2 }
+    h.mi_cols = 2 * ((p.wide + 7) >> 3)
+    h.mi_rows = 2 * ((p.high + 7) >> 3)
+    let cols = (h.mi_cols + 15) >> 4
+    let rows = (h.mi_rows + 15) >> 4
+    let (col_log, row_log) = tile_logs(cols, rows)
+    h.tile_cols = av1dec.even_tiles(mut h.col_starts, cols, col_log)
+    h.tile_rows = av1dec.even_tiles(mut h.row_starts, rows, row_log)
+    h.tile_bits = col_log + row_log
+    if how.smooth { filters(mut h, s.mono) }
+    av1dec.Frame { s, h, tools: av1dec.new_tools() }
+}
+
+/// How often the picture is halved into tiles across and down: as few times as may be, but so that a large one has a tile
+/// for every million samples, which are coded side by side.
+fn tile_logs(cols: u64, rows: u64) -> (u64, u64) {
+    let across = av1dec.tile_log2(64, cols)
+    let down = std.num.max(across, av1dec.tile_log2(2304, rows * cols)) - across
+    while across + down < 5 && (cols * rows) >> (across + down) >= 512 {
+        if cols >> across > rows >> down { across += 1 } else { down += 1 }
+    }
+    (across, down)
+}
+
+fn new_maker(f: av1dec.Frame, p: Picture, r0: u64, r1: u64, c0: u64, c1: u64) -> Maker {
+    let t = av1dec.new_tile(f, [], av1dec.default_probs(f.h.base_q), r0, r1, c0, c1)
+    let from: Vec<av1dec.Plane> = []
+    for i in 0..p.planes.len() {
+        let (sx, sy) = f.s.halves(i)
+        let of = t.planes[i]
+        let data = Vec.filled<u16>(of.data.len(), 0)
+        let (w, h) = ((p.wide + sx) >> sx, (p.high + sy) >> sy)
+        let (x0, y0) = (c0 * 4 >> sx, r0 * 4 >> sy)
+        for y in 0..data.len() / of.stride {
+            let row = p.planes[i][std.num.min(y0 + y, h - 1) * w..(std.num.min(y0 + y, h - 1) + 1) * w]
+            let to = data.slice_mut(y * of.stride, y * of.stride + of.stride)
+            let n = std.num.min(w - x0, of.stride)
+            for x in 0..n { to[x] = row[x0 + x].to_u16() }
+            let last = to[n - 1]
+            for x in n..to.len() { to[x] = last }
+        }
+        from.push(av1dec.Plane { data, stride: of.stride, w: of.w, h: of.h })
+    }
+    let stride = t.stride
+    let slopes = slopes_of(from[0])
+    let m = Maker {
+        t, from, base: f.h.base_q, q: f.h.base_q, usual: 0.0, weight: steps_of(f)[0].weight, slopes, how: Effort {}, prices: new_prices(), forward: new_forward(), room: new_room(), differ: Vec.filled<i16>(64 * 64, 0),
+        best_hits: Vec.filled<u32>(1024, 0), up: Vec.filled<Side>(stride, Side {}), keeps: [new_keep(), new_keep(), new_keep(), new_keep(), new_keep()], steps: steps_of(f),
+        up_out: Vec.filled<Side>(stride, Side {})
+    }
+    for _ in 0..3 {
+        m.coef_up_out.push(Vec.filled<u8>(stride, 0))
+        m.coef_left_out.push(Vec.filled<u8>(32, 0))
+    }
+    m
+}
+
+// The logarithms of the change in all superblocks, added up, and how many they are.
+fn usual_of(slopes: [[f32; 3]], across: u64) -> (f32, f32) {
+    let (sum, n) = (0.0f32, 0.0f32)
+    for r in 0..slopes.len() / across / 8 {
+        for c in 0..across / 8 {
+            let one: f32 = 0.0
+            for y in r * 8..r * 8 + 8 { for v in slopes[y * across + c * 8..y * across + c * 8 + 8] { one += v[0] + v[1] } }
+            sum += std.f32.ln(one / 4096.0 + 20.0)
+            n += 1.0
+        }
+    }
+    (sum, n)
+}
+
+// ---- headers ----
+
+/// One unit of the stream with its size.
+fn unit(mut out: Vec<u8>, kind: u64, body: [u8]) {
+    out.push((kind << 3 | 2).to_u8())
+    let n = body.len()
+    while n > 127 {
+        out.push((n & 127 | 128).to_u8())
+        n = n >> 7
+    }
+    out.push(n.to_u8())
+    for b in body { out.push(b) }
+}
+
+fn sequence_bits(s: av1dec.Seq) -> Vec<u8> {
+    let b = Plain {}
+    b.put(s.profile, 3)
+    b.flag(s.still)
+    b.flag(s.reduced)
+    b.put(level(s.w, s.h), 5)
+    b.put(s.w_bits - 1, 4)
+    b.put(s.h_bits - 1, 4)
+    b.put(s.w - 1, s.w_bits)
+    b.put(s.h - 1, s.h_bits)
+    b.flag(s.sb128)
+    b.flag(s.filter_intra)
+    b.flag(s.edge_filter)
+    b.flag(false)
+    b.flag(s.cdef)
+    b.flag(s.restoration)
+    b.flag(false)
+    b.flag(s.mono)
+    b.flag(true)
+    b.put(s.primaries, 8)
+    b.put(s.transfer, 8)
+    b.put(s.matrix, 8)
+    b.flag(s.full_range)
+    if !s.mono {
+        b.put(0, 2)
+        b.flag(false)
+    }
+    b.flag(false)
+    b.flag(true)
+    b.align()
+    b.out
+}
+
+/// The level that a decoder must have for a picture of this size.
+pub fn level(wide: u64, high: u64) -> u64 {
+    let area = wide * high
+    let sizes: [[u64; 4]; 7] = [
+        [147456, 2048, 1152, 0], [278784, 2816, 1584, 1], [665856, 4352, 2448, 4], [1065024, 5504, 3096, 5],
+        [2359296, 6144, 3456, 8], [8912896, 8192, 4352, 12], [35651584, 16384, 8704, 16]
+    ]
+    for one in sizes { if area <= one[0] && wide <= one[1] && high <= one[2] { return one[3] } }
+    31
+}
+
+fn frame_bits(f: av1dec.Frame, tiles: [Vec<u8>]) -> Vec<u8> {
+    let h = f.h
+    let b = Plain {}
+    b.flag(false)
+    b.flag(h.screen)
+    if h.screen { b.flag(false) }
+    b.flag(false)
+    if h.screen { b.flag(false) }
+    tile_bits(f, mut b)
+    b.put(h.base_q.to_u64(), 8)
+    b.offset(h.q_dc[0])
+    if !f.s.mono {
+        b.offset(h.q_dc[1])
+        b.offset(h.q_ac[1])
+    }
+    b.flag(false)
+    b.flag(false)
+    b.flag(h.delta_q)
+    if h.delta_q {
+        b.put(h.delta_q_shift, 2)
+        b.flag(false)
+    }
+    b.put(h.lf[0].to_u64(), 6)
+    b.put(h.lf[1].to_u64(), 6)
+    if !f.s.mono && (h.lf[0] != 0 || h.lf[1] != 0) {
+        b.put(h.lf[2].to_u64(), 6)
+        b.put(h.lf[3].to_u64(), 6)
+    }
+    b.put(h.sharpness.to_u64(), 3)
+    b.flag(false)
+    if f.s.cdef {
+        b.put((h.cdef_damping - 3).to_u64(), 2)
+        b.put(h.cdef_bits, 2)
+        for i in 0..1u64 << h.cdef_bits {
+            b.put(h.cdef_y[i], 6)
+            if !f.s.mono { b.put(h.cdef_uv[i], 6) }
+        }
+    }
+    b.flag(h.tx_select)
+    b.flag(h.reduced_tx)
+    b.align()
+    if tiles.len() > 1 {
+        b.flag(false)
+        b.align()
+    }
+    let out = b.out
+    for i in 0..tiles.len() {
+        if i + 1 < tiles.len() { for k in 0u64..4 { out.push(((tiles[i].len() - 1) >> (8 * k) & 255).to_u8()) } }
+        for v in tiles[i] { out.push(v) }
+    }
+    out
+}
+
+fn Plain.offset(mut b: Plain, v: i32) {
+    b.flag(v != 0)
+    if v != 0 { b.put((v & 127).to_u64(), 7) }
+}
+
+// Tiles of even sizes: how often they are halved past what the size of the picture asks for.
+fn tile_bits(f: av1dec.Frame, mut b: Plain) {
+    let h = f.h
+    let cols = (h.mi_cols + 15) >> 4
+    let rows = (h.mi_rows + 15) >> 4
+    let least = av1dec.tile_log2(64, cols)
+    let all = std.num.max(least, av1dec.tile_log2(2304, rows * cols))
+    let col_log = av1dec.tile_log2(1, h.tile_cols)
+    let row_log = av1dec.tile_log2(1, h.tile_rows)
+    b.flag(true)
+    b.more(col_log, least, av1dec.tile_log2(1, std.num.min(cols, 64)))
+    b.more(row_log, if all > col_log { all - col_log } else { 0 }, av1dec.tile_log2(1, std.num.min(rows, 64)))
+    if h.tile_bits > 0 {
+        b.put(0, h.tile_bits)
+        b.put(3, 2)
+    }
+}
+
+fn Plain.more(mut b: Plain, v: u64, least: u64, most: u64) {
+    for _ in least..v { b.flag(true) }
+    if v < most { b.flag(false) }
+}

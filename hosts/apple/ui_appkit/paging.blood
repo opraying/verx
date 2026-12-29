@@ -1,0 +1,161 @@
+/// Holding the scroll bar beside its knob: page after page towards the pointer. As with the knob, AppKit would do it in a loop of
+/// its own, and what goes by the scroll would wait. The times and the way it moves are those of AppKit, measured on macOS 27.
+namespace ui_appkit
+
+/// From the press to the second page, and from one page to the next after that, in milliseconds.
+const PAGE_DELAY: f64 = 500.0
+const PAGE_PERIOD: f64 = 50.0
+/// How long a page takes, where the system lets scrolling be smooth.
+const PAGE_GLIDE: f64 = 200.0
+
+/// A page on its way since `start`. Those that overlap add up.
+@derive(Copy)
+struct Leaf { start: f64, by: f64 }
+
+/// There is a reference to `bar`: what it scrolls may leave meanwhile. Lengths along the bar are measured with every page, since
+/// what is scrolled may grow.
+struct Paging {
+    bar: objc.Ref
+    /// The button is down, and where the pointer is along the bar.
+    held: bool = true
+    pointer: f64
+    /// Where the knob is at the start, how long it is, and how far it can go.
+    lead: f64 = 0.0
+    long: f64 = 0.0
+    room: f64 = 1.0
+    /// How far there is to scroll, and how far one page goes.
+    range: f64 = 0.0
+    page: f64 = 0.0
+    /// Where the pages that are over have led, and where all of them will.
+    base: f64
+    to: f64
+    /// Where it was put last. If it is not there any more, somebody else scrolled.
+    put: f64
+    leaves: Vec<Leaf> = []
+    smooth: bool
+    /// When the first page after the delay is due, and the next one.
+    first: f64
+    next: Option<f64> = .None
+}
+
+/// How far `bar` has scrolled what it is for, how far there is to go, and how far a page goes: what is seen less a little.
+fn extent_of(bar: objc.Ref) -> Option<(f64, f64, f64)> needs { Kit } {
+    let s = scrolled_by(bar)?
+    let whole = kept_some(s.document_view())?.frame().size
+    let seen = kept(s.content_view()).as_ns_view().bounds()
+    .Some(if is_upright(bar) {
+        (seen.origin.y, (whole.height - seen.size.height).max(0.0), (seen.size.height - s.vertical_page_scroll()).max(1.0))
+    } else {
+        (seen.origin.x, (whole.width - seen.size.width).max(0.0), (seen.size.width - s.horizontal_page_scroll()).max(1.0))
+    })
+}
+
+/// Whether the system lets scrolling be smooth. It does unless the user said no.
+fn scrolls_smoothly() -> bool needs { Kit } {
+    let name = foundation.NsString.from_str("NSScrollAnimationEnabled")
+    let all = kept(foundation.NsUserDefaults.standard_user_defaults())
+    let said = kept_some(all.object_for_key(name.get())) is .Some(_)
+    let on_now = !said || all.bool_for_key(name.get())
+    name.release()
+    on_now
+}
+
+/// Which way the pointer is from the knob, where that will be: -1, 1, or 0 on it.
+fn Paging.side(p: Paging) -> f64 {
+    let start = p.lead + (if p.range > 0.0 { p.to / p.range } else { 0.0 }) * p.room
+    if p.pointer < start { -1.0 } else if p.pointer >= start + p.long { 1.0 } else { 0.0 }
+}
+
+/// One page towards the pointer. False if the knob is there, or at the end.
+fn Paging.turn_page(mut p: Paging, now: f64) -> bool needs { Kit } {
+    let .Some((_, range, page)) = extent_of(p.bar) else { return false }
+    let (lead, long, room) = track_of(p.bar)
+    p.lead = lead
+    p.long = long
+    p.room = room
+    p.range = range
+    p.page = page
+    let to = (p.to + p.side() * page).max(0.0).min(range)
+    if to == p.to { return false }
+    if p.smooth { p.leaves.push(Leaf { start: now, by: to - p.to }) } else { p.base = to }
+    p.to = to
+    true
+}
+
+/// The pointer moved along the bar: it may have left the knob, and then goes on in the same beat.
+fn Paging.point_at(mut p: Paging, along: f64, now: f64) {
+    p.pointer = along
+    if p.next is .None && p.side() != 0.0 { p.next = .Some(p.first + ((now - p.first) / PAGE_PERIOD).ceil().max(0.0) * PAGE_PERIOD) }
+}
+
+/// Bring it to where it is `now`. False when it is over.
+fn Paging.go_on(mut p: Paging, now: f64) -> bool needs { Kit } {
+    let .Some((at, range, _)) = extent_of(p.bar) else { return false }
+    if (at - p.put).abs() > 1.0 { return false }
+    if p.held && p.next is .Some(t) && t <= now {
+        // Beats that were missed are not made up for.
+        let more = p.turn_page(now)
+        p.next = if more { .Some(t + (((now - t) / PAGE_PERIOD).floor() + 1.0) * PAGE_PERIOD) } else { .None }
+    }
+    let there = p.base
+    let left: Vec<Leaf> = []
+    for l in p.leaves {
+        let t = ((now - l.start) / PAGE_GLIDE).max(0.0)
+        if t >= 1.0 { p.base += l.by } else { left.push(l) }
+        let part = t.min(1.0)
+        there += l.by * part * part * (3.0 - 2.0 * part)
+    }
+    p.leaves = move left
+    let _ = scroll_bar_to(p.bar, there.max(0.0).min(range))
+    p.put = match extent_of(p.bar) { .Some(e) => e.0, .None => there }
+    p.held || !p.leaves.is_empty()
+}
+
+/// The bar was pressed beside its knob, at `along`.
+fn Stage.start_paging(mut at: Stage, bar: objc.Ref, along: f64, smooth: bool, now: f64) needs { Kit } {
+    let .Some((from, _, _)) = extent_of(bar) else { return }
+    let was = move std.mem.replace(mut at.paging, .None)
+    let p = Paging { bar: objc.Objects.retain(bar), pointer: along, base: from, to: from, put: from, smooth, first: now + PAGE_DELAY }
+    if move was is .Some(old) {
+        // One press after the other: a page more than where the last one leads.
+        if old.bar == bar { p.base = old.base; p.to = old.to; p.put = old.put; p.leaves = old.leaves.clone() }
+        objc.Objects.release(old.bar)
+    }
+    if p.turn_page(now) { p.next = .Some(p.first) }
+    at.paging = .Some(move p)
+}
+
+/// The pointer that holds the bar went to `along`, or let go.
+fn Stage.point_paging(mut at: Stage, event: appkit.NsEvent, now: f64) -> bool needs { Kit } {
+    let .Some(p) = move std.mem.replace(mut at.paging, .None) else { return false }
+    let kind = event.type_()
+    let ours = p.held && (kind == .LeftMouseDragged || kind == .LeftMouseUp)
+    if ours { p.point_at(along_bar(p.bar, event), now) }
+    // Without a button down the pointer only moves.
+    if kind == .LeftMouseUp || kind == .MouseMoved || kind == .LeftMouseDown { p.held = false }
+    at.paging = .Some(move p)
+    ours
+}
+
+fn Stage.drop_paging(mut at: Stage) needs { objc.Objects } {
+    let was = move std.mem.replace(mut at.paging, .None)
+    if move was is .Some(p) { objc.Objects.release(p.bar) }
+}
+
+/// Turn the pages that are due. Whether there was something to do.
+fn Stage.turn_pages(mut at: Stage, now: f64) -> bool needs { Kit } {
+    let .Some(p) = move std.mem.replace(mut at.paging, .None) else { return false }
+    if p.go_on(now) { at.paging = .Some(move p) } else { objc.Objects.release(p.bar) }
+    true
+}
+
+/// Whether a page is on its way, which takes every frame of the display.
+fn Stage.is_gliding(at: Stage) -> bool { match at.paging { .Some(p) => !p.leaves.is_empty(), .None => false } }
+
+/// How long the loop may wait for the next page, in seconds.
+fn Stage.page_wait(at: Stage, now: f64) -> f64 {
+    let .Some(p) = at.paging else { return FOREVER }
+    // A window that shows no frames has none to wait for.
+    let frame = if p.leaves.is_empty() { FOREVER } else { 0.05 }
+    match p.next { .Some(t) if p.held => ((t - now) / 1000.0).max(0.0).min(frame), _ => frame }
+}

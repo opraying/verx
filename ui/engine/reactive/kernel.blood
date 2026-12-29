@@ -1,0 +1,216 @@
+/// Pure-Blood reactive kernel invariants ported from `opraying/reactive/ReactiveKernel`.
+/// Covers epoch monotonicity, saturating telemetry counters, batch depth guards,
+/// the `Clean < Pending < Stale` dirty-state lattice, and the stay mask of a keyed list.
+namespace reactive
+
+pub const COUNTER_MAX: i64 = 9_223_372_036_854_775_807
+pub const GEN_MAX: u32 = 4_294_967_295u32
+pub const DEPTH_MAX: i32 = 1_000_000
+
+// ============================================================================
+// Epochs, generations, counters, batch depth
+// ============================================================================
+
+/// Saturating increment of a non-negative `i64` telemetry counter.
+@inline
+pub fn counter_sat_inc(value: i64) -> i64
+    requires value >= 0
+{
+    if (value == COUNTER_MAX) { value } else { value + 1 }
+}
+
+/// Strictly monotone epoch step (guarded below `COUNTER_MAX`).
+@inline
+pub fn epoch_next(epoch: i64) -> i64
+    requires epoch >= 0 && epoch < COUNTER_MAX
+{
+    epoch + 1
+}
+
+/// Whether a memo last stamped at `updated_at` may be re-stamped at `time`.
+@inline
+pub fn can_stamp_epoch(updated_at: i64, time: i64) -> bool {
+    updated_at <= time
+}
+
+/// Next arena generation for a recycled slot; never returns `0`.
+@inline
+pub fn generation_next(gen: u32) -> u32 {
+    if (gen >= GEN_MAX || gen == 0u32) { 1u32 } else { gen + 1u32 }
+}
+
+/// Enter one nesting level of a batch/untracked counter.
+@inline
+pub fn depth_inc(depth: i32) -> i32
+    requires depth >= 0 && depth < DEPTH_MAX
+{
+    depth + 1
+}
+
+/// Leave one nesting level of a batch/untracked counter, saturating at `0`.
+@inline
+pub fn depth_dec_saturating(depth: i32) -> i32
+    requires depth >= 0
+{
+    if (depth > 0) { depth - 1 } else { 0 }
+}
+
+/// A batch flushes exactly when nesting depth reaches `0`.
+@inline
+pub fn should_flush_at_zero(depth: i32) -> bool
+    requires depth >= 0
+{
+    depth == 0
+}
+
+// ============================================================================
+// Dirty-state lattice: Clean < Pending (Check) < Stale (Dirty)
+// ============================================================================
+
+@derive(Eq, Hash, Copy)
+pub enum NodeState {
+    Clean,
+    Stale,
+    Pending,
+}
+
+@derive(Eq, Hash, Copy)
+pub struct NotifyDecision {
+    pub next_state: NodeState,
+    pub queue_update: bool,
+    pub queue_effect: bool,
+    pub propagate: bool,
+}
+
+@derive(Eq, Hash, Copy)
+pub struct NotifyInput {
+    pub state: NodeState,
+    pub is_memo: bool,
+    pub is_lazy: bool,
+    pub disposed: bool,
+    pub queued_this_round: bool,
+}
+
+/// Decide how notifying one observer updates its state, queue membership, and propagation.
+pub fn notify_decision(input: NotifyInput) -> NotifyDecision {
+    if (input.disposed) {
+        NotifyDecision {
+            next_state: input.state,
+            queue_update: false,
+            queue_effect: false,
+            propagate: false,
+        }
+    } else if (input.is_memo) {
+        NotifyDecision {
+            next_state: .Stale,
+            queue_update: !input.is_lazy && !input.queued_this_round,
+            queue_effect: false,
+            propagate: input.state == .Clean,
+        }
+    } else {
+        NotifyDecision {
+            next_state: .Stale,
+            queue_update: false,
+            queue_effect: !input.queued_this_round,
+            propagate: input.state == .Clean,
+        }
+    }
+}
+
+@derive(Eq, Hash, Copy)
+pub enum MarkStatus {
+    Live,
+    Disposed,
+    RunningAhead,
+}
+
+/// Whether downstream marking moves an observer from `Clean` to `Pending`.
+@inline
+pub fn downstream_should_mark_pending(state: NodeState, status: MarkStatus) -> bool {
+    state == .Clean && status == .Live
+}
+
+/// Whether a memo may serve its cached value without recomputation.
+@inline
+pub fn memo_cache_hit(state: NodeState, failed: bool) -> bool {
+    state == .Clean && !failed
+}
+
+// ============================================================================
+// Longest Increasing Subsequence (LIS) stay-mask for keyed reconciliation
+// ============================================================================
+
+/// Compute an in-place stay mask over `matched` (old indices, `-1` = unmatched/new).
+/// Returns a `Vec<bool>` of length `matched.len()` where `true` marks elements
+/// belonging to a longest strictly increasing subsequence of non-negative entries.
+pub fn lis_stay_mask(matched: [i32]) -> Vec<bool> {
+    let n = matched.len()
+    let keep: Vec<bool> = Vec.with_capacity(n)
+    for _ in 0..n {
+        keep.push(false)
+    }
+    if (n == 0) {
+        return keep
+    }
+    // Fast path: check if non-negative entries are already strictly increasing.
+    let last_val: i32 = -1
+    let already_inc = for i in 0..n {
+        let v = matched[i]
+        if (v >= 0) {
+            if (v <= last_val) {
+                break false
+            }
+            last_val = v
+        }
+    } else {
+        true
+    }
+    if (already_inc) {
+        for i in 0..n {
+            if (matched[i] >= 0) {
+                keep[i] = true
+            }
+        }
+        return keep
+    }
+
+    // Patience sorting O(N log N) over non-negative entries.
+    let tails_idx: Vec<u64> = []
+    let prev: Vec<i64> = Vec.with_capacity(n)
+    for _ in 0..n {
+        prev.push(-1)
+    }
+    for i in 0..n {
+        let v = matched[i]
+        if (v < 0) {
+            continue
+        }
+        let lo: u64 = 0
+        let hi = tails_idx.len()
+        while (lo < hi) {
+            let mid = lo + (hi - lo) / 2
+            if (matched[tails_idx[mid]] < v) {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+        if (lo > 0) {
+            prev[i] = tails_idx[lo - 1].to_i64()
+        }
+        if (lo == tails_idx.len()) {
+            tails_idx.push(i)
+        } else {
+            tails_idx[lo] = i
+        }
+    }
+    if (tails_idx.len() > 0) {
+        let cur: i64 = tails_idx[tails_idx.len() - 1].to_i64()
+        while (cur >= 0) {
+            let idx = cur.to_u64()
+            keep[idx] = true
+            cur = prev[idx]
+        }
+    }
+    keep
+}

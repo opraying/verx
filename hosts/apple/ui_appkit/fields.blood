@@ -1,0 +1,149 @@
+/// Fields of one line, and those that hide what is typed.
+namespace ui_appkit
+
+fn prepare_field(raw: objc.Ref, target: objc.Ref) needs { appkit.AppKit } {
+    let t = raw.to<appkit.NsTextField>()
+    plain_field(t)
+    t.set_editable(true)
+    t.set_selectable(true)
+    t.set_maximum_number_of_lines(1)
+    // The secure one wraps otherwise. Not the single line mode: that puts every font on the baseline of the system's.
+    if kept_some(raw.to<appkit.NsControl>().cell()) is .Some(c) {
+        c.set_wraps(false)
+        c.set_scrollable(true)
+        c.set_uses_single_line_mode(false)
+    }
+    t.set_delegate(.Some(target.to<foundation.NsObject>()))
+    // AppKit's would be inside the border of the class. A bezel brings its own.
+    raw.to<appkit.NsView>().set_focus_ring_type(.None)
+}
+
+/// The text of a field. Line ends that were pasted go, as in a browser.
+fn line_in(field: objc.Ref) -> str needs { Kit } {
+    let text = text_of(field)
+    if !text.contains("\n") && !text.contains("\r") { return text }
+    let out = std.text.replace(std.text.replace(text, "\r", ""), "\n", "")
+    let value = foundation.NsString.from_str(out)
+    field.to<appkit.NsControl>().set_string_value(value.get())
+    value.release()
+    out
+}
+
+/// What edits the field while somebody is in it: a text view that all fields of a window share.
+fn editor_of(field: objc.Ref) -> Option<objc.Ref> needs { Kit } { match kept_some(field.to<appkit.NsControl>().current_editor()) { .Some(e) => .Some(e.handle()), .None => .None } }
+
+fn is_marked_in(editor: objc.Ref) -> bool needs { Kit } { match kept_some(appkit.NsTextView.downcast(editor.to<foundation.NsObject>())) { .Some(t) => t.has_marked_text(), .None => false } }
+
+/// The app says the text is `next`. While somebody is in the field only what differs is replaced: the caret stays with its words, as where
+/// the app cut what was typed in the middle. A word that is being composed is left alone.
+fn AppKitHost.set_line(mut h: AppKitHost, node: u32, next: str) needs { Kit } {
+    let at = node.to_u64()
+    let v = h.views[at]
+    h.areas[at].told = next.clone()
+    if !v.secret && editor_of(v.control) is .Some(e) {
+        if is_marked_in(e) { return }
+        let before = words_in(e)
+        if before == next { return }
+        if !before.is_empty() && !next.is_empty() {
+            replace_words(e, next, false)
+            h.areas[at].placed = .Some(e.to<appkit.NsText>().selected_range())
+            return
+        }
+    }
+    let value = foundation.NsString.from_str(next)
+    v.control.to<appkit.NsControl>().set_string_value(value.get())
+    value.release()
+}
+
+/// What the user made of the text of a field, once a word is complete.
+fn AppKitHost.hear_line(mut h: AppKitHost, node: u32, mut out: Vec<(u32, ui_core.HostEvent)>) needs { Kit } {
+    let at = node.to_u64()
+    let control = h.views[at].control
+    if editor_of(control) is .Some(e) && is_marked_in(e) { return }
+    let now = line_in(control)
+    if now == h.areas[at].told { return }
+    h.areas[at].told = now.clone()
+    h.hear_caret(node, true, mut out)
+    out.push((node, .Edit(now)))
+}
+
+/// Where the caret of a field is, or what is selected in it, if that is another place than the app knows. AppKit has no message for this
+/// that the target gets, so it is looked at with every event.
+fn AppKitHost.hear_caret(mut h: AppKitHost, node: u32, wrote: bool, mut out: Vec<(u32, ui_core.HostEvent)>) needs { Kit } {
+    let at = node.to_u64()
+    if h.views[at].role != .Field { return }
+    let .Some(e) = editor_of(h.views[at].control) else { return }
+    if is_marked_in(e) { return }
+    if !wrote { h.select_wished(node) }
+    let r = e.to<appkit.NsText>().selected_range()
+    let (from, to) = (r.location, r.location + r.length)
+    let by_app = std.mem.replace(mut h.areas[at].placed, .None) is .Some(p) && p.location == r.location && p.length == r.length
+    if !wrote && from == h.areas[at].from && to == h.areas[at].to { return }
+    h.areas[at].from = from
+    h.areas[at].to = to
+    let now = text_of(h.views[at].control)
+    out.push((node, .Custom(ui_host.SELECTION, [.Num(ui_host.byte_after(now, from).to_f64()), .Num(ui_host.byte_after(now, to).to_f64()), .Num(if wrote || by_app { 0.0 } else { 1.0 })])))
+}
+
+/// Select what the app asked for, if somebody is in the field by now.
+fn AppKitHost.select_wished(mut h: AppKitHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let .Some((from, to)) = h.areas[at].wish else { return }
+    let .Some(e) = editor_of(h.views[at].control) else { return }
+    if is_marked_in(e) { return }
+    h.areas[at].wish = .None
+    let units = ui_host.units_before(text_of(h.views[at].control))
+    let last = units.len() - 1
+    let a = units[std.num.min(from, last)]
+    let b = std.num.max(units[std.num.min(to, last)], a)
+    let range = foundation.NsRange { location: a, length: b - a }
+    e.to<appkit.NsText>().set_selected_range(range)
+    e.to<appkit.NsText>().scroll_range_to_visible(range)
+    h.areas[at].placed = .Some(range)
+}
+
+/// AppKit has a class of its own for passwords, so the field is replaced, as `swap_text_field_secure` does it: the text, the
+/// focus and the selection go along. What Undo knows is lost.
+fn AppKitHost.set_secret(mut h: AppKitHost, node: u32, on_now: bool) needs { Kit } {
+    let at = node.to_u64()
+    let v = h.views[at]
+    if v.role != .Field || v.secret == on_now { return }
+    let old = v.control
+    let text = text_of(old)
+    let editor = kept_some(old.to<appkit.NsControl>().current_editor())
+    let chosen: Option<foundation.NsRange> = match editor { .Some(e) => .Some(e.selected_range()), .None => .None }
+    let new = make_view(if on_now { appkit.SysS.ns_secure_text_field_class() } else { appkit.SysT.ns_text_field_class() })
+    prepare_field(new, h.target)
+    let c = new.to<appkit.NsControl>()
+    let value = foundation.NsString.from_str(text)
+    c.set_string_value(value.get())
+    value.release()
+    c.set_enabled(!v.disabled)
+    if !h.labels[at].is_empty() { speak(new, h.labels[at]) }
+    detach_from_target(v, h.target)
+    let _ = h.nodes.remove(old.address())
+    if kept_some(old.to<appkit.NsView>().superview()) is .Some(p) { p.replace_subview(old.to<appkit.NsView>(), new.to<appkit.NsView>()) }
+    objc.Objects.release(new)
+    h.nodes.insert(new.address(), node)
+    h.views[at].control = new
+    h.views[at].secret = on_now
+    if h.gauges[at].size is .Some(size) { h.set_size(node, size) }
+    h.rewire = true
+    h.write(node)
+    h.arrange(node)
+    let .Some(range) = chosen else { return }
+    h.make_first_responder(node)
+    if kept_some(c.current_editor()) is .Some(e) { e.set_selected_range(range) }
+}
+
+/// All fields of a window share one editor, so its caret gets the color of the field that has it now.
+fn AppKitHost.show_caret(h: AppKitHost, node: u32) needs { Kit } {
+    let v = h.views[node.to_u64()]
+    if v.role != .Field { return }
+    let .Some(e) = kept_some(v.control.to<appkit.NsControl>().current_editor()) else { return }
+    let .Some(t) = kept_some(appkit.NsTextView.downcast(e.as_ns_object())) else { return }
+    let .Some(s) = h.looks[node.to_u64()] else { return }
+    let ink = color_of(s.look.caret ?? s.text_color)
+    t.set_insertion_point_color(.Some(ink.get()))
+    ink.release()
+}

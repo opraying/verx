@@ -1,0 +1,149 @@
+/// Game controllers on Windows, which has a place for every button of those it knows.
+///
+/// ```blood
+/// provide { ui_winui.WinUi3, pads_win.Gaming } { app() }
+/// ```
+///
+/// They only say something to the program whose window is in front. The button in the middle belongs to Windows, and is never pressed here.
+namespace pads_win
+
+const CAME: u32 = 1
+const STILL: u32 = 2
+
+pub layer Gaming: pads.Pads needs { ui_winui.Kit, ui_winui.Views } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {});
+    defer closed(desk);
+    fn follow() { desk.with { mut d => if !d.follows { d.follows = true; if (try d.follow()) is .Err(_) { d.end() } } } }
+    fn now() -> Vec<pads.Pad> { desk.with { mut d => { d.go_on(); if d.follows { try { d.all()? } catch { win32.Error { .. } => [] } } else { [] } } } }
+    fn shake(number: u64, how: pads.Shake) fails { trouble.Trouble } {
+        let wrong: Option<trouble.Trouble> = desk.with { mut d => d.shake(number, how.fitting()) }
+        if wrong is .Some(why) { fail why.clone() }
+    }
+    fn end() { desk.with { mut d => d.end() } }
+}
+
+fn closed(desk: std.sync.Mutex<Desk>) needs { ui_winui.Kit } { desk.with { mut d => d.end() } }
+
+fn let_go(r: win32.Ref) needs { ui_winui.Kit } { win32.adopted<win32.IUnknown>(r).release() }
+
+/// `ids` has what Windows calls them, in the order they came; a number is a place in it. `timers` are owned, one for each that shakes.
+struct Desk { follows: bool = false, came: Option<winrt.EventRegistrationToken> = .None, left: Option<winrt.EventRegistrationToken> = .None, ids: Vec<str> = [], timers: Vec<(u64, win32.Ref)> = [] }
+
+fn Desk.follow(mut d: Desk) needs { ui_winui.Kit } fails { win32.Error } {
+    let bell = ui_winui.rings(pads.CHANGED, CAME)
+    d.came = .Some(windows_devices.Gamepad.on_gamepad_added(bell)?)
+    d.left = .Some(windows_devices.Gamepad.on_gamepad_removed(bell)?)
+}
+
+fn Desk.go_on(mut d: Desk) needs { ui_winui.Kit, ui_winui.Views } {
+    for s in ui_winui.Views.said(pads.CHANGED) {
+        if s.number >= STILL { d.rest((s.number - STILL).to_u64() + 1) }
+        if s.with is .Some(r) { let_go(r) }
+    }
+}
+
+fn Desk.all(mut d: Desk) -> Vec<pads.Pad> needs { ui_winui.Kit } fails { win32.Error } {
+    let out: Vec<pads.Pad> = []
+    let there = windows_devices.Gamepad.gamepads()?
+    defer there.release()
+    for i in 0..there.get().size()? {
+        let one = there.get().at(i)?
+        defer one.release()
+        let raw = windows_devices.RawGameController.from_game_controller(one.get())?
+        defer raw.release()
+        let name = raw.get().display_name()?
+        let (battery, charging) = battery_of(one.get())
+        let r = one.get().current_reading()?
+        out.push(pads.Pad { number: d.number_of(raw.get().non_roamable_id()?), family: family_of(raw.get().hardware_vendor_id()?, name), name, left: pads.Stick { x: r.left_thumbstick_x, y: r.left_thumbstick_y }, right: pads.Stick { x: r.right_thumbstick_x, y: r.right_thumbstick_y }, pressed: pressed(r), battery, charging, shakes: true })
+    }
+    out
+}
+
+fn Desk.number_of(mut d: Desk, id: str) -> u64 {
+    for i in 0..d.ids.len() { if d.ids[i] == id { return i + 1 } }
+    d.ids.push(id.clone())
+    d.ids.len()
+}
+
+/// By the number of who made it, for many only call themselves a controller.
+fn family_of(maker: u16, name: str) -> pads.Family { match maker { 0x045E => .Xbox, 0x054C => .PlayStation, 0x057E => .Nintendo, _ => pads.family_of(name) } }
+
+fn battery_of(g: windows_devices.Gamepad) -> (Option<f64>, bool) needs { ui_winui.Kit } {
+    try {
+        let r = windows_devices.AsIGameControllerBatteryInfo.as_game_controller_battery_info(g).try_get_battery_report()?
+        defer r.release()
+        let (full, left) = (r.get().full_charge_capacity_in_milliwatt_hours()? ?? 0, r.get().remaining_capacity_in_milliwatt_hours()? ?? 0)
+        let level: Option<f64> = if full > 0 { .Some(std.f64.clamp(left.to_f64() / full.to_f64(), 0.0, 1.0)) } else { .None }
+        (level, r.get().status()? is .Charging)
+    } catch { win32.Error { .. } => (.None, false) }
+}
+
+/// In the order of `pads.BUTTONS`.
+fn pressed(r: windows_devices.GamepadReading) -> Vec<f64> {
+    let all: Vec<f64> = []
+    // What Windows gives each its bit for; 0 is what it does not tell of.
+    for bit in [4u32, 8, 16, 32, 1024, 2048, 0, 0, 1, 64, 128, 256, 512, 2, 0, 4096, 8192] { all.push(if r.buttons & bit != 0 { 1.0 } else { 0.0 }) }
+    all[6] = r.left_trigger
+    all[7] = r.right_trigger
+    all
+}
+
+/// What is wrong with it, if anything.
+fn Desk.shake(mut d: Desk, number: u64, how: pads.Shake) -> Option<trouble.Trouble> needs { ui_winui.Kit } {
+    if !d.follows || number == 0 || number > d.ids.len() { return .Some(trouble.missing(pads.GONE)) }
+    d.rest(number)
+    if how.is_nothing() { return .None }
+    let done = try {
+        if !d.set(number, how.rumble, how.buzz)? { return .Some(trouble.missing(pads.GONE)) }
+        // Windows shakes until it is told to stop, so a clock rings.
+        let loop_ = winui.DispatcherQueue.for_current_thread()?
+        defer loop_.release()
+        let clock = loop_.get().create_timer()?
+        d.timers.push((number, clock.share().into_ref()))
+        defer clock.release()
+        clock.get().set_interval(winrt.TimeSpan { duration: how.ms.to_i64() * 10000 })?
+        clock.get().set_is_repeating(false)?
+        let _ = clock.get().on_tick(ui_winui.rings(pads.CHANGED, STILL + number.to_u32() - 1))?
+        clock.get().start()?
+    }
+    if done is .Err(e) { d.rest(number); return .Some(ui_winui.trouble_of(e)) }
+    .None
+}
+
+/// False if it is gone.
+fn Desk.set(d: Desk, number: u64, rumble: f64, buzz: f64) -> bool needs { ui_winui.Kit } fails { win32.Error } {
+    let there = windows_devices.Gamepad.gamepads()?
+    defer there.release()
+    for i in 0..there.get().size()? {
+        let one = there.get().at(i)?
+        defer one.release()
+        let raw = windows_devices.RawGameController.from_game_controller(one.get())?
+        defer raw.release()
+        if raw.get().non_roamable_id()? != d.ids[number - 1] { continue }
+        one.get().set_vibration(windows_devices.GamepadVibration { left_motor: rumble, right_motor: buzz, left_trigger: 0.0, right_trigger: 0.0 })?
+        return true
+    }
+    false
+}
+
+/// Stops one, if it shakes.
+fn Desk.rest(mut d: Desk, number: u64) needs { ui_winui.Kit } {
+    let kept: Vec<(u64, win32.Ref)> = []
+    for (n, r) in d.timers {
+        if n != number { kept.push((n, r)); continue }
+        let _ = try win32.Interface.wrap<winui.DispatcherQueueTimer>(r).stop()
+        let_go(r)
+        let _ = try d.set(number, 0.0, 0.0)
+    }
+    d.timers = kept
+}
+
+fn Desk.end(mut d: Desk) needs { ui_winui.Kit } {
+    for n in 1..d.ids.len() + 1 { d.rest(n) }
+    if d.came is .Some(t) { let _ = try windows_devices.Gamepad.remove_gamepad_added(t) }
+    if d.left is .Some(t) { let _ = try windows_devices.Gamepad.remove_gamepad_removed(t) }
+    // The numbers stay the same for whoever follows again.
+    d.follows = false
+    d.came = .None
+    d.left = .None
+}

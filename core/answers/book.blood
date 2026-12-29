@@ -1,0 +1,268 @@
+/// What an app knows from elsewhere: from a server, a disk, a database.
+namespace answers
+
+/// A change that somebody else is asked to make, and that is seen at once. It is a value, so that it can be sent, shown and compared.
+/// Each book has a type of its own for them: what one command does to a list and to a text are two changes with the same number.
+pub trait Change<K, V> {
+    /// Whether the answer for `key` is another one after it.
+    fn touches(c: Self, key: K) -> bool
+    /// What the answer will most likely be then.
+    fn apply(c: Self, key: K, mut value: V)
+}
+
+/// For a book that nothing is changed in: `Book<str, str, Never<str, str>>`.
+@derive(Eq, Show)
+pub struct Never<K, V> {}
+impl<K, V> Change<K, V> for Never<K, V> {
+    fn touches(_c: Never<K, V>, _key: K) -> bool { false }
+    fn apply(_c: Never<K, V>, _key: K, mut _value: V) {}
+}
+
+/// A question: read `key`, and answer with `Told { at: .Some(at), … }`. Another `at` is another question, so both belong into the key
+/// of the job. `pages`: how many pages of a list are to be read, for `read_pages`; the same question never has another number.
+@derive(Eq, Show)
+pub struct Ask<K> { pub key: K, pub at: u64, pub pages: u64 = 1 }
+
+/// An answer. `at`: which question it is to; none for something that was at hand, to be seen until the answer is there.
+@derive(Show)
+pub struct Told<V> { pub value: Option<V> = .None, pub wrong: str = "", pub at: Option<u64> = .None }
+
+/// How it goes on after what is there of a list.
+@derive(Eq, Show)
+pub enum More { End, Waits, Loads, Failed(str) }
+
+struct Waiting<C> { id: u64, change: C, done: bool = false }
+
+struct Entry<K, V, C> {
+    key: K
+    /// The last question, and the one that was answered last.
+    asked: u64
+    told: Option<u64> = .None
+    value: Option<V> = .None
+    /// The value with what waits done to it, while something does.
+    changed: Option<V> = .None
+    wrong: str = ""
+    shown: bool = false
+    /// When it was wished for ahead, 0 if it is not.
+    ahead: u64 = 0
+    waits: Vec<Waiting<C>> = []
+    pages: u64 = 1
+    /// The question for the next page, 0 if nobody asked for one.
+    loads: u64 = 0
+    stuck: str = ""
+    used: u64 = 0
+}
+
+/// So many are read ahead at once; an older wish is given up for a newer one.
+const AHEAD: u64 = 3
+
+/// Answers by key. In `update`, say at the end what is on the screen with `show`; in `wants`, make a job of each of the `asks`; what
+/// comes back goes to `tell`. Everything else follows from that:
+///
+/// - What was there is seen until something newer is, and stays if that fails.
+/// - `ahead` reads what will probably be opened. Opened while it is on its way, it is not read again.
+/// - `change` is seen at once. Nothing is read until it is `done`, and then it is read again; if it went wrong, it is gone.
+/// - `more` gets the next page of a list. Read again, it has as many pages as before.
+///
+/// How long an answer is good is not for the model to say, which has no clock: ask a `fx.loader` in the job.
+pub struct Book<K, V, C> { priv all: Vec<Entry<K, V, C>>, priv clock: u64 = 0, priv most: u64 = 50 }
+
+/// What it knows, by key, as one would tell it: `[a.txt: Answer { is: shown, reads: true, value: … }]`, as a map does. The numbers of the questions are
+/// left out, so that `ui_rewind` shows what changed and not how it was counted.
+impl<K: std.Show, V: std.Show, C: std.Show> std.Show for Book<K, V, C> {
+    fn show(b: Book<K, V, C>, mut s: str) {
+        s.push("[")
+        for i in 0..b.all.len() {
+            let e = b.all[i]
+            let key = std.text.show(e.key)
+            s.push("${if i > 0 { ", " } else { "" }}${if key.is_empty() { "_" } else { key }}: Answer { is: ${if e.shown { "shown" } else if e.ahead > 0 { "ahead" } else { "kept" }}")
+            if (e.shown || e.ahead > 0) && e.is_open() && e.waits.is_empty() { s.push(", reads: true") }
+            if !e.waits.is_empty() { s.push(", waits: [${std.text.join([std.text.show(w.change) for w in e.waits], ", ")}]") }
+            if e.pages > 1 { s.push(", pages: ${e.pages}") }
+            if e.loads > 0 { s.push(", more: loads") } else if !e.stuck.is_empty() { s.push(", more: ${e.stuck}") }
+            if !e.wrong.is_empty() { s.push(", wrong: ${e.wrong}") }
+            if e.changed is .Some(v) { s.push(", value: ${std.text.show(v)}") } else if e.value is .Some(v) { s.push(", value: ${std.text.show(v)}") }
+            s.push(" }")
+        }
+        s.push("]")
+    }
+}
+
+/// `most`: how many are remembered that are not on the screen.
+pub fn new<K, V, C>(most: u64 = 50) -> Book<K, V, C> { Book { all: [], most } }
+
+fn Book.tick<K, V, C>(mut b: Book<K, V, C>) -> u64 { b.clock += 1; b.clock }
+fn Book.find<K: std.Eq, V, C>(b: Book<K, V, C>, key: K) -> Option<u64> {
+    for i in 0..b.all.len() { if b.all[i].key == key { return .Some(i) } }
+    .None
+}
+fn in_keys<K: std.Eq>(all: [K], key: K) -> bool { for k in all { if k == key { return true } }; false }
+fn Book.place<K: std.Eq + std.Clone, V, C>(mut b: Book<K, V, C>, key: K) -> u64 {
+    if b.find(key) is .Some(i) { return i }
+    let asked = b.tick()
+    b.all.push(Entry { key: key.clone(), asked })
+    b.all.len() - 1
+}
+
+// -- What is on the screen, and what will be -----------------------------------------
+
+/// These are on the screen now, and no others. One that was not is read, though what is known of it is seen at once.
+pub fn Book.show<K: std.Eq + std.Clone, V, C>(mut b: Book<K, V, C>, keys: [K]) {
+    b.take_off_all_but(keys)
+    for i in 0..keys.len() { b.put_on(keys[i]) }
+    b.forget()
+}
+/// The steps of `show`. Written there, 0.0.25 takes `b` for one that is only read and refuses it (docs/blood_issues/005).
+fn Book.take_off_all_but<K: std.Eq, V, C>(mut b: Book<K, V, C>, keys: [K]) {
+    for e in mut b.all { if e.shown && !in_keys(keys, e.key) { e.shown = false } }
+}
+fn Book.put_on<K: std.Eq + std.Clone, V, C>(mut b: Book<K, V, C>, key: K) {
+    let i = b.place(key)
+    let now = b.tick()
+    b.all[i].used = now
+    b.all[i].ahead = 0
+    if b.all[i].shown { return }
+    b.all[i].shown = true
+    b.all[i].wrong = ""
+    // What is on its way already is not asked for again.
+    if !b.all[i].is_open() { b.all[i].asked = now }
+}
+/// This will probably be on the screen soon, such as a page whose link the pointer rests on: see `Ui.likely`.
+pub fn Book.ahead<K: std.Eq + std.Clone, V, C>(mut b: Book<K, V, C>, key: K) {
+    let i = b.place(key)
+    if b.all[i].shown { return }
+    let now = b.tick()
+    if b.all[i].ahead == 0 && !b.all[i].is_open() { b.all[i].asked = now }
+    b.all[i].ahead = now
+    b.all[i].used = now
+    let wished: Vec<u64> = [e.ahead for e in b.all if e.ahead > 0]
+    if wished.len() > AHEAD {
+        wished.sort_by_key({ n => n })
+        let first = wished[wished.len() - AHEAD]
+        for e in mut b.all { if e.ahead < first { e.ahead = 0 } }
+    }
+    b.forget()
+}
+/// Of those nobody looks at or waits for, the ones that were not used for the longest time go.
+fn Book.forget<K, V, C>(mut b: Book<K, V, C>) {
+    let idle: Vec<u64> = [e.used for e in b.all if e.is_idle()]
+    if idle.len() <= b.most { return }
+    idle.sort_by_key({ n => n })
+    let first = idle[idle.len() - b.most]
+    b.all.retain({ e => !e.is_idle() || e.used >= first })
+}
+fn Entry.is_idle<K, V, C>(e: Entry<K, V, C>) -> bool { !e.shown && e.ahead == 0 && e.waits.is_empty() }
+/// Whether there is no answer yet to the last question.
+fn Entry.is_open<K, V, C>(e: Entry<K, V, C>) -> bool { e.told != .Some(e.asked) }
+
+/// It is another one now, as somebody said: read it again if it is on the screen, even if it is being read.
+pub fn Book.again<K: std.Eq, V, C>(mut b: Book<K, V, C>, key: K) {
+    if b.find(key) is .Some(i) { b.all[i].asked = b.tick() }
+}
+pub fn Book.again_all<K, V, C>(mut b: Book<K, V, C>) { let now = b.tick(); for e in mut b.all { e.asked = now } }
+/// It is no more: whoever asks for it next finds nothing of the old.
+pub fn Book.drop<K: std.Eq, V, C>(mut b: Book<K, V, C>, key: K) { b.all.retain({ e => e.key != key || e.shown }); if b.find(key) is .Some(i) { b.all[i].value = .None; b.all[i].asked = b.tick() } }
+/// They may be others by now, as when the user comes back to the app. What is being read is left to that.
+pub fn Book.look_again<K, V, C>(mut b: Book<K, V, C>) { let now = b.tick(); for e in mut b.all { if !e.is_open() { e.asked = now } } }
+
+/// What to read now.
+pub fn Book.asks<K: std.Clone, V, C>(b: Book<K, V, C>) -> Vec<Ask<K>> {
+    [Ask { key: e.key.clone(), at: e.asked, pages: e.pages + (if e.loads > 0 { 1 } else { 0 }) } for e in b.all if (e.shown || e.ahead > 0) && e.is_open() && e.waits.is_empty()]
+}
+/// An answer came. One to an older question is only good for who has nothing.
+pub fn Book.tell<K: std.Eq, V: std.Clone, C: Change<K, V> + std.Storable>(mut b: Book<K, V, C>, key: K, move t: Told<V>) {
+    let .Some(i) = b.find(key) else { return }
+    let Told { value, wrong, at } = move t
+    let e = std.mem.replace(mut b.all[i].waits, [])
+    if at != .Some(b.all[i].asked) || !e.is_empty() {
+        if b.all[i].value is .None { b.all[i].value = move value }
+        b.all[i].waits = move e
+        b.all[i].work_out()
+        return
+    }
+    let well = value is .Some(_)
+    if well { b.all[i].value = move value }
+    if b.all[i].loads > 0 {
+        b.all[i].loads = 0
+        if well { b.all[i].pages += 1 } else { b.all[i].stuck = wrong.clone() }
+    } else if well { b.all[i].stuck = "" }
+    b.all[i].wrong = wrong
+    b.all[i].told = at
+    b.all[i].ahead = 0
+    b.all[i].work_out()
+}
+
+// -- What is seen --------------------------------------------------------------------
+
+/// What is known, with the changes that wait to be done.
+pub fn Book.value<K: std.Eq, V: std.Clone, C>(b: Book<K, V, C>, key: K) -> Option<V> {
+    let .Some(i) = b.find(key) else { return .None }
+    if b.all[i].changed is .Some(v) { return .Some(v.clone()) }
+    b.all[i].value.clone()
+}
+/// The same without a copy, for what is long.
+pub fn Book.with<K: std.Eq, V, C, R>(b: Book<K, V, C>, key: K, body: |V| -> R) -> Option<R> {
+    let .Some(i) = b.find(key) else { return .None }
+    if b.all[i].changed is .Some(v) { return .Some(body(v)) }
+    if b.all[i].value is .Some(v) { .Some(body(v)) } else { .None }
+}
+pub fn Book.has<K: std.Eq, V, C>(b: Book<K, V, C>, key: K) -> bool { if b.find(key) is .Some(i) { b.all[i].value is .Some(_) } else { false } }
+/// Why there is nothing newer, "" if nothing went wrong.
+pub fn Book.wrong<K: std.Eq, V, C>(b: Book<K, V, C>, key: K) -> str { if b.find(key) is .Some(i) { b.all[i].wrong.clone() } else { "" } }
+/// Whether it is being read.
+pub fn Book.reads<K: std.Eq, V, C>(b: Book<K, V, C>, key: K) -> bool { if b.find(key) is .Some(i) { (b.all[i].shown || b.all[i].ahead > 0) && b.all[i].is_open() && b.all[i].waits.is_empty() } else { false } }
+/// Whether a change to it waits to be done.
+pub fn Book.waits<K: std.Eq, V, C>(b: Book<K, V, C>, key: K) -> bool { if b.find(key) is .Some(i) { !b.all[i].waits.is_empty() } else { false } }
+
+// -- Changes that are seen before they are done --------------------------------------
+
+/// The user wants this, and somebody was asked to do it: it is seen from now on. `id` is a number of the app for it, another one each
+/// time; tell every book it matters to.
+///
+/// ```blood
+/// .Delete(name) => { m.count += 1; m.files.change(m.count, .Gone(name)); todo.cmds.push(.Delete(m.count, name)) }
+/// .Deleted(id, wrong) => m.files.done(id, wrong.is_empty())
+/// ```
+pub fn Book.change<K: std.Eq, V: std.Clone, C: Change<K, V> + std.Clone + std.Storable>(mut b: Book<K, V, C>, id: u64, c: C) {
+    for i in 0..b.all.len() {
+        if !Change.touches(c, b.all[i].key) { continue }
+        // What is read now may be from before it, or from after it. Nobody can tell, so it is asked again when it is done.
+        let now = b.tick()
+        b.all[i].wait_for(now, id, c)
+    }
+}
+fn Entry.wait_for<K: std.Eq, V: std.Clone, C: Change<K, V> + std.Clone + std.Storable>(mut e: Entry<K, V, C>, now: u64, id: u64, c: C) {
+    e.asked = now
+    e.waits.push(Waiting { id, change: c.clone() })
+    e.work_out()
+}
+/// It was done, or not. Either way what it was about is read again, once nothing else waits: only that tells what is there now.
+pub fn Book.done<K: std.Eq, V: std.Clone, C: Change<K, V> + std.Storable>(mut b: Book<K, V, C>, id: u64, well: bool) {
+    for i in 0..b.all.len() {
+        let mine = false
+        for w in mut b.all[i].waits { if w.id == id { w.done = true; mine = true } }
+        if !mine { continue }
+        if !well { b.all[i].waits.retain({ w => w.id != id }) }
+        b.all[i].asked = b.tick()
+        b.all[i].work_out()
+    }
+}
+/// What was done, up to the first that was not, is part of the value; the others are done to a copy.
+fn Entry.work_out<K: std.Eq, V: std.Clone, C: Change<K, V> + std.Storable>(mut e: Entry<K, V, C>) {
+    let waits = std.mem.replace(mut e.waits, [])
+    let left: Vec<Waiting<C>> = []
+    e.changed = .None
+    for w in move waits {
+        if w.done && left.is_empty() {
+            if e.value is .Some(old) { let v = old.clone(); Change.apply(w.change, e.key, mut v); e.value = .Some(move v) }
+            continue
+        }
+        left.push(move w)
+    }
+    if !left.is_empty() && e.value is .Some(old) {
+        let v = old.clone()
+        for w in left { Change.apply(w.change, e.key, mut v) }
+        e.changed = .Some(move v)
+    }
+    e.waits = move left
+}

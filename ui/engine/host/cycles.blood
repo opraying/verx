@@ -1,0 +1,117 @@
+/// CSS animations: the steps of a node as tracks a platform can play, once its size is known.
+namespace ui_host
+
+/// One channel of each property that is not a transform.
+const STEPPED: [ui_motion.Channel; 8] = [.Opacity, .Background, .CornerRadius, .BorderWidth, .BorderColor, .BoxShadow(0u8, .Color), .Filter(.Blur, 0u8), .Backdrop(.Blur, 0u8)]
+
+/// Give `now` the filters and shadows the steps have and it has not, changing nothing, so that there is something to move.
+fn keep_steps(animations: [fabric.NodeAnimation], mut now: fabric.NodeVisuals) {
+    for a in animations {
+        for f in a.frames {
+            if f.step.has(.BoxShadow(0u8, .Color)) && evened_shadows(f.look.shadows, now.shadows) is .Some((_, to)) { now.shadows = to }
+            if f.step.has(.Filter(.Blur, 0u8)) && evened(f.look.filter, now.filter) is .Some((_, to)) { now.filter = to }
+            if f.step.has(.Backdrop(.Blur, 0u8)) && evened(f.look.backdrop_filter, now.backdrop_filter) is .Some((_, to)) { now.backdrop_filter = to }
+        }
+    }
+}
+
+/// `look` with the same filters and shadows as `rest`, or none if CSS has nothing between the two.
+fn lined(look: fabric.NodeVisuals, rest: fabric.NodeVisuals, property: ui_motion.Channel) -> Option<fabric.NodeVisuals> {
+    let out = look.clone()
+    match property {
+        .BoxShadow(_, _) => out.shadows = evened_shadows(look.shadows, rest.shadows)?.0
+        .Filter(_, _) => out.filter = evened(look.filter, rest.filter)?.0
+        .Backdrop(_, _) => out.backdrop_filter = evened(look.backdrop_filter, rest.backdrop_filter)?.0
+        // Such borders are not the platform's own.
+        .BorderWidth | .BorderColor => if rest.border_sides is .Some(_) { return .None }
+        _ => {}
+    }
+    .Some(out)
+}
+
+fn keys_for(mut tracks: Vec<(ui_motion.Channel, Vec<ui_motion.Key>)>, channel: ui_motion.Channel) -> u64 {
+    for i in 0..tracks.len() { if tracks[i].0 == channel { return i } }
+    tracks.push((channel, []))
+    tracks.len() - 1
+}
+
+/// What the steps say about `property`. The look of the node is at the start and at the end where no step is.
+fn step_tracks(a: fabric.NodeAnimation, property: ui_motion.Channel, rest: fabric.NodeVisuals, box: Frame, mut tracks: Vec<(ui_motion.Channel, Vec<ui_motion.Key>)>) {
+    let stops: Vec<(f64, ui_motion.Ease, fabric.NodeVisuals)> = []
+    for f in a.frames {
+        if !f.step.has(property) { continue }
+        let .Some(look) = lined(f.look, rest, property) else { return }
+        if stops.is_empty() && f.step.at > 0.0 { stops.push((0.0, a.timing.ease, rest.clone())) }
+        stops.push((f.step.at, f.step.ease, look))
+    }
+    if stops.is_empty() { return }
+    if stops[stops.len() - 1].0 < 1.0 || stops.len() == 1 { stops.push((1.0, .Linear, rest.clone())) }
+    for i in 0..stops.len() - 1 {
+        let span = (stops[i].0, stops[i + 1].0)
+        for (channel, from, to) in differences(stops[i].2, stops[i + 1].2, box) {
+            if !tailwind.same_property(channel, property) { continue }
+            let t = keys_for(mut tracks, channel)
+            ui_motion.travel(mut tracks[t].1, span, stops[i].1, 1) { part => from.on_way(to, part) }
+        }
+    }
+}
+
+/// `like` is the box without the animation, and `seen` what is to be seen of it with other functions. In between they are `aside`
+/// further than they should be.
+fn transform_track(a: fabric.NodeAnimation, like: fabric.Transform, box: Frame, aside: f64, mut tracks: Vec<(ui_motion.Channel, Vec<ui_motion.Key>)>, seen: |fabric.Transform| -> ui_motion.Sample) {
+    let stops: Vec<(f64, ui_motion.Ease, Vec<tailwind.TransformOp>)> = []
+    for f in a.frames {
+        if !f.step.has(.Transform) { continue }
+        if stops.is_empty() && f.step.at > 0.0 { stops.push((0.0, a.timing.ease, a.rest.clone())) }
+        stops.push((f.step.at, f.step.ease, f.step.transforms.clone()))
+    }
+    if stops.is_empty() { return }
+    if stops[stops.len() - 1].0 < 1.0 || stops.len() == 1 { stops.push((1.0, .Linear, a.rest.clone())) }
+    let t = keys_for(mut tracks, .Transform)
+    for i in 0..stops.len() - 1 {
+        let span = (stops[i].0, stops[i + 1].0)
+        let ease = stops[i].1
+        let (from, to) = (like.with_ops(stops[i].2), like.with_ops(stops[i + 1].2))
+        let way = fabric.Passage.between(like, stops[i].2, stops[i + 1].2, box.width, box.height)
+        let pieces: u64 = match way { .Some(w) => w.pieces(), .None => 1 }
+        ui_motion.travel(mut tracks[t].1, span, ease, pieces) { part =>
+            match way {
+                .Some(w) => seen(w.box_at(if part > 0.0 && part < 1.0 { part + aside } else { part }))
+                .None => seen(from).on_way(seen(to), part)
+            }
+        }
+    }
+}
+
+/// What a node that looks like `rest` without them plays. Transforms are the whole of what is seen, not from where the node is.
+fn cycles_of(animations: [fabric.NodeAnimation], rest: fabric.NodeVisuals, box: Frame) -> Vec<ui_motion.Cycle> {
+    let out: Vec<ui_motion.Cycle> = []
+    for a in animations {
+        let tracks: Vec<(ui_motion.Channel, Vec<ui_motion.Key>)> = []
+        for property in STEPPED { step_tracks(a, property, rest, box, mut tracks) }
+        transform_track(a, rest.transform, box, 0.0, mut tracks) { shape => shape.at(box.width, box.height) }
+        // What is as it is without needs nobody to move it.
+        let still = differences(rest, rest, box)
+        tracks.retain { t => !still.any({ s => s.0 == t.0 && !t.1.any({ k => k.value != s.1 }) }) }
+        if ui_motion.Cycle.new(a.timing.name, a.timing.rounds, tracks) is .Some(c) { out.push(c) }
+    }
+    out
+}
+
+/// Tell the platform what goes on on the nodes whose look or size is another one now.
+fn Scene.cycle_all(mut s: Scene) {
+    let all = std.mem.take(mut s.stirred)
+    // What stands in the space of one that turns turns with it.
+    for node in all.clone() { if s.contains(node) && s.nodes[node.to_u64()].visuals.stage.keeps { for k in s.children(node) { all.push(k) } } }
+    for node in all {
+        let at = node.to_u64()
+        if !s.nodes[at].live { continue }
+        let cycles = cycles_of(s.nodes[at].animations, s.nodes[at].visuals, s.nodes[at].frame)
+        for c in s.cycles_from_above(node, cycles) { cycles.push(c.clone()) }
+        // A platform may have made new layers for another look.
+        let relooked = std.mem.replace(mut s.nodes[at].relooked, false)
+        if cycles == s.nodes[at].cycles && !(relooked && !cycles.is_empty()) { continue }
+        s.nodes[at].cycles = cycles.clone()
+        s.ops.push(.Cycle { node, cycles })
+    }
+}

@@ -1,0 +1,521 @@
+/// The text of the packages.
+namespace android_bindgen
+
+/// Whether what a method gives may be none.
+fn Model.gives_none(m: Model, owner: str, x: Method) -> bool {
+    if m.nulls.lookup("$owner.${x.name}") is .Some(maybe) { return maybe }
+    match x.gives {
+        .Never => false
+        .Maybe => true
+        // It says nothing for a large part of the older classes. What makes one of its own class mostly does.
+        .Unsaid => !(x.is(STATIC) && class_in(result_of(x.signature)) == owner)
+    }
+}
+
+fn Model.takes_none(m: Model, owner: str, x: Method, i: u64, name: str, doc: str) -> bool {
+    if m.nulls.lookup("$owner.${x.name}:$name") is .Some(maybe) { return maybe }
+    match x.takes[i] {
+        .Never => false
+        .Maybe => true
+        // Every listener can be taken away again.
+        // A view that is not made from a file has no attributes, though the comments of the constructors do not say so.
+        .Unsaid => types_of(x.signature)[i] == "Landroid/util/AttributeSet;" || x.name.starts_with("setOn") && x.name.ends_with("Listener") || may_be_null(doc, name)
+    }
+}
+
+/// The names that the source has for the parameters.
+fn Model.names_of(m: Model, owner: str, x: Method) -> Vec<str> {
+    let n = types_of(x.signature).len()
+    if m.sources.of_method(owner, x.name, x.signature) is .Some(s) && s.names.len() == n { return s.names }
+    if n > 0 && x.names.len() == n { return x.names.clone() }
+    let out: Vec<str> = []
+    let types = types_of(x.signature)
+    for i in 0..n {
+        // What it is says more than its number.
+        let class = if types[i].starts_with("L") { source_type(types[i]) } else { "" }
+        out.push(if class.is_empty() { "arg$i" } else { "${emit.lowercase(class[0..1])}${class[1..class.len()]}" })
+    }
+    out
+}
+
+fn Model.doc_of(m: Model, owner: str, x: Method) -> str { if m.sources.of_method(owner, x.name, x.signature) is .Some(s) { s.doc } else { "" } }
+
+/// `View.setPadding(int,int,int,int)`, to search the documentation for.
+fn shown(owner: str, name: str, signature: str) -> str {
+    let types: Vec<str> = []
+    for t in types_of(signature) { types.push(source_type(t)) }
+    let from = (std.text.rfind(owner, "/") ?? 0) + 1
+    let class = owner[from..owner.len()].clone().replace("$$", ".")
+    let last = (std.text.rfind(class, ".") ?? 0)
+    let own = if last == 0 { class.clone() } else { class[last + 1..class.len()].clone() }
+    "$class.${if name == "<init>" { own } else { name.clone() }}(${std.text.join(types, ", ")})"
+}
+
+/// A name as a C text in Blood, where a dollar sign has to be written twice.
+fn c(text: str) -> str { "c\"${text.replace("$$", "$$$$")}\"" }
+
+/// Whether Java writes to an array that it is given. The class file does not say, but the names do.
+fn is_filled(method: str, param: str, all: [str]) -> bool {
+    for n in all { if is_target(n) { return is_target(param) } }
+    method.starts_with("get") || method.starts_with("map") || method.starts_with("read")
+}
+
+fn is_target(param: str) -> bool { param.starts_with("out") || param.starts_with("dst") || param.starts_with("dest") }
+
+/// Whether a method only gives back what it was called on, so that calls can be put in a row: `builder.setTitle("x").show()`. Here
+/// each result would have to be released, so there is none.
+fn is_chained(owner: str, x: Method) -> bool {
+    if x.is(STATIC) || class_in(result_of(x.signature)) != owner { return false }
+    if owner.ends_with("Builder") { return true }
+    for w in ["set", "add", "put", "append", "remove", "clear", "insert", "replace", "delete"] { if x.name.starts_with(w) { return true } }
+    false
+}
+
+fn needs_of(level: i32, has: i32) -> Vec<str> {
+    let out: Vec<str> = ["jni.Runtime"]
+    if level > OLDEST && level > has { out.push("jni.Api$level") }
+    out
+}
+
+fn Model.write_kind(m: Model, i: u64, mut page: emit.Page, by_hand: [str], mut skipped: Vec<emit.Skipped>) -> u64 {
+    if m.kinds[i].class.is(ENUM) { return m.write_enum(i, mut page) }
+    m.write_type(i, mut page)
+    let n = m.write_constants(i, mut page)
+    let taken = emit.Taken.new()
+    for name in ["hearing", "hear"] { let _ = taken.claim(name) }
+    n += m.write_calls(i, mut page, mut taken, by_hand, mut skipped)
+    n += m.write_fields(i, mut page, mut taken, mut skipped)
+    if m.kinds[i].can_hear() { n += m.write_hears(i, mut page, mut skipped) }
+    n
+}
+
+fn Model.write_type(m: Model, i: u64, mut page: emit.Page) {
+    let k = m.kinds[i]
+    let fields: Vec<str> = []
+    let wraps: Vec<str> = []
+    if k.parent is .Some(p) {
+        fields.push("    priv parent: ${m.path(p, k.space)},\n")
+        wraps.push("parent: jni.Handle.wrap(r)")
+    } else {
+        fields.push("    priv it: jni.Ref,\n")
+        wraps.push("it: r")
+    }
+    for f in k.faces {
+        fields.push("    priv ${snake(m.kinds[f].name)}: ${m.path(f, k.space)},\n")
+        wraps.push("${snake(m.kinds[f].name)}: jni.Handle.wrap(r)")
+    }
+    let shown = k.java.replace("/", ".").replace("$$", ".")
+    page.define(doc_lines(m.sources.doc(k.java), shown, k.level), "pub struct ${k.name} {\n${std.text.join(fields, "")}}")
+    let handle = if k.parent is .Some(_) { "jni.Handle.handle(o.parent)" } else { "o.it" }
+    page.define([], "impl jni.Handle for ${k.name} {\n    fn handle(o: ${k.name}) -> jni.Ref { $handle }\n    fn wrap(r: jni.Ref) -> ${k.name} { ${k.name} { ${std.text.join(wraps, ", ")} } }\n    fn java_name() -> std.ffi.CStr { ${c(k.java)} }\n}")
+    if k.has_heirs {
+        page.define(["Whatever is a `$shown`."], "pub trait As${k.name} {\n    fn ${m.as_name(i)}(o: Self) -> view ${k.name} from { o }\n}")
+        page.define([], "impl As${k.name} for ${k.name} {\n    fn ${m.as_name(i)}(o: ${k.name}) -> view ${k.name} { o }\n}")
+    }
+    for (a, way) in m.ancestors(i) {
+        let trait_ = if m.kinds[a].space == k.space { "As${m.kinds[a].name}" } else { "${m.kinds[a].space}.As${m.kinds[a].name}" }
+        page.define([], "impl $trait_ for ${k.name} {\n    fn ${m.as_name(a)}(o: ${k.name}) -> view ${m.path(a, k.space)} { o$way }\n}")
+    }
+}
+
+fn Model.write_enum(m: Model, i: u64, mut page: emit.Page) -> u64 {
+    let k = m.kinds[i]
+    let type_ = "L${k.java};"
+    let split: Vec<Vec<str>> = []
+    let names: Vec<str> = []
+    for f in k.class.fields {
+        if !f.is(ENUM) { continue }
+        names.push(f.name.clone())
+        split.push(emit.split_words(f.name))
+    }
+    let taken = emit.Taken.new()
+    let (cases, values, reads) = ("", "", "")
+    for n in 0..names.len() {
+        let case_ = emit.capitalized(split[n])
+        if emit.is_digit(case_.byte(0)) { case_ = "N$case_" }
+        let name = taken.claim(case_)
+        let said = summary(m.sources.doc("${k.java}#${names[n]}"))
+        for l in emit.wrapped(said) { cases.push("    /// $l\n") }
+        cases.push("    $name,\n")
+        values.push("        .$name => jni.Value.constant(${c(k.java)}, ${c(names[n])}, ${c(type_)})\n")
+        reads.push("        \"${names[n]}\" => .Some(.$name)\n")
+    }
+    let shown = k.java.replace("/", ".").replace("$$", ".")
+    page.define(doc_lines(m.sources.doc(k.java), shown, k.level), "@derive(Copy, Eq, Show)\npub enum ${k.name} {\n$cases}")
+    page.define(["Java's object for it."], "pub fn ${k.name}.value(v: ${k.name}) -> jni.Value needs { jni.Runtime } {\n    match v {\n$values    }\n}")
+    page.define(["By Java's name. None also for one that is newer than these bindings."], "pub fn ${k.name}.read(name: str) -> Option<${k.name}> {\n    match name {\n$reads        _ => .None\n    }\n}")
+    1
+}
+
+fn quoted(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        // Rather none than one that is not what it says.
+        if b < 32 || b > 126 { return "" }
+        if b == 34 || b == 92 { out.push("\\") }
+        if b == 36 { out.push("$$") }
+        std.text.push_byte(mut out, b)
+    }
+    "\"$out\""
+}
+
+/// None if the text is not one that Blood reads as the same number.
+fn real(v: f64) -> str {
+    let s = "$v"
+    if s.contains("inf") || s.contains("nan") || s.contains("Inf") || s.contains("NaN") || s.contains("e") { "" } else if s.contains(".") { s } else { "$s.0" }
+}
+
+fn Model.write_constants(m: Model, i: u64, mut page: emit.Page) -> u64 {
+    let k = m.kinds[i]
+    let n = 0u64
+    for f in k.class.fields {
+        if !f.is(STATIC) || !f.is(FINAL) || !f.is(PUBLIC + PROTECTED) || f.marks.hidden || !emit.is_identifier(f.name) { continue }
+        let value = match f.value {
+            .None => ""
+            .Int(v) => if f.type_ == "Z" { if v == 0 { "false" } else { "true" } } else { "$v" }
+            .Float(v) => real(v.to_f64())
+            .Double(v) => real(v)
+            .Text(s) => quoted(s)
+        }
+        if value.is_empty() { continue }
+        let type_ = if f.type_ == "Ljava/lang/String;" { "str" } else { number_type(f.type_) }
+        let key = "${k.java}#${f.name}"
+        let doc = emit.wrapped(summary(m.sources.doc(key)))
+        if m.levels.of(key) > std.num.max(k.level, OLDEST) { doc.push("Since Android ${android(m.levels.of(key))} (API ${m.levels.of(key)}).") }
+        page.define(doc, "pub const ${k.name}.${f.name}: $type_ = $value")
+        n += 1
+    }
+    n
+}
+
+/// Whether one of the classes above that there are bindings for has the same method.
+fn Model.is_inherited(m: Model, i: u64, x: Method) -> bool {
+    for (a, _) in m.ancestors(i) {
+        for y in m.kinds[a].class.methods { if y.name == x.name && y.signature == x.signature && y.is(PUBLIC) { return true } }
+    }
+    false
+}
+
+fn Model.write_calls(m: Model, i: u64, mut page: emit.Page, mut taken: emit.Taken, by_hand: [str], mut skipped: Vec<emit.Skipped>) -> u64 {
+    let k = m.kinds[i]
+    let methods = k.class.methods.clone()
+    let all: Set<str> = Set.new()
+    for x in methods { let _ = all.insert(snake(x.name)) }
+    let calls: Vec<Call> = []
+    for n in 0..methods.len() {
+        let x = methods[n]
+        if x.is(SYNTHETIC) || x.name == "<clinit>" || x.marks.hidden { continue }
+        // What is `internal` in Kotlin has the name of its module behind it, and what takes a class that is only a number there a hash.
+        if x.name.contains("$$") || x.name.contains("-") || k.class.is(ANNOTATION) { continue }
+        // Google's own methods are called `zza`, `zzb` and so on.
+        if k.home > 0 && x.name.starts_with("zz") { continue }
+        // Protected methods are for those who extend the class.
+        if !x.is(PUBLIC) && !(x.is(PROTECTED) && x.is(FINAL) && k.can_hear()) { continue }
+        // The first three are for any object: `jni.describe` and `jni.same`.
+        if x.signature == "()Ljava/lang/String;" && x.name == "toString" || x.name == "hashCode" && x.signature == "()I" || x.name == "equals" || x.name == "finalize" { continue }
+        if x.name == "<init>" && k.class.is(ABSTRACT) { continue }
+        if x.name != "<init>" && !x.is(STATIC) && m.is_inherited(i, x) { continue }
+        calls.push(Call { at: n, base: base_name(x.name, all), names: m.names_of(k.java, x), level: m.levels.of("${k.java}#${x.name}${x.signature}"), name: "" })
+    }
+    give_names(mut calls, methods, mut taken)
+    let count = 0u64
+    for made in [true, false] {
+        for one in calls {
+            let x = methods[one.at]
+            if (x.name == "<init>") != made { continue }
+            if has_name(by_hand, "${k.name}.${one.name}") {
+                skipped.push(emit.Skipped { owner: k.java.clone(), name: "${x.name}${x.signature}", why: "by hand" })
+                continue
+            }
+            match m.call_text(i, x, one, one.name, false) {
+                .Ok((doc, code)) => {
+                    page.define(doc, code)
+                    count += 1
+                }
+                .Err(why) => skipped.push(emit.Skipped { owner: k.java.clone(), name: "${x.name}${x.signature}", why })
+            }
+            if !x.signature[0..(x.signature.find(")") ?? 0)].contains("Ljava/lang/CharSequence;") { continue }
+            let name = taken.claim("${one.name}_styled")
+            if m.call_text(i, x, one, name, true) is .Ok((doc, code)) {
+                page.define(doc, code)
+                count += 1
+            }
+        }
+    }
+    for one in calls {
+        if m.listening_text(i, methods[one.at], one.name, one.level) is .Some((name, doc, code)) {
+            let mine = claim_or(mut taken, name, "_listener")
+            page.define(doc, code.replace("NAME", mine))
+            count += 1
+        }
+    }
+    count
+}
+
+/// The parameters of a method, into `f`.
+fn Model.take_all(m: Model, mut f: Fun, here: str, owner: str, x: Method, names: [str], doc: str) {
+    let types = types_of(x.signature)
+    for n in 0..types.len() {
+        m.parameter(mut f, here, types[n], names[n], m.takes_none(owner, x, n, names[n], doc), is_filled(x.name, names[n], names))
+    }
+}
+
+fn Model.call_text(m: Model, i: u64, x: Method, one: Call, name: str, styled: bool) -> Result<(Vec<str>, str), str> {
+    let k = m.kinds[i]
+    // They come as a listener too in all these libraries.
+    if x.signature.contains("Lkotlin/coroutines/Continuation;)") { return .Err("only for coroutines of Kotlin") }
+    if x.signature.ends_with("Lkotlinx/coroutines/flow/Flow;") { return .Err("a flow of Kotlin") }
+    let doc = m.doc_of(k.java, x)
+    let of_object = x.name != "<init>" && !x.is(STATIC)
+    let f = Fun.new(["o"])
+    f.styled = styled
+    if of_object { f.params.push("o: ${k.name}") }
+    m.take_all(mut f, k.space, k.java, x, one.names, doc)
+    if !f.why.is_empty() { return .Err(f.why) }
+    let fails = false
+    for t in x.throws { fails = fails || m.is_checked(t) }
+    let level = std.num.max(one.level, if of_object { OLDEST } else { k.level })
+    let needs = needs_of(level, if of_object { k.level } else { OLDEST })
+    let args = "[${std.text.join(f.values, ", ")}]"
+    let mark = if fails { "try_" } else { "" }
+    let ask = if fails { "?" } else { "" }
+    let t = result_of(x.signature)
+    // A setter that gives back what it was given has nothing to say either.
+    let is_echo = x.name.starts_with("set") && types_of(x.signature).len() == 1 && types_of(x.signature)[0] == t
+    let quiet = of_object && (t == "V" || is_chained(k.java, x) || is_echo)
+    let where_ = "${c(k.java)}, ${c(x.name)}, ${c(x.signature)}"
+    let call = if x.name == "<init>" {
+        "jni.${mark}make(${c(k.java)}, ${c(x.signature)}, $args)$ask"
+    } else if x.is(STATIC) {
+        "jni.${mark}on_class($where_, $args)$ask"
+    } else {
+        "jni.$mark${if quiet { "tell" } else { "on" }}(jni.Handle.handle(o), $where_, $args)$ask"
+    }
+    let (gives, end) = if x.name == "<init>" { owned(k.name, false, "RAW") } else if quiet { ("", "RAW") } else {
+        match m.result(k.space, t, m.gives_none(k.java, x), "RAW") {
+            .Ok(r) => r
+            .Err(why) => return .Err(why)
+        }
+    }
+    if gives.is_empty() && x.is(STATIC) { end = "let _ = RAW" }
+    let lines = doc_lines(doc, shown(k.java, x.name, x.signature), one.level)
+    for note in f.notes { lines.push(note.clone()) }
+    .Ok((lines, f.text("${k.name}.$name", gives, needs, fails, call, end)))
+}
+
+/// `setOnClickListener` has a shorter way, as on the other systems: `on_click(CLICK)`.
+fn Model.listening_text(m: Model, i: u64, x: Method, setter: str, level: i32) -> Option<(str, Vec<str>, str)> {
+    let types = types_of(x.signature)
+    if types.len() != 1 || x.is(STATIC) || !x.name.ends_with("Listener") || !(x.name.starts_with("setOn") || x.name.starts_with("addOn")) || x.name == "<init>" { return .None }
+    let .Known(l) = m.shape(types[0]) else { return .None }
+    if !m.kinds[l].class.is(INTERFACE) || !m.kinds[l].can_hear() || m.heard(l).len() != 1 { return .None }
+    let k = m.kinds[i]
+    let short = snake(x.name[3..x.name.len() - 8])
+    let maybe = m.takes_none(k.java, x, 0, m.names_of(k.java, x)[0], m.doc_of(k.java, x))
+    let given = if maybe { ".Some(heard.get())" } else { "heard.get()" }
+    let of = std.num.max(level, m.kinds[l].level)
+    let needs = needs_of(of, k.level)
+    let code = "pub fn ${k.name}.NAME(o: ${k.name}, token: u64) needs { ${std.text.join(needs, ", ")} } {\n    let heard = ${m.path(l, k.space)}.hearing(token)\n    o.$setter($given)\n    heard.release()\n}"
+    .Some((short, ["Comes as a signal with the number `token`. What is in it: `${m.path(l, k.space)}`."], code))
+}
+
+fn Model.write_fields(m: Model, i: u64, mut page: emit.Page, mut taken: emit.Taken, mut skipped: Vec<emit.Skipped>) -> u64 {
+    let k = m.kinds[i]
+    let count = 0u64
+    for f in k.class.fields {
+        if !f.is(PUBLIC) || f.is(SYNTHETIC) || f.marks.hidden || f.name == "Companion" || f.name.contains("$$") { continue }
+        let has_value = match f.value { .None => false, _ => true }
+        if f.is(STATIC) && f.is(FINAL) && has_value { continue }
+        let key = "${k.java}#${f.name}"
+        let doc = m.sources.doc(key)
+        let level = m.levels.of(key)
+        let maybe = if m.nulls.lookup("${k.java}.${f.name}") is .Some(x) { x } else { !(f.is(STATIC) && f.is(FINAL)) }
+        let shown_ = "${k.java.replace("/", ".").replace("$$", ".")}.${f.name}"
+        let where_ = "${c(k.java)}, ${c(f.name)}, ${c(f.type_)}"
+        let (gives, end) = match m.result(k.space, f.type_, maybe, "RAW") {
+            .Ok(r) => r
+            .Err(why) => {
+                skipped.push(emit.Skipped { owner: k.java.clone(), name: f.name.clone(), why })
+                continue
+            }
+        }
+        let base = snake(f.name)
+        if f.is(STATIC) {
+            let name = claim_or(mut taken, safe(base), "_field")
+            let one = Fun.new([])
+            page.define(doc_lines(doc, shown_, level), one.text("${k.name}.$name", gives, needs_of(std.num.max(level, k.level), OLDEST), false, "jni.class_field($where_)", end))
+            count += 1
+            continue
+        }
+        let name = claim_or(mut taken, safe(base), "_field")
+        let get = Fun.new(["o"])
+        get.params.push("o: ${k.name}")
+        page.define(doc_lines(doc, shown_, level), get.text("${k.name}.$name", gives, needs_of(level, k.level), false, "jni.field(jni.Handle.handle(o), $where_)", end))
+        count += 1
+        if f.is(FINAL) { continue }
+        let set = Fun.new(["o"])
+        set.params.push("o: ${k.name}")
+        m.parameter(mut set, k.space, f.type_, "v", maybe, false)
+        let name = taken.claim("set_$base")
+        page.define(doc_lines("", shown_, level), set.text("${k.name}.$name", "", needs_of(level, k.level), false, "jni.set_field(jni.Handle.handle(o), $where_, ${set.values[0]})", "RAW"))
+        count += 1
+    }
+    count
+}
+
+fn Model.write_hears(m: Model, i: u64, mut page: emit.Page, mut skipped: Vec<emit.Skipped>) -> u64 {
+    let k = m.kinds[i]
+    let heard = m.heard(i)
+    if heard.is_empty() { return 0 }
+    page.section("What a program answers for")
+    let hears = "${k.name}Hears"
+    let alone = heard.len() == 1 && k.class.is(INTERFACE)
+    let count = 0u64
+    if !alone {
+        let (fields, numbers) = ("", "")
+        for h in heard {
+            let said = summary(m.doc_of(h.owner, h.method))
+            for l in emit.wrapped(said) { fields.push("    /// $l\n") }
+            fields.push("    pub ${h.name}: u64 = 0,\n")
+            numbers.push("\n        h.${h.name},")
+        }
+        page.define(["The number that each method comes with as a signal. With 0 it does not come."], "pub struct $hears {\n$fields}")
+        page.define([], "pub fn $hears.heard(h: $hears) -> jni.Heard needs { jni.Runtime } {\n    jni.heard([$numbers\n    ])\n}")
+    }
+    let stub = c(k.stub_name())
+    if k.class.is(INTERFACE) {
+        let (param, value) = if alone { ("token: u64", "jni.heard([token])") } else { ("hears: $hears", "hears.heard()") }
+        page.define(["One that the program answers for."], "pub fn ${k.name}.hearing($param) -> jni.Owned<${k.name}> needs { jni.Runtime } {\n    jni.one(jni.make($stub, c\"(J)V\", [.heard($value)]))\n}")
+        count += 1
+    } else {
+        count += m.write_makers(i, hears, stub, mut page, mut skipped)
+    }
+    if k.choice.made {
+        let dotted = k.stub_name().replace("/", ".")
+        page.define(["For those that Android makes itself. The manifest calls the class `${dotted.replace("$$", "$$$$")}`."], "pub fn ${k.name}.hear(hears: $hears) needs { jni.Runtime } fails { jni.Thrown } {\n    let class_ = jni.class(${quoted(dotted)})?\n    defer class_.release()\n    class_.hear(hears.heard())?\n}")
+        count += 1
+    }
+    for h in heard {
+        if m.arrival_text(i, h) is .Some((doc, code)) {
+            page.define(doc, code)
+            count += 1
+        }
+        if h.above == "abstract" || h.above == "waited" { continue }
+        if m.above_text(i, h) is .Some((doc, code)) {
+            page.define(doc, code)
+            count += 1
+        }
+    }
+    count
+}
+
+/// One maker for each constructor of the class.
+fn Model.write_makers(m: Model, i: u64, hears: str, stub: str, mut page: emit.Page, mut skipped: Vec<emit.Skipped>) -> u64 {
+    let k = m.kinds[i]
+    let methods = k.constructors()
+    let calls: Vec<Call> = []
+    for n in 0..methods.len() { calls.push(Call { at: n, base: "hearing", names: m.names_of(k.java, methods[n]), level: m.levels.of("${k.java}#<init>${methods[n].signature}"), name: "" }) }
+    let taken = emit.Taken.new()
+    give_names(mut calls, methods, mut taken)
+    let count = 0u64
+    for one in calls {
+        let x = methods[one.at]
+        let f = Fun.new(["hears"])
+        m.take_all(mut f, k.space, k.java, x, one.names, m.doc_of(k.java, x))
+        if !f.why.is_empty() {
+            skipped.push(emit.Skipped { owner: k.java.clone(), name: "own <init>${x.signature}", why: f.why })
+            continue
+        }
+        f.params.push("hears: $hears")
+        let values: Vec<str> = [".heard(hears.heard())"]
+        for v in f.values { values.push(v.clone()) }
+        let call = "jni.make($stub, ${c("(J${x.signature[1..x.signature.len()]}")}, [${std.text.join(values, ", ")}])"
+        let (gives, end) = owned(k.name, false, "RAW")
+        page.define(["One whose methods the program answers for."], f.text("${k.name}.${one.name}", gives, needs_of(std.num.max(one.level, k.level), OLDEST), false, call, end))
+        count += 1
+    }
+    count
+}
+
+fn Model.arrival_text(m: Model, i: u64, h: Heard) -> Option<(Vec<str>, str)> {
+    let k = m.kinds[i]
+    let types = types_of(h.method.signature)
+    if types.is_empty() { return .None }
+    // A class above has the same.
+    if h.owner != k.java { for (a, _) in m.ancestors(i) { for x in m.heard(a) { if x.method.name == h.method.name && x.method.signature == h.method.signature { return .None } } } }
+    let doc = m.doc_of(h.owner, h.method)
+    let names = m.names_of(h.owner, h.method)
+    let (gives, gets) = (Vec<str>.new(), Vec<str>.new())
+    for n in 0..types.len() {
+        let (type_, get) = m.arrival(k.space, types[n], m.takes_none(h.owner, h.method, n, names[n], doc), n)
+        gives.push(type_)
+        gets.push(get)
+    }
+    let words: Vec<str> = []
+    for n in names { words.push(snake(n)) }
+    let runtime = std.text.join(gets, " ")
+    let needs = if runtime.contains("text_at") || runtime.contains("s_at(") || runtime.contains("name_at") { "jni.Loop, jni.Runtime" } else { "jni.Loop" }
+    let one = types.len() == 1
+    let back = if one { gives[0].clone() } else { "(${std.text.join(gives, ", ")})" }
+    let code = "pub fn ${k.name}.${h.name}_from(signal: jni.Signal) -> $back needs { $needs } {\n    ${if one { gets[0].clone() } else { "(${std.text.join(gets, ", ")})" }}\n}"
+    .Some((["What came with `${shown(h.owner, h.method.name, h.method.signature)}`, for as long as the closure runs: ${std.text.join(words, ", ")}."], code))
+}
+
+fn Model.above_text(m: Model, i: u64, h: Heard) -> Option<(Vec<str>, str)> {
+    let k = m.kinds[i]
+    let x = h.method
+    let f = Fun.new(["o"])
+    f.params.push("o: ${k.name}")
+    m.take_all(mut f, k.space, h.owner, x, m.names_of(h.owner, x), m.doc_of(h.owner, x))
+    if !f.why.is_empty() { return .None }
+    let .Ok((gives, end)) = m.result(k.space, result_of(x.signature), true, "RAW") else { return .None }
+    if gives.is_empty() { end = "let _ = RAW" }
+    let level = m.levels.of("${h.owner}#${x.name}${x.signature}")
+    let call = "jni.above(jni.Handle.handle(o), ${c(k.java)}, ${c(x.name)}, ${c(x.signature)}, [${std.text.join(f.values, ", ")}])"
+    .Some((["What `${k.java.replace("/", ".").replace("$$", ".")}` itself does for `${x.name}`."], f.text("${k.name}.super_${h.name}", gives, needs_of(level, k.level), false, call, end)))
+}
+
+/// The packages before this one that it uses.
+fn Model.needs(m: Model, home: u64) -> Vec<str> {
+    let used = [false for _ in 0..m.homes.len()]
+    for i in 0..m.kinds.len() {
+        let k = m.kinds[i]
+        if k.home != home { continue }
+        let types: Vec<str> = ["L${k.class.parent};"]
+        for f in k.class.interfaces { types.push("L$f;") }
+        for x in k.class.fields { types.push(x.type_.clone()) }
+        for x in k.class.methods { for t in types_of(x.signature) { types.push(t.clone()) }; types.push(result_of(x.signature)) }
+        for h in m.heard(i) { for t in types_of(h.method.signature) { types.push(t.clone()) } }
+        for t in types { if m.known(class_in(t), home) is .Some(x) { used[m.kinds[x].home] = true } }
+        for (a, _) in m.ancestors(i) { used[m.kinds[a].home] = true }
+    }
+    let out: Vec<str> = ["jni"]
+    for n in 0..home { if used[n] { out.push(m.homes[n].name.clone()) } }
+    out
+}
+
+/// One file for each class of Java and those within it.
+fn Model.write(m: Model, home: u64, by_hand: emit.ByHand) -> emit.Output {
+    let out = emit.Output { files: [], manifest: "", skipped: [], written: 0 }
+    let hand = by_hand.functions.clone()
+    let done: Set<str> = Set.new()
+    for i in 0..m.kinds.len() {
+        if m.kinds[i].home != home { continue }
+        let outer = outermost(m.kinds[i].java)
+        if !done.insert(outer.clone()) { continue }
+        let space = space_of(outer)
+        let shown = outer.replace("/", ".")
+        let page = emit.Page.new(space, "The class `$shown`, and those within it.", "${m.homes[home].from} by `gen/android/bindgen`")
+        for k in i..m.kinds.len() { if m.kinds[k].home == home && outermost(m.kinds[k].java) == outer { out.written += m.write_kind(k, mut page, hand, mut out.skipped) } }
+        out.files.push(emit.File { name: "${(if home == 0 { space[8..space.len()].clone() } else { space.clone() }).replace(".", "_")}/${snake(name_in(outer))}.blood", text: page.text() })
+    }
+    let manifest = emit.Manifest { by: "gen/android/bindgen", home: "bindings/android", package: m.homes[home].name.clone(), deps: m.needs(home), test_deps: [], symbols: Set.new(), links: "" }
+    out.manifest = manifest.text(by_hand)
+    out
+}
+
+fn outermost(java: str) -> str {
+    let end = java.find("$$") ?? java.len()
+    java[0..end].clone()
+}

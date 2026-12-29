@@ -1,0 +1,299 @@
+namespace avfaudio
+
+bundle Live = { objc.Runtime, objc.DarwinAutoreleasePool, AVFAudio }
+bundle LiveOnIos = { objc.Runtime, objc.DarwinAutoreleasePool, AVFAudio, objc.Ios }
+
+fn there<T: objc.Object>(move o: Option<objc.Owned<T>>) -> objc.Owned<T> needs { objc.Objects } {
+    match o {
+        .Some(x) => x
+        .None => {
+            assert false
+            there(.None)
+        }
+    }
+}
+
+/// `frames` of a tone in one channel of floating point.
+fn tone(rate: f64, hertz: f64, frames: u32) -> objc.Owned<AvAudioPcmBuffer> needs { AVFAudio } {
+    let format = there(AvAudioFormat.standard_format_with_sample_rate_channels(rate, 1))
+    defer format.release()
+    let out = there(AvAudioPcmBuffer.with_pcm_format(format.get(), frames))
+    let samples: Vec<f32> = [(std.f64.sin(6.283185307179586 * hertz * i.to_f64() / rate) * 0.5).to_f32() for i in 0..frames]
+    let _ = out.get().write_f32(0, 0, samples)
+    out.get().set_frame_length(frames)
+    out
+}
+
+fn loudest(b: AvAudioPcmBuffer) -> f32 needs { AVFAudio } {
+    let samples: Vec<f32> = [0.0f32 for _ in 0..b.frame_length()]
+    let _ = b.read_f32(0, 0, mut samples)
+    let out = 0.0f32
+    for s in samples { if s > out { out = s } }
+    out
+}
+
+test "samples stay in their channel and in the buffer" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            for interleaved in [false, true] {
+                let format = there(AvAudioFormat.with_common_format_sample_rate_channels(.PcmFormatInt16, 44100.0, 2, interleaved))
+                defer format.release()
+                let b = there(AvAudioPcmBuffer.with_pcm_format(format.get(), 4))
+                defer b.release()
+                assert b.get().write_i16(0, 0, [1i16, 2, 3, 4])
+                assert b.get().write_i16(1, 1, [-6i16, -7, -8])
+                assert !b.get().write_i16(1, 2, [1i16, 2, 3])
+                assert !b.get().write_i16(2, 0, [1i16])
+                assert !b.get().write_f32(0, 0, [1.0f32])
+                b.get().set_frame_length(3)
+                let two = [0i16, 0]
+                assert b.get().read_i16(0, 1, mut two)
+                assert two == [2i16, 3]
+                assert b.get().read_i16(1, 1, mut two)
+                assert two == [-6i16, -7]
+                // The fourth frame does not count.
+                assert !b.get().read_i16(0, 2, mut two)
+            }
+        }
+    }
+}
+
+test "a format describes its stream" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let format = there(AvAudioFormat.with_common_format_sample_rate_channels(.PcmFormatInt16, 44100.0, 2, true))
+            defer format.release()
+            let d = format.get().stream_description()
+            assert d.sample_rate == 44100.0
+            assert d.channels_per_frame == 2 && d.bytes_per_frame == 4 && d.bits_per_channel == 16
+            let again = there(AvAudioFormat.with_stream_description(d))
+            defer again.release()
+            assert again.get().channel_count() == 2 && again.get().is_interleaved()
+        }
+    }
+}
+
+test "sound goes into a file, and a player opens it" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let folder = foundation.ns_temporary_directory()
+            defer folder.release()
+            let id = foundation.NsUuid.new()
+            defer id.release()
+            let name = id.get().uuid_string()
+            defer name.release()
+            let path = foundation.NsString.from_str("${folder.get().to_str()}/${name.get().to_str()}.caf")
+            defer path.release()
+            let url = foundation.NsUrl.file_url_with_path(path.get())
+            defer url.release()
+            let sound = tone(44100.0, 440.0, 22050)
+            defer sound.release()
+            let format = sound.get().as_av_audio_buffer().format()
+            defer format.release()
+            let settings = format.get().settings()
+            defer settings.release()
+            let to = AvAudioFile.for_writing(url.get(), settings.get())?
+            defer to.release()
+            to.get().write_from_buffer(sound.get())?
+            to.get().close()
+
+            let from = AvAudioFile.for_reading(url.get())?
+            defer from.release()
+            assert from.get().length() == 22050
+            let back = there(AvAudioPcmBuffer.with_pcm_format(format.get(), 30000))
+            defer back.release()
+            from.get().read_into_buffer(back.get())?
+            assert back.get().frame_length() == 22050
+            assert loudest(back.get()) > 0.49f32
+
+            let player = AvAudioPlayer.with_contents_of_url(url.get())?
+            defer player.release()
+            assert std.f64.abs(player.get().duration() - 0.5) < 0.001
+            assert player.get().number_of_channels() == 1
+            player.get().set_volume(0.25f32)
+            assert player.get().volume() == 0.25f32
+            assert !player.get().is_playing()
+            let files = foundation.NsFileManager.default_manager()
+            defer files.release()
+            files.get().remove_item_at_url(url.get())?
+        }
+    }
+}
+
+test "a file that is no sound is an error" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let data = foundation.NsData.with_bytes([1u8, 2, 3])
+            defer data.release()
+            let r = try AvAudioPlayer.with_data(data.get())
+            match r {
+                .Ok(p) => {
+                    p.release()
+                    assert false
+                }
+                .Err(_) => {}
+            }
+        }
+    }
+}
+
+test "the engine mixes without a loudspeaker" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let sound = tone(48000.0, 440.0, 4800)
+            defer sound.release()
+            let format = sound.get().as_av_audio_buffer().format()
+            defer format.release()
+            let engine = AvAudioEngine.new()
+            defer engine.release()
+            let player = AvAudioPlayerNode.new()
+            defer player.release()
+            engine.get().enable_manual_rendering_mode(.Offline, format.get(), 1024)?
+            engine.get().attach_node(player.get())
+            let mixer = engine.get().main_mixer_node()
+            defer mixer.release()
+            engine.get().connect(player.get(), mixer.get(), .Some(format.get()))
+            engine.get().start()?
+            player.get().schedule_buffer(sound.get(), .None)
+            player.get().play()
+            let out = there(AvAudioPcmBuffer.with_pcm_format(format.get(), 1024))
+            defer out.release()
+            assert engine.get().render_offline(1024, out.get())? == .Success
+            assert out.get().frame_length() == 1024
+            assert loudest(out.get()) > 0.4f32
+            assert engine.get().manual_rendering_sample_time() == 1024
+            engine.get().stop()
+        }
+    }
+}
+
+test "a converter halves the sample rate, piece by piece" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let piece = tone(48000.0, 440.0, 4800)
+            defer piece.release()
+            let from = piece.get().as_av_audio_buffer().format()
+            defer from.release()
+            let to = there(AvAudioFormat.standard_format_with_sample_rate_channels(24000.0, 1))
+            defer to.release()
+            let converter = there(AvAudioConverter.from_format(from.get(), to.get()))
+            defer converter.release()
+            let out = there(AvAudioPcmBuffer.with_pcm_format(to.get(), 4096))
+            defer out.release()
+            let frames: u64 = 0
+            for i in 0..3u64 {
+                let status = converter.get().convert(out.get(), .Some(piece.get().as_av_audio_buffer()), i == 2)?
+                assert status == if i == 2 { AvAudioConverterOutputStatus.HaveData } else { .InputRanDry } || status == .EndOfStream
+                frames = frames + out.get().frame_length().to_u64()
+            }
+            assert frames > 7100 && frames <= 7200
+            assert loudest(out.get()) > 0.4f32
+        }
+    }
+}
+
+test "sound is packed as AAC" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let sound = tone(44100.0, 440.0, 8192)
+            defer sound.release()
+            let from = sound.get().as_av_audio_buffer().format()
+            defer from.release()
+            // 'aac '
+            let to = there(AvAudioFormat.with_stream_description(AudioStreamBasicDescription {
+                sample_rate: 44100.0, format_id: 1633772320, format_flags: 0, bytes_per_packet: 0, frames_per_packet: 1024,
+                bytes_per_frame: 0, channels_per_frame: 1, bits_per_channel: 0, reserved: 0
+            }))
+            defer to.release()
+            let converter = there(AvAudioConverter.from_format(from.get(), to.get()))
+            defer converter.release()
+            let packed = AvAudioCompressedBuffer.with_format_packet_capacity_maximum_packet_size(to.get(), 8, converter.get().maximum_output_packet_size())
+            defer packed.release()
+            let _ = converter.get().convert(packed.get(), .Some(sound.get().as_av_audio_buffer()), true)?
+            let packets = packed.get().packet_count()
+            assert packets > 4
+            let last = packed.get().packet(packets - 1)
+            assert last is .Some(_)
+            if last is .Some(p) {
+                assert p.start_offset.to_u64() + p.data_byte_size.to_u64() == packed.get().byte_length().to_u64()
+            }
+            assert packed.get().packet(packets) is .None
+            let bytes: Vec<u8> = [0u8 for _ in 0..packed.get().byte_length()]
+            assert packed.get().read(0, mut bytes)
+            assert !packed.get().read(1, mut bytes)
+        }
+    }
+}
+
+test "an utterance keeps its voice and its pace" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let text = foundation.NsString.from_str("你好")
+            defer text.release()
+            let u = AvSpeechUtterance.speech_utterance_with_string(text.get())
+            defer u.release()
+            u.get().set_rate(0.4f32)
+            u.get().set_pitch_multiplier(1.5f32)
+            assert u.get().rate() == 0.4f32 && u.get().pitch_multiplier() == 1.5f32
+            let said = u.get().speech_string()
+            defer said.release()
+            assert said.get().to_str() == "你好"
+            let voices = AvSpeechSynthesisVoice.speech_voices()
+            defer voices.release()
+            let without: u64 = 0
+            voices.get().each<AvSpeechSynthesisVoice>() { v =>
+                let language = v.language()
+                if language.get().length() == 0 { without += 1 }
+                language.release()
+            }
+            assert without == 0
+        }
+    }
+}
+
+test "speech is made into samples" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let text = foundation.NsString.from_str("one two three")
+            defer text.release()
+            let u = AvSpeechUtterance.speech_utterance_with_string(text.get())
+            defer u.release()
+            let synthesizer = AvSpeechSynthesizer.new()
+            defer synthesizer.release()
+            let pieces = foundation.NsMutableArray.new()
+            defer pieces.release()
+            let list = pieces.handle()
+            let done = objc.Reply.new()
+            defer done.end()
+            let to = done.to()
+            // Called for each piece, on a thread of the system's. The last one is empty.
+            synthesizer.get().write_utterance(u.get(), Blocks.of_object { b =>
+                if b.to<AvAudioPcmBuffer>().frame_length() == 0 {
+                    to.finish()
+                } else {
+                    list.to<foundation.NsMutableArray>().add_object(b.to<AvAudioPcmBuffer>())
+                }
+            })
+            done.wait(std.time.seconds(30))?
+            let frames: u64 = 0
+            pieces.get().as_ns_array().each<AvAudioPcmBuffer>() { b => frames += b.frame_length().to_u64() }
+            assert frames > 4000
+        }
+    }
+}
+
+test "the audio session takes a category" {
+    provide { LiveOnIos } {
+        objc.with_autorelease_pool() {
+            let s = AvAudioSession.shared_instance()
+            defer s.release()
+            let playback = there(av_audio_session_category_playback())
+            defer playback.release()
+            s.get().set_category_with_options(playback.get(), std.Flags.of(AvAudioSessionCategoryOptions.MixWithOthers))?
+            let now = s.get().category()
+            defer now.release()
+            assert now.get().is_equal_to_string(playback.get())
+            assert s.get().category_options().contains(.MixWithOthers)
+        }
+    }
+}

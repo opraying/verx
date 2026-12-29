@@ -1,0 +1,144 @@
+/// Reading aloud, and writing down what is heard, on Apple's systems.
+///
+/// ```blood
+/// provide { audio_apple.Phone, spoken_apple.Voice, spoken_apple.Dictation } { app() }
+/// ```
+///
+/// To listen the Info.plist needs `NSMicrophoneUsageDescription` and `NSSpeechRecognitionUsageDescription`.
+namespace spoken_apple
+
+pub bundle System = { avfaudio.AVFAudio, speech.Speech, objc.Runtime, objc.Subclasses, objc.NotTvOs, bell.Ringing }
+pub bundle Parts = { System, audio_apple.Room }
+
+pub layer Voice: spoken.Reader needs { Parts } {
+    let throat: std.sync.Mutex<Throat> = std.sync.Mutex.new(Throat {});
+    defer silenced(move throat);
+    fn read(text: str, language: str, pace: f64) { throat.with { mut t => t.read(text, language, pace, 1.0f32) } }
+    fn end() { throat.with { mut t => t.stop() } }
+    fn now() -> spoken.Aloud { throat.with { mut t => t.now() } }
+}
+
+/// The one that reads, once there was something to read, and why it did not.
+struct Throat { readers: Vec<Reader> = [], mute: Option<trouble.Trouble> = .None, heard: bool = false }
+
+fn silenced(move throat: std.sync.Mutex<Throat>) needs { Parts } { std.sync.Mutex.into_inner(move throat).close() }
+
+fn Throat.close(move t: Throat) needs { Parts } {
+    t.stop()
+    let Throat { readers, .. } = t
+    std.Vec.drain_with(move readers) { move r => r.close() }
+}
+
+fn Throat.read(mut t: Throat, text: str, language: str, pace: f64, level: f32) needs { Parts } {
+    t.stop()
+    if text.trim().is_empty() { return }
+    try {
+        if t.readers.is_empty() { t.readers.push(Reader.open()?) }
+        t.readers[0].say(text, language, pace, level)?
+        t.heard = true
+    } catch {
+        trouble.Trouble { kind, why } => { t.mute = .Some(kind.with(why)); bell.Bell.named(spoken.READ).ring() }
+        objc.SubclassError { .. } => { t.mute = .Some(trouble.failed("There is no voice")); bell.Bell.named(spoken.READ).ring() }
+    }
+}
+
+fn Throat.stop(mut t: Throat) needs { Parts } {
+    t.mute = .None
+    for i in 0..t.readers.len() { t.readers[i].stop() }
+    t.rest()
+}
+
+/// What was quieter meanwhile is not any more.
+fn Throat.rest(mut t: Throat) needs { Parts } { if t.heard { t.heard = false; audio_apple.Room.leave(.Speech) } }
+
+fn Throat.now(mut t: Throat) -> spoken.Aloud needs { Parts } {
+    if t.mute is .Some(why) { return .Not(why.clone()) }
+    if t.readers.is_empty() || !t.readers[0].is_reading() { t.rest(); return .Silent }
+    if t.readers[0].synth.get().is_speaking() && t.readers[0].begun() { .Reading } else { .Preparing }
+}
+
+struct Reader {
+    synth: objc.Owned<avfaudio.AvSpeechSynthesizer>
+    /// Hears from the system, and keeps the list.
+    ear: objc.Owned<foundation.NsObject>
+    /// What was read to the end, or cancelled; filled in the main thread.
+    over: objc.Owned<foundation.NsMutableArray>
+    /// What is being read.
+    now: Vec<objc.Owned<avfaudio.AvSpeechUtterance>>
+}
+
+fn Reader.open() -> Reader needs { Parts } fails { objc.SubclassError } {
+    let ear = ear()?
+    let over = foundation.NsMutableArray.new()
+    ear.get().handle().set_kept(.Some(over.get().handle()))
+    let synth = avfaudio.AvSpeechSynthesizer.new()
+    synth.get().set_delegate(.Some(ear.get()))
+    Reader { synth, ear, over, now: [] }
+}
+
+/// Classes last as long as the process, so the second time it is there already.
+fn ear() -> objc.Owned<foundation.NsObject> needs { Parts } fails { objc.SubclassError } {
+    if objc.Runtime.get_class(c"BloodReader") is .Some(there) { return objc.adopted<foundation.NsObject>(foundation.SysO.ns_object_new(objc.Objects.alloc(there))) }
+    let c = objc.Subclass.new("BloodReader", foundation.SysO.ns_object_class())
+    let _ = avfaudio.AvSpeechSynthesizerDelegate.adopt(mut c)
+    // The system does not say in which thread it calls.
+    avfaudio.AvSpeechSynthesizerDelegate.on_speech_synthesizer_did_finish_speech_utterance(mut c, avfaudio.Bodies.of_object_object { this, _, u => note(this, u) })
+    avfaudio.AvSpeechSynthesizerDelegate.on_speech_synthesizer_did_cancel_speech_utterance(mut c, avfaudio.Bodies.of_object_object { this, _, u => note(this, u) })
+    // The tag says that it has begun.
+    avfaudio.AvSpeechSynthesizerDelegate.on_speech_synthesizer_did_start_speech_utterance(mut c, avfaudio.Bodies.of_object_object { this, _, _ => { this.set_tag(1); bell.Bell.named(spoken.READ).ring() } })
+    c.finish()?.make<foundation.NsObject>()
+}
+
+fn Reader.begun(r: Reader) -> bool needs { Parts } { r.ear.get().handle().tag() == 1 }
+
+fn note(this: objc.Ref, what: objc.Ref) needs { foundation.Foundation, bell.Ringing } {
+    let list = this.kept() ?? return
+    list.to<foundation.NsObject>().perform_selector_on_main_thread(objc.Objects.selector(c"addObject:"), .Some(what.to<foundation.NsObject>()), false)
+    // Heard in the main thread, after the list is longer.
+    bell.Bell.named(spoken.READ).ring()
+}
+
+/// `pace` is 1 for the usual one, 2 for one that is felt as faster, up to 10.
+fn Reader.say(mut r: Reader, text: str, locale: str, pace: f64, level: f32) needs { Parts } fails { trouble.Trouble } {
+    if text.trim().is_empty() { fail trouble.failed("There is nothing to read") }
+    let name = foundation.NsString.from_str(locale)
+    let found = avfaudio.AvSpeechSynthesisVoice.voice_with_language(if locale.is_empty() { Option.None } else { .Some(name.get()) })
+    name.release()
+    let voice = move found ?? fail trouble.missing("There is no voice for $locale")
+    let words = foundation.NsString.from_str(text)
+    let u = avfaudio.AvSpeechUtterance.speech_utterance_with_string(words.get())
+    words.release()
+    u.get().set_voice(.Some(voice.get()))
+    voice.release()
+    u.get().set_rate(rate_of(pace).to_f32())
+    u.get().set_volume(level)
+    r.stop()
+    r.ear.get().handle().set_tag(0)
+    audio_apple.Room.take(.Speech)
+    r.synth.get().speak_utterance(u.get())
+    r.now.push(u)
+}
+
+/// The system counts from 0 to 1, with the usual pace in the middle. The same as WebKit does for `SpeechSynthesisUtterance`.
+fn rate_of(pace: f64) -> f64 { if pace <= 0.0 { 0.0 } else if pace < 1.0 { pace / 2.0 } else if pace < 10.0 { 0.5 + (pace - 1.0) / 18.0 } else { 1.0 } }
+
+/// Also when the sound has not begun yet.
+fn Reader.is_reading(r: Reader) -> bool needs { Parts } {
+    if r.now.is_empty() { false } else { !r.over.get().as_ns_array().contains_object(r.now[0].get()) }
+}
+
+fn Reader.stop(mut r: Reader) needs { Parts } {
+    if !r.now.is_empty() { let _ = r.synth.get().stop_speaking_at_boundary(.Immediate) }
+    r.over.get().remove_all_objects()
+    std.Vec.drain_with(std.mem.take(mut r.now)) { move u => u.release() }
+}
+
+fn Reader.close(move r: Reader) needs { Parts } {
+    r.stop()
+    let Reader { synth, ear, over, now } = move r
+    synth.get().set_delegate(.None)
+    std.Vec.drain_with(move now) { move u => u.release() }
+    synth.release()
+    ear.release()
+    over.release()
+}

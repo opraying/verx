@@ -1,0 +1,104 @@
+/// A .tar.gz with one folder in it, the app, written to the disk as it is read: neither the file nor what is in it has to fit into memory.
+namespace app_updates
+
+/// What is written at once.
+const PIECE: u64 = 262_144
+
+struct Packed { at: u64 = 0, size: u64, zip: std.compress.gzip.Decoder, tar: tar.Reader, more: bool = false, out: Vec<u8> = [], ended: bool = false }
+
+fn strange(what: str) -> updates.Refused { updates.Refused.NotForUs("the archive: $what") }
+
+fn Packed.step(mut p: Packed, fd: std.os.Fd) -> tar.Step needs { std.sys.Fs } fails { updates.Refused } {
+    loop {
+        match p.tar.next() catch { e => fail strange("$e") } { .NeedMore => p.feed(fd)?, step => return step }
+    }
+}
+
+fn Packed.feed(mut p: Packed, fd: std.os.Fd) needs { std.sys.Fs } fails { updates.Refused } {
+    if p.ended { fail strange("it ends too early") }
+    p.out.clear()
+    if p.more || p.at < p.size {
+        let piece = std.bytes.Bytes.new()
+        // First what the last piece still gives.
+        if !p.more { p.at += std.sys.Fs.read_at(fd, p.at, std.num.min(65_536, p.size - p.at), mut piece) catch { e => fail disk(e) } }
+        let (_, made) = p.zip.push_bounded(piece.view_of(), PIECE, mut p.out) catch { e => fail strange("$e") }
+        p.more = made >= PIECE
+    } else {
+        let _ = p.zip.finish_bounded(PIECE, mut p.out) catch { e => fail strange("$e") }
+        if p.zip.is_finished() { p.ended = true }
+    }
+    p.tar.push(p.out.view_of())
+    if p.ended { p.tar.finish() }
+}
+
+/// Lays what is in `archive` down at `to`, which is not there yet: no more than `most` bytes, and nothing outside of it.
+fn unpack(archive: str, to: str, most: u64) needs { std.sys.Fs } fails { updates.Refused } {
+    let fd = std.sys.Fs.open(archive, std.sys.OpenHow.Read) catch { e => fail disk(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let p = Packed { size: std.sys.Fs.size(fd) catch { e => fail disk(e) }, zip: std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: most }), tar: tar.Reader.with_options(tar.Options.extract()) }
+    let top = ""
+    // Links come last: until then nothing can be written through one.
+    let links: Vec<(str, str)> = []
+    std.sys.Fs.make_dir_all(to) catch { e => fail disk(e) }
+    loop {
+        match p.step(fd)? {
+            .Entry { header } => {
+                let parts = inside(header.path)?
+                if top.is_empty() { top = parts[0].clone() }
+                if parts[0] != top { fail strange("it has ${parts[0]} beside $top") }
+                let path = to.clone()
+                for i in 1..parts.len() { path = "$path/${parts[i]}" }
+                match header.kind {
+                    .Directory => if parts.len() > 1 { folder(path)? }
+                    .Regular => { if parts.len() == 1 { fail strange("$top is no folder") }; folder(std.path.parent(path) ?? to)?; p.write(fd, path, header.mode)? }
+                    .Symlink => { if parts.len() == 1 || header.link.starts_with("/") { fail strange("${header.path} leads out of it") }; links.push((path, header.link.clone())) }
+                    .Hardlink => fail strange("${header.path} is a second name of a file")
+                }
+            }
+            .End => break
+            _ => {}
+        }
+    }
+    if top.is_empty() { fail strange("there is nothing in it") }
+    lay_links(links, to)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(to)) catch { e => fail disk(e) }
+}
+
+/// The parts of a path that leads nowhere else.
+fn inside(path: str) -> Vec<str> fails { updates.Refused } { inside_in(std.path.host_flavor(), path)? }
+fn inside_in(of: std.path.PathFlavor, path: str) -> Vec<str> fails { updates.Refused } {
+    let out: Vec<str> = []
+    // Elsewhere these two are letters like any other.
+    let leads = !(of is .Posix) && (path.contains("\\") || path.contains(":"))
+    if leads || path.starts_with("/") || path.contains("\0") { fail strange("$path leads out of it") }
+    for part in path.split("/") { if part == ".." { fail strange("$path leads out of it") }; if !part.is_empty() && part != "." { out.push(part.clone()) } }
+    if out.is_empty() { fail strange("an entry has no name") }
+    out
+}
+
+fn folder(path: str) needs { std.sys.Fs } fails { updates.Refused } { std.sys.Fs.make_dir_all(path) catch { e => fail disk(e) } }
+
+fn Packed.write(mut p: Packed, from: std.os.Fd, path: str, mode: u32) needs { std.sys.Fs } fails { updates.Refused } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), std.sys.OpenHow.CreateNew, if (mode & 0o111) != 0 { 0o755 } else { 0o644 }) catch { e => fail disk(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    loop {
+        match p.step(from)? {
+            .Data { at, len } => std.sys.Fs.write_all(fd, p.tar.buffer()[at..at + len]) catch { e => fail disk(e) }
+            .EntryEnd => break
+            _ => fail strange("$path is cut off")
+        }
+    }
+    // Before all that comes later; that `state` is written waits for the disk.
+    std.sys.Fs.sync(fd, .Ordered) catch { e => fail disk(e) }
+}
+
+fn lay_links(links: [(str, str)], to: str) needs { std.sys.Fs } fails { updates.Refused } {
+    for (path, link) in links { folder(std.path.parent(path) ?? to)?; std.sys.Fs.symlink(link, path) catch { e => fail disk(e) } }
+    let root = std.sys.Fs.resolve(to) catch { e => fail disk(e) }
+    // Where they really lead, now that all are there.
+    for (path, link) in links {
+        let _ = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { _ => fail strange("a link to $link leads nowhere") }
+        let end = std.sys.Fs.resolve(path) catch { e => fail disk(e) }
+        if end != root && !end.starts_with("$root/") { fail strange("a link to $link leads out of it") }
+    }
+}

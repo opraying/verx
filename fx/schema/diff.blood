@@ -1,0 +1,202 @@
+/// JSON Patch (RFC 6902): what has to be done to a value to make another out of it. As in Effect,
+/// only `add`, `remove` and `replace`.
+namespace fx.schema
+
+@derive(Eq)
+pub enum PatchOp {
+    Add { path: str, value: std.json.Value },
+    Remove { path: str },
+    Replace { path: str, value: std.json.Value },
+}
+@derive(Eq)
+pub struct JsonPatch { pub ops: Vec<PatchOp> = [] }
+
+/// A patch that doesn't fit the value, or isn't one.
+@derive(Eq)
+pub struct BadPatch { pub message: str }
+impl std.Show for BadPatch { fn show(e: Self, mut s: str) { s.push(e.message) } }
+
+/// From `old` to `new`. Lists are compared place by place, keys in the order of the alphabet.
+/// What changed is in the patch as it is, secrets too: use `diff` for data that may hold them.
+pub fn JsonPatch.get(old: std.json.Value, new: std.json.Value) -> JsonPatch {
+    let p = JsonPatch {}
+    p.compare(old, new, "", false)
+    p
+}
+
+/// With `ends`, elements that a list still ends with are left alone when others go or come before them.
+priv fn JsonPatch.compare(mut p: JsonPatch, a: std.json.Value, b: std.json.Value, path: str, ends: bool) {
+    if a.is_array() && b.is_array() {
+        let short = if a.len() < b.len() { a.len() } else { b.len() }
+        let kept: u64 = 0
+        if ends && a.len() != b.len() { while kept < short && same_at_end(a, b, kept) { kept = kept + 1 } }
+        let old = a.len() - kept
+        let new = b.len() - kept
+        for i in 0..short - kept {
+            if a.at_view(i) is .Some(x) { if b.at_view(i) is .Some(y) { p.compare(x, y, "${path}/${i}", ends) } }
+        }
+        // from the end, so that the places of the others stay what they are
+        for k in new..old { p.ops.push(.Remove { path: "${path}/${old - 1 - (k - new)}" }) }
+        for i in old..new { if b.at_view(i) is .Some(y) { p.ops.push(.Add { path: "${path}/${i}", value: y.to_owned() }) } }
+        return
+    }
+    if a.is_object() && b.is_object() {
+        for key in both_keys(a, b) {
+            let here = "${path}${pointer([Key.Name { value: key.clone() }])}"
+            match a.get_view(key) {
+                .Some(x) => if b.get_view(key) is .Some(y) { p.compare(x, y, here, ends) } else { p.ops.push(.Remove { path: here }) }
+                .None => if b.get_view(key) is .Some(y) { p.ops.push(.Add { path: here, value: y.to_owned() }) }
+            }
+        }
+        return
+    }
+    // `0` and `-0` are the same number, but not the same value
+    if same_json(a, b) && is_minus(a) == is_minus(b) { return }
+    p.ops.push(.Replace { path: path.clone(), value: b.clone() })
+}
+priv fn same_at_end(a: std.json.Value, b: std.json.Value, k: u64) -> bool {
+    let .Some(x) = a.at_view(a.len() - 1 - k) else { return false }
+    let .Some(y) = b.at_view(b.len() - 1 - k) else { return false }
+    same_json(x, y)
+}
+priv fn is_minus(v: std.json.Value) -> bool { v.as_f64() is .Some(x) && x.to_bits() >> 63 == 1 }
+priv fn both_keys(a: std.json.Value, b: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if a is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    if b is .Object { keys, .. } { for i in 0..keys.len() { out.push(keys[i].clone()) } }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// `old` with the patch applied, one operation after the other.
+pub fn JsonPatch.apply(p: JsonPatch, old: std.json.Value) -> std.json.Value fails { BadPatch } {
+    let now = old.clone()
+    for op in p.ops {
+        let path = op.path().to_owned()
+        let keys = pointer_keys(path)?
+        now = op.run(move now, keys, 0)?
+    }
+    now
+}
+
+pub fn PatchOp.path(op: PatchOp) -> view str { match op { .Add { path, .. } => path, .Remove { path } => path, .Replace { path, .. } => path } }
+pub fn PatchOp.name(op: PatchOp) -> str { match op { .Add { .. } => "add", .Remove { .. } => "remove", .Replace { .. } => "replace" } }
+priv fn PatchOp.value(op: PatchOp) -> std.json.Value { match op { .Add { value, .. } => value.clone(), .Replace { value, .. } => value.clone(), .Remove { .. } => .Null } }
+
+/// The operation inside `v`, which is `i` steps down the path.
+priv fn PatchOp.run(op: PatchOp, move v: std.json.Value, keys: Vec<str>, i: u64) -> std.json.Value fails { BadPatch } {
+    if i == keys.len() {
+        if op is .Remove { .. } { fail BadPatch { message: "Unsupported operation at the root" } }
+        return op.value()
+    }
+    let last = i + 1 == keys.len()
+    let adds = op is .Add { .. }
+    match move v {
+        .List { items } => {
+            if last && keys[i] == "-" && !adds { fail BadPatch { message: "\"-\" is not valid for ${op.name()} at \"${op.path()}\"." } }
+            let at = if last && keys[i] == "-" { items.len() } else { list_place(keys[i])? }
+            if last && at >= items.len() + (if adds { 1 } else { 0 }) { fail BadPatch { message: "Array index out of bounds at \"${op.path()}\"." } }
+            if !last && at >= items.len() { fail op.nowhere() }
+            let all = move items
+            match op {
+                _ if !last => { let x = std.mem.replace(mut all[at], .Null); all[at] = op.run(move x, keys, i + 1)? }
+                .Replace { value, .. } => { all[at] = value.clone() }
+                .Add { value, .. } => { all.push(value.clone()); let k = all.len() - 1; while k > at { all.swap(k, k - 1); k = k - 1 } }
+                .Remove { .. } => { for k in at..all.len() - 1 { all.swap(k, k + 1) }; let _ = all.pop() }
+            }
+            .List { items: all }
+        }
+        .Object { keys: names, values } => {
+            let at: Option<u64> = for k in 0..names.len() { if names[k] == keys[i] { break .Some(k) } } else { .None }
+            if at is .None && last && !adds { fail BadPatch { message: "Property \"${keys[i]}\" does not exist at \"${op.path()}\"." } }
+            if at is .None && !last { fail op.nowhere() }
+            let n = move names
+            let all = move values
+            match at {
+                .None => { n.push(keys[i].clone()); all.push(op.value()) }
+                .Some(k) => {
+                    if !last { let x = std.mem.replace(mut all[k], .Null); all[k] = op.run(move x, keys, i + 1)? }
+                    else if op is .Remove { .. } {
+                        for j in k..all.len() - 1 { all.swap(j, j + 1); n.swap(j, j + 1) }
+                        let _ = all.pop()
+                        let _ = n.pop()
+                    } else { all[k] = op.value() }
+                }
+            }
+            .Object { keys: n, values: all }
+        }
+        _ => fail op.nowhere()
+    }
+}
+priv fn PatchOp.nowhere(op: PatchOp) -> BadPatch { BadPatch { message: "Cannot ${op.name()} at \"${op.path()}\" (parent not found or not a container)." } }
+
+/// The keys of a JSON Pointer.
+priv fn pointer_keys(path: str) -> Vec<str> fails { BadPatch } {
+    let out: Vec<str> = []
+    if path == "" { return out }
+    if !path.starts_with("/") { fail BadPatch { message: "Invalid JSON Pointer, it must start with \"/\": ${std.json.encode(path)}" } }
+    let rest = path.replace("~0", "").replace("~1", "")
+    if rest.contains("~") { fail BadPatch { message: "Invalid JSON Pointer escape: ${std.json.encode(path)}" } }
+    let first = true
+    for part in path.split("/") {
+        if !first { out.push(part.replace("~1", "/").replace("~0", "~")) }
+        first = false
+    }
+    out
+}
+priv fn list_place(token: str) -> u64 fails { BadPatch } {
+    let bad = BadPatch { message: "Invalid array index: \"${token}\"" }
+    let digits = token != "" && (token == "0" || !token.starts_with("0"))
+    for i in 0..token.len() { let c = std.text.byte(token, i); if c < 48 || c > 57 { fail bad } }
+    if !digits { fail bad }
+    // more digits than any list has places
+    if token.len() > 18 { return std.u64.MAX }
+    (std.text.parse_i64(token) ?? 0).to_u64()
+}
+
+/// The patch as JSON: `[{"op":"add","path":"/a","value":1}]`.
+pub fn JsonPatch.to_json(p: JsonPatch) -> std.json.Value {
+    let out = std.buf.new<std.json.Value>()
+    for op in p.ops {
+        let o = Obj.new()
+        o.put("op", .Str { value: op.name() })
+        o.put("path", .Str { value: op.path().to_owned() })
+        if !(op is .Remove { .. }) { o.put("value", op.value()) }
+        out.push(o.finish())
+    }
+    .List { items: out }
+}
+pub fn JsonPatch.from_json(v: std.json.Value) -> JsonPatch fails { BadPatch } {
+    let .List { items } = v else { fail BadPatch { message: "Expected a list of operations" } }
+    let p = JsonPatch {}
+    for i in 0..items.len() {
+        let x = items[i]
+        let .Some(name) = patch_text(x, "op") else { fail BadPatch { message: "Expected an operation at /${i}" } }
+        let .Some(path) = patch_text(x, "path") else { fail BadPatch { message: "Expected a path at /${i}" } }
+        if name == "remove" { p.ops.push(.Remove { path }); continue }
+        if name != "add" && name != "replace" { fail BadPatch { message: "Unsupported operation \"${name}\" at /${i}" } }
+        let .Some(value) = x.get_view("value") else { fail BadPatch { message: "Expected a value at /${i}" } }
+        p.ops.push(if name == "add" { .Add { path, value: value.to_owned() } } else { .Replace { path, value: value.to_owned() } })
+    }
+    p
+}
+priv fn patch_text(v: std.json.Value, key: str) -> Option<str> { if v.get_view(key) is .Some(x) { x.as_str() } else { .None } }
+
+/// What makes `new` out of `old`, said about the JSON they are written as. A secret stands in it only
+/// where it changed or came new, since the patch has to bring it. In lists of what holds secrets, those
+/// behind an element that went or came are therefore not written again.
+pub fn diff<T: Schema>(old: T, new: T) -> JsonPatch fails { SchemaError } {
+    let a = encode<T>(old)?
+    let b = encode<T>(new)?
+    let d = of<T>()
+    let p = JsonPatch {}
+    p.compare(a, b, "", d.has_secret(d.root))
+    p
+}
+/// `old` with a patch applied. The outcome is read like any other data, so a patch can't break a rule.
+pub fn patch<T: Schema>(old: T, p: JsonPatch) -> T fails { SchemaError, BadPatch } {
+    let a = encode<T>(old)?
+    let b = p.apply(a)?
+    decode<T>(b)?
+}

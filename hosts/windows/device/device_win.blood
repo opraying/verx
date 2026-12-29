@@ -1,0 +1,120 @@
+/// The battery, the heat and the network of a computer with Windows.
+///
+/// ```blood
+/// provide { ui_winui.WinUi3, device_win.System } { app() }
+/// ```
+///
+/// Of the heat nobody tells: it is looked at when something else changes, or when the app asks. Windows only says how far it slows the
+/// processor down for it, and that only where the maker of the computer has told it of a sensor.
+namespace device_win
+
+pub layer System: device.Device needs { ui_winui.Kit, ui_winui.Views } {
+    let ears: std.sync.Mutex<Ears> = std.sync.Mutex.new(Ears {});
+    defer deaf(ears);
+    fn power() -> device.Power { ears.with { mut e => { e.listen(); e.power() } } }
+    fn network() -> Option<device.Network> { ears.with { mut e => { e.listen(); try { network_now()? } catch { win32.Error { .. } => .None } } } }
+    fn about() -> device.About { about_now() }
+}
+
+fn deaf(ears: std.sync.Mutex<Ears>) needs { ui_winui.Kit } { ears.with { mut e => e.end() } }
+
+/// What is to be taken back at the end.
+struct Ears { listens: bool = false, charge: Option<winrt.EventRegistrationToken> = .None, battery: Option<winrt.EventRegistrationToken> = .None, plug: Option<winrt.EventRegistrationToken> = .None, saver: Option<winrt.EventRegistrationToken> = .None, net: Option<winrt.EventRegistrationToken> = .None, slowed: Option<Slowed> = .None }
+
+/// The counter of Windows for how fast the heat lets the processor be, in percent.
+@derive(Copy)
+struct Slowed { query: kernel.PdhHquery, counter: kernel.PdhHcounter }
+
+fn Ears.listen(mut e: Ears) needs { ui_winui.Kit, ui_winui.Views } {
+    // What came with the bells says nothing, and is let go of.
+    for s in ui_winui.Views.said(device.CHANGED) { if s.with is .Some(r) { win32.adopted<win32.IUnknown>(r).release() } }
+    if e.listens { return }
+    e.listens = true
+    let bell = ui_winui.rings(device.CHANGED, 1)
+    e.charge = kept(try { windows_core.PowerManager.on_remaining_charge_percent_changed(bell)? })
+    e.battery = kept(try { windows_core.PowerManager.on_battery_status_changed(bell)? })
+    e.plug = kept(try { windows_core.PowerManager.on_power_supply_status_changed(bell)? })
+    e.saver = kept(try { windows_core.PowerManager.on_energy_saver_status_changed(bell)? })
+    e.net = kept(try { windows_core.NetworkInformation.on_network_status_changed(bell)? })
+    e.slowed = slowed()
+}
+
+fn kept(r: Result<winrt.EventRegistrationToken, win32.Error>) -> Option<winrt.EventRegistrationToken> { match r { .Ok(t) => .Some(t), .Err(_) => .None } }
+
+fn Ears.end(mut e: Ears) needs { ui_winui.Kit } {
+    if e.charge is .Some(t) { let _ = try windows_core.PowerManager.remove_remaining_charge_percent_changed(t) }
+    if e.battery is .Some(t) { let _ = try windows_core.PowerManager.remove_battery_status_changed(t) }
+    if e.plug is .Some(t) { let _ = try windows_core.PowerManager.remove_power_supply_status_changed(t) }
+    if e.saver is .Some(t) { let _ = try windows_core.PowerManager.remove_energy_saver_status_changed(t) }
+    if e.net is .Some(t) { let _ = try windows_core.NetworkInformation.remove_network_status_changed(t) }
+    if e.slowed is .Some(s) { let _ = kernel.pdh_close_query(s.query) }
+    e = Ears {}
+}
+
+fn Ears.power(e: Ears) -> device.Power needs { ui_winui.Kit } {
+    let battery = try { battery_of(windows_core.PowerManager.battery_status()?, windows_core.PowerManager.remaining_charge_percent()?, windows_core.PowerManager.power_supply_status()?) } catch { win32.Error { .. } => .None }
+    let saving = try { windows_core.PowerManager.energy_saver_status()? is .On } catch { win32.Error { .. } => false }
+    device.Power { battery, saving, heat: if e.slowed is .Some(s) { heat_of(s.now()) } else { .Usual } }
+}
+
+fn battery_of(state: windows_core.BatteryStatus, percent: i32, supply: windows_core.PowerSupplyStatus) -> Option<device.Battery> {
+    if state is .NotPresent { return .None }
+    // On a weak charger it may be plugged in and become emptier.
+    let plugged = !(supply is .NotPresent)
+    .Some(device.Battery { level: std.f64.clamp(percent.to_f64() / 100.0, 0.0, 1.0), charging: state is .Charging, plugged })
+}
+
+/// By how much of its speed the processor may have.
+fn heat_of(percent: Option<f64>) -> device.Heat {
+    let .Some(p) = percent else { return .Usual }
+    // 0 is a sensor that says nothing.
+    if p <= 0.0 || p >= 100.0 { .Usual } else if p >= 90.0 { .Warm } else if p >= 50.0 { .Hot } else { .TooHot }
+}
+
+fn slowed() -> Option<Slowed> needs { ui_winui.Kit } {
+    let (code, query) = kernel.pdh_open_query(.None, 0)
+    if code != 0 { return .None }
+    // Of all sensors: the first that Windows names stands for the processor.
+    let (wrong, counter) = kernel.pdh_add_english_counter(query, "\\Thermal Zone Information(*)\\% Passive Limit", 0)
+    if wrong != 0 || kernel.pdh_collect_query_data(query) != 0 { let _ = kernel.pdh_close_query(query); return .None }
+    .Some(Slowed { query, counter })
+}
+
+fn Slowed.now(s: Slowed) -> Option<f64> needs { ui_winui.Kit } {
+    if kernel.pdh_collect_query_data(s.query) != 0 { return .None }
+    let (code, _, v) = kernel.pdh_get_formatted_counter_value(s.counter, .Double)
+    if code != 0 { .None } else { .Some(v.part.double_value) }
+}
+
+fn network_now() -> Option<device.Network> needs { ui_winui.Kit } fails { win32.Error } {
+    let .Some(p) = windows_core.NetworkInformation.internet_connection_profile()? else { return .None }
+    defer p.release()
+    let way: device.Way = if p.get().is_wlan_connection_profile()? { .Wifi } else if p.get().is_wwan_connection_profile()? { .Cellular } else { way_of(kind_of(p.get())) }
+    let cost = p.get().connection_cost()?
+    defer cost.release()
+    let metered = cost.get().network_cost_type()? is .Fixed || cost.get().network_cost_type()? is .Variable || cost.get().roaming()?
+    .Some(device.Network { way, metered, works: p.get().network_connectivity_level()? is .InternetAccess })
+}
+
+fn kind_of(p: windows_core.ConnectionProfile) -> u32 needs { ui_winui.Kit } {
+    // One that a program made may be without.
+    try { let its = p.network_adapter()?; defer its.release(); its.get().iana_interface_type()? } catch { win32.Error { .. } => 0 }
+}
+
+/// By the numbers the IANA has for them.
+fn way_of(kind: u32) -> device.Way { match kind { 6 => .Cable, 71 => .Wifi, 243 | 244 => .Cellular, _ => .Other } }
+
+fn about_now() -> device.About needs { ui_winui.Kit } {
+    let bios = "HARDWARE\\DESCRIPTION\\System\\BIOS"
+    let build = try { std.num.parse_i64(told("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion", "CurrentBuildNumber"))? } catch { _ => 0 }
+    // The registry calls 11 still 10.
+    device.About { maker: told(bios, "SystemManufacturer"), model: told(bios, "SystemProductName"), system: "Windows", version: if build >= 22000 { "11" } else { "10" } }
+}
+
+/// A text of the registry, or "".
+fn told(key: str, name: str) -> str needs { ui_winui.Kit } {
+    let room: Vec<u8> = [0u8 for _ in 0..512]
+    let read = try kernel.reg_get_value(kernel.HKEY_LOCAL_MACHINE, .Some(key.clone()), .Some(name.clone()), std.Flags.of(kernel.RegRoutineFlags.RtRegSz), mut room)
+    if read is .Err(_) { return "" }
+    std.text.trim(win32.text_in([room[i * 2].to_u16() | (room[i * 2 + 1].to_u16() << 8) for i in 0..256]))
+}

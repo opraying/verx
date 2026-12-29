@@ -1,0 +1,132 @@
+/// `fx.store` and `fx.jobs` in the app's own database.
+namespace database_sqlite
+
+fn letters() -> i64 needs { database.Database } { provide { database.Sql } { try { sql.scalar<i64>("select count(*) from letters", [])? } catch { _ => -1 } } }
+
+test "a table does what every store must do" {
+    provide { Engine, Memory(Options {}), fx.store.Store.Table("app \"1\"") } {
+        fx.store.suite()?
+        fx.store.Store.set("a\0b", "zero")?
+        fx.store.Store.set("a", "short")?
+        assert fx.store.Store.get("a\0b")? == .Some("zero") && fx.store.Store.keys("a")? == ["a", "a\0b"]
+        assert (try fx.store.Store.set("", "x")) is .Err(fx.store.StoreError { why: .BadKey, .. })
+    }
+}
+
+test "a file keeps it, beside the tables of the app" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, Engine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("app.db")?
+        provide { File(path, Options {}), database.Sql, fx.store.Store.Table("app") } {
+            sql.exec_script("create table letters (text text)")?
+            fx.store.suite()?
+            fx.store.Store.set("kept", "yes")?
+        }
+        provide { File(path, Options {}), fx.store.Store.Table("other") } { assert fx.store.Store.keys("")? == [] && letters() == 0 }
+        provide { File(path, Options { read_only: true }), fx.store.Store.Table("app") } {
+            assert fx.store.Store.get("kept")? == .Some("yes") && (try fx.store.Store.set("kept", "no")).is_err()
+        }
+    }
+}
+
+fn opened() -> Result<(), fx.store.StoreError> { try { provide { database.Absent, fx.store.Store.Table("app") } { fx.store.Store.clear("")? } } }
+test "without a database a store says so when it is opened" {
+    assert opened() is .Err(fx.store.StoreError { doing: .Open, key: "app", .. })
+}
+
+@derive(fx.schema.Schema, Eq, Show)
+struct Mail { to: str }
+
+/// Writes a letter down with the job that sends it. `breaks` fails after both.
+fn posted(mail: fx.jobs.Jobs<Mail>, to: str, breaks: bool) -> fx.jobs.Prepared needs { database.Database, std.sys.Clock } fails { sql.Error, fx.store.StoreError, fx.schema.SchemaError } {
+    provide { database.Sql } {
+        sql.tx_write { mut t =>
+            let _ = t.exec(sql"insert into letters (text) values (${to})")?
+            let job = provide { database.Within(t.id()), fx.store.Store.Table("app") } { mail.prepare(Mail { to: to.clone() }, fx.jobs.New { id: to.clone() })? }
+            if breaks { fail sql.Error.Usage }
+            job
+        }?
+    }
+}
+fn sent(mail: fx.jobs.Jobs<Mail>) -> str needs { fx.store.Store, std.sys.Clock, std.tasks.Tasks } fails { fx.store.StoreError, std.tasks.Cancelled } {
+    let got = mail.try_take_now(|m: Mail, _job: fx.jobs.Job| -> Result<str, str> { .Ok(m.to.clone()) })?
+    match got { .Some(.Ok(to)) => to, _ => "" }
+}
+
+test "a job is there exactly if the rest of the transaction is" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, Engine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { File(dir.join("app.db")?, Options {}), database.Sql, fx.store.Store.Table("app") } {
+            sql.exec_script("create table letters (text text)")?
+            {
+                let mail = fx.jobs.open<Mail>("mail")?
+                defer (move mail).release()
+                let none: Option<fx.jobs.Prepared> = try posted(mail, "ann", true)
+                assert none is .None
+                assert letters() == 0 && fx.store.Store.keys("")? == [] && sent(mail)? == ""
+                let job = posted(mail, "ann", false)?
+                // Written down, but nobody does it yet.
+                assert letters() == 1 && fx.store.Store.keys("")? == ["jobs/mail/ann"] && sent(mail)? == ""
+                assert mail.start(job) == "ann" && sent(mail)? == "ann" && sent(mail)? == ""
+                // One of the same id is not taken twice.
+                let again = posted(mail, "ann", false)?
+                assert mail.start(again) == "ann" && sent(mail)? == "" && letters() == 2
+                // The program stops before `start`: the next one finds it.
+                let _ = posted(mail, "bob", false)?
+            }
+            let mail = fx.jobs.open<Mail>("mail")?
+            defer (move mail).release()
+            assert sent(mail)? == "bob"
+        }
+    }
+}
+
+/// One thread writes letters while another sends them. How many arrived, or 0 if something went wrong.
+fn all_sent(mail: fx.jobs.Jobs<Mail>, n: u64) -> u64 needs { database.Database, fx.store.Store, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        let postman = fork { carried(mail, n) }
+        let ok = for i in 0..n { let job: Option<fx.jobs.Prepared> = try posted(mail, "${i}", false); if job is .Some(p) { let _ = mail.start(p) } else { break false } } else { true }
+        let got = postman.join_ok()
+        if ok { got } else { 0 }
+    }
+}
+fn carried(mail: fx.jobs.Jobs<Mail>, n: u64) -> u64 needs { fx.store.Store, std.sys.Clock, std.tasks.Tasks } {
+    let got: u64 = 0
+    // It ends after a while if letters are missing.
+    for _ in 0..5000 {
+        if got == n { break }
+        let to: Option<str> = try sent(mail)
+        if to is .Some(s) && s != "" { got += 1 } else { let _: Option<()> = try std.tasks.sleep(std.time.millis(1)) }
+    }
+    got
+}
+test "letters are written and sent at the same time" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.tasks.PoolTasks, Engine } {
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        provide { File(dir.join("app.db")?, Options {}), database.Sql, fx.store.Store.Table("app") } {
+            sql.exec_script("create table letters (text text)")?
+            let mail = fx.jobs.open<Mail>("mail")?
+            defer (move mail).release()
+            assert all_sent(mail, 100) == 100 && letters() == 100 && mail.counts() == fx.jobs.Counts { done: 100 }
+        }
+    }
+}
+
+test "a part of a transaction can be taken back by itself" {
+    provide { Engine, Memory(Options {}), database.Sql, fx.store.Store.Table("app") } {
+        let id = sql.Db.begin(.Immediate)?
+        provide { database.Within(id), fx.store.Store.Table("app") } {
+            fx.store.Store.set("a", "1")?
+            let inner = database.Database.begin(.Deferred)?
+            fx.store.Store.set("a", "2")?
+            database.Database.rollback(inner)?
+            fx.store.Store.write_all([fx.store.Entry { key: "b", bytes: [1u8] }])?
+            assert fx.store.Store.get("a")? == .Some("1") && (try database.Database.exec_script("commit")) is .Err(.Usage)
+        }
+        sql.Db.commit(id)?
+        assert fx.store.Store.keys("")? == ["a", "b"] && fx.store.Store.get("a")? == .Some("1")
+    }
+}

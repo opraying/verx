@@ -1,0 +1,169 @@
+namespace serving
+
+/// What the page of an app may do: load what comes from this website, run Wasm, and ask this website. `unsafe-inline` is for styles only, which `ui_web` sets on what it draws.
+pub const POLICY: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; img-src 'self' data: blob:; font-src 'self'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+
+/// The page of an app and the files with it, from a folder, beside an `http.Api` on the same address:
+///
+/// ```blood
+/// let pages = serving.Pages.open(settings.pages, ["/notes/{id}", "/settings"], [settings.db]) …
+/// provide { Real, Notes.Http.App, http.Exchange.FromApp, serving.WithPages(.Some(pages)), serving.Access, Hands, serving.PagesByHand(.Some(pages)), serving.Always } { serving.serve(move server)? }
+/// ```
+///
+/// Both layers, and those of the app before them: an address that the app has is the app's.
+pub struct Pages {
+    priv folder: str
+    priv fronts: Vec<str>
+    priv policy: str
+    /// Every file that was there at the start, by its name in the folder, "/a b.js".
+    priv files: std.Map<str, Known>
+}
+/// The first 16 digits of the SHA-256 of a file, and by what is seen that it is not that file any more.
+struct Known { mark: str, len: u64, modified: i64, changed: i64, inode: u64 }
+
+/// Why they are not served.
+@derive(Eq)
+pub struct NoPages { pub why: str }
+impl std.Show for NoPages { fn show(x: Self, mut s: str) { s.push(x.why) } }
+
+/// `fronts` are the addresses besides `/` that the app draws itself, as patterns; there and nowhere else `index.html` is the answer. What else is not there is 404.
+///
+/// `away` are files that nobody is to have, as the database. One that is in the folder, or would be, is refused here.
+///
+/// Every file is read once here. Links are not followed, except the one to the folder itself: that is looked up now. So another version is another folder and a new start; do not write over the files of this one.
+pub fn Pages.open(folder: str, fronts: [str], away: [str], policy: str = POLICY) -> Pages needs { std.sys.Fs } fails { NoPages } {
+    let real = std.sys.Fs.resolve(folder) catch { std.sys.IoError { kind, .. } => fail NoPages { why: "the folder of the pages, $folder: ${kind.message()}" } }
+    if !((try std.sys.Fs.exists("$real/index.html")).ok() ?? false) { fail NoPages { why: "there is no index.html in the folder of the pages, $folder" } }
+    for a in away {
+        let above = std.path.parent(a) ?? ""
+        // Itself too: it may be a link. And its folder, as it may not be there yet.
+        for p in [a.clone(), if above.is_empty() { "." } else { above }] {
+            let Ok(at) = try std.sys.Fs.resolve(p) else { continue }
+            if at == real || std.path.is_under_in(std.path.host_flavor(), at, real) { fail NoPages { why: "$a is in the folder of the pages, $folder, where everybody could load it" } }
+        }
+    }
+    let all: Vec<str> = ["/"]
+    for f in fronts { all.push(f.clone()) }
+    let files: std.Map<str, Known> = std.Map.new()
+    learn(real, "", mut files) catch { std.sys.IoError { path, kind } => fail NoPages { why: "$path in the folder of the pages: ${kind.message()}" } }
+    Pages { folder: real, fronts: all, policy: policy.clone(), files }
+}
+
+fn learn(folder: str, below: str, mut files: std.Map<str, Known>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list("$folder$below")? {
+        // Those are never served.
+        if e.name.starts_with(".") { continue }
+        let name = "$below/${e.name}"
+        match e.kind {
+            .Dir => learn(folder, name, mut files)?
+            .File => {
+                let st = std.sys.Fs.stat("$folder$name")?
+                // Nor are these.
+                if st.len > MOST { continue }
+                let sum = std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read("$folder$name")?))
+                let _ = files.put(name, Known { mark: sum[0..16].clone(), len: st.len, modified: st.modified.ns, changed: st.changed.ns, inode: st.inode })
+            }
+            _ => ()
+        }
+    }
+}
+
+const FILE: u32 = 4_000_000_003
+const FRONT: u32 = 4_000_000_100
+fn is_page(route: u32) -> bool { route == FILE || (route >= FRONT && route < FRONT + 1000) }
+
+/// The addresses of the pages, after those of the app. What the app answers is kept by nobody (`no-store`), unless it says how long. Without `pages` it changes nothing.
+pub layer WithPages(pages: Option<Pages>): http.Exchange needs { http.Exchange, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        let .Some(p) = pages else { return }
+        for i in 0..p.fronts.len() { b.add_with_plan(.Get, p.fronts[i], FRONT + i.to_u32(), http.BodyPlan.Worker {})? }
+        b.add_with_plan(.Get, "/*file", FILE, http.BodyPlan.Worker {})?
+    }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { if pages is .Some(_) && is_page(meta.route_id) { .Proceed } else { http.Exchange.check_head(meta, req) } }
+    /// Asked for a page only where there is no `PagesByHand`, as in a test.
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if pages is .Some(p) && is_page(meta.route_id) { return .Reply(answer(p, meta.route_id, req)) }
+        http.Exchange.handle(meta, mut req, body)
+    }
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        http.Exchange.on_send(meta, mut head)
+        if pages is .None { return }
+        add_heads(mut head)
+        if !is_page(meta.route_id) && head.header("Cache-Control") is .None { head = head.clone().with_header("Cache-Control", "no-store") catch { _ => return } }
+    }
+    ..
+}
+
+/// Reads the files on the threads for what takes long.
+pub layer PagesByHand(pages: Option<Pages>): http.WorkerHandler needs { http.WorkerHandler, std.sys.Fs } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if pages is .Some(p) && is_page(meta.route_id) { return .Reply(answer(p, meta.route_id, req)) }
+        http.WorkerHandler.handle(meta, mut req, body)
+    }
+}
+
+fn answer(p: Pages, route: u32, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    let path = if route == FILE { std.bytes.to_str(req.path()) ?? "" } else { "/index.html" }
+    let r = match name_of(path) {
+        .Some(name) => p.file(name, path, req, if route == FILE { std.bytes.to_str(req.query()) ?? "" } else { "" })
+        .None => http.Response.status(404u16)
+    }
+    if r.status == 404u16 { r = r.with_header("Cache-Control", "no-store") }
+    r.with_header("Content-Security-Policy", p.policy)
+}
+
+/// The file in the folder that an address means, "/a b.js" for "/a%20b.js". None for one that leads out of it, or to what begins with a point: nobody meant to show that.
+fn name_of(path: str) -> Option<str> {
+    if !path.starts_with("/") { return .None }
+    let name = ""
+    let rest = path[1..path.len()].clone()
+    for part in rest.split("/") {
+        let one = ""
+        std.enc.push_percent_decode(mut one, part) catch { _ => return .None }
+        if one.is_empty() || one.starts_with(".") || one.contains("/") || one.contains("\\") || one.contains("\0") { return .None }
+        name.push("/")
+        name.push(one)
+    }
+    .Some(name)
+}
+
+/// Whether `name` is still the file it was at the start.
+fn Pages.is_same(p: Pages, name: str) -> bool needs { std.sys.Fs } {
+    let .Some(k) = p.files.lookup(name) else { return false }
+    let st = std.sys.Fs.stat("${p.folder}$name") catch { _ => return false }
+    st.kind is .File && st.len == k.len && st.modified.ns == k.modified && st.changed.ns == k.changed && st.inode == k.inode
+}
+
+fn accepts(req: http.Request, coding: str) -> bool { (req.header("Accept-Encoding") ?? "").split(",").any({ w => w.trim() == coding }) }
+
+/// What the default of the threads that answer lets through too.
+const MOST: u64 = 16_000_000
+
+/// Asked for with `?v=` and the mark of the file, before it was packed, a browser may keep it for good: such an address never means anything else. One with another mark is of a
+/// page from before or after this one, and is asked for again each time as those without.
+fn Pages.file(p: Pages, name: str, path: str, req: http.Request, query: str) -> http.Response needs { std.sys.Fs } {
+    let options = http.FileOptions { index: .None, redirect_trailing_slash: false, cache_control: .Some("no-cache"), max_buffered_bytes: MOST }
+    let at = std.path.OsPath.from_str(p.folder)
+    let (r, served) = found(at, name, path, req, options)
+    let is_marked = p.files.lookup(name) is .Some(k) && query == "v=${k.mark}"
+    // Looked at after it was read, so what was read is what the mark is of.
+    if is_marked && (r.status == 200u16 || r.status == 304u16) && p.is_same(name) && p.is_same(served) { r = r.with_header("Cache-Control", "public, max-age=31536000, immutable") }
+    r
+}
+/// The file, or a packed one that lies beside it, and the name of which it is.
+fn found(at: std.path.OsPath, name: str, path: str, req: http.Request, options: http.FileOptions) -> (http.Response, str) needs { std.sys.Fs } {
+    if req.header("Range") is .None {
+        for (coding, end) in [("br", "br"), ("gzip", "gz")] {
+            if !accepts(req, coding) { continue }
+            let small = http.serve_file(at, "$path.$end", req, options)
+            if small.status == 200u16 || small.status == 304u16 { return (small.with_content_type(type_of(path)).with_header("Content-Encoding", coding).with_header("Vary", "Accept-Encoding"), "$name.$end") }
+        }
+    }
+    (http.serve_file(at, path, req, options).with_header("Vary", "Accept-Encoding"), name.clone())
+}
+/// Of one that is packed. The packed file itself says only how it was.
+fn type_of(path: str) -> str {
+    let of = std.mime.from_path(path) ?? "application/octet-stream"
+    if of.starts_with("text/") && !of.contains("charset") { "$of; charset=utf-8" } else { "$of" }
+}

@@ -1,0 +1,60 @@
+namespace traces
+
+/// A piece of a trace for who shows it: `ui_traces`.
+@derive(std.Json, Eq, Show)
+pub struct Piece {
+    pub trace: str
+    pub id: str
+    pub parent: Option<str> = .None
+    pub name: str
+    /// Whose it is, as in `Kept`.
+    pub who: str
+    /// Since 1970, by the clock of its machine.
+    pub from_us: u64
+    pub took_us: u64
+    pub wrong: bool
+}
+
+pub fn pieces(all: [otel.SpanData]) -> Vec<Piece> {
+    [Piece {
+        trace: s.context.span.trace_id.to_hex(), id: s.context.span.span_id.to_hex(), parent: if s.parent_span_id is .Some(p) { .Some(p.to_hex()) } else { .None }
+        name: s.name.clone(), who: s.scope.name.clone(), from_us: s.start_time_unix_nano / 1000, took_us: s.duration_ns() / 1000, wrong: s.status.code == .Error
+    } for s in all]
+}
+
+/// What `beside` answers: `Seen.Http.Client { base: "http://127.0.0.1:PORT" }` asks for it.
+@derive(http.Api)
+pub service Seen {
+    @http.get(path: "/traces")
+    fn seen() -> Vec<Piece>
+}
+layer Ours: Seen needs { Traces } { fn seen() -> Vec<Piece> { pieces(Traces.all()) } }
+
+/// A page in the browser of this machine may give 127.0.0.1 a name of its own, and would then read what is here.
+layer Named: http.App needs { http.App } {
+    fn handle(mut req: http.Request) -> http.Response {
+        let host = req.header("host") ?? ""
+        if !(["127.0.0.1", "localhost"].any({ n => host == n || host.starts_with("$n:") })) { return http.Response.status(403) }
+        http.App.handle(mut req)
+    }
+    ..
+}
+
+/// Does `work`, which is the server, and shows its traces meanwhile, at a port of their own that only this machine reaches. There is no other address for it: what comes through
+/// a proxy comes from this machine too, so on the port of the server they would be there for everybody. With `Off` nothing is opened.
+///
+/// It fails before `work` if the port is taken. How `work` fails has to be named, and be one: `traces.beside<serving_data.Refused>(port, { => serving_data.attend(…)? })?`.
+@inline
+pub fn beside<E>(port: u16, work: || -> () fails E) needs { Traces, std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } fails { std.sys.IoError, E } {
+    let l: Option<std.os.Fd> = if Traces.is_on() { .Some(http.listen_on(http.LOOPBACK, port)?) } else { .None }
+    defer closed(move l)
+    scope {
+        let showing = fork { if l is .Some(fd) { show(fd) } }
+        defer std.tasks.Task.cancel(move showing)
+        work()?
+    }
+}
+fn closed(move l: Option<std.os.Fd>) needs { std.sys.Net } { if move l is .Some(fd) { std.sys.Net.close(move fd) ?? () } }
+fn show(l: std.os.Fd) needs { Traces, std.sys.Clock, std.sys.Net, std.sys.Poll } {
+    provide { Ours, Seen.Http.App } { provide { Named } { http.serve_on(l, http.ServeOptions {}, { _ => .Continue }) catch { _ => {} } } }
+}

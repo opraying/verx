@@ -1,0 +1,253 @@
+/// Whether a new version shows that it is well, and what happens when it does not.
+namespace app_updates
+
+/// How long a new version has to live after its first window: longer than what an app does at its start.
+pub const ALIVE_MS: u64 = 20_000
+
+/// The first word for the program when it is started only to look after a new version.
+const WATCH: str = "--look-after-update"
+/// The last word, when nothing is to be opened: only the exchange is still to be done.
+const QUIET: str = "quiet"
+
+pub struct Began {
+    pub place: Place
+    pub trial: Trial
+    /// This program was started for something else, which is done: it ends with this code, and shows nothing.
+    pub leave: Option<u8> = .None
+}
+
+/// The first that an app does, before it shows anything. `folder`: see `Place`. Also for a program that is in no app: then there are no updates, and `Place.can` says why.
+pub fn begin(folder: str) -> Began needs { std.sys.Env, std.sys.Fs, std.sys.Clock, System } {
+    if std.sys.Env.arg(0) == .Some(WATCH) {
+        let pid: Option<u32> = try std.num.parse_u32(std.sys.Env.arg(2) ?? "")
+        if std.sys.Env.arg(1) is .Some(folder) && pid is .Some(n) { look_after(folder, n, std.sys.Env.arg(3) != .Some(QUIET)) }
+        return Began { place: Place { folder: folder.clone(), home: .Err(updates.Refused.Stuck(.NoApp)) }, trial: Trial.new(0, false), leave: .Some(0) }
+    }
+    begin_as(Place.new(folder))
+}
+
+fn begin_as(move p: Place) -> Began needs { std.sys.Fs, System } {
+    let next = if p.home is .Ok(h) { p.settle(h) } else { Next.Plain }
+    match next {
+        .Plain => Began { place: p, trial: Trial.new(0, false) }
+        .OnTrial(number) => Began { place: p, trial: Trial.new(number, true) }
+        .GoBack => { if p.home is .Ok(h) { let _ = p.watched(h) }; Began { place: p, trial: Trial.new(0, false), leave: .Some(0) } }
+    }
+}
+
+@derive(Eq, Show)
+enum Next { Plain, OnTrial(u64), GoBack }
+
+/// Starts the old one, without a window, to look after this one.
+fn Place.watched(p: Place, h: Home) -> bool needs { std.sys.Fs, System } {
+    let program = "${other_of(h.path)}/${h.program}"
+    if System.holds() {
+        // From the room it would hold what it may have to put back.
+        program = "${copies_of(p.folder)}/app/${h.program}"
+        if !there(program) { program = copied(other_of(h.path), h.program, p.folder) catch { _ => return false } }
+    }
+    System.start(program, [WATCH, p.folder.clone(), "${System.pid()}"])
+}
+
+/// What this start is, by what is written and what lies there. The power may have gone in the middle of anything.
+fn Place.settle(p: Place, h: Home) -> Next needs { std.sys.Fs, System } {
+    // Without one there never was an update.
+    let _ = written(p.folder) ?? return .Plain
+    let next = { let l = lock(p.folder) catch { _ => return .Plain }; defer std.sys.Fs.Lock.release(move l); p.decide(h) }
+    if next is .OnTrial(_) && nobody_watches(p.folder) { let _ = p.watched(h) }
+    next
+}
+
+fn nobody_watches(folder: str) -> bool needs { std.sys.Fs } {
+    let l: Option<std.sys.Fs.Lock> = std.sys.Fs.try_lock_path("$folder/watch") catch { _ => return false }
+    match move l { .Some(l) => { std.sys.Fs.Lock.release(move l); true }, .None => false }
+}
+
+fn Place.decide(p: Place, h: Home) -> Next needs { std.sys.Fs, System } {
+    let s = written(p.folder) ?? return .Plain
+    if s.path != h.path {
+        // It is about another copy of the app, or this one was moved since.
+        if s.phase is .Good || there(s.path) { return .Plain }
+        clear(s.path)
+        p.is_good(mut s)
+        return .Plain
+    }
+    let is_new = h.app.number == s.number
+    match s.phase {
+        // The room is left when the power went while it was cleared or filled.
+        .Good => {
+            if there(room_of(h.path)) && nobody_fetches(p.folder) { clear(h.path) }
+            if there(copies_of(p.folder)) && nobody_watches(p.folder) { std.sys.Fs.remove_tree(copies_of(p.folder)) ?? () }
+        }
+        // Somebody put a newer one there by hand.
+        .Ready => if h.app.number >= s.number { p.is_good(mut s); clear(h.path) }
+        .Trial => {
+            let _ = mend(h.path)
+            let other = (try System.about(other_of(h.path))).ok()
+            if !is_new {
+                // The exchange was not done any more, or somebody put another one there.
+                if other is .Some(a) && a.number == s.number { s.phase = .Ready; keep(p.folder, s) ?? () } else { p.is_good(mut s); clear(h.path) }
+                return .Plain
+            }
+            // There is nothing to go back to.
+            if other is .None { p.is_good(mut s); return .Plain }
+            // Whoever watches has counted this start.
+            if nobody_watches(p.folder) {
+                if s.tries >= TRIES { s.phase = .Back; return if (try keep(p.folder, s)) is .Ok(_) { .GoBack } else { .Plain } }
+                s.tries += 1
+                s.left = false
+            }
+            s.pid = System.pid().to_u64()
+            keep(p.folder, s) ?? ()
+            return .OnTrial(s.number)
+        }
+        .Back => {
+            let _ = mend(h.path)
+            if is_new { return .GoBack }
+            p.went_back(mut s)
+        }
+    }
+    .Plain
+}
+
+fn nobody_fetches(folder: str) -> bool needs { std.sys.Fs } {
+    let l: Option<std.sys.Fs.Lock> = std.sys.Fs.try_lock_path("$folder/fetch") catch { _ => return false }
+    match move l { .Some(l) => { std.sys.Fs.Lock.release(move l); true }, .None => false }
+}
+
+fn Place.is_good(p: Place, mut s: State) needs { std.sys.Fs } { s.phase = .Good; s.tries = 0; keep(p.folder, s) ?? () }
+fn Place.went_back(p: Place, mut s: State) needs { std.sys.Fs } { s.failed = s.version.clone(); p.is_good(mut s); clear(s.path) }
+
+/// The program of the old version, from the room or a copy: waits until `pid` has ended, opens the new one, and puts the old one back when that does not get well. 0: there is nobody to wait for.
+fn look_after(folder: str, pid: u32, opens: bool) needs { std.sys.Fs, std.sys.Clock, System } {
+    let one: Option<std.sys.Fs.Lock> = std.sys.Fs.try_lock_path("$folder/watch") catch { _ => return }
+    let .Some(l) = move one else { return }
+    defer std.sys.Fs.Lock.release(move l)
+    while pid != 0 && System.lives(pid) { std.sys.Clock.sleep(std.time.millis(LOOK_MS)) }
+    let p = Place { folder: folder.clone(), home: .Err(updates.Refused.Stuck(.NoApp)) }
+    if System.holds() && !p.catches_up(opens) || !opens { return }
+    loop { if p.next_try() is .Some(path) { System.open_and_wait(path, folder) } else { break } }
+}
+
+/// The exchange that `renew` left to this program, or that the power cut short. Whether the new one is there now, and is to be opened.
+fn Place.catches_up(p: Place, opens: bool) -> bool needs { std.sys.Fs, std.sys.Clock, System } {
+    let s = written(p.folder) ?? return false
+    if s.phase is .Good | .Ready { return false }
+    // The next try begins with that, and opens the old one.
+    if s.phase is .Back && opens { return true }
+    let done = p.put(s)
+    if done == .Some(false) && opens { System.open(s.path) }
+    done == .Some(true)
+}
+
+/// The app to open and to wait for, already counted. None: it is well, or its user closed it, or the old one is in its place again.
+fn Place.next_try(p: Place) -> Option<str> needs { std.sys.Fs, std.sys.Clock, System } {
+    let s = p.counted()?
+    if s.phase is .Trial { return .Some(s.path.clone()) }
+    // When not even that can be done, the new one is still an app that its user can open.
+    let _ = p.put(s)
+    System.open(s.path)
+    .None
+}
+
+/// What comes next: another try, or the way back.
+fn Place.counted(p: Place) -> Option<State> needs { std.sys.Fs } {
+    let l = lock(p.folder) catch { _ => return .None }
+    defer std.sys.Fs.Lock.release(move l)
+    let s = written(p.folder)?
+    if s.phase is .Good | .Ready || (s.phase is .Trial && s.left) { return .None }
+    if s.phase is .Trial && s.tries < TRIES {
+        s.tries += 1
+        s.pid = 0
+        // What cannot be counted would be tried without end.
+        if (try keep(p.folder, s)) is .Ok(_) { return .Some(s) }
+    }
+    s.phase = .Back
+    keep(p.folder, s) ?? ()
+    .Some(s)
+}
+
+/// For how many looks it is tried again where programs hold their folders: ten seconds. A virus scanner reads what has just run, and the system writes down why a program fell.
+const PATIENCE: u64 = 50
+
+/// Puts the one in place that belongs there: in `.Trial` the new one, in `.Back` the old one. Whether it is there; when not, all is as it was. None: somebody settled it meanwhile.
+fn Place.put(p: Place, was: State) -> Option<bool> needs { std.sys.Fs, std.sys.Clock, System } {
+    System.remind([WATCH, p.folder.clone(), "0", QUIET])
+    let done: Option<bool> = .Some(false)
+    for i in 0..(if System.holds() { PATIENCE } else { 1 }) {
+        if i > 0 { std.sys.Clock.sleep(std.time.millis(LOOK_MS)) }
+        done = p.put_now(was)
+        if done != .Some(false) { break }
+    }
+    // Without an app in its place it is still to be done.
+    if there(was.path) {
+        if done == .Some(false) { p.gives_up(was) }
+        System.forget()
+    }
+    done
+}
+
+/// One time. Until the next one `state` is free, as somebody may open the app.
+fn Place.put_now(p: Place, was: State) -> Option<bool> needs { std.sys.Fs, System } {
+    let l = lock(p.folder) catch { _ => return .Some(false) }
+    defer std.sys.Fs.Lock.release(move l)
+    let s = written(p.folder) ?? was.clone()
+    if s.phase is .Good | .Ready { return .None }
+    let is_new = was.phase is .Trial
+    let is_done = mend(s.path) || System.holds() && (try System.about(s.path)) is .Ok(a) && (a.number == s.number) == is_new
+    if !is_done && (try exchange(s.path)) is .Err(_) { return .Some(false) }
+    if !is_new { p.went_back(mut s) }
+    .Some(true)
+}
+
+fn Place.gives_up(p: Place, was: State) needs { std.sys.Fs } {
+    let l = lock(p.folder) catch { _ => return }
+    defer std.sys.Fs.Lock.release(move l)
+    let s = written(p.folder) ?? was.clone()
+    if s.phase is .Good | .Ready { return }
+    if was.phase is .Back { p.is_good(mut s) } else { s.phase = .Ready; keep(p.folder, s) ?? () }
+}
+
+/// How the version goes that runs. Every thread may tell it and ask it.
+pub struct Trial { number: u64, on: bool, seen: std.sync.Atomic<bool>, well: std.sync.Atomic<bool>, left: std.sync.Atomic<bool> }
+
+fn Trial.new(number: u64, on: bool) -> Trial { Trial { number, on, seen: std.sync.Atomic.new(false), well: std.sync.Atomic.new(false), left: std.sync.Atomic.new(false) } }
+/// Whether it still has to show that it is well.
+pub fn Trial.is_on(t: Trial) -> bool { t.on && !t.well.load(.Acquire) }
+/// It showed its window. Without this no version is ever well, and each goes back.
+pub fn Trial.shown(t: Trial) { t.seen.store(true, .Release) }
+/// The user closes the app. If it had shown its window by then, this start does not count against it.
+pub fn Trial.leaves(t: Trial, p: Place) needs { std.sys.Fs } {
+    if !t.is_on() || !t.seen.load(.Acquire) || t.left.swap(true, .AcqRel) { return }
+    p.change(t.number, { mut s => { s.left = true; s.tries = std.u64.saturating_sub(s.tries, 1) } }) ?? ()
+}
+
+/// It is counted in so many pieces: time in which the system had stopped the app is at most one of them.
+const PIECES: u64 = 20
+
+/// Waits until it has lived for `alive_ms` after its first window, and then says that it is well and throws the old one away. Whether it did. Until its task is cancelled; at once for a version that is not
+/// on trial.
+pub fn Trial.serve(t: Trial, p: Place, alive_ms: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    if !t.on { return false }
+    let left = PIECES
+    while left > 0 {
+        if (try std.tasks.sleep(std.time.millis((alive_ms / PIECES + 1).to_i64()))) is .Err(_) { return false }
+        if t.seen.load(.Acquire) { left -= 1 }
+    }
+    t.well.store(true, .Release)
+    p.is_well(t.number)
+}
+
+fn Place.is_well(p: Place, number: u64) -> bool needs { std.sys.Fs } {
+    if (try p.change(number, { mut s => { s.phase = .Good; s.tries = 0 } })) is .Err(_) { return false }
+    if p.home is .Ok(h) { clear(h.path) }
+    true
+}
+
+/// Says nothing about another version that came meanwhile.
+fn Place.change(p: Place, number: u64, f: |mut State| -> ()) needs { std.sys.Fs } fails { updates.Refused } {
+    let l = lock(p.folder)?
+    defer std.sys.Fs.Lock.release(move l)
+    let s = written(p.folder) ?? return
+    if s.phase is .Trial && s.number == number { f(mut s); keep(p.folder, s)? }
+}

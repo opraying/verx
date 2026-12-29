@@ -1,0 +1,622 @@
+namespace guest_vm
+
+/// A module with one function (i32) -> i32, exported as f, and one page of memory (max 2 pages).
+fn module_of(body: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0, 97, 115, 109, 1, 0, 0, 0, 1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f, 3, 2, 1, 0, 5, 4, 1, 1, 1, 2, 7, 5, 1, 1, 102, 0, 0, 10]
+    // Three bytes each, so that long bodies fit too.
+    for (size, last) in [(body.len() + 5, 1u8), (body.len() + 1, 0u8)] {
+        out.push((size & 127 | 128).to_u8())
+        out.push((size >> 7 & 127 | 128).to_u8())
+        out.push((size >> 14).to_u8())
+        if last == 1 { out.push(1) }
+    }
+    out.push(0)
+    out.push_bytes(body)
+    out
+}
+
+/// Two functions: f0 calls f1 (which makes a reference, and we have none), testing lazy prepare failure inside the loop.
+fn module_bad_callee() -> Vec<u8> {
+    // types: 1 = (i32)->i32; funcs: [0, 0]; mem: 1 page; code: f0 = [local.get 0, call 1, end], f1 = [ref.null func, drop, local.get 0, end]
+    [
+        0, 97, 115, 109, 1, 0, 0, 0,
+        1, 6, 1, 0x60, 1, 0x7f, 1, 0x7f,
+        3, 3, 2, 0, 0,
+        5, 3, 1, 0, 1,
+        10, 16, 2,
+        6, 0, 0x20, 0, 0x10, 1, 0x0b,
+        7, 0, 0xd0, 0x70, 0x1a, 0x20, 0, 0x0b,
+    ]
+}
+
+/// Module with table[3]: slot 0 = f0 (i32)->i32 (+10), slot 1 = f1 (i32,i32)->i32 (+), slot 2 = empty.
+/// f2(idx) calls call_indirect type 0 on (7, idx).
+fn module_indirect() -> Vec<u8> {
+    [
+        0, 97, 115, 109, 1, 0, 0, 0,
+        // Type section: 2 types: 0=(i32)->i32, 1=(i32,i32)->i32
+        1, 12, 2,
+            0x60, 1, 0x7f, 1, 0x7f,
+            0x60, 2, 0x7f, 0x7f, 1, 0x7f,
+        // Function section: 3 funcs: f0:type0, f1:type1, f2:type0
+        3, 4, 3, 0, 1, 0,
+        // Table section: 1 funcref table, min=3 (flags=0, min=3)
+        4, 4, 1, 0x70, 0, 3,
+        // Memory section: 1 page
+        5, 3, 1, 0, 1,
+        // Element section: table 0, offset i32.const 0, 2 entries: [f0, f1] (slot 2 stays uninitialized)
+        9, 8, 1, 0, 0x41, 0, 0x0b, 2, 0, 1,
+        // Code section: 3 bodies
+        10, 27, 3,
+            // f0(x): x + 10
+            7, 0, 0x20, 0, 0x41, 10, 0x6a, 0x0b,
+            // f1(x, y): x + y
+            7, 0, 0x20, 0, 0x20, 1, 0x6a, 0x0b,
+            // f2(idx): call_indirect type=0 table=0 with arg=7, index=idx
+            9, 0, 0x41, 7, 0x20, 0, 0x11, 0, 0, 0x0b,
+    ]
+}
+
+const FIB: [u8; 29] = [0x02, 0x40, 0x20, 0, 0x41, 2, 0x4e, 0x0d, 0, 0x20, 0, 0x0f, 0x0b, 0x20, 0, 0x41, 1, 0x6b, 0x10, 0, 0x20, 0, 0x41, 2, 0x6b, 0x10, 0, 0x6a, 0x0b]
+
+test "calls, branches and arithmetic, fused at once or later" {
+    provide { Kernel } {
+        for use_kernel in [false, true] {
+            for fusing in [true, false] {
+                let g = Guest.open_with(module_of(FIB), use_kernel)?
+                g.tr.fusing = fusing
+                assert g.call(g.find("f")?, [20]) == .Done
+                assert g.result() == 6765
+                g.tr.settle_down()
+                assert g.call(0, [21]) == .Done
+                assert g.result() == 10946
+            }
+        }
+    }
+}
+
+test "endless recursion stops the guest, not the program" {
+    provide { Kernel } {
+        for use_kernel in [false, true] {
+            let g = Guest.open_with(module_of([0x20, 0, 0x10, 0, 0x0b]), use_kernel)?
+            assert g.call(0, [1]) == .StackOverflow
+        }
+    }
+}
+
+test "an address outside the memory" {
+    provide { Kernel } {
+        for use_kernel in [false, true] {
+            let g = Guest.open_with(module_of([0x20, 0, 0x28, 2, 0, 0x0b]), use_kernel)?
+            assert g.call(0, [65532]) == .Done
+            assert g.call(0, [65533]) == .OutOfBounds
+            let h = Guest.open_with(module_of([0x20, 0, 0x28, 2, 4, 0x0b]), use_kernel)?
+            assert h.call(0, [0xffff_ffff]) == .OutOfBounds
+        }
+    }
+}
+
+test "what is not known is refused, not guessed" {
+    provide { Kernel } {
+        for use_kernel in [false, true] {
+            // As a file from elsewhere it is not even opened; without that check the translator refuses the function.
+            let g = Guest.open_installed(module_of([0xd0, 0x70, 0x1a, 0x20, 0, 0x0b]), use_kernel)?
+            assert g.call(0, [1]) == .BadCode
+            assert !g.tr.problem.is_empty()
+            assert try { let _ = Guest.open_with(module_of([0xd0, 0x70, 0x1a, 0x20, 0, 0x0b]), use_kernel)?; "" } catch { Unsupported { what, at } => what } == "unsupported: instruction 208"
+        }
+    }
+}
+
+test "every stop and trap kind matches in both portable and kernel loops" {
+    provide { Kernel } {
+        for use_kernel in [false, true] {
+            // 1. Done (including cold op resume: i32.div_s 42 / x)
+            let g_div = Guest.open_with(module_of([0x41, 42, 0x20, 0, 0x6d, 0x0b]), use_kernel)?
+            assert g_div.call(0, [6]) == .Done
+            assert g_div.result() == 7
+
+            // 2. Trapped (cold op: i32.div_s by 0, and INT32_MIN / -1)
+            assert g_div.call(0, [0]) == .Trapped
+            let g_ovf = Guest.open_with(module_of([0x20, 0, 0x41, 0x7f, 0x6d, 0x0b]), use_kernel)?
+            assert g_ovf.call(0, [0x8000_0000]) == .Trapped
+
+            // 3. BadCode (direct unsupported opcode and lazy prepare inside call)
+            let g_bad = Guest.open_installed(module_bad_callee(), use_kernel)?
+            assert g_bad.call(0, [1]) == .BadCode
+            assert !g_bad.tr.problem.is_empty()
+
+            // 4. OutOfBounds (load, store, memory.copy, memory.fill)
+            let g_st = Guest.open_with(module_of([0x20, 0, 0x41, 7, 0x36, 2, 0, 0x41, 0, 0x0b]), use_kernel)?
+            assert g_st.call(0, [65532]) == .Done
+            assert g_st.call(0, [65533]) == .OutOfBounds
+            // memory.copy(dst=arg0, src=0, len=16)
+            let g_cp = Guest.open_with(module_of([0x20, 0, 0x41, 0, 0x41, 16, 0xfc, 10, 0, 0, 0x41, 0, 0x0b]), use_kernel)?
+            assert g_cp.call(0, [65520]) == .Done
+            assert g_cp.call(0, [65521]) == .OutOfBounds
+            assert g_cp.call(0, [0xffff_fff8]) == .OutOfBounds
+            // memory.fill(dst=arg0, val=0x5a, len=16)
+            let g_fl = Guest.open_with(module_of([0x20, 0, 0x41, 90, 0x41, 16, 0xfc, 11, 0, 0x41, 0, 0x0b]), use_kernel)?
+            assert g_fl.call(0, [65520]) == .Done
+            assert g_fl.call(0, [65521]) == .OutOfBounds
+            assert g_fl.call(0, [0xffff_fff8]) == .OutOfBounds
+
+            // 5. StackOverflow
+            let g_so = Guest.open_with(module_of([0x20, 0, 0x10, 0, 0x0b]), use_kernel)?
+            assert g_so.call(0, [1]) == .StackOverflow
+
+            // 6. BadIndirectCall (valid=0, wrong signature=1, uninitialized slot=2, OOB table=99, wrong top-level arg count)
+            let g_ic = Guest.open_with(module_indirect(), use_kernel)?
+            assert g_ic.call(2, [0]) == .Done
+            assert g_ic.result() == 17
+            assert g_ic.call(2, [1]) == .BadIndirectCall
+            assert g_ic.call(2, [2]) == .BadIndirectCall
+            assert g_ic.call(2, [99]) == .BadIndirectCall
+            assert g_ic.call(2, []) == .BadIndirectCall
+
+            // 7. Unreachable
+            let g_un = Guest.open_with(module_of([0x00, 0x0b]), use_kernel)?
+            assert g_un.call(0, [0]) == .Unreachable
+
+            // 8. memory.grow yield + resume with refreshed memory pointer (max 2 pages)
+            let g_gr = Guest.open_with(module_of([0x20, 0, 0x40, 0, 0x0b]), use_kernel)?
+            assert g_gr.call(0, [1]) == .Done
+            assert g_gr.result() == 1
+            assert g_gr.memory.len() == 131072
+            assert g_gr.call(0, [1]) == .Done
+            assert g_gr.result() == 0xffff_ffff
+        }
+    }
+}
+
+test "memcmp by the loop gives what the guest's own gives" {
+    let mem: Vec<u8> = Vec.filled(64, 7u8)
+    assert compare(mem.view_of(), 0, 20, 30) == 0
+    assert compare(mem.view_of(), 0, 60, 5) == APART
+    for at in 0u64..30 {
+        mem[20 + at] = 9
+        assert compare(mem.view_of(), 0, 20, 20) == if at < 20 { 0xffff_fffe } else { 0 }
+        // A difference before the end of the memory comes first.
+        assert compare(mem.view_of(), 20, 0, 100) == 2
+        mem[20 + at] = 7
+    }
+}
+
+/// f(a) compares eight bytes at a with those at 16, g(a) writes a product to a, both through functions that the section names.
+/// Their own bodies do something else, so that it shows who ran.
+fn module_natives() -> Vec<u8> {
+    let out: Vec<u8> = [0, 97, 115, 109, 1, 0, 0, 0]
+    for b in [1u8, 21, 3, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 3, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 5, 0x7f, 0x7e, 0x7e, 0x7e, 0x7e, 0] { out.push(b) }
+    for b in [3u8, 5, 4, 0, 1, 2, 0, 5, 3, 1, 0, 1, 7, 9, 2, 1, 102, 0, 0, 1, 103, 0, 3] { out.push(b) }
+    for b in [10u8, 38, 4, 10, 0, 0x20, 0, 0x41, 16, 0x41, 8, 0x10, 1, 0x0b, 5, 0, 0x41, 0xe3, 0, 0x0b, 2, 0, 0x0b] { out.push(b) }
+    for b in [16u8, 0, 0x20, 0, 0x42, 0x7f, 0x42, 2, 0x42, 0x7f, 0x42, 3, 0x10, 2, 0x41, 1, 0x0b] { out.push(b) }
+    for b in [0u8, 19, 12, 98, 108, 111, 111, 100, 46, 110, 97, 116, 105, 118, 101, 2, 1, 1, 2, 2, 0] { out.push(b) }
+    out
+}
+
+test "both loops run the functions the packer named" {
+    provide { Kernel } {
+        for kernel in [false, true] {
+            let g = Guest.open_with(module_natives(), kernel)?
+            let f = g.find("f")?
+            for i in 0u64..8 { g.memory[16 + i] = 7 }
+            for i in 0u64..8 { g.memory[40 + i] = 7 }
+            assert g.call(f, [40]) == .Done
+            assert g.result() == 0
+            g.memory[45] = 9
+            assert g.call(f, [40]) == .Done
+            assert g.result() == 2
+            g.memory[42] = 1
+            assert g.call(f, [40]) == .Done
+            assert g.result() == 0xffff_fffa
+            let to = g.find("g")?
+            assert g.call(to, [100]) == .Done
+            assert std.bytes.load_u64_le(g.memory.view_of(), 100) == 1
+            assert std.bytes.load_u64_le(g.memory.view_of(), 108) == 0xffff_ffff_ffff_fff9
+            assert g.call(to, [65521]) == .OutOfBounds
+            // Equal to the end of the memory, and then there is nothing more to read.
+            for i in 0u64..8 { g.memory[16 + i] = 0 }
+            let h = Guest.open_with(module_natives(), kernel)?
+            assert h.call(f, [65532]) == .OutOfBounds
+        }
+    }
+}
+
+/// Runs one instruction in both loops on the 32 bytes at 16 of the memory, and compares how it ends and what it stores at 0.
+fn same_in_both(load: [u8], two: bool, op: [u8], store: [u8], words: [u64]) needs { Kernel } fails { Unsupported } {
+    let body: Vec<u8> = [0x41, 0, 0x41, 16]
+    body.push_bytes(load)
+    if two { body.push(0x41); body.push(32); body.push_bytes(load) }
+    body.push_bytes(op)
+    body.push_bytes(store)
+    body.push_bytes([0x41, 1, 0x0b])
+    let ends: Vec<Stop> = []
+    let left: Vec<Vec<u8>> = []
+    let problem = ""
+    for kernel in [false, true] {
+        let g = Guest.open_with(module_of(body.view_of()), kernel)?
+        for i in 0u64..4 { for k in 0u64..8 { g.memory[16 + i * 8 + k] = (words[i] >> (k * 8) & 255).to_u8() } }
+        ends.push(g.call(g.find("f")?, [0]))
+        left.push(g.memory[0..16].to_vec())
+        problem = "${g.tr.problem}"
+    }
+    if ends[0] == .BadCode { fail Unsupported { what: "op ${op[0]} ${op[op.len() - 1]}: $problem", at: op.len() } }
+    assert ends[0] == .Done || ends[0] == .Trapped
+    assert ends[0] == ends[1]
+    assert left[0] == left[1]
+}
+
+test "rare instructions give the same in both loops" {
+    let v128: [u8] = [0xfd, 0, 4, 0]
+    let keep128: [u8] = [0xfd, 11, 4, 0]
+    let some: Vec<[u64; 4]> = [
+        [0x0011_80ff_7f01_00fe, 0x8000_0000_ffff_ffff, 0x0011_81ff_7f00_00fe, 0x8000_0000_0000_0001]
+        [0x0000_0000_8000_0000, 0, 0xffff_ffff_ffff_ffff, 0xffff_ffff_ffff_ffff]
+        [77, 3, 0, 0]
+        [0xc005_9999_9999_999a, 1, 0x4005_9999_9999_999a, 5]
+        [0x7ff0_0000_0000_0001, 9, 0x7ff8_0000_0000_0000, 5]
+        [0x47f0_0000_0000_0000, 9, 0xbfe0_0000_0000_0000, 5]
+    ]
+    provide { Kernel } {
+        for words in some {
+            for op in [35u8, 36, 78, 79, 80, 81] { same_in_both(v128, true, [0xfd, op], keep128, words)? }
+            same_in_both(v128, true, [0xfd, 0xce, 1], keep128, words)?
+            for op in [83u8, 100] { same_in_both(v128, false, [0xfd, op], [0x36, 2, 0], words)? }
+            for lane in 0u8..4 {
+                same_in_both(v128, false, [0xfd, 27, lane], [0x36, 2, 0], words)?
+                same_in_both(v128, false, [0x41, 0x7b, 0xfd, 28, lane], keep128, words)?
+            }
+            for lane in 0u8..2 { same_in_both(v128, false, [0x42, 0x7b, 0xfd, 30, lane], keep128, words)? }
+            for op in [15u8, 17] { same_in_both([0x28, 2, 0], false, [0xfd, op], keep128, words)? }
+            same_in_both([0x29, 3, 0], false, [0xfd, 18], keep128, words)?
+            for op in [0x6du8, 0x6e, 0x70] { same_in_both([0x28, 2, 0], true, [op], [0x36, 2, 0], words)? }
+            for op in [0x80u8, 0x82] { same_in_both([0x29, 3, 0], true, [op], [0x37, 3, 0], words)? }
+            for op in [0x9bu8, 0x9c, 0x9d] { same_in_both([0x2b, 3, 0], false, [op], [0x39, 3, 0], words)? }
+            same_in_both([0x2b, 3, 0], false, [0xb6], [0xbc, 0x36, 2, 0], words)?
+        }
+    }
+}
+
+test "i32x4.eq compares lane by lane, load32_zero clears the rest" {
+    provide { Kernel } {
+        for kernel in [false, true] {
+            // v128.store(0, i32x4.eq(v128.load(16), v128.load(32)))
+            let body: Vec<u8> = [0x41, 0, 0x41, 16, 0xfd, 0, 4, 0, 0x41, 32, 0xfd, 0, 4, 0, 0xfd, 55, 0xfd, 11, 4, 0, 0x41, 1, 0x0b]
+            let g = Guest.open_with(module_of(body.view_of()), kernel)?
+            // The first lanes are the same, the second differ in one bit, the third are the same, the fourth differ in the highest.
+            for i in 0u64..16 { g.memory[16 + i] = 200; g.memory[32 + i] = 200 }
+            g.memory[36] = 201
+            g.memory[47] = 72
+            assert g.call(g.find("f")?, [0]) == .Done
+            assert std.bytes.load_u64_le(g.memory.view_of(), 0) == 0xffff_ffff
+            assert std.bytes.load_u64_le(g.memory.view_of(), 8) == 0xffff_ffff
+            // v128.store(0, v128.load32_lane(16, v128.load(32), lane)) and the same with 16 bits
+            for (op, lane, low, high) in [(86u8, 1u8, 0x0403_0201_0909_0909u64, 0x0909_0909_0909_0909u64), (86, 2, 0x0909_0909_0909_0909, 0x0909_0909_0403_0201), (85, 0, 0x0909_0909_0909_0201, 0x0909_0909_0909_0909), (85, 7, 0x0909_0909_0909_0909, 0x0201_0909_0909_0909)] {
+                let h = Guest.open_with(module_of([0x41, 0, 0x41, 16, 0x41, 32, 0xfd, 0, 4, 0, 0xfd, op, 0, 0, lane, 0xfd, 11, 4, 0, 0x41, 1, 0x0b]), kernel)?
+                for i in 0u64..16 { h.memory[16 + i] = (i + 1).to_u8(); h.memory[32 + i] = 9 }
+                assert h.call(h.find("f")?, [0]) == .Done
+                assert std.bytes.load_u64_le(h.memory.view_of(), 0) == low
+                assert std.bytes.load_u64_le(h.memory.view_of(), 8) == high
+            }
+            // v128.store(0, v128.load32_zero(16))
+            let h = Guest.open_with(module_of([0x41, 0, 0x41, 16, 0xfd, 92, 2, 0, 0xfd, 11, 4, 0, 0x41, 1, 0x0b]), kernel)?
+            for i in 0u64..32 { h.memory[i] = 200 }
+            assert h.call(h.find("f")?, [0]) == .Done
+            assert std.bytes.load_u64_le(h.memory.view_of(), 0) == 0xc8c8_c8c8
+            assert std.bytes.load_u64_le(h.memory.view_of(), 8) == 0
+        }
+    }
+}
+/// f(a): if a is 0, a branch over so many words that no form of 16 bits reaches, else as many additions; both plus what the block leaves.
+test "a branch further than 16 bits, and values that meet behind it" {
+    let body: Vec<u8> = [0x20, 0, 0x04, 0x7f, 0x41, 5, 0x20, 0, 0x41, 3, 0x46, 0x0d, 0, 0x1a]
+    for i in 0u64..40000 { body.push_bytes([0x20, 0, 0x41, 1, 0x6a, 0x21, 0]) }
+    body.push_bytes([0x20, 0, 0x05, 0x41, 9, 0x0b, 0x20, 0, 0x6a, 0x0b])
+    provide { Kernel } {
+        for kernel in [false, true] {
+            for fusing in [false, true] {
+                let g = Guest.open_with(module_of(body.view_of()), kernel)?
+                g.tr.fusing = fusing
+                assert g.call(0, [0]) == .Done
+                assert g.result() == 9
+                assert g.call(0, [3]) == .Done
+                assert g.result() == 8
+                assert g.call(0, [7]) == .Done
+                assert g.result() == 80014
+            }
+        }
+    }
+}
+
+fn must_reject(bytes: [u8]) {
+    let ok = try { validate_bytes(bytes)?; true } catch { _ => false }
+    assert !ok
+}
+
+fn must_accept(bytes: [u8]) {
+    let ok = try { validate_bytes(bytes)?; true } catch { _ => false }
+    assert ok
+}
+
+test "validator rejects malformed, invalid, DoS and bad blood.native modules" {
+    must_reject([])
+    must_reject([0, 97, 115, 108, 1, 0, 0, 0])
+    must_reject([0, 97, 115, 109, 2, 0, 0, 0])
+    // Overlong & oversized u32 LEB128
+    must_reject([0, 97, 115, 109, 1, 0, 0, 0, 1, 0x80, 0x80, 0x80, 0x80, 0x80, 0x00])
+    must_reject([0, 97, 115, 109, 1, 0, 0, 0, 1, 0x80, 0x80, 0x80, 0x80, 0x10])
+    // Giant table count asking for gigabytes (0xffff_ffff)
+    must_reject([0, 97, 115, 109, 1, 0, 0, 0, 4, 8, 1, 0x70, 0, 0xff, 0xff, 0xff, 0xff, 0x0f])
+    // Memory > 65536 pages
+    must_reject([0, 97, 115, 109, 1, 0, 0, 0, 5, 5, 1, 0, 0x81, 0x80, 0x04])
+    // Invalid UTF-8 in export name & duplicate export name
+    must_reject([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 7, 5, 1, 1, 0xff, 0, 0, 10, 4, 1, 2, 0, 0x0b])
+    must_reject([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 7, 9, 2, 1, 97, 0, 0, 1, 97, 0, 0, 10, 4, 1, 2, 0, 0x0b])
+    // Type mismatch, stack underflow, bad alignment, unknown label, too many locals
+    must_reject(module_of([0x42, 1, 0x0b]).view_of())
+    must_reject(module_of([0x6a, 0x0b]).view_of())
+    must_reject(module_of([0x20, 0, 0x28, 3, 0, 0x0b]).view_of())
+    must_reject(module_of([0x0c, 5, 0x0b]).view_of())
+    must_reject([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 10, 10, 1, 8, 1, 0xff, 0xff, 0xff, 0xff, 0x07, 0x7f, 0x0b])
+    // Invalid blood.native: OOB function index & wrong signature
+    let bn_oob = module_of([0x20, 0, 0x0b])
+    for b in [0u8, 17, 12, 98, 108, 111, 111, 100, 46, 110, 97, 116, 105, 118, 101, 1, 99, 1, 0] { bn_oob.push(b) }
+    must_reject(bn_oob.view_of())
+    let bn_sig = module_of([0x20, 0, 0x0b])
+    for b in [0u8, 17, 12, 98, 108, 111, 111, 100, 46, 110, 97, 116, 105, 118, 101, 1, 0, 1, 0] { bn_sig.push(b) }
+    must_reject(bn_sig.view_of())
+    // Out-of-bounds data segment rejected at Guest.open_with (no panic)
+    let oob_seg: Vec<u8> = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 5, 3, 1, 0, 1, 10, 4, 1, 2, 0, 0x0b, 11, 9, 1, 0, 0x41, 0x80, 0x80, 0x04, 0x0b, 1, 0x42]
+    provide { Kernel } {
+        let opened = try { let _ = Guest.open_with(oob_seg, true)?; true } catch { _ => false }
+        assert !opened
+    }
+}
+
+test "validator accepts if/else, multi-value, multiple globals, f32 and full SIMD" {
+    let m: Vec<u8> = [
+        0, 97, 115, 109, 1, 0, 0, 0,
+        1, 7, 1, 0x60, 1, 0x7f, 2, 0x7f, 0x7f,
+        3, 2, 1, 0,
+        5, 3, 1, 0, 1,
+        6, 14, 2, 0x7f, 1, 0x41, 0, 0x0b, 0x7d, 0, 0x43, 0, 0, 0, 0, 0x0b,
+        10, 43, 1, 41, 0,
+            0x20, 0, 0x04, 0x7f, 0x41, 1, 0x05, 0x41, 2, 0x0b,
+            0x43, 0, 0, 0, 0, 0x43, 0, 0, 0, 0, 0x92, 0x1a,
+            0x41, 0, 0xfd, 0, 4, 0, 0x41, 0, 0xfd, 0, 4, 0, 0xfd, 55, 0x1a,
+            0x20, 0, 0x0b,
+    ]
+    must_accept(m.view_of())
+}
+
+/// Regression test for heap.c stale-top bug found by destroyed-heap differential fuzzing:
+/// when a corrupted previous-block footer (before=16) causes heap_bin(16) to underflow to -2
+/// and overwrite bump (heap+4) with 0, heap_free must reload bump rather than using a stale top.
+test "heap.c handles destroyed prev-block footer without diverging from Wasm allocator" {
+    let out: Vec<u8> = [0, 97, 115, 109, 1, 0, 0, 0]
+    for b in [1u8, 11, 2, 0x60, 2, 0x7f, 0x7f, 1, 0x7f, 0x60, 1, 0x7f, 0] { out.push(b) }
+    for b in [3u8, 4, 3, 0, 1, 1] { out.push(b) }
+    for b in [5u8, 3, 1, 0, 1] { out.push(b) }
+    for b in [10u8, 16, 3, 4, 0, 0x41, 0, 0x0b, 2, 0, 0x0b, 6, 0, 0x20, 0, 0x10, 1, 0x0b] { out.push(b) }
+    for b in [0u8, 20, 12, 98, 108, 111, 111, 100, 46, 110, 97, 116, 105, 118, 101, 2, 0, 3, 1, 4, 0x80, 0x08] { out.push(b) }
+    provide { Kernel } {
+        let g = Guest.open_with(out, true)?
+        let m: [u8] = g.memory.slice_mut(0, g.memory.len())
+        std.bytes.store_u32_le_slice(mut m, 1024, 4096)
+        std.bytes.store_u32_le_slice(mut m, 1028, 8192)
+        std.bytes.store_u32_le_slice(mut m, 4096, 64 | 1)
+        std.bytes.store_u32_le_slice(mut m, 4108, 1110589772)
+        std.bytes.store_u32_le_slice(mut m, 4092, 16)
+        std.bytes.store_u32_le_slice(mut m, 4160, 64)
+        assert g.call(2, [4112]) == .Done
+        let merged_tag = std.bytes.load_u32_le(g.memory.view_of(), 4080)
+        assert (merged_tag & ~15u32) == 80
+    }
+}
+
+test "fuel interrupts infinite loops and exponential recursion identically in both loops" {
+    provide { Kernel } {
+        for use_kernel in [false, true] {
+            // Infinite loop: (loop (br 0))
+            let g_loop = Guest.open_with(module_of([0x03, 0x40, 0x0c, 0, 0x0b, 0x20, 0, 0x0b]), use_kernel)?
+            g_loop.fuel = 1000
+            assert g_loop.call(0, [0]) == .Interrupted
+            assert g_loop.fuel == 0
+            // Exponential recursion without loops: fib(35) interrupted well before completion
+            let g_fib = Guest.open_with(module_of(FIB), use_kernel)?
+            g_fib.fuel = 500
+            assert g_fib.call(0, [35]) == .Interrupted
+            assert g_fib.fuel == 0
+            // One in the other, and only while it waits.
+            let running = g_fib.at_work()
+            assert running.len() > 3 && running.len() < 40 && running.all({ f => f == 0 })
+            // Sufficient fuel finishes normally with remaining fuel > 0
+            let g_ok = Guest.open_with(module_of(FIB), use_kernel)?
+            g_ok.fuel = 100000
+            assert g_ok.call(0, [15]) == .Done
+            assert g_ok.result() == 610
+            assert g_ok.fuel > 0 && g_ok.at_work().is_empty()
+        }
+    }
+}
+
+test "a guest that ends badly says in which functions" {
+    provide { Kernel } {
+        // f(n) = if n == 0 { unreachable } else { f(n - 1) }
+        let deep = Guest.open_with(module_of([0x20, 0, 0x45, 0x04, 0x40, 0x00, 0x0b, 0x20, 0, 0x41, 1, 0x6b, 0x10, 0, 0x0b]), true)?
+        assert deep.call(0, [3]) == .Unreachable
+        assert deep.ended_in() == [0, 0, 0, 0] && deep.at_work().is_empty()
+        // Called by a table: 2 is the one that calls.
+        let table = Guest.open_with(module_indirect(), true)?
+        assert table.call(2, [1]) == .BadIndirectCall && table.ended_in() == [2]
+        assert table.call(2, [0]) == .Done && table.ended_in().is_empty()
+        // One that cannot be translated is in `problem`, and who called it here.
+        let bad = Guest.open_installed(module_bad_callee(), true)?
+        assert bad.call(0, [1]) == .BadCode && bad.ended_in() == [0]
+        let endless = Guest.open_with(module_of([0x20, 0, 0x10, 0, 0x0b]), true)?
+        assert endless.call(0, [1]) == .StackOverflow && endless.ended_in().len() > 100
+    }
+}
+
+test "code that was kept is used, and only as it was" {
+    provide { Kernel } {
+        for kernel in [false, true] {
+            let g = Guest.open_with(module_of(FIB), kernel)?
+            assert g.call(0, [15]) == .Done
+            let kept = g.keep()
+            let how = How { kernel, installed: true }
+            let h = Guest.open_as(module_of(FIB), .Some(kept.clone()), how)?
+            assert h.tr.entry[0] != 0
+            assert h.call(0, [15]) == .Done
+            assert h.result() == 610
+            assert h.tr.nanos == 0
+            assert h.keep() == kept
+            // Any damage to it and the function is translated as if nothing had been kept.
+            for at in 0..kept.len() {
+                let d = kept.clone()
+                d[at] = d[at] ^ 4
+                let k = Guest.open_as(module_of(FIB), .Some(d), how)?
+                assert k.tr.entry[0] == 0
+                assert k.call(0, [15]) == .Done
+                assert k.result() == 610
+            }
+        }
+    }
+}
+
+/// (import "host" "add" (func (param i32 i64) (result i32))) and "host" "note" (param i32), which f(x) calls: note(x), then add(x, 5) + 1; g is a table with add in it, called with (7, 8).
+fn module_asking() -> Vec<u8> {
+    [
+        0, 97, 115, 109, 1, 0, 0, 0,
+        1, 16, 3, 96, 2, 127, 126, 1, 127, 96, 1, 127, 0, 96, 1, 127, 1, 127,
+        2, 24, 2, 4, 104, 111, 115, 116, 3, 97, 100, 100, 0, 0, 4, 104, 111, 115, 116, 4, 110, 111, 116, 101, 0, 1,
+        3, 3, 2, 2, 2,
+        4, 4, 1, 112, 0, 1,
+        5, 3, 1, 0, 1,
+        7, 13, 3, 1, 102, 0, 2, 1, 103, 0, 3, 1, 104, 0, 0,
+        9, 7, 1, 0, 65, 0, 11, 1, 0,
+        10, 29, 2, 15, 0, 32, 0, 16, 1, 32, 0, 66, 5, 16, 0, 65, 1, 106, 11, 11, 0, 65, 7, 66, 8, 65, 0, 17, 0, 0, 11,
+    ]
+}
+
+test "a function of the host is asked for, now or later, and by way of a table" {
+    provide { Kernel } {
+        for use_kernel in [false, true] {
+            let g = Guest.open_with(module_asking(), use_kernel)?
+            assert g.m.imports.len() == 2 && g.m.imports[0].module == "host" && g.m.imports[0].name == "add" && g.m.imports[1].name == "note"
+            let f = g.find("f")?
+            for x in [40u64, 0xffff_fff0u64] {
+                assert g.call(f, [x]) == .Asks && g.asked() == 1 && g.arg(0) == x
+                // Nothing else can be called meanwhile.
+                assert g.call(f, [1]) == .BadCode
+                assert g.write(100, [1, 2, 3]) && g.read(101, 2) == .Some([2, 3])
+                assert g.answer(0) == .Asks && g.asked() == 0 && g.arg(0) == x && g.arg(1) == 5
+                assert g.answer(0xffff_ffff_0000_0000u64 | x + 5) == .Done
+                assert g.result() == (x + 6 & 0xffff_ffff)
+                assert g.answer(1) == .BadCode
+            }
+            let seen: Vec<u64> = []
+            assert g.serve(g.find("g")?, [0], |mut h: Guest, which: u64| -> u64 { assert which == 0; h.arg(0) * h.arg(1) }) == .Done
+            assert g.result() == 56
+            // The host may call its own function.
+            assert g.call(g.find("h")?, [3, 4]) == .Asks && g.answer(9) == .Done && g.result() == 9
+            assert !g.write(65534, [1, 2, 3]) && g.read(65536, 1) == .None && g.read(65536, 0) is .Some(_)
+        }
+    }
+}
+
+test "code that asks the host is kept like any other" {
+    provide { Kernel } {
+        let g = Guest.open_with(module_asking(), true)?
+        let f = g.find("f")?
+        assert g.serve(f, [1], |mut _g: Guest, _w: u64| -> u64 { 20 }) == .Done && g.result() == 21
+        let again = Guest.open_as(module_asking(), .Some(g.keep()), How { installed: true })?
+        assert again.serve(f, [1], |mut _g: Guest, _w: u64| -> u64 { 30 }) == .Done && again.result() == 31 && again.tr.functions == 0
+    }
+}
+
+/// n in, the sum of the squares from 1 to n out; the sum is kept in memory.
+const SQUARES: [u8; 34] = [0x03, 0x40, 0x41, 0, 0x41, 0, 0x28, 2, 0, 0x20, 0, 0x20, 0, 0x6c, 0x6a, 0x36, 2, 0, 0x20, 0, 0x41, 1, 0x6b, 0x22, 0, 0x0d, 0, 0x0b, 0x41, 0, 0x28, 2, 0, 0x0b]
+
+test "a guest that is paused again and again ends as if it never was" {
+    provide { Kernel } {
+        for use_kernel in [false, true] {
+            for (body, n, wanted) in [(FIB.to_vec(), 20u64, 6765u64), (SQUARES.to_vec(), 5000u64, 3_024_461_836u64)] {
+                let whole = Guest.open_with(module_of(body.view_of()), use_kernel)?
+                whole.fuel = 1_000_000_000
+                assert whole.call(0, [n]) == .Done && whole.result() & 0xffff_ffff == wanted
+                for step in [2u64, 3, 7, 100, 4099] {
+                    let g = whole.again()?
+                    g.fuel = step
+                    let how = g.call(0, [n])
+                    let pauses = 0u64
+                    while how == .Interrupted {
+                        // Nothing else can be called meanwhile, and without fuel it does not go on.
+                        assert g.call(0, [1]) == .BadCode && g.go_on() == .BadCode
+                        pauses += 1
+                        g.fuel = step
+                        how = g.go_on()
+                    }
+                    assert how == .Done && g.result() & 0xffff_ffff == wanted
+                    assert pauses >= 5000 / step - 1
+                }
+            }
+        }
+    }
+}
+
+test "filling and copying memory takes fuel by its bytes, the same in both loops" {
+    provide { Kernel } {
+        // Without end: 32 KB of memory, and at 40000 how often that was.
+        let fill: Vec<u8> = [0x41, 0, 0x41, 7, 0x41, 0x80, 0x80, 2, 0xfc, 11, 0]
+        let copy: Vec<u8> = [0x41, 0, 0x41, 1, 0x41, 0x80, 0x80, 2, 0xfc, 10, 0, 0]
+        for what in [fill, copy] {
+            let body: Vec<u8> = [0x03, 0x40]
+            body.push_bytes(what.view_of())
+            body.push_bytes([0x41, 0xc0, 0xb8, 2, 0x20, 0, 0x41, 1, 0x6a, 0x22, 0, 0x36, 2, 0, 0x0c, 0, 0x0b, 0x20, 0, 0x0b])
+            let rounds: Vec<u32> = []
+            for use_kernel in [false, true] {
+                let g = Guest.open_with(module_of(body.view_of()), use_kernel)?
+                g.fuel = 100_000
+                assert g.call(0, [0]) == .Interrupted && g.fuel == 0
+                rounds.push(std.bytes.load_u32_le(g.memory.view_of(), 40000))
+                // Less than one round costs still brings it on.
+                g.fuel = 1
+                assert g.go_on() == .Interrupted && std.bytes.load_u32_le(g.memory.view_of(), 40000) == rounds[rounds.len() - 1] + 1
+            }
+            assert rounds[0] == rounds[1] && rounds[0] > 700 && rounds[0] < 800
+        }
+    }
+}
+
+fn sized(mut out: Vec<u8>, n: u64) { for i in 0u64..4 { out.push((n >> 7 * i & 127 | if i < 3 { 128 } else { 0 }).to_u8()) } }
+/// So many types, no two of them the same.
+fn module_of_types(n: u64) -> Vec<u8> {
+    let types: Vec<u8> = []
+    sized(mut types, n)
+    for i in 0..n { types.push(0x60); types.push(10); for k in 0u64..10 { types.push(0x7c + (i >> 2 * k & 3).to_u8()) }; types.push(0) }
+    let out: Vec<u8> = [0, 97, 115, 109, 1, 0, 0, 0, 1]
+    sized(mut out, types.len())
+    out.push_bytes(types.view_of())
+    out
+}
+/// One function with many long names, which differ at their end only.
+fn module_of_names(n: u64, long: u64) -> Vec<u8> {
+    let names: Vec<u8> = []
+    sized(mut names, n)
+    let same: Vec<u8> = Vec.filled(long, 97u8)
+    for i in 0..n { sized(mut names, long + 4); names.push_bytes(same.view_of()); for k in 0u64..4 { names.push(97 + (i >> 4 * k & 15).to_u8()) }; names.push(0); names.push(0) }
+    let out: Vec<u8> = [0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 0x60, 0, 0, 3, 2, 1, 0, 7]
+    sized(mut out, names.len())
+    out.push_bytes(names.view_of())
+    out.push_bytes([10, 4, 1, 2, 0, 0x0b])
+    out
+}
+
+test "many types and long names do not hold up opening" {
+    provide { Kernel } {
+        for n in [20_000u64, 100_000] { let d = module_of_types(n); assert (try Guest.open(d)) is .Ok(_) }
+        assert (try Guest.open(module_of_types(100_001))) is .Err(_)
+        for long in [100u64, 3000] { let d = module_of_names(10_000, long); assert (try Guest.open(d)) is .Ok(_) }
+    }
+}

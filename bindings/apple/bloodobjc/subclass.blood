@@ -1,0 +1,111 @@
+/// Classes made at run time, with methods written in Blood.
+///
+///     let c = objc.Subclass.new("BoardView", NsViewSys.class())
+///     NsView.on_is_flipped(mut c, Bodies.to_bool(|_| true))
+///     let board = c.finish()?
+///     let view_ = board.make<NsView>()
+///
+/// A body may use the services that are there where it is written, and any copyable value from around it.
+namespace objc
+
+/// A class not yet in use. What goes wrong while it is put together comes out of `finish`.
+pub linear struct Subclass { priv class: Option<ObjcClass>, priv name: str, priv wrong: Option<(Wrong, str)> }
+
+@derive(Copy, Eq, Show)
+pub enum Wrong {
+    /// Class names are one to a process.
+    NameTaken,
+    /// The parent or an adopted protocol has the method with other types.
+    OtherTypes,
+    AnsweredTwice,
+}
+
+@derive(Eq, Show)
+pub struct SubclassError { pub class: str, pub why: Wrong, pub selector: str }
+
+/// A finished class. Classes last as long as the process, so this may be kept anywhere.
+@derive(Copy)
+pub struct Made { priv class: u64 }
+
+pub shareable extern service Subclasses {
+    priv fn new_raw(name: std.ffi.CStr, parent: ObjcClass) -> Option<ObjcClass> = "blood_objc_subclass_new"
+    priv fn on_raw(class: Option<ObjcClass>, selector: std.ffi.CStr, block: u64) -> i32 = "blood_objc_subclass_on"
+    priv fn on_dealloc_raw(class: Option<ObjcClass>, block: u64) = "blood_objc_subclass_on_dealloc"
+    priv fn adopt_raw(class: Option<ObjcClass>, protocol: std.ffi.CStr) -> bool = "blood_objc_subclass_adopt"
+    priv fn finish_raw(class: ObjcClass) = "blood_objc_subclass_finish"
+    priv fn dispose_raw(class: ObjcClass) = "blood_objc_subclass_dispose"
+    priv fn tag_raw(o: Ref) -> u64 = "blood_objc_tag"
+    priv fn set_tag_raw(o: Ref, value: u64) -> bool = "blood_objc_set_tag"
+    priv fn set_kept_raw(o: Ref, other: Option<Ref>) = "blood_objc_set_kept"
+    priv fn kept_raw(o: Ref) -> Option<Ref> = "blood_objc_kept"
+    @objc("init")
+    priv fn init(o: Ref) -> Ref
+}
+
+pub fn Subclass.new(name: str, parent: ObjcClass) -> Subclass needs { Subclasses } {
+    let class = provide { std.mem.Arena } {
+        try { Subclasses.new_raw(std.ffi.CStr.from_str(name)?, parent) } catch { std.Malformed { .. } => .None }
+    }
+    let wrong: Option<(Wrong, str)> = if class is .None { .Some((.NameTaken, "")) } else { .None }
+    Subclass { class, name: name.clone(), wrong }
+}
+
+/// Answers `selector` with `body`, which gets the receiver before the arguments. Its types are held against
+/// the parent's when the program runs. Prefer the generated `NsView.on_draw_rect`, where the compiler does that.
+pub fn Subclass.on<Sig>(mut c: Subclass, selector: std.ffi.CStr, move body: ObjcBlock<Sig>) needs { Subclasses } {
+    let ObjcBlock { raw } = body
+    let why: Wrong = match Subclasses.on_raw(c.class, selector, raw) {
+        0 => return
+        1 => .OtherTypes
+        _ => .AnsweredTwice
+    }
+    if c.wrong is .None { c.wrong = .Some((why, selector.to_str() ?? "")) }
+}
+
+/// Runs `body` when an object goes away, to let go of what its `tag` stands for: `Bodies.plain(|this| …)`.
+/// The object must not be kept or handed on any more. May be on any thread. Once for each class.
+pub fn Subclass.on_dealloc(mut c: Subclass, move body: ObjcBlock<fn(Ref) -> ()>) needs { Subclasses } {
+    let ObjcBlock { raw } = body
+    Subclasses.on_dealloc_raw(c.class, raw)
+}
+
+/// Says that the class has the methods of a protocol. Do this before `on`, which then checks them.
+/// False if nothing in the process has mentioned the protocol; most callers only ask for the methods anyway.
+pub fn Subclass.adopt(mut c: Subclass, protocol: std.ffi.CStr) -> bool needs { Subclasses } { Subclasses.adopt_raw(c.class, protocol) }
+
+pub fn Subclass.finish(move c: Subclass) -> Made needs { Subclasses } fails { SubclassError } {
+    let Subclass { class, name, wrong } = c
+    let .Some(it) = class else { fail SubclassError { class: name, why: .NameTaken, selector: "" } }
+    if wrong is .Some(w) {
+        Subclasses.dispose_raw(it)
+        fail SubclassError { class: name, why: w.0, selector: w.1.clone() }
+    }
+    Subclasses.finish_raw(it)
+    Made { class: it.raw }
+}
+
+pub fn Made.class(m: Made) -> ObjcClass { ObjcClass { raw: m.class } }
+
+/// A new object, by `init`, as the class it was made from. The caller answers for `T` being that class.
+pub fn Made.make<T: Object>(m: Made) -> Owned<T> needs { Objects, Subclasses } {
+    adopted<T>(Subclasses.init(Objects.alloc(m.class())))
+}
+
+/// The number kept in an object of a `Subclass`, 0 at first: which of your own things it stands for.
+pub fn Ref.tag(o: Ref) -> u64 needs { Subclasses } { Subclasses.tag_raw(o) }
+
+/// Only objects of a `Subclass` have room for one.
+pub fn Ref.set_tag(o: Ref, value: u64) needs { Subclasses } {
+    let kept = Subclasses.set_tag_raw(o, value)
+    assert kept
+}
+
+/// Keeps another object with this one, any object, until this one goes away or gets another to keep.
+/// Two that keep each other never go away.
+pub fn Ref.set_kept(o: Ref, other: Option<Ref>) needs { Subclasses } { Subclasses.set_kept_raw(o, other) }
+
+/// The object from `set_kept`, alive until the autorelease pool ends at least.
+pub fn Ref.kept(o: Ref) -> Option<Ref> needs { Subclasses } { Subclasses.kept_raw(o) }
+
+/// Whom to call the parent's method on: `this`, as the class the `Subclass` was made from.
+pub fn Ref.as_parent(o: Ref, parent: ObjcClass) -> [u64; 2] { [o.raw, parent.raw] }

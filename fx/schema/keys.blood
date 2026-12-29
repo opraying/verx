@@ -1,0 +1,110 @@
+/// The keys of an object as values of a schema: a key is text in JSON, but may stand for a number, one of a few names, or
+/// what is made of the text. Effect's `Record` with a schema for the keys.
+namespace fx.schema
+
+/// What the text `key` stands for where the node `at` says what the keys are: the text itself, or the number it spells.
+/// `.None` if it is not one of these keys, which is no fault: it is a key like any other that nobody asked for. `written`:
+/// as it stands in the data, before any conversion.
+pub fn Doc.key_in(d: Doc, at: u64, key: str, written: bool) -> Option<std.json.Value> {
+    let s = string(key)
+    if d.key_fits(at, s, written, 0) { return .Some(s) }
+    if !is_number_part(key) { return .None }
+    let .Some(n) = read_number(key) else { return .None }
+    if d.key_fits(at, n, written, 0) { .Some(n) } else { .None }
+}
+priv fn Doc.key_fits(d: Doc, at: u64, v: std.json.Value, written: bool, depth: u64) -> bool {
+    // keys that are described by themselves
+    if depth > d.nodes.len() { return false }
+    if written { if d.nodes[at].link is .Some(l) { return d.key_fits(l.from, v, written, depth + 1) } }
+    let fits = match d.nodes[at].kind {
+        .Text => v.is_str()
+        .Number => v.is_number()
+        .Literal { value } => same_json(v, value)
+        .Ref { to } => d.key_fits(to, v, written, depth + 1)
+        .Union { members, one } => {
+            let n: u64 = 0
+            for m in members { if d.key_fits(m, v, written, depth + 1) { n += 1; if !one { break } } }
+            n == 1
+        }
+        _ => false
+    }
+    // rules are about the value, so they say nothing about a text that is still to be converted
+    fits && (written && key_converted(d, at, 0) || d.nodes[at].checks.all({ c => passes(c, v) }))
+}
+priv fn key_converted(d: Doc, at: u64, depth: u64) -> bool {
+    if depth > d.nodes.len() { return false }
+    if d.nodes[at].link is .Some(_) { return true }
+    match d.nodes[at].kind {
+        .Ref { to } => key_converted(d, to, depth + 1)
+        .Union { members, .. } => members.any({ m => key_converted(d, m, depth + 1) })
+        _ => false
+    }
+}
+/// A key as text again.
+priv fn key_text(v: std.json.Value, mut cx: Cx) -> str fails { Stop } {
+    match v {
+        .Str { value } => value.clone()
+        .Number { .. } => number_text(v)
+        _ => fail cx.wrong_type("string", v)
+    }
+}
+
+/// Text or a number, or a choice of these.
+priv fn cannot_be_key(d: Doc, at: u64, written: bool, depth: u64) -> Option<str> {
+    if depth > d.nodes.len() { return .Some("Reference") }
+    if written { if d.nodes[at].link is .Some(l) { return cannot_be_key(d, l.from, written, depth + 1) } }
+    match d.nodes[at].kind {
+        .Text => .None
+        .Number => .None
+        .Never => .None
+        .Literal { value } => if value.is_str() || value.is_number() { .None } else { .Some("the literal ${value.encode()}") }
+        .Ref { to } => cannot_be_key(d, to, written, depth + 1)
+        .Union { members, .. } => { for m in members { if cannot_be_key(d, m, written, depth + 1) is .Some(why) { return .Some(why) } }; .None }
+        k => .Some(kind_name(k))
+    }
+}
+/// Any text: nothing has to be asked about a key.
+priv fn any_text(d: Doc, at: u64) -> bool { d.nodes[at].kind is .Text && d.nodes[at].checks.len() == 0 && d.nodes[at].link is .None }
+
+/// What an object with such keys has: a field for every key that is known by name, and the others by their schema.
+priv fn spread_keys(d: Doc, at: u64, value: u64, optional: bool, mut fields: Vec<Field>, mut keyed: Vec<Keyed>, mut names: Vec<std.json.Value>) {
+    let plain = d.nodes[at].link is .None && d.nodes[at].checks.len() == 0
+    match d.nodes[at].kind {
+        .Never => return
+        .Literal { value: v } if plain => {
+            // the same name twice is one key, but 1 and "1" are two names for it
+            if !names.contains(v) { names.push(v.clone()); fields.push(Field { name: v.as_str() ?? number_text(v), node: value, optional }) }
+            return
+        }
+        .Union { members, one: false } if plain => { for m in members { spread_keys(d, m, value, optional, mut fields, mut keyed, mut names) }; return }
+        .Ref { to } => if plain && only_names(d, to, 0) { spread_keys(d, to, value, optional, mut fields, mut keyed, mut names); return }
+        _ => ()
+    }
+    keyed.push(Keyed { key: at, value })
+}
+/// Whether nothing but literals can be found here.
+priv fn only_names(d: Doc, at: u64, depth: u64) -> bool {
+    if depth > d.nodes.len() || d.nodes[at].link is .Some(_) || d.nodes[at].checks.len() > 0 { return false }
+    match d.nodes[at].kind {
+        .Literal { .. } => true
+        .Never => true
+        .Ref { to } => only_names(d, to, depth + 1)
+        .Union { members, one } => !one && members.all({ m => only_names(d, m, depth + 1) })
+        _ => false
+    }
+}
+
+/// The same keys on one side alone. What a converted key is read as has lost its rules here, like all of `Doc.side`.
+priv fn key_side(mut d: Doc, at: u64, encoded: bool) -> u64 {
+    if !key_converted(d, at, 0) { return at }
+    if d.nodes[at].link is .Some(l) { let from = l.from; if encoded { return key_side(mut d, from, true) } }
+    match d.nodes[at].kind.clone() {
+        .Ref { to } => key_side(mut d, to, encoded)
+        .Union { members, one } => {
+            let all: Vec<u64> = []
+            for m in members { all.push(key_side(mut d, m, encoded)) }
+            d.add(.Union { members: all, one })
+        }
+        same => d.add(same)
+    }
+}

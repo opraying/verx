@@ -1,0 +1,399 @@
+#!/usr/bin/env python3
+"""Apps in a browser.
+
+    scripts/web.py build APP            the guest in cmd/web, or else in cmd/guest, of an app in apps/ or e2e/, what the page needs of ours, and index.html: .scratch/web/APP
+    scripts/web.py serve APP [--port N] the same, and shows it on this machine only; by its own server if cmd/server writes pages
+    scripts/web.py pages APP            all its pages as html beside that, written by cmd/pages: a browser shows them before the app is there
+    scripts/web.py types PACKAGE        writes kinds.gen.ts of a package that makes a control for the browser, by its main: docs/WEB_CONTROLS.md
+    scripts/web.py test [--half with]   uses the gallery, stories, e2e/web and e2e/own_controls in a Chrome without a window; the other half,
+                                        --half without, does so where it lacks what not every browser has
+    scripts/web.py check                that gen/web writes what is there, the TypeScript, and our packages for the web
+
+Needs what scripts/pack.py needs for guests, and bun; check needs tsc 7.
+"""
+import argparse
+import functools
+import glob
+import gzip
+import hashlib
+import http.server
+import json
+import os
+import shutil
+import subprocess
+import sys
+import threading
+import time
+
+import pack
+import places
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOST = ROOT + '/hosts/web/ui'
+PAGE = """<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>%s</title>
+<link rel="icon" href="data:,">
+<link rel="preload" as="fetch" crossorigin href="/app.wasm%s">
+<link rel="preload" as="fetch" crossorigin href="/web_kit.wasm%s">
+<div id="app"></div>
+<script type="module" src="/ui_web.js%s" data-app="app.wasm" data-marks='%s'></script>
+</html>
+"""
+
+
+def part(app, what):
+    """The folder cmd/WHAT of an app from the root, or none if it has no such."""
+    at = f'{places.app(ROOT, app)}/cmd/{what}'
+    return at if os.path.exists(f'{ROOT}/{at}/package.blood') else None
+
+
+def package_of(app, what):
+    at = part(app, what)
+    if not at:
+        raise pack.Wrong(f'{app} has no cmd/{what}')
+    return places.name_of(f'{ROOT}/{at}')
+
+
+def writes_pages(app):
+    """Whether its server writes its pages, with ui_server. Another, as that of errands, only answers what an app asks."""
+    at = part(app, 'server')
+    if not at:
+        return False
+    with open(f'{ROOT}/{at}/package.blood', encoding='utf-8') as f:
+        return 'name: "ui_server"' in f.read()
+
+
+def run(*words):
+    if subprocess.run(words, cwd=ROOT).returncode:
+        raise pack.Wrong('failed: ' + ' '.join(words))
+
+
+def summed(packages, package):
+    """All that goes into a package, as one number."""
+    sum_ = hashlib.sha256()
+    for path in [ROOT + '/workspace.blood', ROOT + '/package.lock', __file__, pack.__file__, pack.guest_pack.__file__]:
+        with open(path, 'rb') as f:
+            sum_.update(f.read())
+    for name in sorted(packages.ways(package)):
+        for path, text in sorted(packages.sources(name)):
+            if not path.endswith('_tests.blood'):
+                sum_.update(f'{name}\0{os.path.basename(path)}\0{text}\0'.encode())
+    return sum_.hexdigest()
+
+
+def made(packages, package):
+    """The Wasm of a guest, and whether it had to be compiled: only if something that goes into it is not as it was."""
+    work = f'{ROOT}/.scratch/web/work'
+    sum_ = summed(packages, package)
+    kept, said = f'{work}/{package}.made.wasm', f'{work}/{package}.sum'
+    if os.path.exists(kept) and os.path.exists(said) and open(said).read() == sum_:
+        with open(kept, 'rb') as f:
+            return f.read(), False
+    data = pack.make_guest(packages, package, work, small=True)[0]
+    with open(kept, 'wb') as f:
+        f.write(data)
+    with open(said, 'w') as f:
+        f.write(sum_)
+    return data, True
+
+
+def build(app, first=(), release=False):
+    """`first`: addresses of the app. What runs until one of these pages stands is loaded before the rest of the Wasm: see scripts/web/split.mjs."""
+    out = f'{ROOT}/.scratch/web/{app}'
+    os.makedirs(out, exist_ok=True)
+    # First: it also writes the package with their names.
+    pictures(app, out + '/assets')
+    packages = pack.Packages(ROOT)
+    for package, name in ((package_of(app, 'web' if part(app, 'web') else 'guest'), 'app.wasm'), ('web_kit', 'web_kit.wasm')):
+        data, fresh = made(packages, package)
+        with open(f'{out}/{name}', 'wb') as f:
+            f.write(data)
+        print(f'{name}: {len(data) / 1024:.0f} KB, {len(gzip.compress(data)) / 1024:.0f} KB on the way{"" if fresh else ", as it was"}', flush=True)
+    bundle(out, app)
+    front(out, app, {})
+    for old in glob.glob(out + '/app.*.wasm*') + glob.glob(out + '/web_kit.*.wasm*'):
+        os.remove(old)
+    if first:
+        run('node', 'scripts/web/split.mjs', out, f'{ROOT}/.scratch/web/test', server_of(app) if writes_pages(app) else '-', *first)
+    else:
+        run('node', 'scripts/web/split.mjs', out, '-', '-')
+    # Only now they are as they stay. The page says of each file what is in it, and the script for the pages of others has nobody else to say it.
+    marks = {name: mark(f'{out}/{name}') for name in ('app.wasm', 'web_kit.wasm', 'work.js')}
+    bundle(out, app, marks, ('embed',))
+    front(out, app, marks)
+    packed(out, 11 if release else 9)
+    return out
+
+
+def verx_made():
+    """verx, compiled only if it is not as it was: the code may name a picture that verx has yet to give a name, and then nothing here compiles."""
+    verx, said, sum_ = f'{ROOT}/.scratch/web/verx', f'{ROOT}/.scratch/web/verx.sum', summed(pack.Packages(ROOT), 'verx')
+    if not os.path.exists(verx) or not os.path.exists(said) or open(said).read() != sum_:
+        run('blood', 'build', 'toolchain/verx/', '-o', verx)
+        with open(said, 'w') as f:
+            f.write(sum_)
+    return verx
+
+
+def pictures(app, out):
+    """The pictures of the app and the list of them, as verx puts them into other apps. One without any has an empty list, so that no page asks for what is not there."""
+    config = f'{ROOT}/{places.app(ROOT, app)}/verx.jsonc'
+    if os.path.exists(config):
+        with open(config, encoding='utf-8') as f:
+            if '"resources"' in f.read():
+                run(verx_made(), 'assets', '-C', os.path.dirname(config), '-o', out)
+                return
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    with open(out + '/assets.json', 'w') as f:
+        f.write('{"format":1,"files":[]}\n')
+
+
+def packed(out, quality=9):
+    """Beside each file what goes over the line in its place: ui_server sends that. No library of Python packs as brotli does, and the tests need node anyway."""
+    run('node', '-e', """
+        const { brotliCompressSync, gzipSync, constants: c } = require('node:zlib'), fs = require('node:fs')
+        const [quality, ...paths] = process.argv.slice(1)
+        for (const path of paths) {
+          const all = fs.readFileSync(path)
+          // 11 is the best: a ninth less than 9, and thirty times as slow. So it is for a release.
+          fs.writeFileSync(path + '.br', brotliCompressSync(all, { params: { [c.BROTLI_PARAM_QUALITY]: Number(quality), [c.BROTLI_PARAM_LGWIN]: 22, [c.BROTLI_PARAM_SIZE_HINT]: all.length } }))
+          fs.writeFileSync(path + '.gz', gzipSync(all, { level: 9 }))
+        }""", str(quality), *glob.glob(out + '/*.wasm'), *(p for p in glob.glob(glob.escape(out) + '/assets/**/*', recursive=True) if p.endswith(('.ttf', '.otf'))), *(f'{out}/{name}' for name in ('ui_web.js', 'blood_app.js', 'work.js')))
+
+
+def weighed(out):
+    """KB over the line, packed as brotli does: what each page needs before it goes, and all that an app may load."""
+    def of(*names):
+        return sum(os.path.getsize(f'{out}/{name}.br') for name in names) / 1024
+    parts = [os.path.basename(p) for p in glob.glob(glob.escape(out) + '/*.wasm')]
+    return of('app.wasm', 'web_kit.wasm', 'ui_web.js'), of('ui_web.js', 'work.js', *parts)
+
+
+def too_heavy(app, out):
+    """What is larger than scripts/web/sizes.tsv allows. Whoever makes something larger on purpose writes the new number there."""
+    with open(ROOT + '/scripts/web/sizes.tsv', encoding='utf-8') as f:
+        rows = [line.rstrip('\n').split('\t') for line in f if line.strip() and not line.startswith('#')]
+    most = next(([int(n) for n in row[1:]] for row in rows if row[0] == app), None)
+    if most is None:
+        return [f'{app}: scripts/web/sizes.tsv does not say how large it may be']
+    now = weighed(out)
+    print(f'{app}: {now[0]:.0f} KB before a page goes (at most {most[0]}), {now[1]:.0f} KB in all (at most {most[1]})', flush=True)
+    return [f'{app}: {what}: {n:.0f} KB, and scripts/web/sizes.tsv allows {m}' for what, n, m in zip(('before a page goes', 'in all'), now, most) if n > m]
+
+
+def pages(app, out):
+    """Its pages as html beside it, and their names."""
+    for old in glob.glob(out + '/*.html'):
+        if os.path.basename(old) != 'index.html':
+            os.remove(old)
+    run('blood', 'run', part(app, 'pages') or f'{app}/cmd/pages', '--', out)
+    return sorted(os.path.basename(p)[:-5] for p in glob.glob(out + '/*.html') if os.path.basename(p) != 'index.html')
+
+
+def types(package):
+    """The types of a control in TypeScript, from those of Blood, and whether they are another than before."""
+    folder = f'{pack.Packages(ROOT).folder(package)}'
+    program = f'{ROOT}/.scratch/web/{package}'
+    os.makedirs(os.path.dirname(program), exist_ok=True)
+    run('blood', 'build', f'{package}.main', '-o', program)
+    told = subprocess.run([program], capture_output=True, text=True)
+    if told.returncode:
+        raise pack.Wrong(f'{package}: {told.stderr.strip()}')
+    path = folder + '/kinds.gen.ts'
+    was = open(path).read() if os.path.exists(path) else None
+    if was != told.stdout:
+        with open(path, 'w') as f:
+            f.write(told.stdout)
+    return was != told.stdout
+
+
+def mark(path):
+    """What is in a file, as it stands in its address: hosts/web/ui/src/marks.ts, and `serving.Pages` on a server."""
+    with open(path, 'rb') as f:
+        return hashlib.sha256(f.read()).hexdigest()[:16]
+
+
+def front(out, app, marks):
+    """The page that the browser fills. It is asked for each time, so what it names is always what is there now."""
+    all_ = {**marks, 'ui_web.js': mark(out + '/ui_web.js')} if marks else {}
+    v = [f'?v={all_[name]}' if all_ else '' for name in ('app.wasm', 'web_kit.wasm', 'ui_web.js')]
+    with open(out + '/index.html', 'w') as f:
+        f.write(PAGE % (app, *v, json.dumps(marks)))
+
+
+def bundle(out, app, marks={}, only=('main', 'embed', 'work')):
+    if not shutil.which('bun'):
+        raise pack.Wrong('needs bun to make one file of the TypeScript')
+    # What makes the controls that the app brings itself is there before the app begins.
+    own = f'{ROOT}/{part(app, "guest")}/own.ts'
+    for entry, name in (('main', 'ui_web.js'), ('embed', 'blood_app.js'), ('work', 'work.js')):
+        if entry not in only:
+            continue
+        path = f'{HOST}/src/{entry}.ts'
+        if entry != 'work' and os.path.exists(own):
+            path = f'{out}/{entry}.own.ts'
+            with open(path, 'w') as f:
+                f.write(f"import '{own}'\nimport '{HOST}/src/{entry}.ts'\n")
+        served = 'true' if writes_pages(app) else 'false'
+        run('bun', 'build', path, '--minify', '--target=browser', '--define', f'SERVED={served}', '--define', f'MARKS={json.dumps(marks)}', f'--outfile={out}/{name}')
+
+
+class Files(http.server.SimpleHTTPRequestHandler):
+    extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, '.wasm': 'application/wasm', '.js': 'text/javascript'}
+
+    def send_head(self):
+        # An address in the app: the page is the same for all of them.
+        path = self.path.split('?')[0]
+        if '.' not in path.split('/')[-1] and not os.path.exists(self.translate_path(path)):
+            self.path = path + '.html' if os.path.exists(self.translate_path(path) + '.html') else '/'
+        return super().send_head()
+
+    def end_headers(self):
+        self.send_header('Cache-Control', 'no-cache')
+        super().end_headers()
+
+    def log_message(self, *_):
+        pass
+
+
+class Server(http.server.ThreadingHTTPServer):
+    # Five connections may wait otherwise, and a browser that leaves one page for the next has more: it is refused then.
+    request_queue_size = 128
+
+
+def serve(folder, port):
+    print(f'http://localhost:{port}/')
+    Server(('127.0.0.1', port), functools.partial(Files, directory=folder)).serve_forever()
+
+
+def server_of(app):
+    program = f'{ROOT}/.scratch/web/{app}_server'
+    run('blood', 'build', package_of(app, 'server') + '.main', '-o', program)
+    return program
+
+
+def test(half=None):
+    # One that fails says nothing of the others, and they are run all the same.
+    failed, took = [], []
+
+    def tried(*words):
+        lacks = words[1] == 'WITHOUT=new'
+        if half and lacks != (half == 'without'):
+            return
+        began = time.monotonic()
+        try:
+            run(*words)
+        except pack.Wrong as e:
+            failed.append(str(e))
+        took.append((time.monotonic() - began, ('WITHOUT=new ' if lacks else '') + next(w for w in words if w.endswith('.mjs')).split('/')[-1]))
+
+    program, out = server_of('stories'), build('stories', ['/', '/story/3'])
+    failed += too_heavy('stories', out)
+    for script in ('server', 'embed'):
+        tried('node', f'scripts/web/{script}.mjs', program, out, f'{ROOT}/.scratch/web/test')
+    out = build('reader')
+    failed += too_heavy('reader', out)
+    tried('node', 'scripts/web/reader.mjs', out, f'{ROOT}/.scratch/web/test')
+    tried('env', 'WITHOUT=new', 'node', 'scripts/web/reader.mjs', out, f'{ROOT}/.scratch/web/test')
+    fills = f'{ROOT}/.scratch/web/reader_fills'
+    run('blood', 'build', 'reader_hosts_trial.main', '-o', fills)
+    tried('node', 'scripts/web/reader_served.mjs', fills, server_of('reader'), out, f'{ROOT}/.scratch/web/test')
+    for app, script in (('gallery', 'gallery'), ('web', 'trial'), ('own_controls', 'own')):
+        # The one that is large is divided, and every one of its pages has to go all the same.
+        out = build(app, ['/', '/charts', '/motion', '/agent-fleet', '/data-table', '/list', '/image'] if app == 'gallery' else ())
+        failed += too_heavy(app, out)
+        # Before anything is opened: those of the last time are of another app by now.
+        written = pages(app, out) if app == 'gallery' else []
+        server = Server(('127.0.0.1', 0), functools.partial(Files, directory=out))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        url = f'http://localhost:{server.server_port}/'
+        tried('node', f'scripts/web/{script}.mjs', url, f'{ROOT}/.scratch/web/test')
+        if app == 'web':
+            tried('node', 'scripts/web/below.mjs', out, f'{ROOT}/.scratch/web/test')
+            for more in ('kept', 'requests'):
+                tried('node', f'scripts/web/{more}.mjs', url, f'{ROOT}/.scratch/web/test')
+            # The same in a browser that lacks what not every one has.
+            for more in ('trial', 'kept', 'requests'):
+                tried('env', 'WITHOUT=new', 'node', f'scripts/web/{more}.mjs', url, f'{ROOT}/.scratch/web/test')
+        if app == 'gallery':
+            tried('node', 'scripts/web/drags.mjs', url, f'{ROOT}/.scratch/web/test')
+            tried('node', 'scripts/web/moors.mjs', url, f'{ROOT}/.scratch/web/test')
+            tried('env', 'WITHOUT=new', 'node', 'scripts/web/gallery.mjs', url, f'{ROOT}/.scratch/web/test')
+            tried('node', 'scripts/web/rest.mjs', out, f'{ROOT}/.scratch/web/test')
+            tried('node', 'scripts/web/pages.mjs', url, f'{ROOT}/.scratch/web/test', *written)
+    print('How long each took: ' + ', '.join(f'{name} {seconds:.0f} s' for seconds, name in sorted(took, reverse=True)))
+    if failed:
+        raise pack.Wrong('\n'.join(failed))
+
+
+def check():
+    was = open(HOST + '/src/wire.gen.ts').read()
+    run('gen/web/generate.sh')
+    if open(HOST + '/src/wire.gen.ts').read() != was:
+        raise pack.Wrong('wire.gen.ts was not as gen/web writes it; now it is')
+    run('tsc', '-p', HOST)
+    run('node', 'scripts/web/torn.mjs')
+    run('node', 'scripts/web/languages.mjs')
+    run('node', 'scripts/web/toil.mjs')
+    run('node', 'scripts/web/pads.mjs')
+    # What runs a server that is Wasm, and the entries of one, for Node, Bun and Cloudflare.
+    run('tsc', '-p', ROOT + '/e2e/hosts/hosts')
+    for package in ('gen/web', 'ui/html'):
+        run('blood', 'test', package)
+    run('blood', 'check', 'hosts/web/kit')
+    run('blood', 'check', 'apps/gallery/cmd/guest')
+    run('blood', 'check', 'e2e/web/cmd/guest')
+    run('blood', 'check', 'apps/gallery/cmd/pages')
+    run('blood', 'check', 'apps/reader/cmd/web')
+    run('blood', 'check', 'apps/stories/cmd/guest')
+    run('blood', 'check', 'apps/stories/cmd/server')
+    run('blood', 'check', 'e2e/own_controls/cmd/guest')
+    for package in ('own_trial_web', 'talk_trial'):
+        if types(package):
+            raise pack.Wrong(f'kinds.gen.ts of {package} was not as its types are; now it is')
+    run('tsc', '-p', HOST + '/../page')
+    run('tsc', '-p', ROOT + '/e2e/talk')
+    run('node', 'scripts/web/talk.mjs')
+    run('tsc', '-p', ROOT + '/e2e/own_controls/cmd/guest')
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = p.add_subparsers(dest='command', required=True)
+    for name in ('build', 'serve'):
+        c = commands.add_parser(name)
+        c.add_argument('app')
+        c.add_argument('--release', action='store_true', help='pack it as small as can be, which takes longer')
+        c.add_argument('--first', nargs='+', default=[], metavar='/ADDRESS', help='divide the Wasm: what these pages need is loaded first, the rest after it (needs Chrome)')
+        if name == 'serve':
+            c.add_argument('--port', type=int, default=4180)
+    commands.add_parser('pages').add_argument('app')
+    commands.add_parser('types').add_argument('package')
+    commands.add_parser('test').add_argument('--half', choices=('with', 'without'), help='only in a browser that has all it needs, or only in one that lacks what is new')
+    commands.add_parser('check')
+    a = p.parse_args()
+    try:
+        if a.command == 'check':
+            check()
+        elif a.command == 'test':
+            test(a.half)
+        elif a.command == 'types':
+            print('written' if types(a.package) else 'as it was')
+        elif a.command == 'pages':
+            print(f"{len(pages(a.app, build(a.app)))} pages")
+        else:
+            out = build(a.app, a.first, a.release)
+            if a.command == 'serve' and writes_pages(a.app):
+                run(server_of(a.app), out, str(a.port), '200', '1500')
+            elif a.command == 'serve':
+                serve(out, a.port)
+    except pack.Wrong as e:
+        sys.exit(f'web: {e}')
+
+
+if __name__ == '__main__':
+    main()

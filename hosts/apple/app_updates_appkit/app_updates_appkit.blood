@@ -1,0 +1,141 @@
+/// An app that takes newer versions of itself, on a Mac: what the bundle says, whether its signature holds, and how it is opened.
+///
+/// `verx` writes `BloodUpdatesKey` and `BloodUpdatesUrl` into the Info.plist, from `app.updates` in verx.jsonc: the app itself has to know neither.
+///
+/// ```blood
+/// provide { std.sys.Host, objc.Runtime, objc.DarwinAutoreleasePool, security.Security } { provide { app_updates_appkit.System } { app() } }
+/// ```
+namespace app_updates_appkit
+
+pub layer System: app_updates.System needs { security.Security, foundation.Foundation, objc.MacOs, objc.AutoreleasePool, std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    fn home() -> app_updates.Home fails { updates.Refused } {
+        let program = std.sys.Fs.resolve(std.sys.Process.self_path() catch { _ => fail no_app() }) catch { _ => fail no_app() }
+        home_of(program)?
+    }
+    fn stuck(path: str) -> Option<updates.Stuck> { objc.with_autorelease_pool() { => stuck_at(path) } }
+    fn about(path: str) -> app_updates.About fails { updates.Refused } { about_at(path)? }
+    fn trusted(new: str, old: str) fails { updates.Refused } {
+        let wrong = objc.with_autorelease_pool() { => wrong_with(new, old) }
+        if wrong is .Some(e) { fail strange("its signature: ${e.message} (${e.code})") }
+    }
+    fn open(path: str) { let c = std.sys.command(OPEN); c.args = ["-n", path.clone()]; let _ = try std.sys.Process.run_status(c) }
+    fn open_and_wait(path: str, folder: str) { app_updates.wait_for(OPEN, ["-n", "-W", path.clone()], folder) }
+    fn start(program: str, words: Vec<str>) -> bool { app_updates.leave_behind(program, words) }
+    fn pid() -> u32 { std.sys.Process.pid() }
+    fn lives(pid: u32) -> bool { app_updates.is_alive(pid) }
+}
+
+/// Always with -n: right after an app has ended the system may still take it for running, and then opens nothing.
+const OPEN: str = "/usr/bin/open"
+/// Where the program of an app is.
+const PROGRAMS: str = "Contents/MacOS"
+
+fn no_app() -> updates.Refused { updates.Refused.Stuck(.NoApp) }
+fn strange(what: str) -> updates.Refused { updates.Refused.NotForUs(what.clone()) }
+
+struct Info { id: str, version: str, number: u64, oldest: str, program: str, key: str, url: str }
+
+/// What the Info.plist of an app says. None: there is none, or it is none of an app.
+fn info_at(path: str) -> Option<Info> needs { foundation.Foundation, objc.AutoreleasePool } {
+    objc.with_autorelease_pool() { =>
+        let file = foundation.NsString.from_str("$path/Contents/Info.plist")
+        let all = foundation.NsDictionary.dictionary_with_contents_of_file(file.get())
+        file.release()
+        match move all {
+            .Some(d) => { let i = info_in(d.get()); d.release(); i }
+            .None => .None
+        }
+    }
+}
+fn info_in(d: foundation.NsDictionary) -> Option<Info> needs { foundation.Foundation } {
+    .Some(Info {
+        id: d.str_at("CFBundleIdentifier")?, version: d.str_at("CFBundleShortVersionString")?, number: (try std.num.parse_u64(d.str_at("CFBundleVersion")?)).ok()?
+        oldest: d.str_at("LSMinimumSystemVersion") ?? "0", program: d.str_at("CFBundleExecutable")?, key: d.str_at("BloodUpdatesKey") ?? "", url: d.str_at("BloodUpdatesUrl") ?? ""
+    })
+}
+
+/// The app that this program is in.
+fn home_of(program: str) -> app_updates.Home needs { foundation.Foundation, objc.AutoreleasePool } fails { updates.Refused } {
+    let parts = program.split("/$PROGRAMS/")
+    if parts.len() != 2 || !parts[0].ends_with(".app") || parts[1].contains("/") { fail no_app() }
+    let i = info_at(parts[0]) ?? fail no_app()
+    if i.key.is_empty() || i.url.is_empty() { fail no_app() }
+    app_updates.Home { path: parts[0].clone(), program: "$PROGRAMS/${parts[1]}", url: i.url.clone(), app: updates.App { id: i.id.clone(), version: i.version.clone(), number: i.number, key: i.key.clone(), platform: here(), system: system() } }
+}
+
+/// The processor that this program was made for: one for Intel stays one, also where it is translated.
+fn here() -> str { match std.os.host_cpu() { .Aarch64 => "macos-arm64", _ => "macos-x64" } }
+fn system() -> str needs { foundation.Foundation } {
+    let p = foundation.NsProcessInfo.process_info()
+    let v = p.get().operating_system_version()
+    p.release()
+    "${v.major}.${v.minor}.${v.patch}"
+}
+
+fn ns(s: str) -> foundation.NsString needs { foundation.Foundation } { foundation.NsString.from_str(s).autorelease().to<foundation.NsString>() }
+
+/// What the volume says of itself.
+fn is_yes(url: foundation.NsUrl, key: str) -> bool needs { foundation.Foundation } {
+    let found = url.get_resource_value(ns(key)) catch { _ => return false }
+    let .Some(it) = move found else { return false }
+    let n = foundation.NsNumber.downcast(it.autorelease().to<foundation.NsObject>())
+    let .Some(yes) = move n else { return false }
+    yes.autorelease().to<foundation.NsNumber>().bool_value()
+}
+
+fn stuck_at(path: str) -> Option<updates.Stuck> needs { foundation.Foundation } {
+    if path.contains("/AppTranslocation/") { return .Some(.Moved) }
+    let url = foundation.NsUrl.file_url_with_path(ns(path)).autorelease().to<foundation.NsUrl>()
+    if is_yes(url, "NSURLVolumeIsReadOnlyKey") { return .Some(.ReadOnly) }
+    let files = foundation.NsFileManager.default_manager().autorelease().to<foundation.NsFileManager>()
+    if !files.is_writable_file_at_path(ns(path)) || !files.is_writable_file_at_path(ns(std.path.parent(path) ?? "/")) { return .Some(.NotYours) }
+    .None
+}
+
+fn about_at(path: str) -> app_updates.About needs { foundation.Foundation, objc.AutoreleasePool, std.sys.Fs } fails { updates.Refused } {
+    let i = info_at(path) ?? fail strange("it has no Info.plist of an app")
+    if i.program.contains("/") { fail strange("its program is ${i.program}") }
+    let fd = std.sys.Fs.open("$path/$PROGRAMS/${i.program}", std.sys.OpenHow.Read) catch { _ => fail strange("it has no program") }
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = std.bytes.Bytes.new()
+    let size = std.sys.Fs.size(fd) catch { e => fail updates.Refused.Disk("$e") }
+    let _ = std.sys.Fs.read_at(fd, 0, std.num.min(size, 4096), mut head) catch { e => fail updates.Refused.Disk("$e") }
+    app_updates.About { id: i.id.clone(), version: i.version.clone(), number: i.number, oldest: i.oldest.clone(), platforms: platforms_in(head.view_of()) }
+}
+
+fn big(b: [u8], at: u64) -> u32 { (b[at].to_u32() << 24) | (b[at + 1].to_u32() << 16) | (b[at + 2].to_u32() << 8) | b[at + 3].to_u32() }
+/// Its number is written the one way in a program for one processor, and the other way in a list.
+fn add(mut to: Vec<str>, kind: u32) {
+    let name = match kind { 0x0100_000C | 0x0C00_0001 => "macos-arm64", 0x0100_0007 | 0x0700_0001 => "macos-x64", _ => return }
+    // Apple's own have two for ARM.
+    if !to.contains(name) { to.push(name.clone()) }
+}
+
+/// The processors that a program is for, by how it begins.
+fn platforms_in(b: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if b.len < 8 { return out }
+    if big(b, 0) == 0xCFFA_EDFE { add(mut out, big(b, 4)) }
+    // One for several processors: a list, with the numbers the other way round.
+    let row: u64 = if big(b, 0) == 0xCAFE_BABE { 20 } else if big(b, 0) == 0xCAFE_BABF { 32 } else { 0 }
+    if row > 0 { for i in 0..std.num.min(big(b, 4), 16).to_u64() { if 8 + (i + 1) * row <= b.len { add(mut out, big(b, 8 + i * row)) } } }
+    out
+}
+
+fn code_at(path: str) -> security.SecStaticCode needs { security.Security, foundation.Foundation, objc.MacOs } fails { objc.CocoaError } {
+    let url = foundation.NsUrl.file_url_with_path(ns(path)).autorelease().to<foundation.NsUrl>()
+    security.SecStaticCode.create_with_path(url, std.Flags.empty())?.autorelease().to<security.SecStaticCode>()
+}
+
+fn wrong_with(new: str, old: str) -> Option<objc.CocoaError> needs { security.Security, foundation.Foundation, objc.MacOs } { (try trusts(new, old)).err() }
+
+/// Every file of the new one is what was signed, and the team that signed the old one signed it too. Where the old one has no team, only the key of the updates stands for the new one.
+fn trusts(new: str, old: str) needs { security.Security, foundation.Foundation, objc.MacOs } fails { objc.CocoaError } {
+    let code = code_at(new)?
+    code.check_all(.None)?
+    let team = code_at(old)?.team()? ?? return
+    // As the certificate says it, and not only the signature about itself.
+    let words = ns("anchor apple generic and certificate leaf[subject.OU] = \"${team.replace("\"", "")}\"")
+    let rule = security.SecRequirement.create_with_string(words, std.Flags.empty())?.autorelease().to<security.SecRequirement>()
+    code.check_all(.Some(rule))?
+}

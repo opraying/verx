@@ -1,0 +1,155 @@
+/// A database that every thread of a program may use.
+///
+/// Blood's `sql` has the queries, the rows, the transactions and the migrations, all on its service `sql.Db`. That one may not
+/// be used by work in the background, as it is not `shareable`. So the platform gives a `Database`, and whoever has queries
+/// puts `Sql` around them:
+///
+/// ```blood
+/// fn perform(w: Work) -> Option<Msg> needs { database.Database } {
+///     provide { database.Sql } { .Some(.Notes(notes() catch { why => return .Some(.Failed(why)) })) }
+/// }
+/// fn notes() -> Vec<Note> needs { sql.Db } fails { sql.Error } { sql"select id, text from notes order by id".query_as<Note>()? }
+/// ```
+///
+/// `database_sqlite` is one that is the same on every platform.
+namespace database
+
+/// The operations are those of `sql.Db`, which says what they mean.
+@derive(crossing.Crosses)
+pub shareable service Database {
+    fn dialect() -> sql.Dialect
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error }
+    fn exec_script(s: str) fails { sql.Error }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error }
+    fn commit(tx_id: u64) fails { sql.Error }
+    fn rollback(tx_id: u64) fails { sql.Error }
+    /// All of them in order, or nothing of any. Nobody else gets between them, and nothing can be decided between them either. It is what `sql.batch()` ends in, and the only
+    /// way to change several things as one where a database has no `begin`, such as D1.
+    fn together(ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if ops.is_empty() { return [] }
+        let tx = Database.begin(if ops.any({ o => !(o.kind is .Query) }) { .Immediate } else { .Deferred })?
+        let done = try one_by_one(tx, ops)
+        if done is .Err(_) { let _ = try Database.rollback(tx) }
+        done?
+    }
+    /// What this one is and can do. It is known from the start and costs nothing.
+    fn about() -> About
+    /// What went wrong last, in the words of the database: `sql.Error` says only which kind it was. For a log. Another
+    /// thread may have failed since.
+    fn why() -> str
+}
+
+@derive(Eq, Show)
+pub struct About {
+    /// Such as `SQLite`.
+    pub engine: str
+    /// Such as `3.55.0`.
+    pub version: str
+    pub can: Vec<Feature>
+    /// What was added to it, by the names of the tables it makes possible.
+    pub added: Vec<str>
+}
+/// What not every database has.
+@derive(Copy, Eq, Show)
+pub enum Feature {
+    /// Tables that find words in text.
+    FullText
+    /// Tables that find what overlaps a range or a rectangle.
+    Ranges
+    /// Functions that read and change JSON.
+    Json
+    /// `sin`, `sqrt`, `ln` and the like.
+    Maths
+}
+priv fn one_by_one(tx: u64, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> needs { Database } fails { sql.Error } {
+    let out: Vec<sql.BatchOut> = Vec.with_capacity(ops.len())
+    for o in ops { out.push(Database.run(.In(tx), o.kind, o.sql, o.params.view_of(), o.stmt_id)?) }
+    Database.commit(tx)?
+    out
+}
+pub fn About.has(a: About, f: Feature) -> bool { a.can.contains(f) }
+
+/// `sql.Db` for what is inside, on the `Database` there is. It holds nothing, so it may be put around a single query.
+pub layer Sql: sql.Db needs { Database } {
+    fn dialect() -> sql.Dialect { Database.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { Database.run(tx, kind, s, params, stmt_id)? }
+    /// Inside a transaction they are part of it. Else they are one by themselves, which `sql.Db` does not promise and every `Database` does.
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        if tx is .Auto { return Database.together(ops)? }
+        let out: Vec<sql.BatchOut> = []
+        for o in ops { out.push(Database.run(tx, o.kind, o.sql, o.params.view_of(), o.stmt_id)?) }
+        out
+    }
+    fn exec_script(s: str) fails { sql.Error } { Database.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { Database.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { Database.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { Database.rollback(tx_id)? }
+}
+
+/// What is inside is part of the transaction `tx_id`: all of it happens with the rest, or nothing. For code that knows only a
+/// `Database`, such as a store in a table; `sql.InTx` is the same for a `sql.Db`.
+///
+/// ```blood
+/// sql.tx_write { mut t =>
+///     let _ = t.exec(sql"insert into notes …")?
+///     provide { database.Within(t.id()), fx.store.Store.Table("app") } { … }
+/// }?
+/// ```
+///
+/// A transaction that is begun inside can be taken back by itself. Outside of it, on the same thread, the database is busy.
+pub layer Within(tx_id: u64): Database needs { Database } {
+    let begun: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn dialect() -> sql.Dialect { Database.dialect() }
+    fn run(_tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { Database.run(.In(tx_id), kind, s, params, stmt_id)? }
+    /// A script may hold a `commit`, so it can't be part of one.
+    fn exec_script(_s: str) fails { sql.Error } { fail .Usage }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let id = std.sync.Atomic.fetch_add(begun, 1, std.sync.Ordering.Relaxed) + 1
+        said(tx_id, "savepoint within_${id}")?
+        id
+    }
+    fn commit(id: u64) fails { sql.Error } { said(tx_id, "release savepoint within_${id}")? }
+    fn rollback(id: u64) fails { sql.Error } { said(tx_id, "rollback to savepoint within_${id}")?; said(tx_id, "release savepoint within_${id}")? }
+    fn about() -> About { Database.about() }
+    fn why() -> str { Database.why() }
+}
+priv fn said(tx_id: u64, s: str) needs { Database } fails { sql.Error } { let _ = Database.run(.In(tx_id), .Exec, s, [], 0)? }
+
+/// Takes back at the end what was begun inside and neither committed nor taken back. For whoever may end in the middle, such as a guest: a transaction that stays open keeps
+/// everybody else from writing.
+pub layer Tidy: Database needs { Database } {
+    let open: std.sync.Shared<std.sync.Mutex<Vec<u64>>> = std.sync.Shared.new_mutex<Vec<u64>>([])
+    defer take_back(move open)
+    fn dialect() -> sql.Dialect { Database.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { Database.run(tx, kind, s, params, stmt_id)? }
+    fn exec_script(s: str) fails { sql.Error } { Database.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let id = Database.begin(mode)?
+        std.sync.Shared.with_mutex<Vec<u64>, ()>(open, |mut v: Vec<u64>| { v.push(id) })
+        id
+    }
+    fn commit(tx_id: u64) fails { sql.Error } { Database.commit(tx_id)?; forget(open, tx_id) }
+    fn rollback(tx_id: u64) fails { sql.Error } { Database.rollback(tx_id)?; forget(open, tx_id) }
+    fn about() -> About { Database.about() }
+    fn why() -> str { Database.why() }
+}
+/// The last one first.
+priv fn take_back(move open: std.sync.Shared<std.sync.Mutex<Vec<u64>>>) needs { Database } {
+    let left = std.sync.Shared.with_mutex<Vec<u64>, Vec<u64>>(open, |mut v: Vec<u64>| { v.clone() })
+    std.sync.Shared.release_mutex(move open)
+    left.reverse()
+    for id in left { let _ = try Database.rollback(id) }
+}
+priv fn forget(open: std.sync.Shared<std.sync.Mutex<Vec<u64>>>, id: u64) { std.sync.Shared.with_mutex<Vec<u64>, ()>(open, |mut v: Vec<u64>| { v.retain({ x => x != id }) }) }
+
+/// For a platform without a database: everything fails with `sql.Error.Connection`, and it can do nothing.
+pub layer Absent: Database {
+    fn dialect() -> sql.Dialect { .Sqlite }
+    fn run(_tx: sql.TxScope, _kind: sql.BatchKind, _s: str, _params: [sql.Val], _stmt_id: u64) -> sql.BatchOut fails { sql.Error } { fail .Connection }
+    fn exec_script(_s: str) fails { sql.Error } { fail .Connection }
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail .Connection }
+    fn commit(_tx_id: u64) fails { sql.Error } { fail .Connection }
+    fn rollback(_tx_id: u64) fails { sql.Error } { fail .Connection }
+    fn about() -> About { About { engine: "none", version: "", can: [], added: [] } }
+    fn why() -> str { "There is no database here" }
+}

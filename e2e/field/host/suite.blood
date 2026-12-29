@@ -1,0 +1,479 @@
+namespace field_host
+
+@derive(Eq, Show)
+pub struct Line { pub name: str, pub well: bool, pub ms: u64, pub why: str }
+pub fn Line.text(l: Line) -> str { "field ${if l.well { "ok   " } else { "WRONG" }} ${l.name}: ${l.ms} ms ${l.why}" }
+
+pub fn has() -> Vec<crossing.Op> { let all = database.Database.ops(); for o in field_common.Depot.ops() { all.push(o.clone()) }; for o in events.Events.ops() { all.push(o.clone()) }; for o in guest_http.Requests.ops() { all.push(o.clone()) }; for o in field_common.Screen.ops() { all.push(o.clone()) }; for part in [clipboard.Clipboard.ops(), file_panel.FilePanels.ops(), file_panel.Files.ops(), notices.Notices.ops(), fx.store.Store.ops()] { for o in part { all.push(o.clone()) } }; all }
+
+/// The services for guests; those for the thread of the windows only where a `Front` leads there, see `front.blood`.
+fn answer(id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8> needs { database.Database, field_common.Depot, events.Events, guest_http.Requests, fx.store.Store } {
+    try {
+        if database.Database.answers(id) { database.Database.reply(id, mut ask, beside)? }
+        else if field_common.Depot.answers(id) { field_common.Depot.reply(id, mut ask, beside)? }
+        else if events.Events.answers(id) { events.Events.reply(id, mut ask, beside)? }
+        else if fx.store.Store.answers(id) { fx.store.Store.reply(id, mut ask, beside)? }
+        else if guest_http.Requests.answers(id) { guest_http.Requests.reply(id, mut ask, beside)? }
+        else { [] }
+    } catch { _ => [] }
+}
+
+/// The job around it is over: what `ui_work` does when nobody wants the work any more.
+fn is_told_to_stop() -> bool needs { std.tasks.Tasks } { scope { std.tasks.scope_token().is_cancelled() } }
+
+/// One job in a guest of its own. Whatever it leaves behind goes at the end.
+fn as_guest(first: guest_host.Runner, job: field_common.Job, open: std.sync.Atomic<i64>, board: events.Board, stop: std.sync.Atomic<bool>) -> Result<field_common.Report, guest_host.End>
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let r = first.again_for_work() catch { _ => return .Err(.Damaged) }
+    provide { std.sys.MemFs } { provide { guest_store.ForGuest("/app", "field"), database.Tidy, Here(open), events.Events.Of(board), guest_http.ForGuest } {
+        try r.tell(job, { => !stop.load(.Acquire) && !is_told_to_stop() }) { id, mut ask, beside => answer(id, mut ask, beside) }
+    } }
+}
+fn natively(job: field_common.Job, open: std.sync.Atomic<i64>, board: events.Board) -> field_common.Report needs { database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    provide { std.sys.MemFs } {
+        seeded()
+        provide { clipboard.Clipboard.Memory, file_panel.FilePanels.Scripted(script()), file_panel.Files.ByPath, notices.Notices.Memory, guest_store.ForGuest("/app", "field") } {
+            provide { database.Tidy, Here(open), events.Events.Of(board), Sheet(std.perf.thread_id()) } { provide { crossing.Offers.All } { field_common.perform(job) } }
+        }
+    }
+}
+
+/// Eight threads, each with guests of its own, all in one database. How many jobs went wrong.
+fn crowd(first: guest_host.Runner, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>) -> u64 needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let crew: Vec<std.tasks.Task<u64, std.tasks.NoError>> = []
+        for k in 0u64..8 { crew.push(fork { member(first, k, open, board, never) }) }
+        let all = 0u64
+        for c in move crew { all += c.join_ok() }
+        all
+    }
+}
+fn member(first: guest_host.Runner, k: u64, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>) -> u64 needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let bad = 0u64
+    for job in jobs(10 + k) { if as_guest(first, job, open, board, never) != .Ok(natively(job, open, board)) { bad += 1 } }
+    bad
+}
+
+/// What came of a job that is told to stop after 100 ms, and how many milliseconds later it was over.
+fn stopped(first: guest_host.Runner, job: field_common.Job, open: std.sync.Atomic<i64>, board: events.Board, stop: std.sync.Atomic<bool>) -> (Result<field_common.Report, guest_host.End>, u64)
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let one = fork { as_guest(first, job, open, board, stop) }
+        let _ = try std.tasks.sleep(std.time.millis(100))
+        stop.store(true, .Release)
+        let from = std.perf.now_ns()
+        let got = one.join_ok()
+        (got, (std.perf.now_ns() - from) / 1_000_000)
+    }
+}
+
+const WIFI: device.Network = device.Network { way: .Wifi, metered: false, works: true }
+
+/// The host tells, while the same job listens natively and in both loops.
+fn heard(first: guest_host.Runner, plain: guest_host.Runner, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>) -> str
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let job = field_common.Job.Listen { pushes: 60 }
+    scope {
+        let near = fork { natively(job, open, board) }
+        let far = fork { as_guest(first, job, open, board, never) }
+        let slow = fork { as_guest(plain, job, open, board, never) }
+        all_there(board, 3)
+        for i in 0u64..60 {
+            // The network comes and goes, the bell rings all the time.
+            for k in 0u64..20 { board.tell(.Rang("mail")); board.tell(.Network(if k == 19 { .Some(WIFI) } else { .None })) }
+            board.tell(.Push(events.Push { id: "$i", title: "你好", data: "{\"n\":$i}" }))
+        }
+        let wanted = near.join_ok()
+        let (a, b) = (far.join_ok(), slow.join_ok())
+        if wanted.count == 60 && a == .Ok(wanted.clone()) && b == .Ok(wanted.clone()) { "" } else { "$wanted, $a, $b" }
+    }
+}
+fn all_there(board: events.Board, n: u64) needs { std.tasks.Tasks } { while board.listeners() < n { let _ = try std.tasks.sleep(std.time.millis(1)) } }
+
+/// Far more than anybody takes.
+fn flooded(first: guest_host.Runner, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>, many: u64) -> str
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let one = fork { as_guest(first, .Late { ms: 1500 }, open, board, never) }
+        all_there(board, 1)
+        for i in 0..many { board.tell(.Push(events.Push { id: "$i" })) }
+        let got = one.join_ok()
+        // The network that is known is one more that waits.
+        if got == .Ok(field_common.Report { count: events.MOST, sum: many + 1 - events.MOST, why: "" }) { "" } else { "$got" }
+    }
+}
+
+/// A job that nobody wants any more, while its guest waits for the host. How long until it was gone, in milliseconds.
+fn left(first: guest_host.Runner, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>) -> u64
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let from = 0u64
+    scope {
+        let one = fork { let _ = as_guest(first, .Listen { pushes: 1 }, open, board, never) }
+        all_there(board, 1)
+        let _ = try std.tasks.sleep(std.time.millis(50))
+        from = std.perf.now_ns()
+        std.tasks.Task.cancel(move one)
+    }
+    (std.perf.now_ns() - from) / 1_000_000
+}
+
+fn no_server(move r: Result<str, std.sys.IoError>) -> str { match move r { .Ok(why) => why, .Err(e) => "no server: $e" } }
+
+fn asked_all(first: guest_host.Runner, plain: guest_host.Runner, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>, s: Service) -> str
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    no_server(try with_server(s, { at =>
+        let job = field_common.Job.Web { at: at.clone() }
+        let wanted = natively(job, open, board)
+        let (a, b) = (as_guest(first, job, open, board, never), as_guest(plain, job, open, board, never))
+        if wanted.count == 11 && a == .Ok(wanted.clone()) && b == .Ok(wanted.clone()) { "" } else { "$wanted, $a, $b" }
+    }))
+}
+
+fn crowded(first: guest_host.Runner, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>, s: Service) -> str
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    no_server(try with_server(s, { at => eight(first, at, open, board, never) }))
+}
+fn eight(first: guest_host.Runner, at: str, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>) -> str needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    scope {
+        let crew: Vec<std.tasks.Task<Result<field_common.Report, guest_host.End>, std.tasks.NoError>> = []
+        for _ in 0..8 { crew.push(fork { as_guest(first, .Web { at: at.clone() }, open, board, never) }) }
+        let why = ""
+        for c in move crew { let got = c.join_ok(); if !(got is .Ok(r) && r.count == 11) { why = "$got" } }
+        why
+    }
+}
+
+fn hung(first: guest_host.Runner, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>, s: Service) -> (str, u64)
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    match try with_server(s, { at => hang(first, at, open, board, never) }) { .Ok(ms) => (if ms < 1000 { "" } else { "too late" }, ms), .Err(e) => ("no server: $e", 0) }
+}
+fn hang(first: guest_host.Runner, at: str, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>) -> u64 needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let from = 0u64
+    scope {
+        let one = fork { let _ = as_guest(first, .Hang { at: at.clone() }, open, board, never) }
+        nap(200)
+        from = std.perf.now_ns()
+        std.tasks.Task.cancel(move one)
+    }
+    (std.perf.now_ns() - from) / 1_000_000
+}
+
+fn halves(first: guest_host.Runner, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>, s: Service) -> str
+    needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    no_server(try with_server(s, { at =>
+        let why = ""
+        for _ in 0..20 { let got = as_guest(first, .HalfRead { at: at.clone() }, open, board, never); if !(got is .Err(.Crashed { .. })) { why = "$got" } }
+        // The connections are closed though nobody in the guest did that: the server notices when it writes.
+        for _ in 0..200 { if s.endless.load(.Acquire) > 0 { nap(10) } }
+        let left = s.endless.load(.Acquire)
+        if left > 0 { "$left connections are still open" } else { why }
+    }))
+}
+
+/// A guest with other limits for one answer.
+fn strict(file: Vec<u8>, ms: u64, bytes: u64) -> guest_host.Runner needs { guest_vm.Kernel } fails { guest_host.Refused } {
+    guest_host.Runner.open(file.clone(), has().view_of(), guest_host.Limits { pages: 1024, answer_ms: ms, answer_bytes: bytes })?
+}
+fn is_late(got: Result<field_common.Report, guest_host.End>, op: str) -> bool { if got is .Err(.TooLong { op: which, ms }) { which == op && ms >= 100 } else { false } }
+
+/// Answers of so many bytes, and one more than is allowed. `read` has a byte for how it went, four for the length and then the bytes.
+fn large(file: Vec<u8>, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>) -> str needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let job = field_common.Job.Bytes { len: 200_000, piece: 50_000 }
+    let wanted = natively(job, open, board)
+    try {
+        let enough = as_guest(strict(file, 0, 50_005)?, job, open, board, never)
+        if enough != .Ok(wanted.clone()) { return "at the limit: $enough" }
+        let more = as_guest(strict(file, 0, 50_004)?, job, open, board, never)
+        if more != .Err(.TooLarge { op: "field_common.Depot.read", bytes: 50_005 }) { return "one byte more: $more" }
+        let any = as_guest(strict(file, 0, 0)?, .Bytes { len: 3_000_000, piece: 3_000_000 }, open, board, never)
+        if !(any is .Ok(_)) { return "without a limit: $any" }
+        // The other way: what it hands over, to the byte.
+        let gives = field_common.Job.Sums { len: 200_000 }
+        let limits = guest_host.Limits { ask_bytes: 100_000 }
+        let too_much = as_guest(guest_host.Runner.open(file.clone(), has().view_of(), limits)?, gives, open, board, never)
+        let .Err(.TooMuch { bytes }) = too_much else { return "a large question: $too_much" }
+        limits.ask_bytes = bytes
+        let fits = as_guest(guest_host.Runner.open(file.clone(), has().view_of(), limits)?, gives, open, board, never)
+        if fits != .Ok(natively(gives, open, board)) { return "a question at the limit: $fits" }
+        limits.ask_bytes = bytes - 1
+        let over = as_guest(guest_host.Runner.open(file.clone(), has().view_of(), limits)?, gives, open, board, never)
+        if over != .Err(.TooMuch { bytes }) { return "a question of one byte more: $over" }
+        ""
+    } catch { e => "$e" }
+}
+
+/// An answer that hears that it is to stop, and how long after its 100 ms it was over.
+fn long(file: Vec<u8>, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>) -> (str, u64) needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let r = strict(file, 100, 0) catch { e => return ("$e", 0) }
+    let t = std.perf.now_ns()
+    let got = as_guest(r, .Slow { ms: 60_000, times: 1 }, open, board, never)
+    let took = (std.perf.now_ns() - t) / 1_000_000
+    if !is_late(got, "field_common.Depot.slow") { return ("$got", took) }
+    // Only that guest was told to stop, not the job around it.
+    if is_told_to_stop() { return ("the host was stopped too", took) }
+    (if took < 1000 { "" } else { "too late" }, std.num.max(took, 100) - 100)
+}
+
+/// The limit is for one answer: many short ones may take longer, slow or quick.
+fn patient(file: Vec<u8>, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>) -> str needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let r = strict(file, 200, 0) catch { e => return "$e" }
+    for job in [field_common.Job.Slow { ms: 20, times: 25 }, .Small { times: 500_000 }] {
+        let got = as_guest(r, job, open, board, never)
+        if got != .Ok(natively(job, open, board)) { return "$got" }
+    }
+    // Half a second of answers, for a guest that may work for less itself.
+    let idle = guest_host.Runner.open(file.clone(), has().view_of(), guest_host.Limits { work_pages: 1024, work_ms: 250 }) catch { e => return "$e" }
+    let waits = field_common.Job.Slow { ms: 20, times: 25 }
+    let got = as_guest(idle, waits, open, board, never)
+    if got != .Ok(natively(waits, open, board)) { return "waiting counted as work: $got" }
+    let busy = as_guest(idle, .Endless, open, board, never)
+    if !(busy is .Err(.TooBusy { .. })) { return "an endless job: $busy" }
+    ""
+}
+
+/// SQLite looks now and then whether it is to stop: the guest ends soon, and its transaction is taken back.
+fn deaf(file: Vec<u8>, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>) -> str needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let r = strict(file, 100, 0) catch { e => return "$e" }
+    let got = as_guest(r, .Busy { rows: 5_000_000 }, open, board, never)
+    if !is_late(got, "database.Database.run") { return "$got" }
+    provide { database.Sql } { if (try sql.scalar<i64>("select count(*) from field", [])) != .Ok(0) { return "something was left in the database" } }
+    let next = as_guest(r, .Rows { from: 0, count: 200 }, open, board, never)
+    if next == .Ok(natively(.Rows { from: 0, count: 200 }, open, board)) { "" } else { "the next one: $next" }
+}
+
+/// Without a second thread nobody can break an answer off. It must not hold up the guest either, and what was too long is still noticed.
+fn alone(file: Vec<u8>, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>) -> str needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs } {
+    provide { std.tasks.Tasks.Deterministic } {
+        let r = strict(file, 100, 0) catch { e => return "$e" }
+        let t = std.perf.now_ns()
+        let got = as_guest(r, .Small { times: 100 }, open, board, never)
+        if !(got is .Ok(_)) { return "$got" }
+        if (std.perf.now_ns() - t) / 1_000_000 >= 100 { return "it was held up" }
+        let late = as_guest(r, .Busy { rows: 5_000_000 }, open, board, never)
+        if is_late(late, "database.Database.run") { "" } else { "$late" }
+    }
+}
+
+/// A server that says nothing for 1500 ms, and a guest that asks once more after its end.
+fn silent(file: Vec<u8>, open: std.sync.Atomic<i64>, board: events.Board, s: Service) -> str needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    no_server(try with_server(s, { at => unheard(file, at, open, board) }))
+}
+fn unheard(file: Vec<u8>, at: str, open: std.sync.Atomic<i64>, board: events.Board) -> str needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let r = strict(file, 100, 0) catch { e => return "$e" }
+    let t = std.perf.now_ns()
+    provide { database.Tidy, Here(open), events.Events.Of(board), guest_http.ForGuest, fx.store.Store.Memory } {
+        for i in 0..2 {
+            let got: Result<field_common.Report, guest_host.End> = try r.tell(field_common.Job.Hang { at: at.clone() }, { => true }) { id, mut ask, beside => answer(id, mut ask, beside) }
+            if i == 0 && !is_late(got, "guest_http.Requests.open") || i == 1 && got != .Err(.Over) { return "$i: $got" }
+        }
+    }
+    if (std.perf.now_ns() - t) / 1_000_000 < 1000 { "" } else { "too late" }
+}
+
+/// One guest that lives on and is called again whenever something happened.
+fn turns(first: guest_host.Runner, open: std.sync.Atomic<i64>, board: events.Board) -> str needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let r = first.again() catch { e => return "$e" }
+    provide { database.Tidy, Here(open), events.Events.Of(board), guest_http.ForGuest, fx.store.Store.Memory } {
+        for i in 0u64..200 {
+            for k in 0..i % 4 { board.tell(.Push(events.Push { id: "$k" })) }
+            let got: Result<field_common.Report, guest_host.End> = try r.tell(field_common.Job.Look, { => true }) { id, mut ask, beside => answer(id, mut ask, beside) }
+            // The first time also the network that was known.
+            let wanted = i % 4 + if i == 0 { 1 } else { 0 }
+            if !(got is .Ok(x) && x.count == wanted) { return "turn $i: $got" }
+        }
+    }
+    ""
+}
+
+/// For a guest that may do anything.
+fn briefly(move r: guest_host.Runner, open: std.sync.Atomic<i64>, board: events.Board, until: u64) needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    provide { database.Tidy, Here(open), events.Events.Of(board), guest_http.ForGuest, fx.store.Store.Memory } {
+        let _ = try r.tell<field_common.Job, field_common.Report>(.Lists { count: 5, times: 1 }, { => std.perf.now_ns() < until }) { id, mut ask, beside => answer(id, mut ask, beside) }
+    }
+}
+
+/// The jobs that end well.
+fn jobs(k: u64) -> Vec<field_common.Job> {
+    [
+        .Rows { from: k * 100_000, count: 950 }, .Lists { count: 300, times: 5 }, .Bytes { len: 3_000_001, piece: 65_536 }, .Bytes { len: 5000, piece: 7 },
+        .Stale, .Leaves, .Small { times: 5000 }, .Slow { ms: 5, times: 4 }, .Think { count: 20_000 }, .Reads { times: 3000 }, .Sums { len: 5000 }, .Keeps { len: 300_000 },
+    ]
+}
+
+fn line(name: str, from: u64, why: str) -> Line { Line { name: "$name", well: why.is_empty(), ms: (std.perf.now_ns() - from) / 1_000_000, why: "$why" } }
+
+/// An app from before `Depot.sum`, in both loops: whoever asks does it another way, and says the same.
+fn without_sum(file: Vec<u8>, open: std.sync.Atomic<i64>, board: events.Board, never: std.sync.Atomic<bool>) -> str needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let fewer = [o.clone() for o in has() if o.name != "field_common.Depot.sum"]
+    if fewer.len() + 1 != has().len() { return "there is no such operation" }
+    let wanted = natively(.Sums { len: 5000 }, open, board)
+    if wanted.count != 1 { return "natively it is not there" }
+    for fast in [true, false] {
+        let r = guest_host.Runner.open_with(file.clone(), fewer.view_of(), guest_host.Limits { pages: 1024 }, fast) catch { e => return "$e" }
+        let got = as_guest(r, .Sums { len: 5000 }, open, board, never)
+        if got != .Ok(field_common.Report { count: 0, sum: wanted.sum, why: "" }) { return "$got, not $wanted" }
+    }
+    ""
+}
+
+/// `file`: `field_guest`. Each line is one case; `tell` gets it as soon as it is there.
+pub fn suite(file: Vec<u8>, tell: |Line| -> ()) needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.sys.Net, std.tasks.Tasks } {
+    let open: std.sync.Atomic<i64> = std.sync.Atomic.new(0i64)
+    let never: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let board = events.Board.new()
+    defer board.release()
+    let t = std.perf.now_ns()
+    let limits = guest_host.Limits { pages: 1024 }
+    let first = guest_host.Runner.open(file.clone(), has().view_of(), limits) catch { e => { tell(line("opens", t, "$e")); return } }
+    let plain = guest_host.Runner.open_with(file.clone(), has().view_of(), limits, false) catch { e => { tell(line("opens", t, "$e")); return } }
+    if (try field_common.prepare()) is .Err(_) { tell(line("opens", t, "no table")); return }
+    tell(line("opens", t, ""))
+
+    for job in jobs(1) {
+        let t = std.perf.now_ns()
+        let wanted = natively(job, open, board)
+        let took = (std.perf.now_ns() - t) / 1000
+        let why = if wanted.why.is_empty() { "" } else { "natively: ${wanted.why}" }
+        t = std.perf.now_ns()
+        for fast in [true, false] {
+            let got = if fast { as_guest(first, job, open, board, never) } else { as_guest(plain, job, open, board, never) }
+            if got != .Ok(wanted.clone()) { why = "$got, not $wanted" }
+        }
+        tell(line("the same as natively ($took us), in both loops: $job", t, why))
+    }
+
+    for job in [field_common.Job.Crash, .Deep, .Hungry, .Halfway { crash: true }, .Halfway { crash: false }] {
+        let t = std.perf.now_ns()
+        let got = as_guest(first, job, open, board, never)
+        let why = if got.is_err() == (job != .Halfway { crash: false }) { "" } else { "$got" }
+        // The next one works, and may write.
+        if as_guest(first, .Rows { from: 0, count: 200 }, open, board, never) != .Ok(natively(.Rows { from: 0, count: 200 }, open, board)) { why = "the next one is not well" }
+        provide { database.Sql } { if (try sql.scalar<i64>("select count(*) from field", [])) != .Ok(0) { why = "something was left in the database" } }
+        tell(line("ends alone: $job", t, why))
+    }
+
+    {
+        let t = std.perf.now_ns()
+        let bad = crowd(first, open, board, never)
+        tell(line("eight at once", t, if bad == 0 { "" } else { "$bad jobs went wrong" }))
+    }
+
+    for job in [field_common.Job.Endless, .Slow { ms: 20, times: 1_000_000 }, .Small { times: 1_000_000_000 }] {
+        let t = std.perf.now_ns()
+        let stop: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+        let (got, late) = stopped(first, job, open, board, stop)
+        tell(line("stopped after $late ms: $job", t, if got == .Err(.Stopped) { "" } else { "$got" }))
+    }
+
+    let t = std.perf.now_ns()
+    tell(line("hears what the host tells: 60 pushes, the network, a bell", t, heard(first, plain, open, board, never)))
+    t = std.perf.now_ns()
+    tell(line("100000 pushes that nobody takes", t, flooded(first, open, board, never, 100_000)))
+    t = std.perf.now_ns()
+    let gone = left(first, open, board, never)
+    tell(line("not wanted any more while it waits, gone after $gone ms", t, if gone < 1000 { "" } else { "too late" }))
+    t = std.perf.now_ns()
+    tell(line("one guest called 200 times", t, turns(first, open, board)))
+
+    let s = Service { endless: std.sync.Atomic.new(0i64) }
+    t = std.perf.now_ns()
+    tell(line("a server: the same as natively, in both loops", t, asked_all(first, plain, open, board, never, s)))
+    t = std.perf.now_ns()
+    tell(line("eight guests with a server at once", t, crowded(first, open, board, never, s)))
+    t = std.perf.now_ns()
+    let (why, after) = hung(first, open, board, never, s)
+    tell(line("not wanted any more while a server is silent, gone after $after ms", t, why))
+    t = std.perf.now_ns()
+    tell(line("twenty crash in the middle of an answer", t, halves(first, open, board, never, s)))
+
+    t = std.perf.now_ns()
+    tell(line("an answer of as many bytes as allowed, and of one more", t, large(file, open, board, never)))
+    t = std.perf.now_ns()
+    let (whose, over) = long(file, open, board, never)
+    tell(line("an answer that takes too long, gone after $over ms", t, whose))
+    t = std.perf.now_ns()
+    tell(line("many answers that take longer only together", t, patient(file, open, board, never)))
+    t = std.perf.now_ns()
+    tell(line("a query that takes too long", t, deaf(file, open, board, never)))
+    t = std.perf.now_ns()
+    tell(line("the same with one thread for everything", t, alone(file, open, board, never)))
+    t = std.perf.now_ns()
+    tell(line("a server that says nothing for too long", t, silent(file, open, board, s)))
+
+    fronts(file, first, plain, open, board, tell)
+    systems(file, first, plain, open, board, tell)
+
+    {
+        let t = std.perf.now_ns()
+        let bad = 0u64
+        for i in 0u64..1000 { if as_guest(first, if i % 2 == 0 { .Leaves } else { .Crash }, open, board, never).is_err() != (i % 2 == 1) { bad += 1 } }
+        tell(line("a thousand restarts with things left open", t, if bad == 0 { "" } else { "$bad went wrong" }))
+    }
+
+    {
+        let t = std.perf.now_ns()
+        let fewer = has()
+        fewer.truncate(fewer.len() - 1)
+        let got = try guest_host.Runner.open(file.clone(), fewer.view_of(), limits)
+        let why = match got { .Err(.Needs(what)) => if what.len() == 1 { "" } else { "$what" }, .Err(e) => "$e", .Ok(_) => "it was opened" }
+        tell(line("refused by an app that lacks an operation", t, why))
+    }
+
+    {
+        let t = std.perf.now_ns()
+        // The guest has `Database` and never asks for this one of it.
+        let fewer = [o.clone() for o in has() if o.name != "database.Database.about"]
+        let why = if fewer.len() + 1 != has().len() { "there is no such operation" } else { match try guest_host.Runner.open(file.clone(), fewer.view_of(), limits) { .Err(e) => "$e", .Ok(_) => "" } }
+        tell(line("opened by an app that lacks what it never asks for", t, why))
+    }
+
+    {
+        let t = std.perf.now_ns()
+        tell(line("does something else in an app that lacks an operation", t, without_sum(file, open, board, never)))
+    }
+
+    {
+        let t = std.perf.now_ns()
+        let (h, opened) = (99u64, 0u64)
+        for _ in 0..200 {
+            let bad = file.clone()
+            for _ in 0..3 { h = h.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); bad[(h >> 20) % bad.len()] = (h >> 50 & 255).to_u8() }
+            let until = std.perf.now_ns() + 50_000_000
+            let got = try guest_host.Runner.open(move bad, has().view_of(), limits)
+            if move got is .Ok(r) {
+                opened += 1
+                briefly(move r, open, board, until)
+            }
+        }
+        tell(line("200 damaged files, $opened of them opened", t, ""))
+    }
+
+    {
+        let t = std.perf.now_ns()
+        let n = shake(open, board)
+        tell(line("$n damaged questions to the services", t, if n > 1000 { "" } else { "too few" }))
+    }
+
+    let left = open.load(.Acquire)
+    let ears = board.listeners()
+    tell(line("nothing is left open", std.perf.now_ns(), if left == 0 && ears == 0 { "" } else { "$left things, $ears listeners" }))
+}
+
+/// One guest that lives in the background and says what it hears, until nobody wants it any more.
+pub fn listen(move file: Vec<u8>, board: events.Board, tell: |str| -> ()) needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    let open: std.sync.Atomic<i64> = std.sync.Atomic.new(0i64)
+    let r = guest_host.Runner.open(move file, has().view_of(), guest_host.Limits { pages: 1024 }) catch { e => { tell("$e"); return } }
+    listen_with(move r, open, board, tell)
+}
+fn listen_with(move r: guest_host.Runner, open: std.sync.Atomic<i64>, board: events.Board, tell: |str| -> ()) needs { guest_vm.Kernel, database.Database, http.Client, std.sys.Fs, std.tasks.Tasks } {
+    provide { database.Tidy, Here(open), events.Events.Of(board), guest_http.ForGuest, fx.store.Store.Memory } {
+        while !is_told_to_stop() {
+            let got: Result<field_common.Report, guest_host.End> = try r.tell(field_common.Job.Next { ms: 60_000 }, { => !is_told_to_stop() }) { id, mut ask, beside => answer(id, mut ask, beside) }
+            match got {
+                .Ok(x) => { if !x.why.is_empty() { tell(x.why) }; if x.why.contains("over") { return } }
+                .Err(.Stopped) => return
+                .Err(e) => { tell("it ended: $e"); return }
+            }
+        }
+    }
+}

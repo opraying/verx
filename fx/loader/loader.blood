@@ -1,0 +1,333 @@
+/// A cache that loads what it hasn't got, for several threads: those who ask for the same key at the same
+/// time share one load.
+///
+/// It keeps its values in pkg `cache`. Within one thread take that directly: `Cache.get_or_insert_at`
+/// loads and keeps too, and has no locks.
+namespace fx.loader
+
+/// Each thread has its own handle, from `share`, and gives it back with `release`. A `fork` can also borrow one.
+/// `X` is how a load can fail; for one that can't, it is `std.tasks.NoError`.
+pub struct Loader<K, V, X> { priv inside: fx.lock.Lock<Inside<K, V, X>> }
+/// `fresh`: how long a value is as good as new, in ns; 0 for as long as it is kept. `turn` goes up when all of them are out of date.
+priv struct Inside<K, V, X> { kept: cache.Cache<K, Dated<V>>, fresh: u64, turn: u64, loading: Vec<Loading<K, V, X>>, gathering: Vec<Gathering<K, V, X>>, count: u64 }
+/// A value, when it came, and at which `turn`. `old`: somebody said so.
+priv struct Dated<V> { value: V, at: u64, turn: u64, old: bool }
+/// A load that is under way.
+priv struct Loading<K, V, X> { id: u64, key: K, result: fx.deferred.Deferred<Loaded<V, X>> }
+
+/// Keys that will be loaded together. The one who came first waits until `full` is told or the time is over, and loads.
+priv struct Gathering<K, V, X> { id: u64, items: Vec<Loading<K, V, X>>, full: fx.deferred.Deferred<bool> }
+
+/// `Nothing`: it had no value for this key. `Lost`: whoever loaded was cancelled, which says nothing about the key.
+priv enum Loaded<V, X> { Got { result: Result<V, X> }, Nothing, Lost }
+
+/// How much it holds, and how long, is pkg `cache`'s `Config`: `cache.Config { max_entries: 500, ttl_ns: 60000000000 }`.
+/// With `fresh` a value is old after that time, and is still kept until `ttl_ns`: `try_show` gives it out while it loads a new one, and
+/// the others load as if there were none.
+pub fn new<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(config: cache.Config, fresh: Option<std.time.Duration> = .None) -> Loader<K, V, X> fails { cache.Error } {
+    let kept = cache.Cache.new<K, Dated<V>>(config)?
+    Loader { inside: fx.lock.new<Inside<K, V, X>>(Inside { kept, fresh: match fresh { .Some(d) => std.num.max(d.ns, 1).to_u64(), .None => 0 }, turn: 0, loading: Vec.new_linear<Loading<K, V, X>>(), gathering: Vec.new_linear<Gathering<K, V, X>>(), count: 0 }) }
+}
+pub fn Loader.share<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>) -> Loader<K, V, X> { Loader { inside: l.inside.share() } }
+pub fn Loader.release<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(move l: Loader<K, V, X>) {
+    let Loader { inside } = move l
+    match inside.release() {
+        .Some(last) => { let Inside { loading, gathering, .. } = move last; Vec.drain_with(move loading) { move x => over<K, V, X>(move x) }; Vec.drain_with(move gathering) { move g => dissolve<K, V, X>(move g) } }
+        .None => ()
+    }
+}
+priv fn over<K: std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(move x: Loading<K, V, X>) { let Loading { result, .. } = move x; result.release() }
+priv fn dissolve<K: std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(move g: Gathering<K, V, X>) { let Gathering { items, full, .. } = move g; full.release(); Vec.drain_with(move items) { move x => over<K, V, X>(move x) } }
+
+/// The value for `k`: kept, or else from `load`. A failure is not kept, but all who waited for that load get it.
+/// `load` runs outside of the lock. It must not ask this loader for the same key: that would wait forever.
+///
+/// Fails when the scope around it is cancelled, while it waits or because `load` gave up for that. That is not a failure
+/// of the load: the others who waited for it load for themselves.
+pub fn Loader.try_get<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K, load: |K| -> Result<V, X>) -> Result<V, X> needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    loop {
+        let held = l.inside.take()
+        if held.value.good(k, std.sys.Clock.now()) is .Some(v) { l.inside.put(move held); return .Ok(v) }
+        match held.value.under_way(k) {
+            .Some(other) => {
+                l.inside.put(move held)
+                defer (move other).release()
+                if other.wait()? is .Got { result } { return result }
+                // so load it here
+            }
+            .None => {
+                let (id, mine) = held.value.begin(k)
+                l.inside.put(move held)
+                let r = load(k)
+                let end: Loaded<V, X> = if r is .Err(_) && fx.lock.cancelled() { .Lost } else { .Got { result: r.clone() } }
+                let lost = end is .Lost
+                l.finish(id, k, end)
+                let _ = mine.complete(move end)
+                mine.release()
+                if lost { fail std.tasks.Cancelled {} }
+                return r
+            }
+        }
+    }
+}
+/// Like `try_get`, when loading can't fail.
+pub fn Loader.get<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, std.tasks.NoError>, k: K, load: |K| -> V) -> V needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    loop { if l.try_get(k, |x: K| -> Result<V, std.tasks.NoError> { .Ok(load(x)) })? is .Ok(v) { break v } }
+}
+/// The values for `keys`, in their order. `load` runs once, with those that are neither kept nor under way, each
+/// of them once, and gives what it found in any order. A key it has nothing for is None, and isn't kept.
+pub fn Loader.try_get_all<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, keys: [K], load: |[K]| -> Result<Vec<(K, V)>, X>) -> Result<Vec<Option<V>>, X> needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let found: Map<K, V> = Map.new()
+    let missing: Vec<K> = []
+    let mine: Vec<Loading<K, V, X>> = Vec.new_linear()
+    let others: Vec<Loading<K, V, X>> = Vec.new_linear()
+    let held = l.inside.take()
+    let now = std.sys.Clock.now()
+    for key in keys {
+        let k = key.clone()
+        if found.contains(k) || has_key<K, V, X>(mine, k) || has_key<K, V, X>(others, k) { continue }
+        if held.value.good(k, now) is .Some(v) { let _ = found.insert(k.clone(), v); continue }
+        match held.value.under_way(k) {
+            .Some(other) => others.push_linear(Loading { id: 0, key: k.clone(), result: move other })
+            .None => { let (id, result) = held.value.begin(k); missing.push(k.clone()); mine.push_linear(Loading { id, key: k.clone(), result: move result }) }
+        }
+    }
+    l.inside.put(move held)
+    let error: Option<X> = .None
+    if missing.len() > 0 {
+        match load(missing) {
+            .Ok(all) => for (k, v) in move all { let _ = found.insert(k, v) }
+            .Err(e) => error = .Some(e)
+        }
+    }
+    let lost = error is .Some(_) && fx.lock.cancelled()
+    // first give what was loaded here, then wait for the others, so that two of these can't wait for each other
+    l.settle(move mine, found, error, lost)
+    let again: Vec<K> = []
+    let cut = lost
+    while others.try_pop() is .Some(x) {
+        if !cut {
+            match try { x.result.wait()? } catch { std.tasks.Cancelled { .. } => { cut = true; .Nothing } } {
+                .Got { result: .Ok(v) } => { let _ = found.insert(x.key.clone(), v) }
+                .Got { result: .Err(e) } => { if error is .None { error = .Some(e) } }
+                .Lost => again.push(x.key.clone())
+                .Nothing => ()
+            }
+        }
+        over<K, V, X>(move x)
+    }
+    Vec.drain_with(move others) { move x => over<K, V, X>(move x) }
+    if cut { fail std.tasks.Cancelled {} }
+    if error is .Some(e) { return .Err(e) }
+    if again.len() > 0 {
+        match l.try_get_all(again, load)? {
+            .Ok(all) => {
+                let i: u64 = 0
+                for x in move all { if move x is .Some(v) { let _ = found.insert(again[i].clone(), move v) }; i += 1 }
+            }
+            .Err(e) => return .Err(e)
+        }
+    }
+    let out: Vec<Option<V>> = []
+    for k in keys { out.push(look<K, V>(found, k)) }
+    .Ok(out)
+}
+
+/// Like `try_get`, for a `load` that is as fast for many keys as for one, such as a query: waits `gather` for others who
+/// ask for other keys, and then loads them all at once, at most `most` at a time. The `load` of whoever came first is
+/// the one that runs. None: it had nothing for this key, and that isn't kept.
+///
+/// `users.try_get_together(7, |ids: [i64]| -> Result<Vec<(i64, User)>, DbError> { find_users(ids) })`
+pub fn Loader.try_get_together<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K, load: |[K]| -> Result<Vec<(K, V)>, X>, gather: std.time.Duration = std.time.millis(2), most: u64 = 100) -> Result<Option<V>, X> needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    loop {
+        let held = l.inside.take()
+        if held.value.good(k, std.sys.Clock.now()) is .Some(v) { l.inside.put(move held); return .Ok(.Some(v)) }
+        let (first, answer) = held.value.join(k, most)
+        l.inside.put(move held)
+        if first is .Some(id) { l.lead(id, load, gather) }
+        defer (move answer).release()
+        match answer.wait()? {
+            .Got { result: .Ok(v) } => return .Ok(.Some(v))
+            .Got { result: .Err(e) } => return .Err(e)
+            .Nothing => return .Ok(.None)
+            .Lost => if fx.lock.cancelled() { fail std.tasks.Cancelled {} }
+        }
+    }
+}
+/// The answer to wait for; and the id of the gathering, for the one who has to lead it.
+priv fn Inside.join<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(mut s: Inside<K, V, X>, k: K, most: u64) -> (Option<u64>, fx.deferred.Deferred<Loaded<V, X>>) {
+    match s.under_way(k) { .Some(other) => return (.None, move other), .None => () }
+    let (id, answer) = s.begin(k)
+    let n = s.gathering.len()
+    // Only the last one may still take keys.
+    if n > 0 && s.gathering[n - 1].items.len() < most && s.gathering[n - 1].full.poll() is .None {
+        s.gathering[n - 1].items.push_linear(Loading { id, key: k.clone(), result: answer.share() })
+        if s.gathering[n - 1].items.len() >= most { let _ = s.gathering[n - 1].full.complete(true) }
+        return (.None, move answer)
+    }
+    let items: Vec<Loading<K, V, X>> = Vec.new_linear()
+    items.push_linear(Loading { id, key: k.clone(), result: answer.share() })
+    let full = fx.deferred.new<bool>()
+    if most <= 1 { let _ = full.complete(true) }
+    s.gathering.push_linear(Gathering { id, items: move items, full: move full })
+    (.Some(id), move answer)
+}
+/// Waits for the others, loads, and tells each of them.
+priv fn Loader.lead<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, id: u64, load: |[K]| -> Result<Vec<(K, V)>, X>, gather: std.time.Duration) needs { std.sys.Clock, std.tasks.Tasks } {
+    let held = l.inside.take()
+    let full = held.value.fullness(id)
+    l.inside.put(move held)
+    try { let _ = full.wait_for(gather)? } catch { std.tasks.Cancelled { .. } => () }
+    full.release()
+    let held = l.inside.take()
+    let mine = held.value.gathered(id)
+    l.inside.put(move held)
+    let keys: Vec<K> = [mine[i].key.clone() for i in 0..mine.len()]
+    let found: Map<K, V> = Map.new()
+    let error: Option<X> = .None
+    let asked = !fx.lock.cancelled()
+    if asked { match load(keys) { .Ok(all) => for (k, v) in move all { let _ = found.insert(k, v) }, .Err(e) => error = .Some(e) } }
+    // A load that gave up as it was stopped says nothing about the keys.
+    let lost = !asked || error is .Some(_) && fx.lock.cancelled()
+    l.settle(move mine, found, error, lost)
+}
+priv fn Inside.fullness<K, V, X>(s: Inside<K, V, X>, id: u64) -> fx.deferred.Deferred<bool> {
+    for i in 0..s.gathering.len() { if s.gathering[i].id == id { return s.gathering[i].full.share() } }
+    fx.deferred.new<bool>()
+}
+/// Its loads, taken off the list, so that the next one who asks begins another.
+priv fn Inside.gathered<K: std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(mut s: Inside<K, V, X>, id: u64) -> Vec<Loading<K, V, X>> {
+    let n = s.gathering.len()
+    for i in 0..n {
+        if s.gathering[i].id != id { continue }
+        s.gathering.swap(i, n - 1)
+        match s.gathering.try_pop() { .Some(g) => { let Gathering { items, full, .. } = move g; full.release(); return move items }, .None => () }
+    }
+    Vec.new_linear()
+}
+/// Tells each of the loads what came of it, and keeps what was found.
+priv fn Loader.settle<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, move mine: Vec<Loading<K, V, X>>, found: Map<K, V>, error: Option<X>, lost: bool) needs { std.sys.Clock } {
+    let mine = move mine
+    while mine.try_pop() is .Some(x) {
+        let r: Loaded<V, X> = if lost { .Lost } else { match error { .Some(e) => .Got { result: .Err(e.clone()) }, .None => match look<K, V>(found, x.key) { .Some(v) => .Got { result: .Ok(v) }, .None => .Nothing } } }
+        l.finish(x.id, x.key, r)
+        let _ = x.result.complete(move r)
+        over<K, V, X>(move x)
+    }
+    Vec.drain_with(move mine) { move x => over<K, V, X>(move x) }
+}
+
+priv fn look<K: std.Eq + std.Hash, V: std.Clone>(m: Map<K, V>, k: K) -> Option<V> { try { .Some(m.get(k)?.clone()) } catch { std.NotFound {} => .None } }
+priv fn has_key<K: std.Eq + std.Storable, V: std.Storable, X: std.Storable>(all: Vec<Loading<K, V, X>>, k: K) -> bool { for i in 0..all.len() { if all[i].key == k { return true } }; false }
+/// The load for `k` that somebody else has begun.
+priv fn Inside.under_way<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(s: Inside<K, V, X>, k: K) -> Option<fx.deferred.Deferred<Loaded<V, X>>> {
+    for i in 0..s.loading.len() { if s.loading[i].key == k { return .Some(s.loading[i].result.share()) } }
+    .None
+}
+priv fn Inside.begin<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(mut s: Inside<K, V, X>, k: K) -> (u64, fx.deferred.Deferred<Loaded<V, X>>) {
+    let result = fx.deferred.new<Loaded<V, X>>()
+    let id = s.count
+    s.count = id + 1
+    s.loading.push_linear(Loading { id, key: k.clone(), result: result.share() })
+    (id, move result)
+}
+/// Takes the load off the list. False if `forget` or `set` did that before: then the value is out of date.
+priv fn Inside.end<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(mut s: Inside<K, V, X>, id: u64) -> bool {
+    let n = s.loading.len()
+    for i in 0..n {
+        if s.loading[i].id != id { continue }
+        s.loading.swap(i, n - 1)
+        match s.loading.try_pop() { .Some(x) => over<K, V, X>(move x), .None => () }
+        return true
+    }
+    false
+}
+priv fn Loader.finish<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, id: u64, k: K, r: Loaded<V, X>) needs { std.sys.Clock } {
+    let held = l.inside.take()
+    if held.value.end(id) && r is .Got { result: .Ok(v) } { held.value.keep(k.clone(), v.clone(), std.sys.Clock.now()) }
+    l.inside.put(move held)
+}
+
+/// A value and how good it is. `old`: it is out of date. `wrong`: why there is no newer one, if that was tried just now.
+pub struct Held<V, X> { pub value: V, pub old: bool = false, pub wrong: Option<X> = .None }
+
+/// What is kept for `k`, old or not. It loads nothing.
+pub fn Loader.at_hand<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K) -> Option<Held<V, X>> needs { std.sys.Clock } {
+    let held = l.inside.take()
+    let now = std.sys.Clock.now()
+    let out: Option<Held<V, X>> = match held.value.kept.get_at(k, now) { .Some(d) => .Some(Held { value: d.value.clone(), old: held.value.is_old(d, now) }), .None => .None }
+    l.inside.put(move held)
+    out
+}
+/// Like `try_get`, for who would rather see an old value than none: `shows` gets it at once, and then a new one is loaded and
+/// given back. All who ask for `k` at the same time get to see the old one, and share one load. If that fails, the old value is given
+/// back with why, and stays. Fails like `try_get` when there was none.
+///
+/// ```blood
+/// let h = users.try_show(7, { id => find_user(id) }) { old => line.post(Msg.User(old, true), { => wake() }) }?   // in `work`
+/// ```
+pub fn Loader.try_show<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K, load: |K| -> Result<V, X>, shows: |V| -> ()) -> Result<Held<V, X>, X> needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    if l.at_hand(k) is .Some(h) { if h.old { shows(h.value) } else { return .Ok(Held { value: h.value.clone() }) } }
+    match l.try_get(k, load)? {
+        .Ok(value) => .Ok(Held { value })
+        // It may have been forgotten or set meanwhile.
+        .Err(e) => match l.at_hand(k) { .Some(h) => .Ok(Held { value: h.value.clone(), old: h.old, wrong: if h.old { .Some(e) } else { .None } }), .None => .Err(e) }
+    }
+}
+/// What is kept for `k` is old from now on, but not gone. A load under way was too early, and its value is not kept.
+pub fn Loader.outdate<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K) needs { std.sys.Clock } {
+    let held = l.inside.take()
+    held.value.drop_loads(.Some(k.clone()))
+    let _ = held.value.kept.with_get_mut_at(k, std.sys.Clock.now(), |mut d: Dated<V>| { d.old = true })
+    l.inside.put(move held)
+}
+/// The same for all of them, as when the user comes back to the app.
+pub fn Loader.outdate_all<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>) {
+    let held = l.inside.take()
+    held.value.drop_loads(.None)
+    held.value.turn += 1
+    l.inside.put(move held)
+}
+
+/// The value for `k` if it is kept and not old.
+pub fn Loader.peek<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K) -> Option<V> needs { std.sys.Clock } {
+    let held = l.inside.take()
+    let v = held.value.good(k, std.sys.Clock.now())
+    l.inside.put(move held)
+    v
+}
+/// Keeps a value that you have from elsewhere. A load under way for `k` won't replace it.
+pub fn Loader.set<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K, move v: V) needs { std.sys.Clock } {
+    let held = l.inside.take()
+    held.value.drop_loads(.Some(k.clone()))
+    held.value.keep(k.clone(), move v, std.sys.Clock.now())
+    l.inside.put(move held)
+}
+/// The next one who asks for `k` loads it again. Those who wait for a load under way still get its value.
+pub fn Loader.forget<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K) needs { std.sys.Clock } {
+    let held = l.inside.take()
+    held.value.drop_loads(.Some(k.clone()))
+    let _ = held.value.kept.remove_at(k, std.sys.Clock.now())
+    l.inside.put(move held)
+}
+pub fn Loader.forget_all<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>) {
+    let held = l.inside.take()
+    held.value.drop_loads(.None)
+    held.value.kept.clear()
+    l.inside.put(move held)
+}
+/// How many it holds, and how often it had what was asked for.
+pub fn Loader.stats<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>) -> cache.Stats { let held = l.inside.take(); let s = held.value.kept.stats(); l.inside.put(move held); s }
+priv fn Inside.is_old<K: std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(s: Inside<K, V, X>, d: Dated<V>, now: u64) -> bool { d.old || d.turn != s.turn || s.fresh > 0 && now >= d.at && now - d.at >= s.fresh }
+/// The value, unless it is old.
+priv fn Inside.good<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(mut s: Inside<K, V, X>, k: K, now: u64) -> Option<V> {
+    let .Some(d) = s.kept.get_at(k, now) else { return .None }
+    if s.is_old(d, now) { .None } else { .Some(d.value.clone()) }
+}
+priv fn Inside.keep<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(mut s: Inside<K, V, X>, move k: K, move v: V, now: u64) { let _ = s.kept.put_at(move k, Dated { value: move v, at: now, turn: s.turn, old: false }, now) }
+/// Takes the loads for `only`, or all, off the list.
+priv fn Inside.drop_loads<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(mut s: Inside<K, V, X>, only: Option<K>) {
+    let ids: Vec<u64> = []
+    for i in 0..s.loading.len() { if match only { .Some(k) => s.loading[i].key == k, .None => true } { ids.push(s.loading[i].id) } }
+    for id in ids { let _ = s.end(id) }
+}

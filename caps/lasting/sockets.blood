@@ -1,0 +1,143 @@
+/// WebSockets. `Sockets` is the network, one layer for each system; `keep` is what an app calls: it answers for the breaks.
+///
+/// ```blood
+/// let over = lasting.keep(lasting.Call { url: "wss://example.com/room" }) { t =>
+///     match t { .Open(l) => lasting.Sockets.say(l, .Text("hello")) ?? (), .Word(w) => show(w), .Lost { why, .. } => note(why) }
+///     true
+/// }
+/// ```
+namespace lasting
+
+@derive(Eq, Show)
+pub enum Word { Text(str), Bytes(Vec<u8>) }
+
+/// Whom to call, and how.
+@derive(Eq)
+pub struct Call {
+    /// `wss://`, or `ws://` where the system allows it.
+    pub url: str
+    pub headers: Vec<(str, str)> = []
+    /// What both could speak, the best first.
+    pub protocols: Vec<str> = []
+    /// To get through and to be answered.
+    pub within_ms: u64 = 15000
+    /// After so long without a word `keep` asks whether the other side is still there. 0 for never.
+    pub quiet_ms: u64 = 30000
+    /// A longer word ends the connection.
+    pub largest: u64 = 4194304
+}
+
+/// A connection. It may be passed on to another thread to say something there. Once it is closed it is nobody's.
+@derive(Eq, Copy, Show)
+pub struct Line { pub slot: u32, pub gen: u32 }
+
+/// Why a connection is no more, or never was.
+@derive(Eq, Show)
+pub enum Gone {
+    /// The other side has said good-bye, with a number of RFC 6455 or one of its own from 3000 on.
+    Closed { code: u16, why: str }
+    /// It makes no sense to call again like this.
+    Refused { status: u16, why: str }
+    Broke { why: str }
+}
+
+pub shareable service Sockets {
+    /// Waits until the other side has answered.
+    fn open(c: Call) -> Line fails { Gone }
+    /// The next word. None if none came within that time; the connection goes on. One thread at a time may hear a line.
+    fn hear(l: Line, within_ms: u64) -> Option<Word> fails { Gone }
+    /// Does not wait for it to arrive: whether it did, `hear` tells by failing if not. From any thread.
+    fn say(l: Line, w: Word) fails { Gone }
+    /// Asks whether the other side is still there and waits for the answer.
+    fn ping(l: Line, within_ms: u64) fails { Gone }
+    /// Says good-bye if there is still someone, which may take a second. Always needed, also after a failure.
+    fn close(l: Line, code: u16, why: str)
+}
+
+pub enum Talk {
+    /// Somebody has answered, also after a break: what the other side has to know has to be said again.
+    Open(Line)
+    Word(Word)
+    Lost { why: str, again_ms: u64 }
+}
+
+/// Said when the other side has not answered to a ping for so long.
+const ANSWERS_MS: u64 = 10000
+
+/// Stays connected until `tell` answers false, the job is told to stop, or the other side ends it for good. Words that were said while it
+/// was broken are lost, on both sides.
+///
+/// The end is for good with 1000 (`.Finished`), and with the numbers that say that something is wrong with what the app did, or are its
+/// server's own: `.Refused` with that number. With all others it is called again.
+pub fn keep(call: Call, patience: Patience = Patience {}, tell: |Talk| -> bool) -> Over needs { Sockets, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let failures: u64 = 0
+    loop {
+        let (end, heard) = one_line(call, tell)
+        if heard { failures = 0 }
+        failures += 1
+        let why = match move end { .Over(o) => return o, .Broke { why, .. } => why }
+        let .Some(ms) = patience.wait(failures, 0, chance()) else { return .Failed { why } }
+        if !tell(.Lost { why, again_ms: ms }) || !rest(ms) { return .Stopped }
+    }
+}
+
+fn one_line(call: Call, tell: |Talk| -> bool) -> (End, bool) needs { Sockets, std.sys.Clock, std.tasks.Tasks } {
+    let l = match try Sockets.open(call) { .Ok(l) => l, .Err(g) => return (if is_told_to_stop() { .Over(.Stopped) } else { ended(g) }, false) }
+    if !tell(.Open(l)) { Sockets.close(l, 1000, ""); return (.Over(.Stopped), false) }
+    let heard = false
+    let since = std.sys.Clock.now()
+    loop {
+        if is_told_to_stop() { Sockets.close(l, 1000, ""); return (.Over(.Stopped), heard) }
+        match try Sockets.hear(l, 100) {
+            .Ok(.Some(w)) => {
+                heard = true
+                if !tell(.Word(w)) { Sockets.close(l, 1000, ""); return (.Over(.Stopped), true) }
+                since = std.sys.Clock.now()
+            }
+            .Ok(.None) => if call.quiet_ms != 0 && std.sys.Clock.now() - since >= call.quiet_ms * 1000000 {
+                if (try Sockets.ping(l, ANSWERS_MS)) is .Err(g) { Sockets.close(l, 1001, ""); return (ended(g), heard) }
+                // It works, even if nobody has anything to say.
+                heard = true
+                since = std.sys.Clock.now()
+            }
+            .Err(g) => { Sockets.close(l, 1001, ""); return (ended(g), heard) }
+        }
+    }
+}
+
+fn ended(g: Gone) -> End {
+    match g {
+        .Closed { code, why } => match code {
+            1000 => .Over(.Finished)
+            1002 | 1003 | 1007 | 1008 | 1009 | 1010 => .Over(.Refused { status: code, why: why.clone() })
+            _ => if code >= 3000 { .Over(.Refused { status: code, why: why.clone() }) } else { .Broke { why: "It was closed with $code ${why}".trim().clone(), least_ms: 0 } }
+        }
+        .Refused { status, why } => if http.is_retryable_status(status) { .Broke { why: why.clone(), least_ms: 0 } } else { .Over(.Refused { status, why: why.clone() }) }
+        .Broke { why } => .Broke { why: why.clone(), least_ms: 0 }
+    }
+}
+
+/// For tests: what was said to the `Scripted` other side.
+pub shareable service Said { fn said() -> Vec<Word> }
+
+/// Each call is answered with the next of these: its words, then how it goes. After the last one nobody answers.
+pub layer Sockets.Scripted(plays: Vec<(Vec<Word>, Gone)>): Sockets, Said {
+    let stage: std.sync.Mutex<Stage> = std.sync.Mutex.new(Stage {});
+    fn open(c: Call) -> Line fails { Gone } {
+        let n = stage.with { mut s => { s.calls += 1; s.at = 0; s.calls } }
+        if n > plays.len() { fail .Refused { status: 404, why: "Nobody is there" } }
+        Line { slot: 0, gen: n.to_u32() }
+    }
+    fn hear(l: Line, within_ms: u64) -> Option<Word> fails { Gone } {
+        let at = stage.with { mut s => { s.at += 1; s.at - 1 } }
+        let (words, end) = plays[l.gen.to_u64() - 1]
+        if at < words.len() { return .Some(words[at].clone()) }
+        fail end.clone()
+    }
+    fn say(l: Line, w: Word) fails { Gone } { stage.with { mut s => s.said.push(w.clone()) } }
+    fn ping(l: Line, within_ms: u64) fails { Gone } {}
+    fn close(l: Line, code: u16, why: str) {}
+    fn said() -> Vec<Word> { stage.with { mut s => s.said.clone() } }
+}
+
+struct Stage { calls: u64 = 0, at: u64 = 0, said: Vec<Word> = [] }

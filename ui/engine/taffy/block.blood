@@ -1,0 +1,548 @@
+/// CSS block layout: boxes stacked down the page, with collapsing margins, floats and clearance.
+/// Ported from `opraying/taffy/Taffy/{block_compute,block_float}.mbt`.
+namespace taffy
+
+/// Whether the margins and floats inside `s` stay inside (CSS 2 §9.4.1).
+priv fn establishes_bfc(s: LayoutStyle) -> bool {
+    s.display != .Block || s.float_side != .FloatNone || s.position.is_out_of_flow()
+        || is_scroll_container(s) || !(s.align_content == .Normal || s.align_content == .Stretch)
+}
+
+priv fn is_scroll_container(s: LayoutStyle) -> bool {
+    s.overflow_x == .Hidden || s.overflow_x == .Scroll || s.overflow_y == .Hidden || s.overflow_y == .Scroll
+}
+
+/// `apply_ratio` on the box that `box-sizing` names, for border-box sizes.
+priv fn outer_ratio(s: LayoutStyle, w: Option<f64>, h: Option<f64>, inset_w: f64, inset_h: f64) -> (Option<f64>, Option<f64>) {
+    if s.box_sizing == .BorderBox { return apply_ratio(w, h, s.aspect_ratio) }
+    let (cw, ch) = apply_ratio(opt_add(w, -inset_w), opt_add(h, -inset_h), s.aspect_ratio)
+    (opt_add(cw, inset_w), opt_add(ch, inset_h))
+}
+
+// ── Widths that follow the content ───────────────────────────────────────────
+
+/// The border-box width `child` takes in `space` when nothing else is known.
+priv fn measured_width(
+    mut t: LayoutTree,
+    child: NodeId,
+    space: AvailableSpace,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+    sizing_mode: SizingMode = .InherentSize,
+) -> f64 {
+    compute_node(mut t, child, LayoutInput {
+        run_mode: .ComputeSize
+        sizing_mode
+        axis: .Horizontal
+        available: SizeSpace { width: space, height: .MaxContent }
+        known_width: .None
+        known_height: .None
+        parent_width: .None
+        parent_height: .None
+        collapsible_top: false
+        collapsible_bottom: false
+    }, measurer).width
+}
+
+/// The width a sizing keyword asks for where there is `room`; `.None` for every other width.
+priv fn keyword_width(
+    mut t: LayoutTree,
+    child: NodeId,
+    width: Dimension,
+    room: AvailableSpace,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+    mode: SizingMode = .InherentSize,
+) -> Option<f64> {
+    .Some(match keyword_space(width, room) ?? { return .None } {
+        .Definite(limit) => {
+            let most = measured_width(mut t, child, .MaxContent, measurer, mode)
+            if most <= limit { most } else { limit.max(measured_width(mut t, child, .MinContent, measurer, mode)) }
+        }
+        space => measured_width(mut t, child, space, measurer, mode)
+    })
+}
+
+/// The style of `child` with the keywords of `min-width` and `max-width` as lengths.
+priv fn style_in_room(
+    mut t: LayoutTree,
+    child: NodeId,
+    room: AvailableSpace,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> LayoutStyle {
+    let cs = LayoutStyle.clone_style(t.nodes[child.index.to_u64()].style)
+    if !cs.min_width.is_keyword() && !cs.max_width.is_keyword() { return cs }
+    let trim = if cs.box_sizing == .ContentBox { resolve_insets(cs, room.into_option()).3 } else { 0.0 }
+    if keyword_width(mut t, child, cs.min_width, room, measurer, .ContentSize) is .Some(w) { cs.min_width = .Length((w - trim).max(0.0)) }
+    if keyword_width(mut t, child, cs.max_width, room, measurer, .ContentSize) is .Some(w) { cs.max_width = .Length((w - trim).max(0.0)) }
+    cs
+}
+
+/// The min-content or max-content width of what is inside a block: its widest child, or the widest run of
+/// floats side by side.
+priv fn block_intrinsic_width(
+    mut t: LayoutTree,
+    nid: NodeId,
+    space: AvailableSpace,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> f64 {
+    let widest: f64 = 0.0
+    let left: f64 = 0.0
+    let right: f64 = 0.0
+    let kids = t.flow_kids(nid.index.to_u64())
+    for kid in kids {
+        let cs = style_in_room(mut t, kid, space, measurer)
+        if cs.display == .DisplayNone || cs.position.is_out_of_flow() { continue }
+        let (_, _, margin, inset_w, inset_h) = resolve_insets(cs, .None)
+        let (styled, _) = sized_axes(cs, .None, .None, inset_w, inset_h)
+        let (min_w, max_w) = style_min_max_w(cs, .None, inset_w)
+        let inner = opt_or(styled, keyword_width(mut t, kid, cs.width, space, measurer)) ?? measured_width(mut t, kid, space, measurer)
+        let outer = clamp_opt(inner, min_w, max_w).max(inset_w) + margin.horizontal()
+        if cs.float_side == .FloatNone || space == .MinContent {
+            widest = widest.max(outer)
+            continue
+        }
+        if cs.clear_side == .ClearLeft || cs.clear_side == .ClearBoth { left = 0.0 }
+        if cs.clear_side == .ClearRight || cs.clear_side == .ClearBoth { right = 0.0 }
+        if cs.float_side == .FloatLeft { left += outer } else { right += outer }
+        widest = widest.max(left + right)
+    }
+    widest
+}
+
+/// Content width of a block that shrinks to fit `space` (CSS 2 §10.3.5).
+priv fn fit_content_width(
+    mut t: LayoutTree,
+    nid: NodeId,
+    space: AvailableSpace,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> f64 {
+    let .Definite(room) = space else { return block_intrinsic_width(mut t, nid, space, measurer) }
+    let most = block_intrinsic_width(mut t, nid, .MaxContent, measurer)
+    if most <= room { most } else { room.max(block_intrinsic_width(mut t, nid, .MinContent, measurer)) }
+}
+
+// ── One child ────────────────────────────────────────────────────────────────
+
+/// What a child brings to the line it is placed on.
+@derive(Copy)
+priv struct BlockChild {
+    width: Option<f64>,
+    height: Option<f64>,
+    /// The child or its content sets the width, so margins and alignment may have room to share.
+    own_width: bool,
+}
+
+/// Which way `justify-self` moves a child; `.None` when it stretches.
+priv fn block_justify(parent: LayoutStyle, child: LayoutStyle) -> Option<AxisStaticEdge> {
+    match child.justify_self ?? parent.justify_items {
+        .Normal | .Stretch => .None
+        .Center => .Some(.Center)
+        .End | .FlexEnd => .Some(if parent.dir == .Rtl { .Start } else { .End })
+        .Start | .FlexStart | .Baseline => .Some(if parent.dir == .Rtl { .End } else { .Start })
+    }
+}
+
+/// The height an aspect ratio gives a child that fills `width`.
+priv fn stretched_height(cs: LayoutStyle, width: f64, content_w: f64, content_h: Option<f64>) -> Option<f64> {
+    let (_, _, _, inset_w, inset_h) = resolve_insets(cs, .Some(content_w))
+    let b = ratio_bounds(cs, .Some(content_w), content_h, inset_w, inset_h)
+    let .Some(h) = outer_ratio(cs, .Some(width), .None, inset_w, inset_h).1 else { return .None }
+    .Some(clamp_opt(h, b.min_h, b.max_h).max(inset_h))
+}
+
+priv fn block_child_axes(
+    mut t: LayoutTree,
+    child: NodeId,
+    cs: LayoutStyle,
+    content_w: f64,
+    content_h: Option<f64>,
+    margins: f64,
+    justified: bool,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> BlockChild {
+    let (_, _, _, inset_w, inset_h) = resolve_insets(cs, .Some(content_w))
+    let b = ratio_bounds(cs, .Some(content_w), content_h, inset_w, inset_h)
+    let (styled_w, height) = sized_axes(cs, .Some(content_w), content_h, inset_w, inset_h)
+    let room = (content_w - margins).max(0.0)
+    let width = opt_or(styled_w, keyword_width(mut t, child, cs.width, .Definite(room), measurer))
+    let floats = cs.float_side != .FloatNone
+    if width is .None && justified && !floats && cs.display != .Table {
+        let most = measured_width(mut t, child, .MaxContent, measurer)
+        width = .Some(if most <= room { most } else { room.max(measured_width(mut t, child, .MinContent, measurer)) })
+    }
+    let own_width = width is .Some(_)
+    if !own_width && !floats && !justified && cs.display != .Table {
+        width = .Some(room)
+        if height is .None { height = stretched_height(cs, room, content_w, content_h) }
+    }
+    BlockChild {
+        width: match width { .Some(w) => .Some(clamp_opt(w, b.min_w, b.max_w).max(inset_w)), .None => .None }
+        height: match height { .Some(h) => .Some(clamp_opt(h, b.min_h, b.max_h).max(inset_h)), .None => .None }
+        own_width
+    }
+}
+
+/// Floats of `nid` and of the blocks inside it that share its formatting context, added to `bands`.
+/// `nid` has been laid out with its corner at `(x, y)`. Returns whether there were left and right ones.
+priv fn harvest_floats(t: LayoutTree, mut bands: FloatBands, nid: NodeId, x: f64, y: f64) -> (bool, bool) {
+    let node = t.nodes[nid.index.to_u64()]
+    let (_, _, _, inset_w, inset_h) = resolve_insets(node.style, .Some(node.layout.width))
+    let inner_w = (node.layout.width - inset_w).max(0.0)
+    let inner_h = (node.layout.height - inset_h).max(0.0)
+    let found = (false, false)
+    for kid in t.flow_kids(nid.index.to_u64()) {
+        let k = t.nodes[kid.index.to_u64()]
+        if k.style.display == .DisplayNone || k.style.position.is_out_of_flow() { continue }
+        let (dx, dy) = relative_offset(k.style, inner_w, inner_h, node.style.dir == .Rtl)
+        let kx = x + k.layout.x - dx
+        let ky = y + k.layout.y - dy
+        if k.style.float_side != .FloatNone {
+            let m = k.style.margin.resolve_or_zero(.Some(inner_w))
+            bands.add_placed(k.style.float_side, Rect {
+                x: kx - m.left, y: ky - m.top, w: k.layout.width + m.horizontal(), h: k.layout.height + m.vertical()
+            })
+            if k.style.float_side == .FloatLeft { found.0 = true } else { found.1 = true }
+        } else if !establishes_bfc(k.style) {
+            let (l, r) = harvest_floats(t, mut bands, kid, kx, ky)
+            found = (found.0 || l, found.1 || r)
+        }
+    }
+    found
+}
+
+/// Whether `nid` has floats in it, itself or in the blocks inside it that share its formatting context.
+priv fn holds_floats(t: LayoutTree, nid: NodeId) -> bool {
+    for kid in t.nodes[nid.index.to_u64()].children {
+        let s = t.nodes[kid.index.to_u64()].style
+        if s.display == .Contents { if holds_floats(t, kid) { return true }; continue }
+        if s.display == .DisplayNone || s.position.is_out_of_flow() { continue }
+        if s.float_side != .FloatNone || (!establishes_bfc(s) && holds_floats(t, kid)) { return true }
+    }
+    false
+}
+
+/// Where the content of a taller box goes: `align-content`, or `vertical-align` in a table cell.
+priv fn block_group_offset(s: LayoutStyle, free: f64) -> f64 {
+    match s.align_content {
+        .Center => free / 2.0
+        .End | .FlexEnd => free
+        .SpaceAround | .SpaceEvenly => (free / 2.0).max(0.0)
+        .Normal | .Stretch if s.display == .TableCell => match s.table.vertical_align {
+            .Top => 0.0
+            .Middle => (free / 2.0).max(0.0)
+            .Bottom => free.max(0.0)
+        }
+        _ => 0.0
+    }
+}
+
+/// Writes where a child ended up. Its clip and layer are already there.
+priv fn place_box(mut b: LayoutBox, at: Rect, out: LayoutOutput, order: u32) {
+    b.x = at.x
+    b.y = at.y
+    b.width = at.w
+    b.height = at.h
+    b.content_width = out.content_width
+    b.content_height = out.content_height
+    b.order = order
+}
+
+// ── The container ────────────────────────────────────────────────────────────
+
+priv fn compute_block(
+    mut t: LayoutTree,
+    nid: NodeId,
+    input: LayoutInput,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> LayoutOutput {
+    let floats: Vec<PlacedFloat> = []
+    block_and_floats(mut t, nid, input, false, mut floats, measurer)
+}
+
+/// The same, and with `tells` the floats that reach out of it, as seen from its corner. While it is only measured they are written down
+/// nowhere else, and what is beside them has to know how wide they are.
+priv fn block_and_floats(
+    mut t: LayoutTree,
+    nid: NodeId,
+    input: LayoutInput,
+    tells: bool,
+    mut floats: Vec<PlacedFloat>,
+    measurer: |NodeId, LayoutInput| -> LayoutOutput from { measurer },
+) -> LayoutOutput {
+    let idx = nid.index.to_u64()
+    let s = LayoutStyle.clone_style(t.nodes[idx].style)
+    let is_rtl = s.dir == .Rtl
+    let parent_w = opt_or(input.parent_width, input.available.width.into_option())
+    let parent_h = opt_or(input.parent_height, input.available.height.into_option())
+    let (pad, brd, _, inset_w, inset_h) = resolve_insets(s, parent_w)
+    // An item of a flex or grid container keeps its floats and margins as well.
+    let bfc = establishes_bfc(s) || match t.box_parent(nid) {
+        .Some(up) => t.nodes[up.index.to_u64()].style.display is .Flex | .Grid
+        .None => true
+    }
+    let open_top = !bfc && pad.top + brd.top == 0.0
+    let open_bottom = !bfc && pad.bottom + brd.bottom == 0.0
+    let collapse_top = open_top && input.collapsible_top
+    let collapse_bottom = open_bottom && input.collapsible_bottom && s.height == .Auto
+
+    let known_w = input.known_width
+    let known_h = input.known_height
+    if input.sizing_mode == .InherentSize {
+        let (sw, sh) = sized_axes(s, parent_w, parent_h, inset_w, inset_h)
+        known_w = opt_or(known_w, sw)
+        known_h = opt_or(known_h, sh)
+    }
+    let sized = outer_ratio(s, opt_floor(known_w, inset_w), opt_floor(known_h, inset_h), inset_w, inset_h)
+    known_w = sized.0
+    known_h = sized.1
+
+    let (min_w, max_w) = style_min_max_w(s, parent_w, inset_w)
+    let fills = s.float_side == .FloatNone && !s.position.is_out_of_flow() && s.display != .TableCell && !s.width.is_keyword()
+    let width = known_w ?? match input.available.width {
+        .Definite(room) if fills => room
+        space => fit_content_width(mut t, nid, shrink_space(space, inset_w), measurer) + inset_w
+    }
+    width = clamp_opt(width, min_w, max_w).max(inset_w)
+    // The ratio makes a height of a width that comes from the content as well.
+    let by_ratio: Option<f64> = if known_h is .None && s.height == .Auto { outer_ratio(s, .Some(width), .None, inset_w, inset_h).1 } else { .None }
+    if input.run_mode == .ComputeSize && !tells {
+        if input.axis == .Horizontal { return LayoutOutput.from_outer_size(width, known_h ?? 0.0) }
+        // The margins of the content may still get out of an open box.
+        if known_h is .Some(h) && !collapse_top && !input.wants_baseline { return LayoutOutput.from_outer_size(width, h) }
+    }
+    let places = input.run_mode == .PerformLayout
+    let content_w = (width - inset_w).max(0.0)
+    // A parent that offers no definite height and names none wants percentages to act as `auto`.
+    let unsettled = input.known_height is .None && !(input.available.height is .Definite(_)) && !(s.aspect_ratio is .Some(_) && input.known_width is .Some(_))
+    let content_h: Option<f64> = match known_h {
+        .Some(h) if !unsettled => .Some((h - inset_h).max(0.0))
+        _ => .None
+    }
+
+    let content_x = pad.left + brd.left
+    let y = pad.top + brd.top
+    let bands = FloatBands.new(content_x, content_w)
+    // Margins that nothing separates from the next box.
+    let strut = CollapsibleMarginSet.zero()
+    let strut_cleared = false
+    let first_margins = CollapsibleMarginSet.zero()
+    let at_top = true
+    // Floats placed while the margins at the top are still open.
+    let beside_left = false
+    let beside_right = false
+    let baseline: Option<f64> = .None
+    let widest: f64 = 0.0
+    let order: u32 = 0u32
+    let placed: Vec<u64> = []
+    let waiting: Vec<(NodeId, f64)> = []
+
+    let kids = t.flow_kids(idx)
+    for child in kids {
+        let cidx = child.index.to_u64()
+        let cs = style_in_room(mut t, child, .Definite(content_w), measurer)
+        if cs.display == .DisplayNone {
+            if places { hide_subtree(mut t, child) }
+            continue
+        }
+        let escapes = at_top && collapse_top
+        let under = y + (if escapes { 0.0 } else { strut.resolve() })
+        if cs.position.is_out_of_flow() {
+            waiting.push((child, under))
+            continue
+        }
+        let m = cs.margin.resolve_or_zero(.Some(content_w))
+        let floats = cs.float_side != .FloatNone
+        let own_bfc = establishes_bfc(cs)
+        let justify: Option<AxisStaticEdge> = if floats { .None } else { block_justify(s, cs) }
+        let axes = block_child_axes(mut t, child, cs, content_w, content_h, m.horizontal(), justify is .Some(_), measurer)
+        let child_in = LayoutInput {
+            run_mode: input.run_mode
+            sizing_mode: .InherentSize
+            axis: .Both
+            available: SizeSpace { width: .Definite((content_w - m.horizontal()).max(0.0)), height: .MaxContent }
+            known_width: axes.width
+            known_height: axes.height
+            parent_width: .Some(content_w)
+            parent_height: content_h
+            collapsible_top: !own_bfc
+            collapsible_bottom: !own_bfc
+            wants_baseline: input.wants_baseline && baseline is .None && !floats
+        }
+        let out = compute_node(mut t, child, child_in, measurer)
+        // A table is never narrower than its cells.
+        let w = if cs.display == .Table { out.width } else { axes.width ?? out.width }
+        let h = axes.height ?? out.height
+        let (dx, dy) = relative_offset(cs, content_w, content_h ?? 0.0, is_rtl)
+
+        if floats {
+            let at = bands.place_float(cs.float_side, w + m.horizontal(), h + m.vertical(), bands.cleared_y(cs.clear_side, under))
+            if escapes {
+                if cs.float_side == .FloatLeft { beside_left = true } else { beside_right = true }
+            }
+            widest = widest.max(at.right - content_x)
+            if places { place_box(mut t.nodes[cidx].layout, Rect { x: at.left + m.left + dx, y: at.top + m.top + dy, w, h }, out, order) }
+            placed.push(cidx)
+            order += 1
+            continue
+        }
+
+        let above = strut.collapse_set(out.top_margin.collapse_margin(m.top))
+        let below = out.bottom_margin.collapse_margin(m.bottom)
+        let top = if escapes { y } else { y + above.resolve() }
+        // Clearance (CSS 2 §9.5.2): below the floats, or next to one that shares the open margins.
+        let cleared = false
+        let beside = match cs.clear_side {
+            .ClearNone => false
+            .ClearLeft => beside_left
+            .ClearRight => beside_right
+            .ClearBoth => beside_left || beside_right
+        }
+        if bands.clear_bottom(cs.clear_side) is .Some(floor) && (beside || floor > y + above.resolve()) {
+            cleared = true
+            top = floor - (if escapes { strut.resolve() } else { 0.0 })
+        }
+
+        // A formatting context of its own does not run under floats.
+        let slot: Option<BfcSlot> = .None
+        if own_bfc && !bands.floats.is_empty() {
+            let (_, _, _, child_inset, _) = resolve_insets(cs, .Some(content_w))
+            let (least, _) = style_min_max_w(cs, .Some(content_w), child_inset)
+            // Negative margins ask for at least the width they take away.
+            let floor = (-m.horizontal()).max(0.0)
+            let found = BfcSlot { border_left: content_x + m.left, border_width: content_w - m.horizontal(), stretch_width: 0.0, y: top }
+            for _ in 0..4 {
+                let need = if axes.own_width { w } else { (least ?? 0.0).max(child_inset).max(floor) }
+                found = bands.find_bfc_slot(top, need, m.left, m.right, h, is_rtl)
+                let target = found.stretch_width.max(floor)
+                if axes.own_width || target + 0.001 >= w { break }
+                child_in.known_width = .Some(target)
+                if cs.height == .Auto && cs.aspect_ratio is .Some(_) {
+                    axes.height = stretched_height(cs, target, content_w, content_h)
+                    child_in.known_height = axes.height
+                }
+                out = compute_node(mut t, child, child_in, measurer)
+                w = out.width.max(target)
+                h = axes.height ?? out.height
+            }
+            if found.y > top {
+                top = found.y
+                cleared = true
+            }
+            if found.border_left > content_x + m.left || found.border_width < content_w - m.horizontal() { slot = .Some(found) }
+        }
+
+        let left_auto = cs.margin.left == .Auto
+        let right_auto = cs.margin.right == .Auto
+        // The room the child may move in, and where that begins.
+        let (start, free) = match slot {
+            .Some(b) => (b.border_left, b.border_width - w)
+            .None => (content_x + m.left, content_w - w - m.horizontal())
+        }
+        let edge: AxisStaticEdge = if slot is .None && (left_auto || right_auto) && free > 0.0 {
+            if left_auto && right_auto { .Center } else if left_auto { .End } else { .Start }
+        } else if justify is .Some(j) && !left_auto && !right_auto {
+            j
+        } else if slot is .None && !left_auto && !right_auto && free > 0.0 {
+            match s.child_align {
+                .Auto => if is_rtl { .End } else { .Start }
+                .Left => .Start
+                .Right => .End
+                .Center => .Center
+            }
+        } else if is_rtl {
+            .End
+        } else {
+            .Start
+        }
+        let x = align_in_line(start, start + w + free, w, edge)
+        if baseline is .None {
+            if cs.overflow_y == .Hidden || cs.overflow_y == .Scroll {
+                baseline = .Some(top + clip_baseline(out.first_baseline ?? h, h, cs))
+            } else {
+                baseline = opt_add(out.first_baseline, top)
+            }
+        }
+        widest = widest.max(x - content_x + w.max(out.content_width) + m.right)
+        if places { place_box(mut t.nodes[cidx].layout, Rect { x: x + dx, y: top + dy, w, h }, out, order) }
+        placed.push(cidx)
+        order += 1
+
+        if !own_bfc {
+            let (l, r) = if places {
+                harvest_floats(t, mut bands, child, x, top)
+            } else if holds_floats(t, child) {
+                let inside: Vec<PlacedFloat> = []
+                let _ = block_and_floats(mut t, child, child_in, true, mut inside, measurer)
+                for f in inside { bands.add_placed(f.side, Rect { x: x + f.left, y: top + f.top, w: f.right - f.left, h: f.bottom - f.top }) }
+                (inside.any({ f => f.side == .FloatLeft }), inside.any({ f => f.side == .FloatRight }))
+            } else {
+                (false, false)
+            }
+            if escapes {
+                beside_left = beside_left || l
+                beside_right = beside_right || r
+            }
+        }
+
+        let vanishes = !own_bfc && h == 0.0 && resolve_insets(cs, .Some(content_w)).4 == 0.0
+            && (out.collapses_through || (!t.has_flow_kids(cidx) && !t.nodes[cidx].is_leaf_measured))
+        if vanishes && !cleared {
+            strut = above.collapse_set(below)
+            continue
+        }
+        if at_top && !cleared { first_margins = above }
+        at_top = false
+        beside_left = false
+        beside_right = false
+        strut_cleared = cleared && vanishes
+        if strut_cleared {
+            y = top - above.resolve()
+            strut = above.collapse_set(below)
+        } else {
+            y = top + h
+            strut = below
+        }
+    }
+
+    // Every child vanished: the margins above and below are one.
+    let hollow = !bfc && inset_h == 0.0 && at_top
+    let through = hollow && known_h is .None && by_ratio is .None && s.height == .Auto
+    let top_margin = if through || (collapse_top && at_top) { strut } else if collapse_top { first_margins } else { CollapsibleMarginSet.zero() }
+    let keeps_strut = !through && (strut_cleared || !(collapse_bottom || (at_top && collapse_top)))
+    let content_end = y + (if keeps_strut { strut.resolve() } else { 0.0 }) + pad.bottom + brd.bottom
+    if bfc && !bands.floats.is_empty() { content_end = content_end.max(bands.max_bottom() + pad.bottom + brd.bottom) }
+
+    let (min_h, max_h) = style_min_max_h(s, parent_h, inset_h)
+    // Unless it is told otherwise, a box with a ratio is still no lower than its content.
+    let natural = match by_ratio { .Some(r) => if s.min_height == .Auto && !is_scroll_container(s) { r.max(content_end) } else { r }, .None => content_end }
+    let height = clamp_opt(known_h ?? natural, min_h, max_h).max(inset_h)
+    let stretched = min_h is .Some(least) && least > 0.0 && least >= height
+    let bottom_margin = if through || !collapse_bottom || strut_cleared || stretched { CollapsibleMarginSet.zero() } else { strut }
+
+    let shift = block_group_offset(s, height - content_end)
+    if shift != 0.0 {
+        baseline = opt_add(baseline, shift)
+        if places {
+            for i in placed { t.nodes[i].layout.y += shift }
+        }
+    }
+    if places {
+        let edge_x = if is_rtl { width - pad.right - brd.right - brd.left } else { pad.left }
+        let at_x = AxisStaticPosition { area_start: edge_x, area_end: edge_x, edge: if is_rtl { .End } else { .Start }, safe: false }
+        for (child, at) in waiting {
+            let at_y = AxisStaticPosition.point(at + shift - brd.top)
+            layout_oof_child(mut t, child, brd.left, brd.top, (width - brd.horizontal()).max(0.0), (height - brd.vertical()).max(0.0), StaticPosition { x: at_x, y: at_y }, measurer)
+        }
+    }
+
+    if tells && !bfc { for f in bands.floats { floats.push(f) } }
+    LayoutOutput {
+        width
+        height
+        content_width: width.max(widest + inset_w)
+        content_height: height.max(content_end)
+        first_baseline: baseline
+        top_margin
+        bottom_margin
+        collapses_through: hollow && height == 0.0
+    }
+}

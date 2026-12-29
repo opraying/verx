@@ -1,0 +1,195 @@
+/// Canvases: surfaces of the platform, and the frames on them.
+namespace webgpu_bgpu
+
+/// A canvas and what it is on.
+linear struct Stage {
+    owner: u64
+    ground: webgpu.Ground
+    opaque: bool
+    /// One, unless it is in memory: then `picture` is what it shows.
+    surface: Vec<bgpu.Surface>
+    picture: Option<bgpu.Texture> = .None
+}
+
+fn Stage.close(move s: Stage, d: bgpu.Device) needs { bgpu.Gpu, std.Log } {
+    let Stage { surface, picture, .. } = move s
+    surface.drain_with(|move x: bgpu.Surface| { bgpu.Surface.close(move x) })
+    if picture is .Some(t) { d.drop(t) }
+}
+
+fn Machine.stage_of(m: Machine, owner: u64) -> Option<u64> {
+    for i in 0..m.stages.len_linear() { if m.stages[i].owner == owner { return .Some(i) } }
+    .None
+}
+
+fn Machine.leave_stage(mut m: Machine, owner: u64) needs { bgpu.Gpu, std.Log } {
+    let left: Vec<Stage> = Vec.new_linear()
+    let all = std.mem.replace(mut m.stages, Vec.new_linear())
+    all.drain_with(|move s: Stage| { if s.owner == owner { Stage.close(move s, m.opened[0].device) } else { left.push_linear(move s) } })
+    let none = std.mem.replace(mut m.stages, move left)
+    none.drain_with(|move s: Stage| { Stage.close(move s, m.opened[0].device) })
+}
+
+fn Machine.place(mut m: Machine, owner: u64, ground: webgpu.Ground, opaque: bool) needs { bgpu.Gpu, std.Log, std.Unsafe } fails { bgpu.Error } {
+    if m.stage_of(owner) is .Some(i) && m.stages[i].ground.surface != ground.surface { m.leave_stage(owner) }
+    if m.stage_of(owner) is .None {
+        let surface: Vec<bgpu.Surface> = if ground.surface == .Memory { Vec.new_linear() } else { only(m.surface_on(ground.surface)?) }
+        m.stages.push_linear(Stage { owner, ground, opaque, surface })
+    }
+    let .Some(i) = m.stage_of(owner) else { return }
+    m.stages[i].ground = ground
+    m.stages[i].opaque = opaque
+    if ground.width == 0 || ground.height == 0 { return }
+    if ground.surface != .Memory { m.configure(i); return }
+    if m.stages[i].picture is .Some(t) { m.opened[0].device.drop(t) }
+    let shown = m.shown
+    m.stages[i].picture = .Some(m.opened[0].device.create_texture(
+        label: "canvas", size: .{ width: ground.width, height: ground.height }, format: shown, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT | bgpu_types.TextureUsages.COPY_SRC,
+    ))
+}
+
+fn only(move s: bgpu.Surface) -> Vec<bgpu.Surface> {
+    let out: Vec<bgpu.Surface> = Vec.new_linear()
+    out.push_linear(move s)
+    out
+}
+
+fn Machine.configure(m: Machine, i: u64) needs { bgpu.Gpu, std.Log } {
+    let g = m.stages[i].ground
+    m.stages[i].surface[0].configure(m.opened[0].device, bgpu_types.SurfaceConfiguration {
+        format: m.shown, width: g.width, height: g.height, present_mode: .Fifo
+        alpha_mode: m.alpha_mode(i)
+    })
+}
+
+/// Some systems leave no choice, and Android blends by what the view says.
+fn Machine.alpha_mode(m: Machine, i: u64) -> bgpu_types.CompositeAlphaMode needs { bgpu.Gpu, std.Log } {
+    let wanted: bgpu_types.CompositeAlphaMode = if m.stages[i].opaque { .Opaque } else { .PreMultiplied }
+    let all = m.stages[i].surface[0].get_capabilities(m.opened[0].adapter).alpha_modes
+    if all.contains(wanted) { wanted } else if all.contains(.Inherit) { .Inherit } else { .Auto }
+}
+
+fn Machine.surface_on(m: Machine, on: webgpu.Surface) -> bgpu.Surface needs { bgpu.Gpu, std.Log, std.Unsafe } fails { bgpu.Error } {
+    match on {
+        .MetalLayer(layer) => {
+            let made: Vec<bgpu_hal.Surface> = Vec.new_linear()
+            let why = "Metal is not there"
+            m.opened[0].instance.with_hal(|mut s: bgpu_core.InstanceState| {
+                for one in s.backends {
+                    if !(one is .Metal(_)) { continue }
+                    try { made.push_linear(bgpu_hal.metal.create_surface_from_layer(one, bgpu_metal.CAMetalLayer { raw: layer })?) } catch { e => why = e.message.clone() }
+                }
+            })
+            let raw = try { made.pop_linear()? } catch { _ => { made.drain_with(|move x: bgpu_hal.Surface| { bgpu_hal.Surface.close(move x) }); fail unavailable(why) } }
+            made.drain_with(|move x: bgpu_hal.Surface| { bgpu_hal.Surface.close(move x) })
+            m.opened[0].instance.create_surface_from_hal(move raw)
+        }
+        // Direct3D 12 alone can draw in one.
+        .SwapChainPanel(panel) => {
+            let made: Vec<bgpu_hal.Surface> = Vec.new_linear()
+            let why = "Direct3D 12 is not there"
+            m.opened[0].instance.with_hal(|mut s: bgpu_core.InstanceState| {
+                for one in s.backends {
+                    if !(one is .Dx12(_)) { continue }
+                    let native: bgpu_d3d12.ISwapChainPanelNative = bgpu_d3d12.IUnknown { raw: panel }.cast() catch { bgpu_d3d12.Error { .. } => { why = "This is no panel"; return } }
+                    try { made.push_linear(bgpu_hal.dx12.create_surface_from_swap_chain_panel(one, native)?) } catch { e => why = e.message.clone() }
+                    // The surface has a reference of its own.
+                    let _ = bgpu_d3d12.release_object(native.raw)
+                }
+            })
+            let raw = try { made.pop_linear()? } catch { _ => { made.drain_with(|move x: bgpu_hal.Surface| { bgpu_hal.Surface.close(move x) }); fail unavailable(why) } }
+            made.drain_with(|move x: bgpu_hal.Surface| { bgpu_hal.Surface.close(move x) })
+            m.opened[0].instance.create_surface_from_hal(move raw)
+        }
+        .AndroidWindow(window) => m.opened[0].instance.create_surface(.{ display: .Some(.Android), window: .AndroidNdk { a_native_window: window } })?
+        .Win32 { window, instance } => m.opened[0].instance.create_surface(.{ display: .Some(.Windows), window: .Win32 { hwnd: window, hinstance: instance } })?
+        .Wayland { display, surface } => m.opened[0].instance.create_surface(.{ display: .Some(.Wayland { display }), window: .Wayland { surface } })?
+        _ => fail unavailable("This cannot be drawn on here")
+    }
+}
+fn unavailable(why: str) -> bgpu.Error { bgpu.Error { kind: .Unavailable, message: why.clone() } }
+
+/// The textures that go with the size of the canvas.
+fn Machine.furnish(mut m: Machine, owner: u64, width: u32, height: u32) needs { bgpu.Gpu, std.Log } {
+    for i in 0..m.rooms.len() {
+        if m.rooms[i].id.owner != owner || (m.rooms[i].width == width && m.rooms[i].height == height) { continue }
+        if m.rooms[i].texture is .Some(t) { m.opened[0].device.drop(t) }
+        if std.Map.lookup(m.things, m.rooms[i].id) is .Some(.View(v)) { m.opened[0].device.drop(v) }
+        let size = bgpu_types.Extent3d { width, height, depth_or_array_layers: 1 }
+        let (samples, format) = (m.rooms[i].samples, m.rooms[i].format)
+        let t = m.opened[0].device.create_texture(
+            label: "attachment", size: size, sample_count: samples, format: format, usage: bgpu_types.TextureUsages.RENDER_ATTACHMENT,
+        )
+        m.rooms[i].texture = .Some(t)
+        m.rooms[i].width = width
+        m.rooms[i].height = height
+        let v = m.opened[0].device.create_view(t)
+        m.keep(m.rooms[i].id, .View(v))
+    }
+}
+
+fn Machine.draw(mut m: Machine, owner: u64, commands: [webgpu.Command], seconds: f64) -> webgpu.Drawn needs { bgpu.Gpu, std.Log } {
+    let .Some(i) = m.stage_of(owner) else { return .Later }
+    let g = m.stages[i].ground
+    if g.width == 0 || g.height == 0 { return .Later }
+    m.moment_of(owner)
+    let now = webgpu.Id { owner, number: webgpu.NOW }
+    if m.buffer(now) is .Some(b) {
+        let moment = webgpu.Data.new().f32s([g.width.to_f64(), g.height.to_f64(), g.scale, seconds])
+        m.opened[0].device.write_buffer(b, 0, moment.bytes)
+    }
+    m.furnish(owner, g.width, g.height)
+    if m.stages[i].picture is .Some(t) {
+        m.draw_on(owner, t, commands)
+        let wrong = m.complaints()
+        return if wrong.is_empty() { .Shown } else { .Wrong(wrong[0].text.clone()) }
+    }
+    let frame = try { m.stages[i].surface[0].get_current_texture(m.opened[0].device)? } catch { why => {
+        // The next one will do.
+        if why is .Outdated || why is .Lost { m.configure(i) }
+        let wrong = m.complaints()
+        return if why is .Validation && !wrong.is_empty() { .Wrong(wrong[0].text.clone()) } else { .Later }
+    } }
+    m.draw_on(owner, frame.texture(), commands)
+    let wrong = m.complaints()
+    // What was shown before is better than half a picture.
+    if wrong.is_empty() { frame.present(m.stages[i].surface[0], m.opened[0].device) } else { frame.discard(m.stages[i].surface[0], m.opened[0].device) }
+    m.go_on()
+    if wrong.is_empty() { .Shown } else { .Wrong(wrong[0].text.clone()) }
+}
+
+fn Machine.draw_on(mut m: Machine, owner: u64, texture: bgpu.Texture, commands: [webgpu.Command]) needs { bgpu.Gpu, std.Log } {
+    let id = webgpu.Id { owner, number: webgpu.VIEW }
+    m.keep(id, .View(m.opened[0].device.create_view(texture)))
+    m.submit(commands)
+    m.drop(id)
+}
+
+/// The picture of a canvas in memory.
+fn Machine.pixels(mut m: Machine, owner: u64) -> Option<webgpu.Pixels> needs { bgpu.Gpu, std.Log } {
+    let .Some(i) = m.stage_of(owner) else { return .None }
+    let .Some(t) = m.stages[i].picture else { return .None }
+    let (width, height) = (t.width(), t.height())
+    // A row in a buffer is a multiple of 256 bytes.
+    let row = (width * 4 + 255) / 256 * 256
+    let b = m.opened[0].device.create_buffer(size: row.to_u64() * height.to_u64(), usage: bgpu_types.BufferUsages.COPY_DST | bgpu_types.BufferUsages.MAP_READ)
+    let e = m.opened[0].device.create_command_encoder()
+    e.copy_texture_to_buffer(.{ texture: t }, .{ buffer: b, layout: .{ bytes_per_row: .Some(row) } }, t.size())
+    let _ = m.opened[0].device.submit([e.finish()])
+    let got: Option<Vec<u8>> = try { m.opened[0].device.read_buffer(b)? }
+    m.opened[0].device.drop(b)
+    let .Some(bytes) = got else { return .None }
+    // Blue comes first in most.
+    let (red, blue): (u64, u64) = if m.shown is .Bgra8Unorm { (2, 0) } else { (0, 2) }
+    let rgba: Vec<u8> = Vec.with_capacity(width.to_u64() * height.to_u64() * 4)
+    for y in 0..height.to_u64() {
+        for x in 0..width.to_u64() {
+            let at = y * row.to_u64() + x * 4
+            rgba.push(bytes[at + red])
+            rgba.push(bytes[at + 1])
+            rgba.push(bytes[at + blue])
+            rgba.push(bytes[at + 3])
+        }
+    }
+    .Some(webgpu.Pixels { width, height, rgba })
+}

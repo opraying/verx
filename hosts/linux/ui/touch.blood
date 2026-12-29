@@ -1,0 +1,187 @@
+/// A finger on a touch screen is `ui_host.Finger`, as on a phone. GTK's own views hear of it too: a scrolled window that begins to
+/// scroll takes it, and the app hears that it is gone. What the app drags or swipes with it, it takes for itself in the same way.
+namespace ui_gtk
+
+/// The finger that is down.
+@derive(Copy)
+struct Touch {
+    /// The gesture of the surface that tells of it.
+    gesture: glib.Ref
+    /// Where it went down and when, until it moves or a menu comes of it.
+    rests: Option<(f64, f64, f64)>
+    /// Where it went down.
+    from: (f64, f64)
+    /// It went down on something that has its own use for it.
+    held: bool
+    /// Nobody else hears of it any more.
+    ours: bool = false
+    /// It rested on this text and chooses words there, from where it was then.
+    picks: Option<(u32, f64, f64)> = .None
+}
+
+/// As long as GTK waits, in milliseconds.
+const LONG: f64 = 500.0
+
+fn by_finger(signal: glib.Signal) -> bool needs { Kit } {
+    let .Some(from) = signal.object_at<gtk.EventController>(0) else { return false }
+    defer from.release()
+    let .Some(d) = kept_some(from.get().current_event_device()) else { return false }
+    d.source() == .Touchscreen
+}
+
+fn finger_down<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, signal: glib.Signal) needs { Kit, Views } {
+    let .Some(from) = signal.object_at<gtk.Gesture>(0) else { return }
+    app.scene.by_touch = true
+    let under = app.scene.hit_on(at.surface, at.x, at.y)
+    let held = under is .Some(n) && (app.scene.is_control(n) || app.scene.is_selectable(n))
+    // The gesture lives as long as its surface.
+    at.touch = .Some(Touch { gesture: from.get().handle(), rests: .Some((at.x, at.y, clock().to_f64())), from: (at.x, at.y), held })
+    from.release()
+    at.glide = .None
+    Views.lend_finger([], 0.0, 0.0)
+    at.hand.down(mut app, at.surface, at.x, at.y)
+}
+
+fn finger_moved<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { Kit, Views } {
+    let .Some(t) = at.touch else { return }
+    let .Some((x, y)) = glib.Handle.wrap<gtk.Gesture>(t.gesture).bounding_box_center() else { return }
+    if t.picks is .Some((node, x0, y0)) { Views.pick_words(at.surface, node, (x0, y0), (x, y)); return }
+    if t.rests is .Some((x0, y0, _)) && (x - x0).abs().max((y - y0).abs()) > SLACK {
+        t.rests = .None
+        let under = app.scene.hit_on(at.surface, x0, y0)
+        if under is .Some(n) { Views.lend_finger(app.scene.path(n), x - x0, y - y0) }
+    }
+    at.touch = .Some(t)
+    let dy = y - at.y
+    app.note(clock().to_f64(), ui_host.Held { clicks: 1 })
+    if at.tug is .Some(g) && g.freed is .None {
+        at.y = y
+        let _ = pulled(app, mut at, dy)
+        return
+    }
+    at.hand.moved(mut app, x, y)
+    // It pulls from where it began to move, if that was down and nothing else wants it.
+    let (down, across) = (y - t.from.1, (x - t.from.0).abs())
+    if !t.ours && t.rests is .None && down > SLACK && down > across && at.hand.stills(app).is_empty() && pulled(app, mut at, down) {
+        at.hand.gone(mut app)
+        keep_finger(mut at)
+        at.x = x
+        at.y = y
+        return
+    }
+    if !at.hand.stills(app).is_empty() { keep_finger(mut at) }
+}
+
+/// From here on it is no press on a control and scrolls nothing.
+fn keep_finger(mut at: Stage) needs { Kit } {
+    let .Some(t) = at.touch else { return }
+    if t.ours { return }
+    t.ours = true
+    at.touch = .Some(t)
+    let _ = glib.Handle.wrap<gtk.Gesture>(t.gesture).set_state(.Claimed)
+}
+
+fn finger_up<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, x: f64, y: f64) needs { Kit, ui_host.Platform, Views } {
+    let .Some(t) = at.touch else { return }
+    at.touch = .None
+    let surface = at.surface
+    if t.picks is .Some((node, _, _)) { Views.offer_copy(node); return }
+    lets_go(mut app, mut at)
+    // A tap beside a field ends typing; a finger that scrolls does not.
+    if at.hand.up(mut app, x, y) && !t.held {
+        if app.scene.focused() is .Some(_) { Views.unfocus(surface) }
+        Views.unselect()
+    }
+}
+
+/// A scrolled window took it, or a second one came down.
+fn finger_gone<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { Kit } {
+    if at.touch is .None { return }
+    at.touch = .None
+    at.hand.gone(mut app)
+}
+
+/// Milliseconds until something becomes of a finger, or of what one moved.
+fn finger_due(at: Stage) -> f64 needs { Kit } {
+    let now = clock().to_f64()
+    let rests = if at.touch is .Some(t) && t.rests is .Some((_, _, since)) { (since + LONG - now).max(0.0) } else { FOREVER }
+    rests.min(at.hand.due(now) ?? FOREVER)
+}
+
+/// One that rested opens the menu of what is under it, or lifts it; what was swiped runs on.
+fn finger_waits<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage) needs { Kit, Views } {
+    let now = clock().to_f64()
+    if at.touch is .Some(t) && t.rests is .Some((x, y, since)) && now >= since + LONG {
+        at.touch = .Some(Touch { gesture: t.gesture, rests: .None, from: t.from, held: t.held, ours: t.ours })
+        app.note(now, ui_host.Held {})
+        if at.hand.rested(mut app) { keep_finger(mut at) }
+        else if app.scene.hit_on(at.surface, x, y) is .Some(n) && app.scene.is_selectable(n) {
+            at.hand.gone(mut app)
+            keep_finger(mut at)
+            at.touch = .Some(Touch { gesture: t.gesture, rests: .None, from: t.from, held: true, ours: true, picks: .Some((n, x, y)) })
+            Views.unselect()
+            Views.pick_words(at.surface, n, (x, y), (x, y))
+        }
+    }
+    if at.hand.is_rolling() { at.hand.run(mut app, now) }
+}
+fn GtkHost.lend_finger(mut h: GtkHost, path: [u32], dx: f64, dy: f64) needs { Kit } {
+    // The next finger begins anew.
+    for node in std.mem.take(mut h.stilled) { let n = h.nodes[node.to_u64()]; if n.live && n.role == .Scroll { glib.Handle.wrap<gtk.ScrolledWindow>(n.control).set_kinetic_scrolling(true) } }
+    let given = false
+    for node in path {
+        let n = h.nodes[node.to_u64()]
+        if !n.live || n.role != .Scroll { continue }
+        let w = glib.Handle.wrap<gtk.ScrolledWindow>(n.control)
+        let across = dx.abs() > dy.abs()
+        let a = kept(if across { w.hadjustment() } else { w.vadjustment() })
+        let (left, room) = (a.value() - a.lower(), a.upper() - a.page_size() - a.value())
+        let goes = !given && (if (if across { dx } else { dy }) > 0.0 { left } else { room }) > 0.5
+        if goes { given = true } else { w.set_kinetic_scrolling(false); h.stilled.push(node) }
+    }
+}
+/// GTK selects text with a mouse only. This is from the word at one place to that at another.
+fn GtkHost.pick_words(h: GtkHost, surface: u32, node: u32, from: (f64, f64), to: (f64, f64)) needs { Kit } {
+    let .Some(l) = h.nodes[node.to_u64()].label() else { return }
+    let layout = l.layout()
+    let (left, top) = l.layout_offsets()
+    let text = l.text()
+    let bounds = (4294967295u64, 0u64)
+    for (x, y) in [from, to] {
+        let .Some((x, y)) = widget(h.nodes[surface.to_u64()].raw).translate_coordinates(l, x, y) else { continue }
+        // Beside the words it is the nearest, which is there also where the answer is none.
+        let at = match layout.get().xy_to_index(fine(x - left.to_f64()), fine(y - top.to_f64())) { .Some((i, _)) => i.to_u64(), .None => if y < top.to_f64() { 0 } else { text.len() } }
+        let (a, b) = word_at(text, at)
+        bounds = (std.num.min(bounds.0, a), std.num.max(bounds.1, b))
+    }
+    layout.release()
+    l.select_region(bounds.0.to_i32(), bounds.1.to_i32())
+}
+
+/// The menu GTK has for it, with Copy.
+fn GtkHost.offer_copy(h: GtkHost, node: u32) needs { Kit } {
+    if h.nodes[node.to_u64()].label() is .Some(l) && l.selection_bounds() is .Some(_) { let _ = l.as_gtk_widget().activate_action("menu.popup", .None) }
+}
+
+/// Where the word that has the byte `at` begins and ends, in letters. Signs and those of Chinese and Japanese are for themselves.
+fn word_at(text: str, at: u64) -> (u64, u64) {
+    let letters = [c for c in text.chars()]
+    let (here, bytes) = (0u64, 0u64)
+    for i in 0..letters.len() {
+        if bytes <= at { here = i }
+        let c = letters[i]
+        bytes += if c < 0x80u32 { 1 } else if c < 0x800u32 { 2 } else if c < 0x10000u32 { 3 } else { 4 }
+    }
+    if letters.is_empty() { return (0, 0) }
+    let (from, to) = (here, here + 1)
+    if !joins(letters[here]) { return (from, to) }
+    while from > 0 && joins(letters[from - 1]) { from -= 1 }
+    while to < letters.len() && joins(letters[to]) { to += 1 }
+    (from, to)
+}
+
+/// Whether it makes a word with those beside it.
+fn joins(c: u32) -> bool {
+    if c < 0x80u32 { return c >= 48u32 && c <= 57u32 || c >= 65u32 && c <= 90u32 || c >= 97u32 && c <= 122u32 || c == 95u32 || c == 39u32 }
+    c >= 0xC0u32 && !(c >= 0x2000u32 && c <= 0x206Fu32) && !(c >= 0x2E80u32 && c < 0xAC00u32) && !(c >= 0xF900u32 && c <= 0xFAFFu32) && !(c >= 0xFF00u32 && c <= 0xFFEFu32) && c < 0x1F000u32
+}

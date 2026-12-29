@@ -1,0 +1,593 @@
+/// Flame graph engine, `ui_host.Drawing` renderer, and interactive view.
+/// Ported from `opraying/o11y/O11y/flame.mbt` + `flame_view.mbt` with
+/// `Viewport1D` zoom/pan/undo, breadcrumb bar, and keyboard navigation.
+namespace ui_o11y
+
+@derive(Eq)
+pub struct ProfileNode {
+    pub name: str,
+    pub value: f64 = 0.0,
+    pub children: Vec<ProfileNode> = [],
+}
+
+pub fn ProfileNode.make(name: str) -> ProfileNode {
+    ProfileNode { name: name.clone(), value: 0.0, children: [] }
+}
+
+pub fn ProfileNode.self_value(n: ProfileNode) -> f64 {
+    let sum = 0.0
+    for c in n.children { sum += c.value }
+    (n.value - sum).max(0.0)
+}
+
+fn profile_insert(mut node: ProfileNode, stack: [str], depth: u64, delta: f64) {
+    node.value += delta
+    if depth >= stack.len() { return }
+    let name = stack[depth]
+    for i in 0..node.children.len() {
+        if node.children[i].name == name {
+            profile_insert(mut node.children[i], stack, depth + 1, delta)
+            return
+        }
+    }
+    let child = ProfileNode.make(name.clone())
+    profile_insert(mut child, stack, depth + 1, delta)
+    node.children.push(child)
+}
+
+fn parse_count(raw: str) -> f64 {
+    let (sign, result, frac_div, in_exp, exp_sign, exp_val, seen) = (1.0f64, 0.0f64, 0.0f64, false, 1i32, 0i32, false)
+    for i in 0..raw.len() {
+        let ch = raw.byte(i)
+        if ch == '-' && !seen {
+            sign = -1.0
+        } else if ch == '+' && !seen {
+        } else if ch == 'e' || ch == 'E' {
+            in_exp = true
+        } else if in_exp {
+            if ch == '-' { exp_sign = -1 } else if ch >= '0' && ch <= '9' {
+                exp_val = exp_val * 10 + (ch - '0').to_i32()
+                seen = true
+            }
+        } else if ch == '.' {
+            frac_div = 10.0
+        } else if ch >= '0' && ch <= '9' {
+            seen = true
+            let d = (ch - '0').to_f64()
+            if frac_div > 0.0 {
+                result += d / frac_div
+                frac_div *= 10.0
+            } else {
+                result = result * 10.0 + d
+            }
+        }
+    }
+    if !seen { return 0.0 }
+    let scaled = result
+    let exp = exp_sign * exp_val
+    while exp > 0 { scaled *= 10.0; exp -= 1 }
+    while exp < 0 { scaled /= 10.0; exp += 1 }
+    sign * scaled
+}
+
+/// Parse `flamegraph.pl` folded stacks: `frame;frame;frame count` per line.
+pub fn profile_from_folded(text: str) -> ProfileNode {
+    let root = ProfileNode.make("all")
+    for line in text.split("\n") {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let last_space: Option<u64> = .None
+        for i in 0..trimmed.len() {
+            let b = trimmed.byte(i)
+            if b == ' ' || b == '\t' { last_space = .Some(i) }
+        }
+        let .Some(sp) = last_space else { continue }
+        if sp == 0 { continue }
+        let count = parse_count(trimmed[sp + 1..trimmed.len()].trim())
+        if count <= 0.0 { continue }
+        let stack: Vec<str> = []
+        let stack_part = trimmed[0..sp].clone()
+        for seg in stack_part.split(";") {
+            let s = seg.trim()
+            if !s.is_empty() { stack.push(s.clone()) }
+        }
+        if stack.is_empty() { continue }
+        profile_insert(mut root, stack, 0, count)
+    }
+    root
+}
+
+/// Build a profile from explicit `(stack_root_to_leaf, samples)`.
+pub fn profile_from_stacks(stacks: [(Vec<str>, f64)]) -> ProfileNode {
+    let root = ProfileNode.make("all")
+    for (stack, count) in stacks {
+        if !stack.is_empty() && count > 0.0 {
+            profile_insert(mut root, stack, 0, count)
+        }
+    }
+    root
+}
+
+/// Sort children descending by total value.
+pub fn sort_profile(mut node: ProfileNode) {
+    let i: u64 = 1
+    while i < node.children.len() {
+        let j = i
+        while j > 0 && node.children[j - 1].value < node.children[j].value {
+            let tmp = node.children[j - 1].clone()
+            node.children[j - 1] = node.children[j].clone()
+            node.children[j] = tmp
+            j -= 1
+        }
+        i += 1
+    }
+    for k in 0..node.children.len() {
+        sort_profile(mut node.children[k])
+    }
+}
+
+pub fn profile_depth(node: ProfileNode) -> u64 {
+    let best: u64 = 0
+    for c in node.children {
+        let d = profile_depth(c)
+        if d > best { best = d }
+    }
+    1 + best
+}
+
+@derive(Eq)
+pub struct FlameFrame {
+    pub name: str,
+    pub module_name: str,
+    pub depth: u64,
+    pub x: f64,
+    pub w: f64,
+    pub y: f64,
+    pub h: f64,
+    pub value: f64,
+    pub self_value: f64,
+}
+
+fn flame_walk(
+    node: ProfileNode,
+    depth: u64,
+    x: f64,
+    w: f64,
+    row_h: f64,
+    top_y: f64,
+    mod_label: str,
+    mut out: Vec<FlameFrame>,
+) {
+    let mod_name = if depth <= 1 { node.name.clone() } else if depth == 3 { node.name.clone() } else { mod_label.clone() }
+    out.push(FlameFrame {
+        name: node.name.clone(),
+        module_name: mod_name.clone(),
+        depth,
+        x,
+        w,
+        y: top_y + depth.to_f64() * row_h,
+        h: (row_h - 1.5).max(2.0),
+        value: node.value,
+        self_value: node.self_value(),
+    })
+    if node.value <= 0.0 { return }
+    let cx = x
+    for c in node.children {
+        let cw = w * (c.value / node.value)
+        if cw >= 0.8 {
+            flame_walk(c, depth + 1, cx, cw, row_h, top_y, mod_name, mut out)
+        }
+        cx += cw
+    }
+}
+
+/// Lay out a profile tree top-down (icicle) over width `total_w`.
+pub fn flame_layout(root: ProfileNode, total_w: f64, top_y: f64 = 4.0, row_h: f64 = 20.0) -> Vec<FlameFrame> {
+    let out: Vec<FlameFrame> = []
+    if root.value <= 0.0 || total_w <= 0.0 { return out }
+    flame_walk(root, 0, 0.0, total_w, row_h, top_y, root.name, mut out)
+    out
+}
+
+/// Warm flame palette (`0xRRGGBBAA`).
+pub fn flame_palette() -> [u32; 8] {
+    [
+        0xE76F51FF,
+        0xF4A261FF,
+        0xE9C46AFF,
+        0x2A9D8FFF,
+        0x52B788FF,
+        0x4EA8DEFF,
+        0x9B72CFFF,
+        0xF28482FF,
+    ]
+}
+
+fn collect_self(node: ProfileNode, mut names: Vec<str>, mut totals: Vec<f64>) {
+    let self_v = node.self_value()
+    if self_v > 0.0 && node.name != "all" {
+        let found: Option<u64> = .None
+        for i in 0..names.len() {
+            if names[i] == node.name { found = .Some(i); break }
+        }
+        match found {
+            .Some(i) => { totals[i] += self_v }
+            .None => { names.push(node.name.clone()); totals.push(self_v) }
+        }
+    }
+    for c in node.children {
+        collect_self(c, mut names, mut totals)
+    }
+}
+
+/// Top functions aggregated by self samples, descending.
+pub fn top_functions(root: ProfileNode, limit: u64 = 10) -> Vec<(str, f64)> {
+    let names: Vec<str> = []
+    let totals: Vec<f64> = []
+    collect_self(root, mut names, mut totals)
+    let i: u64 = 1
+    while i < names.len() {
+        let j = i
+        while j > 0 && totals[j - 1] < totals[j] {
+            let tn = names[j - 1].clone()
+            let tv = totals[j - 1]
+            names[j - 1] = names[j].clone()
+            totals[j - 1] = totals[j]
+            names[j] = tn
+            totals[j] = tv
+            j -= 1
+        }
+        i += 1
+    }
+    let n = std.num.min(names.len(), limit)
+    [(names[k].clone(), totals[k]) for k in 0..n]
+}
+
+/// Total samples matched by `needle` (non-overlapping top matches).
+pub fn matched_value(node: ProfileNode, needle: str) -> f64 {
+    if needle.is_empty() { return 0.0 }
+    if contains_ci(node.name, needle) { return node.value }
+    let sum = 0.0
+    for c in node.children { sum += matched_value(c, needle) }
+    sum
+}
+
+/// Static base layer of flame graph frames (cached across hover moves). Without `colors` it is drawn in those of `flame_palette`,
+/// the same in every skin.
+pub fn draw_flame_base(
+    mut c: ui_host.Drawing,
+    frames: [FlameFrame],
+    plot: ui_charts.Plot,
+    highlight: str,
+    colors: Option<ui_charts.Colors> = .None,
+) {
+    let warm = flame_palette()
+    let pal: Vec<u32> = [one for one in warm]
+    let (root, pale) = (0x64748BFFu32, 0x94A3B8FFu32)
+    if colors is .Some(own) {
+        // Nothing in a profile has failed.
+        let clear = calm(own)
+        pal = clear.series.clone()
+        root = own.muted
+        pale = own.muted
+    }
+    let has_q = !highlight.is_empty()
+    c.group() { mut c =>
+        c.clip(.Rect { x: plot.x, y: plot.y, width: plot.width, height: plot.height })
+        for f in frames {
+            if f.w < 1.0 { continue }
+            let matched = !has_q || contains_ci(f.name, highlight) || contains_ci(f.module_name, highlight)
+            let base = if f.depth == 0 { root } else { pal[hash_str(f.name).to_u64() % pal.len()] }
+            let fill = if matched { base } else { ui_charts.faded(pale, 0.32) }
+            let x = plot.x + f.x + 0.5
+            let y = plot.y + f.y
+            let w = (f.w - 1.0).max(1.0)
+            round_box(mut c, x, y, w, f.h, 2.0, fill)
+            if w >= 34.0 {
+                let max_chars = std.f64.floor((w - 8.0) / 6.2).to_u64()
+                let label = cut(f.name, std.num.max(max_chars, 1))
+                let ink = ink_on(fill)
+                // What is pale lets the ground through, so its words are those for the ground.
+                if colors is .Some(own) { ink = if matched { ink_over(fill, own) } else { own.text } }
+                says(mut c, label, x + 4.0, y + f.h - 4.5, 10.5, .Start, ink)
+            }
+        }
+    }
+}
+
+/// Interactive hover outline overlay for the flame graph.
+pub fn draw_flame_hover(
+    mut c: ui_host.Drawing,
+    frames: [FlameFrame],
+    plot: ui_charts.Plot,
+    hover: Option<(str, u64, f64)>,
+    colors: ui_charts.Colors,
+) {
+    let .Some((hn, hd, hx)) = hover else { return }
+    for f in frames {
+        if f.w >= 1.0 && f.name == hn && f.depth == hd && (f.x - hx).abs() < 0.5 {
+            let x = plot.x + f.x + 0.5
+            let y = plot.y + f.y
+            let w = (f.w - 1.0).max(1.0)
+            c.stroke(
+                .Round { x: x + 0.5, y: y + 0.5, width: (w - 1.0).max(1.0), height: (f.h - 1.0).max(1.0), radius: 2.0 },
+                ui_host.Pen { width: 1.5, paint: .Color(colors.text) },
+            )
+            return
+        }
+    }
+}
+
+/// Combined flame graph renderer (kept for tests).
+pub fn draw_flame(
+    mut c: ui_host.Drawing,
+    frames: [FlameFrame],
+    plot: ui_charts.Plot,
+    highlight: str,
+    hover: Option<(str, u64, f64)>,
+    colors: ui_charts.Colors,
+) {
+    draw_flame_base(mut c, frames, plot, highlight, .Some(colors.clone()))
+    draw_flame_hover(mut c, frames, plot, hover, colors)
+}
+
+@derive(bind.Pack)
+struct FlameState {
+    view: Viewport1D = Viewport1D { min_span: 0.00001 },
+    zoom_name: str = "",
+    hover_name: str = "",
+    hover_depth: u64 = 0,
+    hover_x: f64 = 0.0,
+    hover_val: f64 = 0.0,
+    hover_self: f64 = 0.0,
+    has_hover: bool = false,
+    px: f64 = 0.0,
+    py: f64 = 0.0,
+    drag_from: f64 = 0.0,
+    swipe_from: f64 = 0.0,
+    rolls: bool = false,
+    /// Whether it is the keys that read, and what they have led to.
+    keyed: bool = false,
+    said: str = "",
+}
+
+/// Which frame is read, or was last. After a zoom it lies elsewhere, but it has its name and its level still.
+fn FlameState.at(st: FlameState, frames: [FlameFrame]) -> Option<u64> {
+    let same: Option<u64> = .None
+    for i in 0..frames.len() {
+        let f = frames[i]
+        if f.name != st.hover_name || f.depth != st.hover_depth { continue }
+        if (f.x - st.hover_x).abs() < 0.5 { return .Some(i) }
+        if same is .None { same = .Some(i) }
+    }
+    same
+}
+
+fn FlameState.reads(mut st: FlameState, f: FlameFrame) {
+    st.has_hover = true
+    st.hover_name = f.name.clone()
+    st.hover_depth = f.depth
+    st.hover_x = f.x
+    st.hover_val = f.value
+    st.hover_self = f.self_value
+}
+
+fn FlameState.let_go(mut st: FlameState) {
+    st.has_hover = false
+    st.keyed = false
+    st.said = ""
+}
+
+/// Where an arrow leads from the frame `from`: up to the caller, down to its first call, or to the one beside it on its level.
+fn flame_step(frames: [FlameFrame], from: u64, key: str) -> Option<u64> {
+    let f = frames[from]
+    let best: Option<u64> = .None
+    for i in 0..frames.len() {
+        let g = frames[i]
+        let fits = match key {
+            "ArrowUp" => g.depth + 1 == f.depth && g.x <= f.x + 0.5 && g.x + g.w > f.x + 0.5
+            "ArrowDown" => g.depth == f.depth + 1 && g.x >= f.x - 0.5 && g.x < f.x + f.w - 0.5
+            "ArrowLeft" => g.depth == f.depth && g.x < f.x - 0.5
+            _ => g.depth == f.depth && g.x > f.x + 0.5
+        }
+        if !fits { continue }
+        let nearer = match best { .Some(b) => if key == "ArrowLeft" { g.x > frames[b].x } else { g.x < frames[b].x }, .None => true }
+        if nearer { best = .Some(i) }
+    }
+    best
+}
+
+/// What a screen reader says of a frame.
+fn flame_reading(f: FlameFrame, total: f64) -> str {
+    "${f.name}, ${fixed1(f.value / total * 100.0)}%, itself ${fixed1(f.self_value / total * 100.0)}%, level ${f.depth + 1}"
+}
+
+fn FlameState.visible_frames(st: FlameState, root: ProfileNode, width: f64, row_h: f64) -> Vec<FlameFrame> {
+    let span = st.view.span()
+    let total = width / span
+    let shift = st.view.lo * total
+    let out: Vec<FlameFrame> = []
+    for f in flame_layout(root, total, 4.0, row_h) {
+        let x0 = (f.x - shift).max(0.0)
+        let x1 = (f.x + f.w - shift).min(width)
+        if x1 - x0 >= 0.8 {
+            out.push(FlameFrame { name: f.name.clone(), module_name: f.module_name.clone(), depth: f.depth, x: x0, w: x1 - x0, y: f.y, h: f.h, value: f.value, self_value: f.self_value })
+        }
+    }
+    out
+}
+
+/// Interactive flame graph component: click a frame to zoom, drag to pan,
+/// pinch/wheel to zoom, breadcrumb with Undo/Reset, double-click or Escape to reset. The arrows go from frame to frame and
+/// say what is there, Return zooms to it; with Shift they pan and zoom, as + and - do.
+pub fn flame_chart(
+    mut u: ui.Ui,
+    name: str,
+    root: ProfileNode,
+    colors: ui_charts.Colors,
+    width: f64,
+    highlight: str = "",
+    row_h: f64 = 20.0,
+) {
+    let height = (profile_depth(root).to_f64() * row_h + 10.0).max(48.0)
+    let plot = ui_charts.Plot { width: width.max(16.0), height }
+    u.with_state(FlameState {}) { mut u, mut st =>
+        let frames = st.visible_frames(root, plot.width, row_h)
+        u.col("w-full gap-1.5") { mut u =>
+            // Zoom breadcrumb bar
+            if !st.view.is_full() {
+                let pct = fixed1(st.view.span() * 100.0)
+                let label = if st.zoom_name.is_empty() { "Zoomed ($pct%)" } else { "Focus: ${st.zoom_name} ($pct%)" }
+                u.row("w-full items-center justify-between px-1 transition-[opacity/hover] starting:opacity-0") { mut u =>
+                    u.text(label, "text-[11px] font-mono text-muted-foreground tabular-nums")
+                    u.row("items-center gap-1.5") { mut u =>
+                        if ui_kit.button(mut u, ui_kit.Button { label: "Undo", kind: .Ghost, size: .Sm }) {
+                            let _ = st.view.undo()
+                            if st.view.is_full() { st.zoom_name = "" }
+                        }
+                        if ui_kit.button(mut u, ui_kit.Button { label: "Reset", kind: .Ghost, size: .Sm }) {
+                            st.view.reset()
+                            st.zoom_name = ""
+                        }
+                    }
+                }
+            }
+            // With a key of its own it keeps the focus when the bar over it comes and goes.
+            u.item("frames") { mut u =>
+                let _ = u.pressable("relative shrink-0 rounded-md w-[${plot.width}px] h-[${height}px] cursor-pointer focus-visible:ring-2 focus-visible:ring-ring") { mut u =>
+                    if u.focus_within() == .Some(false) && st.keyed { st.let_go() }
+                    if u.pointed() is .Some(p) {
+                        if st.keyed { st.let_go() }
+                        match p {
+                            .Some((x, y)) => {
+                                let found = false
+                                for f in frames {
+                                    if x >= f.x && x < f.x + f.w && y >= f.y && y < f.y + f.h {
+                                        found = true
+                                        st.px = x.round()
+                                        st.py = y.round()
+                                        st.reads(f)
+                                        break
+                                    }
+                                }
+                                if !found && st.has_hover { st.has_hover = false }
+                            }
+                            .None => { if st.has_hover { st.has_hover = false } }
+                        }
+                    }
+                    if !st.view.is_full() && u.drag(ui_host.Grip { axis: .Horizontal }) is .Some(d) {
+                        if d.phase == .Start { st.drag_from = 0.0; st.view.keep() }
+                        st.view.pan_by((st.drag_from - d.gesture.dx) / plot.width)
+                        st.drag_from = d.gesture.dx
+                    }
+                    if !st.view.is_full() && u.swipe(.Rolling) is .Some(s) {
+                        if s.phase == .Start { st.swipe_from = 0.0; st.view.keep() }
+                        st.view.pan_by((st.swipe_from - s.gesture.dx) / plot.width)
+                        st.swipe_from = s.gesture.dx
+                    }
+                    if u.zoom() is .Some(z) {
+                        if z.phase == .Start { st.rolls = false; st.view.keep() } else if z.source == .Wheel && !st.rolls { st.rolls = true; st.view.keep() }
+                        if z.phase == .Move {
+                            st.view.zoom_at(std.num.clamp(z.x / plot.width, 0.0, 1.0), z.scale)
+                        }
+                    }
+                    if u.double_pressed() {
+                        st.view.reset()
+                        st.zoom_name = ""
+                    } else if u.pressed() {
+                        if st.has_hover && st.at(frames) is .Some(i) {
+                            let f = frames[i]
+                            let span = st.view.span()
+                            let a = st.view.lo + f.x / plot.width * span
+                            let b = st.view.lo + (f.x + f.w) / plot.width * span
+                            if b - a > 0.00001 {
+                                st.view.keep()
+                                st.view.set_clamped(a, b)
+                                st.zoom_name = f.name.clone()
+                                // It is as wide as everything now.
+                                st.hover_x = 0.0
+                                if st.keyed { st.px = plot.width / 2.0 }
+                            }
+                        }
+                        // Beside the frames there is nothing to press.
+                        u.take()
+                    }
+                    if u.key() is .Some(k) {
+                        let far = u.held().shift
+                        match k {
+                            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown" => {
+                                if far {
+                                    st.view.keep()
+                                    match k {
+                                        "ArrowLeft" => st.view.pan_by(-0.15)
+                                        "ArrowRight" => st.view.pan_by(0.15)
+                                        "ArrowUp" => st.view.zoom_at(0.5, 1.5)
+                                        _ => st.view.zoom_at(0.5, 1.0 / 1.5)
+                                    }
+                                    st.let_go()
+                                } else if !frames.is_empty() {
+                                    let to: u64 = 0
+                                    if st.at(frames) is .Some(i) { to = if st.has_hover { flame_step(frames, i, k) ?? i } else { i } }
+                                    let f = frames[to]
+                                    st.reads(f)
+                                    st.px = (f.x + f.w / 2.0).round()
+                                    st.py = f.y + f.h
+                                    st.keyed = true
+                                    st.said = flame_reading(f, root.value.max(1.0))
+                                }
+                                u.take()
+                            }
+                            "+" | "=" => { st.view.keep(); st.view.zoom_at(0.5, 1.5); st.let_go(); u.take() }
+                            "-" => { st.view.keep(); st.view.zoom_at(0.5, 1.0 / 1.5); st.let_go(); u.take() }
+                            "Backspace" => {
+                                if st.view.undo() {
+                                    if st.view.is_full() { st.zoom_name = "" }
+                                    u.take()
+                                }
+                            }
+                            "Escape" | "0" => {
+                                if !st.view.is_full() { st.view.reset(); st.zoom_name = ""; st.let_go(); u.take() } else if st.keyed { st.let_go(); u.take() }
+                            }
+                            _ => ()
+                        }
+                    }
+                    let hover_key: Option<(str, u64, f64)> = if st.has_hover {
+                        .Some((st.hover_name.clone(), st.hover_depth, st.hover_x))
+                    } else {
+                        .None
+                    }
+                    let fl_stamp = "fl:${root.value}:${plot.width.round().to_i64()}:${height.round().to_i64()}:${frames.len()}:${st.view.lo}:${st.view.hi}:$highlight:${colors.stamp()}"
+                    u.canvas_kept("absolute inset-0 w-full h-full", fl_stamp) { mut c =>
+                        draw_flame_base(mut c, frames, plot, highlight, .Some(colors.clone()))
+                    }
+                    let fl_ov_stamp = if st.has_hover {
+                        "fl-ov:${plot.width.round().to_i64()}:${height.round().to_i64()}:${st.hover_name}:${st.hover_depth}:${st.hover_x}:${colors.stamp()}"
+                    } else {
+                        "fl-ov:none"
+                    }
+                    u.canvas_kept("absolute inset-0 w-full h-full pointer-events-none", fl_ov_stamp) { mut c =>
+                        draw_flame_hover(mut c, frames, plot, hover_key, colors)
+                    }
+                    if st.has_hover {
+                        let total = root.value.max(1.0)
+                        tip_card(
+                            mut u,
+                            Tip {
+                                at: (st.px, .Some(st.py)),
+                                head: st.hover_name.clone(),
+                                rows: [
+                                    TipRow { label: "Total", value: "${fixed1(st.hover_val / total * 100.0)}% · ${st.hover_val.round().to_i64()}" },
+                                    TipRow { label: "Self", value: "${fixed1(st.hover_self / total * 100.0)}% · ${st.hover_self.round().to_i64()}" },
+                                    TipRow { label: "Depth", value: "${st.hover_depth}" },
+                                ],
+                            },
+                            plot,
+                        )
+                    }
+                }
+                u.label(name)
+                u.announces(st.said)
+            }
+        }
+    }
+}

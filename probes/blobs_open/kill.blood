@@ -1,0 +1,84 @@
+/// A real program that writes large files, and is killed with SIGKILL while it does: the folder opens the next time, and has the last one that it was told is written, or the one after it, whole.
+/// The tests of `blobs` stop it at each step, on a disk in memory; here it is the system that stops it, at any time.
+namespace blobs_open
+
+const SIZE: u64 = 8_000_000
+const MINUTE: u64 = 60_000_000_000
+
+bundle Here = { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio }
+
+struct Broken { what: str }
+
+/// The `n`th one says which it is, from its beginning to its end.
+fn large(n: u64) -> str { let one = "$n;"; one.repeat(SIZE / one.len()) }
+/// Which one there is, 0 for none. That it is whole `read` has seen to, by its sum.
+fn there(dir: str) -> u64 needs { std.sys.Clock, std.sys.Fs } fails { Broken } {
+    try { provide { blobs.Blobs.Folder(dir.clone()) } {
+        let .Some(p) = blobs.Blobs.read("a", 0, blobs.MOST)? else { return 0 }
+        let text = std.text.from_utf8_lossy(p.bytes.view_of())
+        let n = std.num.parse_u64(text.split(";")[0]) ?? 0
+        if n == 0 || text != large(n) { fail Broken { what: "what is there is none that was written" } }
+        n
+    } } catch {
+        Broken { what } => fail Broken { what }
+        blobs.Unusable.Damaged { file } => fail Broken { what: "the folder does not open: $file is damaged" }
+        blobs.Unusable.Taken => fail Broken { what: "the one that was killed has the folder still" }
+        blobs.Unusable.Disk { text } => fail Broken { what: text }
+        blobs.Error.Other { text } => fail Broken { what: text }
+        _ => fail Broken { what: "it cannot be read" }
+    }
+}
+
+/// `write DIR`: one after the other, until it is killed. It says each that it was told is written.
+fn writes(dir: str) -> u8 needs { Here } {
+    let n = there(dir) catch { Broken { what } => { std.sys.Stdio.eprintln(what); return 1 } }
+    try { provide { blobs.Blobs.Folder(dir.clone()) } { loop {
+        n += 1
+        let text = large(n)
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str("begins $n\n")) catch { _ => return 1 }
+        let _ = blobs.Blobs.write("a", "text/plain", .Always, text)?
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str("wrote $n\n")) catch { _ => return 1 }
+    } } } catch { _ => { std.sys.Stdio.eprintln("it could not write in $dir"); 1 } }
+}
+
+/// `kill 40`: so many times. 0 if all is well.
+fn killed_often(times: u64) -> u8 needs { Here } {
+    let dir = "${std.sys.temp_dir()}/blobs_kill_${std.sys.Clock.wall().ns}"
+    defer { std.sys.Fs.remove_tree(dir) ?? () }
+    let halves = 0u64
+    let last = 0u64
+    for i in 0..times {
+        // From at once to a tenth of a second after it began one.
+        let after = (i * 37 % 100) * 1_000_000
+        let wrote = one_killed(dir, after) catch { Broken { what } => { std.sys.Stdio.eprintln("at $i: $what"); return 1 } }
+        // Before the folder is opened again, which takes it away.
+        if (std.sys.Fs.list(dir) ?? []).any({ f => f.name.contains(".blood-tmp-") }) { halves += 1 }
+        let now = there(dir) catch { Broken { what } => { std.sys.Stdio.eprintln("at $i: $what"); return 1 } }
+        let least = std.num.max(last, wrote)
+        if now < least || now > least + 1 { std.sys.Stdio.eprintln("at $i: number $least was written, and number $now is there"); return 1 }
+        last = now
+    }
+    std.sys.Stdio.eprintln("killed $times times, ${halves} of them with one half written; number $last is there, and whole")
+    if halves == 0 { std.sys.Stdio.eprintln("none was half written, so this has shown nothing"); return 1 }
+    0
+}
+/// The number of the last one that it said is written, 0 if it said none.
+fn one_killed(dir: str, after: u64) -> u64 needs { Here } fails { Broken } {
+    let cmd = std.sys.command(std.sys.Process.self_path() catch { e => fail Broken { what: "$e" } })
+    for a in ["write", dir.clone()] { std.sys.arg(mut cmd, a) }
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { e => fail Broken { what: "$e" } }
+    let said = std.bytes.Bytes.new()
+    let trouble = try {
+        while !std.text.from_utf8_lossy(said.view_of()).contains("begins ") && c.read_stdout_within(mut said, MINUTE)? > 0 {}
+        std.sys.Clock.sleep(std.time.Duration { ns: after.to_i64() })
+        // If it was gone already, how it ended says so.
+        let _ = try std.sys.Process.kill(c.pid().to_u64(), std.sys.SIGKILL)
+        while c.read_stdout_within(mut said, MINUTE)? > 0 {}
+    }
+    if trouble is .Err(e) { c.abort(); fail Broken { what: "$e" } }
+    let end = c.close() catch { e => fail Broken { what: "$e" } }
+    if !(end.status is .Signal { number: 9 }) { fail Broken { what: "it ended by itself: ${end.stderr}" } }
+    let last = 0u64
+    for l in std.text.from_utf8_lossy(said.view_of()).split("\n") { if l.starts_with("wrote ") { last = std.num.parse_u64(l[6..l.len()]) ?? last } }
+    last
+}

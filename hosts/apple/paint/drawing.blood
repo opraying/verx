@@ -1,0 +1,436 @@
+/// Canvases: drawn with Core Graphics into an image the size of the canvas in pixels. Ported from `HostAppleCg` of
+/// mbt-ui-host.
+namespace ui_paint_ca
+
+/// No image is wider or higher than this, whatever the layout says.
+const MOST_PIXELS: f64 = 8192.0
+
+/// The image of `d` on a canvas of this size in points. `write` writes a text into the context, which counts y
+/// from the top. None if there is nothing to see.
+pub fn picture_of(d: ui_host.Drawing, width: f64, height: f64, scale: f64, ink: u32, write: |coregraphics.CgContext, ui_host.Lettering| -> () from { write }) -> Option<objc.Owned<coregraphics.CgImage>> needs { Paint } {
+    let .Some(made) = drawn(d, width, height, scale, ink, write) else { return .None }
+    let image = coregraphics.cg_bitmap_context_create_image(.Some(made.get()))
+    made.release()
+    image
+}
+
+/// The same before it is an image.
+pub fn drawn(d: ui_host.Drawing, width: f64, height: f64, scale: f64, ink: u32, write: |coregraphics.CgContext, ui_host.Lettering| -> () from { write }) -> Option<objc.Owned<coregraphics.CgContext>> needs { Paint } {
+    let (w, h) = (std.f64.ceil(width * scale).min(MOST_PIXELS), std.f64.ceil(height * scale).min(MOST_PIXELS))
+    if d.marks.is_empty() || w < 1.0 || h < 1.0 { return .None }
+    let .Some(made) = coregraphics.CgContext.bitmap(w.to_u64(), h.to_u64()) else { return .None }
+    paint_on(made.get(), d, width, height, scale, ink, write)
+    .Some(made)
+}
+
+fn set_fill_cached(c: coregraphics.CgContext, mut last_fill: Option<u32>, rgba: u32) needs { Paint } {
+    if last_fill == .Some(rgba) { return }
+    let color = cg_color_of(rgba)
+    c.set_fill_color_with_color(.Some(color.get()))
+    color.release()
+    last_fill = .Some(rgba)
+}
+
+fn cached_cg_color(mut cache: std.Map<u32, objc.Ref>, mut held: Vec<objc.Ref>, rgba: u32) -> coregraphics.CgColor needs { Paint } {
+    if std.Map.lookup(cache, rgba) is .Some(r) {
+        return r.to<coregraphics.CgColor>()
+    }
+    let made = cg_color_of(rgba).into_ref()
+    held.push(made)
+    let _ = std.Map.insert(mut cache, rgba, made)
+    made.to<coregraphics.CgColor>()
+}
+
+/// Replay `d` onto an existing bitmap context `c` (cleared first), avoiding per-frame
+/// context allocation, redundant `CGColor` creation, and `CGMutablePath` overhead for rects/circles.
+pub fn paint_on(c: coregraphics.CgContext, d: ui_host.Drawing, width: f64, height: f64, scale: f64, ink: u32, write: |coregraphics.CgContext, ui_host.Lettering| -> () from { write }) needs { Paint } {
+    paint_on_opts(c, d, width, height, scale, ink, true, write)
+}
+
+/// Replay `d` onto an existing bitmap context `c` with optional clear, local `CGColor` cache,
+/// and cached fill/stroke graphics state to minimize CoreGraphics FFI calls.
+pub fn paint_on_opts(c: coregraphics.CgContext, d: ui_host.Drawing, width: f64, height: f64, scale: f64, ink: u32, clear: bool, write: |coregraphics.CgContext, ui_host.Lettering| -> () from { write }) needs { Paint } {
+    let (w, h) = (std.f64.ceil(width * scale).min(MOST_PIXELS), std.f64.ceil(height * scale).min(MOST_PIXELS))
+    c.save_g_state()
+    if clear { c.clear_rect(objc.CgRect.new(0.0, 0.0, w, h)) }
+    // From the top left corner down, in points.
+    c.translate_ctm(0.0, h)
+    c.scale_ctm(scale, -scale)
+    let (x, y, times) = ui_host.fitted(d.box, width, height)
+    c.translate_ctm(x, y)
+    c.scale_ctm(times, times)
+    let open: u64 = 0
+    let color_cache: std.Map<u32, objc.Ref> = std.Map.new()
+    let held_colors: Vec<objc.Ref> = []
+    let last_fill: Option<u32> = .None
+    let last_stroke: Option<u32> = .None
+    let last_lw: f64 = -1.0
+    let last_cap: ui_host.Cap = .Butt
+    let last_join: ui_host.Join = .Miter
+    let last_miter: f64 = -1.0
+    let stroke_ready: bool = false
+    // Shadows do not turn or grow with what casts them.
+    let fine = scale * times
+    let kept: Vec<Manner> = []
+    let now = Manner {}
+    for m in d.marks {
+        // Core Graphics mixes only where the shape is, and what a clip shapes casts no shadow. A layer is one thing for it.
+        let whole = is_new(m) && now.needs_layer(m, ink)
+        if whole { c.begin_transparency_layer(.None) }
+        match m {
+            .Save => {
+                c.save_g_state()
+                kept.push(now)
+                open += 1
+                last_fill = .None
+                last_stroke = .None
+                stroke_ready = false
+            }
+            .Restore => if open > 0 {
+                c.restore_g_state()
+                open -= 1
+                now = kept[kept.len() - 1]
+                kept.truncate(kept.len() - 1)
+                last_fill = .None
+                last_stroke = .None
+                stroke_ready = false
+            }
+            .Shift(dx, dy) => c.translate_ctm(dx, dy)
+            .Scale(by_x, by_y) => c.scale_ctm(by_x, by_y)
+            .Turn(angle) => c.rotate_ctm(angle)
+            .Transform(b) => c.concat_ctm(coregraphics.CgAffineTransform { a: b.a, b: b.b, c: b.c, d: b.d, tx: b.e, ty: b.f })
+            .Fade(opacity) => c.set_alpha(opacity)
+            .Mix(mix) => { now.mix = mix; c.set_blend_mode(blend_of(mix)) }
+            .Shade(s) => {
+                now.shaded = s.is_seen()
+                if now.shaded {
+                    let color = cg_color_of(s.color)
+                    // Counted from the bottom, whatever the context was turned to.
+                    c.set_shadow_with_color(objc.CgSize.new(s.dx * fine, -s.dy * fine), s.blur * fine, .Some(color.get()))
+                    color.release()
+                } else { c.set_shadow_with_color(objc.CgSize.new(0.0, 0.0), 0.0, .None) }
+            }
+            .Clip(shape) => { trace(c, shape); c.clip() }
+            .Fill { shape: .Rect { x: rx, y: ry, width: rw, height: rh }, paint, .. } => {
+                if plain_color(paint, ink) is .Some(rgba) {
+                    if last_fill != .Some(rgba) {
+                        c.set_fill_color_with_color(.Some(cached_cg_color(mut color_cache, mut held_colors, rgba)))
+                        last_fill = .Some(rgba)
+                    }
+                    c.fill_rect(objc.CgRect.new(rx, ry, rw, rh))
+                } else {
+                    trace(c, .Rect { x: rx, y: ry, width: rw, height: rh })
+                    fill_in(c, paint, false, ink)
+                    last_fill = .None
+                }
+            }
+            .Fill { shape: .Circle { x: cx, y: cy, radius }, paint, .. } => {
+                if plain_color(paint, ink) is .Some(rgba) {
+                    if last_fill != .Some(rgba) {
+                        c.set_fill_color_with_color(.Some(cached_cg_color(mut color_cache, mut held_colors, rgba)))
+                        last_fill = .Some(rgba)
+                    }
+                    c.fill_ellipse_in_rect(objc.CgRect.new(cx - radius, cy - radius, radius * 2.0, radius * 2.0))
+                } else {
+                    trace(c, .Circle { x: cx, y: cy, radius })
+                    fill_in(c, paint, false, ink)
+                    last_fill = .None
+                }
+            }
+            .Fill { shape, paint, even_odd } => {
+                trace(c, shape)
+                if plain_color(paint, ink) is .Some(rgba) {
+                    if last_fill != .Some(rgba) {
+                        c.set_fill_color_with_color(.Some(cached_cg_color(mut color_cache, mut held_colors, rgba)))
+                        last_fill = .Some(rgba)
+                    }
+                    if even_odd { c.eo_fill_path() } else { c.fill_path() }
+                } else {
+                    fill_in(c, paint, even_odd, ink)
+                    last_fill = .None
+                }
+            }
+            .Stroke { shape, pen } => {
+                trace_fast_or_path(c, shape)
+                if !pen.dash.any({ d => d > 0.0 }) && plain_color(pen.paint, ink) is .Some(rgba) {
+                    if !stroke_ready || last_lw != pen.width {
+                        c.set_line_width(pen.width)
+                        last_lw = pen.width
+                    }
+                    if !stroke_ready || last_cap != pen.cap {
+                        c.set_line_cap(match pen.cap { .Butt => .Butt, .Round => .Round, .Square => .Square })
+                        last_cap = pen.cap
+                    }
+                    if !stroke_ready || last_join != pen.join {
+                        c.set_line_join(match pen.join { .Miter => .Miter, .Round => .Round, .Bevel => .Bevel })
+                        last_join = pen.join
+                    }
+                    if !stroke_ready || last_miter != pen.miter { c.set_miter_limit(pen.miter); last_miter = pen.miter }
+                    stroke_ready = true
+                    if last_stroke != .Some(rgba) {
+                        c.set_stroke_color_with_color(.Some(cached_cg_color(mut color_cache, mut held_colors, rgba)))
+                        last_stroke = .Some(rgba)
+                    }
+                    c.stroke_path()
+                } else {
+                    draw_along(c, pen, ink)
+                    stroke_ready = false
+                    last_stroke = .None
+                    last_fill = .None
+                }
+            }
+            .Text(t) => {
+                if plain_color(t.paint, ink) is .Some(_) { write(c, t) } else {
+                    // The letters, and then the colors where they are.
+                    c.begin_transparency_layer(.None)
+                    let solid = t.clone()
+                    solid.paint = .Color(0x000000FFu32)
+                    write(c, solid)
+                    c.set_blend_mode(.SourceIn)
+                    flood(c, t.paint)
+                    c.end_transparency_layer()
+                }
+                last_fill = .None
+                last_stroke = .None
+                stroke_ready = false
+            }
+            .Pixels { x, y, width, height, columns, rows, rgba, part, smooth } => if picked(columns, rows, rgba, part) is .Some(image) {
+                // Core Graphics puts the first row at the end of y.
+                c.save_g_state()
+                c.translate_ctm(x, y + height)
+                c.scale_ctm(1.0, -1.0)
+                if !smooth { c.set_interpolation_quality(.None) }
+                c.draw_image(objc.CgRect.new(0.0, 0.0, width, height), .Some(image.get()))
+                c.restore_g_state()
+                image.release()
+            }
+        }
+        if whole { c.end_transparency_layer(); last_fill = .None; last_stroke = .None; stroke_ready = false }
+    }
+    while open > 0 { c.restore_g_state(); open -= 1 }
+    c.restore_g_state()
+    for r in held_colors { objc.Objects.release(r) }
+}
+
+/// What new things are drawn with, apart from their color.
+@derive(Copy)
+struct Manner { mix: ui_host.Mix = .SourceOver, shaded: bool = false }
+
+fn Manner.needs_layer(n: Manner, m: ui_host.Mark, ink: u32) -> bool {
+    if n.mix.clears() { return true }
+    if !n.shaded { return false }
+    match m {
+        .Fill { paint, .. } => plain_color(paint, ink) is .None
+        .Stroke { pen, .. } => plain_color(pen.paint, ink) is .None
+        _ => false
+    }
+}
+
+fn is_new(m: ui_host.Mark) -> bool { m is .Fill { .. } || m is .Stroke { .. } || m is .Text(_) || m is .Pixels { .. } }
+
+fn blend_of(m: ui_host.Mix) -> coregraphics.CgBlendMode {
+    match m {
+        .SourceOver => .Normal
+        .SourceIn => .SourceIn
+        .SourceOut => .SourceOut
+        .SourceAtop => .SourceAtop
+        .DestinationOver => .DestinationOver
+        .DestinationIn => .DestinationIn
+        .DestinationOut => .DestinationOut
+        .DestinationAtop => .DestinationAtop
+        .Lighter => .PlusLighter
+        .Copy => .Copy
+        .Xor => .Xor
+        .Multiply => .Multiply
+        .Screen => .Screen
+        .Overlay => .Overlay
+        .Darken => .Darken
+        .Lighten => .Lighten
+        .ColorDodge => .ColorDodge
+        .ColorBurn => .ColorBurn
+        .HardLight => .HardLight
+        .SoftLight => .SoftLight
+        .Difference => .Difference
+        .Exclusion => .Exclusion
+        .Hue => .Hue
+        .Saturation => .Saturation
+        .Color => .Color
+        .Luminosity => .Luminosity
+    }
+}
+
+/// The image, or the part of it that is wanted.
+fn picked(columns: u64, rows: u64, rgba: [u8], part: Option<(f64, f64, f64, f64)>) -> Option<objc.Owned<coregraphics.CgImage>> needs { Paint } {
+    let .Some(all) = coregraphics.CgImage.from_rgba(columns, rows, rgba) else { return .None }
+    let .Some((x, y, width, height)) = part else { return .Some(all) }
+    let out = coregraphics.CgImage.create_with_image_in_rect(all.get(), objc.CgRect.new(x, y, width, height))
+    all.release()
+    out
+}
+
+/// Trace simple rect/circle/polyline shapes directly on `c` without allocating a `CGMutablePath`.
+fn trace_fast_or_path(c: coregraphics.CgContext, shape: ui_host.Shape) needs { Paint } {
+    match shape {
+        .Rect { x, y, width, height } => {
+            c.begin_path()
+            c.add_rect(objc.CgRect.new(x, y, width, height))
+        }
+        .Circle { x, y, radius } => {
+            c.begin_path()
+            c.add_ellipse_in_rect(objc.CgRect.new(x - radius, y - radius, radius * 2.0, radius * 2.0))
+        }
+        .Path(verbs) => {
+            let simple = !verbs.any({ v => !(v is .Move(_, _) || v is .Line(_, _)) })
+            if simple {
+                c.begin_path()
+                let begun = false
+                for v in verbs {
+                    if !begun && !(v is .Move(_, _)) { continue }
+                    begun = true
+                    match v {
+                        .Move(x, y) => c.move_to_point(x, y)
+                        .Line(x, y) => c.add_line_to_point(x, y)
+                        _ => {}
+                    }
+                }
+            } else {
+                trace(c, shape)
+            }
+        }
+        other => trace(c, other)
+    }
+}
+
+/// `rgba` with its opacity times `by`.
+pub fn faded(rgba: u32, by: f64) -> u32 {
+    let a = std.f64.round((rgba & 255u32).to_f64() * by.max(0.0).min(1.0)).to_u32()
+    (rgba & 4294967040u32) | a
+}
+
+/// Make `shape` the path of `c`.
+fn trace(c: coregraphics.CgContext, shape: ui_host.Shape) needs { Paint } {
+    let made = coregraphics.CgPath.create_mutable()
+    let p = made.get()
+    match shape {
+        .Rect { x, y, width, height } => p.add_rect(.None, objc.CgRect.new(x, y, width, height))
+        .Round { x, y, width, height, radius } => {
+            // Core Graphics refuses a radius that does not fit.
+            let r = radius.min(width / 2.0).min(height / 2.0).max(0.0)
+            p.add_rounded_rect(.None, objc.CgRect.new(x, y, width, height), r, r)
+        }
+        .Circle { x, y, radius } => p.add_ellipse_in_rect(.None, objc.CgRect.new(x - radius, y - radius, radius * 2.0, radius * 2.0))
+        .Arc { x, y, radius, from, to } => p.add_arc(.None, x, y, radius, from, to, to < from)
+        .Path(verbs) => {
+            // Nothing can begin without a place.
+            let begun = false
+            for v in verbs {
+                if !begun && !(v is .Move(_, _)) { continue }
+                begun = true
+                match v {
+                    .Move(x, y) => p.move_to_point(.None, x, y)
+                    .Line(x, y) => p.add_line_to_point(.None, x, y)
+                    .Quad(ax, ay, x, y) => p.add_quad_curve_to_point(.None, ax, ay, x, y)
+                    .Cubic(ax, ay, bx, by, x, y) => p.add_curve_to_point(.None, ax, ay, bx, by, x, y)
+                    .Close => p.close_subpath()
+                }
+            }
+        }
+    }
+    c.begin_path()
+    c.add_path(.Some(p))
+    made.release()
+}
+
+/// Fill the path of `c`.
+fn fill_in(c: coregraphics.CgContext, paint: ui_host.Paint, even_odd: bool, ink: u32) needs { Paint } {
+    if plain_color(paint, ink) is .Some(rgba) {
+        let color = cg_color_of(rgba)
+        c.set_fill_color_with_color(.Some(color.get()))
+        color.release()
+        if even_odd { c.eo_fill_path() } else { c.fill_path() }
+        return
+    }
+    c.save_g_state()
+    if even_odd { c.eo_clip() } else { c.clip() }
+    flood(c, paint)
+    c.restore_g_state()
+}
+
+/// A gradient over all there is.
+fn flood(c: coregraphics.CgContext, paint: ui_host.Paint) needs { Paint } {
+    let on = std.Flags.of(coregraphics.CgGradientDrawingOptions.BeforeStartLocation).with(.AfterEndLocation)
+    match paint {
+        .Linear { x0, y0, x1, y1, stops } => if move blend(stops) is .Some(g) {
+            c.draw_linear_gradient(.Some(g.get()), objc.CgPoint.new(x0, y0), objc.CgPoint.new(x1, y1), on)
+            g.release()
+        }
+        .Radial { x, y, radius, stops } => if move blend(stops) is .Some(g) {
+            c.draw_radial_gradient(.Some(g.get()), objc.CgPoint.new(x, y), 0.0, objc.CgPoint.new(x, y), radius, on)
+            g.release()
+        }
+        .Rings { x0, y0, r0, x1, y1, r1, stops } => if move blend(stops) is .Some(g) {
+            c.draw_radial_gradient(.Some(g.get()), objc.CgPoint.new(x0, y0), r0, objc.CgPoint.new(x1, y1), r1, on)
+            g.release()
+        }
+        .Conic { x, y, from, stops } => if move blend(stops) is .Some(g) {
+            c.draw_conic_gradient(.Some(g.get()), objc.CgPoint.new(x, y), from)
+            g.release()
+        }
+        _ => {}
+    }
+}
+
+fn srgb() -> Option<objc.Owned<coregraphics.CgColorSpace>> needs { Paint } {
+    let .Some(name) = coregraphics.cg_color_space_srgb() else { return .None }
+    defer name.release()
+    coregraphics.CgColorSpace.create_with_name(.Some(name.get()))
+}
+
+/// The colors as Core Graphics wants them.
+fn blend(stops: [ui_host.Stop]) -> Option<objc.Owned<coregraphics.CgGradient>> needs { Paint } {
+    if stops.is_empty() { return .None }
+    let made = foundation.NsMutableArray.new()
+    let places: Vec<f64> = []
+    for s in stops {
+        let color = cg_color_of(s.color)
+        // An array takes Core Foundation's objects as well.
+        made.get().add_object(color.get().handle().to<foundation.NsObject>())
+        color.release()
+        places.push(s.at)
+    }
+    // Without a space it mixes them in another one than a browser does.
+    let space = srgb()
+    let out = if space is .Some(s) { coregraphics.CgGradient.with_colors(.Some(s.get()), made.get().as_ns_array(), places) } else { coregraphics.CgGradient.with_colors(.None, made.get().as_ns_array(), places) }
+    if move space is .Some(s) { s.release() }
+    made.release()
+    out
+}
+
+/// Draw the outline of the path of `c`.
+fn draw_along(c: coregraphics.CgContext, pen: ui_host.Pen, ink: u32) needs { Paint } {
+    c.save_g_state()
+    c.set_line_width(pen.width)
+    c.set_line_cap(match pen.cap { .Butt => .Butt, .Round => .Round, .Square => .Square })
+    c.set_line_join(match pen.join { .Miter => .Miter, .Round => .Round, .Bevel => .Bevel })
+    c.set_miter_limit(pen.miter)
+    // Lengths that are all 0 are none.
+    if pen.dash.any({ d => d > 0.0 }) {
+        // As in a browser an odd list is used twice.
+        let dash = pen.dash.clone()
+        if dash.len() % 2 == 1 { for d in pen.dash { dash.push(d) } }
+        c.set_line_dash(pen.shift, dash)
+    }
+    if plain_color(pen.paint, ink) is .Some(rgba) {
+        let color = cg_color_of(rgba)
+        c.set_stroke_color_with_color(.Some(color.get()))
+        color.release()
+        c.stroke_path()
+    } else {
+        c.replace_path_with_stroked_path()
+        fill_in(c, pen.paint, false, ink)
+    }
+    c.restore_g_state()
+}
+
+/// The one color of `paint`, unless it is a gradient.
+pub fn plain_color(paint: ui_host.Paint, ink: u32) -> Option<u32> { match paint { .Color(rgba) => .Some(rgba), .Ink(by) => .Some(faded(ink, by)), _ => .None } }

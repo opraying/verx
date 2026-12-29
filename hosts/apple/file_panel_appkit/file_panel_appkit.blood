@@ -1,0 +1,191 @@
+/// The panels of AppKit for files.
+///
+/// ```blood
+/// provide { appkit.AppKit, bell.Ringing, std.sys.SystemFs, file_panel_appkit.AppKit, file_panel.Files.ByPath } { app() }
+/// ```
+namespace file_panel_appkit
+
+/// A panel hangs on the window in front; without a window it stands alone. When it closes, the keyboard goes back to that
+/// window, unless the user went on to another.
+pub layer AppKit: file_panel.FilePanels needs { appkit.AppKit, bell.Ringing, std.sys.Fs } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {});
+    defer closed(move desk);
+    fn choose(w: file_panel.Wanted) -> u64 fails { trouble.Trouble } { put(desk, move (move chooser(w) ?? fail trouble.failed(NO_PANEL)), .None) }
+    fn save(name: str, bytes: [u8]) -> u64 fails { trouble.Trouble } { let b = bytes.to_vec(); put(desk, move (move saver(name) ?? fail trouble.failed(NO_PANEL)), .Some(b)) }
+    fn place(name: str) -> u64 fails { trouble.Trouble } { put(desk, move (move saver(name) ?? fail trouble.failed(NO_PANEL)), .None) }
+    fn has_paths() -> bool { true }
+    fn answer(panel: u64) -> file_panel.Answer { desk.with { mut d => d.answer(panel) } }
+    fn end(panel: u64) { drop_sheet(move desk.with { mut d => d.taken(panel) }) }
+}
+
+const NO_PANEL: str = "The system gives no panel"
+
+/// The panel that is open, or has an answer nobody has ended yet.
+priv linear struct Sheet {
+    panel: objc.Owned<appkit.NsSavePanel>
+    reply: objc.Reply
+    over: Option<objc.Owned<appkit.NsWindow>>
+}
+priv linear struct Desk {
+    sheet: Option<Sheet> = .None
+    last: u64 = 0
+    /// What `save` is to write.
+    bytes: Option<Vec<u8>> = .None
+    /// What was answered already.
+    said: Option<file_panel.Answer> = .None
+}
+
+/// Shows it, in place of the one before.
+priv fn put(desk: std.sync.Mutex<Desk>, move panel: objc.Owned<appkit.NsSavePanel>, bytes: Option<Vec<u8>>) -> u64 needs { appkit.AppKit, bell.Ringing } {
+    // Not while the desk is held: a panel that closes may let others have their turn.
+    drop_sheet(move desk.with { mut d => d.taken(d.last) })
+    let sheet: Option<Sheet> = .Some(shown(move panel))
+    let n = desk.with { mut d => d.place(mut sheet, bytes) }
+    drop_sheet(move sheet)
+    n
+}
+/// Puts it on the desk, and gives back what was there.
+fn Desk.place(mut d: Desk, mut s: Option<Sheet>, bytes: Option<Vec<u8>>) -> u64 {
+    std.mem.swap(mut d.sheet, mut s)
+    d.bytes = bytes.clone()
+    d.said = .None
+    d.last += 1
+    d.last
+}
+fn Desk.taken(mut d: Desk, panel: u64) -> Option<Sheet> {
+    if panel == 0 || panel != d.last { return .None }
+    d.bytes = .None
+    d.said = .None
+    std.mem.replace<Option<Sheet>>(mut d.sheet, .None)
+}
+fn Desk.answer(mut d: Desk, panel: u64) -> file_panel.Answer needs { appkit.AppKit, std.sys.Fs } {
+    if panel == 0 || panel != d.last { return .Over }
+    if d.said is .Some(a) { return a.clone() }
+    let a = if d.sheet is .Some(s) { s.look() } else { return .Over }
+    if a is .Files(all) && d.bytes is .Some(b) { a = file_panel.written(all[0].address, b) }
+    // Written once, however often one asks.
+    if a != .Waiting { d.bytes = .None; d.said = .Some(a.clone()) }
+    a
+}
+priv fn closed(move desk: std.sync.Mutex<Desk>) needs { appkit.AppKit } {
+    let Desk { sheet, .. } = std.sync.Mutex.into_inner(move desk)
+    drop_sheet(move sheet)
+}
+
+priv fn saver(name: str) -> Option<objc.Owned<appkit.NsSavePanel>> needs { appkit.AppKit } {
+    let panel = move appkit.NsSavePanel.save_panel() ?? return .None
+    let text = foundation.NsString.from_str(name)
+    panel.get().set_name_field_string_value(text.get())
+    text.release()
+    .Some(panel)
+}
+priv fn chooser(w: file_panel.Wanted) -> Option<objc.Owned<appkit.NsSavePanel>> needs { appkit.AppKit } {
+    let open = move appkit.NsOpenPanel.open_panel() ?? return .None
+    open.get().set_can_choose_files(!w.folder)
+    open.get().set_can_choose_directories(w.folder)
+    open.get().set_allows_multiple_selection(w.many)
+    let panel = appkit.NsSavePanel.upcast(move open)
+    // Someone who looks for a place may want a new one.
+    panel.get().set_can_create_directories(w.folder)
+    if !w.endings.is_empty() {
+        let all = foundation.NsArray.of_strs(w.endings)
+        panel.get().set_allowed_file_types(.Some(all.get()))
+        all.release()
+    }
+    if !w.button.is_empty() {
+        let text = foundation.NsString.from_str(w.button)
+        panel.get().set_prompt(.Some(text.get()))
+        text.release()
+    }
+    if !w.from.is_empty() {
+        let url = file_url(w.from)
+        panel.get().set_directory_url(.Some(url.get()))
+        url.release()
+    }
+    .Some(panel)
+}
+priv fn file_url(path: str) -> objc.Owned<foundation.NsUrl> needs { foundation.Foundation } {
+    let text = foundation.NsString.from_str(path)
+    let url = foundation.NsUrl.file_url_with_path(text.get())
+    text.release()
+    url
+}
+
+priv fn shown(move panel: objc.Owned<appkit.NsSavePanel>) -> Sheet needs { appkit.AppKit, bell.Ringing } {
+    let reply = objc.Reply.new()
+    let to = reply.to()
+    let done = appkit.Blocks.of_i64 { answer =>
+        to.put_i64(0, answer)
+        to.finish()
+        bell.Bell.named(file_panel.ANSWERED).ring()
+    }
+    let app = appkit.NsApplication.shared_application()
+    let front = front_window(app.get())
+    app.release()
+    if front is .Some(w) { panel.get().begin_sheet_modal_for_window(w.get(), move done) } else { panel.get().begin(move done) }
+    Sheet { panel, reply, over: front }
+}
+priv fn front_window(app: appkit.NsApplication) -> Option<objc.Owned<appkit.NsWindow>> needs { appkit.AppKit } {
+    if move app.key_window() is .Some(w) { return .Some(w) }
+    if move app.main_window() is .Some(w) { return .Some(w) }
+    let all = app.ordered_windows()
+    defer all.release()
+    for i in 0..all.get().count() {
+        let o = all.get().object_at_index(i)
+        let it = appkit.NsWindow.downcast(o.get())
+        o.release()
+        if move it is .Some(w) { if w.get().is_visible() { return .Some(w) }; w.release() }
+    }
+    .None
+}
+
+fn Sheet.is_answered(s: Sheet) -> bool needs { objc.Replies } { try { s.reply.wait(std.time.millis(0))?; true } catch { objc.NoAnswer { .. } => false } }
+fn Sheet.look(s: Sheet) -> file_panel.Answer needs { appkit.AppKit } {
+    if !s.is_answered() { return .Waiting }
+    // NSModalResponseOK
+    if s.reply.i64_at(0) != 1i64 { return .Not(trouble.cancelled()) }
+    let paths: Vec<str> = []
+    if move appkit.NsOpenPanel.downcast(s.panel.get()) is .Some(open) {
+        let urls = open.get().urls()
+        open.release()
+        paths = paths_of(urls.get())
+        urls.release()
+    } else if move s.panel.get().url() is .Some(url) {
+        if move url.get().path() is .Some(p) { paths.push(read_out(move p)) }
+        url.release()
+    }
+    if paths.is_empty() { .Not(trouble.cancelled()) } else { .Files([file_panel.File.at(p) for p in paths]) }
+}
+/// Of the addresses that are files.
+priv fn paths_of(urls: foundation.NsArray) -> Vec<str> needs { foundation.Foundation } {
+    let out: Vec<str> = []
+    for i in 0..urls.count() {
+        let o = urls.object_at_index(i)
+        if move foundation.NsUrl.downcast(o.get()) is .Some(url) {
+            if move url.get().path() is .Some(s) { out.push(read_out(move s)) }
+            url.release()
+        }
+        o.release()
+    }
+    out
+}
+priv fn read_out(move s: objc.Owned<foundation.NsString>) -> str needs { objc.Objects, foundation.SysS } { let text = s.get().to_str(); s.release(); text }
+
+priv fn drop_sheet(move s: Option<Sheet>) needs { appkit.AppKit } {
+    if move s is .Some(it) {
+        // Whoever closes a panel for the user leaves it as they would, or it stays on the screen.
+        if !it.is_answered() { it.panel.get().cancel(.None) }
+        let Sheet { panel, reply, over, .. } = it
+        reply.end()
+        // The system leaves the keyboard with nobody, and what the user types next is lost.
+        if move over is .Some(w) { give_back(w.get()); w.release() }
+        panel.release()
+    }
+}
+/// The keyboard to the window, unless the user has gone on to another one.
+priv fn give_back(w: appkit.NsWindow) needs { appkit.AppKit } {
+    let app = appkit.NsApplication.shared_application()
+    defer app.release()
+    let taken = if move app.get().key_window() is .Some(k) { let other = k.get().is_visible() && !k.get().is_sheet(); k.release(); other } else { false }
+    if app.get().is_active() && !taken && w.is_visible() { w.make_key_window() }
+}

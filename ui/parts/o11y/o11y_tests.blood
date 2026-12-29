@@ -1,0 +1,672 @@
+namespace ui_o11y
+
+test "heatmap log buckets, percentiles, and exemplars" {
+    let s = HeatmapStore.new(1000.0, 1.0, 1000.0, 12, 32)
+    s.add(100.0, 5.0)
+    s.add(200.0, 10.0)
+    s.add(300.0, 20.0)
+    s.add(400.0, 120.0)
+    s.add_exemplar(Exemplar { time: 500.0, value: 500.0, id: "trace-err-1", is_error: true })
+    assert s.column_total(0) == 5
+    let p50 = s.percentile(0, 0.5)
+    let p95 = s.percentile(0, 0.95)
+    assert p50 is .Some(_)
+    assert p95 is .Some(_)
+    if p50 is .Some(a) && p95 is .Some(b) {
+        assert b >= a
+    }
+    let b_err = s.bucket_of(500.0)
+    assert b_err is .Some(_)
+    if b_err is .Some(b) {
+        let ex = s.exemplar_at(0, b)
+        assert ex is .Some(e) && e.id == "trace-err-1" && e.is_error
+    }
+}
+
+test "profile folded parsing, sorting, layout, and top functions" {
+    let folded = "main;handle_http;query_db 40\nmain;handle_http;render_json 15\nmain;gc 10\n"
+    let root = profile_from_folded(folded)
+    sort_profile(mut root)
+    assert root.value == 65.0
+    assert profile_depth(root) == 4
+    let frames = flame_layout(root, 650.0, 4.0, 20.0)
+    assert frames.len() == 6
+    let tops = top_functions(root, 3)
+    assert tops.len() == 3
+    assert tops[0].0 == "query_db"
+    assert tops[0].1 == 40.0
+    assert matched_value(root, "query") == 40.0
+}
+
+test "trace model tree, self time, longest-child critical path, collapse, and summary" {
+    let spans: Vec<Span> = [
+        Span { span_id: "r", trace_id: "t1", name: "GET /orders", service: "gateway", start_ms: 0.0, duration_ms: 100.0 },
+        Span { span_id: "a", trace_id: "t1", parent_id: .Some("r"), name: "auth", service: "auth-svc", start_ms: 5.0, duration_ms: 15.0 },
+        Span { span_id: "b", trace_id: "t1", parent_id: .Some("r"), name: "db.query", service: "orders-db", start_ms: 20.0, duration_ms: 70.0, is_error: true },
+        Span { span_id: "c", trace_id: "t1", parent_id: .Some("r"), name: "audit", service: "events", start_ms: 90.0, duration_ms: 9.0 },
+    ]
+    let m = TraceModel.from_spans(spans, [])
+    assert m.row_count() == 4
+    assert m.rows[0].span_id == "r"
+    assert m.rows[0].on_critical_path
+    assert m.rows[0].self_ms == 6.0
+    assert m.rows[2].span_id == "b"
+    assert m.rows[2].on_critical_path
+    assert !m.rows[3].on_critical_path
+
+    let folded = TraceModel.from_spans(spans, ["r"])
+    assert folded.row_count() == 1
+
+    let sums = summarize_traces(spans)
+    assert sums.len() == 1
+    assert sums[0].is_error
+    assert sums[0].span_count == 4
+    assert sums[0].services.len() == 4
+}
+
+test "log store filter, service filter, counts, histogram, and recent" {
+    let store = LogStore.new(100)
+    store.set_entries([
+        LogEntry { time_ms: 1000.0, level: .Info, message: "started", service: "api" },
+        LogEntry { time_ms: 2000.0, level: .Warn, message: "slow query", service: "db", trace_id: "tr-1" },
+        LogEntry { time_ms: 3000.0, level: .Error, message: "connection lost", service: "db", trace_id: "tr-2" },
+    ])
+    assert store.len() == 3
+    assert store.services().len() == 2
+    let errs = store.query(LogFilter { levels: [.Error] })
+    assert errs.len() == 1 && errs[0].trace_id == "tr-2"
+    let db_logs = store.query(LogFilter { service: "db" })
+    assert db_logs.len() == 2
+    let counts = store.level_counts(LogFilter.all())
+    assert counts[0] == 0 && counts[1] == 1 && counts[2] == 1 && counts[3] == 1
+    let hist = store.histogram(LogFilter.all(), 3)
+    assert hist.len() == 3
+    assert hist[0].info == 1 && hist[1].warn == 1 && hist[2].error == 1
+    let rec = store.recent(2)
+    assert rec.len() == 2 && rec[0].level == .Error
+}
+
+test "viewport zoom, pan, clamp, and undo" {
+    let v = Viewport1D.full(0.01)
+    assert v.is_full()
+    v.keep()
+    v.set_clamped(0.2, 0.6)
+    assert !v.is_full()
+    assert (v.span() - 0.4).abs() < 0.0001
+    v.keep()
+    v.pan_by(0.5)
+    assert (v.lo - 0.4).abs() < 0.0001
+    assert v.undo()
+    assert (v.lo - 0.2).abs() < 0.0001
+    v.reset()
+    assert v.is_full()
+}
+
+test "downsample minmax and lttb preserve spikes and endpoints" {
+    let xs = [i.to_f64() / 99.0 for i in 0..100u64]
+    let ys = [if i == 50 { 99.0 } else { (i % 5).to_f64() } for i in 0..100u64]
+    let (mx, my) = downsample_minmax(xs, ys, 10)
+    assert mx.len() >= 2 && mx.len() < 100
+    let max_my = 0.0f64
+    for v in my { if v > max_my { max_my = v } }
+    assert max_my == 99.0
+
+    let (lx, ly) = downsample_lttb(xs, ys, 16)
+    assert lx.len() == 16 && ly.len() == 16
+    assert lx[0] == 0.0 && lx[15] == 1.0
+}
+
+test "drawing renderers emit marks" {
+    let colors = ui_charts.Colors.of(ui_kit.skin("default"), false)
+    let plot = ui_charts.Plot { width: 400.0, height: 180.0 }
+
+    let hm = HeatmapStore.new(1000.0, 1.0, 500.0, 12, 32)
+    hm.add(1000.0, 12.0)
+    hm.add(2000.0, 180.0)
+    let d1 = ui_host.Drawing {}
+    draw_heatmap(mut d1, hm, plot, colors, [0.5, 0.95], .Millis, .None)
+    assert !d1.marks.is_empty()
+
+    let root = profile_from_folded("main;work 50\nmain;io 20\n")
+    let d2 = ui_host.Drawing {}
+    draw_flame(mut d2, flame_layout(root, 400.0), plot, "work", .None, colors)
+    assert !d2.marks.is_empty()
+
+    let d3 = ui_host.Drawing {}
+    let buckets = [LogBucket { start_ms: 0.0, debug: 1, info: 3, warn: 1, error: 2 }]
+    draw_log_volume(mut d3, buckets, plot, colors, .None)
+    assert !d3.marks.is_empty()
+
+    let d4 = ui_host.Drawing {}
+    draw_thresholds(mut d4, [Threshold { value: 200.0, label: "SLO", color: 0xEF4444FF }], plot, (0.0, 400.0))
+    draw_annotations(mut d4, [Annotation { time: 500.0, label: "deploy", color: 0x3B82F6FF }], plot, (0.0, 1000.0))
+    // threshold line + label (2), annotation line + pill + label (3)
+    assert d4.marks.len() == 5
+}
+
+// -- Headless interactive smoke tests --------------------------------------------------
+
+struct LinkedHost {
+    store: ui_charts.TimeSeriesStore,
+    view: Viewport1D,
+    cursor: Option<f64> = .None,
+    focus: Option<u64> = .None,
+    events_seen: u64 = 0,
+}
+
+impl ui.Component<Vec<LinkedEvent>, ()> for LinkedHost {
+    fn view(m: LinkedHost, mut u: ui.Ui) -> Option<Vec<LinkedEvent>> {
+        let colors = ui_charts.Colors.of(ui_kit.skin("default"), false)
+        let specs = [
+            SeriesSpec { name: "a", color: colors.nth(0) }
+            SeriesSpec { name: "b", color: colors.nth(1) }
+        ]
+        let evs = linked_store_chart(mut u, "Linked", m.store, specs, colors, (400.0, 180.0), m.view.lo, m.view.hi, m.cursor, m.focus, .Plain, [], [], true, .Some(0.0), .None)
+        if !evs.is_empty() { .Some(move evs) } else { .None }
+    }
+    fn update(mut m: LinkedHost, move evs: Vec<LinkedEvent>, mut _todo: ui_host.Todo<()>) {
+        for ev in evs {
+            m.events_seen += 1
+            match move ev {
+                .Cursor(c) => m.cursor = c
+                .GestureStart => m.view.keep()
+                .Zoom(a, b) => { m.view.keep(); m.view.set_clamped(a, b) }
+                .Pan(df) => m.view.pan_by(df)
+                .ZoomAt(at, factor) => m.view.zoom_at(at, factor)
+                .Undo => { let _ = m.view.undo() }
+                .Reset => m.view.reset()
+                .Brush(_) => ()
+            }
+        }
+    }
+}
+
+test "linked_store_chart handles hover, shift-drag brush, pan, swipe, zoom, and keys" {
+    provide { ui_host.Platform.Fake } {
+        let store = ui_charts.TimeSeriesStore.new(2, 0)
+        let n: u64 = 500
+        let xs: Vec<f64> = [i.to_f64() * 1000.0 for i in 0..n]
+        let y0: Vec<f64> = [100.0 + (i % 50).to_f64() for i in 0..n]
+        let y1: Vec<f64> = [40.0 + (i % 20).to_f64() for i in 0..n]
+        let ys: Vec<Vec<f64>> = [move y0, move y1]
+        store.set_data(move xs, move ys)
+
+        let w = ui.window(LinkedHost { store, view: Viewport1D.full(0.01) }, 420.0, 200.0, 2.0)
+        w.render()
+
+        // Hover sets cursor
+        w.pointer_moved(200.0, 80.0)
+        w.render()
+        assert w.app.model.cursor is .Some(_)
+
+        // Shift+drag brush zoom
+        w.note(10.0, ui_host.Held { shift: true })
+        let _ = w.pointer_down(120.0, 80.0)
+        w.pointer_moved(260.0, 80.0)
+        w.pointer_up(260.0, 80.0)
+        w.render()
+        assert !w.app.model.view.is_full()
+        let span_after_brush = w.app.model.view.span()
+        assert span_after_brush < 0.6
+
+        // Horizontal notch / swipe pans
+        let lo_before = w.app.model.view.lo
+        let _ = w.notch(ui_host.ROOT, 200.0, 80.0, -40.0)
+        w.render()
+        assert w.app.model.view.lo > lo_before
+
+        // Pinch / Cmd+wheel zoom
+        let span_before_zoom = w.app.model.view.span()
+        let _ = w.zoom(ui_host.ROOT, 200.0, 80.0, .Move, .Wheel, 0.5)
+        w.render()
+        assert w.app.model.view.span() < span_before_zoom
+
+        // Escape resets
+        w.note(20.0, ui_host.Held {})
+        let _ = w.key("Escape")
+        w.render()
+        assert w.app.model.view.is_full()
+        assert w.scene.problems.is_empty()
+    }
+}
+
+struct HeatHost {
+    store: HeatmapStore,
+    view: Viewport1D,
+    picked: str = "",
+}
+
+enum HeatMsg { Act(HeatAction) }
+
+impl ui.Component<HeatMsg, ()> for HeatHost {
+    fn view(m: HeatHost, mut u: ui.Ui) -> Option<HeatMsg> {
+        let colors = ui_charts.Colors.of(ui_kit.skin("default"), false)
+        let ha = heatmap_chart(mut u, "Heat", m.store, colors, (400.0, 180.0), .Millis, [0.5, 0.95, 0.99], m.view.lo, m.view.hi, .Some(m.store.time_extent()))
+        if ha.trace_id is .Some(_) || !ha.events.is_empty() { .Some(.Act(move ha)) } else { .None }
+    }
+    fn update(mut m: HeatHost, move msg: HeatMsg, mut _todo: ui_host.Todo<()>) {
+        match move msg {
+            .Act(ha) => {
+                if ha.trace_id is .Some(tid) { m.picked = tid }
+                for ev in ha.events {
+                    match move ev {
+                        .GestureStart => m.view.keep()
+                        .Zoom(a, b) => { m.view.keep(); m.view.set_clamped(a, b) }
+                        .Pan(df) => m.view.pan_by(df)
+                        .ZoomAt(at, factor) => m.view.zoom_at(at, factor)
+                        .Undo => { let _ = m.view.undo() }
+                        .Reset => m.view.reset()
+                        _ => ()
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "heatmap_chart syncs viewport and clicks exemplar" {
+    provide { ui_host.Platform.Fake } {
+        let hm = HeatmapStore.new(1000.0, 1.0, 1000.0, 16, 64)
+        for i in 0..20u64 {
+            hm.add(i.to_f64() * 1000.0, 50.0 + (i % 5).to_f64() * 40.0)
+        }
+        hm.add_exemplar(Exemplar { time: 10000.0, value: 100.0, id: "tr-ex-1", is_error: true })
+
+        let w = ui.window(HeatHost { store: hm, view: Viewport1D.full(0.05) }, 420.0, 200.0, 2.0)
+        w.render()
+        let _ = w.zoom(ui_host.ROOT, 200.0, 90.0, .Move, .Wheel, 0.5)
+        w.render()
+        assert !w.app.model.view.is_full()
+        assert w.scene.problems.is_empty()
+    }
+}
+
+struct WfHost {
+    tid: str,
+    model: TraceModel,
+    selected: str = "",
+    toggled: str = "",
+}
+
+impl ui.Component<WaterfallResult, ()> for WfHost {
+    fn view(m: WfHost, mut u: ui.Ui) -> Option<WaterfallResult> {
+        let colors = ui_charts.Colors.of(ui_kit.skin("default"), false)
+        let r = trace_waterfall_model_chart(mut u, "WF", m.tid, m.model, m.selected, [], colors, 600.0, 200.0, 24.0, 10, 0)
+        if r.selected_span is .Some(_) || r.toggle_span is .Some(_) { .Some(move r) } else { .None }
+    }
+    fn update(mut m: WfHost, move r: WaterfallResult, mut _todo: ui_host.Todo<()>) {
+        if r.selected_span is .Some(s) { m.selected = s }
+        if r.toggle_span is .Some(s) { m.toggled = s }
+    }
+}
+
+test "waterfall handles deepest_error_row, format_ms 0ms, overview brush, and 10k spans" {
+    assert format_ms(0.0) == "0ms"
+    assert format_ms(0.0001) == "0ms"
+
+    let spans: Vec<Span> = [
+        Span { span_id: "exp-root", trace_id: "t10k", name: "root", service: "gw", start_ms: 0.0, duration_ms: 1000.0 }
+    ]
+    for i in 0..9999u64 {
+        spans.push(Span {
+            span_id: "s-$i",
+            trace_id: "t10k",
+            parent_id: .Some(if i == 0 { "exp-root" } else { "s-${(i - 1) / 4}" }),
+            name: "op_$i",
+            service: "svc_${i % 4}",
+            start_ms: (i % 100).to_f64() * 9.0,
+            duration_ms: 8.0,
+            is_error: i == 7777,
+        })
+    }
+    let m = TraceModel.from_spans(spans, [])
+    assert m.row_count() == 10000
+    assert m.deepest_error_row() is .Some((_, sid)) && sid == "s-7777"
+
+    provide { ui_host.Platform.Fake } {
+        let small: Vec<Span> = [
+            Span { span_id: "r", trace_id: "t1", name: "root", service: "gw", start_ms: 0.0, duration_ms: 100.0 }
+            Span { span_id: "c", trace_id: "t1", parent_id: .Some("r"), name: "child", service: "db", start_ms: 10.0, duration_ms: 80.0, is_error: true }
+        ]
+        let sm = TraceModel.from_spans(small, [])
+        let w = ui.window(WfHost { tid: "t1", model: sm }, 640.0, 300.0, 2.0)
+        w.render()
+        // Brush overview strip (top 34px)
+        w.note(10.0, ui_host.Held {})
+        let _ = w.pointer_down(120.0, 16.0)
+        w.pointer_moved(300.0, 16.0)
+        w.pointer_up(300.0, 16.0)
+        w.render()
+        assert w.scene.problems.is_empty()
+    }
+}
+
+struct LogHost {
+    entries: Vec<LogEntry>,
+    expanded: Option<u64> = .None,
+    opened_trace: str = "",
+}
+
+impl ui.Component<LogListAction, ()> for LogHost {
+    fn view(m: LogHost, mut u: ui.Ui) -> Option<LogListAction> {
+        let a = log_list(mut u, m.entries, m.expanded)
+        match move a {
+            .None => .None
+            other => .Some(move other)
+        }
+    }
+    fn update(mut m: LogHost, move act: LogListAction, mut _todo: ui_host.Todo<()>) {
+        match move act {
+            .ToggleRow(i) => { m.expanded = if m.expanded == .Some(i) { .None } else { .Some(i) } }
+            .OpenTrace(tid) => { m.opened_trace = tid }
+            .None => ()
+        }
+    }
+}
+
+test "log_list expands inline on click and opens trace from expanded panel" {
+    provide { ui_host.Platform.Fake } {
+        let entries: Vec<LogEntry> = [
+            LogEntry { time_ms: 1000.0, level: .Error, service: "payments", message: "timeout", trace_id: "tr-err-9" }
+            LogEntry { time_ms: 2000.0, level: .Info, service: "gateway", message: "ok", trace_id: "tr-ok-1" }
+        ]
+        let w = ui.window(LogHost { entries }, 640.0, 260.0, 2.0)
+        w.render()
+        // Click first log row -> expands inline
+        w.pointer_moved(100.0, 14.0)
+        let _ = w.pointer_down(100.0, 14.0)
+        w.pointer_up(100.0, 14.0)
+        w.render()
+        assert w.app.model.expanded == .Some(0)
+        assert w.scene.problems.is_empty()
+    }
+}
+
+struct FlameHost {
+    root: ProfileNode,
+}
+
+impl ui.Component<(), ()> for FlameHost {
+    fn view(m: FlameHost, mut u: ui.Ui) -> Option<()> {
+        let colors = ui_charts.Colors.of(ui_kit.skin("default"), false)
+        flame_chart(mut u, "Flame", m.root, colors, 600.0, "", 20.0)
+        .None
+    }
+    fn update(mut _m: FlameHost, move _msg: (), mut _todo: ui_host.Todo<()>) {}
+}
+
+test "flame_chart handles click-to-zoom, escape reset, and double-click reset" {
+    provide { ui_host.Platform.Fake } {
+        let root = profile_from_folded("main;worker;parse 60\nmain;worker;encode 20\nmain;gc 20\n")
+        sort_profile(mut root)
+        let w = ui.window(FlameHost { root }, 620.0, 200.0, 2.0)
+        w.render()
+        // Click into `worker` frame (depth 2, y ~ 50)
+        w.note(10.0, ui_host.Held { clicks: 1 })
+        w.pointer_moved(120.0, 52.0)
+        let _ = w.pointer_down(120.0, 52.0)
+        w.pointer_up(120.0, 52.0)
+        w.render()
+        // Escape resets
+        w.note(20.0, ui_host.Held {})
+        let _ = w.key("Escape")
+        w.render()
+        // Click then double-click resets cleanly without errors
+        w.note(30.0, ui_host.Held { clicks: 1 })
+        w.pointer_moved(120.0, 52.0)
+        let _ = w.pointer_down(120.0, 52.0)
+        w.pointer_up(120.0, 52.0)
+        w.render()
+        w.note(40.0, ui_host.Held { clicks: 2 })
+        let _ = w.pointer_down(120.0, 52.0)
+        w.pointer_up(120.0, 52.0)
+        w.render()
+        assert w.scene.problems.is_empty()
+    }
+}
+
+test "time series store handles 1M samples with spike preservation and bounded M4 trace" {
+    let n: u64 = 1000000
+    let xs: Vec<f64> = Vec.with_capacity(n)
+    let y0: Vec<f64> = Vec.with_capacity(n)
+    for i in 0..n {
+        xs.push(i.to_f64())
+        y0.push(if i == 543210 { 999.0 } else { (i % 10).to_f64() })
+    }
+    let store = ui_charts.TimeSeriesStore.new(1, 0)
+    store.set_single(move xs, move y0)
+    assert store.len() == n
+    let width_px: u64 = 400
+    let (tx, ty) = store.trace(0, 0.0, (n - 1).to_f64(), 0.0, 1000.0, width_px)
+    assert tx.len() > 100 && tx.len() <= width_px * 4 + 4
+    let saw_spike = false
+    for v in ty {
+        if is_real(v) && v > 0.99 { saw_spike = true }
+    }
+    assert saw_spike
+}
+// -- Colors, keys and what is read aloud --------------------------------------------------
+
+/// The node that assistive technology calls `name`; 0 without one.
+fn node_called(name: str) -> u32 needs { ui_host.FakeScreen } {
+    let all = ui_host.FakeScreen.views()
+    for i in 1..all.len() { if all[i].live && !all[i].leaving && all[i].named == name { return i.to_u32() } }
+    0u32
+}
+
+/// Whether these words are to be seen.
+fn sees(text: str) -> bool needs { ui_host.FakeScreen } {
+    for v in ui_host.FakeScreen.views() { if v.live && !v.leaving && v.text == text { return true } }
+    false
+}
+
+/// What was said last at `node`, "" for nothing.
+fn last_said(node: u32) -> str needs { ui_host.FakeScreen } {
+    let all = ui_host.FakeScreen.view(node).said.clone()
+    if all.is_empty() { "" } else { all[all.len() - 1].clone() }
+}
+
+test "no service and no level but error has a color like a failure, in any skin" {
+    for skin in ui_kit.SKINS {
+        for dark in [false, true] {
+            let colors = ui_charts.Colors.of(ui_kit.skin(skin), dark)
+            let clear = calm(colors)
+            assert clear.series.len() == colors.series.len()
+            for one in clear.series { assert "$skin $dark ${apart(one, colors.down) >= LIKE_FAILED}" == "$skin $dark true" }
+            let (warn, info) = (LogLevel.Warn.ink(colors), LogLevel.Info.ink(colors))
+            assert "$skin $dark ${warn != info && apart(warn, colors.down) >= LIKE_FAILED}" == "$skin $dark true"
+        }
+    }
+}
+
+test "a color like a failure gives way to a new one, and the others stay" {
+    let red: u32 = 0xE5484DFF
+    let blue: u32 = 0x2563EBFF
+    let green: u32 = 0x12A150FF
+    let colors = ui_charts.Colors { text: 0x111111FF, muted: 0x777777FF, border: 0xDDDDDDFF, selection: 0x2563EBFF, ground: 0xFFFFFFFF, series: [red, blue, 0xEE5050FF, green], down: red }
+    let clear = calm(colors)
+    assert clear.series[1] == blue && clear.series[3] == green
+    assert clear.series[0] != red && clear.series[0] != blue && clear.series[0] != green && clear.series[0] != clear.series[2]
+    // Once more changes nothing.
+    assert calm(clear).series == clear.series
+}
+
+test "a limit has its words on a ground where a curve is under them" {
+    let plot = ui_charts.Plot { width: 400.0, height: 180.0 }
+    let limits = [Threshold { value: 200.0, label: "SLO", color: 0xEF4444FF }]
+    let (bare, over) = (ui_host.Drawing {}, ui_host.Drawing {})
+    draw_threshold_labels(mut bare, limits, plot, (0.0, 400.0), 0u32)
+    draw_threshold_labels(mut over, limits, plot, (0.0, 400.0), 0xFFFFFFFF)
+    assert bare.marks.len() == 1 && over.marks.len() == 2
+}
+
+test "the arrows lead the cursor of a linked chart, and each place is said once" {
+    provide { ui_host.Platform.Fake } {
+        let store = ui_charts.TimeSeriesStore.new(2, 0)
+        let xs: Vec<f64> = [i.to_f64() * 1000.0 for i in 0..500u64]
+        let y0: Vec<f64> = [100.0 + (i % 50).to_f64() for i in 0..500u64]
+        let y1: Vec<f64> = [40.0 + (i % 20).to_f64() for i in 0..500u64]
+        let ys: Vec<Vec<f64>> = [move y0, move y1]
+        store.set_data(move xs, move ys)
+        let w = ui.window(LinkedHost { store, view: Viewport1D.full(0.01) }, 420.0, 200.0, 2.0)
+        w.render()
+        let node = node_called("Linked")
+        for _ in 0..2 { let _ = w.event(node, .KeyDown("ArrowRight")); w.render() }
+        assert w.app.model.view.is_full()
+        // The second step is eight samples on: sixty of them go through all 500.
+        assert last_said(node).starts_with("00:00:08, a 108, b 48")
+        assert w.app.model.cursor is .Some(at) && at > 0.0 && at < 0.05
+        let times = ui_host.FakeScreen.view(node).said.len()
+        w.render()
+        assert ui_host.FakeScreen.view(node).said.len() == times
+        // A press alone does nothing, and that is no mistake.
+        let _ = w.event(node, .Press)
+        w.render()
+        assert w.scene.problems.is_empty()
+    }
+}
+
+test "the arrows go from dot to dot of a heatmap, and a press opens the one that is read" {
+    provide { ui_host.Platform.Fake } {
+        let hm = HeatmapStore.new(1000.0, 1.0, 1000.0, 16, 64)
+        for i in 0..20u64 { hm.add(i.to_f64() * 1000.0, 50.0) }
+        hm.add_exemplar(Exemplar { time: 12000.0, value: 100.0, id: "tr-late", is_error: true })
+        hm.add_exemplar(Exemplar { time: 5000.0, value: 300.0, id: "tr-early" })
+        let w = ui.window(HeatHost { store: hm, view: Viewport1D.full(0.05) }, 420.0, 200.0, 2.0)
+        w.render()
+        let node = node_called("Heat")
+        // Nothing is read yet, so there is nothing to open.
+        let _ = w.event(node, .Press)
+        w.render()
+        assert w.app.model.picked == ""
+        let _ = w.event(node, .KeyDown("ArrowRight"))
+        w.render()
+        assert last_said(node).contains("tr-early") && !last_said(node).contains("failed")
+        let _ = w.event(node, .KeyDown("ArrowRight"))
+        w.render()
+        assert last_said(node).contains("tr-late") && last_said(node).contains("failed")
+        let _ = w.event(node, .Press)
+        w.render()
+        assert w.app.model.picked == "tr-late" && w.app.model.view.is_full()
+        assert w.scene.problems.is_empty()
+    }
+}
+
+test "the rows of a waterfall are a tree for the keys, and the strip over them has a name and keys" {
+    provide { ui_host.Platform.Fake } {
+        let spans: Vec<Span> = [
+            Span { span_id: "r", trace_id: "t1", name: "root", service: "gw", start_ms: 0.0, duration_ms: 100.0 }
+            Span { span_id: "c", trace_id: "t1", parent_id: .Some("r"), name: "child", service: "db", start_ms: 10.0, duration_ms: 80.0, is_error: true }
+        ]
+        let w = ui.window(WfHost { tid: "t1", model: TraceModel.from_spans(spans, []) }, 640.0, 300.0, 2.0)
+        w.render()
+        let (rows, strip) = (node_called("WF"), node_called("WF, overview"))
+        assert rows != 0u32 && strip != 0u32
+        for _ in 0..2 { let _ = w.event(rows, .KeyDown("ArrowDown")); w.render() }
+        assert last_said(rows) == "child, db, 80ms, failed, level 2"
+        let _ = w.event(rows, .Press)
+        w.render()
+        assert w.app.model.selected == "c" && w.app.model.toggled == ""
+        // Left goes to the one it belongs to, and there folds it.
+        let _ = w.event(rows, .KeyDown("ArrowLeft"))
+        w.render()
+        assert last_said(rows).starts_with("root, gw") && w.app.model.toggled == ""
+        let _ = w.event(rows, .KeyDown("ArrowLeft"))
+        w.render()
+        assert w.app.model.toggled == "r"
+
+        let _ = w.event(strip, .Press)
+        w.render()
+        assert !sees("Reset Zoom")
+        let _ = w.event(strip, .KeyDown("ArrowUp"))
+        w.render()
+        assert sees("Reset Zoom") && last_said(strip).contains("of 100ms")
+        let _ = w.event(strip, .KeyDown("Escape"))
+        w.render()
+        assert !sees("Reset Zoom") && w.scene.problems.is_empty()
+    }
+}
+
+test "End leads to the last of many rows, which can be chosen there" {
+    provide { ui_host.Platform.Fake } {
+        let spans: Vec<Span> = [Span { span_id: "s-$i", trace_id: "t", name: "op_$i", service: "svc", start_ms: i.to_f64(), duration_ms: 5.0 } for i in 0..200u64]
+        let w = ui.window(WfHost { tid: "t", model: TraceModel.from_spans(spans, []) }, 640.0, 320.0, 2.0)
+        w.render()
+        let _ = w.event(node_called("WF"), .KeyDown("End"))
+        for _ in 0..3 { w.render() }
+        let _ = w.event(node_called("WF"), .Press)
+        w.render()
+        assert w.app.model.selected == "s-199" && w.scene.problems.is_empty()
+    }
+}
+
+test "the arrows go through a flame chart by who calls whom, and a press zooms to the frame" {
+    provide { ui_host.Platform.Fake } {
+        let root = profile_from_folded("main;worker;parse 60\nmain;worker;encode 20\nmain;gc 20\n")
+        sort_profile(mut root)
+        let w = ui.window(FlameHost { root }, 620.0, 200.0, 2.0)
+        w.render()
+        let node = node_called("Flame")
+        let heard: Vec<str> = []
+        for k in ["ArrowDown", "ArrowDown", "ArrowDown", "ArrowRight", "ArrowUp", "ArrowDown"] {
+            let _ = w.event(node, .KeyDown(k.clone()))
+            w.render()
+            heard.push(std.text.split(last_said(node), ",")[0].clone())
+        }
+        assert std.text.join(heard, " ") == "all main worker gc main worker"
+        assert !sees("Undo")
+        let _ = w.event(node, .Press)
+        w.render()
+        assert sees("Undo") && sees("Focus: worker (80.0%)")
+        let _ = w.event(node_called("Flame"), .KeyDown("Escape"))
+        w.render()
+        assert !sees("Undo") && w.scene.problems.is_empty()
+    }
+}
+
+struct VolumeHost { buckets: Vec<LogBucket>, picked: Option<(f64, f64)> = .None }
+
+impl ui.Component<(f64, f64), ()> for VolumeHost {
+    fn view(m: VolumeHost, mut u: ui.Ui) -> Option<(f64, f64)> {
+        let colors = ui_charts.Colors.of(ui_kit.skin("default"), false)
+        log_volume_chart(mut u, "Volume", m.buckets, colors, (400.0, 120.0))
+    }
+    fn update(mut m: VolumeHost, move range: (f64, f64), mut _todo: ui_host.Todo<()>) { m.picked = .Some(range) }
+}
+
+test "the keys choose a part of the log volume" {
+    provide { ui_host.Platform.Fake } {
+        let buckets: Vec<LogBucket> = [LogBucket { start_ms: i.to_f64() * 1000.0, debug: 1, info: 2, warn: 0, error: 1 } for i in 0..5u64]
+        let w = ui.window(VolumeHost { buckets }, 420.0, 140.0, 2.0)
+        w.render()
+        let node = node_called("Volume")
+        let _ = w.event(node, .Press)
+        w.render()
+        assert w.app.model.picked is .None
+        for _ in 0..2 { let _ = w.event(node, .KeyDown("ArrowRight")); w.render() }
+        w.note(10.0, ui_host.Held { shift: true })
+        let _ = w.event(node, .KeyDown("ArrowRight"))
+        w.render()
+        assert last_said(node) == "00:00:01 to 00:00:03, 8 lines, 2 errors"
+        w.note(20.0, ui_host.Held {})
+        let _ = w.event(node, .Press)
+        w.render()
+        assert w.app.model.picked == .Some((1000.0, 3000.0)) && w.scene.problems.is_empty()
+    }
+}
+
+test "a line of the log list has a name, and Escape folds it" {
+    provide { ui_host.Platform.Fake } {
+        let entries: Vec<LogEntry> = [LogEntry { time_ms: 1000.0, level: .Error, service: "payments", message: "timeout", trace_id: "tr-err-9" }]
+        let w = ui.window(LogHost { entries }, 640.0, 260.0, 2.0)
+        w.render()
+        let node = node_called("error, payments, 00:00:01: timeout")
+        assert node != 0u32 && !sees("Open trace")
+        let _ = w.event(node, .Press)
+        w.render()
+        assert sees("Open trace") && w.app.model.expanded == .Some(0)
+        let _ = w.event(node, .KeyDown("Escape"))
+        w.render()
+        assert w.app.model.expanded is .None && w.scene.problems.is_empty()
+    }
+}

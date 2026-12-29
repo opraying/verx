@@ -1,0 +1,73 @@
+namespace fx.store
+
+test "store: database" { provide { std.sys.SystemFs } { suite_db()? } }
+test "store: database, in memory" { provide { std.sys.MemFs } { suite_db()? } }
+priv fn scratch(name: str) -> str { ".scratch/store-${name}" }
+priv fn suite_db() needs { std.sys.Fs } fails { StoreError, std.sys.IoError } {
+    let dir = scratch("db")
+    std.sys.Fs.remove_tree(dir)?
+    provide { Store.Database(dir.clone(), .Stable) } { suite()?; Store.set("kept", "yes")? }
+    provide { Store.Database(dir.clone(), .Stable) } { only_kept()? }
+    std.sys.Fs.remove_tree(dir)?
+}
+// The compiler refuses an `assert` that stands in the `provide` of a database itself: a failed one would leave it open (0.0.25 takes it).
+priv fn only_kept() needs { Store } fails { StoreError } { assert Store.keys("")? == ["kept"] && Store.get("kept")? == .Some("yes") }
+priv fn fill(part: str) -> i64 needs { Store } {
+    let bad: i64 = 0
+    for i in 0..20 {
+        try {
+            Store.set("${part}/${i}", "${i}")?
+            Store.set("all", part.repeat(500))?
+            let seen = Store.get("all")? ?? ""
+            // one of the values whole, never a mixture
+            if seen.len != 500 || seen != "${seen[0..1]}".repeat(500) { bad += 1 }
+        } catch { StoreError { .. } => bad += 100 }
+    }
+    bad
+}
+priv fn from_threads() -> bool needs { Store, std.tasks.Tasks } fails { StoreError } {
+    let bad = scope {
+        let a = fork { fill("a") }
+        let b = fork { fill("b") }
+        fill("c") + std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b)
+    }
+    bad == 0 && Store.count()? == 61 && Store.count("b/")? == 20
+}
+test "store: several threads with a database" {
+    provide { std.sys.SystemFs, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = scratch("db-threads")
+        std.sys.Fs.remove_tree(dir)?
+        let db = { provide { Store.Database(dir.clone(), .Async) } { from_threads()? } }
+        assert db
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+test "store: a database is used by one at a time" {
+    provide { std.sys.SystemFs } {
+        let dir = scratch("one")
+        std.sys.Fs.remove_tree(dir)?
+        let said = { provide { Store.Database(dir.clone(), .Async) } { second(dir)? } }
+        assert said == "can't open the store \"${dir}\": another program, or another part of this one, has the database open"
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+priv fn second(dir: str) -> str needs { std.sys.Fs } fails { StoreError } { try { provide { Store.Database(dir.clone(), .Async) } { Store.set("a", "b")? }; "opened" } catch { e => "$e" } }
+
+priv fn one_job(work: |i64, fx.jobs.Job| -> Result<(), str>) -> fx.jobs.Counts needs { Store, std.sys.Clock, std.tasks.Tasks } fails { StoreError, fx.schema.SchemaError, std.tasks.Cancelled } {
+    let j = fx.jobs.open<i64>("work", fx.jobs.Config { wait: std.time.Duration { ns: 0 } })?
+    defer (move j).release()
+    let _ = j.add(7, fx.jobs.New { id: "seven" })?
+    let _ = j.try_take_now(work)?
+    j.counts()
+}
+test "jobs: in a database, for the next program" {
+    provide { std.sys.SystemFs, std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let dir = scratch("jobs")
+        std.sys.Fs.remove_tree(dir)?
+        let tries: u64 = 0
+        let a = { provide { Store.Database(dir.clone(), .Stable) } { one_job(|_n: i64, _job: fx.jobs.Job| -> Result<(), str> { .Err("no line") })? } }
+        let b = { provide { Store.Database(dir.clone(), .Stable) } { one_job(|n: i64, job: fx.jobs.Job| -> Result<(), str> { if n == 7 { tries = job.tries }; .Ok(()) })? } }
+        assert a == fx.jobs.Counts { waiting: 1 } && b == fx.jobs.Counts { done: 1 } && tries == 2
+        std.sys.Fs.remove_tree(dir)?
+    }
+}

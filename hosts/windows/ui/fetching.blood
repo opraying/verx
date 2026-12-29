@@ -1,0 +1,182 @@
+/// Large pictures that `ui_pictures` cannot read, read in the background: Windows opens the file, reads what is in it no finer than it is shown, turns it upright and
+/// changes its colors to those of the screen, all on threads of its own. Until then the box is empty, or shows a coarser one.
+namespace ui_winui
+
+/// One picture on its way, and what Windows is at. It owns a reference to each.
+@derive(Copy)
+struct Fetch {
+    /// The next step is said to be done with this, for the node may want another one by then.
+    number: u32,
+    node: u32,
+    step: Fetching = .Opens,
+    want: Room,
+    way: u64,
+    work: win32.Ref = win32.Ref.NONE,
+    stream: win32.Ref = win32.Ref.NONE,
+    reader: win32.Ref = win32.Ref.NONE,
+}
+
+@derive(Copy, Eq)
+enum Fetching { Opens, Looks, Reads }
+
+/// A step of `Fetch` is done.
+const FETCHED: u64 = 0xB100_D000_0000_005D
+
+fn Fetch.release(f: Fetch) needs { Kit } { for r in [f.work, f.reader, f.stream] { let_go(r) } }
+
+fn Host.end_fetch(mut h: Host, node: u32) needs { Kit } {
+    for f in h.fetches { if f.node == node { f.release() } }
+    h.fetches.retain({ f => f.node != node })
+}
+
+/// How many pixels are read of a picture of `all` that is `shown` with so many: half of them, a quarter and so on, but no fewer than are
+/// seen. So another size of the box seldom asks for another reading.
+fn enough(all: Room, shown: Room) -> Room {
+    let by: f64 = 1.0
+    while by < 64.0 && ((all.width / by / 2.0 >= shown.width && all.height / by / 2.0 >= shown.height) || all.width.max(all.height) / by > LONGEST) { by *= 2.0 }
+    Room { width: std.f64.ceil(all.width / by), height: std.f64.ceil(all.height / by) }
+}
+
+test "a picture is read as fine as it is shown" {
+    let photo = Room { width: 4032.0, height: 3024.0 }
+    let small = enough(photo, Room { width: 200.0, height: 150.0 })
+    assert (small.width, small.height) == (252.0, 189.0)
+    let same = enough(photo, Room { width: 4000.0, height: 3000.0 })
+    assert (same.width, same.height) == (4032.0, 3024.0)
+    // Longer than a surface may be.
+    let wide = enough(Room { width: 20000.0, height: 100.0 }, Room { width: 20000.0, height: 100.0 })
+    assert (wide.width, wide.height) == (5000.0, 25.0)
+}
+
+/// Asks for the pixels of a large picture if those that are here are too few for `box`.
+fn Host.want_pixels(mut h: Host, node: u32, fit: fabric.ObjectFit, box: Area) needs { Kit, std.Unsafe } {
+    let i = h.items[node.to_u64()]
+    if i.ours {
+        let room = box.within(i.insets)
+        if room.width <= 0.0 || room.height <= 0.0 { return }
+        let there = placed(room, i.natural.width, i.natural.height, fit)
+        if h.take_ours(node, Room { width: there.width * h.fine, height: there.height * h.fine }) { return }
+        h.leave_to_windows(node)
+        i = h.items[node.to_u64()]
+    }
+    if i.natural.width * i.natural.height <= SMALL || h.reels.any({ r => r.node == node }) { return }
+    let room = box.within(i.insets)
+    if room.width <= 0.0 || room.height <= 0.0 { return }
+    let there = placed(room, i.natural.width, i.natural.height, fit)
+    let want = enough(i.natural, Room { width: there.width * h.fine, height: there.height * h.fine })
+    if i.dots.width >= want.width || h.fetches.any({ f => f.node == node && f.want.width >= want.width }) { return }
+    h.end_fetch(node)
+    h.fetch_number = (h.fetch_number + 1) % 0xFF_FFFF
+    let f = Fetch { number: h.fetch_number, node, want, way: i.way }
+    let begun = try { h.begin_fetch(mut f)? }
+    h.fetches.push(f)
+    if begun is .Err(_) { h.read_here(node) }
+}
+
+fn Host.begin_fetch(h: Host, mut f: Fetch) needs { Kit, std.Unsafe } fails { win32.Error } {
+    match std.Map.lookup(h.sources, f.node) {
+        .Some(.FilePath(path)) => {
+            let opens = windows_core.FileRandomAccessStream.open_async(whole_path(path), .Read)?
+            f.work = opens.into_ref()
+            as_a<windows_core.RandomAccessStreamOperation>(f.work).tell(about(FETCHED, f.number))?
+        }
+        .Some(.RawBytes(bytes)) => {
+            let writer = windows_core.DataWriter.new()?
+            defer writer.release()
+            writer.get().as_i_data_writer().write_bytes(bytes)?
+            let all = writer.get().as_i_data_writer().detach_buffer()?
+            defer all.release()
+            let s = windows_core.InMemoryRandomAccessStream.new()?
+            f.stream = s.into_ref()
+            let puts = as_a<windows_core.IRandomAccessStream>(f.stream).as_output_stream().write_async(all.get())?
+            defer puts.release()
+            let _ = puts.get().wait(1000)?
+            as_a<windows_core.IRandomAccessStream>(f.stream).seek(0)?
+            f.look()?
+        }
+        _ => fail win32.Error { code: win32.E_INVALIDARG }
+    }
+}
+
+fn Fetch.look(mut f: Fetch) needs { Kit } fails { win32.Error } {
+    f.step = .Looks
+    f.work = windows_core.BitmapDecoder.create_async(as_a<windows_core.IRandomAccessStream>(f.stream))?.into_ref()
+    as_a<windows_core.BitmapDecoderOperation>(f.work).tell(about(FETCHED, f.number))?
+}
+
+fn Host.fetch_at(h: Host, number: u32) -> Option<u64> { for i in 0..h.fetches.len() { if h.fetches[i].number == number { return .Some(i) } }; .None }
+
+/// Goes on with the next step.
+fn Host.fetched(mut h: Host, number: u32) needs { Kit, std.Unsafe } {
+    let .Some(at) = h.fetch_at(number) else { return }
+    let f = h.fetches[at]
+    match try { h.go_on(mut f)? } {
+        .Ok(more) => if more { h.fetches[at] = f } else { h.fetches[at] = f; h.end_fetch(f.node); h.outdate(f.node); h.draw_stale() }
+        // The codecs may still read it themselves.
+        .Err(_) => { h.fetches[at] = f; h.read_here(f.node) }
+    }
+}
+
+/// Whether there is more to do.
+fn Host.go_on(mut h: Host, mut f: Fetch) -> bool needs { Kit, std.Unsafe } fails { win32.Error } {
+    let done = f.work
+    f.work = win32.Ref.NONE
+    defer let_go(done)
+    match f.step {
+        .Opens => { f.stream = as_a<windows_core.RandomAccessStreamOperation>(done).results()?.into_ref(); f.look()?; true }
+        .Looks => {
+            f.reader = as_a<windows_core.BitmapDecoderOperation>(done).results()?.into_ref()
+            f.step = .Reads
+            let how = windows_core.BitmapTransform.new()?
+            defer how.release()
+            // It is made smaller before it is turned.
+            let (wide, high) = if lies_on_side(f.way) { (f.want.height, f.want.width) } else { (f.want.width, f.want.height) }
+            how.get().set_scaled_width(wide.to_u32())?
+            how.get().set_scaled_height(high.to_u32())?
+            how.get().set_interpolation_mode(.Fant)?
+            f.work = as_a<windows_core.BitmapDecoder>(f.reader).as_bitmap_frame_with_software_bitmap()
+                .software_bitmap_transformed_async(.Bgra8, .Premultiplied, how.get(), .RespectExifOrientation, .ColorManageToSRgb)?.into_ref()
+            as_a<windows_core.SoftwareBitmapOperation>(f.work).tell(about(FETCHED, f.number))?
+            true
+        }
+        .Reads => {
+            let soft = as_a<windows_core.SoftwareBitmapOperation>(done).results()?
+            defer soft.release()
+            let pixels = winui.pixels_of<imaging.IWICBitmap>(soft.get())?
+            defer pixels.release()
+            let .Some(t) = h.tools else { return false }
+            let (picture, dots) = t.keep(pixels.get().as_wic_bitmap_source())?
+            let at = f.node.to_u64()
+            // One that is read again, only finer, came before.
+            if h.items[at].picture == win32.Ref.NONE { h.came(f.node, .Shown(h.items[at].natural.width, h.items[at].natural.height)) }
+            let_go(h.items[at].picture)
+            h.items[at].picture = picture
+            h.items[at].dots = dots
+            false
+        }
+    }
+}
+
+/// All of it, and now: what Windows would not read in the background.
+fn Host.read_here(mut h: Host, node: u32) needs { Kit, std.Unsafe } {
+    h.end_fetch(node)
+    let .Some(t) = h.tools else { return }
+    let at = node.to_u64()
+    let read = try {
+        let r = reader_of(std.Map.lookup(h.sources, node) ?? ui_core.ImageSource.FilePath(""), false)?
+        defer r.release()
+        t.read(r.get(), h.items[at].way)?
+    }
+    match read {
+        .Ok((picture, dots)) => { h.came(node, .Shown(h.items[at].natural.width, h.items[at].natural.height)); let_go(h.items[at].picture); h.items[at].picture = picture; h.items[at].dots = dots; h.outdate(node) }
+        // It is not asked for again.
+        .Err(_) => { let _ = h.sources.remove(node); h.items[at].natural = Room {}; h.came(node, .Failed) }
+    }
+}
+
+/// From the folder the app runs in, if it does not say.
+fn whole_path(path: str) -> str needs { Kit } {
+    let room: Vec<u16> = [0u16 for _ in 0..1024]
+    let (n, _) = kernel.get_full_path_name(path, mut room)
+    if n == 0 || n.to_u64() >= room.len() { path.clone() } else { win32.text_in(room[0..n.to_u64()]) }
+}

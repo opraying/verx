@@ -1,0 +1,603 @@
+/// One package: for each part of the metadata a file with its enums, structs, functions and constants, and one for each
+/// interface.
+namespace windows_bindgen
+
+struct Writer {
+    /// Its place among the packages: it may use those before.
+    at: u64,
+    package: Package,
+    files: Vec<emit.File>,
+    services: Map<str, str>,
+    declared: Set<str>,
+    symbols: Set<str>,
+    libraries: Map<str, bool>,
+    skipped: Vec<emit.Skipped>,
+    written: u64,
+    by_hand: Set<str>,
+}
+
+pub fn Model.write(m: Model, at: u64, by_hand: emit.ByHand) -> emit.Output {
+    let p = m.packages[at].clone()
+    let w = Writer { at, package: p.clone(), files: [], services: Map.new(), declared: Set.new(), symbols: Set.new(), libraries: Map.new(), skipped: [], written: 0, by_hand: Set.new() }
+    for name in by_hand.functions { let _ = w.by_hand.insert(name.clone()) }
+    for s in by_hand.symbols { let _ = w.symbols.insert(s.clone()) }
+    if by_hand.code.contains("@indirect ") { let _ = w.symbols.insert("@indirect") }
+    let functions = emit.Taken.new()
+    for f in by_hand.functions { let _ = functions.claim(f) }
+    let constants = emit.Taken.new()
+    for name in p.spaces {
+        let s = m.spaces.lookup(name) ?? continue
+        let short = own_part(name)
+        let start = if p.spaces.len() == 1 { "" } else { "${snake(short)}_" }
+        let service = if p.spaces.len() == 1 { p.bundle.clone() } else { short.clone() }
+        w.write_enums(m, s, start)
+        w.write_structs(m, s, start)
+        w.write_functions(m, s, start, "${service}Calls", mut functions)
+        w.write_constants(m, s, start, mut constants)
+        for k in s.kinds { if k.sort == .Interface && w.has(m, k.name) && last_part(k.name) != "IUnknown" { w.write_interface(m, k) } }
+    }
+    w.write_bundle(m, by_hand)
+    let manifest = w.manifest(m, by_hand)
+    emit.Output { files: w.files.clone(), manifest, skipped: w.skipped.clone(), written: w.written }
+}
+
+fn Writer.page(w: Writer, about: str) -> emit.Page { emit.Page.new(w.package.name, about, "`Windows.Win32.winmd` by `gen/windows/bindgen`") }
+
+fn Writer.finish(mut w: Writer, name: str, service: str, move page: emit.Page) {
+    if w.services.lookup(service) is .Some(code) {
+        page.section("The calls themselves, unchecked: a `Ref` keeps nothing alive.")
+        page.define([], "pub ${w.package.anywhere()}extern service $service {\n$code}")
+    }
+    w.files.push(emit.File { name: "$name.blood", text: page.text() })
+}
+
+fn Writer.declare(mut w: Writer, service: str, code: str, name: str, symbol: str) {
+    let _ = w.symbols.insert(symbol.clone())
+    if !w.declared.insert("$service.$name") { return }
+    let all = w.services.lookup(service) ?? ""
+    all.push(code)
+    w.services.insert(service.clone(), all)
+}
+
+/// The last word of a part of the metadata, or the last two if that is not enough: `Dxgi.Common`.
+fn own_part(space: str) -> str {
+    let last = last_part(space)
+    if last != "Common" { return last }
+    "${last_part(space[0..space.len() - 7].clone())}Common"
+}
+
+/// Gives the name it got: C++ has methods of one name that take different things.
+fn Writer.declare_method(mut w: Writer, service: str, code: str, name: str) -> str {
+    let _ = w.symbols.insert("@indirect")
+    let own = name.clone()
+    let n: u64 = 2
+    while !w.declared.insert("$service.$own") {
+        own = "${name}_$n"
+        n += 1
+    }
+    let all = w.services.lookup(service) ?? ""
+    all.push(if own == name { code.clone() } else { code.replace("fn $name(", "fn $own(") })
+    w.services.insert(service.clone(), all)
+    own
+}
+
+/// The summary, then what Windows calls it.
+fn Model.about(m: Model, name: str, since: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let doc = m.doc(name)
+    if doc.is_empty() && !name.contains(".") && name.ends_with("W") { doc = m.doc(name[0..name.len() - 1]) }
+    if !doc.is_empty() {
+        for l in emit.wrapped(doc) { out.push(l.clone()) }
+        out.push("")
+    }
+    let build = build_of(since)
+    out.push("`$name`${if build > OLDEST { ". Since Windows build $build" } else { "" }}")
+    out
+}
+
+/// Windows 10, version 1809: the oldest that programs start on.
+const OLDEST: u64 = 17763
+
+/// `windows10.0.17134` is 17134; what came before Windows 10 is 0.
+fn build_of(since: str) -> u64 {
+    if !since.starts_with("windows10.0.") { return 0 }
+    std.num.parse_u64(since[12..since.len()]) ?? 0
+}
+
+fn Writer.write_enums(mut w: Writer, m: Model, s: Space, start: str) {
+    let page = w.page("Choices and flags.")
+    let any = false
+    for k in s.kinds {
+        if k.sort != .Enum && k.sort != .Flags || !w.has(m, k.name) || last_part(k.name) == "WIN32_ERROR" { continue }
+        w.write_enum(m, k, mut page)
+        any = true
+    }
+    if any { w.finish("${start}enums", "", move page) }
+}
+
+fn Writer.has(w: Writer, m: Model, kind: str) -> bool { m.at.lookup(kind) == Option.Some(w.at) }
+
+fn Writer.write_enum(mut w: Writer, m: Model, k: Kind, mut page: emit.Page) {
+    let name = m.labels.lookup(k.name) ?? last_part(k.name)
+    let flags = k.sort == .Flags
+    let of = last_part(k.name)
+    let labels = emit.Taken.new()
+    for own in ["Unlisted", "Self"] { let _ = labels.claim(own) }
+    // Several names may stand for one value: the first is the case, the others are in its text.
+    let others: Map<str, Vec<str>> = Map.new()
+    let cases: Vec<Case> = []
+    let nothing: Vec<str> = []
+    for c in k.cases {
+        if flags && c.value == 0 { nothing.push("`${c.name}`"); continue }
+        let value = "${if c.is_negative { "-" } else { "" }}${c.value}"
+        if others.lookup(value) is .Some(more) {
+            more.push("`${c.name}`")
+            others.insert(value, more)
+        } else {
+            others.insert(value, [])
+            cases.push(c.clone())
+        }
+    }
+    let written: Vec<str> = []
+    for c in k.cases { written.push(c.name.clone()) }
+    let names = m.words.cases(of, written)
+    let by_name: Map<str, str> = Map.new()
+    for i in 0..names.len() { by_name.insert(k.cases[i].name.clone(), names[i].clone()) }
+    let base = k.base.name.clone()
+    // The longest of them are more than Blood derives a hash for.
+    let body = "@derive(Copy, Eq${if k.cases.len() > 300 { "" } else { ", Hash" }}, Show)\npub enum $name {\n"
+    let to = ""
+    let from = ""
+    let all: u64 = 0
+    let aliases: Vec<(str, str, str)> = []
+    for c in cases {
+        let label = labels.claim(by_name.lookup(c.name) ?? joined([c.name.clone()]))
+        let value = "${if c.is_negative { "-" } else { "" }}${c.value}"
+        let doc = m.doc("$of.${c.name}")
+        if !doc.is_empty() {
+            for l in emit.wrapped(doc) { body.push("    /// $l\n") }
+            body.push("    ///\n")
+        }
+        let more = others.lookup(value) ?? []
+        for o in more {
+            let symbol = o[1..o.len() - 1].clone()
+            aliases.push((by_name.lookup(symbol) ?? joined([symbol.clone()]), label.clone(), symbol))
+        }
+        body.push("    /// `${c.name}`${if more.is_empty() { "" } else { ", also ${std.text.join(more, ", ")}" }}\n    $label,\n")
+        if flags {
+            // In a mask of 32 bits the highest may look like a sign.
+            let bits = if c.is_negative { (0u64).wrapping_sub(c.value) & 0xFFFFFFFF } else { c.value }
+            all = all | bits
+            to.push("            .$label => $bits\n")
+        } else {
+            to.push("        .$label => $value\n")
+            from.push("        $value => .$label\n")
+        }
+    }
+    // Whoever knows the other name finds it too: `WindowStyle.OverlappedWindow`.
+    let named: Vec<(str, str)> = []
+    for (alias, label, symbol) in aliases {
+        let own = labels.claim(alias)
+        named.push(("`$symbol`", "pub const $name.$own: $name = .$label"))
+    }
+    let doc = m.about(of, k.since)
+    w.written += 1
+    if flags && !cases.is_empty() {
+        doc.push("")
+        doc.push("Combine them as `std.Flags<$name>`.")
+        if !nothing.is_empty() { doc.push("${std.text.join(nothing, ", ")} is the empty set.") }
+        body.push("}")
+        page.define(doc, body)
+        page.define([], "impl std.BitFlags for $name {\n    fn to_mask(flag: $name) -> u64 {\n        match flag {\n$to        }\n    }\n\n    fn all_mask() -> u64 { $all }\n}")
+        for (about, code) in named { page.define([about.clone()], code) }
+        return
+    }
+    body.push("    /// A value the metadata does not list.\n    Unlisted($base),\n}")
+    page.define(doc, body)
+    page.define([], "pub fn $name.to_raw(v: $name) -> $base {\n    match v {\n$to        .Unlisted(raw) => raw\n    }\n}")
+    page.define([], "pub fn $name.from_raw(raw: $base) -> $name {\n    match raw {\n$from        _ => .Unlisted(raw)\n    }\n}")
+    for (about, code) in named { page.define([about.clone()], code) }
+}
+
+fn is_text(name: str) -> bool { match last_part(name) { "BOOL" | "BOOLEAN" | "VARIANT_BOOL" | "PWSTR" | "PCWSTR" | "PSTR" | "PCSTR" | "BSTR" | "HRESULT" => true, _ => false } }
+
+fn Writer.write_structs(mut w: Writer, m: Model, s: Space, start: str) {
+    let page = w.page("Handles and structs.")
+    let any = false
+    for k in s.kinds {
+        if !w.has(m, k.name) { continue }
+        let label = m.labels.lookup(k.name) ?? last_part(k.name)
+        match k.sort {
+            .Alias => {
+                if is_number(k) || is_text(k.name) { continue }
+                w.write_handle(m, k, label, mut page)
+            }
+            .Struct | .Union => {
+                if k.fields.is_empty() { continue }
+                if m.without.lookup(k.name) is .Some(why) { w.skipped.push(emit.Skipped { owner: "", name: last_part(k.name), why }); continue }
+                let made = try { Option.Some(w.struct_(m, k, label)?) } catch {
+                    Unsupported { why } => {
+                        w.skipped.push(emit.Skipped { owner: "", name: last_part(k.name), why })
+                        .None
+                    }
+                }
+                let .Some((doc, code, zero, zero_doc)) = made else { continue }
+                page.define(doc, code)
+                page.define(zero_doc, zero)
+            }
+            _ => continue
+        }
+        any = true
+        w.written += 1
+    }
+    if any { w.finish("${start}structs", "", move page) }
+}
+
+fn Writer.write_handle(mut w: Writer, m: Model, k: Kind, label: str, mut page: emit.Page) {
+    let base = if k.base.stars > 0 || k.base.name == "void" { "u64" } else { k.base.name.clone() }
+    if !base.starts_with("i") && !base.starts_with("u") { base = "u64" }
+    let doc = m.about(last_part(k.name), k.since)
+    if !k.free.is_empty() { doc.push(""); doc.push("It is given back with `${k.free}`.") }
+    page.define(doc, "@derive(Copy, Eq, Hash)\n@repr(transparent)\npub struct $label { pub raw: $base }")
+    let not = "h.raw != 0"
+    for i in k.invalid {
+        let value = if i == "0" { continue } else if i.starts_with("-") && base.starts_with("u") { "${0u64.wrapping_sub(std.num.parse_u64(i[1..i.len()]) ?? 0)}" } else { i.clone() }
+        not.push(" && h.raw != $value")
+    }
+    page.define(["None at all."], "pub const $label.NONE: $label = $label { raw: 0 }")
+    page.define([], "pub fn $label.is_some(h: $label) -> bool { $not }")
+    for other in k.also {
+        let full = "${space_of(k.name)}.$other"
+        let to = m.kinds.lookup(full) ?? continue
+        let name = try { w.name_of(m, full)? } catch { Unsupported { .. } => continue }
+        if to.sort != .Alias || name == label { continue }
+        page.define([], "pub fn $label.as_${snake(last_part(name))}(h: $label) -> $name { $name { raw: h.raw } }")
+    }
+}
+
+/// Its text and code, and that of its `ZERO`.
+fn Writer.struct_(w: Writer, m: Model, k: Kind, label: str) -> (Vec<str>, str, str, Vec<str>) fails { Unsupported } {
+    let of = last_part(k.name)
+    let body = "@derive(Copy)\n@repr(${if k.sort == .Union { "C, union" } else { "C" }})\npub struct $label {\n"
+    let zeros: Vec<str> = []
+    let names = emit.Taken.new()
+    let size = (m.sizes.lookup(k.name) ?? Layout { size: 0, align: 1 }).size
+    let at: u64 = 0
+    let largest: u64 = 0
+    for f in k.fields {
+        let (ty, zero, note) = w.field(m, f.ty)?
+        let plain = plain_name(if f.name.starts_with("_") { f.name[1..f.name.len()].clone() } else { f.name.clone() })
+        // `_11` of a matrix.
+        if f.name.starts_with("_") && f.name.len() > 1 && emit.is_digit(f.name.byte(1)) { plain = "m${f.name[1..f.name.len()]}" }
+        if names.has(plain) { plain = not_reserved(snake(f.name)) }
+        if plain.starts_with("anonymous") { plain = plain.replace("anonymous", "part") }
+        if !emit.is_identifier(plain) { plain = "value" }
+        let name = names.claim(plain)
+        let l = m.sized(f.ty)
+        if k.pack > 0 {
+            // Blood has nothing that lies between its own multiples: such a field comes in pieces.
+            if at % l.align != 0 || l.align > k.pack {
+                let piece = std.num.min(k.pack, l.align)
+                while at % piece != 0 { piece = piece / 2 }
+                ty = "[u${piece * 8}; ${l.size / piece}]"
+                zero = "[0; ${l.size / piece}]"
+                note = "In pieces, the lowest first, for it lies at no multiple of its size. $note"
+            }
+            if k.sort == .Struct { at += l.size }
+        }
+        let doc = m.doc("$of.${f.name}")
+        if !doc.is_empty() { for x in emit.wrapped(doc) { body.push("    /// $x\n") } }
+        if !note.is_empty() { for x in emit.wrapped(note) { body.push("    /// $x\n") } }
+        if name != f.name {
+            if !doc.is_empty() || !note.is_empty() { body.push("    ///\n") }
+            body.push("    /// `${f.name}`\n")
+        }
+        body.push("    pub $name: $ty,\n")
+        if f.name == k.sized { zero = if ty.starts_with("[") { in_bytes(size, l.size) } else { "$size" } }
+        if k.sort == .Union {
+            // One of them is enough to say that all is zero: the largest.
+            if l.size > largest { largest = l.size; zeros = ["$name: $zero"] }
+        } else { zeros.push("$name: $zero") }
+    }
+    body.push("}")
+    let line = "pub const $label.ZERO: $label = $label { ${std.text.join(zeros, ", ")} }"
+    if line.len() > emit.WIDTH { line = "pub const $label.ZERO: $label = $label {\n    ${std.text.join(zeros, ",\n    ")},\n}" }
+    if m.has_union(k.name) { line = "${line.replace("pub const $label.ZERO: $label = ", "pub fn $label.zero() -> $label { ")} }" }
+    let about: Vec<str> = if k.sized.is_empty() { [] } else { ["All zeros but for the size, which Windows asks for."] }
+    (m.about(if k.name.contains("/") { k.name[(std.text.rfind(k.name, ".") ?? 0) + 1..k.name.len()].clone() } else { of }, k.since), body, line, about)
+}
+
+/// The number in single bytes, the lowest first.
+fn in_bytes(n: u64, count: u64) -> str {
+    let out: Vec<str> = []
+    for i in 0..count { out.push("${(n >> (i * 8)) & 255}") }
+    "[${std.text.join(out, ", ")}]"
+}
+
+fn Model.sized(m: Model, ty: Ty) -> Layout {
+    let one = if ty.stars > 0 { Layout { size: 8, align: 8 } } else {
+        match ty.name {
+            "u8" | "i8" => Layout { size: 1, align: 1 }
+            "u16" | "i16" => Layout { size: 2, align: 2 }
+            "u32" | "i32" | "f32" => Layout { size: 4, align: 4 }
+            "guid" => Layout { size: 16, align: 4 }
+            _ => m.sizes.lookup(ty.name) ?? Layout { size: 8, align: 8 }
+        }
+    }
+    Layout { size: one.size * (ty.count ?? 1), align: one.align }
+}
+
+/// The type of a field, its zero, and what is to be known of it. C reads structs as they are, so an enum is its number here.
+fn Writer.field(w: Writer, m: Model, ty: Ty) -> (str, str, str) fails { Unsupported } {
+    let note = ""
+    let out = if ty.stars > 0 {
+        note = "The address of ${if ty.stars > 1 { "an address" } else { w.said_of(m, ty.name) }}."
+        ("u64", "0")
+    } else {
+        let s = m.shape(ty.name)?
+        match s {
+            // A number may be of a kind that comes later.
+            .Enum(k) => note = "The number of a `${w.name_of(m, k) ?? last_part(k)}`: `to_raw` has it."
+            .Flags(k) => note = "The bits of `${w.name_of(m, k) ?? last_part(k)}`: `${w.win32("bits")}` has them."
+            .Text | .Narrow | .Bstr => note = "The address of a text."
+            .Callback(_) => note = "The address of a function."
+            .Bool("i16") => note = "-1 if true."
+            .Bool(_) => note = "1 if true."
+            _ => {}
+        }
+        (w.raw_type(m, s)?, w.zero(m, s)?)
+    }
+    if ty.count is .Some(n) { return ("[${out.0}; $n]", "[${out.1}; $n]", note) }
+    (out.0.clone(), out.1.clone(), note)
+}
+
+fn Writer.said_of(w: Writer, m: Model, name: str) -> str {
+    if name == "void" { return "anything" }
+    let label = try { w.type_(m, m.shape(name)?)? } catch { Unsupported { .. } => last_part(name) }
+    "a `$label`"
+}
+
+fn Writer.write_functions(mut w: Writer, m: Model, s: Space, start: str, service: str, mut taken: emit.Taken) {
+    let page = w.page("Functions of `${s.name}`.")
+    let names: Set<str> = Set.new()
+    for f in s.functions { let _ = names.insert(f.name.clone()) }
+    let any = false
+    for f in s.functions {
+        if is_narrow(f.name, names) { continue }
+        let short = without_wide(f.name, names)
+        for p in w.package.strip {
+            if !p.ends_with("_") && short.starts_with(p) && short.len() > p.len() && emit.is_upper(short.byte(p.len())) { short = short[p.len()..short.len()].clone(); break }
+        }
+        let own = not_reserved(snake(short))
+        if w.by_hand.contains(own) { continue }
+        let made = try {
+            if m.moved.lookup(f.symbol) == Option.Some("") { fail Unsupported { why: "in no library that programs are linked with" } }
+            if build_of(f.since) > OLDEST { fail Unsupported { why: "programs with it would not start before Windows build ${build_of(f.since)}" } }
+            if f.symbol.starts_with("#") { fail Unsupported { why: "it has a number for a name" } }
+            if f.library.is_empty() { fail Unsupported { why: "in no library" } }
+            let name = taken.claim(own)
+            Option.Some(w.function(m, f, "", 0, service, name)?)
+        } catch {
+            Unsupported { why } => {
+                w.skipped.push(emit.Skipped { owner: s.name[std.num.min(14, s.name.len())..s.name.len()].clone(), name: f.name.clone(), why })
+                .None
+            }
+        }
+        let .Some((code, notes)) = made else { continue }
+        let doc = m.about(f.name, f.since)
+        if !notes.is_empty() { doc.push("") }
+        for n in notes { for l in emit.wrapped(n) { doc.push(l.clone()) } }
+        page.define(doc, code)
+        w.written += 1
+        any = true
+    }
+    if any { w.finish("${start}functions", service, move page) }
+}
+
+fn Writer.write_interface(mut w: Writer, m: Model, k: Kind) {
+    let label = last_part(k.name)
+    if m.without.lookup(k.name) is .Some(why) {
+        w.skipped.push(emit.Skipped { owner: "", name: label, why })
+        return
+    }
+    // Those that it is made from, the nearest first.
+    let above: Vec<Kind> = []
+    let up = k.parent.clone()
+    while last_part(up) != "IUnknown" {
+        let p = m.kinds.lookup(up) ?? return
+        up = p.parent.clone()
+        above.push(p)
+    }
+    try {
+        let parent = if above.is_empty() { w.win32("IUnknown") } else { w.name_of(m, above[0].name)? }
+        for p in above { let _ = w.name_of(m, p.name)? }
+        let first: u64 = 3
+        for p in above { first += p.methods.len() }
+        let service = "${label}Calls"
+        let page = w.page("The interface `$label`.")
+        let i = w.win32("Interface")
+        let r = w.win32("Ref")
+        page.define(m.about(label, k.since), "pub struct $label { priv parent: $parent }")
+        page.define([], "impl $i for $label {\n    fn handle(o: $label) -> $r { o.parent.handle() }\n\n    fn wrap(r: $r) -> $label { $label { parent: $i.wrap(r) } }\n\n    fn iid() -> ${w.win32("Guid")} {\n        ${w.guid(k.guid)}\n    }\n}")
+        page.define(["Whatever is an `$label`."], "pub trait As$label {\n    fn ${as_name(k.name)}(o: Self) -> view $label from { o }\n}")
+        page.define([], "impl As$label for $label {\n    fn ${as_name(k.name)}(o: $label) -> view $label { o }\n}")
+        // Each reads its own field and asks the interface above for the rest: Blood 0.0.22 lets no package read the private fields of
+        // another.
+        for n in 0..above.len() {
+            let p = above[n]
+            let way = if n == 0 { "o.parent" } else { "o.parent.${as_name(p.name)}()" }
+            page.define([], "impl ${w.trait_of(m, p.name)?} for $label {\n    fn ${as_name(p.name)}(o: $label) -> view ${w.name_of(m, p.name)?} { $way }\n}")
+        }
+        w.written += 1
+        let taken = emit.Taken.new()
+        let begun = false
+        for n in 0..k.methods.len() {
+            let f = k.methods[n]
+            let own = method_name(f, k.methods)
+            if w.by_hand.contains("$label.$own") { continue }
+            let made = try { Option.Some(w.function(m, f, k.name, first + n, service, "$label.$own")?) } catch {
+                Unsupported { why } => {
+                    w.skipped.push(emit.Skipped { owner: label.clone(), name: f.name.clone(), why })
+                    .None
+                }
+            }
+            let .Some((code, notes)) = made else { continue }
+            if !begun { page.section("What it does"); begun = true }
+            let free = taken.claim(own)
+            let doc = m.about("$label.${f.name}", f.since)
+            if !notes.is_empty() { doc.push("") }
+            for x in notes { for l in emit.wrapped(x) { doc.push(l.clone()) } }
+            page.define(doc, if free == own { code } else { code.replace("pub fn $label.$own", "pub fn $label.$free") })
+            w.written += 1
+        }
+        if m.answered.contains(k.name) { w.write_answers(m, k, parent, first, service, mut page) }
+        w.finish(file_name(interface_snake(label)), service, move page)
+    } catch {
+        Unsupported { why } => w.skipped.push(emit.Skipped { owner: "", name: label.clone(), why })
+    }
+}
+
+/// `GetSize` is `size`, if there is no other of that name and it asks for nothing but gives something.
+fn method_name(f: Function, all: [Function]) -> str {
+    let whole = snake(f.name)
+    // Properties of COM: `get_CurrentName` and `put_Name`.
+    for put in ["put_", "putref_"] {
+        if !f.name.starts_with(put) { continue }
+        let set = "set_${whole[put.len()..whole.len()]}"
+        return if all.any(|g| snake(g.name) == set) { whole } else { set }
+    }
+    if !f.name.starts_with("Get") && !f.name.starts_with("get_") || whole.len() < 5 || !whole.starts_with("get_") { return not_reserved(whole) }
+    let short = whole[4..whole.len()].clone()
+    if emit.is_digit(short.byte(0)) || not_reserved(short) != short { return whole }
+    for g in all { if snake(g.name) == short { return whole } }
+    short
+}
+
+/// `param_spec.blood` would be a test to Blood, and left out of programs.
+fn file_name(name: str) -> str {
+    // Blood takes the folder of a file of this name for another package.
+    if name == "package" || name == "workspace" { return "${name}_kind" }
+    for end in ["spec", "test", "tests", "bench"] { if name == end || name.ends_with("_$end") { return "${name}_kind" } }
+    name.clone()
+}
+
+/// `00000000-0000-0000-C000-000000000046` as a `Guid`.
+fn Writer.guid(w: Writer, text: str) -> str {
+    let parts = text.split("-")
+    let rest = "${parts[3]}${parts[4]}"
+    let bytes: Vec<str> = []
+    for i in 0..8u64 { bytes.push("0x${rest[i * 2..i * 2 + 2]}") }
+    "${w.win32("Guid")} { a: 0x${parts[0]}, b: 0x${parts[1]}, c: 0x${parts[2]}, d: [${std.text.join(bytes, ", ")}] }"
+}
+
+fn Writer.write_constants(mut w: Writer, m: Model, s: Space, start: str, mut taken: emit.Taken) {
+    let page = w.page("Constants of `${s.name}`.")
+    let names: Set<str> = Set.new()
+    for c in s.constants { let _ = names.insert(c.name.clone()) }
+    let any = false
+    for k in s.kinds {
+        if last_part(k.name) != "WIN32_ERROR" { continue }
+        for c in k.cases {
+            page.define([], "pub const ${taken.claim(c.name)}: u32 = ${c.value}")
+            any = true
+        }
+    }
+    // Classes of objects, for `CoCreateInstance`.
+    for k in s.kinds {
+        if k.sort != .Struct || !k.fields.is_empty() || k.guid.is_empty() { continue }
+        let name = "CLSID_${last_part(k.name)}"
+        if names.contains(name) { continue }
+        page.define(m.about(last_part(k.name), k.since), "pub const ${taken.claim(name)}: ${w.win32("Guid")} = ${w.guid(k.guid)}")
+        any = true
+    }
+    for c in s.constants {
+        // What the kernel tells drivers.
+        if !emit.is_identifier(c.name) || last_part(c.ty.name) == "NTSTATUS" || is_narrow(c.name, names) && c.value.starts_with("\"") { continue }
+        let made = try { w.constant(m, c)? } catch { Unsupported { .. } => "" }
+        if made.is_empty() {
+            w.skipped.push(emit.Skipped { owner: "", name: c.name.clone(), why: "a constant of type ${last_part(c.ty.name)}" })
+            continue
+        }
+        page.define([], "pub const ${taken.claim(c.name)}: $made")
+        any = true
+    }
+    if any { w.finish("${start}constants", "", move page) }
+}
+
+/// Its type and value; nothing if Blood has no such constants.
+fn Writer.constant(w: Writer, m: Model, c: Constant) -> str fails { Unsupported } {
+    if c.value.is_empty() { return "" }
+    if c.ty.name == "guid" { return "${w.win32("Guid")} = ${w.guid(c.value)}" }
+    if c.value.starts_with("\"") {
+        let text = c.value[1..c.value.len()].clone()
+        for i in 0..text.len() { if text.byte(i) < 32 { return "" } }
+        return "str = \"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "$$$$")}\""
+    }
+    if c.ty.stars > 0 { return "" }
+    let s = m.shape(c.ty.name)?
+    match s {
+        .Number(t) => {
+            if t.starts_with("f") { return "$t = ${if c.value.contains(".") || c.value.contains("e") { c.value.clone() } else { "${c.value}.0" }}" }
+            "$t = ${c.value}"
+        }
+        .Hresult => "i32 = ${c.value}"
+        .Bool(_) => "bool = ${if c.value == "0" { "false" } else { "true" }}"
+        // Numbers that go in the place of a text's address.
+        .Text => "u64 = ${unsigned(c.value)}"
+        .Handle(k) => {
+            let name = w.name_of(m, k)?
+            "$name = $name { raw: ${if m.base_of(k).starts_with("i") { c.value.clone() } else { unsigned(c.value) }} }"
+        }
+        .Enum(k) | .Flags(k) => "${m.base_of(k)} = ${c.value}"
+        _ => ""
+    }
+}
+
+fn unsigned(value: str) -> str { if value.starts_with("-") { "${0u64.wrapping_sub(std.num.parse_u64(value[1..value.len()]) ?? 0)}" } else { value.clone() } }
+
+fn Writer.write_bundle(mut w: Writer, m: Model, by_hand: emit.ByHand) {
+    let names: Vec<str> = []
+    for s in by_hand.services { names.push(s.clone()) }
+    for s in w.services.keys_view() { names.push(s.clone()) }
+    names.sort()
+    let code = "pub bundle ${w.package.bundle} = {\n"
+    for i in 0..w.at { if w.uses(m.packages[i].name, by_hand) { code.push("    ${m.packages[i].name}.${m.packages[i].bundle},\n") } }
+    for n in names { code.push("    $n,\n") }
+    code.push("}")
+    let page = w.page("The whole of the package.")
+    page.define(["Provide this to call anything in the package, inside of `provide { std.Unsafe }`: objects are called by address. Write `needs { ${w.package.name}.${w.package.bundle} }` in functions of your own that do."], code)
+    w.files.push(emit.File { name: "${w.package.name}.blood", text: page.text() })
+}
+
+fn Writer.uses(w: Writer, package: str, by_hand: emit.ByHand) -> bool {
+    if package == "win32" { return true }
+    for f in w.files { if mentions(f.text, package) { return true } }
+    mentions(by_hand.code, package)
+}
+
+/// Whether `code` says `package.` where a name begins.
+fn mentions(code: str, package: str) -> bool {
+    for line in code.lines() {
+        let t = line.trim()
+        if t.starts_with("//") { continue }
+        for before in [" ", "<", "(", "[", "|", "@"] { if t.contains("$before$package.") { return true } }
+        if t.starts_with("$package.") { return true }
+    }
+    false
+}
+
+fn Writer.manifest(w: Writer, m: Model, by_hand: emit.ByHand) -> str {
+    let deps: Vec<str> = []
+    let test_deps: Vec<str> = []
+    for i in 0..m.packages.len() {
+        let p = m.packages[i].name.clone()
+        if i < w.at && w.uses(p, by_hand) { deps.push(p) } else if i != w.at && mentions(by_hand.test_code, p) { test_deps.push(p) }
+    }
+    let libs: Vec<str> = []
+    for l in w.libraries.keys_view() { libs.push(l.clone()) }
+    if w.package.name == "win32" { for l in ["kernel32", "ole32", "oleaut32"] { if !libs.contains(l) { libs.push(l.clone()) } } }
+    libs.sort()
+    let with_c = if by_hand.c_sources.is_empty() { "" } else { ", c_sources: [${std.text.join(["\"$c\"" for c in by_hand.c_sources], ", ")}]" }
+    let links = if libs.is_empty() { "" } else { "        windows: Link { libs: [${std.text.join(["\"$l\"" for l in libs], ", ")}]$with_c }\n" }
+    emit.Manifest { by: "gen/windows/bindgen", home: "bindings/windows", package: w.package.name.clone(), deps, test_deps, symbols: w.symbols.clone(), links }.text(by_hand)
+}

@@ -1,0 +1,295 @@
+/// Popovers: each is a popup of WinUI beside what it belongs to, which may reach beyond the window. It decides where the content floats
+/// and draws nothing, as in MBT.
+namespace ui_winui
+
+/// Room around the content, so that its shadow is not cut off.
+const BLEED: f64 = 48.0
+/// How near to the edge of the screen it goes.
+const SCREEN_MARGIN: f64 = 8.0
+
+/// A popover on the screen. It owns a reference to the popup and to the `Border` in it, which the node is in.
+@derive(Copy)
+struct Pane {
+    node: u32,
+    /// The window it belongs to: `ROOT` or a further one.
+    home: u32,
+    popup: win32.Ref,
+    holder: win32.Ref,
+    /// Where the node is, as the window counts, and the room around it to the left and above.
+    x: f64 = 0.0,
+    y: f64 = 0.0,
+    left: f64 = 0.0,
+    top: f64 = 0.0,
+    hint: bool = false,
+    back: Option<Back> = .None,
+}
+
+/// Glass of Windows itself under a popover that reaches beyond the window: Composition sees only what this app draws in the same window,
+/// and Windows sees all that is on the screen. It lies in a popup of its own, for it fills a popup to the edges, where the shadow is.
+/// It owns a reference to each.
+@derive(Copy)
+struct Back { popup: win32.Ref, shape: win32.Ref, glass: u32 }
+
+/// What `HostOp.Float` says.
+@derive(Copy)
+struct Floating { node: u32, within: u32, at: ui_host.Frame, placement: ui_host.Placement, gap: f64, hint: bool }
+
+fn Host.pane_of(h: Host, node: u32) -> Option<Pane> {
+    for p in h.panes { if p.node == node { return .Some(p) } }
+    .None
+}
+
+/// Where a surface begins in the window.
+fn Host.origin_of(h: Host, surface: u32) -> (f64, f64) needs { Kit } { match h.pane_of(surface) { .Some(p) => (p.x, p.y), .None => (0.0, h.top_of(surface)) } }
+
+/// The element that hears the pointer on a surface.
+fn Host.hearer_of(h: Host, surface: u32) -> win32.Ref {
+    if h.pane_of(surface) is .Some(p) { return p.holder }
+    match h.further_of(surface) { .Some(f) => f.holder, .None => h.items[0].raw }
+}
+
+/// The surface at a point of a window, and the point on it. The room for the shadow belongs to what is under it.
+fn Host.surface_at(h: Host, home: u32, x: f64, y: f64) -> (u32, f64, f64) needs { Kit } {
+    for i in 0..h.panes.len() {
+        let p = h.panes[h.panes.len() - 1 - i]
+        if p.hint || p.home != home { continue }
+        let f = h.items[p.node.to_u64()].frame
+        if x >= p.x && y >= p.y && x < p.x + f.width && y < p.y + f.height { return (p.node, x - p.x, y - p.y) }
+    }
+    (home, x, y - h.top_of(home))
+}
+
+/// The same for a point that the element of the surface `by` told.
+fn Host.spot(h: Host, by: u32, x: f64, y: f64, drags: Option<u32>) -> (u32, f64, f64) needs { Kit } {
+    let (dx, dy): (f64, f64) = match h.pane_of(by) { .Some(p) => (p.x - p.left, p.y - p.top), .None => h.origin_of(by) }
+    if drags is .Some(s) {
+        let (ox, oy) = h.origin_of(s)
+        return (s, x + dx - ox, y + dy - oy)
+    }
+    h.surface_at(h.home_of(by), x + dx, y + dy)
+}
+
+/// The popover under the mouse. An element that the mouse leaves is told before the one it comes to.
+fn Host.spot_of_mouse(h: Host) -> Option<(u32, f64, f64)> needs { Kit } {
+    let homes: Vec<u32> = []
+    for p in h.panes { if !homes.contains(p.home) { homes.push(p.home) } }
+    for home in homes {
+        let found = try { h.pane_under_mouse(home)? } catch { win32.Error { .. } => .None }
+        if found is .Some(_) { return found }
+    }
+    .None
+}
+
+fn Host.pane_under_mouse(h: Host, home: u32) -> Option<(u32, f64, f64)> needs { Kit } fails { win32.Error } {
+    let at = windowing.get_cursor_pos()?
+    let .Some(x) = move as_a<winui.UiElement>(h.items[home.to_u64()].raw).xaml_root()? else { return .None }
+    defer x.release()
+    let change = x.get().coordinate_converter()?
+    defer change.release()
+    let p = change.get().convert_screen_to_local_with_point(windows_core.PointInt32 { x: at.x, y: at.y })?
+    let found = h.surface_at(home, p.x.to_f64(), p.y.to_f64())
+    if found.0 == home { .None } else { .Some(found) }
+}
+
+/// The room on each side: left, top, right, bottom. Toward the anchor it ends there, for even a transparent window keeps the pointer from
+/// what is under it.
+fn bleed(anchor: taffy.Rect, room: taffy.Rect) -> (f64, f64, f64, f64) {
+    if room.y >= anchor.bottom() { return (BLEED, BLEED.min(room.y - anchor.bottom()), BLEED, BLEED) }
+    if anchor.y >= room.bottom() { return (BLEED, BLEED, BLEED, BLEED.min(anchor.y - room.bottom())) }
+    if room.x >= anchor.right() { return (BLEED.min(room.x - anchor.right()), BLEED, BLEED, BLEED) }
+    if anchor.x >= room.right() { return (BLEED, BLEED, BLEED.min(anchor.x - room.right()), BLEED) }
+    (BLEED, BLEED, BLEED, BLEED)
+}
+
+/// The screen the window is on, without the task bar, as the window counts.
+fn area_around(x: winui.XamlRoot) -> taffy.Rect needs { Kit } fails { win32.Error } {
+    let island = x.content_island_environment()?
+    defer island.release()
+    let screen = winui.DisplayArea.from_window_id(island.get().app_window_id()?, .Nearest)?
+    defer screen.release()
+    let change = x.coordinate_converter()?
+    defer change.release()
+    let r = change.get().convert_screen_to_local_with_rect(screen.get().work_area()?)?
+    taffy.Rect.new(r.x.to_f64(), r.y.to_f64(), r.width.to_f64(), r.height.to_f64())
+}
+
+/// Shows a popover, or moves it.
+fn Host.float(mut h: Host, f: Floating) needs { Kit } fails { win32.Error } {
+    let home = h.home_of(f.within)
+    let .Some(x) = move as_a<winui.UiElement>(h.items[home.to_u64()].raw).xaml_root()? else {
+        // There is no window yet.
+        h.unplaced.push(f)
+        return
+    }
+    defer x.release()
+    let (ox, oy) = h.origin_of(f.within)
+    let anchor = taffy.Rect.new(f.at.x + ox, f.at.y + oy, f.at.width, f.at.height)
+    let size = h.items[f.node.to_u64()].frame
+    let all = area_around(x.get())?
+    let config = taffy.OverlayConfig { placement: f.placement.side, align: f.placement.align, offset: f.gap, margin: SCREEN_MARGIN }
+    let area = taffy.overlay_inset(all, SCREEN_MARGIN, SCREEN_MARGIN, SCREEN_MARGIN, SCREEN_MARGIN)
+    let put = taffy.overlay_place_fitted(anchor, size.width, size.height, area, config, if h.looks[f.node.to_u64()].look.rtl { .Rtl } else { .Ltr })
+    let (left, top, right, bottom) = bleed(anchor, taffy.Rect.new(put.origin_x, put.origin_y, size.width, size.height))
+    let shown = h.pane_of(f.node)
+    let pane = match shown {
+        .Some(p) => p
+        .None => {
+            // The pointer goes through a hint, but not through a window of its own: so it stays in this one where it can. So does what
+            // shows what is behind it, which it could not from there.
+            let whole = x.get().size()?
+            let fits = put.origin_x >= 0.0 && put.origin_y >= 0.0 && put.origin_x + size.width <= whole.width.to_f64() && put.origin_y + size.height <= whole.height.to_f64()
+            let glass = h.glass_in(f.node)
+            let within_window = fits && (f.hint || glass is .Some(_))
+            let back: Option<Back> = if within_window { .None } else if glass is .Some(g) { h.make_back(x.get(), g)? } else { .None }
+            Pane { back, ..h.make_pane(x.get(), f, within_window)? }
+        }
+    }
+    pane.x = put.origin_x
+    pane.y = put.origin_y
+    pane.left = left
+    pane.top = top
+    let holder = as_a<winui.Border>(pane.holder)
+    holder.set_padding(winui.Thickness { left, top, right, bottom })?
+    let e = holder.as_framework_element()
+    e.set_width(size.width + left + right)?
+    e.set_height(size.height + top + bottom)?
+    // As dark as what it belongs to, which is in another tree.
+    e.set_requested_theme(as_a<winui.FrameworkElement>(h.items[f.within.to_u64()].raw).actual_theme()?)?
+    let popup = as_a<winui.Popup>(pane.popup)
+    popup.set_horizontal_offset(pane.x - left)?
+    popup.set_vertical_offset(pane.y - top)?
+    if pane.back is .Some(b) { h.place_back(pane, b, shown is .None)? }
+    if shown is .Some(_) {
+        for i in 0..h.panes.len() { if h.panes[i].node == f.node { h.panes[i] = pane } }
+        return
+    }
+    h.panes.push(pane)
+    popup.set_is_open(true)?
+}
+
+/// The one that is of glass or changes what is behind it: the node, or a panel in it.
+fn Host.glass_in(h: Host, node: u32) -> Option<u32> {
+    let v = h.looks[node.to_u64()]
+    if v.hidden { return .None }
+    if h.items[node.to_u64()].frosted || !v.backdrop_filter.is_empty() { return .Some(node) }
+    // Glass on a solid ground shows that ground, wherever the popup is.
+    if v.background & 0xFF == 0xFF { return .None }
+    for k in h.kids[node.to_u64()] { if h.pane_of(k) is .None && h.glass_in(k) is .Some(g) { return .Some(g) } }
+    .None
+}
+
+/// Not open yet. None if what is behind it is not blurred: Windows can do nothing else with it.
+fn Host.make_back(mut h: Host, x: winui.XamlRoot, glass: u32) -> Option<Back> needs { Kit } fails { win32.Error } {
+    let blurs = h.looks[glass.to_u64()].backdrop_filter.any({ op => op is .Blur(_) })
+    if !h.items[glass.to_u64()].frosted && !blurs { return .None }
+    let popup = winui.Popup.new()?
+    defer popup.release()
+    let shape = winui.Border.new()?
+    defer shape.release()
+    let acrylic = winui.DesktopAcrylicBackdrop.new()?
+    defer acrylic.release()
+    popup.get().set_should_constrain_to_root_bounds(false)?
+    popup.get().as_ui_element().set_xaml_root(.Some(x))?
+    popup.get().set_child(shape.get())?
+    popup.get().set_system_backdrop(acrylic.get().as_system_backdrop())?
+    shape.get().as_ui_element().set_is_hit_test_visible(false)?
+    // There is nothing in it to read.
+    winui.AutomationProperties.set_accessibility_view(popup.get(), .Raw)?
+    // What it has itself would only lie over it.
+    let own = h.lens_of(glass).pane
+    if own != win32.Ref.NONE { as_a<winui.UiElement>(own).set_visibility(.Collapsed)? }
+    .Some(Back { popup: popup.share().into_ref(), shape: shape.share().into_ref(), glass })
+}
+
+/// Under the glass, as large and as round as that is.
+fn Host.place_back(h: Host, p: Pane, b: Back, opens: bool) needs { Kit } fails { win32.Error } {
+    if !h.has(b.glass) { return }
+    let f = h.items[b.glass.to_u64()].frame
+    let (x, y) = (p.x, p.y)
+    let at = b.glass
+    while at != p.node {
+        x += h.items[at.to_u64()].frame.x
+        y += h.items[at.to_u64()].frame.y
+        let above: Option<u32> = .None
+        for i in 0..h.kids.len() { if h.kids[i].contains(at) { above = .Some(i.to_u32()); break } }
+        let .Some(up) = above else { break }
+        at = up
+    }
+    let shape = as_a<winui.Border>(b.shape)
+    let e = shape.as_framework_element()
+    e.set_width(f.width.max(0.0))?
+    e.set_height(f.height.max(0.0))?
+    e.set_requested_theme(as_a<winui.FrameworkElement>(p.holder).requested_theme()?)?
+    let v = h.looks[b.glass.to_u64()].clone()
+    v.border_width = 0.0
+    v.border_sides = .None
+    shape.set_corner_radius(corners_of(v, f.width, f.height))?
+    let popup = as_a<winui.Popup>(b.popup)
+    popup.as_framework_element().set_requested_theme(e.requested_theme()?)?
+    popup.set_horizontal_offset(x)?
+    popup.set_vertical_offset(y)?
+    // Before the popover, which is to be in front.
+    if opens { popup.set_is_open(true)? }
+}
+
+/// The popover goes. The glass of Windows does not fade with it, and would stand there alone at the end.
+fn Host.drop_back(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    for i in 0..h.panes.len() {
+        if h.panes[i].node != node { continue }
+        let .Some(b) = h.panes[i].back else { return }
+        h.panes[i].back = .None
+        defer b.release()
+        as_a<winui.Popup>(b.popup).set_is_open(false)?
+        return
+    }
+}
+
+fn Back.release(b: Back) needs { Kit } { let_go(b.shape); let_go(b.popup) }
+
+/// A popup with the element of the node in it, not open yet.
+fn Host.make_pane(mut h: Host, x: winui.XamlRoot, f: Floating, within_window: bool) -> Pane needs { Kit } fails { win32.Error } {
+    let popup = winui.Popup.new()?
+    defer popup.release()
+    let holder = winui.Border.new()?
+    defer holder.release()
+    popup.get().set_should_constrain_to_root_bounds(within_window)?
+    popup.get().as_ui_element().set_xaml_root(.Some(x))?
+    let e = as_a<winui.FrameworkElement>(h.items[f.node.to_u64()].raw)
+    e.set_horizontal_alignment(.Left)?
+    e.set_vertical_alignment(.Top)?
+    holder.get().set_child(.Some(e.as_ui_element()))?
+    if f.hint {
+        holder.get().as_ui_element().set_is_hit_test_visible(false)?
+    } else {
+        // Without a background, the mouse is nowhere between two elements.
+        holder.get().set_background(.Some(as_a<winui.Brush>(h.brush(0u32)?)))?
+        listen(holder.get().as_ui_element(), f.node)?
+    }
+    popup.get().set_child(holder.get())?
+    let _ = popup.get().on_opened(about(OPENED, f.node))?
+    Pane { node: f.node, home: h.home_of(f.within), popup: popup.share().into_ref(), holder: holder.share().into_ref(), hint: f.hint }
+}
+
+/// Takes a popover off the screen, if it is on it.
+fn Host.hide(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    h.unplaced.retain({ f => f.node != node })
+    let .Some(p) = h.pane_of(node) else { return }
+    if h.focus_in(node) is .Some(_) { h.give_up_focus() }
+    h.panes.retain({ o => o.node != node })
+    as_a<winui.Popup>(p.popup).set_is_open(false)?
+    if p.back is .Some(b) {
+        let closed = try { as_a<winui.Popup>(b.popup).set_is_open(false)? }
+        b.release()
+        if closed is .Err(wrong) { fail wrong }
+    }
+    as_a<winui.Border>(p.holder).set_child(.None)?
+    let_go(p.holder)
+    let_go(p.popup)
+}
+
+test "the room for the shadow ends at what the popover belongs to" {
+    let button = taffy.Rect.new(100.0, 100.0, 80.0, 30.0)
+    assert bleed(button, taffy.Rect.new(100.0, 134.0, 200.0, 90.0)) == (48.0, 4.0, 48.0, 48.0)
+    assert bleed(button, taffy.Rect.new(100.0, 2.0, 200.0, 90.0)) == (48.0, 48.0, 48.0, 8.0)
+    assert bleed(button, taffy.Rect.new(186.0, 90.0, 50.0, 50.0)) == (6.0, 48.0, 48.0, 48.0)
+}

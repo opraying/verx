@@ -1,0 +1,797 @@
+/// Reads JSON Schema into a `Doc`, as Effect's `fromJsonSchemaDocument` does: what a schema says in
+/// several places (`allOf`, keywords beside `enum`, `anyOf` or a reference) is worked into one.
+/// What cannot be said by a `Doc` is refused with its place, never left out.
+///
+/// Unlike in Effect, other keys may have a type beside named ones: `rest` doesn't look at the fields.
+namespace fx.schema
+
+pub enum Patterns { Error, Ignore, Apply }
+
+pub struct ImportOptions {
+    pub dialect: Dialect = .Draft2020,
+    /// Patterns from a stranger may take forever to match. `Apply` needs a rule "isPattern" among the known ones.
+    pub patterns: Patterns = .Error,
+    /// An object with fields that says nothing about other keys has no place for them.
+    pub close_objects: bool = false,
+    /// The keywords to keep in `Note.extra` beside the standard ones, by name or, as in `x-*`, by how they begin.
+    pub extra: Vec<str> = [],
+    /// Asked once about every schema that is used, the outer ones first, before it is read; what it gives is read instead.
+    /// It sees draft 2020-12, whatever the dialect.
+    pub on_enter: Option<fn(std.json.Value) -> Result<std.json.Value, str>> = .None,
+}
+
+/// The definitions are taken from the root, where the dialect has them.
+pub fn Doc.from_json_schema(v: std.json.Value, options: ImportOptions, known: Known) -> Doc fails { DocError } {
+    let s = js_2020(v, options.dialect)?
+    let defs = Sheet.of(Sheet.of(s).get("$$defs") ?? .Null)
+    if options.dialect is .OpenApi31 || options.dialect is .OpenApi30 {
+        let more = Sheet.of(Sheet.of(Sheet.of(v).get("components") ?? .Null).get("schemas") ?? .Null)
+        for i in 0..more.len() { defs.put(more.keys[i], js_2020(more.values[i], options.dialect)?) }
+    }
+    let m = Import.new(options, defs)
+    let at = m.root(s, [Key.Name { value: "schema" }], known)?
+    let d = move m.out
+    d.root = at
+    d
+}
+priv fn read_schemas(schemas: Vec<std.json.Value>, definitions: std.json.Value, options: ImportOptions, known: Known) -> Docs fails { DocError } {
+    let defs = Sheet.of(definitions)
+    for i in 0..defs.len() { let one = defs.values[i].clone(); defs.values[i] = js_2020(one, options.dialect)? }
+    let m = Import.new(options, defs)
+    let roots: Vec<u64> = []
+    for i in 0..schemas.len() { let one = js_2020(schemas[i], options.dialect)?; roots.push(m.root(one, js_nth([Key.Name { value: "schemas" }], i), known)?) }
+    Docs { doc: move m.out, roots }
+}
+priv fn js_2020(v: std.json.Value, from: Dialect) -> std.json.Value fails { DocError } {
+    match from { .Draft2020 => v.clone(), .Draft07 => js_turn(v, .FromDraft07)?, .OpenApi31 => js_turn(v, .FromOpenApi31)?, .OpenApi30 => js_turn(v, .FromOpenApi30)? }
+}
+priv fn Import.new(options: ImportOptions, defs: Sheet) -> Import {
+    Import { patterns: options.patterns.clone(), close: options.close_objects, extra: options.extra.clone(), on_enter: options.on_enter, entered: [], defs: defs.clone(), pointers: Sheet.new(), ready: Map.new(), busy: [], pairs: [], asking: [], sound: [], slots: Map.new(), out: Doc {} }
+}
+/// Reads a whole schema into a node.
+priv fn Import.root(mut m: Import, s: std.json.Value, path: Vec<Key>, known: Known) -> u64 fails { DocError } {
+    let whole = m.enter(s, path)?
+    let root = m.read(whole, path, false, known)?
+    let at = m.out.add(.Pending)
+    m.finish(root, at, known)?
+    at
+}
+/// A schema and those in it as `on_enter` gives them.
+priv fn Import.enter(m: Import, v: std.json.Value, path: Vec<Key>) -> std.json.Value fails { DocError } {
+    let .Some(ask) = m.on_enter else { return v.clone() }
+    if !v.is_object() { return v.clone() }
+    let given: std.json.Value = match ask(v) { .Ok(x) => x.clone(), .Err(text) => { let why = text.clone(); fail js_fault(why, path) } }
+    let s = Sheet.of(given)
+    for i in 0..s.keys.len() {
+        let key = s.keys[i].clone()
+        let here = js_in(path, key)
+        let now = s.values[i].clone()
+        match key {
+            "properties" | "patternProperties" => if now.is_object() {
+                let inner = Sheet.of(now)
+                for k in 0..inner.len() { let one = inner.values[k].clone(); inner.values[k] = m.enter(one, js_in(here, inner.keys[k]))? }
+                s.values[i] = inner.value()
+            }
+            "prefixItems" | "allOf" | "anyOf" | "oneOf" => if now.is_array() {
+                let all = s.list(key)
+                for k in 0..all.len() { let one = all[k].clone(); all[k] = m.enter(one, js_nth(here, k))? }
+                s.values[i] = js_list(all)
+            }
+            "items" | "additionalProperties" | "propertyNames" => { s.values[i] = m.enter(now, here)? }
+            _ => ()
+        }
+    }
+    s.value()
+}
+/// The body of a definition, which is only asked for when something refers to it.
+priv fn Import.def(mut m: Import, name: str) -> std.json.Value fails { DocError } {
+    let body = m.defs.get(name) ?? .Null
+    if m.on_enter is .None || m.entered.contains(name) { return body }
+    let made = m.enter(body, js_in([Key.Name { value: "definitions" }], name))?
+    m.defs.put(name, made.clone())
+    m.entered.push(name.clone())
+    made
+}
+
+// A schema on the way in: still to be merged with others, so nothing here is a node yet.
+
+priv struct ImRule { id: str, args: std.json.Value }
+/// Rules with words of their own.
+priv struct ImLayer { note: Note, rules: Vec<ImRule> }
+priv struct Im { kind: ImKind, note: Note = Note {}, rules: Vec<ImRule> = [], layers: Vec<ImLayer> = [], path: Vec<Key> = [] }
+priv struct ImItem { of: Im, optional: bool }
+priv struct ImField { name: str, of: Im, optional: bool }
+/// A key one object schema speaks of; `.None` if it is only required.
+priv struct ImKey { name: str, of: Option<Im>, optional: bool }
+priv struct ImPattern { source: str, of: Im }
+/// What one object schema says. `additionalProperties` looks only at the keys beside it, so scopes stay apart until the end.
+priv struct ImScope { keys: Vec<ImKey>, named: bool, silent: bool, patterns: Vec<ImPattern>, more: Im }
+priv enum ImKind {
+    Never, Unknown, Null, Text, Number, Bool,
+    Literal { value: std.json.Value },
+    List { items: Vec<ImItem>, rest: Vec<Im> },
+    Object { fields: Vec<ImField>, rest: Vec<Im>, pattern: str, scopes: Vec<ImScope> },
+    Union { members: Vec<Im>, one: bool },
+    Ref { name: str },
+}
+priv fn im(move kind: ImKind) -> Im { Im { kind } }
+priv fn im_noted(move x: Im, n: Note) -> Im { let y = move x; y.note = note_over(y.note, n); y }
+priv fn note_over(under: Note, over: Note) -> Note {
+    let n = under.clone()
+    if over.title != "" { n.title = over.title.clone() }
+    if over.description != "" { n.description = over.description.clone() }
+    if over.format != "" { n.format = over.format.clone() }
+    if over.default is .Some(v) { n.default = .Some(v.clone()) }
+    if over.examples.len() > 0 { n.examples = over.examples.clone() }
+    for (k, v) in over.extra { n.set_extra(k, v.clone()) }
+    n
+}
+priv fn no_words(n: Note) -> bool { n == Note {} }
+priv fn im_scalar(v: std.json.Value, path: Vec<Key>) -> Im fails { DocError } {
+    if v.is_null() { return im(.Null) }
+    if v.is_array() || v.is_object() { fail DocError { message: "Only primitive values are supported in \"const\" and \"enum\".", path: path.clone() } }
+    im(.Literal { value: v.clone() })
+}
+priv fn js_in(path: Vec<Key>, name: str) -> Vec<Key> { let p = path.clone(); p.push(Key.Name { value: name.clone() }); p }
+priv fn js_nth(path: Vec<Key>, i: u64) -> Vec<Key> { let p = path.clone(); p.push(Key.Index { value: i }); p }
+priv fn js_fault(message: str, path: Vec<Key>) -> DocError { DocError { message: message.clone(), path: path.clone() } }
+
+priv struct Import {
+    patterns: Patterns,
+    close: bool,
+    extra: Vec<str>,
+    on_enter: Option<fn(std.json.Value) -> Result<std.json.Value, str>>,
+    /// The definitions `on_enter` was asked about.
+    entered: Vec<str>,
+    defs: Sheet,
+    /// Places below a definition that are referred to.
+    pointers: Sheet,
+    ready: Map<str, Im>,
+    busy: Vec<str>,
+    pairs: Vec<(str, str)>,
+    asking: Vec<str>,
+    sound: Vec<str>,
+    slots: Map<str, u64>,
+    out: Doc,
+}
+
+priv const JS_TYPES: [str; 6] = ["null", "string", "number", "boolean", "object", "array"]
+priv const JS_TYPED_KEYS: [str; 20] = ["minLength", "maxLength", "pattern", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "properties", "required", "additionalProperties", "patternProperties", "propertyNames", "minProperties", "maxProperties", "items", "prefixItems", "minItems", "maxItems", "uniqueItems"]
+priv const JS_REFUSED: [str; 8] = ["$$dynamicRef", "contains", "dependentRequired", "dependentSchemas", "not", "unevaluatedItems", "unevaluatedProperties", "if"]
+
+priv fn Import.note(m: Import, s: Sheet) -> Note {
+    let n = Note { title: s.text("title"), description: s.text("description"), format: s.text("format"), default: s.get("default"), examples: s.list("examples") }
+    for i in 0..s.len() {
+        let v = s.values[i].clone()
+        let kept = match s.keys[i] {
+            "readOnly" | "writeOnly" => v.is_bool()
+            "contentEncoding" | "contentMediaType" => v.is_str()
+            // It stays as it is, so the definitions it speaks of would be lost.
+            "contentSchema" => !js_refers(v)
+            _ => !is_keyword(s.keys[i]) && js_chosen(m.extra, s.keys[i])
+        }
+        if kept { n.set_extra(s.keys[i], v) }
+    }
+    n
+}
+/// Whether a schema refers to another. What only looks so, such as an example, doesn't count.
+priv fn js_refers(v: std.json.Value) -> bool {
+    if !v.is_object() { return false }
+    let s = Sheet.of(v)
+    for i in 0..s.len() {
+        let x = s.values[i].clone()
+        let found = match s.keys[i] {
+            "$$ref" | "$$dynamicRef" => x.is_str()
+            "properties" | "patternProperties" | "$$defs" | "definitions" | "dependentSchemas" => { let inner = Sheet.of(x); for one in inner.values { if js_refers(one) { break true } } else { false } }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => for one in s.list(s.keys[i]) { if js_refers(one) { break true } } else { false }
+            "items" | "additionalItems" | "additionalProperties" | "propertyNames" | "not" | "contains" | "if" | "then" | "else" | "unevaluatedItems" | "unevaluatedProperties" | "contentSchema" => js_refers(x)
+            _ => false
+        }
+        if found { return true }
+    }
+    false
+}
+
+priv fn Import.read(mut m: Import, v: std.json.Value, path: Vec<Key>, nested: bool, known: Known) -> Im fails { DocError } {
+    if v.as_bool() == .Some(false) { return im(.Never) }
+    if !v.is_object() { return im(.Unknown) }
+    let s = Sheet.of(v)
+    if s.get("not") is .Some(n) { if n.is_object() && n.len() == 0 { return im_noted(im(.Never), m.note(s)) } }
+    let top = path.len() == 1 || (path.len() == 2 && path_text(path).starts_with("[\"schemas\"]"))
+    let inner = nested || (!top && s.text("$$id") != "")
+    for k in s.keys {
+        if k == "if" && !s.has("then") && !s.has("else") { continue }
+        if js_among(JS_REFUSED, k) { fail js_fault("Cannot import JSON Schema keyword \"${k}\": a schema has no equivalent constraint.", js_in(path, k)) }
+    }
+    let now = m.by_type(s, path, inner, known)?
+    if s.get("const") is .Some(c) { now = m.meet(now, im_scalar(c, js_in(path, "const"))?, js_in(path, "const"), known)? }
+    if s.get("enum") is .Some(e) {
+        if e.is_array() {
+            let all: Vec<Im> = []
+            let values = s.list("enum")
+            for i in 0..values.len() { all.push(im_scalar(values[i], js_nth(js_in(path, "enum"), i))?) }
+            now = m.meet(now, if all.len() == 1 { all[0].clone() } else { im(.Union { members: all, one: false }) }, js_in(path, "enum"), known)?
+        }
+    }
+    if s.text("$$ref") != "" || s.get("$$ref") == .Some(js_text("")) {
+        let to = s.text("$$ref")
+        if inner { fail js_fault("Cannot resolve $$ref under a nested \"$$id\". Resolve or flatten it first.", js_in(path, "$$ref")) }
+        let there = im(.Ref { name: m.place_of(to, path)? })
+        there.path = path.clone()
+        now = match now.kind {
+            .Unknown => there
+            .Never => im(.Never)
+            _ => {
+                if there.kind is .Ref { name } { if m.busy.contains(name) { fail js_fault("Recursive $$ref ${std.json.encode(name)} cannot have sibling constraints.", js_in(path, "$$ref")) } }
+                let body = m.resolve(there, path, known)?
+                m.meet(body, now, path, known)?
+            }
+        }
+    }
+    now = im_noted(move now, m.note(s))
+    let all = s.list("allOf")
+    for i in 0..all.len() {
+        let here = js_nth(js_in(path, "allOf"), i)
+        let part = m.read(all[i], here, inner, known)?
+        now = m.meet(now, part, here, known)?
+    }
+    for k in ["anyOf", "oneOf"] {
+        if !s.has(k) { continue }
+        let members: Vec<Im> = []
+        let parts = s.list(k)
+        for i in 0..parts.len() { members.push(m.read(parts[i], js_nth(js_in(path, k), i), inner, known)?) }
+        now = m.meet(im(.Union { members, one: k == "oneOf" }), now, js_in(path, k), known)?
+    }
+    now
+}
+
+/// The name of a definition; a place below one is noted as a definition of its own.
+priv fn Import.place_of(mut m: Import, to: str, path: Vec<Key>) -> str fails { DocError } {
+    let shown = std.json.encode(to)
+    let here = js_in(path, "$$ref")
+    if !to.starts_with("#/$$defs/") { fail js_fault("Unsupported $$ref ${shown}. Use \"#/$$defs/Name\".", here) }
+    let text = ""
+    std.enc.push_percent_decode_lossy(mut text, to[8..to.len()])
+    let tokens: Vec<str> = [t.replace("~1", "/").replace("~0", "~") for t in text.split("/")]
+    if tokens.len() == 1 {
+        if !m.defs.has(tokens[0]) { fail js_fault("Missing definition ${std.json.encode(tokens[0])} for $$ref ${shown}.", here) }
+        return tokens[0].clone()
+    }
+    if m.defs.has(text) { fail js_fault("Pointer $$ref ${shown} conflicts with definition ${std.json.encode(text)}.", here) }
+    if m.pointers.has(text) { return text }
+    let now = m.def(tokens[0])?
+    for i in 1..tokens.len() {
+        if Sheet.of(now).text("$$id") != "" { fail js_fault("Cannot resolve $$ref under a nested \"$$id\". Resolve or flatten it first.", here) }
+        let next: Option<std.json.Value> = if now.is_array() { list_at(now, tokens[i]) } else { Sheet.of(now).get(tokens[i]) }
+        now = next ?? .Null
+    }
+    if !now.is_object() && !now.is_bool() { fail js_fault("Unresolvable $$ref ${shown}. Nothing exists at that location.", here) }
+    m.pointers.put(text, move now)
+    text
+}
+priv fn list_at(v: std.json.Value, token: str) -> Option<std.json.Value> {
+    let i = std.text.parse_u64(token) catch { std.Malformed { .. } => return .None, std.Overflow {} => return .None }
+    if v.at_view(i) is .Some(x) { .Some(x.to_owned()) } else { .None }
+}
+priv fn Import.definition(mut m: Import, name: str, path: Vec<Key>, known: Known) -> Im fails { DocError } {
+    if m.ready.get_cloned(name) is .Some(x) { return x.clone() }
+    if m.busy.contains(name) { fail js_fault("Cannot resolve recursive definition ${std.json.encode(name)} during normalization.", js_in(path, "$$ref")) }
+    m.busy.push(name.clone())
+    let body = if m.defs.has(name) { m.def(name)? } else { m.pointers.get(name) ?? .Null }
+    let nested = Sheet.of(body).text("$$id") != ""
+    let got = m.read(body, js_in([Key.Name { value: "definitions" }], name), nested, known)?
+    let _ = m.busy.try_pop()
+    m.ready.insert(name.clone(), got.clone())
+    got
+}
+/// What a reference stands for in the end, with its own words on top.
+priv fn Import.resolve(mut m: Import, x: Im, path: Vec<Key>, known: Known) -> Im fails { DocError } {
+    let now = x.clone()
+    let seen: Vec<str> = []
+    while now.kind is .Ref { name } {
+        let to = name.clone()
+        if seen.contains(to) { fail js_fault("Definition ${std.json.encode(to)} is a circular alias.", js_in(path, "$$ref")) }
+        let body = m.definition(to, path, known)?
+        seen.push(to)
+        now = im_noted(move body, now.note)
+    }
+    now
+}
+/// Refuses a definition that leads to itself without a value in between: reading it would never end.
+priv fn Import.sound_alias(mut m: Import, x: Im, mut open: Vec<str>, known: Known) fails { DocError } {
+    match x.kind {
+        .Ref { name } => {
+            if m.sound.contains(name) { return }
+            if open.contains(name) { fail js_fault("Definition ${std.json.encode(name)} is a circular alias.", js_in(x.path, "$$ref")) }
+            open.push(name.clone())
+            let body = m.definition(name, x.path, known)?
+            m.sound_alias(body, mut open, known)?
+            let _ = open.try_pop()
+            m.sound.push(name.clone())
+        }
+        .Union { members, .. } => for y in members { m.sound_alias(y, mut open, known)? }
+        _ => ()
+    }
+}
+
+priv fn js_number_rule(s: Sheet, key: str, id: str, mut rules: Vec<ImRule>) { if s.get(key) is .Some(n) { if n.is_number() { rules.push(im_rule(id, key, n)) } } }
+/// A rule as this library stores it. The limit goes by the name of the keyword, but for a few.
+priv fn im_rule(id: str, key: str, n: std.json.Value) -> ImRule {
+    let name = match id { "isMinCodePoints" => "minCodePoints", "isMaxCodePoints" => "maxCodePoints", "isMinLength" => "minLength", "isMaxLength" => "maxLength", "isMultipleOf" => "divisor", _ => key.clone() }
+    ImRule { id: "effect/schema/${id}", args: Sheet.with(name, n.clone()).value() }
+}
+
+priv fn Import.by_type(mut m: Import, s: Sheet, path: Vec<Key>, nested: bool, known: Known) -> Im fails { DocError } {
+    let kinds: Vec<str> = []
+    for t in s.list("type") { kinds.push(t.as_str() ?? "") }
+    let one = s.text("type")
+    let good = kinds.len() > 0 && (for k in kinds { if k != "integer" && !js_among(JS_TYPES, k) { break false } } else { true })
+    let bound = for k in JS_TYPED_KEYS { if s.has(k) { break true } } else { false }
+    if !good { kinds.clear() }
+    if !good && one != "integer" && !js_among(JS_TYPES, one) && bound { for k in JS_TYPES { kinds.push(k.clone()) } }
+    if kinds.len() > 0 {
+        let members: Vec<Im> = []
+        for k in kinds { let part = s.clone(); part.put("type", js_text(k)); members.push(m.by_type(part, path, nested, known)?) }
+        return im(.Union { members, one: false })
+    }
+    let rules: Vec<ImRule> = []
+    match one {
+        "null" => im(.Null)
+        "boolean" => im(.Bool)
+        "string" => {
+            js_number_rule(s, "minLength", "isMinCodePoints", mut rules)
+            js_number_rule(s, "maxLength", "isMaxCodePoints", mut rules)
+            if s.text("pattern") != "" && m.pattern(s.text("pattern"), js_in(path, "pattern"), known)? { rules.push(js_pattern_rule(s.text("pattern"))) }
+            Im { kind: .Text, rules }
+        }
+        "number" | "integer" => {
+            if one == "integer" { rules.push(ImRule { id: "effect/schema/isInt", args: .Null }) }
+            js_number_rule(s, "minimum", "isGreaterThanOrEqualTo", mut rules)
+            js_number_rule(s, "maximum", "isLessThanOrEqualTo", mut rules)
+            js_number_rule(s, "exclusiveMinimum", "isGreaterThan", mut rules)
+            js_number_rule(s, "exclusiveMaximum", "isLessThan", mut rules)
+            js_number_rule(s, "multipleOf", "isMultipleOf", mut rules)
+            Im { kind: .Number, rules }
+        }
+        "array" => {
+            let first = s.list("prefixItems")
+            let has_first = s.get("prefixItems") is .Some(p) && p.is_array()
+            let count = first.len().to_f64()
+            let min = s.number("minItems") ?? 0.0
+            let items: Vec<ImItem> = []
+            for i in 0..first.len() { items.push(ImItem { of: m.read(first[i], js_nth(js_in(path, "prefixItems"), i), nested, known)?, optional: i.to_f64() + 1.0 > min }) }
+            let closed = s.get("items") == .Some(std.json.Value.Bool { value: false }) || (!s.has("items") && has_first && s.number("maxItems") == .Some(count))
+            let rest: Vec<Im> = []
+            if !closed { rest.push(if s.get("items") is .Some(x) { m.read(x, js_in(path, "items"), nested, known)? } else { im(.Unknown) }) }
+            if !has_first || min > count { js_number_rule(s, "minItems", "isMinLength", mut rules) }
+            if !(closed && (s.number("maxItems") ?? -1.0) >= count) { js_number_rule(s, "maxItems", "isMaxLength", mut rules) }
+            if s.get("uniqueItems") == .Some(std.json.Value.Bool { value: true }) { rules.push(ImRule { id: "effect/schema/isUnique", args: .Null }) }
+            Im { kind: .List { items, rest }, rules }
+        }
+        "object" => {
+            js_number_rule(s, "minProperties", "isMinProperties", mut rules)
+            js_number_rule(s, "maxProperties", "isMaxProperties", mut rules)
+            if s.get("propertyNames") is .Some(n) {
+                // Read once now, so that a fault in it shows with its place.
+                let _ = m.read(n, js_in(path, "propertyNames"), nested, known)?
+                if n.as_bool() != .Some(true) { rules.push(ImRule { id: NAMES_RULE, args: n.clone() }) }
+            }
+            let scope = m.scope(s, path, nested, known)?
+            m.object([scope], move rules, path, known)?
+        }
+        _ => im(.Unknown)
+    }
+}
+/// Its arguments are the JSON Schema of the names until it becomes a node.
+priv const NAMES_RULE: str = "effect/schema/isPropertyNames"
+priv fn js_pattern_rule(source: str) -> ImRule { let a = Sheet.with("source", js_text(source)); a.put("flags", js_text("")); ImRule { id: "effect/schema/isPattern", args: a.value() } }
+/// Whether patterns are to be kept.
+priv fn Import.pattern(m: Import, source: str, path: Vec<Key>, known: Known) -> bool fails { DocError } {
+    match m.patterns {
+        .Ignore => false
+        .Error => fail js_fault("Patterns may block validation and are disabled. Use patterns: .Apply for trusted schemas or .Ignore to discard them.", path)
+        .Apply => { let r = js_pattern_rule(source); if known.check(r.id, r.args) is .None { fail js_fault("Cannot import pattern ${std.json.encode(source)}: it is not valid here, or no rule for patterns is known.", path) }; true }
+    }
+}
+
+priv fn Import.scope(mut m: Import, s: Sheet, path: Vec<Key>, nested: bool, known: Known) -> ImScope fails { DocError } {
+    let properties = Sheet.of(s.get("properties") ?? .Null)
+    let required: Vec<str> = []
+    for r in s.list("required") { if r.as_str() is .Some(name) { if !required.contains(name) { required.push(name) } } }
+    let keys: Vec<ImKey> = []
+    for i in 0..properties.len() {
+        let name = properties.keys[i].clone()
+        keys.push(ImKey { name: name.clone(), of: .Some(m.read(properties.values[i], js_in(js_in(path, "properties"), name), nested, known)?), optional: !required.contains(name) })
+    }
+    for r in required { if !properties.has(r) { keys.push(ImKey { name: r.clone(), of: .None, optional: false }) } }
+    let patterns: Vec<ImPattern> = []
+    let given = Sheet.of(s.get("patternProperties") ?? .Null)
+    for i in 0..given.len() {
+        let here = js_in(js_in(path, "patternProperties"), given.keys[i])
+        if !m.pattern(given.keys[i], here, known)? { return ImScope { keys, named: properties.len() > 0, silent: false, patterns: [], more: im(.Unknown) } }
+        patterns.push(ImPattern { source: given.keys[i].clone(), of: m.read(given.values[i], here, nested, known)? })
+    }
+    let more = if s.get("additionalProperties") is .Some(x) { m.read(x, js_in(path, "additionalProperties"), nested, known)? } else { im(.Unknown) }
+    ImScope { keys, named: properties.len() > 0, silent: !s.has("additionalProperties"), patterns, more }
+}
+
+/// One object out of all the scopes that speak about it.
+priv fn Import.object(mut m: Import, scopes: Vec<ImScope>, move rules: Vec<ImRule>, path: Vec<Key>, known: Known) -> Im fails { DocError } {
+    let names: Vec<str> = []
+    let closed = false
+    let patterned = false
+    for s in scopes {
+        for k in s.keys { if !names.contains(k.name) { names.push(k.name.clone()) } }
+        if s.more.kind is .Never && s.patterns.len() == 0 { closed = true }
+        if s.patterns.len() > 0 { patterned = true }
+    }
+    let only = scopes.len() == 1 && names.len() == 0 && scopes[0].more.kind is .Never && scopes[0].patterns.len() == 1
+    if !closed && patterned && !only {
+        for s in scopes {
+            if s.more.kind is .Never { fail js_fault("Cannot import this closed patterned object: only one pattern without properties is supported.", path) }
+            if s.patterns.len() > 0 && !(s.more.kind is .Unknown) { fail js_fault("Cannot combine typed \"additionalProperties\" with \"patternProperties\": keys outside a pattern cannot be typed.", path) }
+        }
+    }
+    let fields: Vec<ImField> = []
+    for name in names {
+        let optional = true
+        let of = im(.Unknown)
+        let here = js_in(js_in(path, "properties"), name)
+        for s in scopes {
+            let found = false
+            for k in s.keys {
+                if k.name != name { continue }
+                if !k.optional { optional = false }
+                if k.of is .Some(x) { found = true; of = m.meet(of, x, here, known)? }
+            }
+            for p in s.patterns {
+                if js_matches(p.source, name, known) { found = true; of = m.meet(of, p.of, here, known)? }
+            }
+            if !found { of = m.meet(of, s.more, here, known)? }
+        }
+        if !optional && of.kind is .Never { return im(.Never) }
+        fields.push(ImField { name: name.clone(), of, optional })
+    }
+    let rest: Vec<Im> = []
+    if only { rest.push(scopes[0].patterns[0].of.clone()) }
+    else if !closed {
+        let of = im(.Unknown)
+        for s in scopes { of = m.meet(of, s.more, js_in(path, "additionalProperties"), known)? }
+        rest.push(of)
+    } else if fields.len() == 0 { rest.push(im(.Never)) }
+    let pattern = if only { scopes[0].patterns[0].source.clone() } else { "" }
+    Im { kind: .Object { fields, rest, pattern, scopes: scopes.clone() }, rules, path: path.clone() }
+}
+priv fn js_matches(source: str, name: str, known: Known) -> bool {
+    let r = js_pattern_rule(source)
+    let .Some(c) = known.check(r.id, r.args) else { return false }
+    passes(c, js_text(name))
+}
+
+// what two schemas say together
+
+priv fn Import.meet(mut m: Import, a: Im, b: Im, path: Vec<Key>, known: Known) -> Im fails { DocError } {
+    if a.kind is .Never { return a.clone() }
+    if b.kind is .Never { return b.clone() }
+    if a.kind is .Unknown { return im_noted(b.clone(), note_over(a.note, b.note)) }
+    if b.kind is .Unknown { return im_noted(a.clone(), b.note) }
+    if a.kind is .Ref { name } {
+        let left = name.clone()
+        if b.kind is .Ref { name } {
+            let right = name.clone()
+            if left == right { return im_noted(a.clone(), b.note) }
+            let pair = (left, right)
+            if m.pairs.contains(pair) { fail js_fault("Cannot normalize this recursive intersection.", path) }
+            m.pairs.push(pair)
+            let x = m.resolve(a, path, known)?
+            let y = m.resolve(b, path, known)?
+            let got = m.meet(x, y, path, known)?
+            let _ = m.pairs.try_pop()
+            return got
+        }
+        let x = m.resolve(a, path, known)?
+        return m.meet(x, b, path, known)?
+    }
+    if b.kind is .Ref { .. } { let y = m.resolve(b, path, known)?; return m.meet(a, y, path, known)? }
+    let union = a.kind is .Union { .. } || b.kind is .Union { .. }
+    if union && (a.note.examples.len() > 0 || b.note.examples.len() > 0) {
+        // Examples are about the whole, not about each member.
+        let x = a.clone()
+        let y = b.clone()
+        x.note.examples = []
+        y.note.examples = []
+        let got = m.meet(x, y, path, known)?
+        got.note.examples = if b.note.examples.len() > 0 { b.note.examples.clone() } else { a.note.examples.clone() }
+        return got
+    }
+    if a.kind is .Union { .. } { return if b.kind is .Union { .. } { m.meet_unions(a, b, path, known)? } else { m.meet_members(a, b, path, true, known)? } }
+    if b.kind is .Union { .. } { return m.meet_members(b, a, path, false, known)? }
+    if a.kind is .Literal { .. } || b.kind is .Literal { .. } { return meet_literal(a, b, known) }
+    if im_mask(a) != im_mask(b) { return im(.Never) }
+    if a.kind is .List { .. } {
+        let .Some(kind) = m.meet_lists(a, b, path, known)? else { return im(.Never) }
+        return im_ruled(move kind, a, b)
+    }
+    if a.kind is .Object { scopes, .. } {
+        let all = scopes.clone()
+        if b.kind is .Object { scopes, .. } { for s in scopes { all.push(s.clone()) } }
+        let made = m.object(all, [], path, known)?
+        if made.kind is .Never { return made }
+        let both = im_ruled(made.kind.clone(), a, b)
+        both.path = path.clone()
+        return both
+    }
+    im_ruled(a.kind.clone(), a, b)
+}
+/// The rules of both. Words that came with the rules of `b` stay with those.
+priv fn im_ruled(move kind: ImKind, a: Im, b: Im) -> Im {
+    let out = Im { kind, note: a.note.clone(), rules: a.rules.clone(), layers: a.layers.clone() }
+    let fresh: Vec<ImRule> = []
+    for r in b.rules {
+        let once = r.id == "effect/schema/isInt" || r.id == "effect/schema/isUnique"
+        let there = false
+        for x in a.rules { if x.id == r.id { there = true } }
+        for l in a.layers { for x in l.rules { if x.id == r.id { there = true } } }
+        if !(once && there) { fresh.push(r.clone()) }
+    }
+    // Words of the user are about the value, whatever rule they came with.
+    let told = b.note.clone()
+    told.extra = []
+    let own = Note {}
+    for (k, v) in b.note.extra { if js_among(STANDARD_EXTRA, k) { told.set_extra(k, v.clone()) } else { own.set_extra(k, v.clone()) } }
+    if fresh.len() == 0 { out.note = note_over(a.note, b.note) }
+    else {
+        out.note = note_over(a.note, own)
+        if no_words(told) { for r in fresh { out.rules.push(r.clone()) } } else { out.layers.push(ImLayer { note: told, rules: fresh }) }
+    }
+    for l in b.layers { out.layers.push(l.clone()) }
+    out
+}
+priv fn meet_literal(a: Im, b: Im, known: Known) -> Im {
+    let lit = if a.kind is .Literal { .. } { a } else { b }
+    let other = if a.kind is .Literal { .. } { b } else { a }
+    let .Literal { value } = lit.kind else { return im(.Never) }
+    let fits = match other.kind {
+        .Literal { value } => literal_is(lit, value)
+        .Text => value.is_str() && obeys(other, value, known)
+        .Number => value.is_number() && obeys(other, value, known)
+        .Bool => value.is_bool()
+        _ => false
+    }
+    if !fits { return im(.Never) }
+    let out = lit.clone()
+    out.note = note_over(a.note, b.note)
+    out
+}
+priv fn literal_is(x: Im, v: std.json.Value) -> bool { match x.kind { .Literal { value } => value == v, .Null => v.is_null(), _ => false } }
+priv fn obeys(x: Im, v: std.json.Value, known: Known) -> bool {
+    for r in x.rules { if known.check(r.id, r.args) is .Some(c) { if !passes(c, v) { return false } } }
+    for l in x.layers { for r in l.rules { if known.check(r.id, r.args) is .Some(c) { if !passes(c, v) { return false } } } }
+    true
+}
+priv fn Import.meet_lists(mut m: Import, a: Im, b: Im, path: Vec<Key>, known: Known) -> Option<ImKind> fails { DocError } {
+    let .List { items, rest } = a.kind else { return .None }
+    let xs = items.clone()
+    let xr = rest.clone()
+    let .List { items, rest } = b.kind else { return .None }
+    let ys = items.clone()
+    let yr = rest.clone()
+    let out: Vec<ImItem> = []
+    for i in 0..(if xs.len() > ys.len() { xs.len() } else { ys.len() }) {
+        let optional = (i >= xs.len() || xs[i].optional) && (i >= ys.len() || ys[i].optional)
+        let x: Option<Im> = if i < xs.len() { .Some(xs[i].of.clone()) } else { xr.get_cloned(0) }
+        let y: Option<Im> = if i < ys.len() { .Some(ys[i].of.clone()) } else { yr.get_cloned(0) }
+        let of = im(.Never)
+        if x is .Some(p) { if y is .Some(q) { of = m.meet(p, q, js_nth(js_in(path, "elements"), i), known)? } }
+        if of.kind is .Never { return if optional { .Some(ImKind.List { items: out, rest: [] }) } else { .None } }
+        out.push(ImItem { of, optional })
+    }
+    let more: Vec<Im> = []
+    if xr.len() > 0 && yr.len() > 0 { let of = m.meet(xr[0], yr[0], js_in(path, "rest"), known)?; if !(of.kind is .Never) { more.push(of) } }
+    .Some(ImKind.List { items: out, rest: more })
+}
+
+/// The JSON types a schema can meet, one bit for each.
+priv fn im_mask(x: Im) -> u64 {
+    match x.kind {
+        .Never => 0, .Unknown => 63, .Ref { .. } => 63, .Null => 1, .Text => 2, .Number => 4, .Bool => 8, .Object { .. } => 16, .List { .. } => 32
+        .Literal { value } => if value.is_str() { 2 } else if value.is_number() { 4 } else { 8 }
+        .Union { members, .. } => { let all: u64 = 0; for y in members { all = all | im_mask(y) }; all }
+    }
+}
+priv fn im_literal(x: Im) -> Option<std.json.Value> { match x.kind { .Null => .Some(.Null), .Literal { value } => .Some(value.clone()), _ => .None } }
+priv fn im_literals(x: Im) -> bool { match x.kind { .Union { members, one } => !one && (for y in members { if im_literal(y) is .None { break false } } else { true }), _ => false } }
+
+/// Whether nothing can fit both, as far as it shows without merging them.
+priv fn Import.apart(mut m: Import, a: Im, b: Im, known: Known) -> bool fails { DocError } {
+    if im_mask(a) & im_mask(b) == 0 { return true }
+    let x = m.if_ready(a, known)?
+    let y = m.if_ready(b, known)?
+    if im_mask(x) & im_mask(y) == 0 { return true }
+    let .Object { fields, .. } = x.kind else { return false }
+    let mine = fields.clone()
+    let .Object { fields, .. } = y.kind else { return false }
+    for f in mine {
+        if f.optional { continue }
+        let .Some(v) = im_literal(f.of) else { continue }
+        for g in fields { if g.name == f.name && !g.optional { if im_literal(g.of) is .Some(w) { if v != w { return true } } } }
+    }
+    false
+}
+priv fn Import.if_ready(mut m: Import, x: Im, known: Known) -> Im fails { DocError } {
+    if x.kind is .Ref { name } { if !m.busy.contains(name) { return m.resolve(x, x.path, known)? } }
+    x.clone()
+}
+/// Whether a schema has alternatives, so that merging it into several others would multiply them.
+priv fn Import.choices(mut m: Import, x: Im, known: Known) -> bool fails { DocError } {
+    match x.kind {
+        .Ref { name } => {
+            if m.busy.contains(name) || m.asking.contains(name) { return true }
+            m.asking.push(name.clone())
+            let body = m.definition(name, x.path, known)?
+            let got = m.choices(body, known)?
+            let _ = m.asking.try_pop()
+            got
+        }
+        .Union { members, .. } => {
+            if im_literals(x) { return false }
+            if members.len() > 1 { return true }
+            for y in members { if m.choices(y, known)? { return true } }
+            false
+        }
+        .List { items, rest } => { for i in items { if m.choices(i.of, known)? { return true } }; for r in rest { if m.choices(r, known)? { return true } }; false }
+        .Object { fields, rest, .. } => { for f in fields { if m.choices(f.of, known)? { return true } }; for r in rest { if m.choices(r, known)? { return true } }; false }
+        _ => false
+    }
+}
+priv fn cannot_expand(path: Vec<Key>) -> DocError { js_fault("Cannot intersect these \"anyOf\" or \"oneOf\" alternatives without expanding their branches.", path) }
+
+/// `from` with other members.
+priv fn remade(from: Im, move members: Vec<Im>) -> Im {
+    if members.len() == 0 { return im(.Never) }
+    if members.len() == 1 && from.rules.len() == 0 && from.layers.len() == 0 { return im_noted(members[0].clone(), from.note) }
+    let out = from.clone()
+    out.kind = .Union { members, one: from.kind is .Union { one: true, .. } }
+    out
+}
+priv fn members_of(x: Im) -> Vec<Im> { match x.kind { .Union { members, .. } => members.clone(), _ => [x.clone()] } }
+
+priv fn Import.meet_members(mut m: Import, union: Im, x: Im, path: Vec<Key>, first: bool, known: Known) -> Im fails { DocError } {
+    let left: Vec<Im> = []
+    for y in members_of(union) { if !m.apart(y, x, known)? { left.push(y.clone()) } }
+    if left.len() > 1 && m.choices(x, known)? { fail cannot_expand(path) }
+    if left.len() == 1 && union.rules.len() == 0 && union.layers.len() == 0 {
+        let only = im_noted(left[0].clone(), union.note)
+        return if first { m.meet(only, x, path, known)? } else { m.meet(x, only, path, known)? }
+    }
+    let out: Vec<Im> = []
+    for y in left {
+        let got = if first { m.meet(y, x, path, known)? } else { m.meet(x, y, path, known)? }
+        if !(got.kind is .Never) { out.push(got) }
+    }
+    remade(union, move out)
+}
+priv fn Import.disjoint(mut m: Import, x: Im, known: Known) -> bool fails { DocError } {
+    let all = members_of(x)
+    for i in 0..all.len() { for k in 0..i { if !m.apart(all[i], all[k], known)? { return false } } }
+    true
+}
+priv fn Import.meet_unions(mut m: Import, a: Im, b: Im, path: Vec<Key>, known: Known) -> Im fails { DocError } {
+    if im_literals(a) && im_literals(b) {
+        let out: Vec<Im> = []
+        for x in members_of(a) {
+            // the same value may stand there twice, with other words
+            let z = x.clone()
+            let found = false
+            for y in members_of(b) { if im_literal(x) == im_literal(y) { z.note = note_over(z.note, y.note); found = true } }
+            if found { z.note = note_over(z.note, b.note); out.push(z) }
+        }
+        return remade(a, move out)
+    }
+    let by_a = m.disjoint(a, known)?
+    if !by_a && !m.disjoint(b, known)? { fail cannot_expand(path) }
+    let parts = members_of(if by_a { a } else { b })
+    let other = if by_a { b } else { a }
+    for x in members_of(other) {
+        let hits: u64 = 0
+        for p in parts { if !m.apart(p, x, known)? { hits = hits + 1 } }
+        if hits > 1 && m.choices(x, known)? { fail cannot_expand(path) }
+    }
+    let out: Vec<Im> = []
+    for p in parts { let got = m.meet_members(other, p, path, !by_a, known)?; if !(got.kind is .Never) { out.push(got) } }
+    remade(if by_a { a } else { b }, move out)
+}
+
+// into nodes
+
+priv fn Import.node(mut m: Import, x: Im, known: Known) -> u64 fails { DocError } {
+    if x.kind is .Ref { name } {
+        let to = m.slot(name, x, known)?
+        if no_words(x.note) { return to }
+    }
+    let at = m.out.add(.Pending)
+    m.finish(x, at, known)?
+    at
+}
+priv fn Import.slot(mut m: Import, name: str, from: Im, known: Known) -> u64 fails { DocError } {
+    if m.slots.get_cloned(name) is .Some(at) { return at }
+    let open: Vec<str> = []
+    m.sound_alias(from, mut open, known)?
+    let at = m.out.add(.Pending)
+    m.slots.insert(name.clone(), at)
+    m.out.names.insert(name.clone(), at)
+    let body = m.definition(name, from.path, known)?
+    m.finish(body, at, known)?
+    m.out.nodes[at].note.identifier = name.clone()
+    at
+}
+priv fn Import.rules_at(mut m: Import, at: u64, rules: Vec<ImRule>, path: Vec<Key>, known: Known) fails { DocError } {
+    for r in rules {
+        if r.id == NAMES_RULE {
+            let here = js_in(path, "propertyNames")
+            // A name is always a string, also where the schema of the names doesn't say it.
+            let given = m.read(r.args, here, false, known)?
+            let names = m.meet(im(.Text), given, here, known)?
+            let to = m.node(names, known)?
+            m.out.nodes[at].checks.push(names_check(to))
+            continue
+        }
+        match move known.check(r.id, r.args) {
+            .Some(c) => m.out.nodes[at].checks.push(c)
+            .None => fail js_fault("No rule ${std.json.encode(r.id)} is known for ${r.args.encode()}.", path)
+        }
+    }
+}
+/// Fills in the node `at`.
+priv fn Import.finish(mut m: Import, x: Im, at: u64, known: Known) fails { DocError } {
+    if x.layers.len() > 0 {
+        // The words of a rule go on a node of their own, on top of what they are about.
+        let under = x.clone()
+        let top = under.layers.try_pop() ?? ImLayer { note: Note {}, rules: [] }
+        let to = m.node(under, known)?
+        m.out.nodes[at].kind = .Ref { to }
+        m.out.nodes[at].note = top.note.clone()
+        m.rules_at(at, top.rules, x.path, known)?
+        return
+    }
+    let rules = x.rules.clone()
+    let kind: Kind = match x.kind {
+        .Never => .Never
+        .Unknown => .Any
+        .Null => .Null
+        .Text => .Text
+        .Number => .Number
+        .Bool => .Bool
+        .Literal { value } => .Literal { value: value.clone() }
+        .Ref { name } => .Ref { to: m.slot(name, x, known)? }
+        .Union { members, one } => { let all: Vec<u64> = []; for y in members { all.push(m.node(y, known)?) }; .Union { members: all, one } }
+        .List { items, rest } => {
+            let all: Vec<u64> = []
+            let optional: u64 = 0
+            for i in items { all.push(m.node(i.of, known)?); if i.optional { optional = optional + 1 } }
+            let more: Option<u64> = if rest.len() > 0 { .Some(m.node(rest[0], known)?) } else { .None }
+            .Array { items: all, optional, rest: more }
+        }
+        .Object { fields, rest, pattern, scopes } => {
+            let open = pattern == "" && rest.len() > 0 && !(rest[0].kind is .Never)
+            for s in scopes { if open && s.patterns.len() > 0 { fail js_fault("Cannot import open \"patternProperties\": unmatched keys cannot be typed correctly.", x.path) } }
+            let all: Vec<Field> = []
+            for f in fields { all.push(Field { name: f.name.clone(), node: m.node(f.of, known)?, optional: f.optional }) }
+            let named = for s in scopes { if s.named { break true } } else { false }
+            let silent = for s in scopes { if !s.silent { break false } } else { true }
+            if pattern != "" {
+                let key = m.out.add(.Text)
+                m.rules_at(key, [js_pattern_rule(pattern)], x.path, known)?
+                m.out.nodes[at].kind = .Object { fields: all, rest: .None, keyed: [Keyed { key, value: m.node(rest[0], known)? }] }
+                m.out.nodes[at].note = x.note.clone()
+                m.rules_at(at, rules, x.path, known)?
+                return
+            }
+            let more: Option<u64> = if rest.len() == 0 || (m.close && named && silent) { .None } else { .Some(m.node(rest[0], known)?) }
+            .Object { fields: all, rest: more }
+        }
+    }
+    m.out.nodes[at].kind = kind
+    m.out.nodes[at].note = x.note.clone()
+    m.rules_at(at, rules, x.path, known)?
+}

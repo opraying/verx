@@ -1,0 +1,710 @@
+/// Accurate tests for `taffy` (TaffyKernel, Fenwick, overlay placement, LayoutCache,
+/// cumulative 1/64px rounding, Block, Flexbox, Grid, Out-of-Flow, and dirty caching).
+namespace taffy
+
+priv fn approx(a: f64, b: f64, eps: f64) -> bool {
+    (a - b).abs() <= eps
+}
+
+test "flexbox balance DP, sticky ranges, float bands, and table layout solver" {
+    // 1. Flexbox Level 2 `flex-wrap: balance` DP
+    // 4 items of width 40 in limit 100 -> balanced 2 + 2 instead of greedy 2 + 2;
+    // 6 items of width 30 in limit 100 (greedy 3 + 3);
+    // 4 items of width 50, 50, 50, 10 -> 2 + 2 (100, 60) beats greedy 3? (50+50=100, 50+10=60)
+    // 3 items [40, 40, 40] limit 100 -> balanced [2, 1] (80^2 + 40^2 = 8000)
+    let b1 = flex_balanced_line_item_counts([40.0, 40.0, 40.0, 40.0], 120.0, 0.0, 1)
+    assert b1.len() == 2 && b1[0] == 2 && b1[1] == 2
+    // Zero-sized gluing: [50, 0, 50, 50] limit 100 -> min 2 lines
+    let b2 = flex_balanced_line_item_counts([50.0, 0.0, 50.0, 50.0], 100.0, 0.0, 2)
+    assert b2.len() == 2 && b2[0] + b2[1] == 4
+    // 2. Sticky travel range & StickyBook
+    let sr = sticky_compute_range(StickyRangeInput {
+        cell: 5, viewport_main: 400.0,
+        lead: .StickyLength(16.0), trail: .StickyAuto,
+        at: 100.0, size_main: 40.0, bound: 300.0, anim_offset: .None,
+    })
+    match sr {
+        .Some(r) => {
+            assert r.cell == 5 && approx(r.start, 84.0, 1e-6) && approx(r.end, 244.0, 1e-6)
+        },
+        .None => assert false,
+    }
+    let sb = StickyBook.new()
+    sb.set_sticky(5, true)
+    assert sb.nodes.len() == 1 && sb.changed
+    sb.set_sticky(5, false)
+    assert sb.nodes.len() == 0
+    // 3. CollapsibleMarginSet & multi-float FloatBands
+    let ms = CollapsibleMarginSet.zero().collapse_margin(20.0).collapse_margin(-8.0).collapse_margin(12.0)
+    assert approx(ms.resolve(), 12.0, 1e-6)
+    let fb = FloatBands.new(0.0, 200.0)
+    let f1 = fb.place_float(.FloatLeft, 120.0, 50.0, 0.0)
+    let f2 = fb.place_float(.FloatLeft, 120.0, 30.0, 0.0) // doesn't fit beside f1 (80 < 120) -> pushed to y=50!
+    assert approx(f1.left, 0.0, 1e-6) && approx(f1.top, 0.0, 1e-6)
+    assert approx(f2.left, 0.0, 1e-6) && approx(f2.top, 50.0, 1e-6)
+    assert approx(fb.cleared_y(.ClearLeft, 0.0), 80.0, 1e-6)
+    // 4. Table layout solver (Auto with colspan + border-spacing + collapsed cell)
+    let cells: [TableCellSpec; 3] = [
+        TableCellSpec { row: 0, col: 0, colspan: 1, rowspan: 1, pref_w: 60.0, pref_h: 20.0, collapsed: false },
+        TableCellSpec { row: 0, col: 1, colspan: 1, rowspan: 1, pref_w: 40.0, pref_h: 20.0, collapsed: false },
+        TableCellSpec { row: 1, col: 0, colspan: 2, rowspan: 1, pref_w: 140.0, pref_h: 30.0, collapsed: false },
+    ]
+    let tr = solve_table_layout(2, 2, cells, .Auto, .Separate, 10.0)
+    // Spanning cell wants 140 across [60, 40]=100 -> +20 each -> [80, 60]
+    assert approx(tr.col_widths[0], 80.0, 1e-6)
+    assert approx(tr.col_widths[1], 60.0, 1e-6)
+    assert approx(tr.total_width, 170.0, 1e-6) // 10 + 80 + 10 + 60 + 10
+    assert approx(tr.cell_rects[2].w, 150.0, 1e-6) // 80 + 10 + 60
+    assert approx(tr.total_height, 80.0, 1e-6) // 10 + 20 + 10 + 30 + 10
+}
+
+test "kernel math invariants and exact 1/64px rounding telescoping" {
+    assert floor_div64(0) == 0 && floor_div64(63) == 0 && floor_div64(64) == 1
+    assert floor_div64(-1) == -1 && floor_div64(-64) == -1 && floor_div64(-65) == -2
+    assert ceil_div64(0) == 0 && ceil_div64(1) == 1 && ceil_div64(64) == 1 && ceil_div64(65) == 2
+    assert snap_pixel64(31) == 0 && snap_pixel64(32) == 1
+    // Zero-seam telescoping: span(a, b) + span(b, c) == span(a, c)
+    assert span64(17, 113) + span64(113, 271) == span64(17, 271)
+    assert frac64_int(-1) == 63
+    assert text_span64(10, 65) * 64 >= 65
+    assert cache_pack_mode(CacheModeBits { inherent: true, collapse_top: false, collapse_bottom: true }) == 5
+    assert cache_axis_compatible(3, 1) && cache_axis_compatible(2, 2) && !cache_axis_compatible(1, 2)
+    assert cache_clock_advance(6) == 7 && cache_clock_advance(7) == 0
+    assert grid_clamp_oz_line(20_000) == 10_000 && grid_clamp_oz_line(-20_000) == -10_000
+    assert list_row_count(10, 3) == 4 && list_row_of(7, 3) == 2 && list_col_of(7, 3) == 1
+    assert list_window_item_bounds(1, 3, 10, 3).last == 9
+    assert oof_cb_claims_accepts(CbClaims { absolute: true, fixed: false }, .Absolute)
+    assert !oof_cb_claims_accepts(CbClaims { absolute: true, fixed: false }, .Fixed)
+    assert !oof_cb_claims_accepts(CbClaims { absolute: true, fixed: true }, .Relative)
+}
+
+test "fenwick O(log N) prefix, add, find, and virtual list window" {
+    let sizes: [f64; 5] = [10.0, 20.0, 30.0, 40.0, 50.0]
+    let f = Fenwick.from_sizes(sizes)
+    assert f.len() == 5
+    assert approx(f.prefix(0), 0.0, 1.0e-9)
+    assert approx(f.prefix(2), 30.0, 1.0e-9)
+    assert approx(f.total(), 150.0, 1.0e-9)
+    assert f.find(0.0) == 0
+    assert f.find(9.9) == 0
+    assert f.find(10.0) == 1
+    assert f.find(149.9) == 4
+    assert f.find(150.0) == 5
+
+    f.add(1, 15.0)
+    assert approx(f.prefix(2), 45.0, 1.0e-9)
+    assert approx(f.total(), 165.0, 1.0e-9)
+    assert f.find(40.0) == 1
+
+    let .Some(win) = virtual_list_window(f, 50.0, 60.0, 0.0) else { assert false; return }
+    assert win.first == 2 && win.last == 3
+}
+
+test "overlay placement flip, clamp, RTL, fitted, and cover" {
+    let area = Rect.new(0.0, 0.0, 400.0, 300.0)
+    let near_bottom = Rect.new(100.0, 260.0, 80.0, 30.0)
+    let cfg = OverlayConfig { placement: .Bottom, align: .Start, offset: 4.0, margin: 0.0 }
+    let placed = overlay_place(near_bottom, 120.0, 100.0, area, cfg, .Ltr)
+    assert placed.placement == .Top
+    assert approx(placed.origin_y, 156.0, 1.0e-6)
+    assert approx(placed.origin_x, 100.0, 1.0e-6)
+
+    // RTL flips cross-axis Start -> End on vertical placements.
+    let rtl_p = overlay_place(near_bottom, 120.0, 100.0, area, cfg, .Rtl)
+    assert rtl_p.placement == .Top
+    assert approx(rtl_p.origin_x, 60.0, 1.0e-6)
+
+    let fitted = overlay_place_fitted(Rect.new(100.0, 200.0, 80.0, 30.0), 120.0, 500.0, area, cfg, .Ltr)
+    assert fitted.placement == .Top
+    assert approx(fitted.available_h, 196.0, 1.0e-6)
+}
+
+test "flexbox row grow, shrink, gap, justify, align, and reverse" {
+    let t = LayoutTree.new()
+    let a = t.new_leaf(LayoutStyle.fixed(100.0, 40.0))
+    let b_s = LayoutStyle.default()
+    b_s.flex_grow = 1.0
+    b_s.height = .Length(40.0)
+    let b = t.new_leaf(move b_s)
+    let c_s = LayoutStyle.default()
+    c_s.flex_grow = 2.0
+    c_s.height = .Length(40.0)
+    let c = t.new_leaf(move c_s)
+
+    let rs = LayoutStyle.flex_row()
+    rs.width = .Length(420.0)
+    rs.height = .Length(100.0)
+    rs.column_gap = .Length(10.0)
+    rs.align_items = .Center
+    let root = t.new_with_children(move rs, [a, b, c])
+
+    let _ = t.compute_layout(root, SizeSpace.definite(420.0, 100.0))
+    // Free = 420 - 100 - 2*10 = 300 -> b gets 100, c gets 200.
+    let la = t.unrounded_layout(a)
+    let lb = t.unrounded_layout(b)
+    let lc = t.unrounded_layout(c)
+    assert approx(la.x, 0.0, 1.0e-4) && approx(la.width, 100.0, 1.0e-4)
+    assert approx(lb.x, 110.0, 1.0e-4) && approx(lb.width, 100.0, 1.0e-4)
+    assert approx(lc.x, 220.0, 1.0e-4) && approx(lc.width, 200.0, 1.0e-4)
+    // Center aligned vertically in 100px: y = 30.
+    assert approx(la.y, 30.0, 1.0e-4) && approx(lb.y, 30.0, 1.0e-4)
+}
+
+test "flexbox wrap, order, shrink, and min-width clamp" {
+    let t = LayoutTree.new()
+    let i1_s = LayoutStyle.fixed(120.0, 30.0)
+    i1_s.order = 2
+    let i1 = t.new_leaf(move i1_s)
+    let i2_s = LayoutStyle.fixed(120.0, 30.0)
+    i2_s.order = 1
+    let i2 = t.new_leaf(move i2_s)
+    let i3 = t.new_leaf(LayoutStyle.fixed(120.0, 30.0))
+
+    let rs = LayoutStyle.flex_row()
+    rs.width = .Length(250.0)
+    rs.flex_wrap = .Wrap
+    rs.column_gap = .Length(10.0)
+    rs.row_gap = .Length(5.0)
+    let root = t.new_with_children(move rs, [i1, i2, i3])
+
+    let out = t.compute_layout(root, SizeSpace.definite(250.0, 200.0))
+    // Order: i3 (0), i2 (1) on line 1 (120+10+120=250); i1 (2) wraps to line 2 (y=35).
+    assert approx(t.unrounded_layout(i3).x, 0.0, 1.0e-4) && approx(t.unrounded_layout(i3).y, 0.0, 1.0e-4)
+    assert approx(t.unrounded_layout(i2).x, 130.0, 1.0e-4) && approx(t.unrounded_layout(i2).y, 0.0, 1.0e-4)
+    assert approx(t.unrounded_layout(i1).x, 0.0, 1.0e-4) && approx(t.unrounded_layout(i1).y, 35.0, 1.0e-4)
+    assert approx(out.height, 65.0, 1.0e-4)
+
+    // Test shrink with min-width clamp.
+    let s1_s = LayoutStyle.fixed(200.0, 20.0)
+    s1_s.min_width = .Length(150.0)
+    let s1 = t.new_leaf(move s1_s)
+    let s2 = t.new_leaf(LayoutStyle.fixed(200.0, 20.0))
+    let sr = LayoutStyle.flex_row()
+    sr.width = .Length(250.0)
+    let sroot = t.new_with_children(move sr, [s1, s2])
+    let _ = t.compute_layout(sroot, SizeSpace.definite(250.0, 100.0))
+    assert approx(t.unrounded_layout(s1).width, 150.0, 1.0e-4)
+    assert approx(t.unrounded_layout(s2).width, 100.0, 1.0e-4)
+}
+
+test "grid explicit/fr tracks, spanning, and gap" {
+    let t = LayoutTree.new()
+    let header_s = LayoutStyle.default()
+    header_s.grid_column = GridPlacement.line_span(1, 2)
+    header_s.height = .Length(50.0)
+    let header = t.new_leaf(move header_s)
+    let side_s = LayoutStyle.default()
+    side_s.height = .Length(100.0)
+    let side = t.new_leaf(move side_s)
+    let main_s = LayoutStyle.default()
+    main_s.height = .Length(100.0)
+    let main = t.new_leaf(move main_s)
+
+    let gs = LayoutStyle.grid()
+    gs.width = .Length(410.0)
+    gs.column_gap = .Length(10.0)
+    gs.row_gap = .Length(20.0)
+    gs.grid_template_columns = [GridTrack.length(100.0), GridTrack.fr(1.0)]
+    let root = t.new_with_children(move gs, [header, side, main])
+
+    let out = t.compute_layout(root, SizeSpace.definite(410.0, 400.0))
+    assert approx(t.unrounded_layout(header).width, 410.0, 1.0e-4)
+    assert approx(t.unrounded_layout(side).x, 0.0, 1.0e-4)
+    assert approx(t.unrounded_layout(side).y, 70.0, 1.0e-4)
+    assert approx(t.unrounded_layout(side).width, 100.0, 1.0e-4)
+    assert approx(t.unrounded_layout(main).x, 110.0, 1.0e-4)
+    assert approx(t.unrounded_layout(main).width, 300.0, 1.0e-4)
+    assert approx(out.height, 170.0, 1.0e-4)
+}
+
+test "block layout, absolute insets, cache reuse, and cumulative rounding" {
+    let t = LayoutTree.new()
+    let c1 = t.new_leaf(LayoutStyle.fixed(100.0, 30.0))
+    let c2_s = LayoutStyle.fixed(80.0, 20.0)
+    c2_s.margin = DimEdges.all(10.0)
+    let c2 = t.new_leaf(move c2_s)
+    let abs_s = LayoutStyle.default()
+    abs_s.position = .Absolute
+    abs_s.inset = DimEdges { left: .Length(10.0), right: .Length(20.0), top: .Length(5.0), bottom: .Auto }
+    abs_s.height = .Length(25.0)
+    let abs_node = t.new_leaf(move abs_s)
+
+    let bs = LayoutStyle.default()
+    bs.width = .Length(300.0)
+    bs.padding = DimEdges.all(10.0)
+    let root = t.new_with_children(move bs, [c1, c2, abs_node])
+
+    let out1 = t.compute_layout(root, SizeSpace.definite(300.0, 300.0))
+    assert approx(t.unrounded_layout(c1).x, 10.0, 1.0e-4) && approx(t.unrounded_layout(c1).y, 10.0, 1.0e-4)
+    assert approx(t.unrounded_layout(c2).x, 20.0, 1.0e-4) && approx(t.unrounded_layout(c2).y, 50.0, 1.0e-4)
+    assert approx(t.unrounded_layout(abs_node).x, 10.0, 1.0e-4) && approx(t.unrounded_layout(abs_node).y, 5.0, 1.0e-4)
+    assert approx(t.unrounded_layout(abs_node).width, 270.0, 1.0e-4)
+    assert approx(out1.height, 90.0, 1.0e-4)
+
+    // Repeat identical layout -> cache hit!
+    let _ = t.compute_layout(root, SizeSpace.definite(300.0, 300.0))
+    assert t.cache_hits >= 1
+
+    // Cumulative 1/64px rounding produces zero-seam adjacent spans at 2.625x.
+    let rounded = t.round_tree_cumulative(root, 2.625)
+    assert rounded.len() == t.node_count()
+    assert approx(rounded[c1.index.to_u64()].x, span(0.0, 10.0, 2.625), 1.0e-6)
+}
+
+@derive(Eq, Copy)
+priv struct FixedTextMeasure {}
+
+impl LeafMeasure for FixedTextMeasure {
+    fn measure(_m: FixedTextMeasure, _node: NodeId, _input: LayoutInput) -> LayoutOutput {
+        LayoutOutput {
+            width: 80.3,
+            height: 18.2,
+            content_width: 80.3,
+            content_height: 18.2,
+            first_baseline: .Some(14.0),
+        }
+    }
+}
+
+test "flexbox justify, reverse, auto margins, content-box, and display none" {
+    let t = LayoutTree.new()
+    let a = t.new_leaf(LayoutStyle.fixed(50.0, 20.0))
+    let b = t.new_leaf(LayoutStyle.fixed(50.0, 20.0))
+    let hidden_s = LayoutStyle.fixed(100.0, 100.0)
+    hidden_s.display = .DisplayNone
+    let hidden = t.new_leaf(move hidden_s)
+    let rs = LayoutStyle.flex_row()
+    rs.width = .Length(200.0)
+    rs.height = .Length(60.0)
+    rs.justify_content = .SpaceBetween
+    let root = t.new_with_children(move rs, [a, hidden, b])
+    let _ = t.compute_layout(root, SizeSpace.definite(200.0, 60.0))
+    assert approx(t.unrounded_layout(a).x, 0.0, 1.0e-4)
+    assert approx(t.unrounded_layout(b).x, 150.0, 1.0e-4)
+    assert approx(t.unrounded_layout(hidden).width, 0.0, 1.0e-4)
+
+    // RowReverse puts first item at right edge.
+    let r1 = t.new_leaf(LayoutStyle.fixed(40.0, 20.0))
+    let r2 = t.new_leaf(LayoutStyle.fixed(60.0, 20.0))
+    let rrs = LayoutStyle.flex_row()
+    rrs.flex_direction = .RowReverse
+    rrs.width = .Length(200.0)
+    let rroot = t.new_with_children(move rrs, [r1, r2])
+    let _ = t.compute_layout(rroot, SizeSpace.definite(200.0, 60.0))
+    assert approx(t.unrounded_layout(r1).x, 160.0, 1.0e-4)
+    assert approx(t.unrounded_layout(r2).x, 100.0, 1.0e-4)
+
+    // Auto margin pushes sibling to end; content-box adds padding to outer size.
+    let m1 = t.new_leaf(LayoutStyle.fixed(40.0, 20.0))
+    let m2_s = LayoutStyle.fixed(50.0, 20.0)
+    m2_s.box_sizing = .ContentBox
+    m2_s.padding = DimEdges.all(5.0)
+    m2_s.margin = DimEdges { left: .Auto, right: .Length(0.0), top: .Length(0.0), bottom: .Length(0.0) }
+    let m2 = t.new_leaf(move m2_s)
+    let mrs = LayoutStyle.flex_row()
+    mrs.width = .Length(200.0)
+    let mroot = t.new_with_children(move mrs, [m1, m2])
+    let _ = t.compute_layout(mroot, SizeSpace.definite(200.0, 60.0))
+    assert approx(t.unrounded_layout(m2).width, 60.0, 1.0e-4)
+    assert approx(t.unrounded_layout(m2).x, 140.0, 1.0e-4)
+}
+
+test "measured text leaf baseline, dirty invalidation, and Yoga text ceiling rounding" {
+    let t = LayoutTree.new()
+    let txt = t.new_leaf(LayoutStyle.default())
+    t.set_measured_leaf(txt, true)
+    let rs = LayoutStyle.flex_row()
+    rs.width = .Length(200.0)
+    rs.align_items = .Baseline
+    let root = t.new_with_children(move rs, [txt])
+
+    let _ = t.compute_layout_with_measure(root, SizeSpace.definite(200.0, 100.0), FixedTextMeasure {})
+    assert approx(t.unrounded_layout(txt).width, 80.3, 1.0e-4)
+    assert approx(t.unrounded_layout(txt).height, 18.2, 1.0e-4)
+
+    let rounded = t.round_tree_cumulative(root, 2.0)
+    // Text ceiling must never shrink below measured extent.
+    assert rounded[txt.index.to_u64()].width >= 80.3
+    assert rounded[txt.index.to_u64()].height >= 18.2
+
+    // mark_dirty propagates to root and forces recompute.
+    assert !t.is_dirty(root)
+    t.mark_dirty(txt)
+    assert t.is_dirty(txt) && t.is_dirty(root)
+    let _ = t.compute_layout_with_measure(root, SizeSpace.definite(200.0, 100.0), FixedTextMeasure {})
+    assert !t.is_dirty(root) && t.compute_count >= 1
+}
+
+test "a stretched text in a row of its own shares its baseline with the texts outside" {
+    let t = LayoutTree.new()
+    let (outside, inside) = (t.new_leaf(LayoutStyle.default()), t.new_leaf(LayoutStyle.default()))
+    for text in [outside, inside] { t.set_measured_leaf(text, true) }
+    let wrap = t.new_with_children(LayoutStyle.flex_row(), [inside])
+    let rs = LayoutStyle.flex_row()
+    rs.align_items = .Baseline
+    let root = t.new_with_children(move rs, [outside, wrap])
+    let _ = t.compute_layout_with_measure(root, SizeSpace.definite(400.0, 100.0), FixedTextMeasure {})
+    assert t.unrounded_layout(outside).y == 0.0 && t.unrounded_layout(wrap).y == 0.0
+}
+
+test "block auto margin centering and grid align/justify" {
+    let t = LayoutTree.new()
+    let child_s = LayoutStyle.fixed(100.0, 30.0)
+    child_s.margin = DimEdges { left: .Auto, right: .Auto, top: .Length(0.0), bottom: .Length(0.0) }
+    let child = t.new_leaf(move child_s)
+    let bs = LayoutStyle.default()
+    bs.width = .Length(300.0)
+    let broot = t.new_with_children(move bs, [child])
+    let _ = t.compute_layout(broot, SizeSpace.definite(300.0, 100.0))
+    assert approx(t.unrounded_layout(child).x, 100.0, 1.0e-4)
+
+    let cell_s = LayoutStyle.fixed(40.0, 20.0)
+    cell_s.justify_self = .Some(.Center)
+    cell_s.align_self = .Some(.End)
+    let cell = t.new_leaf(move cell_s)
+    let gs = LayoutStyle.grid()
+    gs.width = .Length(200.0)
+    gs.height = .Length(100.0)
+    gs.grid_template_columns = [GridTrack.fr(1.0)]
+    gs.grid_template_rows = [GridTrack.fr(1.0)]
+    let groot = t.new_with_children(move gs, [cell])
+    let _ = t.compute_layout(groot, SizeSpace.definite(200.0, 100.0))
+    assert approx(t.unrounded_layout(cell).x, 80.0, 1.0e-4)
+    assert approx(t.unrounded_layout(cell).y, 80.0, 1.0e-4)
+}
+
+test "balanced flex wrap and block sibling margin collapsing" {
+    // Balanced flex wrap inside LayoutTree
+    let t = LayoutTree.new()
+    let a = t.new_leaf(LayoutStyle.fixed(80.0, 20.0))
+    let b = t.new_leaf(LayoutStyle.fixed(80.0, 20.0))
+    let c = t.new_leaf(LayoutStyle.fixed(80.0, 20.0))
+    let d = t.new_leaf(LayoutStyle.fixed(80.0, 20.0))
+    let rs = LayoutStyle.flex_row()
+    rs.width = .Length(300.0)
+    rs.flex_wrap = .Balanced
+    let root = t.new_with_children(move rs, [a, b, c, d])
+    let out = t.compute_layout(root, SizeSpace.definite(300.0, 200.0))
+    // 4x80=320 > 300: greedy packs 3+1, balanced packs 2+2!
+    assert approx(t.unrounded_layout(a).y, 0.0, 1.0e-4)
+    assert approx(t.unrounded_layout(b).y, 0.0, 1.0e-4)
+    assert approx(t.unrounded_layout(c).y, 20.0, 1.0e-4)
+    assert approx(t.unrounded_layout(d).y, 20.0, 1.0e-4)
+    assert approx(out.height, 40.0, 1.0e-4)
+
+    // Block sibling margin collapsing: +20 and +15 collapse to max(20, 15)=20; +20 and -8 collapse to 12.
+    let bt = LayoutTree.new()
+    let b1_s = LayoutStyle.fixed(50.0, 10.0)
+    b1_s.margin = DimEdges { left: .Length(0.0), right: .Length(0.0), top: .Length(0.0), bottom: .Length(20.0) }
+    let b1 = bt.new_leaf(move b1_s)
+    let b2_s = LayoutStyle.fixed(50.0, 10.0)
+    b2_s.margin = DimEdges { left: .Length(0.0), right: .Length(0.0), top: .Length(15.0), bottom: .Length(20.0) }
+    let b2 = bt.new_leaf(move b2_s)
+    let b3_s = LayoutStyle.fixed(50.0, 10.0)
+    b3_s.margin = DimEdges { left: .Length(0.0), right: .Length(0.0), top: .Length(-8.0), bottom: .Length(0.0) }
+    let b3 = bt.new_leaf(move b3_s)
+    let broot_s = LayoutStyle.default()
+    broot_s.width = .Length(100.0)
+    let broot = bt.new_with_children(move broot_s, [b1, b2, b3])
+    let bout = bt.compute_layout(broot, SizeSpace.definite(100.0, 200.0))
+    assert approx(bt.unrounded_layout(b1).y, 0.0, 1.0e-4)
+    assert approx(bt.unrounded_layout(b2).y, 30.0, 1.0e-4)
+    assert approx(bt.unrounded_layout(b3).y, 52.0, 1.0e-4)
+    assert approx(bout.height, 62.0, 1.0e-4)
+}
+
+test "measure caret, page walk, layout scope, print_tree, and table fixed/paint/visibility" {
+    assert measurement_valid(Rect.new(0.0, 0.0, 10.0, 20.0))
+    let caret = locate_caret(Point.new(100.0, 50.0), .Some(Rect.new(5.0, 6.0, 2.0, 14.0)))
+    assert approx(caret.page_x, 105.0, 1.0e-6) && approx(caret.page_y, 56.0, 1.0e-6)
+    let empty_c = locate_caret(Point.new(10.0, 20.0), .None)
+    assert approx(empty_c.bounds_w, 0.0, 1.0e-6)
+    let walk = measure_page_walk([
+        MeasureWalkStep { origin_x: 10.0, origin_y: 20.0, valid: true, breaks_page: false, scroll_zoom: .Some(2.0), scroll_ox: 5.0, scroll_oy: 10.0 },
+        MeasureWalkStep { origin_x: 3.0, origin_y: 4.0, valid: true, breaks_page: true, scroll_zoom: .None, scroll_ox: 0.0, scroll_oy: 0.0 },
+        MeasureWalkStep { origin_x: 999.0, origin_y: 999.0, valid: true, breaks_page: false, scroll_zoom: .None, scroll_ox: 0.0, scroll_oy: 0.0 },
+    ])
+    // (10*2-5)+3 = 18, (20*2-10)+4 = 34
+    assert approx(walk.x, 18.0, 1.0e-6) && approx(walk.y, 34.0, 1.0e-6)
+
+    // LayoutScopeBook: root=0, parent=1 (child of 0), leaf=2 (child of 1)
+    let parents: [i32] = [-1, 0, 1]
+    let book = LayoutScopeBook.new()
+    book.scope_layout(1, 7)
+    book.note_resized(1, true)
+    let (scopes, resized) = book.take_scopes(parents)
+    assert scopes.len() == 1 && resized.len() == 1
+    assert layout_scope_moves(scopes[0], 2, parents, resized)
+    let split = layout_scope_split_frames([.ScopedFrame(2), .ScopedOther], scopes, parents, resized, false)
+    assert split.len() == 3
+
+    // print_tree
+    let t = LayoutTree.new()
+    let c = t.new_leaf(LayoutStyle.fixed(40.0, 20.0))
+    let r = t.new_with_children(LayoutStyle.flex_row(), [c])
+    let _ = t.compute_layout(r, SizeSpace.definite(100.0, 100.0))
+    let dumped = t.print_tree(r)
+    assert dumped.starts_with("TREE\n") && dumped.contains("FLEX") && dumped.contains("LEAF")
+
+    // table-layout: fixed quirks
+    let fixed_cols = table_fixed_assign_columns([.Length(100.0), .Percent(0.5), .Auto], [0.0, 0.0, 0.0], .Some(400.0))
+    assert approx(fixed_cols[0], 100.0, 1.0e-4)
+    assert approx(fixed_cols[1], 200.0, 1.0e-4)
+    assert approx(fixed_cols[2], 100.0, 1.0e-4)
+    let over_pct = table_fixed_assign_columns([.Percent(0.8), .Percent(0.8)], [0.0, 0.0], .Some(200.0))
+    assert approx(over_pct[0], 100.0, 1.0e-4) && approx(over_pct[1], 100.0, 1.0e-4)
+
+    // CSS 2.1 border-collapse conflict
+    let b_hid = TableBorderPaint { width: 1.0, style: .BorderHidden, color: 0xFFFFFFFFu32 }
+    let b_wide = TableBorderPaint { width: 5.0, style: .Solid, color: 0x000000FFu32 }
+    let b_dbl = TableBorderPaint { width: 2.0, style: .Double, color: 0x000000FFu32 }
+    let b_sld = TableBorderPaint { width: 2.0, style: .Solid, color: 0x000000FFu32 }
+    let b_lt = TableBorderPaint { width: 2.0, style: .Solid, color: 0xCCCCCCCCu32 }
+    assert table_border_conflict(b_hid, b_wide).style == .BorderHidden
+    assert table_border_conflict(b_wide, b_dbl).width == 5.0
+    assert table_border_conflict(b_dbl, b_sld).style == .Double
+    assert table_border_conflict(b_sld, b_lt).color == 0x000000FFu32
+
+    // visibility: collapse
+    let used = table_used_tracks([50.0, 80.0, 40.0], [false, true, false])
+    assert approx(used[1], 0.0, 1.0e-6) && approx(table_sum_used(used), 90.0, 1.0e-6)
+}
+
+test "LayoutTree table layout and block float placement with clear: both" {
+    // 1. Table inside LayoutTree.compute_layout (2 rows x 2 cols, gap=10)
+    let tt = LayoutTree.new()
+    let c00 = tt.new_leaf(LayoutStyle.fixed(60.0, 20.0))
+    let c01 = tt.new_leaf(LayoutStyle.fixed(100.0, 30.0))
+    let c10 = tt.new_leaf(LayoutStyle.fixed(80.0, 25.0))
+    let c11 = tt.new_leaf(LayoutStyle.fixed(40.0, 15.0))
+    let r0s = LayoutStyle.default()
+    r0s.display = .TableRow
+    let r0 = tt.new_with_children(move r0s, [c00, c01])
+    let r1s = LayoutStyle.default()
+    r1s.display = .TableRow
+    let r1 = tt.new_with_children(move r1s, [c10, c11])
+    let ts = LayoutStyle.default()
+    ts.display = .Table
+    ts.column_gap = .Length(10.0)
+    ts.row_gap = .Length(10.0)
+    let tbl = tt.new_with_children(move ts, [r0, r1])
+    let tout = tt.compute_layout(tbl, SizeSpace.definite(400.0, 400.0))
+    // CSS 2.1 border-spacing includes outer gaps:
+    // col0 = max(60, 80)=80, col1 = max(100, 40)=100, gap=10 -> total_w=10+80+10+100+10=210
+    // row0 = max(20, 30)=30, row1 = max(25, 15)=25, gap=10 -> total_h=10+30+10+25+10=85
+    assert approx(tout.width, 210.0, 1.0e-4)
+    assert approx(tout.height, 85.0, 1.0e-4)
+    // The rows begin after the outer gap, and the cells are where they are in their row.
+    assert approx(tt.unrounded_layout(r0).x, 10.0, 1.0e-4) && approx(tt.unrounded_layout(r0).width, 190.0, 1.0e-4)
+    assert approx(tt.unrounded_layout(c01).x, 90.0, 1.0e-4)
+    assert approx(tt.unrounded_layout(r1).y, 50.0, 1.0e-4)
+
+    // 2. Block with two FloatLeft siblings and ClearBoth flow child inside FlowRoot
+    let ft = LayoutTree.new()
+    let f1s = LayoutStyle.fixed(80.0, 40.0)
+    f1s.float_side = .FloatLeft
+    let f1 = ft.new_leaf(move f1s)
+    let f2s = LayoutStyle.fixed(70.0, 60.0)
+    f2s.float_side = .FloatLeft
+    let f2 = ft.new_leaf(move f2s)
+    let cls_s = LayoutStyle.fixed(100.0, 20.0)
+    cls_s.clear_side = .ClearBoth
+    let clr = ft.new_leaf(move cls_s)
+    let frs = LayoutStyle.default()
+    frs.display = .FlowRoot
+    frs.width = .Length(200.0)
+    let froot = ft.new_with_children(move frs, [f1, f2, clr])
+    let fout = ft.compute_layout(froot, SizeSpace.definite(200.0, 200.0))
+    assert approx(ft.unrounded_layout(f1).x, 0.0, 1.0e-4)
+    assert approx(ft.unrounded_layout(f2).x, 80.0, 1.0e-4)
+    assert approx(ft.unrounded_layout(clr).y, 60.0, 1.0e-4)
+    assert approx(fout.height, 80.0, 1.0e-4)
+}
+
+test "DetailedGridTracksInfo collapsed runs and absolute grid-area edges" {
+    let info = build_detailed_tracks(0, 4, 0, [100.0, 50.0, 50.0, 80.0], [false, true, true, false], 0.0, 10.0)
+    assert info.positions.len() == 4
+    assert info.collapsed_runs.len() == 1
+    assert info.collapsed_runs[0] == (1, 3)
+    assert info.collapsed_run_of(2) == .Some((1, 3))
+    assert approx(info.abs_start_edge(1, false), 110.0, 1.0e-6) // jumps to track 3 start
+    assert approx(info.abs_end_edge(2, false), 100.0, 1.0e-6)   // jumps back to track 0 end
+    let empty = build_detailed_tracks(0, 0, 0, [], [], 12.0, 4.0)
+    assert empty.empty_axis_line == .Some(12.0)
+}
+
+test "list index shifts" {
+    // Virtual list splice index shifts: remove [2, 5), insert 1 item.
+    assert list_shift_index(1u32, 2u32, 3u32, 1u32) == .Some(1u32)
+    assert list_shift_index(3u32, 2u32, 3u32, 1u32) == .None
+    assert list_shift_index(7u32, 2u32, 3u32, 1u32) == .Some(5u32)
+    let shifted = list_shift_indices([1u32, 2u32, 4u32, 6u32], 2u32, 3u32, 1u32)
+    assert shifted.len() == 2 && shifted[0] == 1u32 && shifted[1] == 4u32
+}
+
+test "FloatBands.find_bfc_slot and virtual window / sticky travel ranges" {
+    let fb = FloatBands.new(0.0, 200.0)
+    let _ = fb.place_float(.FloatLeft, 120.0, 50.0, 0.0)
+    assert approx(fb.max_bottom(), 50.0, 1.0e-4)
+    // A 100px-wide BFC child does not fit beside the 120px float (80px left) -> drops to y=50.
+    let slot = fb.find_bfc_slot(0.0, 100.0, 0.0, 0.0, 20.0, false)
+    assert approx(slot.y, 50.0, 1.0e-4) && approx(slot.border_width, 200.0, 1.0e-4)
+    // A 60px-wide BFC child fits right beside the float at y=0, left=120.
+    let beside = fb.find_bfc_slot(0.0, 60.0, 0.0, 0.0, 20.0, false)
+    assert approx(beside.y, 0.0, 1.0e-4) && approx(beside.border_left, 120.0, 1.0e-4)
+
+    let offsets: [f64; 5] = [0.0, 50.0, 100.0, 150.0, 200.0]
+    let sizes: [f64; 5] = [50.0, 50.0, 50.0, 50.0, 50.0]
+    match virtual_items_in_range(offsets, 250.0, 0.0, 5u32, 1u32, 60.0, 160.0) {
+        .Some(r) => assert r.first == 1u32 && r.last == 3u32,
+        .None => assert false,
+    }
+    let sticky: [u32; 2] = [0u32, 3u32]
+    assert active_sticky_header(sticky, offsets, 120.0, 0.0) == .Some(0u32)
+    assert active_sticky_header(sticky, offsets, 160.0, 0.0) == .Some(3u32)
+    let ranges = compute_sticky_travel_ranges(sticky, offsets, sizes, 0.0, 250.0)
+    assert ranges.len() == 2 && approx(ranges[0].end, 100.0, 1.0e-4) && approx(ranges[1].end, 200.0, 1.0e-4)
+}
+
+test "LayoutTree wired: BFC find_bfc_slot beside float and Grid §11.7.1 fr track freezing" {
+    // 1. BFC FlowRoot sibling sits beside a FloatLeft if narrow, or drops below if too wide
+    let bt = LayoutTree.new()
+    let fls = LayoutStyle.fixed(100.0, 50.0)
+    fls.float_side = .FloatLeft
+    let fl = bt.new_leaf(move fls)
+    let narrow_s = LayoutStyle.fixed(60.0, 20.0)
+    narrow_s.display = .FlowRoot
+    let narrow = bt.new_leaf(move narrow_s)
+    let wide_s = LayoutStyle.fixed(150.0, 20.0)
+    wide_s.display = .FlowRoot
+    let wide = bt.new_leaf(move wide_s)
+    let rs = LayoutStyle.default()
+    rs.display = .FlowRoot
+    rs.width = .Length(200.0)
+    let root = bt.new_with_children(move rs, [fl, narrow, wide])
+    let _ = bt.compute_layout(root, SizeSpace.definite(200.0, 200.0))
+    assert approx(bt.unrounded_layout(narrow).x, 100.0, 1.0e-4)
+    assert approx(bt.unrounded_layout(narrow).y, 0.0, 1.0e-4)
+    assert approx(bt.unrounded_layout(wide).x, 0.0, 1.0e-4)
+    assert approx(bt.unrounded_layout(wide).y, 50.0, 1.0e-4)
+
+    // 2. Grid §11.7.1 fr freezing inside LayoutTree.compute_layout:
+    //    Container 300px wide, cols [1fr, 2fr], item0 intrinsic=150px freezes col0=150,
+    //    so col1 gets remaining 150px (total=300px, col1.x=150px).
+    let gt = LayoutTree.new()
+    let g0 = gt.new_leaf(LayoutStyle.fixed(150.0, 20.0))
+    let g1 = gt.new_leaf(LayoutStyle.fixed(10.0, 20.0))
+    let gs = LayoutStyle.default()
+    gs.display = .Grid
+    gs.width = .Length(300.0)
+    gs.grid_template_columns.push(GridTrack { min_dim: .Auto, max_dim: .Fr(1.0) })
+    gs.grid_template_columns.push(GridTrack { min_dim: .Auto, max_dim: .Fr(2.0) })
+    let groot = gt.new_with_children(move gs, [g0, g1])
+    let _ = gt.compute_layout(groot, SizeSpace.definite(300.0, 100.0))
+    assert approx(gt.unrounded_layout(g0).x, 0.0, 1.0e-4)
+    assert approx(gt.unrounded_layout(g1).x, 150.0, 1.0e-4)
+}
+
+test "golden parity: mbt-taffy grid_compute_1 Length tracks + padding" {
+    let tree = LayoutTree.new()
+    let gs = LayoutStyle.default()
+    gs.display = .Grid
+    gs.padding = DimEdges { left: .Length(5.0), right: .Length(5.0), top: .Length(3.0), bottom: .Length(3.0) }
+    gs.grid_template_columns.push(GridTrack { min_dim: .Length(40.0), max_dim: .Length(40.0) })
+    gs.grid_template_columns.push(GridTrack { min_dim: .Length(60.0), max_dim: .Length(60.0) })
+    gs.grid_template_rows.push(GridTrack { min_dim: .Length(30.0), max_dim: .Length(30.0) })
+    let root = tree.new_leaf(move gs)
+    let out = tree.compute_layout(root, SizeSpace.max_content())
+    // Exact match to mbt-taffy/Taffy/grid_compute_1_test.mbt: (40+60)+10 = 110, 30+6 = 36
+    assert approx(out.width, 110.0, 1.0e-4)
+    assert approx(out.height, 36.0, 1.0e-4)
+}
+
+test "CSS style_parse shorthands and virtual splice anchor preservation" {
+    assert approx(inline_start_x(200.0, 10.0, 40.0, 5.0, 8.0, false), 15.0, 1.0e-6)
+    assert approx(inline_start_x(200.0, 10.0, 40.0, 5.0, 8.0, true), 162.0, 1.0e-6)
+    let st = LayoutStyle.default()
+    assert apply_css_decl(mut st, "display", "flex")
+    assert apply_css_decl(mut st, "width", "320px")
+    assert apply_css_decl(mut st, "flex-wrap", "balance")
+    assert apply_css_decl(mut st, "grid-column", "2 / span 3")
+    assert apply_css_decl(mut st, "float", "left")
+    assert apply_css_decl(mut st, "clear", "both")
+    assert st.display == .Flex && st.width == .Length(320.0) && st.flex_wrap == .Balanced
+    assert st.float_side == .FloatLeft && st.clear_side == .ClearBoth
+    // Splice 5 items before anchor 10 -> anchor shifts to 15, offset +260
+    let sp = virtual_splice_anchor(20, 10, 2, 0, 5, 48.0, 4.0)
+    assert sp.new_count == 25 && sp.new_anchor_index == 15
+    assert approx(sp.scroll_offset_delta, 260.0, 1.0e-6)
+}
+
+test "a size of nothing is one, along a row and across it" {
+    for down in [false, true] {
+        let t = LayoutTree.new()
+        let (inner, box, outer) = (LayoutStyle.default(), LayoutStyle.default(), LayoutStyle.default())
+        inner.width = .Length(12.0); inner.height = .Length(12.0)
+        box.display = .Flex; box.width = .Length(0.0); box.height = .Length(0.0); box.flex_shrink = 0.0
+        outer.display = .Flex; outer.width = .Length(100.0); outer.height = .Length(100.0)
+        outer.flex_direction = if down { .Column } else { .Row }
+        outer.align_items = .FlexStart
+        let kid = t.new_leaf(inner)
+        let mid = t.new_with_children(box, [kid])
+        let top = t.new_with_children(outer, [mid])
+        let _ = t.compute_layout(top, SizeSpace.definite(100.0, 100.0))
+        let b = t.unrounded_layout(mid)
+        assert b.width == 0.0 && b.height == 0.0
+    }
+}
+
+/// A card of a padding of 16 and a border of 1 in a column 600 wide, in it a box as wide as the card, and in that 200 by 20. The sizes of card and box.
+fn card_with(contains: bool, change: |mut LayoutStyle| -> ()) -> [f64; 4] {
+    let t = LayoutTree.new()
+    let (content, box, card, page) = (LayoutStyle.default(), LayoutStyle.flex_col(), LayoutStyle.flex_col(), LayoutStyle.flex_col())
+    content.width = .Length(200.0); content.height = .Length(20.0); content.flex_shrink = 0.0
+    box.width = .Percent(1.0); box.contains_width = contains
+    card.padding = DimEdges.all(16.0); card.border = DimEdges.all(1.0)
+    change(mut card)
+    page.width = .Length(600.0); page.align_items = .FlexStart
+    let a = t.new_leaf(content)
+    let b = t.new_with_children(box, [a])
+    let c = t.new_with_children(card, [b])
+    let top = t.new_with_children(page, [c])
+    let _ = t.compute_layout(top, SizeSpace.definite(600.0, 400.0))
+    let (outer, inner) = (t.unrounded_layout(c), t.unrounded_layout(b))
+    [outer.width, outer.height, inner.width, inner.height]
+}
+
+test "a container does not tell how wide its content is, as in Chrome" {
+    assert card_with(false) { mut _s => () } == [234.0, 54.0, 200.0, 20.0]
+    assert card_with(true) { mut _s => () } == [34.0, 54.0, 0.0, 20.0]
+    assert card_with(true) { mut s => s.min_width = .Length(280.0) } == [280.0, 54.0, 246.0, 20.0]
+    assert card_with(true) { mut s => s.width = .Percent(1.0) } == [600.0, 54.0, 566.0, 20.0]
+}
+
+/// A column of what is `wide`, in `room`: how wide each comes out, then where it is.
+priv fn columns_of(wide: [f64], room: f64, wrap: FlexWrap) -> str {
+    let t = LayoutTree.new()
+    let boxes: Vec<NodeId> = []
+    for w in wide {
+        let inner = LayoutStyle.default()
+        inner.width = .Length(w)
+        inner.height = .Length(10.0)
+        boxes.push(t.new_with_children(LayoutStyle.default(), [t.new_leaf(move inner)]))
+    }
+    let s = LayoutStyle.flex_col()
+    s.flex_wrap = wrap
+    s.align_content = .FlexStart
+    s.width = .Length(room)
+    s.height = .Length(20.0)
+    let root = t.new_with_children(move s, boxes)
+    let _ = t.compute_layout(root, SizeSpace { width: .Definite(400.0), height: .MaxContent })
+    std.text.join(["${t.unrounded_layout(b).x} ${t.unrounded_layout(b).width}" for b in boxes], ", ")
+}
+
+test "a column that wraps is as wide as what is in it, and not as the room there is" {
+    assert columns_of([30.0, 20.0, 50.0], 200.0, .Wrap) == "0.0 30.0, 0.0 30.0, 30.0 50.0"
+    // The smallest content is not cut off.
+    assert columns_of([150.0, 20.0, 50.0], 80.0, .Wrap) == "0.0 150.0, 0.0 150.0, 150.0 50.0"
+    // The only line is as wide as the room.
+    assert columns_of([30.0, 20.0], 200.0, .NoWrap) == "0.0 200.0, 0.0 200.0"
+}

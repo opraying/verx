@@ -1,0 +1,305 @@
+namespace av1dec
+
+// The deblocking filter: first every vertical edge of a plane, then every horizontal one.
+
+/// Rows of samples that one job filters, and columns of samples in the second pass.
+const DEBLOCK_BAND: u64 = 64
+const DEBLOCK_STRIP: u64 = 128
+/// Rows past the last filtered edge's unit that a filter may read, inside the padding of the planes.
+const DEBLOCK_BELOW: u64 = 4
+
+/// What the filter compares differences with, scaled to the bit depth.
+@derive(Copy)
+struct Limits {
+    outer: i32
+    inner: i32
+    high: i32
+    /// Largest step that still counts as flat.
+    flat: i32
+    /// Offset and bounds of the narrow filter: half the range of a sample.
+    half: i32
+}
+
+fn limits(level: i32, sharpness: i32, bits: u64) -> Limits {
+    let shift: i32 = if sharpness > 4 { 2 } else if sharpness > 0 { 1 } else { 0 }
+    let inner = if sharpness > 0 { clip(level >> shift, 1, 9 - sharpness) } else { std.num.max(level >> shift, 1) }
+    let up = (bits - 8).to_i32()
+    Limits { outer: (2 * (level + 2) + inner) << up, inner: inner << up, high: (level >> 4) << up, flat: 1 << up, half: 128 << up }
+}
+
+/// Filters all planes of a frame whose header asks for it.
+fn deblock(f: Frame, mut w: Whole) needs { std.tasks.Tasks } {
+    if f.h.lf[0] == 0 && f.h.lf[1] == 0 { return }
+    let planes = std.mem.take(mut w.planes)
+    let table: Vec<Limits> = []
+    for level in 0..64 { table.push(limits(level.to_i32(), f.h.sharpness, f.s.bits)) }
+    for p in 0..3 {
+        if p > 0 && f.h.lf[p + 1] == 0 { continue }
+        let (sx, sy) = f.s.halves(p)
+        let e = EdgeMap { p, sx, sy, cols: ((f.h.w + 3) / 4 + sx) >> sx, rows: ((f.h.h + 3) / 4 + sy) >> sy }
+        let stride = planes[p].stride
+        std.tasks.par_for_chunks_mut(mut planes[p].data, stride * DEBLOCK_BAND, |i, mut c| {
+            e.vertical_edges(w, table, i * DEBLOCK_BAND / 4, mut c, stride)
+        })
+        e.horizontal_edges(w, table, mut planes[p])
+    }
+    w.planes = planes
+}
+
+/// One plane as the filter walks over it, in units of 4x4 samples of that plane.
+@derive(Copy)
+struct EdgeMap {
+    p: u64
+    sx: u64
+    sy: u64
+    cols: u64
+    rows: u64
+}
+
+@inline
+@overflow(wrap)
+fn EdgeMap.mi_at(e: EdgeMap, w: Whole, y: u64, x: u64) -> u64 { ((y << e.sy) | e.sy) * w.stride + ((x << e.sx) | e.sx) }
+
+@overflow(wrap)
+fn EdgeMap.vertical_edges(e: EdgeMap, w: Whole, table: [Limits], first: u64, mut d: [u16], stride: u64) {
+    let tx = w.tx[std.num.min(e.p, 1)]
+    let level_at = if e.p == 0 { 0u64 } else { e.p + 1 }
+    for y in 0..std.num.min(DEBLOCK_BAND / 4, e.rows - std.num.min(first, e.rows)) {
+        let row = (first + y) * (w.stride >> e.sx)
+        let x = 1u64 << (TXW[tx[row].to_u64()] - 2)
+        while x < e.cols {
+            let here = TXW[tx[row + x].to_u64()]
+            let m = w.mi[e.mi_at(w, first + y, x)]
+            let wide = std.num.max(BW4[m.size] >> e.sx, 1)
+            if x & (wide - 1) == 0 || !m.skip || m.refs[0] <= 0 {
+                let level = m.level[level_at]
+                if level == 0 { level = w.mi[e.mi_at(w, first + y, x - 1)].level[level_at] }
+                if level > 0 {
+                    let size = std.num.min(here, TXW[tx[row + x - 1].to_u64()])
+                    filter_edge(mut d, y * 4 * stride + x * 4, 1, stride, size, e.p == 0, table[level])
+                }
+            }
+            x += 1u64 << (here - 2)
+        }
+    }
+}
+
+/// A strip of columns with its own copy of the samples, since strips lie side by side in the plane.
+struct DeblockStrip {
+    x: u64
+    w: u64
+    data: Vec<u16>
+}
+
+fn EdgeMap.horizontal_edges(e: EdgeMap, w: Whole, table: [Limits], mut plane: Plane) needs { std.tasks.Tasks } {
+    if std.tasks.Tasks.width() == 1 {
+        let stride = plane.stride
+        e.strip_edges(w, table, 0, e.cols, mut plane.data, stride)
+        return
+    }
+    let strips: Vec<DeblockStrip> = []
+    let x: u64 = 0
+    while x < e.cols * 4 {
+        let n = std.num.min(DEBLOCK_STRIP, e.cols * 4 - x)
+        strips.push(DeblockStrip { x, w: n, data: [] })
+        x += n
+    }
+    let from = plane.data
+    let stride = plane.stride
+    std.tasks.par_for_chunks_mut(mut strips, 1, |_, mut c| { c[0].filter(e, w, table, from, stride) })
+    std.tasks.par_for_chunks_mut(mut plane.data, stride * DEBLOCK_BAND, |i, mut c| {
+        for s in strips {
+            let high = s.data.len() / s.w
+            for y in 0..std.num.min(DEBLOCK_BAND, high - std.num.min(i * DEBLOCK_BAND, high)) {
+                let at = (i * DEBLOCK_BAND + y) * s.w
+                let _ = std.slice.copy_from(mut c[y * stride + s.x..y * stride + s.x + s.w], s.data[at..at + s.w])
+            }
+        }
+    })
+}
+
+@overflow(wrap)
+fn DeblockStrip.filter(mut s: DeblockStrip, e: EdgeMap, w: Whole, table: [Limits], from: [u16], stride: u64) {
+    // The picture may end inside a transform block, whose rows below the end then take part.
+    let high = std.num.min(e.rows * 4 + DEBLOCK_BELOW, from.len() / stride)
+    let d = Vec.filled<u16>(s.w * high, 0)
+    for y in 0..high {
+        let at = y * stride + s.x
+        let _ = std.slice.copy_from(mut d.slice_mut(y * s.w, (y + 1) * s.w), from[at..at + s.w])
+    }
+    e.strip_edges(w, table, s.x / 4, s.w / 4, mut d, s.w)
+    s.data = d
+}
+
+// Filters the horizontal edges of `cols` units from `first` on. `d` begins with that column.
+@overflow(wrap)
+fn EdgeMap.strip_edges(e: EdgeMap, w: Whole, table: [Limits], first: u64, cols: u64, mut d: [u16], stride: u64) {
+    let tx = w.tx[std.num.min(e.p, 1)]
+    let tx_stride = w.stride >> e.sx
+    let level_at = if e.p == 0 { 1u64 } else { e.p + 1 }
+    for y in 1..e.rows {
+        for i in 0..cols {
+            let x = first + i
+            let here = TXH[tx[y * tx_stride + x].to_u64()]
+            if (y * 4) & ((1u64 << here) - 1) != 0 { continue }
+            let m = w.mi[e.mi_at(w, y, x)]
+            let high = std.num.max(BH4[m.size] >> e.sy, 1)
+            if y & (high - 1) != 0 && m.skip && m.refs[0] > 0 { continue }
+            let level = m.level[level_at]
+            if level == 0 { level = w.mi[e.mi_at(w, y - 1, x)].level[level_at] }
+            if level == 0 { continue }
+            let size = std.num.min(here, TXH[tx[(y - 1) * tx_stride + x].to_u64()])
+            filter_edge(mut d, y * 4 * stride + i * 4, stride, 1, size, e.p == 0, table[level])
+        }
+    }
+}
+
+/// Filters the 4 samples of an edge that starts at `at`: `across` leads over it and `along` down it.
+/// `size` is the smaller transform side at the edge as a power of two.
+fn filter_edge(mut d: [u16], at: u64, across: u64, along: u64, size: u64, luma: bool, l: Limits) {
+    if along == 1 {
+        if size == 2 { filter_lines(mut d, at, across, 1, 2, l) }
+        else if !luma { filter_lines(mut d, at, across, 1, 3, l) }
+        else if size == 3 { filter_lines(mut d, at, across, 1, 4, l) }
+        else { filter_lines(mut d, at, across, 1, 7, l) }
+    }
+    else if size == 2 { filter_lines(mut d, at, 1, along, 2, l) }
+    else if !luma { filter_lines(mut d, at, 1, along, 3, l) }
+    else if size == 3 { filter_lines(mut d, at, 1, along, 4, l) }
+    else { filter_lines(mut d, at, 1, along, 7, l) }
+}
+
+/// The samples across an edge, one vector for each distance from it with a lane for every line: `far`
+/// on the one side and then `far` on the other.
+@inline(always)
+@overflow(wrap)
+fn load_lines(d: [u16], from: u64, across: u64, along: u64, far: u64) -> [simd<i32, 4>; 14] {
+    let v = [all4(0); 14]
+    if along == 1 {
+        for i in 0..2 * far {
+            let r = d[from + i * across..from + i * across + 4]
+            v[i] = std.simd.i32x4.from_array([r[0].to_i32(), r[1].to_i32(), r[2].to_i32(), r[3].to_i32()])
+        }
+        return v
+    }
+    let a = d[from..from + 2 * far]
+    let b = d[from + along..from + along + 2 * far]
+    let c = d[from + 2 * along..from + 2 * along + 2 * far]
+    let e = d[from + 3 * along..from + 3 * along + 2 * far]
+    for i in 0..2 * far { v[i] = std.simd.i32x4.from_array([a[i].to_i32(), b[i].to_i32(), c[i].to_i32(), e[i].to_i32()]) }
+    v
+}
+
+// Writes back the vectors that may have changed.
+@inline(always)
+@overflow(wrap)
+fn store_lines(mut d: [u16], from: u64, across: u64, along: u64, v: [simd<i32, 4>; 14], first: u64, end: u64) {
+    if along == 1 {
+        for i in first..end {
+            let x = v[i].to_array()
+            let at = from + i * across
+            let _ = std.slice.copy_from(mut d[at..at + 4], [x[0].to_u16(), x[1].to_u16(), x[2].to_u16(), x[3].to_u16()])
+        }
+        return
+    }
+    let lines: [[u16; 14]; 4] = [[0; 14]; 4]
+    for i in first..end {
+        let x = v[i].to_array()
+        for k in 0..4 { lines[k][i] = x[k].to_u16() }
+    }
+    for k in 0..4 { let _ = std.slice.copy_from(mut d[from + k * along + first..from + k * along + end], lines[k][first..end]) }
+}
+
+// Four lines at once. `far` is how many samples of each side the filter looks at: 2 change up to two
+// of them, 3 is for chroma and changes two, 4 changes three, and 7 changes six.
+@inline(always)
+@overflow(wrap)
+fn filter_lines(mut d: [u16], at: u64, across: u64, along: u64, far: u64, l: Limits) {
+    let from = at - far * across
+    let v = load_lines(d, from, across, along, far)
+    let p0 = v[far - 1]
+    let p1 = v[far - 2]
+    let q0 = v[far]
+    let q1 = v[far + 1]
+    let one = all4(1)
+    let inner = all4(l.inner + 1)
+    let step_p = gap4(p1, p0)
+    let step_q = gap4(q1, q0)
+    let near = gap4(p0, q0)
+    let soft = (step_p < inner) & (step_q < inner) & (near + near + (gap4(p1, q1) >> one) < all4(l.outer + 1))
+    let flat_most = all4(l.flat + 1)
+    let flat = soft
+    if far > 2 {
+        let p2 = v[far - 3]
+        let q2 = v[far + 2]
+        soft = soft & (gap4(p2, p1) < inner) & (gap4(q2, q1) < inner)
+        flat = (step_p < flat_most) & (step_q < flat_most) & (gap4(p2, p0) < flat_most) & (gap4(q2, q0) < flat_most)
+        if far > 3 {
+            let p3 = v[far - 4]
+            let q3 = v[far + 3]
+            soft = soft & (gap4(p3, p2) < inner) & (gap4(q3, q2) < inner)
+            flat = flat & (gap4(p3, p0) < flat_most) & (gap4(q3, q0) < flat_most)
+        }
+        flat = flat & soft
+    }
+    let which = soft.bitmask()
+    if which == 0 { return }
+    let even = if far > 2 { flat.bitmask() } else { 0 }
+    let out = v
+    if even != which {
+        // Changes one or two samples on each side.
+        let low = all4(-l.half)
+        let high = all4(l.half - 1)
+        let top = all4(2 * l.half - 1)
+        let zero = all4(0)
+        let rough = (step_p > all4(l.high)) | (step_q > all4(l.high))
+        let d0 = q0 - p0
+        let e = clip4(std.simd.i32x4.select(rough, clip4(p1 - q1, low, high), zero) + d0 + d0 + d0, low, high)
+        let three = all4(3)
+        let a = clip4(e + all4(4), low, high) >> three
+        let b = clip4(e + three, low, high) >> three
+        let c = std.simd.i32x4.select(rough, zero, (a + one) >> one)
+        out[far] = std.simd.i32x4.select(soft, clip4(q0 - a, zero, top), q0)
+        out[far - 1] = std.simd.i32x4.select(soft, clip4(p0 + b, zero, top), p0)
+        out[far + 1] = std.simd.i32x4.select(soft, clip4(q1 - c, zero, top), q1)
+        out[far - 2] = std.simd.i32x4.select(soft, clip4(p1 + c, zero, top), p1)
+    }
+    if even == 0 { return store_lines(mut d, from, across, along, out, far - 2, far + 2) }
+    let two = all4(2)
+    let three = all4(3)
+    let four = all4(4)
+    let p2 = v[far - 3]
+    let q2 = v[far + 2]
+    if far == 3 {
+        let mid = p0 + q0
+        out[1] = std.simd.i32x4.select(flat, (three * p2 + two * (p1 + p0) + q0 + four) >> three, out[1])
+        out[2] = std.simd.i32x4.select(flat, (p2 + two * (p1 + mid) + q1 + four) >> three, out[2])
+        out[3] = std.simd.i32x4.select(flat, (p1 + two * (mid + q1) + q2 + four) >> three, out[3])
+        out[4] = std.simd.i32x4.select(flat, (p0 + two * (q0 + q1) + three * q2 + four) >> three, out[4])
+        return store_lines(mut d, from, across, along, out, 1, 5)
+    }
+    if far > 3 {
+        let p3 = v[far - 4]
+        let q3 = v[far + 3]
+        let mid = p0 + q0 + four
+        out[far - 3] = std.simd.i32x4.select(flat, (three * p3 + two * p2 + p1 + mid) >> three, out[far - 3])
+        out[far - 2] = std.simd.i32x4.select(flat, (two * (p3 + p1) + p2 + mid + q1) >> three, out[far - 2])
+        out[far - 1] = std.simd.i32x4.select(flat, (p3 + p2 + p1 + p0 + mid + q1 + q2) >> three, out[far - 1])
+        out[far] = std.simd.i32x4.select(flat, (p2 + p1 + mid + q0 + q1 + q2 + q3) >> three, out[far])
+        out[far + 1] = std.simd.i32x4.select(flat, (p1 + mid + two * (q1 + q3) + q2) >> three, out[far + 1])
+        out[far + 2] = std.simd.i32x4.select(flat, (mid + q1 + two * q2 + three * q3) >> three, out[far + 2])
+    }
+    if far < 7 { return store_lines(mut d, from, across, along, out, 1, 7) }
+    let wide = flat
+    for i in 0..3 { wide = wide & (gap4(v[i], p0) < flat_most) & (gap4(v[11 + i], q0) < flat_most) }
+    if wide.bitmask() == 0 { return store_lines(mut d, from, across, along, out, 4, 10) }
+    // Every new sample is the mean of 13 in a row, of which the middle three count twice. The sum of
+    // the 13 follows from the one before; past the ends the outermost sample repeats.
+    let sum = all4(6) * v[0]
+    for k in 0..7 { sum = sum + v[k] }
+    for i in 1..13 {
+        sum = sum + v[if i + 6 < 13 { i + 6 } else { 13 }] - v[if i > 7 { i - 7 } else { 0 }]
+        out[i] = std.simd.i32x4.select(wide, (sum + v[i - 1] + v[i] + v[i + 1] + all4(8)) >> four, out[i])
+    }
+    store_lines(mut d, from, across, along, out, 1, 13)
+}

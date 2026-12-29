@@ -1,0 +1,325 @@
+/// The rules, with the cases of Effect's own tests: Schema.test.ts (Checks), CodePoints.test.ts,
+/// builtInRevivers.test.ts and the table of checks in codegen.test.ts.
+namespace fx.schema
+
+priv fn ruled_text(move rules: Vec<Check>) -> Doc { let d = Doc {}; let n = d.add(.Text); d.root = d.check(n, move rules); d }
+priv fn ruled_number(move rules: Vec<Check>) -> Doc { let d = Doc {}; let n = d.add(.Number); d.root = d.check(n, move rules); d }
+priv fn ruled_any(move rules: Vec<Check>) -> Doc { let d = Doc {}; let n = d.add(.Any); d.root = d.check(n, move rules); d }
+/// What reading says; writing must say the same, as no conversion is in between.
+priv fn both(d: Doc, s: str, errors: Errors = .All) -> str {
+    let inward = told(d, s, true, errors)
+    let outward = told(d, s, false, errors)
+    if inward == outward { inward } else { "in: ${inward}, out: ${outward}" }
+}
+priv fn text(s: str) -> str { std.json.encode(s) }
+priv fn good(d: Doc, s: str) -> bool { both(d, s) == json(s).encode() }
+
+test "single check, multiple checks, aborting checks" {
+    let one = ruled_text([Check.min_length(3)])
+    assert good(one, "\"abc\"") && both(one, "\"ab\"") == "Expected a value with a length of at least 3"
+    let two = ruled_text([Check.min_length(3), Check.includes("c")])
+    assert good(two, "\"abc\"")
+    assert both(two, "\"ab\"", .First) == "Expected a value with a length of at least 3"
+    assert both(two, "\"ab\"") == "Expected a value with a length of at least 3\nExpected a string including \"c\""
+    let first = Check.min_length(2)
+    first.abort = true
+    assert both(ruled_text([move first, Check.includes("b")]), "\"a\"") == "Expected a value with a length of at least 2"
+}
+priv const ALNUM: Pattern = Pattern.of("^[a-zA-Z0-9]+$")
+priv fn username(mut r: Rules) { r.min_length(3); r.pattern(ALNUM); r.trimmed() }
+test "a group of rules is a function" {
+    let r = Rules.telling()
+    username(mut r)
+    let d = ruled_text(r.into_checks())
+    assert good(d, "\"abc\"") && both(d, "\"\"", .First) == "Expected a value with a length of at least 3"
+}
+
+test "patterns" {
+    let d = ruled_text([Check.pattern("^a")])
+    assert good(d, "\"a\"") && both(d, "\"b\"") == "Expected a string matching the RegExp ^a"
+    for flags in ["g", "y"] { let s = ruled_text([Check.pattern("^a", flags)]); assert good(s, "\"a\"") && good(s, "\"a\"") }
+    assert good(ruled_text([Check.pattern("^a+$", "i")]), "\"AAA\"") && !good(ruled_text([Check.pattern("^a+$", "i")]), "\"b\"")
+    assert good(ruled_text([Check.pattern("a", "y")]), "\"ab\"") && !good(ruled_text([Check.pattern("a", "y")]), "\"ba\"")
+    // Lookahead and back references go to the second engine.
+    let strong = ruled_text([Check.pattern("^(?=.*[0-9])(?=.*[a-z]).{4,}$")])
+    assert good(strong, "\"ab12\"") && !good(strong, "\"abcd\"")
+    assert good(ruled_text([Check.pattern("^(.)\\1$")]), "\"aa\"") && !good(ruled_text([Check.pattern("^(.)\\1$")]), "\"ab\"")
+    let bad = try { let _ = Pattern.compile("(")?; "" } catch { regex.Refused { why, .. } => why }
+    assert bad != ""
+}
+
+test "starts, ends, includes" {
+    let s = ruled_text([Check.starts_with("a")])
+    assert good(s, "\"a\"") && both(s, "\"b\"") == "Expected a string starting with \"a\""
+    let e = ruled_text([Check.ends_with("a")])
+    assert good(e, "\"a\"") && both(e, "\"b\"") == "Expected a string ending with \"a\""
+    assert good(ruled_text([Check.includes("a")]), "\"bab\"") && !good(ruled_text([Check.includes("a")]), "\"bb\"")
+}
+
+test "upper and lower case" {
+    let l = ruled_text([Check.lowercased()])
+    assert good(l, "\"a\"") && both(l, "\"A\"") == "Expected a string with all characters in lowercase"
+    let u = ruled_text([Check.uppercased()])
+    assert good(u, "\"A\"") && both(u, "\"a\"") == "Expected a string with all characters in uppercase"
+    let c = ruled_text([Check.capitalized()])
+    for s in ["", "Abc", "\u{10400}bc"] { assert good(c, text(s)) }
+    for s in ["abc", "\u{10428}bc"] { assert both(c, text(s)) == "Expected a string with the first character in uppercase" }
+    let n = ruled_text([Check.uncapitalized()])
+    for s in ["", "aBC", "\u{10428}BC"] { assert good(n, text(s)) }
+    for s in ["ABC", "\u{10400}BC"] { assert both(n, text(s)) == "Expected a string with the first character in lowercase" }
+}
+
+test "length: units of UTF-16, limits brought to 0" {
+    let d = ruled_text([Check.min_length(1)])
+    assert good(d, "\"a\"") && both(d, "\"\"") == "Expected a value with a length of at least 1"
+    for limit in [1i64, -1i64, 128i64] {
+        let size: i64 = if limit < 0 { 0 } else { limit }
+        let low = Check.min_length(limit)
+        let high = Check.max_length(limit)
+        assert low.args.encode() == "{\"minLength\":${size}}" && high.args.encode() == "{\"maxLength\":${size}}"
+        assert passes(low, json("\"x\"")) == (size <= 1) && passes(high, json("[\"x\"]")) == (size >= 1)
+    }
+    let face = json(text("\u{1F600}"))
+    assert passes(Check.min_length(2), face) && !passes(Check.max_length(1), face)
+    assert Check.between_length(2, 2).expected == "a value with a length of 2" && Check.between_length(1, 2).expected == "a value with a length between 1 and 2"
+}
+
+test "code points" {
+    let cases: Vec<(str, i64)> = [("", 0), ("a", 1), ("abc", 3), ("\u{1F600}", 1), ("a\u{1F600}b", 3), ("\u{E9}", 1), ("e\u{301}", 2), ("\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}\u{200D}\u{1F466}", 7), ("\r\n", 2)]
+    for (s, count) in cases {
+        let v = json(text(s))
+        for bound in 0..9 {
+            let n = bound.to_i64()
+            assert passes(Check.min_code_points(n), v) == (count >= n)
+            assert passes(Check.max_code_points(n), v) == (count <= n)
+            assert passes(Check.between_code_points(n, n), v) == (count == n)
+        }
+        assert passes(Check.between_code_points(1, 3), v) == (count >= 1 && count <= 3)
+        assert !passes(Check.between_code_points(3, 1), v)
+        assert passes(Check.min_code_points(-1), v) && passes(Check.max_code_points(-1), v) == (count == 0) && passes(Check.between_code_points(-2, -1), v) == (count == 0)
+    }
+    assert both(ruled_text([Check.min_code_points(1)]), "\"\"") == "Expected a string with at least 1 code points"
+    assert both(ruled_text([Check.max_code_points(1)]), text("\u{1F600}a")) == "Expected a string with at most 1 code points"
+    assert both(ruled_text([Check.between_code_points(1, 2)]), text("\u{1F600}ab")) == "Expected a string with between 1 and 2 code points"
+    assert both(ruled_text([Check.between_code_points(1, 1)]), text("\u{1F600}a")) == "Expected a string with 1 code points"
+    let own = Check.max_code_points(1)
+    own.expected = "a single code point"
+    assert both(ruled_text([move own]), "\"ab\"") == "Expected a single code point"
+}
+
+test "limits of numbers" {
+    let cases: Vec<(Doc, str, str, str)> = [
+        (ruled_number([Check.greater_than(json("1"))]), "2", "1", "a value greater than 1"),
+        (ruled_number([Check.greater_than_or_equal_to(json("1"))]), "1", "0", "a value greater than or equal to 1"),
+        (ruled_number([Check.less_than(json("1"))]), "0", "1", "a value less than 1"),
+        (ruled_number([Check.less_than_or_equal_to(json("1"))]), "1", "2", "a value less than or equal to 1"),
+        (ruled_number([Check.multiple_of(json("2"))]), "4", "3", "a value that is a multiple of 2"),
+        (ruled_number([Check.multiple_of(json("-2"))]), "4", "3", "a value that is a multiple of 2"),
+        (ruled_number([Check.integer()]), "1", "1.1", "an integer"),
+        (ruled_number([Check.finite()]), "1.5", "1e400", "a finite number"),
+    ]
+    for (d, yes, no, expected) in cases { assert good(d, yes) && both(d, no) == "Expected ${expected}" }
+}
+test "the sign of zero is kept, and doesn't matter" {
+    for low in ["0", "-0", "32", "4294967296", "0.5", "-1"] {
+        let c = Check.greater_than_or_equal_to(json(low))
+        assert c.args.encode() == "{\"minimum\":${low}}" && passes(c, json("0")) == (low == "0" || low == "-0" || low == "-1")
+    }
+}
+test "whole numbers of any size are compared exactly" {
+    let big = Check.greater_than(json("123456789012345678901234567890"))
+    assert passes(big, json("123456789012345678901234567891")) && !passes(big, json("123456789012345678901234567890")) && !passes(big, json("9007199254740993"))
+    assert !passes(Check.less_than(json("9007199254740992")), json("9007199254740993"))
+}
+test "multiples are decimal" {
+    let c = Check.multiple_of(json("0.1"))
+    assert passes(c, json("0.3")) && passes(c, json("1")) && !passes(c, json("0.35"))
+    assert !passes(Check.multiple_of(json("1e-323")), json("1.042e-321"))
+    assert passes(Check.multiple_of(json("5")), json("1e2")) && passes(Check.multiple_of(json("-1")), json("-9223372036854775808"))
+}
+test "between two limits" {
+    let d = ruled_number([Check.between(json("1"), json("3"))])
+    assert good(d, "1") && good(d, "3") && both(d, "0") == "Expected a value between 1 and 3" && both(d, "4") == "Expected a value between 1 and 3"
+    let high = ruled_number([Check.between(json("1"), json("3"), exclusive_high: true)])
+    assert good(high, "1") && both(high, "3") == "Expected a value between 1 and 3 (excluded)" && both(high, "0") == "Expected a value between 1 and 3 (excluded)" && !good(high, "4")
+    let low = ruled_number([Check.between(json("1"), json("3"), exclusive_low: true)])
+    assert good(low, "3") && both(low, "1") == "Expected a value between 1 (excluded) and 3" && !good(low, "0") && !good(low, "4")
+    let none = ruled_number([Check.between(json("1"), json("3"), exclusive_low: true, exclusive_high: true)])
+    assert good(none, "2") && both(none, "1") == "Expected a value between 1 (excluded) and 3 (excluded)" && !good(none, "3") && !good(none, "0") && !good(none, "4")
+}
+test "32 bits" {
+    let d = ruled_number(Check.int32())
+    assert good(d, "1") && both(d, "1.1", .First) == "Expected an integer"
+    assert both(d, "9007199254740992") == "Expected a value between -2147483648 and 2147483647"
+    let u = ruled_number(Check.uint32())
+    assert good(u, "4294967295") && both(u, "-1") == "Expected a value between 0 and 4294967295"
+}
+
+test "properties" {
+    let d = ruled_any([Check.min_properties(1)])
+    assert good(d, "{\"a\":1,\"b\":2}") && both(d, "{}") == "Expected a value with at least 1 entry"
+    let m = ruled_any([Check.max_properties(2)])
+    assert good(m, "{\"a\":1,\"b\":2}") && both(m, "{\"a\":1,\"b\":2,\"c\":3}") == "Expected a value with at most 2 entries"
+    let b = ruled_any([Check.between_properties(2, 2)])
+    assert good(b, "{\"a\":1,\"b\":2}") && good(b, "{\"__proto__\":0,\"\":0}")
+    assert both(b, "{\"a\":1}") == "Expected a value with exactly 2 entries" && both(b, "{\"a\":1,\"b\":2,\"c\":3}") == "Expected a value with exactly 2 entries"
+    assert Check.between_properties(1, 3).expected == "a value with between 1 and 3 entries"
+    assert good(ruled_any([Check.between_properties(0, 0)]), "{}")
+}
+test "property names" {
+    let d = Doc {}
+    let n = d.add(.Number)
+    let table = d.table(n)
+    let key = d.add(.Text)
+    let _ = d.check(key, [Check.pattern("^[A-Z]")])
+    d.root = d.property_names(table, key)
+    assert good(d, "{\"Ab\":1}") && both(d, "{\"ab\":1}") == "Expected a string matching the RegExp ^[A-Z]\n  at [\"ab\"]"
+    // It still points at its keys inside another schema.
+    let outer = Doc {}
+    let _ = outer.add(.Null)
+    outer.root = outer.include(move d)
+    assert both(outer, "{\"ab\":1}") == "Expected a string matching the RegExp ^[A-Z]\n  at [\"ab\"]"
+    let none = Doc {}
+    let any = none.add(.Any)
+    let never = none.add(.Never)
+    none.root = none.property_names(any, never)
+    assert good(none, "{}") && both(none, "{\"a\":1}") == "Expected never\n  at [\"a\"]"
+}
+test "unique" {
+    let d = ruled_any([Check.unique()])
+    assert good(d, "[{\"a\":\"a\",\"b\":\"b\"},{\"a\":\"c\",\"b\":\"d\"}]")
+    assert both(d, "[{\"a\":\"a\",\"b\":\"b\"},{\"b\":\"b\",\"a\":\"a\"}]") == "Expected an array with unique items"
+    assert !good(d, "[1,1.0]") && good(d, "[1,\"1\"]")
+    let k = ruled_any([Check.unique_key()])
+    assert good(k, "[[\"a\",1],[\"b\",1]]") && both(k, "[[\"a\",1],[\"a\",2]]") == "Expected an array with unique keys"
+}
+
+test "fixed formats" {
+    let v4 = "6ba7b810-9dad-41d1-80b4-00c04fd430c8"
+    let cases: Vec<(Check, Vec<str>, Vec<str>)> = [
+        (Check.trimmed(), ["", "a b"], [" a", "a\n", "\u{A0}a", "a\u{FEFF}"]),
+        (Check.string_finite(), ["1", "+1.5", ".5", "-1e10", "007"], ["", "a", "1.", "NaN", "Infinity", "1e400", " 1", "0x10"]),
+        (Check.string_bigint(), ["0", "-12", "123456789012345678901234567890"], ["", "-", "+1", "1.5", "a"]),
+        (Check.uuid(), [v4.clone(), "00000000-0000-0000-0000-000000000000", "FFFFFFFF-ffff-ffff-ffff-ffffffffffff"], ["6ba7b810-9dad-01d1-80b4-00c04fd430c8", "6ba7b810-9dad-41d1-70b4-00c04fd430c8", "6ba7b8109dad41d180b400c04fd430c8", "a"]),
+        (Check.uuid(4), [v4.clone()], ["6ba7b810-9dad-11d1-80b4-00c04fd430c8", "00000000-0000-0000-0000-000000000000"]),
+        (Check.guid(), [v4.clone(), "00000000-0000-0000-0000-000000000000", "6ba7b810-9dad-01d1-70b4-00c04fd430c8"], ["a", "6ba7b810-9dad-01d1-70b4-00c04fd430cg"]),
+        (Check.ulid(), ["01H4PGGGJVN2DKP2K1H7EH996V", "01h4pgggjvn2dkp2k1h7eh996v"], ["", "81H4PGGGJVN2DKP2K1H7EH996V", "01H4PGGGJVN2DKP2K1H7EH996U"]),
+        (Check.ascii(), ["", "abc"], ["\u{E9}"]),
+        (Check.base64(), ["", "Zm9v", "Zg==", "Zm8=", "+/+/"], ["Zg", "Zg=", "Z===", "Zm-_", "Zm=v"]),
+        (Check.base64url(), ["", "Zm9v", "Zg", "Zg==", "Zm8", "-_-_"], ["Z", "Zg=", "+/+/"]),
+    ]
+    for (c, yes, no) in cases {
+        for s in yes { assert passes(c, json(text(s))) }
+        for s in no { assert !passes(c, json(text(s))) }
+        assert !passes(c, json("1"))
+    }
+    assert Check.uuid().expected == "a UUID" && Check.uuid(4).expected == "a UUID v4"
+}
+
+priv const START: Pattern = Pattern.of("^a")
+/// Every rule there is, through the method of its name.
+priv fn every(mut r: Rules) {
+    r.min_length(2); r.max_length(3); r.between_length(1, 2); r.non_empty()
+    r.min_code_points(2); r.max_code_points(3); r.between_code_points(1, 2)
+    r.min_size(2); r.max_size(1); r.between_size(1, 2)
+    r.min_properties(1); r.max_properties(2); r.between_properties(1, 1)
+    r.unique(); r.unique_key()
+    r.trimmed(); r.pattern(START); r.string_finite(); r.string_bigint(); r.uuid(); r.uuid(4); r.guid(); r.ulid(); r.ascii(); r.base64(); r.base64url()
+    r.starts_with("a"); r.ends_with("b"); r.includes("c"); r.uppercased(); r.lowercased(); r.capitalized(); r.uncapitalized()
+    r.greater_than(1); r.greater_than_f64(1.5); r.min(1); r.min_f64(0.5); r.less_than(1); r.less_than_f64(1.0); r.max(1); r.max_f64(2.5)
+    r.between(1, 3); r.between_f64(0.5, 1.5, exclusive_low: true, exclusive_high: true); r.multiple_of(2); r.multiple_of_f64(0.5)
+    r.integer(); r.int32(); r.uint32(); r.finite()
+}
+priv const SAMPLES: str = "[\"\",\"a\",\"abc\",\"ABC\",\" a \",\"12\",\"1.5\",\"6ba7b810-9dad-41d1-80b4-00c04fd430c8\",\"01H4PGGGJVN2DKP2K1H7EH996V\",\"Zg==\",0,1,2,3,1.5,-7,1e400,4294967296,[],[1],[1,1],[[1,2],[1,3]],{},{\"a\":1},{\"a\":1,\"b\":2},null,true]"
+test "a rule is found again from its id and arguments, and method and data agree" {
+    let r = Rules.telling()
+    every(mut r)
+    let all = r.into_checks()
+    assert all.len() == 51
+    let samples = json(SAMPLES)
+    for c in all {
+        assert c.id.starts_with("effect/schema/is")
+        let .Some(k) = known_check(c.id, json(c.args.encode())) else { assert c.id == ""; continue }
+        assert k.id == c.id && k.args == c.args && k.expected == c.expected && k.structural == c.structural && !k.opaque
+        for i in 0..samples.len() { if samples.at_view(i) is .Some(v) { assert passes(k, v) == passes(c, v) } }
+    }
+    for i in 0..samples.len() {
+        let .Some(v) = samples.at_view(i) else { continue }
+        // A method is not asked about null; see below.
+        if v.is_null() { continue }
+        let run = Rules.of(v, true, false, false)
+        every(mut run)
+        let cx = Cx.new(Options { errors: .All })
+        cx.take(run)
+        let said: Vec<str> = [x.text() for x in cx.issues]
+        let told: Vec<str> = []
+        for c in all { if !passes(c, v) { told.push("Expected ${c.expected}") } }
+        assert said == told
+    }
+}
+test "ids and arguments that belong to no rule" {
+    for (id, a) in [
+        ("isTrimmed", "null"), ("effect/schema/isNothing", "null"), ("effect/schema/isTrimmed", "{\"a\":1}"),
+        ("effect/schema/isMultipleOf", "{\"divisor\":\"2\"}"), ("effect/schema/isMultipleOf", "{\"divisor\":0}"),
+        ("effect/schema/isBetween", "{\"minimum\":1,\"maximum\":3,\"exclusiveMinimum\":false}"), ("effect/schema/isBetween", "{\"minimum\":1}"),
+        ("effect/schema/isUUID", "{\"version\":9}"), ("effect/schema/isUUID", "null"), ("effect/schema/isPattern", "{\"source\":\"(\",\"flags\":\"\"}"),
+        ("effect/schema/isMinLength", "{\"minLength\":\"1\"}"), ("effect/schema/isPropertyNames", "null"),
+    ] { assert known_check(id, json(a)) is .None }
+    // Flags are only written when they are on, and counts are brought to 0.
+    assert Check.between(json("1"), json("3")).args.encode() == "{\"minimum\":1,\"maximum\":3}"
+    assert Check.between(json("1"), json("3"), exclusive_low: true).args.encode() == "{\"minimum\":1,\"maximum\":3,\"exclusiveMinimum\":true}"
+    assert Check.min_size(-1).args.encode() == "{\"minSize\":0}" && Check.min_properties(-1).args.encode() == "{\"minProperties\":0}"
+}
+
+priv fn slug_keys(mut r: Rules) { r.property_names({ mut k => { k.max_length(3); k.lowercased() } }); r.max_properties(2) }
+@derive(fx.schema.Schema)
+@fx.schema.Schema(rules: slug_keys, transparent: true)
+priv struct Labels { all: Map<str, str> }
+test "names of keys, for a type" {
+    assert said<Labels>("{\"ab\":\"x\"}", .Ignore) == "ok"
+    assert said<Labels>("{\"ab\":\"x\",\"LONG\":\"y\"}", .Ignore) == "Expected a value with a length of at most 3\n  at [\"LONG\"]\nExpected a string with all characters in lowercase\n  at [\"LONG\"]"
+    assert both(fx.schema.of<Labels>(), "{\"ab\":\"x\",\"LONG\":\"y\"}") == "Expected a value with a length of at most 3\n  at [\"LONG\"]\nExpected a string with all characters in lowercase\n  at [\"LONG\"]"
+}
+
+test "null: rules don't speak about it, a type may refuse it" {
+    let r = Rules.telling()
+    every(mut r)
+    assert good(ruled_any(r.into_checks()), "null")
+    assert both(ruled_text([Check.min_length(1)]), "null") == "Expected string" && both(ruled_number([Check.integer()]), "null") == "Expected number"
+    let d = Doc {}
+    let some = d.add(.Text)
+    let _ = d.check(some, [Check.min_length(2)])
+    let null = d.add(.Null)
+    d.root = d.union([some, null])
+    assert good(d, "null") && good(d, "\"ab\"") && both(d, "\"a\"") != "\"a\""
+    // Inside a list or an object it counts like anything else.
+    assert !good(ruled_any([Check.unique()]), "[null,null]") && good(ruled_any([Check.min_size(1)]), "[null]") && good(ruled_any([Check.min_properties(1)]), "{\"a\":null}")
+}
+
+@derive(fx.schema.Schema)
+priv struct Maybe { @fx.schema.Schema(rules: longish) nick: Option<str>, @fx.schema.Schema(rules: longish) name: str }
+priv fn longish(mut r: Rules) { r.min_length(2) }
+test "null in a field" {
+    assert said<Maybe>("{\"nick\":null,\"name\":\"ab\"}", .Ignore) == "ok" && said<Maybe>("{\"name\":\"ab\"}", .Ignore) == "ok"
+    assert said<Maybe>("{\"nick\":\"a\",\"name\":\"a\"}", .Ignore) == "Expected a value with a length of at least 2\n  at [\"nick\"]\nExpected a value with a length of at least 2\n  at [\"name\"]"
+    assert said<Maybe>("{\"nick\":null,\"name\":null}", .Ignore) == "Expected string\n  at [\"name\"]"
+}
+
+@derive(fx.schema.Schema)
+@fx.schema.Schema(rules: longish, transparent: true)
+priv struct Nick { it: Option<str> }
+test "null under a type's own rules, for the type and for its data alike" {
+    assert said<Nick>("null", .Ignore) == "ok" && both(fx.schema.of<Nick>(), "null") == "null"
+    assert said<Nick>("\"a\"", .Ignore) == "Expected a value with a length of at least 2"
+}
+
+test "a secret's keys stay out of the inputs of issues" {
+    let d = Doc {}
+    let any = d.add(.Any)
+    let key = d.add(.Text)
+    let _ = d.check(key, [Check.max_length(1)])
+    d.nodes[any].note.secret = true
+    d.root = d.property_names(any, key)
+    let said = try { d.decode(json("{\"long\":1}"), Options { report_input: true })?.encode() } catch { SchemaError { issues } => SchemaError { issues }.text() }
+    assert said == "Expected a value with a length of at most 1\n  at [\"long\"]"
+}

@@ -1,0 +1,552 @@
+/// One library as a Blood package: a file for each class, interface and record, and one each for what belongs to none.
+namespace linux_bindgen
+
+struct Writer {
+    library: str,
+    package: str,
+    files: Vec<emit.File>,
+    /// The calls each service declares, in the order of its file.
+    services: Map<str, str>,
+    declared: Set<str>,
+    symbols: Set<str>,
+    skipped: Vec<emit.Skipped>,
+    written: u64,
+    by_hand: Set<str>,
+    /// Functions that not every machine has.
+    newer: Set<str>,
+    /// Services of other types that the function at hand needs.
+    more_needs: Vec<str>,
+}
+
+pub fn Model.write(m: Model, at: u64, by_hand: emit.ByHand) -> emit.Output {
+    let l = m.libraries[at].clone()
+    let w = Writer {
+        library: l.name.clone(), package: package_of(l.name), files: [], services: Map.new(), declared: Set.new(), symbols: Set.new(),
+        skipped: [], written: 0, by_hand: Set.new(), newer: Set.new(), more_needs: [],
+    }
+    for name in by_hand.functions { let _ = w.by_hand.insert(name.clone()) }
+    for s in by_hand.symbols { let _ = w.symbols.insert(s.clone()) }
+    let enums = w.page("Choices and flags.")
+    let any = false
+    for k in l.kinds {
+        if k.name.is_empty() || !emit.is_upper(last_part(k.name).byte(0)) { continue }
+        match k.sort {
+            .Enum | .Flags => {
+                w.write_enum(k, mut enums)
+                any = true
+            }
+            .Alias | .Callback => {}
+            _ => w.write_kind(m, k)
+        }
+    }
+    if any { w.finish("enums", "", move enums) }
+    w.write_functions(m, l)
+    w.write_constants(m, l)
+    w.write_bundle(m, by_hand)
+    if !w.newer.is_empty() {
+        let all = w.newer.items_view().to_vec()
+        all.sort()
+        w.files.push(emit.File { name: "newer.c", text: newer_file(w.package, all) })
+    }
+    if w.library == "GObject" { w.files.push(emit.File { name: "needed.c", text: needed_file(m) }) }
+    let manifest = w.manifest(m, l, by_hand)
+    emit.Output { files: w.files.clone(), manifest, skipped: w.skipped.clone(), written: w.written }
+}
+
+fn Writer.page(w: Writer, about: str) -> emit.Page { emit.Page.new(w.package, about, "`${w.library}.gir` by `gen/linux/bindgen`") }
+
+fn Writer.finish(mut w: Writer, name: str, service: str, move page: emit.Page) {
+    if w.services.lookup(service) is .Some(code) {
+        page.section("The calls themselves, unchecked: a `Ref` keeps nothing alive.")
+        page.define([], "pub extern service $service {\n$code}")
+    }
+    w.files.push(emit.File { name: "$name.blood", text: page.text() })
+}
+
+/// Adds a call to a service, once.
+fn Writer.declare(mut w: Writer, service: str, code: str, symbol: str) { w.declare_as(service, code, symbol, symbol) }
+
+/// One whose name in the service is not the symbol's.
+fn Writer.declare_as(mut w: Writer, service: str, code: str, name: str, symbol: str) {
+    let _ = w.symbols.insert(symbol.clone())
+    if !w.declared.insert("$service.$name") { return }
+    let all = w.services.lookup(service) ?? ""
+    all.push(code)
+    w.services.insert(service.clone(), all)
+}
+
+/// Adds a call to one of the library's own functions. One that came with a `release` after the oldest goes by way of
+/// `newer.c`.
+fn Writer.declare_since(mut w: Writer, service: str, code: str, symbol: str, release: u64) {
+    if release == 0 { w.declare(service, code, symbol); return }
+    let way = "blood_${w.package}_newer_$symbol"
+    let _ = w.newer.insert(symbol.clone())
+    w.declare_as(service, code.replace("= \"$symbol\"", "= \"$way\""), symbol, way)
+}
+
+/// What asks for a release, to be added to what a function needs.
+fn Writer.release_needed(w: Writer, release: u64) -> str { if release == 0 { "" } else { ", ${qualified("glib", "Gnome$release", w.package)}" } }
+
+/// The release that brought a kind, and one that brought something of it. Who has an object needs not ask for its class.
+fn Model.releases(m: Model, kind: str, since: str, of_object: bool) -> (u64, u64) {
+    let library = first_part(kind)
+    let own = release_of(library, since)
+    let k = m.kinds.get(kind) ?? return (own, own)
+    let brought = release_of(library, k.doc.since)
+    let all = later(own, brought)
+    // But an old class may have learned an interface since.
+    (all, if of_object && k.sort != .Interface && !m.values.contains(kind) && own <= brought { 0 } else { all })
+}
+
+/// `GLib` is mostly what C lacks and Blood has: of its loose functions these are of use.
+fn is_wanted(library: str, f: Function) -> bool {
+    if f.name.ends_with("_quark") || f.name.starts_with("_") { return false }
+    if library != "GLib" { return true }
+    for start in ["get_", "set_application_name", "set_prgname", "markup_escape_text", "uri_", "filename_", "path_", "find_program", "getenv", "setenv", "file_test", "dgettext", "uuid_"] {
+        if f.name.starts_with(start) { return true }
+    }
+    false
+}
+
+/// The others are about C itself: how to print a number, how large one may be.
+fn is_wanted_constant(library: str, name: str) -> bool {
+    library != "GLib" || name.starts_with("PRIORITY_") || name.starts_with("KEY_FILE_") || name.ends_with("_VERSION")
+}
+
+/// Kinds of `GLib` that Blood has as good ones of, or that only make sense with functions of C.
+fn is_foreign(name: str) -> bool {
+    match name {
+        "GLib.Array" | "GLib.ByteArray" | "GLib.PtrArray" | "GLib.HashTable" | "GLib.HashTableIter" | "GLib.String" | "GLib.StringChunk" | "GLib.List"
+        | "GLib.SList" | "GLib.Queue" | "GLib.Sequence" | "GLib.SequenceIter" | "GLib.Tree" | "GLib.TreeNode" | "GLib.Node" | "GLib.Hook"
+        | "GLib.HookList" | "GLib.Thread" | "GLib.ThreadPool" | "GLib.Mutex" | "GLib.RecMutex" | "GLib.RWLock" | "GLib.Cond" | "GLib.Once"
+        | "GLib.Private" | "GLib.AsyncQueue" | "GLib.TestCase" | "GLib.TestSuite" | "GLib.TestLogMsg" | "GLib.TestLogBuffer" | "GLib.TrashStack"
+        | "GLib.Allocator" | "GLib.Data" | "GLib.Dir" | "GLib.Rand" | "GLib.Scanner" | "GLib.StatBuf" | "GLib.Timer" | "GLib.Completion" | "GLib.Cache"
+        | "GLib.Relation" | "GLib.Tuples" | "GLib.PollFD" | "GLib.StaticMutex" => true
+        _ => false
+    }
+}
+
+/// `param_spec.blood` would be a test to Blood, and left out of programs.
+fn file_name(name: str) -> str {
+    let out = snake(name)
+    for end in ["spec", "test", "tests", "bench"] { if out == end || out.ends_with("_$end") { return "${out}_kind" } }
+    out
+}
+
+fn Writer.write_kind(mut w: Writer, m: Model, k: Kind) {
+    if is_foreign(k.name) || is_simd(k.name) { return }
+    let is_value = m.values.contains(k.name)
+    let label = type_label(last_part(k.name))
+    let file = file_name(last_part(k.name))
+    let service = "${label}Sys"
+    if !is_value && !m.counted.contains(k.name) {
+        w.skipped.push(emit.Skipped { owner: k.name.clone(), name: k.c.clone(), why: "nobody says how it is counted" })
+        return
+    }
+    let what = match k.sort { .Class => "class", .Interface => "interface", _ => if is_value { "struct" } else { "record" } }
+    let page = w.page("The $what `${k.c}`.")
+    if is_value { w.write_struct(m, k, label, mut page) } else { w.write_object(m, k, label, mut page) }
+
+    let taken = emit.Taken.new()
+    let _ = taken.claim(if is_value { "read" } else { "downcast" })
+    if is_value { for own in ["read_some", "to_value", "from_value"] { let _ = taken.claim(own) } }
+    for title in [("Making one", Role.Maker), ("What it does", Role.Method), ("Without one", Role.Static)] {
+        let (heading, role) = title
+        let begun = false
+        for f in k.functions {
+            // `g_io_module_query` is for a plug-in to have, and GIO has none.
+            if (if is_value && fills(f, k.name) { Role.Maker } else { f.role }) != role || f.name.ends_with("_quark") || f.symbol == "g_io_module_query" { continue }
+            // Blood does these when an `Owned` is kept or released.
+            if f.role == .Method && f.args.is_empty() && !is_value {
+                match f.name { "ref" | "unref" | "ref_sink" | "free" | "copy" | "take_ref" | "is_floating" | "force_floating" => { continue }, _ => {} }
+            }
+            // A struct that goes by value is on no heap: to free it would free what C never gave.
+            if is_value && f.args.is_empty() && (f.name == "alloc" || f.name == "copy" || f.name == "free") { continue }
+            if w.by_hand.contains("$label.${blood_name(f, k.functions)}") { continue }
+            let made = try { Option.Some(w.function(m, f, k.name, service, "$label.${blood_name(f, k.functions)}")?) } catch {
+                Unsupported { why } => {
+                    w.skipped.push(emit.Skipped { owner: k.name.clone(), name: f.symbol.clone(), why })
+                    .None
+                }
+            }
+            let .Some((code, notes)) = made else { continue }
+            if !begun { page.section(heading); begun = true }
+            let name = blood_name(f, k.functions)
+            let free = taken.claim(name)
+            let doc = doc_lines(f.doc, f.symbol)
+            for n in notes { doc.push(n.clone()) }
+            page.define(doc, if free == name { code } else { code.replace("pub fn $label.$name", "pub fn $label.$free") })
+            w.written += 1
+        }
+    }
+    if m.table_of(k) is .Some(t) { w.write_table(m, k, t, label, service, mut taken, mut page) }
+    if !k.signals.is_empty() && !is_value {
+        page.section("Signals: they come to the closure of the loop, with the number they were connected with")
+        for s in k.signals { w.write_signal(m, k, label, s, mut taken, mut page) }
+    }
+    w.finish(file, service, move page)
+}
+
+/// What a class made from this one can have as its own.
+fn Writer.write_table(mut w: Writer, m: Model, k: Kind, t: Table, label: str, service: str, mut taken: emit.Taken, mut page: emit.Page) {
+    let begun = false
+    for f in k.virtuals {
+        // These are `gobject.Subclass`'s own.
+        if k.name == "GObject.Object" && f.name != "constructed" && f.name != "notify" { continue }
+        let place = m.place(t, f.name) ?? continue
+        let here = f.clone()
+        here.symbol = "${t.c}.${f.name}"
+        here.home = .Table(place)
+        if here.doc.since.is_empty() { here.doc.since = undated(here.symbol, "") }
+        // Whoever answers a call that takes time says with that how it ended.
+        if ends_another(k, f) { continue }
+        let on = taken.claim("on_${without_fn(f.name)}")
+        let made = try { Option.Some(w.override(m, k, here, place, service, "$label.$on")?) } catch {
+            Unsupported { why } => {
+                w.skipped.push(emit.Skipped { owner: k.name.clone(), name: here.symbol.clone(), why })
+                .None
+            }
+        }
+        let .Some(code) = made else { continue }
+        if !begun {
+            page.section(if k.sort == .Interface { "For a class of your own that is one: see `gobject.Subclass`" } else { "What a class of your own may do in its place: see `gobject.Subclass`" })
+            begun = true
+        }
+        w.written += 1
+        let parent = "parent_${without_fn(f.name)}"
+        // What the class above starts would end in the function of this one.
+        let above = try {
+            if ready_in(f) is .Some(_) { fail Unsupported { why: "" } }
+            Option.Some(w.function(m, here, k.name, service, "$label.$parent")?.0)
+        } catch { Unsupported { .. } => .None }
+        let doc = doc_lines(here.doc, here.symbol)
+        if ready_in(f) is .Some(_) { doc.push("The answer is given once, now or later: see `${qualified("gio", "Answer", w.package)}`.") }
+        if above is .Some(_) { doc.push("`$parent` does what the class above does${if k.sort == .Interface { ", or the interface by itself" } else { "" }}.") }
+        page.define(doc, code)
+        if above is .Some(it) { page.define([], it); w.written += 1 }
+    }
+    // The parameters of GObject's own are for C to put together, and `Subclass` does it.
+    if k.name == "GObject.Object" || k.sort == .Interface { return }
+    begun = false
+    for f in t.functions {
+        if f.result.ty.name != "none" || w.by_hand.contains("$label.class_${f.name}") { continue }
+        let made = try { Option.Some(w.function(m, f, k.name, service, "$label.class_${f.name}")?) } catch {
+            Unsupported { why } => {
+                w.skipped.push(emit.Skipped { owner: k.name.clone(), name: f.symbol.clone(), why })
+                .None
+            }
+        }
+        let .Some((code, notes)) = made else { continue }
+        if !begun { page.section("Of a class of your own"); begun = true }
+        let doc = doc_lines(f.doc, f.symbol)
+        for n in notes { doc.push(n.clone()) }
+        page.define(doc, code)
+        w.written += 1
+    }
+}
+
+fn Writer.write_struct(mut w: Writer, m: Model, k: Kind, label: str, mut page: emit.Page) {
+    let body = "@derive(Copy)\n@repr(C)\npub struct $label {\n"
+    let zeros: Vec<str> = []
+    let names = emit.Taken.new()
+    for f in k.fields {
+        let ty = m.field_type(f.ty) ?? "u64"
+        let name = names.claim(if emit.is_identifier(f.name) { not_reserved(f.name) } else { "value" })
+        body.push("    ${if f.is_open { "pub" } else { "priv" }} $name: ${w.spelled(ty)},\n")
+        zeros.push("$name: ${w.zero(ty)}")
+    }
+    body.push("}")
+    page.define(doc_lines(k.doc, k.c), body)
+    let line = "pub const $label.ZERO: $label = $label { ${std.text.join(zeros, ", ")} }"
+    if line.len() > emit.WIDTH { line = "pub const $label.ZERO: $label = $label {\n    ${std.text.join(zeros, ",\n    ")},\n}" }
+    page.define(["All zeros: room for C to write to."], line)
+    let service = "${label}Sys"
+    w.declare(service, "    priv fn read(mut to: $label, from: glib.Ref, size: u64) -> u64 = \"memcpy\"\n", "memcpy")
+    page.define(["What is at `r`. The caller answers for it being a `${k.c}`."], "pub fn $label.read(r: glib.Ref) -> $label needs { $service } {\n    let out = $label.ZERO\n    let _ = $service.read(mut out, r, std.mem.size_of<$label>())\n    out\n}")
+    page.define([], "pub fn $label.read_some(r: Option<glib.Ref>) -> Option<$label> needs { $service } {\n    match r {\n        .Some(x) => .Some($label.read(x))\n        .None => .None\n    }\n}")
+    // GLib comes before GObject, and Cairo knows of neither.
+    if k.get_type.is_empty() || k.get_type == "intern" || w.library == "GLib" || w.library == "cairo" { return }
+    let value = qualified("gobject", "Value", w.package)
+    let brought = release_of(w.library, k.doc.since)
+    let needs = "${qualified("gobject", "Values", w.package)}, glib.Runtime${w.release_needed(brought)}"
+    w.declare_since(service, "    fn ${k.get_type}() -> u64 = \"${k.get_type}\"\n", k.get_type, brought)
+    w.declare_as(service, "    priv fn value_of(type_: u64, it: $label) -> glib.Ref = \"blood_gobject_value_struct\"\n", "value_of", "blood_gobject_value_struct")
+    page.define(["A copy of it as a value, for what takes one of any type."], "pub fn $label.to_value(this: $label) -> glib.Owned<$value> needs { $service, $needs } {\n    glib.adopted($service.value_of($service.${k.get_type}(), this))\n}")
+    page.define(["What is in `v`, if that is a `$label`."], "pub fn $label.from_value(v: $value) -> Option<$label> needs { $service, $needs } {\n    $label.read_some(v.struct_at($service.${k.get_type}()))\n}")
+}
+
+/// A field's type as this package writes it: names of structs are in full until here.
+fn Writer.spelled(w: Writer, ty: str) -> str {
+    if ty.starts_with("[") {
+        let semi = ty.find(";") ?? 0
+        return "[${w.spelled(ty[1..semi].clone())}${ty[semi..ty.len()]}"
+    }
+    if ty.contains(".") { w.name_of(ty) } else { ty.clone() }
+}
+
+fn Writer.zero(w: Writer, ty: str) -> str {
+    if ty.starts_with("[") {
+        let semi = ty.find(";") ?? 0
+        return "[${w.zero(ty[1..semi].clone())}${ty[semi..ty.len()]}"
+    }
+    if ty.starts_with("simd") { return "std.simd.f32x4.splat(0.0)" }
+    if ty.contains(".") { "${w.name_of(ty)}.ZERO" } else if ty.starts_with("f") { "0.0" } else { "0" }
+}
+
+/// The struct around its reference, and everything it can be used as.
+fn Writer.write_object(mut w: Writer, m: Model, k: Kind, label: str, mut page: emit.Page) {
+    let parent = m.parent_of(k)
+    let fields = if parent.is_empty() { "    priv ref: glib.Ref,\n" } else { "    priv parent: ${w.name_of(parent)},\n" }
+    let made = if parent.is_empty() { "ref: r" } else { "parent: glib.Handle.wrap(r)" }
+    for i in m.own_interfaces(k) {
+        fields.push("    priv ${m.cast(i)}: ${w.name_of(i)},\n")
+        made.push(", ${m.cast(i)}: glib.Handle.wrap(r)")
+    }
+    page.define(doc_lines(k.doc, k.c), "pub struct $label {\n$fields}")
+    let how = m.counted.lookup(k.name) ?? "o"
+    let handle = if parent.is_empty() { "o.ref" } else { "o.parent.handle()" }
+    page.define([], "impl glib.Handle for $label {\n    fn handle(o: $label) -> glib.Ref { $handle }\n\n    fn wrap(r: glib.Ref) -> $label { $label { $made } }\n\n    fn counted() -> std.ffi.CStr { c\"$how\" }\n}")
+    if k.sort == .Record { return }
+    let cast = "as_${m.cast(k.name)}"
+    page.define(["Whatever is a `${k.c}`."], "pub trait As$label {\n    fn $cast(o: Self) -> view $label from { o }\n}")
+    let ways: Vec<(str, str)> = []
+    m.ways(k.name, "o", mut ways)
+    for (name, path) in ways {
+        page.define([], "impl ${w.trait_of(name)} for $label {\n    fn as_${m.cast(name)}(o: $label) -> view ${w.name_of(name)} { ${own_step(path, "as_${m.cast(name)}")} }\n}")
+    }
+    if !k.get_type.is_empty() && k.get_type != "intern" {
+        let brought = release_of(w.library, k.doc.since)
+        w.declare_since("${label}Sys", "    fn ${k.get_type}() -> u64 = \"${k.get_type}\"\n", k.get_type, brought)
+        page.define(["The number GObject has for the class."], "pub fn $label.gtype() -> u64 needs { ${label}Sys${w.release_needed(brought)} } { ${label}Sys.${k.get_type}() }")
+        page.define(["`o` as a `$label`, if it is one."], "pub fn $label.downcast<O: glib.Handle>(o: O) -> Option<glib.Owned<$label>> needs { glib.Runtime } {\n    glib.downcast(o.handle(), c\"${k.get_type}\")\n}")
+    }
+}
+
+/// The first step of the way `o.parent.parent`, which is a field of its own, and from there on a call: Blood 0.0.22 lets no package
+/// read the private fields of another.
+fn own_step(path: str, cast: str) -> str {
+    let steps = std.text.split(path, ".")
+    if steps.len() <= 2 { return path.clone() }
+    "${steps[0]}.${steps[1]}.$cast()"
+}
+
+fn Writer.write_signal(mut w: Writer, m: Model, k: Kind, label: str, s: Heard, mut taken: emit.Taken, mut page: emit.Page) {
+    let name = s.name.replace("-", "_")
+    let doc = doc_lines(s.doc, "${k.c}::${s.name}")
+    let results = match s.result.ty.name {
+        "none" => ""
+        "gboolean" => "It asks for a yes or no: `signal.answer(true)`."
+        _ => "It asks for a `${s.result.ty.name}`."
+    }
+    if !results.is_empty() { doc.push(results) }
+    let from = taken.claim("${name}_from")
+    w.more_needs = []
+    let read = try { Option.Some(w.signal_values(m, s)?) } catch {
+        Unsupported { why } => {
+            w.skipped.push(emit.Skipped { owner: k.name.clone(), name: "::${s.name}", why })
+            .None
+        }
+    }
+    if read is .Some((types, _)) && !types.is_empty() { doc.push("`$label.$from` reads what comes with it.") }
+    let connect = taken.claim("connect_$name")
+    page.define(doc, "pub fn $label.$connect(this: $label, token: u64) -> u64 needs { glib.Loop${w.release_needed(m.releases(k.name, s.doc.since, true).1)} } {\n    glib.Loop.connect(this.handle(), c\"${s.name}\", token)\n}")
+    w.written += 1
+    let .Some((types, values)) = read else { return }
+    if types.is_empty() { return }
+    let names: Vec<str> = []
+    for a in s.args { names.push("`${a.name}`") }
+    let ty = if types.len() == 1 { types[0].clone() } else { "(${std.text.join(types, ", ")})" }
+    let value = if values.len() == 1 { values[0].clone() } else { emit.listed("    ", "", values, "").trim() }
+    let needs = if value.contains("object_at") { "glib.Loop, glib.Runtime" } else { "glib.Loop" }
+    for n in w.more_needs { needs.push(", $n") }
+    page.define(["${std.text.join(names, ", ")} of a `${s.name}` signal."], "pub fn $label.$from(signal: glib.Signal) -> $ty needs { $needs } {\n    $value\n}")
+}
+
+/// The types of what comes with a signal, and how to read each.
+fn Writer.signal_values(mut w: Writer, m: Model, s: Heard) -> (Vec<str>, Vec<str>) fails { Unsupported } {
+    let types: Vec<str> = []
+    let values: Vec<str> = []
+    for i in 0..s.args.len() {
+        let a = s.args[i].clone()
+        let at = i + 1
+        let (ty, value) = match m.map(a.ty, w.library)? {
+            .Bool => ("bool", "signal.bool_at($at)")
+            .Number("f64") => ("f64", "signal.f64_at($at)")
+            .Number("f32") => ("f32", "signal.f64_at($at).to_f32()")
+            .Number("i64") => ("i64", "signal.i64_at($at)")
+            .Number(n) => (n.clone(), "signal.i64_at($at).to_$n()")
+            .Enum(e) => (w.name_of(e), "${w.name_of(e)}.from_raw(signal.i64_at($at).to_i32())")
+            .Flags(e) => ("std.Flags<${w.name_of(e)}>", "std.Flags.from_bits_truncate<${w.name_of(e)}>(signal.i64_at($at).to_u64())")
+            .Text => ("Option<str>", "signal.text_at($at)")
+            .Object(o) => ("Option<glib.Owned<${w.name_of(o)}>>", "signal.object_at<${w.name_of(o)}>($at)")
+            .Value(v) => {
+                w.need_struct(v)
+                ("Option<${w.name_of(v)}>", "${w.name_of(v)}.read_some(signal.pointer_at($at))")
+            }
+            _ => fail Unsupported { why: "a signal with ${a.ty.name}" }
+        }
+        types.push(ty)
+        values.push(value)
+    }
+    (types, values)
+}
+
+fn Writer.write_enum(mut w: Writer, k: Kind, mut page: emit.Page) {
+    let name = type_label(last_part(k.name))
+    let flags = k.sort == .Flags
+    let labels = emit.Taken.new()
+    for own in ["Unlisted", "Self"] { let _ = labels.claim(own) }
+    let known: Set<i64> = Set.new()
+    let body = "@derive(Copy, Eq, Hash, Show)\npub enum $name {\n"
+    let to = ""
+    let from = ""
+    let all: u64 = 0
+    let nothing: Vec<str> = []
+    let some = false
+    for c in k.members {
+        // A negative one is a mask: all but the flags that are not to be there.
+        if !known.insert(c.value) || flags && c.value < 0 { continue }
+        if flags && c.value == 0 { nothing.push("`${c.symbol}`"); continue }
+        some = true
+        let label = labels.claim(case_name(c.name))
+        for line in doc_lines(c.doc, c.symbol) { body.push(if line.is_empty() { "    ///\n" } else { "    /// $line\n" }) }
+        body.push("    $label,\n")
+        if flags {
+            all = all | c.value.to_u64()
+            to.push("            .$label => ${c.value}\n")
+        } else {
+            to.push("        .$label => ${c.value}\n")
+            from.push("        ${c.value} => .$label\n")
+        }
+    }
+    let doc = doc_lines(k.doc, k.c)
+    if flags && some {
+        doc.push("")
+        doc.push("Combine them as `std.Flags<$name>`.")
+        if !nothing.is_empty() { doc.push("${std.text.join(nothing, ", ")} is the empty set.") }
+        body.push("}")
+        page.define(doc, body)
+        page.define([], "impl std.BitFlags for $name {\n    fn to_mask(flag: $name) -> u64 {\n        match flag {\n$to        }\n    }\n\n    fn all_mask() -> u64 { $all }\n}")
+        return
+    }
+    body.push("    /// A value the library's files do not list.\n    Unlisted(i32),\n}")
+    page.define(doc, body)
+    page.define([], "pub fn $name.to_raw(v: $name) -> i32 {\n    match v {\n$to        .Unlisted(raw) => raw\n    }\n}")
+    page.define([], "pub fn $name.from_raw(raw: i32) -> $name {\n    match raw {\n$from        _ => .Unlisted(raw)\n    }\n}")
+}
+
+/// What a record that is left out makes of another kind, with a name for a loose function. Nobody says how a `PangoAttrShape` is freed, so there
+/// is no type for it here; but its `new` gives a `PangoAttribute`, which has all it needs, and nothing else makes one like it.
+fn makers_of_others(m: Model, k: Kind) -> Vec<(str, Function)> {
+    if k.sort != .Record || is_foreign(k.name) || is_simd(k.name) || m.values.contains(k.name) || m.counted.contains(k.name) { return [] }
+    [("${snake(last_part(k.name))}_${f.name}", f.clone()) for f in k.functions if f.role == .Static && f.name.starts_with("new") && m.counted.contains(f.result.ty.name)]
+}
+
+fn Writer.write_functions(mut w: Writer, m: Model, l: Library) {
+    let page = w.page("Functions that belong to no type.")
+    let taken = emit.Taken.new()
+    for f in w.by_hand.items_view().to_vec() { let _ = taken.claim(f) }
+    let any = false
+    let all = [(blood_name(f, l.functions), f.clone()) for f in l.functions if is_wanted(l.name, f)]
+    for k in l.kinds { all.append_move(makers_of_others(m, k)) }
+    for (wanted, f) in all {
+        if w.by_hand.contains(wanted) { continue }
+        let name = taken.claim(wanted)
+        let made = try { Option.Some(w.function(m, f, "", "FunctionsSys", name)?) } catch {
+            Unsupported { why } => {
+                w.skipped.push(emit.Skipped { owner: l.name.clone(), name: f.symbol.clone(), why })
+                .None
+            }
+        }
+        let .Some((code, notes)) = made else { continue }
+        let doc = doc_lines(f.doc, f.symbol)
+        for n in notes { doc.push(n.clone()) }
+        page.define(doc, code)
+        w.written += 1
+        any = true
+    }
+    if any { w.finish("functions", "FunctionsSys", move page) }
+}
+
+fn Writer.write_constants(mut w: Writer, m: Model, l: Library) {
+    let page = w.page("Constants.")
+    let taken = emit.Taken.new()
+    let any = false
+    for c in l.constants {
+        if !emit.is_identifier(c.name) || !is_wanted_constant(l.name, c.name) { continue }
+        let (ty, value) = match c.ty.name {
+            "utf8" => ("str", "\"${c.value.replace("\\", "\\\\").replace("\"", "\\\"").replace("$", "$$$$")}\"")
+            "gdouble" => ("f64", if c.value.contains(".") { c.value.clone() } else { "${c.value}.0" })
+            "gboolean" => ("bool", c.value.clone())
+            _ => match number_type(c.ty.name) { .Some(n) => (n, c.value.clone()), .None => { continue } }
+        }
+        page.define(doc_lines(c.doc, c.symbol), "pub const ${taken.claim(c.name)}: $ty = $value")
+        any = true
+    }
+    if any { w.finish("constants", "", move page) }
+}
+
+/// Holds the bundles of the packages below too, so that a program provides only the topmost.
+fn Writer.write_bundle(mut w: Writer, m: Model, by_hand: emit.ByHand) {
+    let names: Vec<str> = []
+    for s in by_hand.services { names.push(s.clone()) }
+    for s in w.services.keys_view() { names.push(s.clone()) }
+    names.sort()
+    let bundle = bundle_of(w.library)
+    let code = "pub bundle $bundle = {\n"
+    if w.package != "glib" { code.push("    glib.GLib,\n") }
+    for l in m.libraries {
+        let p = package_of(l.name)
+        if p == w.package { break }
+        if p != "glib" && w.uses(p, by_hand) { code.push("    $p.${bundle_of(l.name)},\n") }
+    }
+    for n in names { code.push("    $n,\n") }
+    code.push("}")
+    let page = w.page("The whole of ${w.library} ${w.version(m)}.")
+    page.define(["Provide this to call anything in the package, and write `needs { ${w.package}.$bundle }` in functions of your own that do."], code)
+    w.files.push(emit.File { name: "${w.package}.blood", text: page.text() })
+}
+
+fn bundle_of(library: str) -> str {
+    match library { "GLib" | "GObject" | "WebKit" => library.clone(), "JavaScriptCore" => "Jsc", _ => case_name(library) }
+}
+
+fn Writer.version(w: Writer, m: Model) -> str {
+    for l in m.libraries { if l.name == w.library { return l.version.clone() } }
+    ""
+}
+
+fn Writer.uses(w: Writer, package: str, by_hand: emit.ByHand) -> bool {
+    for f in w.files { if mentions(f.text, package) { return true } }
+    mentions(by_hand.code, package)
+}
+
+/// `gdk.` as a word of its own: not at the end of `pangogdk.`, nor of a sentence.
+fn mentions(text: str, package: str) -> bool {
+    let word = "$package."
+    let at: u64 = 0
+    loop {
+        let i = text.find_from(word, at) ?? return false
+        let next = i + word.len()
+        if (i == 0 || !is_word(text.byte(i - 1))) && next < text.len() && is_word(text.byte(next)) { return true }
+        at = next
+    }
+}
+
+fn Writer.manifest(w: Writer, m: Model, l: Library, by_hand: emit.ByHand) -> str {
+    let deps: Vec<str> = []
+    let test_deps: Vec<str> = []
+    for o in m.libraries {
+        let p = package_of(o.name)
+        if p == w.package { break }
+        if p == "glib" || w.uses(p, by_hand) { deps.push(p) } else if mentions(by_hand.test_code, p) { test_deps.push(p) }
+    }
+    let sources: Vec<str> = []
+    for s in by_hand.c_sources { sources.push(s.clone()) }
+    if !w.newer.is_empty() { sources.push("sdk/newer.c") }
+    if w.library == "GObject" { sources.push("sdk/needed.c") }
+    let with_c = if sources.is_empty() { "" } else { ", c_sources: [\"${std.text.join(sources, "\", \"")}\"]" }
+    let links = "        linux: Link { libs: [\"${std.text.join(l.links, "\", \"")}\"]$with_c }\n"
+    let out = emit.Manifest { by: "gen/linux/bindgen", home: "bindings/linux", package: w.package.clone(), deps, test_deps, symbols: w.symbols.clone(), links }
+    out.text(by_hand)
+}

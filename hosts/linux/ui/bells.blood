@@ -1,0 +1,130 @@
+/// For packages beside this one, such as `file_panel_gtk`: all signals come to the loop of the app, which knows nothing of theirs.
+/// So a signal of theirs rings a bell, which the view hears with `u.rang`, and what came with it lies here until they take it.
+namespace ui_gtk
+
+/// What came with a signal.
+pub struct Said {
+    /// Its number, if there was one.
+    pub number: i64 = 0
+    /// From the bus: the name of the signal, and what is in it as GLib prints it.
+    pub name: str = ""
+    pub about: str = ""
+    /// Which object said it.
+    pub path: str = ""
+    /// Of a call that took time: the `gio.AsyncResult` for its `…_finish`. Whoever takes it lets go of it.
+    pub result: Option<glib.Ref> = .None
+    /// Of a call on an object of ours, with the name of the method in `name` and what it was given in `about`: whoever takes it
+    /// answers it with `answer_call`.
+    pub call: Option<glib.Ref> = .None
+}
+
+/// GLib keeps a number for each text, on any thread.
+pub shareable extern service NamesSys {
+    priv fn number_of(name: std.ffi.CStr) -> u32 = "g_quark_from_string"
+    priv fn name_of(number: u32) -> std.ffi.CStr = "g_quark_to_string"
+}
+
+fn bell_token(name: str, kind: u64) -> u64 needs { NamesSys } {
+    let number = provide { std.mem.Arena } { try { NamesSys.number_of(std.ffi.CStr.from_str(name)?) } catch { std.Malformed { .. } => 0u32 } }
+    token(number, kind)
+}
+
+/// Tokens for a signal that brings a number or nothing, for one of a `gio.DBusProxy`, and for a call that takes time.
+pub fn rings(name: str) -> u64 needs { NamesSys } { bell_token(name, RUNG) }
+pub fn rings_from_bus(name: str) -> u64 needs { NamesSys } { bell_token(name, BUS_RUNG) }
+pub fn rings_when_done(name: str) -> u64 needs { NamesSys } { bell_token(name, DONE_RUNG) }
+
+/// For C of a package beside this one: `blood_glib_after(0, token)` rings the bell, from any thread.
+pub fn rings_from_c(name: str) -> u64 needs { NamesSys } { bell_token(name, JUST_RUNG) }
+
+/// Of an object that others call: see `serve`.
+pub fn rings_when_called(name: str) -> u64 needs { NamesSys } { bell_token(name, CALL_RUNG) }
+
+/// Ring the bell `u.rang(name)` hears, from any thread, once the app is running.
+pub fn ring(name: str) needs { NamesSys, WakeSys } { let _ = WakeSys.after(0u32, bell_token(name, JUST_RUNG)) }
+
+fn is_bell(signal: glib.Signal) -> bool { let kind = signal.token % KINDS; kind >= RUNG && kind <= JUST_RUNG || kind == CALL_RUNG }
+
+fn GtkHost.hear_bell(mut h: GtkHost, signal: glib.Signal) needs { Kit } {
+    let name = (try NamesSys.name_of((signal.token / KINDS).to_u32()).to_str()).ok() ?? ""
+    match signal.token % KINDS {
+        RUNG => h.said.push((name.clone(), Said { number: if signal.count > 1 { signal.i64_at(1) } else { 0 } }))
+        BUS_RUNG => {
+            let (_, what, about) = gio.DBusProxy.g_signal_from(signal)
+            let text = ""
+            if move about is .Some(v) { text = v.get().print(true); v.release() }
+            let path = ""
+            if signal.object_at<gio.DBusProxy>(0) is .Some(p) { path = p.get().object_path(); p.release() }
+            h.said.push((name.clone(), Said { name: what ?? "", about: text, path }))
+        }
+        CALL_RUNG => {
+            let .Some(call) = signal.object_at<gio.DBusMethodInvocation>(6) else { return }
+            let given = call.get().parameters()
+            h.said.push((name.clone(), Said { name: call.get().method_name(), about: given.get().print(true), call: .Some(call.into_ref()) }))
+            given.release()
+        }
+        DONE_RUNG => h.said.push((name.clone(), Said { result: if gio.result_of(signal) is .Some(r) { .Some(r.into_ref()) } else { .None } }))
+        _ => {}
+    }
+    h.tell(.Rang(name))
+}
+
+fn GtkHost.take_said(mut h: GtkHost, name: str) -> Vec<Said> {
+    let (mine, rest): (Vec<Said>, Vec<(str, Said)>) = ([], [])
+    for one in move std.mem.take(mut h.said) { if one.0 == name { mine.push(one.1) } else { rest.push(one) } }
+    h.said = rest
+    mine
+}
+
+/// Be there on the bus for who calls: an object at `path` with what `xml` says of these interfaces. Each call rings `name`. What
+/// comes back is for `gio.DBusConnection.unregister_object`.
+pub fn serve(bus: gio.DBusConnection, xml: str, path: str, interfaces: [str], name: str) -> Vec<u32> needs { Kit } fails { glib.GError } {
+    let grips: Vec<u32> = []
+    let node = gio.DBusNodeInfo.for_xml(xml)?
+    defer node.release()
+    for one in interfaces {
+        let .Some(about) = node.get().lookup_interface(one) else { continue }
+        defer about.release()
+        // The bus keeps it.
+        grips.push(bus.register_object(path, about.get(), .Some(glib.Handle.wrap<gobject.Closure>(BusSys.ear(rings_when_called(name), 0))), .None, .None)?)
+    }
+    grips
+}
+
+/// Answer a call with a value of this kind, "" for nothing; none if there is no such thing.
+pub fn answer_call(call: glib.Ref, answer: Option<(str, str)>) needs { Kit } {
+    let c: glib.Owned<gio.DBusMethodInvocation> = glib.adopted(call)
+    give_answer(c.get(), answer)
+    c.release()
+}
+
+fn give_answer(c: gio.DBusMethodInvocation, answer: Option<(str, str)>) needs { Kit } {
+    match answer {
+        .Some((kind, text)) => {
+            let v: Option<glib.Owned<glib.Variant>> = if kind.is_empty() { .None } else { value_of(kind, text) }
+            match v { .Some(v) => { c.return_value(.Some(v.get())); v.release() }, .None => c.return_value(.None) }
+        }
+        .None => c.return_dbus_error("org.freedesktop.DBus.Error.InvalidArgs", "${c.interface_name()} has no such ${c.method_name()}")
+    }
+    // An answer uses up a reference, and the binding gave one of its own for that. The one that came with the call is left over:
+    // GDBus gives it away to who hears the call.
+    drop_ref<gio.DBusMethodInvocation>(glib.Handle.handle(c))
+}
+
+/// For a call whose answer nobody needs.
+pub const UNHEARD: u64 = WOKEN
+
+/// The window in front, or the first one: for what the system opens over it.
+pub fn front_window() -> Option<gtk.Window> needs { Kit, Views } { window_of(Views.control_of(Views.front())) }
+
+/// Go on hearing and drawing until something was said to `name`, for so many milliseconds at most: for what the system answers in
+/// no time, but not at once. What the user does meanwhile with the mouse is lost.
+pub fn wait_for(name: str, ms: u32) -> Vec<Said> needs { Kit, Views } {
+    let mine = [rings(name), rings_from_bus(name), rings_when_done(name)]
+    glib.Loop.run_for(ms) { signal =>
+        if signal.token % KINDS == ABROAD { Views.hear_abroad(signal) }
+        else if is_bell(signal) { Views.hear_bell(signal); if mine.any({ t => t == signal.token }) { glib.Loop.quit() } }
+        else if !Views.draw(signal) { let _ = Views.hear(signal) }
+    }
+    Views.said(name)
+}

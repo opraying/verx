@@ -1,0 +1,175 @@
+/// A large photo read by several threads, without a word about them here. One of a phone is many pictures side by side: threads read those,
+/// then threads make the pixels, some rows each, and then turn it upright. Whoever has threads calls `Parts.of` and then the three
+/// steps, each for all its numbers in any order. Every piece writes only to its own part of the room.
+namespace decoding
+
+/// How the work is cut up.
+@derive(Copy)
+pub struct Parts {
+    /// How many pieces the first step has, how many bytes each writes, and how many all do. The last may have less.
+    pub tiles: u64
+    pub tiles_room: u64
+    pub tiles_all: u64
+    /// The same for the rows, as they lie in the file. All of them have as many bytes as the picture has pixels, times four.
+    pub rows: u64
+    pub rows_room: u64
+    /// The same for turning it upright; 0 if it is already.
+    pub turns: u64
+    pub turns_room: u64
+    /// The colors that the pixels have in the end.
+    pub space: icc.Space
+}
+
+/// Below so many pixels one thread is quick enough.
+const WORTH_PARTS: u64 = 1_000_000
+/// About how many pieces of rows there are.
+const PIECES: u64 = 24
+
+struct Shared { h: Heif, profile: Profile, lies: u8, by: u64, across: u64, down: u64, each: u64, step_x: u64, step_y: u64 }
+
+fn Shared.of(file: [u8], wide: u64, high: u64) -> Option<Shared> {
+    let profile = Profile {}
+    if !is_heif(file) { return .None }
+    let .Is(h) = open_heif(file, mut profile) else { return .None }
+    let c = h.main
+    if h.kind != .Heic || h.alpha is .Some(_) || c.tiles.len() < 4 || c.wide * c.high < WORTH_PARTS || c.tile_wide % 2 != 0 || c.tile_high % 2 != 0 { return .None }
+    let (across, down) = if h.lies >= 5 { (high, wide) } else { (wide, high) }
+    let by = smaller(h.wide, h.high, across, down)
+    // Another size than `enough` gives, or one for the other way with its light and colors.
+    if wide == 0 || high == 0 || up(h.wide, by) != across || up(h.high, by) != down || across * down > MOST { return .None }
+    let chroma = file[c.setup.0 + 16] & 3
+    if chroma == 0 { return .None }
+    let film = if profile.film is .None && !profile.icc.is_empty() { icc.film_of(profile.icc) } else { profile.film }
+    if film is .Some((_, transfer)) && (transfer == 16u8 || transfer == 18u8) { return .None }
+    let (lies, each) = (h.lies, std.num.max(c.tiles.len() / 16, 1))
+    .Some(Shared { h: move h, profile, lies, by, across, down, each, step_x: if chroma == 3 { 0 } else { 1 }, step_y: if chroma == 1 { 1 } else { 0 } })
+}
+
+/// How many bytes one of the pictures side by side has, and how many its brightness and each color.
+fn Shared.sizes(s: Shared) -> (u64, u64, u64) {
+    let c = s.h.main
+    let (bright, color) = (c.tile_wide * c.tile_high, (c.tile_wide >> s.step_x) * (c.tile_high >> s.step_y))
+    (bright + 2 * color, bright, color)
+}
+
+fn Shared.band(s: Shared) -> u64 { std.num.max(up(s.down, PIECES), 1) }
+fn Shared.turned_band(s: Shared) -> u64 { std.num.max(up(if s.lies >= 5 { s.across } else { s.down }, PIECES), 1) }
+
+/// `.None` if it is to be read by one thread, with `read_for`: it is small, or not of this kind. The other arguments are those of `read_for`.
+pub fn Parts.of(file: [u8], wide: u64, high: u64, screen: icc.Space) -> Option<Parts> {
+    let s = Shared.of(file, wide, high)?
+    let _ = s.h.main.start(file)?
+    let n = s.h.main.tiles.len()
+    let one = s.sizes().0
+    let out_wide = if s.lies >= 5 { s.down } else { s.across }
+    let out_high = if s.lies >= 5 { s.across } else { s.down }
+    let colors = s.profile.colors()
+    if colors == .Foreign { return .None }
+    .Some(Parts {
+        tiles: up(n, s.each), tiles_room: one * s.each, tiles_all: one * n
+        rows: up(s.down, s.band()), rows_room: s.band() * s.across * 4
+        turns: if s.lies <= 1 { 0 } else { up(out_high, s.turned_band()) }, turns_room: s.turned_band() * out_wide * 4
+        space: if colors == .Own { screen } else { .Srgb }
+    })
+}
+
+/// Reads some of the pictures side by side. Every one has its brightness and then its two colors, together with those of its piece. Whether
+/// it could.
+pub fn read_tiles(file: [u8], wide: u64, high: u64, i: u64, mut to: [u8]) -> bool needs { std.tasks.Tasks } {
+    let .Some(s) = Shared.of(file, wide, high) else { return false }
+    let c = s.h.main
+    if i * s.each >= c.tiles.len() { return false }
+    let some = c.tiles[i * s.each..std.num.min((i + 1) * s.each, c.tiles.len())].to_vec()
+    let n = some.len()
+    let (one, bright, color) = s.sizes()
+    if to.len() != one * n { return false }
+    // One below the other.
+    let part = Coded { wide: c.tile_wide, high: c.tile_high * n, tile_wide: c.tile_wide, tile_high: c.tile_high, tiles: some, setup: c.setup }
+    let .Some(p) = part.hevc_planes(file, false) else { return false }
+    if p.y.len() != bright * n || p.u.len() != color * n || p.v.len() != color * n { return false }
+    let _ = std.slice.copy_from(mut to[0..bright * n], p.y)
+    let _ = std.slice.copy_from(mut to[bright * n..(bright + color) * n], p.u)
+    let _ = std.slice.copy_from(mut to[(bright + color) * n..one * n], p.v)
+    true
+}
+
+/// The rows of brightness from `first` to `end` with their color, out of what `read_tiles` wrote.
+fn Shared.planes(s: Shared, tiles: [u8], first: u64, end: u64) -> Planes {
+    let c = s.h.main
+    let p = Planes { wide: c.wide, high: c.high, step_x: s.step_x, step_y: s.step_y, gone: first }
+    let (one, bright, color) = s.sizes()
+    for plane in 0u64..3 {
+        let (sx, sy) = if plane == 0 { (0u64, 0u64) } else { (s.step_x, s.step_y) }
+        let (all, w, h) = (p.side(c.wide, plane, false), c.tile_wide >> sx, c.tile_high >> sy)
+        let (from, to) = (first >> sy, p.side(end, plane, true))
+        let out = Vec.with_capacity<u8>((to - from) * all)
+        for y in from..to {
+            for x in 0..c.across {
+                if x * w >= all { break }
+                let n = y / h * c.across + x
+                let piece = n / s.each
+                let many = std.num.min(s.each, c.tiles.len() - piece * s.each)
+                let at = piece * s.each * one + (if plane == 0 { 0 } else { (bright + (plane - 1) * color) * many }) + (n % s.each * h + y % h) * w
+                out.push_bytes(tiles[at..at + std.num.min(w, all - x * w)])
+            }
+        }
+        if plane == 0 { p.y = out } else if plane == 1 { p.u = out } else { p.v = out }
+    }
+    p
+}
+
+/// Makes the pixels of some rows out of what all of `read_tiles` wrote. They lie as in the file.
+pub fn read_rows(file: [u8], wide: u64, high: u64, screen: icc.Space, tiles: [u8], i: u64, mut to: [u8]) -> bool {
+    let .Some(s) = Shared.of(file, wide, high) else { return false }
+    let .Some((_, said)) = s.h.main.start(file) else { return false }
+    let first = i * s.band()
+    if first >= s.down || tiles.len() != s.sizes().0 * s.h.main.tiles.len() { return false }
+    let end = std.num.min(first + s.band(), s.down)
+    if to.len() != (end - first) * s.across * 4 { return false }
+    let none = Planes { wide: s.h.main.wide, high: s.h.main.high, step_x: s.step_x, step_y: s.step_y, u: [0u8] }
+    none.matrix = said.matrix.to_u64()
+    none.full = said.full_range ?? false
+    if s.h.matrix is .Some((matrix, full)) { none.matrix = matrix; none.full = full }
+    let way = Way.of(s.h, none, false, s.by)
+    let (from, after) = way.needs_rows(none, first, end)
+    way.rows(s.planes(tiles, from, after), .None, .None, first, mut to)
+    if s.profile.colors() == .Own && s.profile.change(screen) is .Some(c) { c.apply(mut to) }
+    true
+}
+
+/// Turns some rows upright, out of what all of `read_rows` wrote. `wide` and `high` are those of the picture as it is seen, and `lies`
+/// is `Facts.lies`.
+pub fn turn_rows(from: [u8], wide: u64, high: u64, lies: u8, first: u64, mut to: [u8]) -> bool {
+    let rows = if wide == 0 { 0 } else { to.len() / (wide * 4) }
+    if from.len() != wide * high * 4 || to.len() != rows * wide * 4 || first + rows > high { return false }
+    if lies < 5 {
+        for y in 0..rows {
+            let line = if lies >= 3 { high - 1 - first - y } else { first + y }
+            let source = from[line * wide * 4..(line + 1) * wide * 4]
+            if lies == 2 || lies == 3 { for x in 0..wide { std.bytes.store_u32_le_slice(mut to, (y * wide + x) * 4, std.bytes.load_u32_le(source, (wide - 1 - x) * 4)) } }
+            else { let _ = std.slice.copy_from(mut to[y * wide * 4..(y + 1) * wide * 4], source) }
+        }
+        return true
+    }
+    // A column of what comes out is a row of what is there, so a few rows at a time go through all of those.
+    let y: u64 = 0
+    while y < rows {
+        let n = std.num.min(rows - y, 32)
+        for x in 0..wide {
+            let line = if lies == 5 || lies == 8 { x } else { wide - 1 - x }
+            let row = from[line * high * 4..(line + 1) * high * 4]
+            for k in 0..n {
+                let at = if lies >= 7 { high - 1 - first - y - k } else { first + y + k }
+                std.bytes.store_u32_le_slice(mut to, ((y + k) * wide + x) * 4, std.bytes.load_u32_le(row, at * 4))
+            }
+        }
+        y += n
+    }
+    true
+}
+
+/// `turn_rows` for the piece `i` of the third step.
+pub fn read_turned(file: [u8], wide: u64, high: u64, rows: [u8], i: u64, mut to: [u8]) -> bool {
+    let .Some(s) = Shared.of(file, wide, high) else { return false }
+    turn_rows(rows, wide, high, s.lies, i * s.turned_band(), mut to)
+}

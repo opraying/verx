@@ -1,0 +1,156 @@
+/// The microphone into a file.
+namespace sounds_apple
+
+pub layer Recorder: sounds.Microphone needs { Parts } {
+    let desk: std.sync.Mutex<Machine> = std.sync.Mutex.new(Machine {});
+    defer let_go(move desk);
+    fn start(path: str) { desk.with { mut m => m.start(path) } }
+    fn pause() { desk.with { mut m => m.pause() } }
+    fn go_on() { desk.with { mut m => m.go_on() } }
+    fn stop() -> f64 { desk.with { mut m => m.stop() } }
+    fn end() { desk.with { mut m => m.end() } }
+    fn now() -> sounds.Take { desk.with { mut m => m.now() } }
+}
+
+fn let_go(move desk: std.sync.Mutex<Machine>) needs { Parts } { std.sync.Mutex.into_inner(move desk).close() }
+
+struct Machine {
+    path: str = ""
+    step: sounds.Take = .Idle
+    /// The question to the user, while it is open.
+    asked: Vec<objc.Reply> = []
+    running: Vec<objc.Owned<avfaudio.AvAudioRecorder>> = []
+}
+
+/// In place of what is at `path`. Its ending says what it becomes: "m4a", which is small, or "wav", which every program reads.
+/// The system asks the user the first time, and ends an app that does not say what for, so then it is refused here.
+fn Machine.start(mut r: Machine, path: str) needs { Parts } {
+    r.stop()
+    r.path = path.clone()
+    if !says_what_for() { r.step = .Not(trouble.refused("The app does not say what it needs the microphone for")); return }
+    let reply = objc.Reply.new()
+    let to = reply.to()
+    let b = bell.Bell.named(sounds.ALLOWED)
+    avfaudio.AvAudioApplication.request_record_permission(avfaudio.Blocks.of_bool { yes =>
+        to.put_i64(0, if yes { 1 } else { 0 })
+        to.finish()
+        b.ring()
+    })
+    r.asked.push(reply)
+    r.step = .Asking
+}
+
+fn says_what_for() -> bool needs { foundation.Foundation } {
+    let main = foundation.NsBundle.main_bundle()
+    let name = foundation.NsString.from_str("NSMicrophoneUsageDescription")
+    let there = objc.release_some(main.get().object_for_info_dictionary_key(name.get()))
+    name.release()
+    main.release()
+    there
+}
+
+fn Machine.now(mut r: Machine) -> sounds.Take needs { Parts } {
+    if !r.asked.is_empty() {
+        try { r.asked[0].wait(std.time.millis(0))? } catch { objc.NoAnswer { .. } => return .Asking }
+        let yes = r.asked[0].i64_at(0) == 1
+        std.Vec.drain_with(std.mem.take(mut r.asked)) { move a => a.end() }
+        r.step = if yes { r.begin() } else { .Not(trouble.refused("The microphone is turned off for this app in the system settings")) }
+    }
+    if r.running.is_empty() { return r.step.clone() }
+    let it = r.running[0].get()
+    let paused = r.step is .Paused(_)
+    if !paused && !it.is_recording() { r.finish(); r.step = .Not(trouble.missing("The microphone is gone")); return r.step.clone() }
+    it.update_meters()
+    r.step = if paused { .Paused(it.current_time()) } else { .Recording(it.current_time(), sounds.loudness(it.average_power_for_channel(0).to_f64())) }
+    r.step.clone()
+}
+
+fn Machine.begin(mut r: Machine) -> sounds.Take needs { Parts } {
+    // Without it an iPhone gives no microphone.
+    audio_apple.Room.take(.Record)
+    let made = try { tape(r.path)? } catch { NoTape { why } => { audio_apple.Room.leave(.Record); return .Not(trouble.failed(why)) } }
+    made.get().set_metering_enabled(true)
+    if !made.get().record() { made.release(); audio_apple.Room.leave(.Record); return .Not(trouble.missing("There is no microphone")) }
+    r.running.push(made)
+    .Recording(0.0, 0.0)
+}
+
+struct NoTape { why: str }
+
+/// Makes the file.
+fn tape(path: str) -> objc.Owned<avfaudio.AvAudioRecorder> needs { Parts } fails { NoTape } {
+    let how = form_of(path)
+    let url = file_at(path)
+    let made = try { Option.Some(avfaudio.AvAudioRecorder.with_url_settings(url.get(), how.get().as_ns_dictionary())?) } catch { objc.CocoaError { .. } => Option<objc.Owned<avfaudio.AvAudioRecorder>>.None }
+    url.release()
+    how.release()
+    move made ?? fail NoTape { why: "It cannot be recorded to $path" }
+}
+
+/// One channel, for one voice needs no more.
+fn form_of(path: str) -> objc.Owned<foundation.NsMutableDictionary> needs { Parts } {
+    let how = foundation.NsMutableDictionary.new()
+    let wav = path.ends_with(".wav")
+    // "lpcm" and "aac " as numbers
+    set_in(how.get(), avfaudio.av_format_id_key(), foundation.NsNumber.with_integer(if wav { 1819304813 } else { 1633772320 }))
+    set_in(how.get(), avfaudio.av_sample_rate_key(), foundation.NsNumber.with_double(sounds.RATE))
+    set_in(how.get(), avfaudio.av_number_of_channels_key(), foundation.NsNumber.with_integer(1))
+    if wav {
+        set_in(how.get(), avfaudio.av_linear_pcm_bit_depth_key(), foundation.NsNumber.with_integer(16))
+        set_in(how.get(), avfaudio.av_linear_pcm_is_float_key(), foundation.NsNumber.with_bool(false))
+        set_in(how.get(), avfaudio.av_linear_pcm_is_big_endian_key(), foundation.NsNumber.with_bool(false))
+    }
+    how
+}
+
+fn set_in(all: foundation.NsMutableDictionary, move key: Option<objc.Owned<foundation.NsString>>, move value: objc.Owned<foundation.NsNumber>) needs { foundation.Foundation } {
+    if move key is .Some(k) { all.set_object_for_key(value.get(), k.get()); k.release() }
+    value.release()
+}
+
+fn file_at(path: str) -> objc.Owned<foundation.NsUrl> needs { foundation.Foundation } {
+    let text = foundation.NsString.from_str(path)
+    let url = foundation.NsUrl.file_url_with_path(text.get())
+    text.release()
+    url
+}
+
+/// Nothing is written until `go_on`.
+fn Machine.pause(mut r: Machine) needs { Parts } {
+    if r.running.is_empty() || r.step is .Paused(_) { return }
+    let at = r.running[0].get().current_time()
+    r.running[0].get().pause()
+    r.step = .Paused(at)
+}
+
+fn Machine.go_on(mut r: Machine) needs { Parts } {
+    if !(r.step is .Paused(_)) { return }
+    r.step = if r.running[0].get().record() { .Recording(r.running[0].get().current_time(), 0.0) } else { .Not(trouble.missing("The microphone is gone")) }
+}
+
+/// Closes the file. Answers with how many seconds it has, 0 if nothing was recorded.
+fn Machine.stop(mut r: Machine) -> f64 needs { Parts } {
+    std.Vec.drain_with(std.mem.take(mut r.asked)) { move a => a.end() }
+    r.step = .Idle
+    r.finish()
+}
+
+/// The file goes too, unless nothing was begun: then what is at the path is not ours.
+fn Machine.end(mut r: Machine) needs { Parts } {
+    std.Vec.drain_with(std.mem.take(mut r.asked)) { move a => a.end() }
+    r.step = .Idle
+    std.Vec.drain_with(std.mem.take(mut r.running)) { move it => { it.get().stop(); let _ = it.get().delete_recording(); it.release(); audio_apple.Room.leave(.Record) } }
+}
+
+fn Machine.finish(mut r: Machine) -> f64 needs { Parts } {
+    let seconds = if r.running.is_empty() { 0.0 } else { r.running[0].get().current_time() }
+    std.Vec.drain_with(std.mem.take(mut r.running)) { move it => { it.get().stop(); it.release(); audio_apple.Room.leave(.Record) } }
+    seconds
+}
+
+fn Machine.close(move r: Machine) needs { Parts } {
+    let _ = r.stop()
+    let Machine { asked, running, .. } = move r
+    std.Vec.drain_with(move asked) { move a => a.end() }
+    std.Vec.drain_with(move running) { move it => it.release() }
+}

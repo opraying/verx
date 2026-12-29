@@ -1,0 +1,297 @@
+/// What a `.gir` file says of a library, with every name in full: `Gtk.Widget`.
+namespace linux_bindgen
+
+/// A type as the file spells it. `c` is what C calls it, with its stars.
+@derive(Eq) pub struct TypeRef { pub name: str, pub c: str, pub items: Vec<TypeRef>, pub array: Option<Array> }
+
+/// How long an array is: until a null, as argument number `length` says, or always `fixed`.
+@derive(Copy, Eq) pub struct Array { pub to_null: bool, pub length: Option<u64>, pub fixed: Option<u64> }
+
+/// Which argument has the length; more than there can be if none has.
+fn TypeRef.length_at(t: TypeRef) -> u64 {
+    match t.array {
+        .Some(x) => x.length ?? 1000
+        .None => 1000
+    }
+}
+
+@derive(Eq) pub enum Direction { In, Out, Both }
+
+/// How much of a value changes hands.
+@derive(Eq) pub enum Gift { Nothing, Container, Everything }
+
+pub struct Arg {
+    pub name: str,
+    pub ty: TypeRef,
+    pub direction: Direction,
+    /// The caller has the room that is written to.
+    pub in_place: bool,
+    pub nullable: bool,
+    pub gift: Gift,
+    /// When a callback is called; empty for all else.
+    pub scope: str,
+    /// Which argument the callback is given back, and which one frees that.
+    pub data: Option<u64>,
+    pub destroy: Option<u64>,
+}
+
+@derive(Eq) pub enum Role { Method, Maker, Static }
+
+pub struct Function {
+    pub name: str,
+    pub symbol: str,
+    pub role: Role,
+    pub args: Vec<Arg>,
+    pub result: Arg,
+    pub throws: bool,
+    /// Of a method: whether it changes the struct it is called on, and whether it keeps the object.
+    pub changes: bool,
+    pub keeps: bool,
+    pub home: Home,
+    pub doc: Doc,
+}
+
+/// Where a function is found: by its symbol, in the table of its object's class so many bytes from the start, or by its
+/// symbol but called on the class.
+@derive(Copy, Eq) pub enum Home { Library, Table(u64), Class }
+
+pub struct Doc { pub text: str, pub since: str, pub old_since: str, pub old: str }
+
+pub struct Heard { pub name: str, pub args: Vec<Arg>, pub result: Arg, pub doc: Doc }
+
+pub struct Field { pub name: str, pub ty: TypeRef, pub is_open: bool }
+
+pub struct Member { pub name: str, pub symbol: str, pub value: i64, pub doc: Doc }
+
+@derive(Eq) pub enum Sort { Class, Interface, Record, Enum, Flags, Alias, Callback }
+
+pub struct Kind {
+    /// In full.
+    pub name: str,
+    pub c: str,
+    pub sort: Sort,
+    pub parent: str,
+    pub interfaces: Vec<str>,
+    pub get_type: str,
+    pub ref_with: str,
+    pub unref_with: str,
+    pub functions: Vec<Function>,
+    /// Those that a class below may have its own of.
+    pub virtuals: Vec<Function>,
+    pub signals: Vec<Heard>,
+    pub fields: Vec<Field>,
+    /// Has a union in it, whose size nobody can tell from here.
+    pub has_union: bool,
+    pub members: Vec<Member>,
+    /// What an alias stands for.
+    pub stands_for: Vec<TypeRef>,
+    pub doc: Doc,
+}
+
+/// The struct of a class, with the functions that a class may have its own of. `of` is the class.
+pub struct Table { pub name: str, pub c: str, pub of: str, pub fields: Vec<Slot>, pub functions: Vec<Function> }
+
+/// Something in a table: a pointer if `ty` is empty.
+pub struct Slot { pub name: str, pub ty: str, pub count: u64 }
+
+pub struct Constant { pub name: str, pub symbol: str, pub value: str, pub ty: TypeRef, pub doc: Doc }
+
+pub struct Library { pub name: str, pub links: Vec<str>, pub version: str, pub kinds: Vec<Kind>, pub functions: Vec<Function>, pub constants: Vec<Constant>, pub tables: Vec<Table> }
+
+pub fn Library.parse(text: str) -> Library {
+    let out = Library { name: "", links: [], version: "", kinds: [], functions: [], constants: [], tables: [] }
+    let file = Node.parse(text)
+    if file.kids.is_empty() { return out }
+    let root = file.kids[0].clone()
+    for ns in root.kids {
+        if ns.tag != "namespace" { continue }
+        out.name = ns.attr("name")
+        out.version = ns.attr("version")
+        for file in ns.attr("shared-library").split(",") {
+            // libgtk-4.so.1
+            if !file.starts_with("lib") { continue }
+            let end = file.find(".so") ?? continue
+            out.links.push(file[3..end].clone())
+        }
+        // Its file has the types only, from the library that tells GObject about them.
+        if out.name == "cairo" { out.links.push("cairo") }
+        for k in ns.kids {
+            // They are not for other languages, some say, but the tables above them begin with them.
+            if k.tag == "record" && (k.has("glib:is-gtype-struct-for") || k.attr("name") == "TypeClass" || k.attr("name") == "TypeInterface") { out.tables.push(table_of(k, out.name)) }
+            if k.attr("introspectable") == "0" || is_too_new(out.name, k.attr("version")) { continue }
+            match k.tag {
+                "class" => out.kinds.push(kind_of(k, out.name, .Class))
+                "interface" => out.kinds.push(kind_of(k, out.name, .Interface))
+                // A `glib:boxed` is only a name, and what it names is told elsewhere.
+                "record" | "union" => out.kinds.push(kind_of(k, out.name, .Record))
+                "enumeration" => out.kinds.push(kind_of(k, out.name, .Enum))
+                "bitfield" => out.kinds.push(kind_of(k, out.name, .Flags))
+                "alias" => out.kinds.push(kind_of(k, out.name, .Alias))
+                "function" => if function_of(k, out.name) is .Some(f) { out.functions.push(f) }
+                "callback" => if function_of(k, out.name) is .Some(f) {
+                    let made = kind_of(k, out.name, .Callback)
+                    made.functions.push(f)
+                    out.kinds.push(made)
+                }
+                "constant" => out.constants.push(Constant {
+                    name: k.attr("name"), symbol: k.attr("c:type"), value: k.attr("value"), ty: type_in(k, out.name), doc: doc_of(k),
+                })
+                _ => {}
+            }
+        }
+    }
+    out
+}
+
+/// Only names of the file's own types start with a capital and have no dot. `GType` is GLib's word for a number.
+fn full(name: str, library: str) -> str {
+    if name.is_empty() || name.contains(".") || name == "GType" || !emit.is_upper(name.byte(0)) { return name.clone() }
+    "$library.$name"
+}
+
+fn doc_of(n: Node) -> Doc {
+    let out = Doc { text: "", since: if n.attr("version").is_empty() { undated(n.attr("c:identifier"), n.attr("c:type")) } else { n.attr("version") }, old_since: n.attr("deprecated-version"), old: "" }
+    for k in n.kids {
+        if k.tag == "doc" { out.text = k.text.clone() }
+        if k.tag == "doc-deprecated" { out.old = k.text.clone() }
+    }
+    if n.attr("deprecated") == "1" && out.old.is_empty() { out.old = "-" }
+    out
+}
+
+fn type_in(n: Node, library: str) -> TypeRef {
+    for k in n.kids {
+        if k.tag != "type" && k.tag != "array" { continue }
+        let out = TypeRef { name: full(k.attr("name"), library), c: k.attr("c:type"), items: [], array: .None }
+        if k.tag == "array" {
+            let length = number_of(k, "length")
+            let fixed = number_of(k, "fixed-size")
+            let to_null = if k.has("zero-terminated") { k.attr("zero-terminated") == "1" } else { length is .None && fixed is .None }
+            out.array = .Some(Array { to_null, length, fixed })
+        }
+        for i in k.kids {
+            if i.tag == "type" || i.tag == "array" { out.items.push(type_in(Node { tag: "", attrs: [], kids: [i.clone()], text: "" }, library)) }
+        }
+        return out
+    }
+    TypeRef { name: "?", c: "", items: [], array: .None }
+}
+
+fn number_of(n: Node, attr: str) -> Option<u64> {
+    let number = std.num.parse_u64(n.attr(attr)) ?? return .None
+    .Some(number)
+}
+
+fn arg_of(n: Node, library: str) -> Arg {
+    let gift: Gift = match n.attr("transfer-ownership") { "full" => .Everything, "container" => .Container, _ => .Nothing }
+    let direction: Direction = match n.attr("direction") { "out" => .Out, "inout" => .Both, _ => .In }
+    let variadic = false
+    for k in n.kids { if k.tag == "varargs" { variadic = true } }
+    let ty = type_in(n, library)
+    if variadic { ty.name = "..." }
+    Arg {
+        name: n.attr("name"), ty, direction, in_place: n.attr("caller-allocates") == "1",
+        nullable: n.attr("nullable") == "1" || n.attr("allow-none") == "1" && n.attr("direction") != "out",
+        gift, scope: n.attr("scope"), data: number_of(n, "closure"), destroy: number_of(n, "destroy"),
+    }
+}
+
+fn nothing() -> Arg {
+    Arg {
+        name: "", ty: TypeRef { name: "none", c: "void", items: [], array: .None }, direction: .In, in_place: false, nullable: false,
+        gift: .Nothing, scope: "", data: .None, destroy: .None,
+    }
+}
+
+/// None for what other languages are not meant to call, and for what is listed again elsewhere.
+fn function_of(n: Node, library: str) -> Option<Function> {
+    if n.attr("introspectable") == "0" || n.has("moved-to") || n.has("shadowed-by") { return .None }
+    let role: Role = match n.tag { "method" | "virtual-method" => .Method, "constructor" => .Maker, _ => .Static }
+    let out = Function {
+        name: if n.has("shadows") { n.attr("shadows") } else { n.attr("name") }, symbol: n.attr("c:identifier"), role,
+        args: [], result: nothing(), throws: n.attr("throws") == "1", changes: false, keeps: false, home: .Library, doc: doc_of(n),
+    }
+    for k in n.kids {
+        if k.tag == "return-value" { out.result = arg_of(k, library) }
+        if k.tag != "parameters" { continue }
+        for p in k.kids {
+            if p.tag == "parameter" { out.args.push(arg_of(p, library)) }
+            if p.tag == "instance-parameter" {
+                out.changes = !type_in(p, library).c.starts_with("const ")
+                out.keeps = p.attr("transfer-ownership") == "full"
+            }
+        }
+    }
+    .Some(out)
+}
+
+fn table_of(n: Node, library: str) -> Table {
+    let out = Table { name: "$library.${n.attr("name")}", c: n.attr("c:type"), of: full(n.attr("glib:is-gtype-struct-for"), library), fields: [], functions: [] }
+    for k in n.kids {
+        if k.tag == "method" && function_of(k, library) is .Some(f) {
+            f.home = .Class
+            out.functions.push(f)
+        }
+        if k.tag != "field" { continue }
+        let ty = type_in(k, library)
+        let count: u64 = 1
+        // A type of its own within the field is a function's.
+        let is_pointer = ty.name == "?" && ty.array is .None || ty.name == "gpointer" || ty.c.contains("*")
+        if ty.array is .Some(a) {
+            count = a.fixed ?? 1
+            is_pointer = ty.items.len() == 1 && (ty.items[0].name == "gpointer" || ty.items[0].c.contains("*"))
+        }
+        let name = if is_pointer { "" } else if ty.name.is_empty() { "?" } else { ty.name.clone() }
+        // Who knows how much of it a few bits take.
+        if k.has("bits") { name = "?" }
+        out.fields.push(Slot { name: k.attr("name"), ty: name, count })
+    }
+    out
+}
+
+fn has_some(n: Node) -> bool {
+    for k in n.kids { if k.tag == "member" && k.attr("value") != "0" { return true } }
+    false
+}
+
+fn kind_of(n: Node, library: str, move sort: Sort) -> Kind {
+    let out = Kind {
+        name: "$library.${if n.has("name") { n.attr("name") } else { n.attr("glib:name") }}", c: if n.has("c:type") { n.attr("c:type") } else { n.attr("glib:type-name") }, sort,
+        parent: full(n.attr("parent"), library), interfaces: [], get_type: n.attr("glib:get-type"),
+        ref_with: n.attr("glib:ref-func"), unref_with: n.attr("glib:unref-func"), functions: [], virtuals: [], signals: [], fields: [],
+        has_union: n.tag == "union", members: [], stands_for: [], doc: doc_of(n),
+    }
+    // The table of functions of a class, which only C has a use for.
+    if n.has("glib:is-gtype-struct-for") || n.attr("name").ends_with("Private") { out.name = "" }
+    // Flags of which there are none yet are only a number.
+    if out.sort == .Flags && !has_some(n) { out.sort = .Enum }
+    if out.sort == .Alias { out.stands_for.push(type_in(n, library)) }
+    for k in n.kids {
+        match k.tag {
+            "implements" | "prerequisite" => out.interfaces.push(full(k.attr("name"), library))
+            "virtual-method" => if function_of(k, library) is .Some(f) { out.virtuals.push(f) }
+            "method" | "constructor" | "function" => if function_of(k, library) is .Some(f) { out.functions.push(f) }
+            "field" => {
+                let ty = type_in(k, library)
+                if k.has("bits") { ty.name = "?" }
+                // An array says how long it is, a function pointer and a union nothing at all.
+                out.fields.push(Field { name: k.attr("name"), ty, is_open: k.attr("private") != "1" && k.attr("readable") != "0" })
+            }
+            "union" => out.has_union = true
+            "record" => out.has_union = true
+            "member" => out.members.push(Member {
+                name: k.attr("name"), symbol: k.attr("c:identifier"), value: std.num.parse_i64(k.attr("value")) ?? 0, doc: doc_of(k),
+            })
+            "glib:signal" => {
+                let s = Heard { name: k.attr("name"), args: [], result: nothing(), doc: doc_of(k) }
+                for p in k.kids {
+                    if p.tag == "return-value" { s.result = arg_of(p, library) }
+                    if p.tag == "parameters" { for a in p.kids { if a.tag == "parameter" { s.args.push(arg_of(a, library)) } } }
+                }
+                out.signals.push(s)
+            }
+            _ => {}
+        }
+    }
+    out
+}

@@ -1,0 +1,332 @@
+/// Signing and verifying with a JWK, on top of Blood's `pkg/jwt`: that reads the token and checks
+/// its header and claims (RFC 7515, RFC 7519, RFC 8725); the RSA and ECDSA signatures, choosing a
+/// key from a set, and payloads that aren't JWTs are here.
+namespace jose
+
+/// What a token must satisfy to verify.
+pub struct jose.Policy {
+    /// The algorithms accepted. Required: an empty list accepts nothing (RFC 8725 §3.1).
+    pub algs: Vec<jose.Alg>
+    /// The `iss` the token must carry exactly, or `.Any`. Required, so leaving the check out is
+    /// a choice (RFC 8725 §3.8).
+    pub issuer: jose.Expect
+    /// A value the token's `aud` must contain, or `.Any`. Required: a token issued for another
+    /// service must not verify here (RFC 7519 §4.1.3, RFC 8725 §3.9).
+    pub audience: jose.Expect
+    /// The `typ` the header must carry, when set, compared without case and with an
+    /// `application/` prefix ignored (RFC 7515 §4.1.9): `"at+jwt"` for OAuth access tokens
+    /// (RFC 9068).
+    pub typ: str = ""
+    /// Whether `exp` is required (it's checked whenever present).
+    pub require_exp: bool = true
+    /// Clock skew tolerated for `exp`, `nbf` and `iat`, in seconds, from 0 to a day (larger
+    /// values count as a day, negative ones as 0).
+    pub leeway_s: i64 = 0
+    /// The longest token accepted, in bytes.
+    pub max_len: u64 = 16_384
+}
+
+/// A JWS whose signature verified.
+pub struct jose.Jws {
+    pub header: jwt.RawHeader
+    pub payload: Vec<u8>
+}
+
+/// Signs `claims` (a JSON object as text) with `key` and algorithm `alg`, with header
+/// members `typ` (`""` to leave it out) and the key's `kid`. RS256, RS384 and RS512 fail
+/// `Unsupported`: pkg/tls exports no constant-time RSA private operation for PKCS#1 v1.5.
+pub fn jose.sign(claims: str, key: jose.Jwk, alg: jose.Alg, typ: str) -> str needs { std.sys.Random } fails { jose.Error } {
+    let parsed = std.json.Value.parse(claims) catch {
+        std.json.Bad { .. } => fail malformed("the claims aren't JSON"),
+    }
+    if !parsed.is_object() { fail malformed("the claims must be a JSON object") }
+    no_duplicate_members(parsed, "claims")?
+    jose.sign_jws(std.bytes.of_str(claims), key, alg, typ)?
+}
+
+/// Signs any `payload` as a compact JWS: the header holds `alg`, `typ` (unless `""`) and the
+/// key's `kid`, in that order.
+pub fn jose.sign_jws(payload: [u8], key: jose.Jwk, alg: jose.Alg, typ: str) -> str needs { std.sys.Random } fails { jose.Error } {
+    if !jose.fits(key, alg, .Sign) { fail jose.Error.NoKey { detail: "the key can't sign with ${alg.name()}" } }
+    let header = "{\"alg\":\"${alg.name()}\""
+    if !typ.is_empty() { header.push(",\"typ\":${std.json.encode(typ)}") }
+    if !key.kid.is_empty() { header.push(",\"kid\":${std.json.encode(key.kid)}") }
+    header.push("}")
+    let input = "${b64(std.bytes.of_str(header))}.${b64(payload)}"
+    let sig = jose.signature(std.bytes.of_str(input), key.material, alg)?
+    "${input}.${b64(sig)}"
+}
+
+/// The signature of `input` under `alg` with private material `m`.
+priv fn jose.signature(input: [u8], m: jose.KeyMaterial, alg: jose.Alg) -> Vec<u8> needs { std.sys.Random } fails { jose.Error } {
+    match m {
+        .Oct { k } => match alg {
+            .HS256 => std.slice.to_vec(std.crypto.hmac_sha256(k, input)[0..32]),
+            .HS384 => std.slice.to_vec(std.crypto.hmac_sha384(k, input)[0..48]),
+            _ => std.slice.to_vec(std.crypto.hmac_sha512(k, input)[0..64]),
+        },
+        .Ec { curve, d, .. } => {
+            let scalar = d ?? fail jose.Error.BadKey { detail: "the EC key has no private part" }
+            if scalar.len() != curve.len() { fail jose.Error.BadKey { detail: "the EC key's d has the wrong size" } }
+            // Re-checked here: a hand-built key may hold a scalar pkg/tls would trap on.
+            let (der, size) = match curve {
+                .P256 => {
+                    let d32 = fixed32(scalar)
+                    if !tls.p256_scalar_valid(d32) { fail jose.Error.BadKey { detail: "the EC key's d is out of range" } }
+                    let sig = tls.ecdsa_p256_sign(d32, std.crypto.sha256(input)[0..32])
+                    std.mem.volatile_zero(mut d32)
+                    (sig, 32u64)
+                },
+                .P384 => {
+                    let d48 = fixed48(scalar)
+                    if !tls.p384_scalar_valid(d48) { fail jose.Error.BadKey { detail: "the EC key's d is out of range" } }
+                    let sig = tls.ecdsa_p384_sign(d48, std.crypto.sha384(input)[0..48])
+                    std.mem.volatile_zero(mut d48)
+                    (sig, 48u64)
+                },
+            }
+            jose.der_to_raw(der, size) ?? fail jose.Error.BadKey { detail: "signing with the EC key failed" }
+        },
+        .Ed25519 { d, .. } => {
+            let seed = d ?? fail jose.Error.BadKey { detail: "the Ed25519 key has no private part" }
+            if seed.len() != 32 { fail jose.Error.BadKey { detail: "the Ed25519 key's d must be 32 bytes" } }
+            let s32 = fixed32(seed)
+            let sig = std.slice.to_vec(std.crypto.ed25519_sign_bytes(s32, input)[0..64])
+            std.mem.volatile_zero(mut s32)
+            sig
+        },
+        .Rsa { n, e, private } => {
+            if alg is .RS256 | .RS384 | .RS512 {
+                fail jose.Error.Unsupported { detail: "signing with ${alg.name()}: pkg/tls has no constant-time RSA private operation for PKCS#1 v1.5; use ${jose.pss_for(alg).name()}" }
+            }
+            let p = private ?? fail jose.Error.BadKey { detail: "the RSA key has no private part" }
+            // The seed first: nothing may fail between building the key and wiping it.
+            let seed = jose.random32()?
+            let k = tls.ServerKey.rsa(n, e, p.d, p.p, p.q, p.dp, p.dq, p.qi) catch {
+                _ => fail jose.Error.BadKey { detail: "the RSA private key is refused" },
+            }
+            let signed = try tls.rsa_pss_sign_message(k, alg.hash(), input, seed)
+            tls.ServerKey.wipe(move k)
+            match signed {
+                .Ok(sig) => sig,
+                .Err(_) => fail jose.Error.BadKey { detail: "signing with the RSA key failed" },
+            }
+        },
+    }
+}
+
+priv fn jose.pss_for(a: jose.Alg) -> jose.Alg {
+    match a {
+        .RS384 => .PS384,
+        .RS512 => .PS512,
+        _ => .PS256,
+    }
+}
+
+/// 32 random bytes, or a failure: signing never goes on with a seed it didn't get.
+priv fn jose.random32() -> [u8; 32] needs { std.sys.Random } fails { jose.Error } {
+    let bytes = std.sys.Random.bytes(32) catch {
+        _ => fail jose.Error.Unsupported { detail: "the system random source failed" },
+    }
+    if bytes.len() != 32 { fail jose.Error.Unsupported { detail: "the system random source gave too few bytes" } }
+    let out = [0u8; 32]
+    for i in 0..32 { out[i] = bytes[i] }
+    out
+}
+
+/// Verifies `token` against `keys` and `policy` at Unix time `now` (seconds): its signature,
+/// then its claims. The header's `alg` must be one `policy.algs` lists; the key is chosen by `kid`
+/// when the header names one, and must fit the algorithm. Keys named in the header (`jwk`, `jku`,
+/// `x5u`, `x5c`) are never used. Claims other than the registered ones are in `payload_json`.
+pub fn jose.verify(token: str, keys: Vec<jose.Jwk>, policy: jose.Policy, now: i64) -> jwt.RawToken fails { jose.Error } {
+    let (header, alg) = jose.accepted_header(token, policy)?
+    let candidates = jose.candidates(keys, header, alg)?
+    jwt.verify_with(token, policy.algs.map { a => a.name() }, policy.validation(now), jwt.MAX_EXTERNAL_SIG_BYTES, { _, input, sig => jose.any_verifies(candidates, alg, input, sig) }) catch {
+        e => fail jose.Error.Token { error: e },
+    }
+}
+
+/// Verifies a compact JWS's signature and header against `keys` and `policy` (its `algs`,
+/// `typ` and `max_len`; claims aren't read), for a payload that isn't a JWT.
+pub fn jose.verify_jws(token: str, keys: Vec<jose.Jwk>, policy: jose.Policy) -> jose.Jws fails { jose.Error } {
+    let (header, alg) = jose.accepted_header(token, policy)?
+    // pkg/jwt checks `typ` only on a whole JWT.
+    if !policy.typ.is_empty() && jose.media_type(header.typ ?? "") != jose.media_type(policy.typ) { fail jose.Error.Token { error: .InvalidType } }
+    let candidates = jose.candidates(keys, header, alg)?
+    let parts = token.split(".")
+    let signature = unb64(parts[2])?
+    if !jose.any_verifies(candidates, alg, std.bytes.of_str("${parts[0]}.${parts[1]}"), signature) { fail jose.Error.Token { error: .InvalidSignature } }
+    jose.Jws { header, payload: unb64(parts[1])? }
+}
+
+/// The policy as `pkg/jwt` takes it.
+priv fn jose.Policy.validation(p: jose.Policy, now: i64) -> jwt.Validation {
+    jwt.Validation {
+        allowed_algorithms: jwt.AlgorithmSet.empty(),
+        now,
+        leeway: std.num.clamp(p.leeway_s, 0, MAX_LEEWAY_S).to_u64(),
+        require_exp: p.require_exp,
+        // Stricter than RFC 7519, which doesn't ask for it: a token issued in the future is refused.
+        reject_future_iat: true,
+        issuer: p.issuer.value(),
+        audience: p.audience.value(),
+        required_typ: if p.typ.is_empty() { .None } else { .Some(p.typ.clone()) },
+        limits: p.limits(),
+    }
+}
+
+priv fn jose.Expect.value(e: jose.Expect) -> Option<str> {
+    match e {
+        .Value(v) => .Some(v.clone()),
+        .Any => .None,
+    }
+}
+
+priv fn jose.Policy.limits(p: jose.Policy) -> jwt.Limits {
+    jwt.Limits { max_token_bytes: p.max_len, max_payload_bytes: p.max_len, ..jwt.Limits.default() }
+}
+
+/// The largest leeway honored: a day.
+const MAX_LEEWAY_S: i64 = 86_400
+
+/// The token's header and algorithm, when `policy` allows them. Nothing is verified yet: this is
+/// for choosing keys, and so that a token that can't verify never makes a key set refresh.
+priv fn jose.accepted_header(token: str, policy: jose.Policy) -> (jwt.RawHeader, jose.Alg) fails { jose.Error } {
+    if policy.algs.is_empty() { fail jose.Error.Token { error: .EmptyAlgorithmPolicy } }
+    let header = jwt.peek_raw_header_with(token, policy.limits()) catch {
+        e => fail jose.Error.Token { error: e },
+    }
+    let alg = jose.Alg.parse(header.alg) ?? fail jose.Error.Token { error: .UnsupportedAlgorithm }
+    if !policy.algs.contains(alg) { fail jose.Error.Token { error: .UnsupportedAlgorithm } }
+    // An empty kid would read as no kid, and match every key.
+    if header.kid == .Some("") { fail jose.Error.Token { error: .InvalidHeader } }
+    (header, alg)
+}
+
+/// The keys that may verify a token with `header`: those with its `kid`, when it names one, that
+/// fit `alg`. At most `MAX_KEYS_TRIED`.
+priv fn jose.candidates(keys: Vec<jose.Jwk>, header: jwt.RawHeader, alg: jose.Alg) -> Vec<jose.Jwk> fails { jose.Error } {
+    let out: Vec<jose.Jwk> = []
+    for k in keys {
+        if header.kid is .Some(kid) && k.kid != kid { continue }
+        if !jose.fits(k, alg, .Verify) { continue }
+        if out.len() == MAX_KEYS_TRIED { break }
+        out.push(k.clone())
+    }
+    if out.is_empty() {
+        fail jose.Error.NoKey { detail: if header.kid is .Some(kid) { "no key ${shown(kid)} fits ${alg.name()}" } else { "no key fits ${alg.name()}" } }
+    }
+    out
+}
+
+/// The most keys one token is checked against, so a token without a `kid` can't make a large
+/// key set cost a signature check per key.
+const MAX_KEYS_TRIED: u64 = 8
+
+priv fn jose.any_verifies(keys: Vec<jose.Jwk>, alg: jose.Alg, input: [u8], sig: [u8]) -> bool {
+    for k in keys {
+        if jose.signature_ok(input, sig, k.material, alg) { return true }
+    }
+    false
+}
+
+/// `t` in lower case (ASCII only) without an `application/` prefix (RFC 7515 §4.1.9).
+priv fn jose.media_type(t: str) -> str {
+    let l = t.lower()
+    if l.starts_with("application/") { l[12..l.len()].clone() } else { l }
+}
+
+/// Whether `sig` is a valid `alg` signature over `input` under public material `m` (`fits`
+/// already checked the pairing).
+priv fn jose.signature_ok(input: [u8], sig: [u8], m: jose.KeyMaterial, alg: jose.Alg) -> bool {
+    match m {
+        .Oct { k } => match alg {
+            .HS256 => sig.len == 32 && std.crypto.hmac_sha256_verify(k, input, sig),
+            .HS384 => sig.len == 48 && std.crypto.hmac_sha384_verify(k, input, sig),
+            .HS512 => sig.len == 64 && std.crypto.hmac_sha512_verify(k, input, sig),
+            _ => false,
+        },
+        .Rsa { n, e, .. } => {
+            if sig.len != n.len() { return false }
+            let ok = match alg {
+                .RS256 => try tls.rsa_pkcs1_verify(n, e, .Sha256, std.crypto.sha256(input)[0..32], sig),
+                .RS384 => try tls.rsa_pkcs1_verify(n, e, .Sha384, std.crypto.sha384(input)[0..48], sig),
+                .RS512 => try tls.rsa_pkcs1_verify(n, e, .Sha512, std.crypto.sha512(input)[0..64], sig),
+                .PS256 => try tls.rsa_pss_verify(n, e, .Sha256, std.crypto.sha256(input)[0..32], sig),
+                .PS384 => try tls.rsa_pss_verify(n, e, .Sha384, std.crypto.sha384(input)[0..48], sig),
+                .PS512 => try tls.rsa_pss_verify(n, e, .Sha512, std.crypto.sha512(input)[0..64], sig),
+                _ => return false,
+            }
+            ok.is_ok()
+        },
+        .Ec { curve, x, y, .. } => {
+            let size = curve.len()
+            // JWS carries r || s, each exactly the curve's size (RFC 7518 §3.4).
+            if sig.len != 2 * size { return false }
+            let der = jose.raw_to_der(sig, size)
+            let point = ec_point(x, y)
+            let ok = match curve {
+                .P256 => try tls.ecdsa_verify(curve, point, std.crypto.sha256(input)[0..32], der),
+                .P384 => try tls.ecdsa_verify(curve, point, std.crypto.sha384(input)[0..48], der),
+            }
+            ok.is_ok()
+        },
+        .Ed25519 { x, .. } => {
+            if sig.len != 64 { return false }
+            std.crypto.ed25519_verify_bytes(fixed32(x), input, sig) is .Valid
+        },
+    }
+}
+
+/// An ECDSA signature `r || s` (each `size` bytes, `sig.len == 2 * size`, `size` at most 48) as
+/// DER `SEQUENCE { INTEGER r, INTEGER s }`. Callers check the sizes.
+priv fn jose.raw_to_der(sig: [u8], size: u64) -> Vec<u8> {
+    let r = jose.der_integer(sig[0..size])
+    let s = jose.der_integer(sig[size..2 * size])
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x30)
+    out.push_byte((r.len() + s.len()).to_u8())
+    out.push_bytes(r)
+    out.push_bytes(s)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A big-endian unsigned integer as a minimal DER INTEGER.
+priv fn jose.der_integer(m: [u8]) -> Vec<u8> {
+    let at: u64 = 0
+    while at + 1 < m.len && m[at] == 0 { at += 1 }
+    let pad = (m[at] & 0x80) != 0
+    let out = std.bytes.Bytes.new()
+    out.push_byte(0x02)
+    out.push_byte((m.len - at + if pad { 1 } else { 0 }).to_u8())
+    if pad { out.push_byte(0) }
+    out.push_bytes(m[at..m.len])
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// A DER ECDSA signature as `r || s`, each left-padded to `size` bytes, or `None` when it isn't
+/// one. Only reads what pkg/tls itself writes, so short lengths only; refuses negative and
+/// non-minimal INTEGERs.
+priv fn jose.der_to_raw(der: [u8], size: u64) -> Option<Vec<u8>> {
+    if der.len < 8 || der[0] != 0x30 || der[1].to_u64() != der.len - 2 { return .None }
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 2
+    for _ in 0..2 {
+        if at + 2 > der.len || der[at] != 0x02 { return .None }
+        let len = der[at + 1].to_u64()
+        let start = at + 2
+        if len == 0 || start + len > der.len { return .None }
+        let v = der[start..start + len]
+        // Negative, or a leading zero that isn't needed for the sign.
+        if (v[0] & 0x80) != 0 { return .None }
+        if len > 1 && v[0] == 0 && (v[1] & 0x80) == 0 { return .None }
+        let skip: u64 = if v[0] == 0 { 1 } else { 0 }
+        let digits = len - skip
+        if digits > size { return .None }
+        for _ in digits..size { out.push_byte(0) }
+        out.push_bytes(v[skip..len])
+        at = start + len
+    }
+    if at != der.len { return .None }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}

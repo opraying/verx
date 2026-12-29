@@ -1,0 +1,228 @@
+/// What is typed into: a `TextBox` of WinUI, or a `PasswordBox`, and for many lines what `area.blood` has, with its caret, selection, input methods, menu and undo. Of its
+/// looks nothing is left: the box around it is drawn as any other.
+namespace ui_winui
+
+/// As wide as this when nothing says how wide. A field is as wide as its class says.
+const AREA_WIDTH: f64 = 240.0
+
+fn Host.fill_field(mut h: Host, node: u32) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let ink = winui.SolidColorBrush.with_color(color_of(255u32))?
+    defer ink.release()
+    let faint = winui.SolidColorBrush.with_color(color_of(128u32))?
+    defer faint.release()
+    h.items[node.to_u64()].ink = ink.share().into_ref()
+    h.items[node.to_u64()].faint = faint.share().into_ref()
+    h.put_field(node, h.items[node.to_u64()].secret)?
+}
+
+/// Makes the control and puts it into the box.
+fn Host.put_field(mut h: Host, node: u32, secret: bool) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let i = h.items[node.to_u64()]
+    let r = if i.role == .Area { new_area(node)? } else if secret { winui.PasswordBox.new()?.into_ref() } else { winui.TextBox.new()?.into_ref() }
+    let e = as_a<winui.FrameworkElement>(r)
+    let wrong = try {
+        e.set_min_width(0.0)?
+        e.set_min_height(0.0)?
+        as_a<winui.Control>(r).set_border_thickness(winui.Thickness.all(0.0))?
+        as_a<winui.Control>(r).set_is_text_scale_factor_enabled(false)?
+        h.undress(e, i.ink, i.faint)?
+        if secret {
+            let p = as_a<winui.PasswordBox>(r)
+            p.set_password_reveal_mode(.Hidden)?
+            let _ = p.on_password_changed(about(TYPED, node))?
+        } else if i.role != .Area {
+            let t = as_a<winui.TextBox>(r)
+            // At rest it does not ask for that of the element.
+            t.set_placeholder_foreground(as_a<winui.Brush>(i.faint))?
+            let _ = t.on_text_changed(about(TYPED, node))?
+            let _ = t.on_text_composition_started(about(COMPOSING, node))?
+            let _ = t.on_text_composition_ended(about(COMPOSED, node))?
+        }
+        listen_for_focus(e.as_ui_element(), node)?
+        let children = as_a<winui.Panel>(i.holder()).children()?
+        defer children.release()
+        children.get().append(e)?
+    }
+    if wrong is .Err(w) { let_go(r); fail w }
+    h.items[node.to_u64()].control = r
+}
+
+/// Its template asks the element for these when it is made. Later the brushes change their color.
+fn Host.undress(mut h: Host, e: winui.FrameworkElement, ink: win32.Ref, faint: win32.Ref) needs { Kit } fails { win32.Error } {
+    let clear = h.brush(0u32)?
+    let own = e.resources()?
+    defer own.release()
+    for state in ["", "PointerOver", "Focused", "Disabled"] {
+        for (part, brush) in [("Background", clear), ("BorderBrush", clear), ("Foreground", ink), ("PlaceholderForeground", faint)] {
+            let name = winrt.PropertyValue.create_string("TextControl$part$state")?
+            defer name.release()
+            let _ = own.get().insert(name.get(), as_a<winrt.IInspectable>(brush))?
+        }
+    }
+}
+
+/// The text as the app writes it: WinUI ends a line with a return.
+fn Host.words_in(h: Host, node: u32) -> str needs { Kit } fails { win32.Error } {
+    let i = h.items[node.to_u64()]
+    let text = if i.role == .Area { h.area_text(node)? } else if i.secret { as_a<winui.PasswordBox>(i.control).password()? } else { as_a<winui.TextBox>(i.control).text()? }
+    if text.contains("\r") { std.text.replace(std.text.replace(text, "\r\n", "\n"), "\r", "\n") } else { text }
+}
+
+/// The app says the text is `next`. The caret stays where it was, as far as there is text.
+fn Host.set_words(mut h: Host, node: u32, next: str) needs { Kit } fails { win32.Error } {
+    let i = h.items[node.to_u64()]
+    // While a word is composed the method knows better.
+    if i.composing { return }
+    h.texts[node.to_u64()] = next.clone()
+    if h.words_in(node)? == next { return }
+    if i.role == .Area { h.set_area_text(node, next)?; h.note_selection(node)?; return }
+    if i.secret { as_a<winui.PasswordBox>(i.control).set_password(next)?; return }
+    let t = as_a<winui.TextBox>(i.control)
+    let at = t.selection_start()?
+    t.set_text(next)?
+    let last = ui_host.units_before(next)[next.len()].to_i32()
+    t.select(std.num.min(at, last), 0)?
+    // Undo would put back what is not there any more.
+    t.clear_undo_redo_history()?
+}
+
+fn Host.hear_text(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    if h.items[node.to_u64()].composing { return }
+    let now = h.words_in(node)?
+    if now == h.texts[node.to_u64()] { return }
+    h.texts[node.to_u64()] = now.clone()
+    if h.restored != .Some(now.clone()) { h.restored = .None }
+    // With a new text the app hears where the caret is in it.
+    if h.items[node.to_u64()].role == .Area {
+        h.tell_selection(node, true)?
+        // What is typed at the end of a stretch looks like that.
+        if h.tones.contains(node) { h.outdate_tones(node) }
+    }
+    h.events.push((node, .Edit(now)))
+}
+
+fn Host.hear_selection(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    let i = h.items[node.to_u64()]
+    // A new text is told of first.
+    if i.composing || h.words_in(node)? != h.texts[node.to_u64()] { return }
+    h.tell_selection(node, false)?
+}
+
+fn Host.tell_selection(mut h: Host, node: u32, wrote: bool) needs { Kit } fails { win32.Error } {
+    let was = h.items[node.to_u64()]
+    h.note_selection(node)?
+    let i = h.items[node.to_u64()]
+    if !wrote && was.from == i.from && was.to == i.to { return }
+    let text = h.texts[node.to_u64()]
+    h.events.push((node, .Custom(ui_host.SELECTION, [.Num(ui_host.byte_after(text, i.from).to_f64()), .Num(ui_host.byte_after(text, i.to).to_f64()), .Num(if wrote { 0.0 } else { 1.0 })])))
+}
+
+fn Host.note_selection(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    if h.items[node.to_u64()].role != .Area { return }
+    let doc = h.document(node)?
+    defer doc.release()
+    let (from, to) = selected_in(doc.get())?
+    h.items[node.to_u64()].from = from.to_u64()
+    h.items[node.to_u64()].to = to.to_u64()
+}
+
+/// The app wants these bytes selected.
+fn Host.select(mut h: Host, node: u32, from: u64, to: u64) needs { Kit } fails { win32.Error } {
+    let i = h.items[node.to_u64()]
+    if i.role != .Area || i.composing { return }
+    let text = h.texts[node.to_u64()]
+    let units = ui_host.units_before(text)
+    let (a, b) = (units[std.num.min(from, text.len())], units[std.num.min(std.num.max(from, to), text.len())])
+    let doc = h.document(node)?
+    defer doc.release()
+    select_in(doc.get(), a.to_i32(), b.to_i32())?
+    h.note_selection(node)?
+}
+
+/// WinUI has a class of its own for passwords, so the control is replaced. The text and the focus go along; what Undo knows is lost. Once
+/// it is one of those it stays, and shows what is in it or not: then the caret stays, too.
+fn Host.set_secret(mut h: Host, node: u32, on: bool) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let i = h.items[node.to_u64()]
+    if i.role != .Field { return }
+    if i.secret { as_a<winui.PasswordBox>(i.control).set_password_reveal_mode(if on { .Hidden } else { .Visible })?; return }
+    if !on { return }
+    let text = h.words_in(node)?
+    let had = h.focused == .Some(node)
+    let children = as_a<winui.Panel>(i.holder()).children()?
+    defer children.release()
+    h.put_field(node, true)?
+    h.items[node.to_u64()].secret = true
+    h.prepare(node)?
+    let (found, index) = children.get().index_of(as_a<winui.UiElement>(i.control))?
+    if found { children.get().remove_at(index)? }
+    let_go(i.control)
+    h.set_words(node, text)?
+    as_a<winui.Control>(h.items[node.to_u64()].control).set_is_enabled(!i.disabled)?
+    h.write(node)?
+    h.name(node)?
+    h.arrange(node)?
+    if had { h.focus(node, .Pointer)? }
+}
+
+/// The font and the colors.
+fn Host.write_field(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    let i = h.items[node.to_u64()]
+    let v = h.looks[node.to_u64()].clone()
+    let size = v.font_size ?? fabric.DEFAULT_FONT_SIZE
+    let c = as_a<winui.Control>(i.control)
+    c.set_font_size(size)?
+    c.set_font_family(as_a<winui.FontFamily>(h.font(v.look.font)?))?
+    c.set_font_weight(windows_core.FontWeight { weight: std.num.clamp(v.font_weight ?? 400, 1, 999).to_u16() })?
+    c.set_font_style(if v.look.italic { .Italic } else { .Normal })?
+    c.set_character_spacing(std.f64.round((v.letter_spacing ?? 0.0) / size * 1000.0).to_i32())?
+    c.set_foreground(as_a<winui.Brush>(i.ink))?
+    as_a<winui.SolidColorBrush>(i.ink).set_color(color_of(v.text_color))?
+    as_a<winui.SolidColorBrush>(i.faint).set_color(color_of(h.hint_colors[node.to_u64()] ?? ui_host.half(v.text_color)))?
+    if i.role == .Area {
+        let t = as_a<winui.RichEditBox>(i.control)
+        t.set_placeholder_text(h.hints[node.to_u64()])?
+        t.set_text_alignment(alignment_of(v))?
+        h.mark_misspelled(node)?
+        h.outdate_tones(node)
+    } else if i.secret { as_a<winui.PasswordBox>(i.control).set_placeholder_text(h.hints[node.to_u64()])? } else {
+        let t = as_a<winui.TextBox>(i.control)
+        t.set_placeholder_text(h.hints[node.to_u64()])?
+        t.set_text_alignment(alignment_of(v))?
+    }
+}
+
+/// The whole box can be pressed, so the padding is inside the control. One line stands in the middle.
+fn Host.pad(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    let i = h.items[node.to_u64()]
+    let own = h.line_of(h.looks[node.to_u64()].clone(), i.role)?.height
+    let above = if i.role == .Field { ((i.frame.height - i.insets.top - i.insets.bottom - own) / 2.0).max(0.0) } else { 0.0 }
+    as_a<winui.Control>(i.control).set_padding(winui.Thickness { left: i.insets.left, top: i.insets.top + above, right: i.insets.right, bottom: 0.0 })?
+    no_cross(i.control)?
+}
+
+/// The cross of WinUI that empties a field would push the text aside, and the app has its own if it wants one. It is there only once the
+/// template is.
+fn no_cross(control: win32.Ref) needs { Kit } fails { win32.Error } {
+    let c = as_a<winui.Control>(control)
+    let _ = c.apply_template()?
+    if move c.template_child("DeleteButton")? is .Some(cross) {
+        let shut = try { as_a<winui.FrameworkElement>(cross.get().handle()).set_max_width(0.0)? }
+        cross.release()
+        if shut is .Err(w) { fail w }
+    }
+}
+
+fn Host.measure_field(mut h: Host, node: u32, input: taffy.LayoutInput) -> taffy.LayoutOutput needs { Kit } fails { win32.Error } {
+    let i = h.items[node.to_u64()]
+    let v = h.looks[node.to_u64()].clone()
+    let line = h.line_of(v, i.role)?
+    let high = v.line_height ?? line.height
+    let (width, height): (f64, f64) = if i.role == .Area {
+        let wide = match input.available.width { .Definite(w) => w.min(AREA_WIDTH), _ => AREA_WIDTH }
+        let least = high * i.rows
+        let all = if i.most < 0.0 || input.known_height is .Some(_) { least } else { h.words_high(node, input.known_width ?? wide)?.max(least) }
+        (wide, up(if i.most > 0.0 { all.min((high * i.most).max(least)) } else { all }, h.pixels()))
+    } else { (0.0, up(high, h.pixels())) }
+    let baseline = if i.role == .Area { line.baseline } else { line.baseline + (high - line.height) / 2.0 }
+    taffy.LayoutOutput { width: input.known_width ?? width, height: input.known_height ?? height, content_width: width, content_height: height, first_baseline: .Some(baseline) }
+}

@@ -1,0 +1,482 @@
+/// Linked time-series chart sharing a caller-owned `Viewport1D` and cursor fraction.
+/// Supports `ui_charts.TimeSeriesStore` (8-ary MinMax pyramid, zero-copy M4 tracing),
+/// 2-layer canvas caching (static base + pointer-events-none overlay), hover readout,
+/// drag pan, Shift+drag brush zoom, trackpad swipe, pinch/Cmd+wheel zoom, double-click /
+/// Esc / 0 reset, Backspace undo, arrow keys, SLO thresholds, annotations, hidden-series
+/// toggling, and legend-hover focus dimming.
+namespace ui_o11y
+
+pub struct SeriesSpec {
+    pub name: str,
+    pub color: u32,
+    pub hidden: bool = false,
+}
+
+pub struct LinkedSeries {
+    pub name: str,
+    pub values: Vec<f64>,
+    pub color: u32,
+    pub hidden: bool = false,
+}
+
+/// Output emitted by one interaction frame on a linked chart (or heatmap).
+pub enum LinkedEvent {
+    Cursor(Option<f64>)
+    GestureStart
+    Zoom(f64, f64)
+    Pan(f64)
+    ZoomAt(f64, f64)
+    Undo
+    Reset
+    Brush(Option<(f64, f64)>)
+}
+
+/// Draw crisp non-overlapping X-axis time ticks using `ui_charts.time_ticks`.
+fn draw_time_axis(
+    mut c: ui_host.Drawing,
+    plot: ui_charts.Plot,
+    v0: f64,
+    v1: f64,
+    colors: ui_charts.Colors,
+    label_y: f64,
+) {
+    let vspan = (v1 - v0).max(1.0)
+    let right = plot.x + plot.width
+    let free = -std.f64.INFINITY
+    let count = std.f64.floor(plot.width / 68.0).max(2.0)
+    for (t, text) in ui_charts.time_ticks(v0, v1, count) {
+        let half = ui_charts.wide(text, 10.0) / 2.0
+        let x = std.num.clamp(plot.x + (t - v0) / vspan * plot.width, plot.x + half, right - half)
+        if x - half < free + 12.0 { continue }
+        says(mut c, text, x, label_y, 10.0, .Middle, colors.muted)
+        free = x + half
+    }
+}
+
+/// How strong the other lines are while one of them is meant.
+const DIM: f64 = 0.18
+
+/// How strong each of `count` lines is.
+fn lights(count: u64, focus: Option<u64>) -> Vec<f64> { [if focus is .None || focus == .Some(i) { 1.0 } else { DIM } for i in 0..count] }
+
+fn draw_runs(
+    mut c: ui_host.Drawing,
+    pts_x: [f64],
+    pts_y: [f64],
+    plot: ui_charts.Plot,
+    color: u32,
+    filled: bool,
+    light: f64 = 1.0,
+) {
+    let bottom = plot.y + plot.height
+    let col = ui_charts.faded(color, light)
+    // A line that steps back takes the color under it along, and is thinner.
+    let wash = std.num.clamp((light - DIM) / (1.0 - DIM), 0.0, 1.0)
+    let run: Vec<(f64, f64)> = []
+    let n = std.num.min(pts_x.len(), pts_y.len())
+    for i in 0..n + 1 {
+        let ok = i < n && is_real(pts_x[i]) && is_real(pts_y[i])
+        if ok {
+            let px = plot.x + pts_x[i] * plot.width
+            let py = plot.y + (1.0 - pts_y[i]) * plot.height
+            run.push((px, py))
+        } else if !run.is_empty() {
+            if run.len() >= 2 {
+                if filled && wash > 0.0 {
+                    ui_charts.area(mut c, run.view_of(), bottom, .Linear {
+                        x0: 0.0, y0: plot.y, x1: 0.0, y1: bottom,
+                        stops: [
+                            ui_host.Stop { at: 0.0, color: ui_charts.faded(color, 0.22 * wash) },
+                            ui_host.Stop { at: 1.0, color: ui_charts.faded(color, 0.01 * wash) },
+                        ],
+                    })
+                }
+                c.stroke(
+                    ui_host.Shape.polyline(run.view_of()),
+                    ui_host.Pen { width: 1.0 + 0.6 * wash, paint: .Color(col), cap: .Round, join: .Round },
+                )
+            }
+            run.clear()
+        }
+    }
+}
+
+pub fn store_y_range(
+    store: ui_charts.TimeSeriesStore,
+    specs: [SeriesSpec],
+    v0: f64,
+    v1: f64,
+    thresholds: [Threshold],
+    soft_min: Option<f64>,
+    soft_max: Option<f64>,
+) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    for si in 0..specs.len() {
+        if specs[si].hidden || si >= store.series_count() { continue }
+        let (mn, mx) = store.extent_range(si, v0, v1)
+        if mn < lo { lo = mn }
+        if mx > hi { hi = mx }
+    }
+    if lo > hi { lo = 0.0; hi = 1.0 }
+    if soft_min is .Some(sm) && sm < lo { lo = sm }
+    if soft_max is .Some(sx) && sx > hi { hi = sx }
+    for th in thresholds {
+        if th.value > hi { hi = th.value * 1.06 }
+    }
+    let y0 = if lo >= 0.0 && soft_min is .Some(sm) && sm >= 0.0 { sm } else { lo }
+    let pad = (hi - y0).max(1.0) * 0.04
+    let raw_hi = if hi <= y0 { y0 + 1.0 } else { hi + pad }
+    let (r0, r1) = ui_charts.rounded_out(y0, raw_hi, 4.0)
+    if soft_min is .Some(sm) && r0 < sm && lo >= sm { r0 = sm }
+    (r0, if r1 <= r0 { r0 + 1.0 } else { r1 })
+}
+
+/// Static base layer of a store-backed linked chart (grid, axes, thresholds, annotations, traces).
+pub fn draw_linked_store_base(
+    mut c: ui_host.Drawing,
+    store: ui_charts.TimeSeriesStore,
+    specs: [SeriesSpec],
+    plot: ui_charts.Plot,
+    colors: ui_charts.Colors,
+    view: (f64, f64),
+    lights: [f64],
+    unit: ui_charts.Unit,
+    thresholds: [Threshold],
+    annotations: [Annotation],
+    filled: bool,
+    soft_min: Option<f64> = .None,
+    soft_max: Option<f64> = .None,
+    y_override: Option<(f64, f64)> = .None,
+) -> (f64, f64) {
+    let (v0, v1) = view
+    let right = plot.x + plot.width
+    let bottom = plot.y + plot.height
+    let (r0, r1) = y_override ?? store_y_range(store, specs, v0, v1, thresholds, soft_min, soft_max)
+    let yspan = (r1 - r0).max(0.0001)
+
+    let yt = ui_charts.ticks(r0, r1, std.num.clamp(std.f64.floor(plot.height / 44.0), 2.0, 5.0))
+    for v in yt {
+        let up = (v - r0) / yspan
+        let y = (plot.y + (1.0 - up) * plot.height).round() + 0.5
+        if up > 0.002 {
+            c.stroke(
+                .Path([.Move(plot.x, y), .Line(right, y)]),
+                ui_host.Pen { paint: .Color(ui_charts.faded(colors.text, 0.1)), dash: [2.0, 4.0] },
+            )
+        }
+        says(mut c, unit.say(v), plot.x - 6.0, y + 3.5, 10.0, .End, colors.muted)
+    }
+    c.line(plot.x, bottom, right, bottom, thin(colors.border))
+    draw_time_axis(mut c, plot, v0, v1, colors, bottom + 14.0)
+
+    draw_threshold_lines(mut c, thresholds, plot, (r0, r1))
+
+    let px_w = std.num.max(std.f64.floor(plot.width).to_u64(), 16)
+    c.group() { mut c =>
+        c.clip(.Rect { x: plot.x, y: plot.y - 1.0, width: plot.width, height: plot.height + 2.0 })
+        for si in 0..specs.len() {
+            let sp = specs[si]
+            if sp.hidden || si >= store.series_count() { continue }
+            let (tx, ty) = store.trace(si, v0, v1, r0, r1, px_w)
+            draw_runs(mut c, tx.view_of(), ty.view_of(), plot, sp.color, filled, if si < lights.len { lights[si] } else { 1.0 })
+        }
+    }
+    // Words come last, on a ground of their own: a curve would run through them.
+    draw_annotations(mut c, annotations, plot, (v0, v1), colors.ground)
+    draw_threshold_labels(mut c, thresholds, plot, (r0, r1), colors.ground)
+    (r0, r1)
+}
+
+/// Interactive overlay layer of a store-backed linked chart (brush range, cursor line & dots).
+pub fn draw_linked_store_overlay(
+    mut c: ui_host.Drawing,
+    store: ui_charts.TimeSeriesStore,
+    specs: [SeriesSpec],
+    plot: ui_charts.Plot,
+    colors: ui_charts.Colors,
+    view: (f64, f64),
+    y_range: (f64, f64),
+    cursor_frac: Option<f64>,
+    brush: Option<(f64, f64)>,
+) {
+    let bottom = plot.y + plot.height
+    if brush is .Some((a, b)) {
+        let (x0, x1) = (plot.x + a * plot.width, plot.x + b * plot.width)
+        c.fill(.Rect { x: x0, y: plot.y, width: (x1 - x0).max(2.0), height: plot.height }, .Color(ui_charts.faded(colors.selection, 0.14)))
+        c.line(x0, plot.y, x0, bottom, thin(colors.selection))
+        c.line(x1, plot.y, x1, bottom, thin(colors.selection))
+        return
+    }
+    let .Some(cf) = cursor_frac else { return }
+    if cf < 0.0 || cf > 1.0 { return }
+    let (v0, v1) = view
+    let (r0, r1) = y_range
+    let yspan = (r1 - r0).max(0.0001)
+    let cx = (plot.x + cf * plot.width).round() + 0.5
+    c.line(cx, plot.y, cx, bottom, thin(ui_charts.faded(colors.text, 0.35)))
+    let target_t = v0 + cf * (v1 - v0)
+    if store.nearest(target_t) is .Some(ti) {
+        for si in 0..specs.len() {
+            let sp = specs[si]
+            if sp.hidden || si >= store.series_count() { continue }
+            let val = store.y(si, ti)
+            if !is_real(val) { continue }
+            let up = (val - r0) / yspan
+            if up < 0.0 || up > 1.0 { continue }
+            let py = plot.y + (1.0 - up) * plot.height
+            c.fill(.Circle { x: cx, y: py, radius: 4.5 }, .Color(colors.ground))
+            c.fill(.Circle { x: cx, y: py, radius: 3.0 }, .Color(sp.color))
+        }
+    }
+}
+
+/// The sample that an arrow key leads to, and where it is in the view: under 0 or over 1 if the view has to go along.
+fn store_step(store: ui_charts.TimeSeriesStore, win: (f64, f64), cursor: Option<f64>, back: bool) -> Option<(f64, u64)> {
+    let span = (win.1 - win.0).max(0.000001)
+    let .Some(first) = store.nearest(win.0) else { return .None }
+    let .Some(last) = store.nearest(win.1) else { return .None }
+    let to = if back { last } else { first }
+    if cursor is .Some(at) && at >= 0.0 && at <= 1.0 && store.nearest(win.0 + at * span) is .Some(i) {
+        // Sixty steps at most from one end to the other.
+        let far = std.num.max((last - first) / 60, 1)
+        to = if back { if i > far { i - far } else { 0u64 } } else { std.num.min(i + far, store.len() - 1) }
+    }
+    .Some(((store.x(to) - win.0) / span, to))
+}
+
+/// What a screen reader says of one sample.
+fn store_reading(store: ui_charts.TimeSeriesStore, specs: [SeriesSpec], unit: ui_charts.Unit, at: u64) -> str {
+    let words: Vec<str> = [clock_hms(store.x(at))]
+    for si in 0..specs.len() {
+        if specs[si].hidden || si >= store.series_count() { continue }
+        let v = store.y(si, at)
+        if is_real(v) { words.push("${specs[si].name} ${unit.say(v)}") }
+    }
+    std.text.join(words, ", ")
+}
+
+@derive(bind.Pack)
+struct PanState {
+    brush: Option<(f64, f64)> = .None,
+    drag_from: f64 = 0.0,
+    swipe_from: f64 = 0.0,
+    rolls: bool = false,
+    /// What the keys have led to, said once: new values that come by themselves are not.
+    said: str = "",
+}
+
+/// Interactive linked chart backed directly by `ui_charts.TimeSeriesStore`. The arrows left and right lead the cursor from sample to
+/// sample and say what is there, with Shift they move the view; up and down zoom, Backspace goes back and Escape shows everything.
+/// Zero per-frame array cloning; 2-layer canvas caching keeps hover smooth at 100k–5M samples.
+pub fn linked_store_chart(
+    mut u: ui.Ui,
+    name: str,
+    store: ui_charts.TimeSeriesStore,
+    specs: [SeriesSpec],
+    colors: ui_charts.Colors,
+    size: (f64, f64),
+    view_lo: f64,
+    view_hi: f64,
+    cursor_frac: Option<f64>,
+    focus: Option<u64>,
+    unit: ui_charts.Unit = .Plain,
+    thresholds: [Threshold] = [],
+    annotations: [Annotation] = [],
+    filled: bool = false,
+    soft_min: Option<f64> = .None,
+    soft_max: Option<f64> = .None,
+    show_tip: bool = true,
+) -> Vec<LinkedEvent> {
+    let events: Vec<LinkedEvent> = []
+    let (t0, t1) = store.time_extent()
+    let span_all = (t1 - t0).max(1.0)
+    let win = (t0 + view_lo * span_all, t0 + view_hi * span_all)
+    let plot = ui_charts.Plot { x: 48.0, y: 8.0, width: (size.0 - 58.0).max(16.0), height: (size.1 - 28.0).max(16.0) }
+    // Nothing is drawn while an event is looked up.
+    let ends = if u.probing() { (0.0f64, 1.0f64) } else { store_y_range(store, specs, win.0, win.1, thresholds, soft_min, soft_max) }
+    let now = u.going_all([ends.0, ends.1], "settle")
+    let y_range = (now[0], now[1].max(now[0] + 0.000001))
+    let shown = u.going_all(lights(specs.len(), focus), "hover")
+
+    u.with_state(PanState {}) { mut u, mut st =>
+        let _ = u.pressable("relative shrink-0 rounded-md w-[${size.0}px] h-[${size.1}px] cursor-crosshair focus-visible:ring-2 focus-visible:ring-ring") { mut u =>
+            if u.pointed() is .Some(p) {
+                if !st.said.is_empty() { st.said = "" }
+                match p {
+                    .Some((x, _)) => {
+                        let f = (x - plot.x) / plot.width
+                        if f >= 0.0 && f <= 1.0 { events.push(.Cursor(.Some(f))) } else { events.push(.Cursor(.None)) }
+                    }
+                    .None => events.push(.Cursor(.None))
+                }
+            }
+            let held = u.held()
+            if u.drag(ui_host.Grip { axis: .Horizontal }) is .Some(d) {
+                let g = d.gesture
+                if held.shift || st.brush is .Some(_) {
+                    let a = std.num.clamp((g.x0 - plot.x) / plot.width, 0.0, 1.0)
+                    let b = std.num.clamp((g.x0 + g.dx - plot.x) / plot.width, 0.0, 1.0)
+                    st.brush = if d.phase == .Start || d.phase == .Move { .Some((a.min(b), a.max(b))) } else { .None }
+                    events.push(.Brush(st.brush))
+                    if d.phase == .End && (b - a).abs() * plot.width >= 6.0 {
+                        let vspan = (view_hi - view_lo).max(0.0001)
+                        events.push(.Zoom(view_lo + a.min(b) * vspan, view_lo + a.max(b) * vspan))
+                    }
+                } else {
+                    if d.phase == .Start { st.drag_from = 0.0; st.rolls = false; events.push(.GestureStart) }
+                    let df = (st.drag_from - g.dx) / plot.width
+                    st.drag_from = g.dx
+                    if df.abs() > 0.00001 { events.push(.Pan(df)) }
+                }
+            }
+            if u.swipe(.Rolling) is .Some(s) {
+                if s.phase == .Start { st.swipe_from = 0.0; st.rolls = false; events.push(.GestureStart) }
+                let df = (st.swipe_from - s.gesture.dx) / plot.width
+                st.swipe_from = s.gesture.dx
+                if df.abs() > 0.00001 { events.push(.Pan(df)) }
+            }
+            if u.zoom() is .Some(z) {
+                if z.phase == .Start { st.rolls = false; events.push(.GestureStart) } else if z.source == .Wheel && !st.rolls { st.rolls = true; events.push(.GestureStart) }
+                if z.phase == .Move {
+                    events.push(.ZoomAt(std.num.clamp((z.x - plot.x) / plot.width, 0.0, 1.0), z.scale))
+                }
+            }
+            // A press alone does nothing here.
+            if u.double_pressed() { events.push(.Reset) } else if u.pressed() { u.take() }
+            if u.key() is .Some(k) {
+                let anchor = cursor_frac ?? 0.5
+                match k {
+                    "ArrowLeft" | "ArrowRight" => {
+                        let back = k == "ArrowLeft"
+                        if held.shift {
+                            events.push(.GestureStart)
+                            events.push(.Pan(if back { -0.3 } else { 0.3 }))
+                        } else if store_step(store, win, cursor_frac, back) is .Some((to, i)) {
+                            if to < -0.0001 || to > 1.0001 {
+                                events.push(.GestureStart)
+                                events.push(.Pan(if to < 0.0 { to } else { to - 1.0 }))
+                            }
+                            events.push(.Cursor(.Some(std.num.clamp(to, 0.0, 1.0))))
+                            st.said = store_reading(store, specs, unit, i)
+                        }
+                        u.take()
+                    }
+                    "ArrowUp" | "+" | "=" => { events.push(.GestureStart); events.push(.ZoomAt(anchor, 1.5)); u.take() }
+                    "ArrowDown" | "-" => { events.push(.GestureStart); events.push(.ZoomAt(anchor, 1.0 / 1.5)); u.take() }
+                    "Backspace" => { events.push(.Undo); u.take() }
+                    "0" | "Escape" => {
+                        events.push(.Reset)
+                        if !st.said.is_empty() { st.said = ""; events.push(.Cursor(.None)) }
+                        u.take()
+                    }
+                    _ => ()
+                }
+            }
+            let hidden_mask: u64 = 0
+            for si in 0..specs.len() { if specs[si].hidden { hidden_mask = hidden_mask | (1u64 << si) } }
+            let sm_str = match soft_min { .Some(v) => "$v", .None => "-" }
+            let sx_str = match soft_max { .Some(v) => "$v", .None => "-" }
+            let light_key = ui_charts.stamp_of(shown)
+            // Everything that is drawn and is not in the store: another skin, a line that has another color, a limit that moved.
+            let look = colors.stamp()
+            for sp in specs { look = ui_charts.stamp_of([sp.color.to_f64()], look) }
+            for th in thresholds { look = ui_charts.stamp_word(th.label, ui_charts.stamp_of([th.value, th.color.to_f64()], look)) }
+            for an in annotations { look = ui_charts.stamp_word(an.label, ui_charts.stamp_of([an.time, an.color.to_f64()], look)) }
+            let base_stamp = "ls:${store.version()}:${store.generation()}:${plot.width.round().to_i64()}:${plot.height.round().to_i64()}:${win.0}:${win.1}:$light_key:${y_range.0}:${y_range.1}:$hidden_mask:$filled:$look:${unit.stamp()}:$sm_str:$sx_str"
+            u.canvas_kept("absolute inset-0 w-full h-full", base_stamp) { mut c =>
+                let _ = draw_linked_store_base(mut c, store, specs, plot, colors, win, shown, unit, thresholds, annotations, filled, soft_min, soft_max, .Some(y_range))
+            }
+            let cx_key = match cursor_frac {
+                .Some(cf) if cf >= 0.0 && cf <= 1.0 => (plot.x + cf * plot.width).round().to_i64()
+                _ => -1i64
+            }
+            let (bx0, bx1): (i64, i64) = match st.brush {
+                .Some((a, b)) => ((plot.x + a * plot.width).round().to_i64(), (plot.x + b * plot.width).round().to_i64())
+                .None => (-1i64, -1i64)
+            }
+            let ov_stamp = "lso:${store.version()}:${store.generation()}:${plot.width.round().to_i64()}:${plot.height.round().to_i64()}:${win.0}:${win.1}:${y_range.0}:${y_range.1}:$hidden_mask:$cx_key:$bx0:$bx1:$look"
+            u.canvas_kept("absolute inset-0 w-full h-full pointer-events-none", ov_stamp) { mut c =>
+                draw_linked_store_overlay(mut c, store, specs, plot, colors, win, y_range, cursor_frac, st.brush)
+            }
+            if show_tip && st.brush is .None && cursor_frac is .Some(cf) {
+                let target_t = win.0 + cf * (win.1 - win.0)
+                if store.nearest(target_t) is .Some(ti) {
+                    let rows: Vec<TipRow> = []
+                    for si in 0..specs.len() {
+                        let sp = specs[si]
+                        if sp.hidden || si >= store.series_count() { continue }
+                        rows.push(TipRow { color: .Some(sp.color), label: sp.name.clone(), value: unit.say(store.y(si, ti)) })
+                    }
+                    if !rows.is_empty() {
+                        tip_card(mut u, Tip { at: (plot.x + cf * plot.width, .None), head: clock_hms(store.x(ti)), rows }, plot)
+                    }
+                }
+            }
+        }
+        u.label(name)
+        u.announces(st.said)
+    }
+    events
+}
+
+/// Legacy array-backed renderer kept for tests and simple callers.
+pub fn draw_linked_chart(
+    mut c: ui_host.Drawing,
+    times: [f64],
+    series: [LinkedSeries],
+    plot: ui_charts.Plot,
+    colors: ui_charts.Colors,
+    view: (f64, f64),
+    cursor_frac: Option<f64>,
+    brush: Option<(f64, f64)>,
+    focus: Option<u64>,
+    unit: ui_charts.Unit,
+    thresholds: [Threshold],
+    filled: bool,
+) {
+    let store = ui_charts.TimeSeriesStore.new(std.num.max(series.len(), 1), 0)
+    let xs: Vec<f64> = times.to_vec()
+    let ys: Vec<Vec<f64>> = [s.values.clone() for s in series]
+    store.set_data(move xs, move ys)
+    let specs: Vec<SeriesSpec> = [SeriesSpec { name: s.name.clone(), color: s.color, hidden: s.hidden } for s in series]
+    let y_range = draw_linked_store_base(mut c, store, specs, plot, colors, view, lights(specs.len(), focus), unit, thresholds, [], filled, .Some(0.0), .None)
+    draw_linked_store_overlay(mut c, store, specs, plot, colors, view, y_range, cursor_frac, brush)
+}
+
+pub fn nearest_time(times: [f64], target: f64) -> Option<u64> {
+    let n = times.len()
+    if n == 0 { return .None }
+    let i = lower_bound(times, 0, n, target)
+    if i == 0 {
+        .Some(0)
+    } else if i >= n || target - times[i - 1] <= times[i] - target {
+        .Some(i - 1)
+    } else {
+        .Some(i)
+    }
+}
+
+/// Interactive array-backed linked time-series chart.
+pub fn linked_time_chart(
+    mut u: ui.Ui,
+    name: str,
+    times: [f64],
+    series: [LinkedSeries],
+    colors: ui_charts.Colors,
+    size: (f64, f64),
+    view_lo: f64,
+    view_hi: f64,
+    cursor_frac: Option<f64>,
+    focus: Option<u64>,
+    unit: ui_charts.Unit = .Plain,
+    thresholds: [Threshold] = [],
+    filled: bool = false,
+) -> Vec<LinkedEvent> {
+    let store = ui_charts.TimeSeriesStore.new(std.num.max(series.len(), 1), 0)
+    let xs: Vec<f64> = times.to_vec()
+    let ys: Vec<Vec<f64>> = [s.values.clone() for s in series]
+    store.set_data(move xs, move ys)
+    let specs: Vec<SeriesSpec> = [SeriesSpec { name: s.name.clone(), color: s.color, hidden: s.hidden } for s in series]
+    linked_store_chart(mut u, name, store, specs, colors, size, view_lo, view_hi, cursor_frac, focus, unit, thresholds, [], filled, .Some(0.0), .None)
+}

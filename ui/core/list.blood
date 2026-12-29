@@ -1,0 +1,435 @@
+/// A list that declares only the rows in sight and one viewport around them. What it is worth:
+/// a hundred thousand rows cost as much as fifty. Ported from `VirtualListState` and
+/// `virtual_list_view` of mbt-ui-runtime, over `taffy.ListState`.
+///
+///     u.list(ui.ListOptions {}, m.mails.len(), "flex-1", { i => m.mails[i].id.clone() }) { mut u, i =>
+///         if mail_row(mut u, m.mails[i]) { msg = .Some(.Open(i)) }
+///     }
+///
+/// Rows may have any height: each is measured once it is there, and what is in sight stays put
+/// while rows above it change, come or go. A row out of reach is gone, with its `with_state`;
+/// the one with the focus stays.
+///
+/// The class is of the scroll view. Put padding and gaps inside the rows: the list counts only them.
+namespace ui
+
+@derive(Copy)
+pub struct ListOptions {
+    /// The height of a row nobody has seen yet. The nearer, the steadier the scroll bar.
+    pub estimated: f64 = 40.0
+    /// Stay at the end when rows are added there and the end is in sight, as in a chat or a log: see `Ui.follow_end`.
+    /// It opens at its end then, or where `reveal` says.
+    pub follow_end: bool = false
+    /// Bring this row into sight whenever it is another one than before. To the same one again goes `Todo.scroll_to_row`.
+    pub reveal: Option<u64> = .None
+    /// Where it goes: 0 is the top, 0.5 the middle, 1 the bottom. Without it the shortest way, and not at all if it is seen.
+    pub reveal_at: Option<f64> = .None
+    /// Another number brings the same row into sight once more, for one who scrolled away from it.
+    pub reveal_turn: u64 = 0
+    /// The first row is at the bottom and the others above it, as in a chat whose newest message has the number 0. It opens there and
+    /// follows it as with `follow_end`, a few rows stand at the bottom, and `near_end` is about the top, where the older ones go.
+    pub inverted: bool = false
+}
+
+/// A row on display, and the empty stretch before it.
+@derive(Copy)
+struct ListRow { item: u64, gap: f64, cell: u64 }
+
+struct List {
+    id: u64
+    state: taffy.ListState
+    /// A number for the key of every item, to see what came and went.
+    keys: Vec<u64>
+    shown: Vec<ListRow>
+    /// The empty stretch after the last row.
+    rest: f64
+    revealed: Option<u64>
+    /// The key of that row, and the turn.
+    revealed_key: Option<u64> = .None
+    turn: u64 = 0
+    /// The first row is at the bottom: rows count from the top here, and the app counts from there. How high it is inside then.
+    turned: bool = false
+    inner: f64 = 0.0
+    /// It goes on to its end when that moves.
+    follows: bool = false
+    /// To be brought into sight once everything is measured.
+    wanted: Option<ui_host.RowGoal>
+    /// Where it goes by itself, with `scroll-smooth`.
+    aim: Option<f64> = .None
+    /// How far the view was scrolled when the state heard of it last.
+    at: f64
+    /// How long the content was when it was last where it can be.
+    long: f64 = 0.0
+    seen: bool
+    /// The app asked to hear when the end comes near, how many rows there were when it last did, and whether it is to now.
+    asked: bool = false
+    told: Option<u64> = .None
+    near: bool = false
+    /// The rows out of sight come a few at a time, once time has passed for the list: how many more may be made in this round, and when the
+    /// next one begins. What is shown only once, as on a server, has them all, and so has a guest, for which every round is a way there and back.
+    paces: bool = false
+    /// Rows came, went or changed places: those around them do not wait, for one of them may be on its way there.
+    stirred: bool = false
+    room: u64 = BATCH
+    next: u64 = 0
+    part: u32 = 0
+}
+
+/// So many rows are made in one round, those in sight among them. There may be more in sight, and then only those are made.
+const BATCH: u64 = 6
+/// Milliseconds from one round to the next, so that a frame is shown between them.
+const ROUND: u64 = 8
+
+fn List.new(id: u64) -> List {
+    List { id, state: taffy.ListState.new(taffy.ListOptions {}, 0), keys: [], shown: [], rest: 0.0, revealed: .None, wanted: .None, at: 0.0, seen: true }
+}
+
+fn key_number(key: str) -> u64 { mix_str(ROOT_ID, key) }
+
+/// Take in what the app declares now.
+fn List.plan(mut l: List, options: ListOptions, headers: [u64], count: u64, key: |u64| -> str) {
+    l.state.configure(taffy.ListOptions { estimated: options.estimated, paced: l.paces })
+    l.sync(count, key)
+    l.state.set_sticky(headers)
+    l.turned = options.inverted
+    l.follows = options.follow_end || options.inverted
+    let key_now: Option<u64> = match options.reveal { .Some(row) if row < count => .Some(l.keys[l.turn_row(row)]), _ => .None }
+    if options.reveal != l.revealed || options.reveal_turn != l.turn {
+        // The same row that has another number now is only not lost sight of.
+        let goes = options.reveal_turn != l.turn || key_now != l.revealed_key
+        l.turn = options.reveal_turn
+        l.revealed = options.reveal
+        l.wanted = match options.reveal { .Some(row) => .Some(.Row { row, at: if goes { options.reveal_at } else { .None }, margin: 0.0 }), .None => .None }
+    }
+    l.revealed_key = key_now
+    l.place()
+}
+
+/// The row of the app with this number, from the top, and the other way round.
+fn List.turn_row(l: List, row: u64) -> u64 { if l.turned && row < l.keys.len() { l.keys.len() - 1 - row } else { row } }
+
+/// Find out what came and went. Reading every key takes a while in a long list, so that is done
+/// only if the number of items or a key on display is another one.
+fn List.sync(mut l: List, count: u64, key: |u64| -> str) {
+    let same = count == l.keys.len()
+    if same { for r in l.shown { if key_number(key(r.item)) != l.keys[r.item] { same = false; break } } }
+    if same { return }
+    let next: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count { next.push(key_number(key(i))) }
+    let least = if count < l.keys.len() { count } else { l.keys.len() }
+    let head: u64 = 0
+    while head < least && next[head] == l.keys[head] { head += 1 }
+    let tail: u64 = 0
+    while tail < least - head && next[count - 1 - tail] == l.keys[l.keys.len() - 1 - tail] { tail += 1 }
+    if l.staying(next, head, tail) is .Some(s) {
+        // From the end to the start: so the places before stay what they are. What takes the place of rows in sight goes where they
+        // were, and what comes or goes above them moves nothing: there the state sees to it.
+        l.state.splice(s.to, l.keys.len() - tail - s.to, count - tail - s.now - (s.to - s.from))
+        l.state.splice(s.top, s.from - s.top, s.now - s.above_now)
+        l.state.splice(s.above, s.top - s.above, 0)
+        l.state.splice(head, s.above_from - head, s.above_now - (s.above - s.above_from) - head)
+    } else { l.state.splice(head, l.keys.len() - head - tail, count - head - tail) }
+    l.keys = move next
+    l.stirred = true
+}
+
+/// Rows that stay when others change above and below them at once, by the places they had: `from..to`, the first of which is the first
+/// in sight that is still there and has the place `now`. `top` was the first in sight. `above_from..above` are the next ones above it
+/// that stay, and end before `above_now`.
+@derive(Copy)
+struct Staying { from: u64, to: u64, now: u64, top: u64, above_from: u64, above: u64, above_now: u64 }
+
+/// How far above the first row in sight one that stays is looked for, when that row itself is gone.
+const LOOKS_ABOVE: u64 = 32
+
+/// What to hold on to, when all but the first `head` and the last `tail` rows may be others. None where one change does as well: nothing
+/// in sight is left, or it was sorted anew, and nobody runs after a row then.
+fn List.staying(l: List, next: [u64], head: u64, tail: u64) -> Option<Staying> {
+    let (old_end, new_end) = (l.keys.len() - tail, next.len - tail)
+    if l.state.viewport() <= 0.0 { return .None }
+    let sight = l.state.items_between(l.state.offset(), l.state.offset() + l.state.viewport())?
+    let top = sight.first
+    if top < head || top >= old_end { return .None }
+    // The rows at the end are known to stay.
+    let found: Option<(u64, u64)> = .None
+    let last: u64 = 0
+    for i in top..std.num.min(sight.last + 1, old_end) {
+        let .Some(at) = place_in(next, head, new_end, l.keys[i]) else { continue }
+        if found is .Some(_) && at <= last { return .None }
+        found = .Some(found ?? (i, at))
+        last = at
+    }
+    if found is .None && sight.last >= old_end { found = .Some((old_end, new_end)) }
+    let (from, now) = found?
+    let to = from
+    while to < old_end && now + (to - from) < new_end && l.keys[to] == next[now + (to - from)] { to += 1 }
+    // Right above it, or behind what is gone.
+    let (above, above_now) = (top, now)
+    if from > top {
+        above = head
+        above_now = head
+        let i = top
+        while i > head && top - i < LOOKS_ABOVE {
+            i -= 1
+            if place_in(next, head, now, l.keys[i]) is .Some(at) { above = i + 1; above_now = at + 1; break }
+        }
+    }
+    let above_from = above
+    while above_from > head && above_now - (above - above_from) > head && l.keys[above_from - 1] == next[above_now - (above - above_from) - 1] { above_from -= 1 }
+    .Some(Staying { from, to, now, top, above_from, above, above_now })
+}
+
+/// The first place from `from` up to `to` with this key.
+fn place_in(keys: [u64], from: u64, to: u64, key: u64) -> Option<u64> {
+    for i in from..to { if keys[i] == key { return .Some(i) } }
+    .None
+}
+
+/// Which rows to declare, and the stretches between them.
+fn List.place(mut l: List) {
+    let binds = l.state.update().binds
+    if l.paces {
+        // A row that went is no more: should it come back it is made anew, and waits its turn.
+        let gone = [c for s in l.state.slots() if s.item is .None && s.cell is .Some(c)]
+        for c in gone { l.state.detach(c) }
+        l.room = l.room.saturating_sub(binds.len())
+        let more = l.state.take_paced(if l.stirred { std.u64.MAX } else { l.room })
+        l.room = l.room.saturating_sub(more.len())
+        for b in more { binds.push(b) }
+    }
+    l.stirred = false
+    for b in binds {
+        l.state.attach(b.slot, b.slot.to_u32())
+        l.state.shown(b.slot.to_u32(), b.item)
+    }
+    // Attaching counts as news.
+    if l.state.is_dirty() { let _ = l.state.update() }
+    let items: Vec<u64> = []
+    for s in l.state.slots() { if s.item is .Some(i) && s.is_ready() { items.push(i) } }
+    items.sort()
+    let at: f64 = 0.0
+    let shown: Vec<ListRow> = []
+    for item in items {
+        let start = l.state.item_start(item)
+        // Few rows stand at the bottom.
+        let above = if l.turned && shown.is_empty() { (l.inner - l.state.content_length()).max(0.0) } else { 0.0 }
+        shown.push(ListRow { item, gap: std.f64.max(start - at, 0.0) + above, cell: 0 })
+        at = start + l.state.row_length(item)
+    }
+    l.shown = move shown
+    l.rest = std.f64.max(l.state.content_length() - at, 0.0)
+}
+
+/// When rows that wait are to be made, if there are any.
+fn List.due(l: List) -> Option<u64> { if l.paces && l.state.has_paced() { .Some(l.next) } else { .None } }
+
+/// Time has passed: a new round, unless the last one was only just.
+fn List.tick(mut l: List, now: u64) {
+    if !l.paces {
+        // The next scroll may come before the app is shown again.
+        l.paces = true
+        l.state.configure(taffy.ListOptions { paced: true, ..l.state.options() })
+    }
+    if now < l.next { return }
+    l.room = BATCH
+    l.next = now + ROUND
+}
+
+/// Whether other rows or other stretches are needed than those that are declared. That rows were measured is no reason by itself: all is
+/// where it was when they are as high as was thought, and showing the whole app once more would be for nothing.
+fn List.differs(mut l: List) -> bool {
+    // The next round may have begun for those that wait.
+    if !l.state.is_dirty() && !(l.paces && l.room > 0 && l.state.has_paced()) { return false }
+    let (was, rest) = (move l.shown, l.rest)
+    l.shown = []
+    l.place()
+    let same = l.shown.len() == was.len() && l.rest == rest
+    for i in 0..l.shown.len() {
+        if !same { break }
+        same = l.shown[i].item == was[i].item && l.shown[i].gap == was[i].gap
+    }
+    // What is declared stays what it was, until the app is shown again.
+    l.shown = move was
+    l.rest = rest
+    !same
+}
+
+/// The user scrolled. Every scroll of the app is done by now: platforms scroll at once.
+fn List.scrolled(mut l: List, y: f64) { l.scrolled_by(y, std.u64.MAX) }
+
+fn List.scrolled_by(mut l: List, y: f64, number: u64) {
+    l.at = y
+    l.state.reported(y, number)
+}
+
+/// The rows are laid out: measure them, and keep in place what is to stay there. Whether other
+/// rows or other stretches are needed now.
+fn List.settle<S: ui_host.Shown>(mut l: List, mut scene: S) -> bool {
+    let .Some(node) = scene.find(l.id) else { return false }
+    if scene.row_goal(node) is .Some(to) { l.wanted = .Some(to) }
+    l.state.set_viewport(scene.frame(node).height)
+    l.inner = scene.inner_height(node)
+    // Something in it was brought in sight.
+    if scene.offset(node) != l.at { l.scrolled(scene.offset(node)) }
+    if l.aim is .Some(y) && scene.goal(node) is .None {
+        l.aim = .None
+        // The user took hold of it on the way.
+        if (l.at - y).abs() > 1.0 { l.state.unpin() }
+    }
+    // The rows with the focus and under the drag stay, however far away: without its node a drag ends.
+    let held: Vec<u64> = []
+    for who in [scene.focused(), scene.grip()] {
+        if who is .Some(f) { for n in scene.path(f) { held.push(scene.uid(n) ?? 0u64) } }
+    }
+    let kept: Vec<u64> = []
+    // Far from the window a row is declared before anybody has laid it out.
+    let known = true
+    for r in l.shown {
+        if scene.find(r.cell) is .Some(n) { l.state.measured(r.item, scene.frame(n).height) } else { known = false }
+        if held.contains(r.cell) { kept.push(r.item) }
+    }
+    l.state.set_kept(kept.view_of())
+    // First the content gets its new length, then it can be scrolled.
+    if l.differs() { return true }
+    if l.wanted is .Some(to) {
+        l.wanted = .None
+        if l.target(to) is .Some(t) {
+            let smooth = scene.goes_smoothly(node)
+            if smooth { l.shorten(mut scene, node, t) }
+            let s = l.state.scroll_to(t, smooth)
+            l.obey(mut scene, node, s)
+        } else if l.aim is .Some(_) {
+            // It is in sight now, and would not be there.
+            l.state.unpin()
+            l.aim = .Some(scene.bring_to(node, l.at))
+        }
+    }
+    if l.state.follow() is .Some(s) {
+        l.obey(mut scene, node, s)
+        // Whether it was at its end is looked at after a layout.
+        if l.follows { return true }
+    }
+    // It got shorter than where it is, also after what was above it went. The platform goes back to the end at once and tells of it later,
+    // and until then nothing would be in sight. A finger that pulls beyond the end is another thing: then it is as long as before.
+    let long = l.state.content_length()
+    if long < l.long && l.at > (long - l.state.viewport()).max(0.0) {
+        let there = scene.scroll_to(node, l.at)
+        if there != l.at { l.scrolled(there) }
+    }
+    // Not before the layout knows of it, or it would not be looked at again.
+    if long >= l.long || l.at <= (long - l.state.viewport()).max(0.0) + 0.5 { l.long = long }
+    if l.differs() { return true }
+    let high = l.state.viewport()
+    // Where it goes by itself, not what it passes.
+    let at = scene.goal(node) ?? l.at
+    if l.asked && known && high > 0.0 && l.told != .Some(l.keys.len()) && (if l.turned { at <= high * 0.5 } else { at + high * 1.5 >= l.state.content_length() }) {
+        l.told = .Some(l.keys.len())
+        l.near = true
+    }
+    false
+}
+
+/// Of a long way only the last bit is seen: nobody could read what goes by.
+fn List.shorten<S: ui_host.Shown>(mut l: List, mut scene: S, node: u32, t: taffy.ListTarget) {
+    let (now, there, far) = (scene.offset(node), l.state.offset_of(t), l.state.viewport() * 3.0)
+    if (there - now).abs() > far { l.scrolled(scene.scroll_to(node, if there > now { there - far } else { there + far })) }
+}
+
+/// How to get there; none if that takes no way.
+fn List.target(l: List, to: ui_host.RowGoal) -> Option<taffy.ListTarget> {
+    let .Row { row, at, margin } = to else { return .Some(.End) }
+    let item = l.turn_row(row)
+    if item >= l.keys.len() { return .None }
+    if at is .Some(position) { return .Some(.Item { item, position, offset: margin }) }
+    let start = l.state.item_start(item)
+    let end = start + l.state.row_length(item)
+    let top = l.state.offset()
+    if start < top { return .Some(.Item { item, position: 0.0, offset: margin }) }
+    if end > top + l.state.viewport() { return .Some(.Item { item, position: 1.0, offset: margin }) }
+    .None
+}
+
+/// True when what is left of the list below, which is the current node, is less than half of what is in sight: the time to get
+/// more rows. Once, until there are more or fewer of them.
+///
+/// ```blood
+/// u.list(ui.ListOptions {}, m.mails.len(), "flex-1", key) { mut u, i => … }
+/// if u.near_end() { msg = .Some(.More) }
+/// ```
+pub fn Ui.near_end(mut u: Ui) -> bool {
+    u.own = true
+    if u.probing() { return u.signal != 0 && u.signal == mix(NEAR_END, u.current) }
+    for l in mut u.memory.lists { if l.id == u.current { l.asked = true } }
+    false
+}
+
+fn List.obey<S: ui_host.Shown>(mut l: List, mut scene: S, node: u32, s: taffy.ListScroll) {
+    if s.animated && s.move_ is .To(there) {
+        l.aim = .Some(scene.bring_to(node, there))
+        // Until it is there, the rows on the way are to be seen.
+        l.scrolled_by(scene.offset(node), s.number)
+        return
+    }
+    if s.move_ is .By(way) && l.aim is .Some(was) {
+        // Rows above turned out to be higher: all of it is further down. Or it is the last bit of the way.
+        let there = scene.shift(node, way)
+        l.scrolled_by(there, s.number)
+        l.aim = .Some(scene.bring_to(node, if (there - was).abs() < 0.5 { was } else { was + way }))
+        return
+    }
+    l.scrolled_by(match s.move_ { .By(way) => scene.shift(node, way), .To(there) => scene.scroll_to(node, there) }, s.number)
+}
+
+// -- In the view ---------------------------------------------------------------------
+
+fn Ui.stretch(mut u: Ui, key: str, length: f64) {
+    u.enter_key(key)
+    u.leaf(.Spacer, "shrink-0")
+    u.set(ui_host.NUM_VALUE, .Float(length))
+    u.leave_key()
+}
+
+/// `count` rows, of which those in sight are declared. `key` tells rows apart when others come
+/// or go, as in `item`.
+pub fn Ui.list(mut u: Ui, options: ListOptions, count: u64, class: str, key: |u64| -> str, row: |mut Ui, u64| -> ()) {
+    u.list_with_headers(options, [], count, class, key, row)
+}
+
+/// The same with some rows, by number, that are the headers of what follows them: the last one scrolled past stays at the top
+/// until the next pushes it out. Give them a background: the other rows go through under them.
+pub fn Ui.list_with_headers(mut u: Ui, options: ListOptions, headers: [u64], count: u64, class: str, key: |u64| -> str, row: |mut Ui, u64| -> ()) {
+    if !options.inverted { u.list_rows(options, headers, count, class, key, row); return }
+    // From the top, the last one first. What is a header is above its rows, so here it comes after them.
+    u.list_rows(options, [count - 1 - h for h in headers if h < count], count, class, { r => key(count - 1 - r) }) { mut u, r => row(mut u, count - 1 - r) }
+}
+
+fn Ui.list_rows(mut u: Ui, options: ListOptions, headers: [u64], count: u64, class: str, key: |u64| -> str, row: |mut Ui, u64| -> ()) {
+    u.own = true
+    let id = u.open_node(.Scroll, class)
+    let at: u64 = 0
+    while at < u.memory.lists.len() && u.memory.lists[at].id != id { at += 1 }
+    if at == u.memory.lists.len() { u.memory.lists.push(List { part: u.memory.part, ..List.new(id) }) }
+    u.memory.lists[at].seen = true
+    if !u.probing() && !u.memory.spare { u.memory.lists[at].plan(options, headers, count, key) }
+    let rows = u.memory.lists[at].shown.clone()
+    // Keys of rows are in a scope of their own, so none of them is the name of a stretch.
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.item >= count { continue }
+        if r.gap > 0.0 || i == 0 { u.stretch(if i == 0 { "first" } else { "before ${key(r.item)}" }, r.gap) }
+        u.enter_key("rows")
+        u.enter_key(key(r.item))
+        let cell = u.open_node(.VStack, "shrink-0")
+        u.set(ui_host.PLACE, .Str(ui_host.write_place(r.item + 1, count)))
+        row(mut u, r.item)
+        u.close_node(cell)
+        for h in headers { if h == r.item { u.sticky(true) } }
+        u.leave_key()
+        u.leave_key()
+        u.memory.lists[at].shown[i].cell = cell
+    }
+    let rest = u.memory.lists[at].rest
+    u.stretch("last", rest)
+    u.close_node(id)
+    if options.follow_end || options.inverted { u.follow_end(options.reveal is .None) }
+}

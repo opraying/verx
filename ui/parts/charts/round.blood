@@ -1,0 +1,633 @@
+/// Charts around a point: pies and rings, activity rings, gauges, radars and sunbursts.
+namespace ui_charts
+
+/// One part of something. `color` is its own, otherwise the next one of the chart.
+@derive(Hash)
+pub struct Slice { pub name: str, pub value: f64, pub color: Option<u32> = .None }
+
+/// How large part `i` is now: one that is switched off has nothing, and goes there bit by bit.
+fn worth_of(parts: [Slice], s: Scene, i: u64) -> f64 { s.figure(i, if s.shows(i) { parts[i].value.max(0.0) } else { 0.0 }) }
+
+fn Slice.shade(s: Slice, colors: Colors, i: u64) -> u32 { s.color ?? colors.nth(i) }
+
+/// A piece of a ring between two angles, clockwise from the top.
+@derive(Copy)
+struct Piece { x: f64, y: f64, inner: f64, outer: f64, from: f64, to: f64 }
+
+fn Piece.point(p: Piece, radius: f64, angle: f64) -> (f64, f64) { (p.x + radius * std.f64.sin(angle), p.y - radius * std.f64.cos(angle)) }
+fn Piece.middle(p: Piece) -> (f64, f64) { p.point((p.inner + p.outer) / 2.0, (p.from + p.to) / 2.0) }
+
+/// With round corners as far as there is room for them.
+fn Piece.shape(p: Piece, radius: f64 = 0.0) -> ui_host.Shape {
+    let sweep = p.to - p.from
+    let r = radius.min((p.outer - p.inner) / 2.0).min(p.outer * sweep / 2.0 * 0.9).max(0.0)
+    // A corner of the inner edge has less room.
+    let q = r.min(p.inner * sweep / 2.0 * 0.9)
+    let path: Vec<ui_host.Verb> = []
+    let (a, b) = (r / p.outer.max(1.0), if p.inner > 0.5 { q / p.inner } else { 0.0 })
+    arc_to(mut path, p, p.outer, p.from + a, p.to - a, true)
+    if r > 0.3 {
+        let ((x, y), (cx, cy)) = (p.point(p.outer - r, p.to), p.point(p.outer, p.to))
+        path.push(.Quad(cx, cy, x, y))
+    }
+    if p.inner > 0.5 {
+        if q > 0.3 {
+            let ((x, y), (cx, cy), (ex, ey)) = (p.point(p.inner + q, p.to), p.point(p.inner, p.to), p.point(p.inner, p.to - b))
+            path.push(.Line(x, y))
+            path.push(.Quad(cx, cy, ex, ey))
+        }
+        arc_to(mut path, p, p.inner, p.to - b, p.from + b, false)
+        if q > 0.3 {
+            let ((x, y), (cx, cy)) = (p.point(p.inner + q, p.from), p.point(p.inner, p.from))
+            path.push(.Quad(cx, cy, x, y))
+        }
+    } else { path.push(.Line(p.x, p.y)) }
+    if r > 0.3 {
+        let ((x, y), (cx, cy), (ex, ey)) = (p.point(p.outer - r, p.from), p.point(p.outer, p.from), p.point(p.outer, p.from + a))
+        path.push(.Line(x, y))
+        path.push(.Quad(cx, cy, ex, ey))
+    }
+    path.push(.Close)
+    .Path(path)
+}
+
+fn arc_to(mut path: Vec<ui_host.Verb>, p: Piece, radius: f64, from: f64, to: f64, starts: bool) {
+    let n = std.num.max(std.f64.ceil((to - from).abs() / 0.6).to_u64(), 1)
+    let step = (to - from) / n.to_f64()
+    // So a curve with two handles is a circle to a thousandth.
+    let k = 4.0 / 3.0 * std.f64.tan(step / 4.0)
+    let (x0, y0) = p.point(radius, from)
+    path.push(if starts { .Move(x0, y0) } else { .Line(x0, y0) })
+    for i in 0..n {
+        let (a, b) = (from + step * i.to_f64(), from + step * (i + 1).to_f64())
+        let ((ax, ay), (bx, by)) = (p.point(radius, a), p.point(radius, b))
+        path.push(.Cubic(ax + k * radius * std.f64.cos(a), ay + k * radius * std.f64.sin(a), bx - k * radius * std.f64.cos(b), by - k * radius * std.f64.sin(b), bx, by))
+    }
+}
+
+/// Where a point is, seen from the middle: how far, and at which angle from 0 to a whole turn.
+fn polar(x: f64, y: f64, cx: f64, cy: f64) -> (f64, f64) {
+    let (dx, dy) = (x - cx, y - cy)
+    let angle = std.f64.atan2(dx, -dy)
+    (std.f64.sqrt(dx * dx + dy * dy), if angle < 0.0 { angle + TURN } else { angle })
+}
+
+/// Whether a box of this size fits around its middle, upright as words are.
+fn Piece.has_room(p: Piece, width: f64, height: f64) -> bool {
+    let angle = (p.from + p.to) / 2.0
+    let (across, along) = (std.f64.sin(angle).abs(), std.f64.cos(angle).abs())
+    width * across + height * along + 6.0 < p.outer - p.inner && width * along + height * across + 6.0 < (p.to - p.from).min(2.0) * (p.inner + p.outer) / 2.0
+}
+
+/// How far words of this width are turned to fit into the piece: upright best, else along its ring, else along its radius. They are
+/// never upside down.
+fn Piece.lean(p: Piece, width: f64) -> Option<f64> {
+    if p.has_room(width, 9.0) { return .Some(0.0) }
+    let (deep, sweep, middle) = (p.outer - p.inner, p.to - p.from, (p.from + p.to) / 2.0)
+    let radius = (p.inner + p.outer) / 2.0
+    // The ring bends away from straight words by this much.
+    let bend = width * width / (8.0 * radius.max(1.0))
+    let lean = if width + 10.0 < sweep.min(2.6) * radius && 11.0 + bend + 6.0 < deep { middle } else if width + 8.0 < deep && p.inner * sweep > 13.0 { middle - TURN / 4.0 } else { return .None }
+    // Between a quarter to the left and one to the right of upright.
+    let turned = lean - (lean / TURN).round() * TURN
+    .Some(if turned > TURN / 4.0 + 0.001 { turned - TURN / 2.0 } else if turned < -TURN / 4.0 - 0.001 { turned + TURN / 2.0 } else { turned })
+}
+
+fn radians(degrees: f64) -> f64 { degrees / 360.0 * TURN }
+
+fn fine_text(mut c: ui_host.Drawing, text: str, at: (f64, f64), size: f64, weight: i32, anchor: ui_host.Anchor, color: u32) {
+    c.text(ui_host.Lettering { text: text.clone(), x: at.0, y: at.1, size, weight, anchor, paint: .Color(color) })
+}
+
+/// Shares of a whole: a pie, a ring with a hole, half of one, or a rose whose parts are as long as their values.
+@derive(Hash)
+pub struct Pie {
+    pub parts: Vec<Slice>
+    pub unit: Unit = .Plain
+    /// Below the sum in the hole.
+    pub caption: str = ""
+    /// How large the hole is, as a share of all of it; 0 for a pie.
+    pub hole: f64 = 0.62
+    /// Where it begins and ends, in degrees clockwise from the top.
+    pub from: f64 = 0.0
+    pub to: f64 = 360.0
+    /// Between two parts.
+    pub gap: f64 = 2.0
+    pub radius: f64 = 5.0
+    pub rose: bool = false
+    /// Whether the shares are written on the parts.
+    pub numbers: bool = false
+    pub legend: bool = true
+}
+
+/// Middle and radius, so that also half of a ring fills its place.
+fn Pie.frame(p: Pie, s: Scene) -> (f64, f64, f64) {
+    let (a, b) = (radians(p.from), radians(p.to))
+    let (x, y) = (Reached {}, Reached {})
+    x.take(0.0)
+    y.take(0.0)
+    for i in 0..33u64 { let at = between(a, b, i.to_f64() / 32.0); x.take(std.f64.sin(at)); y.take(-std.f64.cos(at)) }
+    let radius = ((s.width - 16.0) / (x.high - x.low).max(0.1)).min((s.height - 16.0) / (y.high - y.low).max(0.1)).max(4.0)
+    (s.width / 2.0 - (x.low + x.high) / 2.0 * radius, s.height / 2.0 - (y.low + y.high) / 2.0 * radius, radius)
+}
+
+fn Pie.sum(p: Pie, s: Scene) -> f64 {
+    let sum = 0.0f64
+    for i in 0..p.parts.len() { sum += worth_of(p.parts, s, i) }
+    sum
+}
+
+fn Pie.pieces(p: Pie, s: Scene) -> Vec<Option<Piece>> {
+    let (x, y, radius) = p.frame(s)
+    let (a, b) = (radians(p.from), radians(p.to))
+    let sum = p.sum(s)
+    let (most, shown) = (0.0f64, 0u64)
+    for i in 0..p.parts.len() { let v = worth_of(p.parts, s, i); most = most.max(v); if v > 0.0 { shown += 1 } }
+    let out: Vec<Option<Piece>> = []
+    let at = a
+    let come = s.come()
+    let inner = radius * std.num.clamp(p.hole, 0.0, 0.95)
+    let half = if shown > 1 { p.gap / 2.0 / radius } else { 0.0 }
+    for i in 0..p.parts.len() {
+        let v = worth_of(p.parts, s, i)
+        if sum <= 0.0 || v <= 0.0 { out.push(.None); continue }
+        let wide = (b - a) * (if p.rose { 1.0 / shown.to_f64() } else { v / sum }) * come
+        let outer = if p.rose { inner + (radius - inner) * std.f64.sqrt(v / most) * s.turn(i, p.parts.len()) } else { radius }
+        out.push(if wide > half * 2.0 { .Some(Piece { x, y, inner, outer: outer.max(inner + 0.5), from: at + half, to: at + wide - half }) } else { .None })
+        at += wide
+    }
+    out
+}
+
+impl Picture for Pie {
+    fn count(p: Pie, _s: Scene) -> u64 { p.parts.len() }
+    fn figures(p: Pie, s: Scene) -> Vec<f64> { [worth_of(p.parts, s, i) for i in 0..p.parts.len()] }
+    fn value(p: Pie, i: u64) -> Option<f64> { .Some(p.parts[i].value) }
+    fn legend(p: Pie, colors: Colors) -> Vec<Key> { if p.legend { [Key { id: i, name: p.parts[i].name.clone(), color: p.parts[i].shade(colors, i) } for i in 0..p.parts.len()] } else { [] } }
+
+    fn draw(p: Pie, mut c: ui_host.Drawing, s: Scene) {
+        let all = p.pieces(s)
+        let sum = p.sum(s)
+        for i in 0..all.len() {
+            let .Some(one) = all[i] else { continue }
+            let color = p.parts[i].shade(s.colors, i)
+            c.fill(one.shape(p.radius * s.colors.round), .Color(faded(color, s.light(i))))
+            if p.numbers && s.way >= 1.0 && (one.to - one.from) * (one.inner + one.outer) / 2.0 > 34.0 {
+                let (x, y) = one.middle()
+                fine_text(mut c, if p.rose { p.unit.say(p.parts[i].value) } else { Unit.Percent.say((p.parts[i].value / sum * 100.0).round()) }, (x, y + 4.0), 11.0, 600, .Middle, ink_on(color))
+            }
+        }
+        if p.hole >= 0.45 && !p.rose {
+            let (x, y, radius) = p.frame(s)
+            let half = (p.to - p.from).abs() < 200.0
+            let size = std.num.clamp(radius * p.hole * 0.42, 12.0, 34.0)
+            let base = if half { y - 4.0 } else { y + size * 0.3 }
+            let down = if p.caption.is_empty() || half { 0.0 } else { 7.0 }
+            fine_text(mut c, p.unit.say(sum * s.come()), (x, base - down - (if half && !p.caption.is_empty() { 16.0 } else { 0.0 })), size, 600, .Middle, s.colors.text)
+            if !p.caption.is_empty() { says(mut c, p.caption, (x, if half { base } else { base - down + 17.0 }), .Middle, s.colors.muted) }
+        }
+    }
+
+    fn hit(p: Pie, s: Scene, x: f64, y: f64) -> Option<u64> {
+        let all = p.pieces(s)
+        for i in 0..all.len() { if all[i] is .Some(one) { if one.holds(x, y) { return .Some(i) } } }
+        .None
+    }
+
+    fn mark(p: Pie, mut c: ui_host.Drawing, s: Scene, r: Reading) {
+        let all = p.pieces(s)
+        for i in 0..all.len() {
+            let .Some(one) = all[i] else { continue }
+            if i != r.on { c.fill(one.shape(p.radius * s.colors.round), .Color(faded(s.colors.ground, 0.55 * r.strength))); continue }
+            let color = p.parts[i].shade(s.colors, i)
+            c.fill(Piece { outer: one.outer + 5.0 * r.strength, ..one }.shape(p.radius * s.colors.round), .Color(color))
+        }
+    }
+
+    fn tip(p: Pie, s: Scene, i: u64) -> Option<Tip> {
+        let all = p.pieces(s)
+        if i >= all.len() { return .None }
+        let .Some(one) = all[i] else { return .None }
+        let (x, y) = one.middle()
+        .Some(Tip { at: (x, .Some(y)), head: p.parts[i].name.clone(), rows: [
+            TipRow { color: .Some(p.parts[i].shade(s.colors, i)), label: "Value", value: p.unit.say(p.parts[i].value) }
+            TipRow { label: "Share", value: Unit.Percent.say(p.parts[i].value / p.sum(s) * 100.0) }
+        ] })
+    }
+}
+
+fn Piece.holds(p: Piece, x: f64, y: f64) -> bool {
+    let (far, angle) = polar(x, y, p.x, p.y)
+    if far < p.inner - 1.0 || far > p.outer + 4.0 { return false }
+    // The angle may be a turn before or after.
+    for add in [-TURN, 0.0, TURN] { if angle + add >= p.from && angle + add <= p.to { return true } }
+    false
+}
+
+/// Rings one within the other, each filled as far as its value goes.
+@derive(Hash)
+pub struct Rings {
+    pub parts: Vec<Slice>
+    /// What a full ring is worth.
+    pub most: f64 = 100.0
+    pub unit: Unit = .Percent
+    /// How far a full ring goes, in degrees.
+    pub sweep: f64 = 360.0
+    pub width: f64 = 14.0
+    pub gap: f64 = 5.0
+    /// How strong the rest of a ring is.
+    pub track: f64 = 0.14
+    pub round: bool = true
+    pub legend: bool = true
+}
+
+fn Rings.piece(p: Rings, s: Scene, i: u64, share: f64) -> Piece {
+    let radius = s.width.min(s.height) / 2.0 - 8.0
+    // Never so wide that the last one has no room.
+    let width = p.width.min((radius / p.parts.len().to_f64().max(1.0) - p.gap).max(2.0))
+    let outer = radius - i.to_f64() * (width + p.gap)
+    let from = if p.sweep >= 359.9 { 0.0 } else { -radians(p.sweep) / 2.0 }
+    Piece { x: s.width / 2.0, y: s.height / 2.0, inner: (outer - width).max(0.5), outer: outer.max(1.0), from, to: from + radians(p.sweep) * share }
+}
+
+impl Picture for Rings {
+    fn count(p: Rings, _s: Scene) -> u64 { p.parts.len() }
+    fn figures(p: Rings, s: Scene) -> Vec<f64> { [worth_of(p.parts, s, i) for i in 0..p.parts.len()] }
+    fn value(p: Rings, i: u64) -> Option<f64> { .Some(p.parts[i].value) }
+    fn legend(p: Rings, colors: Colors) -> Vec<Key> { if p.legend { [Key { id: i, name: p.parts[i].name.clone(), color: p.parts[i].shade(colors, i) } for i in 0..p.parts.len()] } else { [] } }
+    fn draw(p: Rings, mut c: ui_host.Drawing, s: Scene) {
+        for i in 0..p.parts.len() {
+            if !s.shows(i) { continue }
+            let color = faded(p.parts[i].shade(s.colors, i), s.light(i))
+            let r = if p.round { p.width * s.colors.round } else { 0.0 }
+            c.fill(p.piece(s, i, 1.0).shape(if p.sweep >= 359.9 { 0.0 } else { r }), .Color(faded(color, p.track)))
+            let share = std.num.clamp(worth_of(p.parts, s, i) / p.most, 0.0, 1.0) * s.turn(i, p.parts.len())
+            if share > 0.002 { c.fill(p.piece(s, i, share).shape(if share > 0.999 && p.sweep >= 359.9 { 0.0 } else { r }), .Color(color)) }
+        }
+    }
+    fn hit(p: Rings, s: Scene, x: f64, y: f64) -> Option<u64> {
+        for i in 0..p.parts.len() { if s.shows(i) { if p.piece(s, i, 1.0).holds(x, y) { return .Some(i) } } }
+        .None
+    }
+    fn mark(p: Rings, mut c: ui_host.Drawing, s: Scene, r: Reading) {
+        for i in 0..p.parts.len() { if s.shows(i) && i != r.on { let one = p.piece(s, i, 1.0); c.fill(Piece { inner: one.inner - 0.5, outer: one.outer + 0.5, ..one }.shape(), .Color(faded(s.colors.ground, 0.55 * r.strength))) } }
+    }
+    fn tip(p: Rings, s: Scene, i: u64) -> Option<Tip> {
+        if i >= p.parts.len() { return .None }
+        let one = p.piece(s, i, 0.25)
+        let (x, y) = one.middle()
+        .Some(Tip { at: (x, .Some(y)), head: p.parts[i].name.clone(), rows: [TipRow { color: .Some(p.parts[i].shade(s.colors, i)), label: "Value", value: p.unit.say(p.parts[i].value) }, TipRow { label: "Of", value: p.unit.say(p.most) }] })
+    }
+}
+
+/// One value on a dial.
+@derive(Hash)
+pub struct Gauge {
+    pub value: f64
+    pub low: f64 = 0.0
+    pub high: f64 = 100.0
+    pub unit: Unit = .Percent
+    pub caption: str = ""
+    /// From where on it has which color; the first is there from the beginning.
+    pub zones: Vec<(f64, u32)> = []
+    /// In degrees; 180 is half a circle.
+    pub sweep: f64 = 240.0
+    pub width: f64 = 16.0
+    /// How many strokes it is made of; 0 for a closed band.
+    pub strokes: u64 = 0
+    pub needle: bool = false
+    /// Whether every zone is seen all the time, and not only the one the value is in.
+    pub zoned: bool = false
+}
+
+fn Gauge.share(g: Gauge, v: f64) -> f64 { std.num.clamp((v - g.low) / (g.high - g.low).max(0.000000001), 0.0, 1.0) }
+fn Gauge.color(g: Gauge, colors: Colors, v: f64) -> u32 {
+    let color = if g.zones.is_empty() { colors.nth(0) } else { g.zones[0].1 }
+    for (from, own) in g.zones { if v >= from { color = own } }
+    color
+}
+fn Gauge.piece(g: Gauge, s: Scene, from: f64, to: f64) -> Piece {
+    let half = radians(g.sweep) / 2.0
+    let down = (-std.f64.cos(half)).max(0.12)
+    let radius = ((s.width - 16.0) / 2.0).min((s.height - 16.0) / (1.0 + down)).max(8.0)
+    Piece { x: s.width / 2.0, y: 8.0 + radius + ((s.height - 16.0) - radius * (1.0 + down)) / 2.0, inner: (radius - g.width).max(1.0), outer: radius, from: -half + 2.0 * half * from, to: -half + 2.0 * half * to }
+}
+
+impl Picture for Gauge {
+    fn count(_g: Gauge, _s: Scene) -> u64 { 1 }
+    fn figures(g: Gauge, _s: Scene) -> Vec<f64> { [g.value] }
+    fn value(g: Gauge, _i: u64) -> Option<f64> { .Some(g.value) }
+    fn draw(g: Gauge, mut c: ui_host.Drawing, s: Scene) {
+        let value = s.figure(0, g.value)
+        let now = g.share(value) * s.come()
+        let color = g.color(s.colors, value)
+        let rest = faded(s.colors.text, 0.1)
+        if g.strokes > 1 {
+            for i in 0..g.strokes {
+                let at = i.to_f64() / (g.strokes - 1).to_f64()
+                let one = g.piece(s, at, at)
+                let ((x0, y0), (x1, y1)) = (one.point(one.inner, one.from), one.point(one.outer, one.from))
+                let own = if g.zoned { g.color(s.colors, between(g.low, g.high, at)) } else { color }
+                c.line(x0, y0, x1, y1, ui_host.Pen { width: 3.0, cap: .Round, paint: .Color(if at <= now && now > 0.0 { own } else { rest }) })
+            }
+        } else if g.zoned && g.zones.len() > 0 {
+            for i in 0..g.zones.len() {
+                let to = if i + 1 < g.zones.len() { g.share(g.zones[i + 1].0) } else { 1.0 }
+                let from = if i == 0 { 0.0 } else { g.share(g.zones[i].0) }
+                if to > from { let one = g.piece(s, from, to); c.fill(Piece { from: one.from + 0.012, to: one.to - 0.012, ..one }.shape(4.0), .Color(faded(g.zones[i].1, if g.needle { 1.0 } else { 0.35 }))) }
+            }
+            if !g.needle && now > 0.002 { c.fill(g.piece(s, 0.0, now).shape(4.0), .Color(color)) }
+        } else {
+            c.fill(g.piece(s, 0.0, 1.0).shape(g.width * s.colors.round), .Color(rest))
+            if now > 0.002 && !g.needle { c.fill(g.piece(s, 0.0, now).shape(g.width * s.colors.round), .Color(color)) }
+        }
+        let one = g.piece(s, now, now)
+        let large = std.num.clamp(one.outer * 0.32, 14.0, 40.0)
+        if g.needle {
+            let (tip, a, b) = (one.point(one.inner - 6.0, one.from), one.point(5.0, one.from + TURN / 4.0), one.point(5.0, one.from - TURN / 4.0))
+            c.fill(.Path([.Move(tip.0, tip.1), .Line(a.0, a.1), .Line(b.0, b.1), .Close]), .Color(s.colors.text))
+            c.fill(.Circle { x: one.x, y: one.y, radius: 7.0 }, .Color(s.colors.text))
+            c.fill(.Circle { x: one.x, y: one.y, radius: 3.0 }, .Color(s.colors.ground))
+        }
+        let y = if g.needle { one.y + one.outer * 0.42 } else { one.y + large * 0.25 }
+        fine_text(mut c, g.unit.say(between(g.low, value, s.come())), (one.x, y), large * (if g.needle { 0.7 } else { 1.0 }), 600, .Middle, s.colors.text)
+        if !g.caption.is_empty() { says(mut c, g.caption, (one.x, y + 18.0), .Middle, s.colors.muted) }
+    }
+    fn tip(g: Gauge, s: Scene, _i: u64) -> Option<Tip> {
+        let one = g.piece(s, 0.5, 0.5)
+        .Some(Tip { at: (one.x, .Some(one.y)), head: if g.caption.is_empty() { "Value" } else { g.caption.clone() }, rows: [TipRow { color: .Some(g.color(s.colors, g.value)), label: "Value", value: g.unit.say(g.value) }, TipRow { label: "From", value: g.unit.say(g.low) }, TipRow { label: "To", value: g.unit.say(g.high) }] })
+    }
+}
+
+/// Several qualities of a few things, each on its own axis from the middle.
+@derive(Hash)
+pub struct Radar {
+    pub axes: Vec<str>
+    /// The name, and a value for each axis.
+    pub things: Vec<(str, Vec<f64>)>
+    pub most: f64 = 100.0
+    pub unit: Unit = .Plain
+    pub rings: u64 = 4
+    /// Circles instead of corners.
+    pub round: bool = false
+    pub wash: f64 = 0.2
+    pub width: f64 = 2.0
+    pub dot: f64 = 3.0
+    pub names: bool = true
+    pub legend: bool = true
+}
+
+fn Radar.point(r: Radar, s: Scene, i: u64, share: f64) -> (f64, f64) {
+    let radius = (s.width.min(s.height * 1.15) / 2.0 - (if r.names { 30.0 } else { 8.0 })).max(8.0).min(s.height / 2.0 - (if r.names { 20.0 } else { 8.0 }))
+    let angle = i.to_f64() / r.axes.len().to_f64().max(1.0) * TURN
+    (s.width / 2.0 + radius * share * std.f64.sin(angle), s.height / 2.0 - radius * share * std.f64.cos(angle))
+}
+fn Radar.outline(r: Radar, s: Scene, values: [f64], come: f64) -> Vec<ui_host.Verb> {
+    let path: Vec<ui_host.Verb> = []
+    for i in 0..r.axes.len() { let (x, y) = r.point(s, i, std.num.clamp(nth(values, i) / r.most, 0.0, 1.0) * come); path.push(if i == 0 { .Move(x, y) } else { .Line(x, y) }) }
+    path.push(.Close)
+    path
+}
+
+/// What thing `k` has on each axis now.
+fn Radar.values(r: Radar, s: Scene, k: u64) -> Vec<f64> { [s.figure(k * r.axes.len() + i, nth(r.things[k].1, i)) for i in 0..r.axes.len()] }
+
+impl Picture for Radar {
+    fn count(r: Radar, _s: Scene) -> u64 { r.axes.len() }
+    fn figures(r: Radar, _s: Scene) -> Vec<f64> { let out: Vec<f64> = []; for t in r.things { for i in 0..r.axes.len() { out.push(nth(t.1, i)) } }; out }
+    fn legend(r: Radar, colors: Colors) -> Vec<Key> { if r.legend { [Key { id: i, name: r.things[i].0.clone(), color: colors.nth(i) } for i in 0..r.things.len()] } else { [] } }
+    fn draw(r: Radar, mut c: ui_host.Drawing, s: Scene) {
+        let pen = thin(faded(s.colors.text, 0.16))
+        let full = [r.most for _ in r.axes]
+        for k in 1..r.rings + 1 {
+            let share = k.to_f64() / r.rings.to_f64()
+            if r.round { let ((_, y)) = r.point(s, 0, share); c.stroke(.Circle { x: s.width / 2.0, y: s.height / 2.0, radius: s.height / 2.0 - y }, pen) } else { c.stroke(.Path(r.outline(s, full, share)), pen) }
+        }
+        for i in 0..r.axes.len() {
+            let (x, y) = r.point(s, i, 1.0)
+            c.line(s.width / 2.0, s.height / 2.0, x, y, pen)
+            if !r.names { continue }
+            let (dx, dy) = (x - s.width / 2.0, y - s.height / 2.0)
+            let far = std.f64.sqrt(dx * dx + dy * dy).max(1.0)
+            let anchor: ui_host.Anchor = if dx.abs() < far * 0.2 { .Middle } else if dx > 0.0 { .Start } else { .End }
+            says(mut c, r.axes[i], (x + dx / far * 8.0, y + dy / far * 12.0 + 4.0), anchor, s.colors.muted)
+        }
+        for k in 0..r.things.len() {
+            if !s.shows(k) { continue }
+            let color = s.colors.nth(k)
+            let come = s.turn(k, r.things.len())
+            let own = r.values(s, k)
+            let path = r.outline(s, own, come)
+            c.fill(.Path(path.clone()), .Color(faded(color, r.wash)))
+            c.stroke(.Path(path), ui_host.Pen { width: r.width, paint: .Color(color), join: .Round })
+            if r.dot > 0.0 { for i in 0..r.axes.len() { let (x, y) = r.point(s, i, std.num.clamp(own[i] / r.most, 0.0, 1.0) * come); c.fill(.Circle { x, y, radius: r.dot }, .Color(color)) } }
+        }
+    }
+    fn hit(r: Radar, s: Scene, x: f64, y: f64) -> Option<u64> {
+        let (far, angle) = polar(x, y, s.width / 2.0, s.height / 2.0)
+        if far > s.width.min(s.height) / 2.0 || r.axes.is_empty() { return .None }
+        .Some((angle / TURN * r.axes.len().to_f64()).round().to_u64() % r.axes.len())
+    }
+    fn mark(r: Radar, mut c: ui_host.Drawing, s: Scene, g: Reading) {
+        let (x, y) = r.point(s, g.on, 1.0)
+        c.line(s.width / 2.0, s.height / 2.0, x, y, ui_host.Pen { width: 1.5, paint: .Color(faded(s.colors.text, 0.5 * g.strength)) })
+        for k in 0..r.things.len() {
+            if !s.shows(k) { continue }
+            let (x, y) = r.point(s, g.on, std.num.clamp(r.values(s, k)[g.on] / r.most, 0.0, 1.0))
+            bead(mut c, (x, y), 4.5 * g.strength, s.colors.nth(k), s.colors.ground)
+        }
+    }
+    fn tip(r: Radar, s: Scene, i: u64) -> Option<Tip> {
+        if i >= r.axes.len() { return .None }
+        let (x, y) = r.point(s, i, 0.7)
+        .Some(Tip { at: (x, .Some(y)), head: r.axes[i].clone(), rows: [TipRow { color: .Some(s.colors.nth(k)), label: r.things[k].0.clone(), value: r.unit.say(nth(r.things[k].1, i)) } for k in 0..r.things.len() if s.shows(k)] })
+    }
+}
+
+/// Something in parts, each with what it is part of: the number of another one before it, or none.
+@derive(Hash)
+pub struct Leaf { pub name: str, pub value: f64 = 0.0, pub under: Option<u64> = .None, pub color: Option<u32> = .None }
+
+/// Whether something lies below one of them.
+pub fn has_parts(leaves: [Leaf], i: u64) -> bool { leaves.any({ l => l.under == .Some(i) }) }
+
+/// What to show after `pressed` was pressed: its parts, or, for the one whose parts are shown, those of the one above. One without
+/// parts changes nothing.
+pub fn next_under(leaves: [Leaf], now: Option<u64>, pressed: u64) -> Option<u64> {
+    if now == .Some(pressed) { leaves[pressed].under } else if has_parts(leaves, pressed) { .Some(pressed) } else { now }
+}
+
+/// From the topmost one to this, for a `breadcrumb`.
+pub fn way_to(leaves: [Leaf], under: Option<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let at = under
+    while at is .Some(i) { out.push(i); at = match leaves[i].under { .Some(up) if up < i => .Some(up), _ => .None } }
+    out.reverse()
+    out
+}
+
+/// Whether `i` lies somewhere below `under`; everything does if there is none.
+fn is_below(leaves: [Leaf], i: u64, under: Option<u64>) -> bool {
+    let .Some(root) = under else { return true }
+    let at = i
+    while leaves[at].under is .Some(up) { if up == root { return true }; if up >= at { return false }; at = up }
+    false
+}
+
+/// What each is worth: its own value and those of all below it.
+fn worths(all: [Leaf]) -> Vec<f64> {
+    let out = [one.value.max(0.0) for one in all]
+    for back in 0..all.len() {
+        let i = all.len() - 1 - back
+        if all[i].under is .Some(up) { if up < i { out[up] += out[i] } }
+    }
+    out
+}
+
+/// How deep each lies, and which of the topmost it belongs to.
+fn depths(all: [Leaf]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let tops = 0u64
+    for i in 0..all.len() {
+        match all[i].under {
+            .Some(up) if up < i => { let (deep, top) = out[up]; out.push((deep + 1, top)) }
+            _ => { out.push((0, tops)); tops += 1 }
+        }
+    }
+    out
+}
+
+/// The color of the topmost one, paler the deeper it lies.
+fn leaf_color(all: [Leaf], i: u64, depth: (u64, u64), colors: Colors, pales: f64) -> u32 {
+    let at = i
+    loop {
+        if all[at].color is .Some(own) { return blend(own, colors.ground, pales * depth.0.to_f64()) }
+        match all[at].under { .Some(up) if up < at => at = up, _ => break }
+    }
+    blend(colors.nth(depth.1), colors.ground, (pales * depth.0.to_f64()).min(0.8))
+}
+
+/// Parts and their parts, one ring around the other.
+@derive(Hash)
+pub struct Sunburst {
+    pub leaves: Vec<Leaf>
+    pub unit: Unit = .Plain
+    pub hole: f64 = 0.24
+    pub gap: f64 = 1.5
+    pub radius: f64 = 3.0
+    /// How much paler each ring is than the one within it.
+    pub pales: f64 = 0.22
+    pub names: bool = true
+    /// Only what lies below this one, with its name in the middle: see `next_under`.
+    pub under: Option<u64> = .None
+}
+
+fn Sunburst.pieces(b: Sunburst, s: Scene) -> Vec<Piece> {
+    let own = b.pieces_of(s)
+    if s.now.len() != own.len() * 4 { return own }
+    let radius = b.reach(s)
+    let n = s.now
+    [Piece { inner: n[i * 4] * radius, outer: n[i * 4 + 1] * radius, from: n[i * 4 + 2], to: n[i * 4 + 3], ..own[i] } for i in 0..own.len()]
+}
+fn Sunburst.reach(_b: Sunburst, s: Scene) -> f64 { s.width.min(s.height) / 2.0 - 8.0 }
+
+fn Sunburst.pieces_of(b: Sunburst, s: Scene) -> Vec<Piece> {
+    let radius = b.reach(s)
+    let all = worths(b.leaves)
+    let deep = depths(b.leaves)
+    let shown = [is_below(b.leaves, i, b.under) for i in 0..all.len()]
+    let base: u64 = match b.under { .Some(i) => deep[i].0 + 1, .None => 0 }
+    let (rings, sum) = (1u64, 0.0f64)
+    for i in 0..all.len() { if shown[i] { rings = std.num.max(rings, deep[i].0 + 1 - base); if deep[i].0 == base { sum += all[i] } } }
+    let hole = radius * b.hole
+    let each = (radius - hole) / rings.to_f64()
+    let whole = TURN * s.come()
+    let next = [0.0f64 for _ in all]
+    let top = 0.0f64
+    let out: Vec<Piece> = []
+    for i in 0..all.len() {
+        if !shown[i] { out.push(Piece { x: s.width / 2.0, y: s.height / 2.0, inner: hole * 0.5, outer: hole * 0.6, from: 0.0, to: 0.0 }); continue }
+        let wide = if sum > 0.0 { all[i] / sum * whole } else { 0.0 }
+        let from = match b.leaves[i].under { .Some(up) if up < i && deep[i].0 > base => { let at = next[up]; next[up] += wide; at }, _ => { let at = top; top += wide; at } }
+        next[i] = from
+        let inner = hole + each * (deep[i].0 - base).to_f64()
+        let half = (b.gap / 2.0 / (inner + each)).min(wide / 4.0)
+        out.push(Piece { x: s.width / 2.0, y: s.height / 2.0, inner: inner + b.gap / 2.0, outer: inner + each - b.gap / 2.0, from: from + half, to: from + wide - half })
+    }
+    out
+}
+
+impl Picture for Sunburst {
+    fn count(b: Sunburst, _s: Scene) -> u64 { b.leaves.len() }
+    fn value(b: Sunburst, i: u64) -> Option<f64> { .Some(worths(b.leaves)[i]) }
+    fn thing(b: Sunburst, _s: Scene, i: u64, _at: Option<(f64, f64)>) -> Thing { Thing { on: i, name: b.leaves[i].name.clone(), value: b.value(i) } }
+    fn figures(b: Sunburst, s: Scene) -> Vec<f64> {
+        let radius = b.reach(s).max(1.0)
+        let out: Vec<f64> = []
+        for one in b.pieces_of(s) { for v in [one.inner / radius, one.outer / radius, one.from, one.to] { out.push(v) } }
+        out
+    }
+    fn draw(b: Sunburst, mut c: ui_host.Drawing, s: Scene) {
+        let (all, deep) = (b.pieces(s), depths(b.leaves))
+        for i in 0..all.len() {
+            let one = all[i]
+            if one.to - one.from < 0.001 { continue }
+            let color = leaf_color(b.leaves, i, deep[i], s.colors, b.pales)
+            c.fill(one.shape(b.radius * s.colors.round), .Color(faded(color, s.light(i))))
+            if !b.names || s.way < 1.0 { continue }
+            if one.lean(s.colors.wide(b.leaves[i].name) * 0.96) is .Some(lean) {
+                let (x, y) = one.middle()
+                c.group() { mut c =>
+                    c.shift(x, y)
+                    if lean != 0.0 { c.turn(lean) }
+                    fine_text(mut c, b.leaves[i].name, (0.0, 3.5), 10.0, 500, .Middle, ink_on(color))
+                }
+            }
+        }
+        // What all of it is worth, or the name of what is shown.
+        let hole = b.reach(s) * b.hole
+        if !b.names || hole < 18.0 { return }
+        let (sum, all) = (0.0f64, worths(b.leaves))
+        for i in 0..all.len() { if (b.under is .None && b.leaves[i].under is .None) || b.under == .Some(i) { sum += all[i] } }
+        let (x, y) = (s.width / 2.0, s.height / 2.0)
+        if b.under is .Some(i) {
+            says(mut c, cut(b.leaves[i].name, std.num.max((hole * 1.7 / 6.4).to_u64(), 3)), (x, y - 3.0), .Middle, faded(s.colors.muted, s.come()))
+            fine_text(mut c, b.unit.say(sum), (x, y + 12.0), 13.0, 600, .Middle, faded(s.colors.text, s.come()))
+        } else { fine_text(mut c, b.unit.say(sum * s.come()), (x, y + 5.0), std.num.clamp(hole * 0.5, 11.0, 22.0), 600, .Middle, s.colors.text) }
+    }
+    fn hit(b: Sunburst, s: Scene, x: f64, y: f64) -> Option<u64> {
+        let all = b.pieces(s)
+        for i in 0..all.len() { let one = Piece { outer: all[i].outer - 3.0, ..all[i] }; if one.to > one.from && one.holds(x, y) { return .Some(i) } }
+        // The middle leads back.
+        if b.under is .Some(_) && polar(x, y, s.width / 2.0, s.height / 2.0).0 < b.reach(s) * b.hole { return b.under }
+        .None
+    }
+    fn mark(b: Sunburst, mut c: ui_host.Drawing, s: Scene, r: Reading) {
+        if b.under == .Some(r.on) { c.stroke(.Circle { x: s.width / 2.0, y: s.height / 2.0, radius: b.reach(s) * b.hole - 3.0 }, thin(faded(s.colors.text, 0.3 * r.strength))); return }
+        // It and all it is part of stay as they are.
+        let kept: Vec<u64> = [r.on]
+        let at = r.on
+        while b.leaves[at].under is .Some(up) { if up >= at { break }; kept.push(up); at = up }
+        let all = b.pieces(s)
+        for i in 0..all.len() { if !has(kept, i) && all[i].to > all[i].from { c.fill(all[i].shape(b.radius * s.colors.round), .Color(faded(s.colors.ground, 0.6 * r.strength))) } }
+    }
+    fn tip(b: Sunburst, s: Scene, i: u64) -> Option<Tip> {
+        let all = b.pieces(s)
+        if i >= all.len() { return .None }
+        let (x, y) = all[i].middle()
+        leaf_tip(b.leaves, i, (x, y), b.unit, s.colors, b.pales)
+    }
+}
+
+/// Its name with all it is part of, its worth, and its share of the one above.
+fn leaf_tip(leaves: [Leaf], i: u64, at: (f64, f64), unit: Unit, colors: Colors, pales: f64) -> Option<Tip> {
+    let all = worths(leaves)
+    let head = leaves[i].name.clone()
+    let (up, above) = (i, 0.0f64)
+    while leaves[up].under is .Some(next) { if next >= up { break }; if up == i { above = all[next] }; head = "${leaves[next].name} › $head"; up = next }
+    if up == i { for k in 0..all.len() { if leaves[k].under is .None { above += all[k] } } }
+    .Some(Tip { at: (at.0, .Some(at.1)), head, rows: [
+        TipRow { color: .Some(leaf_color(leaves, i, depths(leaves)[i], colors, pales)), label: "Value", value: unit.say(all[i]) }
+        TipRow { label: "Share", value: Unit.Percent.say(if above > 0.0 { all[i] / above * 100.0 } else { 0.0 }) }
+    ] })
+}

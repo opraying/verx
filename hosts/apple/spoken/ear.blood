@@ -1,0 +1,262 @@
+/// Writing down what is said into the microphone.
+namespace spoken_apple
+
+pub layer Dictation: spoken.Ear needs { Parts } {
+    let desk: std.sync.Mutex<Desk> = begins();
+    defer deafened(move desk);
+    fn listen(language: str, alone: bool) { desk.with { mut d => d.listen(language, alone) } }
+    fn stop() { desk.with { mut d => d.stop() } }
+    fn end() { desk.with { mut d => d.end() } }
+    fn hear() -> Vec<spoken.Heard> { desk.with { mut d => d.hear() } }
+}
+
+fn begins() -> std.sync.Mutex<Desk> needs { Parts } { std.sync.Mutex.new(Desk { ear: Ear.new() }) }
+
+/// `said` is what the ear itself does not know of.
+struct Desk { ear: Ear, said: Vec<spoken.Heard> = [] }
+
+fn deafened(move desk: std.sync.Mutex<Desk>) needs { Parts } { let Desk { ear, .. } = std.sync.Mutex.into_inner(move desk); ear.close() }
+
+fn Desk.listen(mut d: Desk, language: str, alone: bool) needs { Parts } {
+    d.said = []
+    try { d.ear.listen(language, alone)? } catch { why => d.over(.Some(why)) }
+}
+
+fn Desk.over(mut d: Desk, move why: Option<trouble.Trouble>) needs { Parts } { d.said.push(.Over(why)); bell.Bell.named(spoken.HEARD).ring() }
+
+fn Desk.stop(mut d: Desk) needs { Parts } {
+    let before = d.ear.is_busy()
+    d.ear.stop()
+    // Nothing more will come from it.
+    if before && !d.ear.is_busy() { d.over(.None) }
+}
+
+/// What was still to come is for nobody: the next session has another number.
+fn Desk.end(mut d: Desk) needs { Parts } { d.ear.shut(); d.said = [] }
+
+fn Desk.hear(mut d: Desk) -> Vec<spoken.Heard> needs { Parts } {
+    let out = std.mem.take(mut d.said)
+    for one in d.ear.hear() { out.push(one.clone()) }
+    out
+}
+
+@derive(Copy)
+enum Step {
+    Idle
+    /// The user is being asked, first for one, then for the other.
+    MayWrite
+    MayRecord
+    Open
+    /// The microphone is closed, the last words are still to come.
+    Last
+}
+
+/// What is there while the microphone is open.
+linear struct Open {
+    engine: objc.Owned<avfaudio.AvAudioEngine>
+    request: objc.Owned<speech.SfSpeechAudioBufferRecognitionRequest>
+    recognizer: objc.Owned<speech.SfSpeechRecognizer>
+    task: objc.Owned<speech.SfSpeechRecognitionTask>
+}
+
+struct Ear {
+    step: Step
+    /// Counts the sessions: what belongs to an old one is late.
+    session: u64
+    locale: str
+    alone: bool
+    replies: Vec<objc.Reply>
+    open: Vec<Open>
+    /// What the system says, in the main thread: "w" for words, "l" for the last ones, "e" for an error, then the session.
+    letters: objc.Owned<foundation.NsMutableArray>
+}
+
+fn Ear.new() -> Ear needs { foundation.Foundation } { Ear { step: .Idle, session: 0, locale: "", alone: false, replies: [], open: [], letters: foundation.NsMutableArray.new() } }
+
+const NO_WRITING: str = "Speech recognition is turned off for this app in the system settings"
+const NO_MICROPHONE: str = "The microphone is turned off for this app in the system settings"
+
+fn says_why(key: str) -> bool needs { foundation.Foundation } {
+    let main = foundation.NsBundle.main_bundle()
+    let name = foundation.NsString.from_str(key)
+    let there = objc.release_some(main.get().object_for_info_dictionary_key(name.get()))
+    name.release()
+    main.release()
+    there
+}
+
+/// Asks the user the first time. With `alone` the sound does not leave this computer.
+fn Ear.listen(mut e: Ear, locale: str, alone: bool) needs { Parts } fails { trouble.Trouble } {
+    // The system ends an app that asks without saying why.
+    if !says_why("NSSpeechRecognitionUsageDescription") || !says_why("NSMicrophoneUsageDescription") { fail trouble.refused("The app does not say what it listens for") }
+    e.shut()
+    e.locale = locale.clone()
+    e.alone = alone
+    let r = objc.Reply.new()
+    let to = r.to()
+    speech.SfSpeechRecognizer.request_authorization(speech.Blocks.of_i64 { status =>
+        to.put_i64(0, status)
+        to.finish()
+        bell.Bell.named(spoken.HEARD).ring()
+    })
+    e.replies.push(r)
+    e.step = .MayWrite
+}
+
+/// The answer that is waited for, once.
+fn Ear.answered(mut e: Ear) -> Option<i64> needs { objc.Replies, objc.Objects } {
+    if e.replies.is_empty() { return .None }
+    try { e.replies[0].wait(std.time.millis(0))? } catch { objc.NoAnswer { .. } => return .None }
+    let n = e.replies[0].i64_at(0)
+    std.Vec.drain_with(std.mem.take(mut e.replies)) { move r => r.end() }
+    .Some(n)
+}
+
+/// What happened since the last time.
+fn Ear.hear(mut e: Ear) -> Vec<spoken.Heard> needs { Parts } {
+    let out: Vec<spoken.Heard> = []
+    if e.step is .MayWrite && e.answered() is .Some(status) {
+        if speech.SfSpeechRecognizerAuthorizationStatus.from_raw(status) == .Authorized { e.ask_for_microphone() } else { e.step = .Idle; out.push(.Over(.Some(trouble.refused(NO_WRITING)))) }
+    }
+    if e.step is .MayRecord && e.answered() is .Some(yes) {
+        e.step = .Idle
+        if yes == 0 { out.push(.Over(.Some(trouble.refused(NO_MICROPHONE)))) } else {
+            try { e.begin()?; out.push(.Began) } catch { why => out.push(.Over(.Some(why))) }
+        }
+    }
+    let all = e.letters.get().as_ns_array().to_strs()
+    e.letters.get().remove_all_objects()
+    for letter in all { e.take(letter, mut out) }
+    if out.len() > 0 && out[out.len() - 1] is .Over(_) { e.shut() }
+    out
+}
+
+fn Ear.ask_for_microphone(mut e: Ear) needs { Parts } {
+    let r = objc.Reply.new()
+    let to = r.to()
+    avfaudio.AvAudioApplication.request_record_permission(avfaudio.Blocks.of_bool { yes =>
+        to.put_i64(0, if yes { 1 } else { 0 })
+        to.finish()
+        bell.Bell.named(spoken.HEARD).ring()
+    })
+    e.replies.push(r)
+    e.step = .MayRecord
+}
+
+fn Ear.take(mut e: Ear, letter: str, mut out: Vec<spoken.Heard>) {
+    let parts = letter.split_once(" ") ?? return
+    let (of, text) = (parts.before.clone(), parts.after.clone())
+    if of[1..of.len()] != "${e.session}" || e.open.is_empty() { return }
+    match of[0..1] {
+        "e" => out.push(.Over(if e.step is .Last { Option<trouble.Trouble>.None } else { .Some(trouble.failed(text)) }))
+        "l" => { out.push(.Words(text.clone())); out.push(.Over(.None)) }
+        _ => out.push(.Words(text.clone()))
+    }
+}
+
+/// Open the microphone; the user has allowed both.
+fn Ear.begin(mut e: Ear) needs { Parts } fails { trouble.Trouble } {
+    let l = tongue(e.locale)
+    let found = speech.SfSpeechRecognizer.with_locale(l.get())
+    l.release()
+    let recognizer = move found ?? fail trouble.missing("The system does not write down ${if e.locale.is_empty() { "this language" } else { e.locale.clone() }}")
+    if !recognizer.get().is_available() { recognizer.release(); fail trouble.not_now("Speech recognition is not available at the moment") }
+    if e.alone && !recognizer.get().supports_on_device_recognition() { recognizer.release(); fail trouble.missing("This device cannot write it down by itself") }
+    let request = speech.SfSpeechAudioBufferRecognitionRequest.new()
+    request.get().as_sf_speech_recognition_request().set_should_report_partial_results(true)
+    request.get().as_sf_speech_recognition_request().set_requires_on_device_recognition(e.alone)
+    // An iPhone has no microphone before that.
+    audio_apple.Room.take(.Record)
+    let engine = avfaudio.AvAudioEngine.new()
+    let refused = tap(engine.get(), request.get())
+    if refused is .Some(why) { audio_apple.Room.leave(.Record); engine.release(); request.release(); recognizer.release(); fail why.clone() }
+    e.session += 1
+    let (session, letters) = (e.session, e.letters.get().handle())
+    let task = recognizer.get().recognition_task_with_request_result_handler(request.get(), speech.Blocks.of_optional_optional { result, failed =>
+        // In the main thread, as is everything else that touches the letters.
+        let text = if result is .Some(r) { written(r.to<speech.SfSpeechRecognitionResult>(), session) } else if failed is .Some(f) { "e$session ${said_by(f.to<foundation.NsError>())}" } else { "" }
+        let s = foundation.NsString.from_str(text)
+        letters.to<foundation.NsMutableArray>().add_object(s.get())
+        s.release()
+        bell.Bell.named(spoken.HEARD).ring()
+    })
+    e.open.push(Open { engine, request, recognizer, task })
+    e.step = .Open
+}
+
+/// The language of the device for "".
+fn tongue(language: str) -> objc.Owned<foundation.NsLocale> needs { foundation.Foundation } {
+    if language.is_empty() { return foundation.NsLocale.current_locale() }
+    let name = foundation.NsString.from_str(language)
+    let l = foundation.NsLocale.locale_with_locale_identifier(name.get())
+    name.release()
+    l
+}
+
+fn written(r: speech.SfSpeechRecognitionResult, session: u64) -> str needs { speech.Speech } {
+    let t = r.best_transcription()
+    let s = t.get().formatted_string()
+    let text = s.get().to_str()
+    s.release()
+    t.release()
+    if r.is_final() { "l$session $text" } else { "w$session $text" }
+}
+
+fn said_by(e: foundation.NsError) -> str needs { foundation.Foundation } { let s = e.localized_description(); let text = s.get().to_str(); s.release(); text }
+
+/// Lead the microphone into the request; or say why not.
+fn tap(engine: avfaudio.AvAudioEngine, request: speech.SfSpeechAudioBufferRecognitionRequest) -> Option<trouble.Trouble> needs { Parts } {
+    let input = engine.input_node()
+    defer input.release()
+    let format = input.get().as_av_audio_node().output_format_for_bus(0)
+    defer format.release()
+    // The system ends an app that listens in such a format.
+    if format.get().sample_rate() <= 0.0 || format.get().channel_count() == 0u32 { return .Some(trouble.missing("There is no microphone")) }
+    let into = request.handle()
+    input.get().as_av_audio_node().install_tap_on_bus(0, 1024u32, .Some(format.get()), avfaudio.Blocks.of_object_object { sound, _ => into.to<speech.SfSpeechAudioBufferRecognitionRequest>().append_audio_pcm_buffer(sound.to<avfaudio.AvAudioPcmBuffer>()) })
+    try { engine.start()?; .None } catch { objc.CocoaError { message, .. } => { input.get().as_av_audio_node().remove_tap_on_bus(0); .Some(trouble.failed("The microphone did not start: $message")) } }
+}
+
+fn quieten(engine: avfaudio.AvAudioEngine) needs { avfaudio.AVFAudio } {
+    let input = engine.input_node()
+    input.get().as_av_audio_node().remove_tap_on_bus(0)
+    input.release()
+    engine.stop()
+}
+
+/// Close the microphone; what was said until now is still made into words. A second time it does not wait for them.
+fn Ear.stop(mut e: Ear) needs { Parts } {
+    if e.step is .Open {
+        for o in e.open { quieten(o.engine.get()); o.request.get().end_audio() }
+        e.step = .Last
+    } else { e.shut() }
+}
+
+/// Whether there is still something to `hear`.
+fn Ear.is_busy(e: Ear) -> bool { !(e.step is .Idle) }
+
+/// End the session, whatever it does.
+fn Ear.shut(mut e: Ear) needs { Parts } {
+    let running = e.step is .Open
+    e.step = .Idle
+    std.Vec.drain_with(std.mem.take(mut e.replies)) { move r => r.end() }
+    std.Vec.drain_with(std.mem.take(mut e.open)) { move o =>
+        let Open { engine, request, recognizer, task } = o
+        if running { quieten(engine.get()) }
+        audio_apple.Room.leave(.Record)
+        task.get().cancel()
+        task.release()
+        engine.release()
+        request.release()
+        recognizer.release()
+    }
+}
+
+fn Ear.close(move e: Ear) needs { Parts } {
+    e.shut()
+    let Ear { letters, replies, open, .. } = move e
+    std.Vec.drain_with(move replies) { move r => r.end() }
+    std.Vec.drain_with(move open) { move o => let Open { engine, request, recognizer, task } = o; task.release(); engine.release(); request.release(); recognizer.release() }
+    // The system may still say something about a session that was cancelled, so the list has to stay.
+    let _ = letters.into_ref()
+}

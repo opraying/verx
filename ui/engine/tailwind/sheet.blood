@@ -1,0 +1,361 @@
+/// Compiled rules as CSS: selectors, wrapping at-rules, and a deduplicated stylesheet in cascade order.
+/// Ported from `opraying/tailwind/Tailwind/{css,css_options}.mbt`.
+namespace tailwind
+
+/// How `dark:` is written: under a `.dark` ancestor, as `:where(.dark, .dark *)` which adds no specificity,
+/// or by the system preference.
+@derive(Eq, Copy)
+pub enum DarkStrategy {
+    ClassLegacy,
+    ClassWhere,
+    Media,
+}
+
+@derive(Eq, Copy)
+pub struct TailwindSheetOptions {
+    pub include_theme_vars: bool,
+    pub include_preflight: bool,
+    pub use_layers: bool,
+    pub include_properties: bool,
+    pub dark_strategy: DarkStrategy,
+    pub hover_media: bool,
+}
+
+pub fn TailwindSheetOptions.default() -> TailwindSheetOptions {
+    TailwindSheetOptions {
+        include_theme_vars: false,
+        include_preflight: false,
+        use_layers: false,
+        include_properties: false,
+        dark_strategy: .ClassLegacy,
+        hover_media: false,
+    }
+}
+
+pub fn css_escape_class(token: str) -> str {
+    let n = token.len()
+    if (n == 0) { return "" }
+    let out = std.bytes.Bytes.with_capacity(n + 8)
+    for i in 0..n {
+        let b = token.byte(i)
+        if (i == 0 && b >= '0' && b <= '9') {
+            out.push_str("\\3")
+            out.push_byte(b)
+            out.push_byte(' ')
+        } else if (b == ':' || b == '/' || b == '.' || b == '[' || b == ']' ||
+            b == '(' || b == ')' || b == '!' || b == '@' || b == '%' ||
+            b == '#' || b == ',' || b == '*' || b == '>' || b == '=' ||
+            b == '&' || b == ' ' || b == '\\' || b == '"' || b == '\'' ||
+            b == '+' || b == '<' || b == '~' || b == '$' || b == '^' ||
+            b == '{' || b == '}' || b == ';' || b == '?') {
+            out.push_byte('\\')
+            out.push_byte(b)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    ascii_str(out)
+}
+
+// ── Selectors ────────────────────────────────────────────────────────────────
+
+priv const STATE_SELECTORS: [(u32, str); 22] = [
+    (TW_STATE_EMPTY, ":empty"),
+    (TW_STATE_REQUIRED, ":required"),
+    (TW_STATE_READ_ONLY, ":read-only"),
+    (TW_STATE_PLACEHOLDER_SHOWN, ":placeholder-shown"),
+    (TW_STATE_AUTOFILL, ":autofill"),
+    (TW_STATE_CHECKED, ":checked"),
+    (TW_STATE_INDETERMINATE, ":indeterminate"),
+    (TW_STATE_SELECTED, "[data-selected]"),
+    (TW_STATE_FOCUS_WITHIN, ":focus-within"),
+    (TW_STATE_HOVERED, ":hover"),
+    (TW_STATE_FOCUSED, ":focus"),
+    (TW_STATE_FOCUS_VISIBLE, ":focus-visible"),
+    (TW_STATE_PRESSED, ":active"),
+    (TW_STATE_DISABLED, ":disabled"),
+    (TW_STATE_INERT, ":is([inert], [inert] *)"),
+    (TW_STATE_EXPANDED, "[aria-expanded=\"true\"]"),
+    (TW_STATE_ARIA_PRESSED, "[aria-pressed=\"true\"]"),
+    (TW_STATE_BUSY, "[aria-busy=\"true\"]"),
+    (TW_STATE_INVALID, ":invalid"),
+    (TW_STATE_ARIA_INVALID, "[aria-invalid=\"true\"]"),
+    (TW_STATE_OPEN, ":is([open], :popover-open, [data-open])"),
+    (TW_STATE_WINDOW_INACTIVE, "[data-window-inactive]"),
+]
+
+priv const POSITION_SELECTORS: [(u32, str); 5] = [
+    (TW_POS_FIRST, ":first-child"),
+    (TW_POS_LAST, ":last-child"),
+    (TW_POS_ONLY, ":only-child"),
+    (TW_POS_ODD, ":nth-child(odd)"),
+    (TW_POS_EVEN, ":nth-child(even)"),
+]
+
+priv fn write_states(mut out: std.bytes.Bytes, states: u32) {
+    for (bit, css) in STATE_SELECTORS {
+        if (states & bit) != 0u32 { out.push_str(css) }
+    }
+}
+
+/// `.group` or `.group\/name`.
+priv fn marker_selector(marker: str, name: str) -> str {
+    if name.is_empty() { ".$marker" } else { ".$marker\\/${css_escape_class(name)}" }
+}
+
+priv fn write_relative(mut out: std.bytes.Bytes, marker: str, link: str, states: Option<RelState>, selectors: Vec<RelSelector>) {
+    if states is .Some(rel) {
+        out.push_str(marker_selector(marker, rel.name))
+        write_states(mut out, rel.states)
+        out.push_str(link)
+    }
+    for s in selectors { out.push_str("${marker_selector(marker, s.name)}:is(${s.css})$link") }
+}
+
+priv fn write_attrs(mut out: std.bytes.Bytes, kind: str, attrs: Vec<AttrMatch>) {
+    for a in attrs {
+        out.push_str(match a.val { .Some(v) => "[$kind-${a.key}=\"$v\"]", .None => "[$kind-${a.key}]" })
+    }
+}
+
+/// The selector of a rule on `base`. `children` puts it on all children but the last.
+priv fn build_selector(base: str, cond: VariantCondition, children: bool, dark: DarkStrategy) -> str {
+    let out = std.bytes.Bytes.with_capacity(base.len() + 64)
+    if dark == .ClassLegacy && cond.dark is .Some(on) { out.push_str(if on { ".dark " } else { ":root:not(.dark) " }) }
+    if cond.rtl is .Some(on) { out.push_str(if on { "[dir=\"rtl\"] " } else { "[dir=\"ltr\"] " }) }
+    for css in cond.ancestor_selectors { out.push_str(":where($css) ") }
+    write_relative(mut out, "group", " ", cond.group, cond.group_selectors)
+    write_relative(mut out, "peer", " ~ ", cond.peer, cond.peer_selectors)
+    out.push_str(base)
+    write_states(mut out, cond.states)
+    // `enabled:` itself. An interaction state excludes disabled controls without saying so.
+    let negated_in_place = for css in cond.extra_pseudos { if css == ":not(:disabled)" { break true } } else { false }
+    if (cond.not_states & TW_STATE_DISABLED) != 0u32 && (cond.states & TW_STATE_INTERACTION) == 0u32 && !negated_in_place {
+        out.push_str(":enabled")
+    }
+    for (bit, css) in POSITION_SELECTORS {
+        if (cond.position & bit) != 0u32 { out.push_str(css) }
+    }
+    write_attrs(mut out, "data", cond.data_attrs)
+    write_attrs(mut out, "aria", cond.aria_attrs)
+    for css in cond.extra_pseudos { out.push_str(css) }
+    let sel = ascii_str(out)
+    for css in cond.arbitrary_variants {
+        sel = if css.contains("&") { std.text.replace(css, "&", sel) } else { "$sel$css" }
+    }
+    if dark == .ClassWhere && cond.dark is .Some(on) {
+        sel = if on { "$sel:where(.dark, .dark *)" } else { "$sel:where(:not(.dark, .dark *))" }
+    }
+    if cond.child_scope == 1 { sel = "$sel > *" }
+    if cond.child_scope == 2 { sel = "$sel *" }
+    if children { ":where($sel > :not(:last-child))" } else { sel }
+}
+
+/// The at-rules around the rule, outermost first.
+priv fn wrapping_rules(cond: VariantCondition, dark: DarkStrategy, hover_media: bool) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    // On the web a fine pointer that hovers is a desktop.
+    for (what, so) in cond.platform {
+        if what != .Mobile && what != .Kind(.Desktop) { continue }
+        out.push(if (what == .Mobile) != so { "@media (hover: hover) and (pointer: fine)" } else { "@media not all and (hover: hover) and (pointer: fine)" })
+    }
+    if cond.touch is .Some(on) { out.push("@media (pointer: ${if on { "coarse" } else { "fine" }})") }
+    if cond.print_media { out.push("@media print") }
+    if cond.forced_colors { out.push("@media (forced-colors: active)") }
+    if cond.contrast_more is .Some(on) { out.push("@media (prefers-contrast: ${if on { "more" } else { "less" }})") }
+    if cond.reduce_motion is .Some(on) { out.push("@media (prefers-reduced-motion: ${if on { "reduce" } else { "no-preference" }})") }
+    if cond.landscape is .Some(on) { out.push("@media (orientation: ${if on { "landscape" } else { "portrait" }})") }
+    push_width_rules(mut out, "@media", cond.min_width, cond.max_width)
+    push_width_rules(mut out, "@container", cond.container_min_width, cond.container_max_width)
+    let i = cond.container_queries.len()
+    while i > 0 {
+        i = i - 1
+        let q = cond.container_queries[i]
+        push_width_rules(mut out, "@container ${q.name}", q.min_width, q.max_width)
+    }
+    if dark == .Media && cond.dark is .Some(on) { out.push("@media (prefers-color-scheme: ${if on { "dark" } else { "light" }})") }
+    if cond.states & TW_STATE_STARTING != 0u32 { out.push("@starting-style") }
+    let k = cond.at_rules.len()
+    while k > 0 {
+        k = k - 1
+        out.push(cond.at_rules[k].clone())
+    }
+    if hover_media && (cond.states & TW_STATE_HOVERED) != 0u32 { out.push("@media (hover: hover)") }
+    out
+}
+
+priv fn push_width_rules(mut out: Vec<str>, query: str, min: Option<f64>, max: Option<f64>) {
+    if max is .Some(w) { out.push("$query (max-width: ${fmt_num(w)}px)") }
+    if min is .Some(w) { out.push("$query (min-width: ${fmt_num(w)}px)") }
+}
+
+// ── Rules ────────────────────────────────────────────────────────────────────
+
+/// The rule on `base`, or nothing when it never applies on the web.
+pub fn CompiledRule.css_on(rule: CompiledRule, base: str, design: DesignSystemSpec, dark: DarkStrategy, hover_media: bool) -> Option<str> {
+    // A style sheet is for a browser, and that says no more of itself than whether it is a desktop.
+    let web = platform.Platform.of(.Web, platform.Version {})
+    for (what, so) in rule.cond.platform { if what != .Mobile && what != .Kind(.Desktop) && web.meets(what) != so { return .None } }
+    // CSS has nothing for an element on its way out: it is gone.
+    if rule.cond.states & TW_STATE_LEAVING != 0u32 { return .None }
+    let block = CssBlock.new(rule.important)
+    let children = false
+    for d in rule.decls {
+        if d.styles_children() { children = true }
+        d.write_css(design, mut block)
+    }
+    if block.is_empty() { return .None }
+    let out = std.bytes.Bytes.with_capacity(192)
+    let wraps = wrapping_rules(rule.cond, dark, hover_media)
+    for w in wraps { out.push_str("$w { ") }
+    out.push_str("${build_selector(base, rule.cond, children, dark)} { ${block.text()} }")
+    for _w in wraps { out.push_str(" }") }
+    .Some(ascii_str(out))
+}
+
+pub fn CompiledRule.to_css(rule: CompiledRule, design: DesignSystemSpec, dark: DarkStrategy, hover_media: bool) -> Option<str> {
+    rule.css_on(".${css_escape_class(rule.token)}", design, dark, hover_media)
+}
+
+pub fn CompiledClassList.to_css_rules(compiled: CompiledClassList, design: DesignSystemSpec) -> Vec<str> {
+    let out: Vec<str> = Vec.new()
+    for rule in compiled.rules {
+        if rule.to_css(design, .ClassLegacy, false) is .Some(css) { out.push(css) }
+    }
+    out
+}
+
+/// 0 for what sets a whole box, 1 for an axis, 2 for one side: `p-2` comes before `px-4` before `pt-1`.
+priv fn rule_property_layer(rule: CompiledRule) -> i32 {
+    let edges: u64 = 0
+    let flex_parts: u64 = 0
+    let gaps: u64 = 0
+    let layer: i32 = 2
+    let sized = false
+    for d in rule.decls {
+        let own: i32 = match d {
+            .Padding(_, _) | .Margin(_, _) | .Inset(_, _) => { edges = edges + 1; 2 },
+            .Gap(_, _) => { gaps = gaps + 1; 2 },
+            .FlexGrow(_) | .FlexShrink(_) | .FlexBasis(_) => { flex_parts = flex_parts + 1; 2 },
+            // `size-*` and `text-*` set two properties at once.
+            .Height(_) | .LineHeight(.Default(_)) => { if sized { layer = 0 }; 2 },
+            .Width(_) | .FontSize(_) | .FontRem(_) => { sized = true; 2 },
+            .Overflow(_) | .Truncate | .PlaceContent(_) | .PlaceItems(_) | .PlaceSelf(_) | .TransitionDefault(_) | .TransitionSpring(_) | .TransitionCurve(_)
+            | .TransitionProperty(_) | .TransitionEach(_) => 0,
+            // The lines of their own are said over these.
+            .GridSpan(_, _) | .GridLines(_, _, _) => 0,
+            .CornerRadius(mask, _) | .CornerFit(mask, _) => match mask {
+                .All => 0,
+                .Top | .Right | .Bottom | .Left | .Start | .End => 1,
+                _ => 2,
+            },
+            .BorderWidth(side, _) | .BorderColor(side, _) | .SafeAreaPadding(side, _) => match side {
+                .All => 0,
+                .Horizontal | .Vertical => 1,
+                _ => 2,
+            },
+            .TextShadow(_) => 2,
+            .Css(name, _) => css_property_layer(name),
+            _ => 2,
+        }
+        if own < layer { layer = own }
+    }
+    if edges >= 4 || gaps >= 2 || flex_parts >= 2 { return 0 }
+    if edges == 2 && layer > 1 { 1 } else { layer }
+}
+
+priv fn css_property_layer(name: str) -> i32 {
+    match name {
+        "scroll-margin" | "scroll-padding" | "overscroll-behavior" | "background" | "mask" | "border-spacing" | "text-shadow" => 0,
+        "scroll-margin-inline" | "scroll-margin-block" | "scroll-padding-inline" | "scroll-padding-block" => 1,
+        _ => 2,
+    }
+}
+
+// ── Stylesheet ───────────────────────────────────────────────────────────────
+
+priv struct SheetEntry {
+    rule: CompiledRule,
+    layer: i32,
+}
+
+/// Every rule once, sorted as Tailwind sorts them.
+pub struct TailwindSheet {
+    design: DesignSystemSpec,
+    seen: std.Set<str>,
+    entries: Vec<SheetEntry>,
+}
+
+pub fn TailwindSheet.new(move design: DesignSystemSpec) -> TailwindSheet {
+    TailwindSheet { design, seen: std.Set.new(), entries: Vec.new() }
+}
+
+pub fn TailwindSheet.default() -> TailwindSheet { TailwindSheet.new(default_design_system()) }
+
+pub fn TailwindSheet.add_compiled(mut sheet: TailwindSheet, compiled: CompiledClassList) {
+    for rule in compiled.rules {
+        if !std.Set.insert_str_view(mut sheet.seen, rule.token) { continue }
+        sheet.entries.push(SheetEntry { rule: rule.clone(), layer: rule_property_layer(rule) })
+    }
+}
+
+pub fn TailwindSheet.add_classes(mut sheet: TailwindSheet, classes: str) {
+    sheet.add_compiled(parse_tw_classes(classes, sheet.design))
+}
+
+pub fn TailwindSheet.rule_count(sheet: TailwindSheet) -> u64 { sheet.entries.len() }
+
+pub fn TailwindSheet.clear(mut sheet: TailwindSheet) {
+    sheet.seen.clear()
+    sheet.entries.clear()
+}
+
+priv fn SheetEntry.compare(a: SheetEntry, b: SheetEntry) -> std.Ordering {
+    let by_rank = a.rule.compare(b.rule)
+    let c = if by_rank != 0 { by_rank } else if a.layer != b.layer { a.layer - b.layer } else { cmp_str_lex(a.rule.token, b.rule.token) }
+    if c < 0 { .Less } else if c > 0 { .Greater } else { .Equal }
+}
+
+priv fn TailwindSheet.uses_animation(sheet: TailwindSheet, name: str) -> bool {
+    for e in sheet.entries {
+        for d in e.rule.decls {
+            if d is .Animation(css) && parse_animations(sheet.design, css, []).any({ t => t.name == name }) { return true }
+        }
+    }
+    false
+}
+
+/// `css` in a cascade layer, or as it is.
+priv fn push_layer(mut out: std.bytes.Bytes, name: str, css: str, layered: bool) {
+    if layered { out.push_str("@layer $name {\n$css}\n") } else { out.push_str(css) }
+}
+
+pub fn TailwindSheet.to_css_with_options(sheet: TailwindSheet, opts: TailwindSheetOptions) -> str {
+    let order: Vec<u64> = Vec.new()
+    for i in 0..sheet.entries.len() { order.push(i) }
+    order.sort_by(|a: u64, b: u64| -> std.Ordering { sheet.entries[a].compare(sheet.entries[b]) })
+    let rules = std.bytes.Bytes.with_capacity(sheet.entries.len() * 128)
+    for i in order {
+        if sheet.entries[i].rule.to_css(sheet.design, opts.dark_strategy, opts.hover_media) is .Some(css) {
+            rules.push_str(css)
+            rules.push_byte('\n')
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(rules.len() + 1024)
+    if opts.use_layers { out.push_str("@layer theme, base, components, utilities;\n") }
+    if opts.include_theme_vars { push_layer(mut out, "theme", "${sheet.design.to_css_variables_stylesheet()}\n", opts.use_layers) }
+    if opts.include_preflight { push_layer(mut out, "base", preflight_css(), opts.use_layers) }
+    push_layer(mut out, "utilities", ascii_str(rules), opts.use_layers)
+    if opts.include_properties { out.push_str(at_properties_css()) }
+    for name in TAILWIND_KEYFRAMES {
+        if sheet.uses_animation(name) { out.push_str(sheet.design.keyframes_rule(name)) }
+    }
+    for name in sorted_keys(sheet.design.tokens.keyframes) {
+        if !TAILWIND_KEYFRAMES.any({ n => n == name }) && sheet.uses_animation(name) { out.push_str(sheet.design.keyframes_rule(name)) }
+    }
+    ascii_str(out)
+}
+
+pub fn TailwindSheet.to_css(sheet: TailwindSheet) -> str {
+    sheet.to_css_with_options(TailwindSheetOptions.default())
+}

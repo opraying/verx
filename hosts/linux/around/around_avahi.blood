@@ -1,0 +1,299 @@
+/// The local network of a Linux desktop, by the service that has it there: Avahi, which is asked over the bus.
+///
+/// ```blood
+/// provide { ui_gtk.NoPages, ui_gtk.GTK, around_avahi.Avahi } { app() }
+/// ```
+///
+/// Each answer of Avahi may need another question, which is asked when the app looks: so it has to ask `now` or `standing` when
+/// `around.CHANGED` rings.
+namespace around_avahi
+
+const AVAHI: str = "org.freedesktop.Avahi"
+/// Of version 0.8: what is found is only told after `Start`, so nothing is missed.
+const SERVER: str = "org.freedesktop.Avahi.Server2"
+const BROWSER: str = "org.freedesktop.Avahi.ServiceBrowser"
+const GROUP: str = "org.freedesktop.Avahi.EntryGroup"
+const NO_AVAHI: str = "Avahi does not run here, which finds things in the network"
+
+pub layer Avahi: around.Around needs { ui_gtk.Kit, ui_gtk.Views } {
+    let quay: std.sync.Mutex<Quay> = std.sync.Mutex.new(Quay {});
+    defer closed(quay);
+    fn look(kind: str) fails { trouble.Trouble } {
+        if !around.is_kind(kind) { fail trouble.failed("$kind is no kind of service") }
+        if quay.with({ mut q => q.begin() }) is .Some(why) { fail why.clone() }
+        quay.with { mut q => { if q.look_at(kind) is .None { q.looks.push(Look { kind: kind.clone() }); q.wants.push(.Browser(kind.clone())) }; q.go_on() } }
+    }
+    fn now(kind: str) -> Option<Vec<around.Offer>> fails { trouble.Trouble } { let got = quay.with { mut q => { q.go_on(); q.now(kind) } }; got? }
+    fn find_out(kind: str, name: str) { quay.with { mut q => { q.wants.push(.Address(kind.clone(), name.clone())); q.go_on() } } }
+    fn look_away(kind: str) { quay.with { mut q => q.look_away(kind) } }
+    fn stand(o: around.Offer) fails { trouble.Trouble } {
+        if o.fault() is .Some(why) { fail trouble.failed(why) }
+        if quay.with({ mut q => q.begin() }) is .Some(why) { fail why.clone() }
+        quay.with { mut q => { q.withdraw(o.kind); q.stands.push(Stand { offer: o.clone() }); q.wants.push(.Group(o.kind.clone())); q.go_on() } }
+    }
+    fn standing(kind: str) -> around.Standing { quay.with { mut q => { q.go_on(); q.standing(kind) } } }
+    fn withdraw(kind: str) { quay.with { mut q => q.withdraw(kind) } }
+}
+
+fn closed(quay: std.sync.Mutex<Quay>) needs { ui_gtk.Kit } { quay.with { mut q => q.end() } }
+
+/// Something that was seen in one of the networks of the computer.
+@derive(Eq)
+struct Seen { way: i32, protocol: i32, name: str, domain: str }
+
+struct Look { kind: str, browser: Option<ui_gtk.Other> = .None, seen: Vec<Seen> = [], known: Vec<around.Offer> = [], no: Option<trouble.Trouble> = .None }
+
+struct Stand { offer: around.Offer, group: Option<ui_gtk.Other> = .None, standing: around.Standing = .Waiting }
+
+/// A question to the server. One at a time, so that one knows whose the answer is.
+enum Want { Browser(str), Group(str), Address(str, str), OtherName(str) }
+
+struct Quay {
+    begun: bool = false
+    server: Option<ui_gtk.Other> = .None
+    /// It ran when it was looked at last.
+    alive: bool = false
+    looks: Vec<Look> = []
+    stands: Vec<Stand> = []
+    wants: Vec<Want> = []
+    flying: Option<Want> = .None
+}
+
+/// Whether there can be a server at all; if not, why.
+fn Quay.begin(mut q: Quay) -> Option<trouble.Trouble> needs { ui_gtk.Kit } {
+    if q.begun { return if q.server is .Some(s) && !s.is_here() { .Some(trouble.missing(NO_AVAHI)) } else { .None } }
+    if !can_be_there() { return .Some(trouble.missing(NO_AVAHI)) }
+    q.begun = true
+    ui_gtk.meet(.System, AVAHI, "/", SERVER, around.CHANGED)
+    .None
+}
+
+/// The bus itself knows, and answers at once.
+fn can_be_there() -> bool needs { ui_gtk.Kit } {
+    try {
+        let bus = gio.bus_get_sync(.System, .None)?
+        defer bus.release()
+        for what in ["ListNames", "ListActivatableNames"] {
+            let r = bus.get().call_sync(.Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", "org.freedesktop.DBus", what, .None, .None, std.Flags.empty(), 1000, .None)?
+            let all = r.get().print(false)
+            r.release()
+            if all.contains("'$AVAHI'") { return true }
+        }
+        false
+    } catch { glib.GError { .. } => false }
+}
+
+fn Quay.look_at(q: Quay, kind: str) -> Option<u64> { for i in 0..q.looks.len() { if q.looks[i].kind == kind { return .Some(i) } }; .None }
+fn Quay.stand_at(q: Quay, kind: str) -> Option<u64> { for i in 0..q.stands.len() { if q.stands[i].offer.kind == kind { return .Some(i) } }; .None }
+
+/// Takes what was said, and asks what follows from it.
+fn Quay.go_on(mut q: Quay) needs { ui_gtk.Kit, ui_gtk.Views } {
+    for s in ui_gtk.Views.said(around.CHANGED) {
+        if s.result is .Some(r) { q.answered(r) } else if !s.name.is_empty() { q.hear(s.path, s.name, s.about) }
+    }
+    q.notice_server()
+    q.ask()
+}
+
+/// A server that begins again knows nothing of what was asked before.
+fn Quay.notice_server(mut q: Quay) needs { ui_gtk.Kit } {
+    let here = q.server is .Some(s) && s.is_here()
+    if here == q.alive { return }
+    q.alive = here
+    if !here { return }
+    q.flying = .None
+    q.wants.clear()
+    for l in mut q.looks { if l.browser is .Some(b) { b.leave() }; l.browser = .None; l.seen.clear(); l.no = .None; q.wants.push(.Browser(l.kind.clone())) }
+    for s in mut q.stands { if s.group is .Some(g) { g.leave() }; s.group = .None; s.standing = .Waiting; q.wants.push(.Group(s.offer.kind.clone())) }
+}
+
+fn Quay.ask(mut q: Quay) needs { ui_gtk.Kit } {
+    let .Some(server) = q.server else { return }
+    while q.alive && q.flying is .None && !q.wants.is_empty() {
+        let want = q.wants[0].clone()
+        let _ = try q.wants.remove(0)
+        match want {
+            // In all networks, for both kinds of addresses, in the usual domain.
+            .Browser(kind) => server.ask("ServiceBrowserPrepare", "(iissu)", "(-1, -1, ${ui_gtk.quoted(kind)}, '', 0)", around.CHANGED)
+            .Group(_) => server.ask("EntryGroupNew", "", "", around.CHANGED)
+            .Address(kind, name) => {
+                let .Some(s) = q.best(kind, name) else { continue }
+                server.ask("ResolveService", "(iisssiu)", "(${s.way}, ${s.protocol}, ${ui_gtk.quoted(name)}, ${ui_gtk.quoted(kind)}, ${ui_gtk.quoted(s.domain)}, -1, 0)", around.CHANGED)
+            }
+            .OtherName(kind) => {
+                let .Some(i) = q.stand_at(kind) else { continue }
+                server.ask("GetAlternativeServiceName", "(s)", "(${ui_gtk.quoted(q.stands[i].offer.name)},)", around.CHANGED)
+            }
+        }
+        q.flying = .Some(want)
+    }
+}
+
+/// The same thing is seen once in each network. An old address can be used everywhere: 0 is IPv4.
+fn Quay.best(q: Quay, kind: str, name: str) -> Option<Seen> {
+    let i = q.look_at(kind) ?? return .None
+    let best: Option<Seen> = .None
+    for s in q.looks[i].seen { if s.name == name && (best is .None || s.protocol == 0) { if best is .Some(b) && b.protocol == 0 { continue }; best = .Some(s.clone()) } }
+    best
+}
+
+fn Quay.answered(mut q: Quay, result: glib.Ref) needs { ui_gtk.Kit } {
+    if q.server is .Some(s) && s.is_from(result) {
+        let want = std.mem.take(mut q.flying)
+        try {
+            let v = s.answered(result)?
+            defer v.release()
+            match want {
+                .Some(.Browser(_)) => ui_gtk.meet(.System, AVAHI, ui_gtk.text_in(v.get(), 0), BROWSER, around.CHANGED)
+                .Some(.Group(_)) => ui_gtk.meet(.System, AVAHI, ui_gtk.text_in(v.get(), 0), GROUP, around.CHANGED)
+                .Some(.Address(kind, name)) => if q.look_at(kind) is .Some(i) { let o = offer_of(kind, name, v.get()); q.looks[i].known.retain { k => k.name != name }; q.looks[i].known.push(o) }
+                .Some(.OtherName(kind)) => if q.stand_at(kind) is .Some(i) { q.stands[i].offer.name = ui_gtk.text_in(v.get(), 0); q.offer(i) }
+                .None => {}
+            }
+            // The object that comes now belongs to this one, so nothing else is asked before it is here.
+            if want is .Some(.Browser(_)) || want is .Some(.Group(_)) { q.flying = want }
+        } catch { glib.GError { message, .. } => match want {
+            .Some(.Browser(kind)) => if q.look_at(kind) is .Some(i) { q.looks[i].no = .Some(trouble.failed(message)) }
+            .Some(.Group(kind)) | .Some(.OtherName(kind)) => if q.stand_at(kind) is .Some(i) { q.stands[i].standing = .Not(trouble.failed(message)) }
+            _ => {}
+        } }
+        return
+    }
+    for i in 0..q.stands.len() { if q.stands[i].group is .Some(g) && g.is_from(result) {
+        try { let v = g.answered(result)?; v.release(); g.ask("Commit", "", "", "") } catch { glib.GError { message, .. } => q.trouble(i, message) }
+        return
+    } }
+    q.arrived(result)
+}
+
+/// The server, a browser, or a group is there.
+fn Quay.arrived(mut q: Quay, result: glib.Ref) needs { ui_gtk.Kit } {
+    let other = try { ui_gtk.met(result, around.CHANGED)? } catch { glib.GError { .. } => { if q.server is .None { q.begun = false; for l in mut q.looks { l.no = .Some(trouble.missing(NO_AVAHI)) }; for s in mut q.stands { s.standing = .Not(trouble.missing(NO_AVAHI)) } }; return } }
+    if other.kind() == SERVER {
+        q.server = .Some(other)
+        if !other.is_here() { for l in mut q.looks { l.no = .Some(trouble.missing(NO_AVAHI)) }; for s in mut q.stands { s.standing = .Not(trouble.missing(NO_AVAHI)) } }
+        return
+    }
+    let want = std.mem.take(mut q.flying)
+    if other.kind() == BROWSER && want is .Some(.Browser(kind)) && q.look_at(kind) is .Some(i) {
+        q.looks[i].browser = .Some(other)
+        other.ask("Start", "", "", "")
+    } else if other.kind() == GROUP && want is .Some(.Group(kind)) && q.stand_at(kind) is .Some(i) {
+        q.stands[i].group = .Some(other)
+        q.offer(i)
+    } else {
+        // Nobody wants it any more.
+        other.ask("Free", "", "", "")
+        other.leave()
+    }
+}
+
+fn Quay.offer(mut q: Quay, i: u64) needs { ui_gtk.Kit } {
+    let .Some(g) = q.stands[i].group else { return }
+    let o = q.stands[i].offer.clone()
+    q.stands[i].standing = .Waiting
+    g.ask("AddService", "(iiussssqaay)", "(-1, -1, 0, ${ui_gtk.quoted(o.name)}, ${ui_gtk.quoted(o.kind)}, '', '', ${o.port}, ${notes_text(o.notes)})", around.CHANGED)
+}
+
+/// Avahi would not have it. A name that is taken becomes another one.
+fn Quay.trouble(mut q: Quay, i: u64, why: str) needs { ui_gtk.Kit } {
+    if why.contains("ollision") {
+        if q.stands[i].group is .Some(g) { g.ask("Reset", "", "", "") }
+        q.wants.push(.OtherName(q.stands[i].offer.kind.clone()))
+    } else { q.stands[i].standing = .Not(trouble.failed(why)) }
+}
+
+fn Quay.hear(mut q: Quay, path: str, name: str, about: str) needs { ui_gtk.Kit } {
+    match name {
+        "ItemNew" | "ItemRemove" => {
+            let .Some(v) = ui_gtk.value_of("(iisssu)", about) else { return }
+            defer v.release()
+            let s = Seen { way: ui_gtk.number_in(v.get(), 0), protocol: ui_gtk.number_in(v.get(), 1), name: ui_gtk.text_in(v.get(), 2), domain: ui_gtk.text_in(v.get(), 4) }
+            let .Some(i) = q.look_at(ui_gtk.text_in(v.get(), 3)) else { return }
+            q.looks[i].seen.retain { o => o != s }
+            if name == "ItemNew" { q.looks[i].seen.push(s.clone()) }
+            // It may be somewhere else when it comes again.
+            if !q.looks[i].seen.any({ o => o.name == s.name }) { q.looks[i].known.retain { k => k.name != s.name } }
+        }
+        "Failure" => for l in mut q.looks { if l.browser is .Some(b) && b.path() == path { l.no = .Some(trouble.failed("Avahi cannot look for this")) } }
+        "StateChanged" => {
+            let .Some(v) = ui_gtk.value_of("(is)", about) else { return }
+            let (state, why) = (ui_gtk.number_in(v.get(), 0), ui_gtk.text_in(v.get(), 1))
+            v.release()
+            for i in 0..q.stands.len() { if q.stands[i].group is .Some(g) && g.path() == path { match state {
+                2 => q.stands[i].standing = .Open(q.stands[i].offer.name.clone())
+                // Somebody else had the name first.
+                3 => q.trouble(i, "collision")
+                4 => q.stands[i].standing = .Not(trouble.failed(why))
+                _ => {}
+            } } }
+        }
+        _ => {}
+    }
+}
+
+fn Quay.now(q: Quay, kind: str) -> Result<Option<Vec<around.Offer>>, trouble.Trouble> {
+    let l = q.looks[q.look_at(kind) ?? return .Ok(.None)]
+    if l.no is .Some(why) { return .Err(why.clone()) }
+    let out: Vec<around.Offer> = []
+    for s in l.seen {
+        if out.any({ o => o.name == s.name }) { continue }
+        let one = around.Offer { name: s.name.clone(), kind: kind.clone() }
+        for k in l.known { if k.name == s.name { one = k.clone() } }
+        out.push(one)
+    }
+    around.by_name(mut out)
+    .Ok(.Some(out))
+}
+
+fn Quay.standing(q: Quay, kind: str) -> around.Standing { if q.stand_at(kind) is .Some(i) { q.stands[i].standing.clone() } else { .Nothing } }
+
+fn Quay.look_away(mut q: Quay, kind: str) needs { ui_gtk.Kit } {
+    for l in q.looks { if l.kind == kind && l.browser is .Some(b) { let_go(b) } }
+    q.looks.retain { l => l.kind != kind }
+}
+
+fn Quay.withdraw(mut q: Quay, kind: str) needs { ui_gtk.Kit } {
+    for s in q.stands { if s.offer.kind == kind && s.group is .Some(g) { let_go(g) } }
+    q.stands.retain { s => s.offer.kind != kind }
+}
+
+fn let_go(o: ui_gtk.Other) needs { ui_gtk.Kit } { o.ask("Free", "", "", ""); o.leave() }
+
+fn Quay.end(mut q: Quay) needs { ui_gtk.Kit } {
+    for l in q.looks { if l.browser is .Some(b) { let_go(b) } }
+    for s in q.stands { if s.group is .Some(g) { let_go(g) } }
+    if q.server is .Some(s) { s.leave() }
+    q = Quay {}
+}
+
+/// What Avahi found out about `name`: (interface, protocol, name, type, domain, host, protocol of the address, address, port, notes, flags).
+fn offer_of(kind: str, name: str, v: glib.Variant) -> around.Offer needs { ui_gtk.Kit } {
+    let (host, address, port) = (ui_gtk.text_in(v, 5), ui_gtk.text_in(v, 7), v.child_value(8))
+    let o = around.Offer { name: name.clone(), kind: kind.clone(), host: if address.is_empty() || address.lower().starts_with("fe80") { host } else { address }, port: port.get().get_uint16() }
+    port.release()
+    let notes = v.child_value(9)
+    for i in 0..notes.get().n_children() {
+        let one = notes.get().child_value(i)
+        let bytes: Vec<u8> = []
+        for k in 0..one.get().n_children() { let b = one.get().child_value(k); bytes.push(b.get().get_byte()); b.release() }
+        one.release()
+        o.notes.push(note_of(std.text.from_utf8_lossy(bytes)))
+    }
+    notes.release()
+    std.Vec.sort_by(mut o.notes) { a, b => std.bytes.cmp(std.bytes.of_str(a.0), std.bytes.of_str(b.0)) }
+    o
+}
+
+/// "key=value", or only a key.
+fn note_of(text: str) -> (str, str) {
+    for i in 0..text.len() { if text.byte(i) == '=' { return ("${text[0..i]}", "${text[i + 1..text.len()]}") } }
+    (text.clone(), "")
+}
+
+/// Bytes in a value: other letters than those of ASCII are more than one.
+fn notes_text(notes: [(str, str)]) -> str {
+    let all: Vec<str> = []
+    for (key, value) in notes { all.push("[${std.text.join(["byte $b" for b in std.bytes.of_str("$key=$value")], ", ")}]") }
+    "@aay [${std.text.join(all, ", ")}]"
+}

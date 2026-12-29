@@ -1,0 +1,212 @@
+/// What the app plays, for the panel of the desktop, the locked screen and the media keys: they ask over the bus, by the interface
+/// org.mpris.MediaPlayer2.
+///
+/// ```blood
+/// provide { ui_gtk.NoPages, ui_gtk.GTK, playing_mpris.Bus } { app() }
+/// ```
+namespace playing_mpris
+
+const PATH: str = "/org/mpris/MediaPlayer2"
+const APP: str = "org.mpris.MediaPlayer2"
+const PLAYER: str = "org.mpris.MediaPlayer2.Player"
+const PROPERTIES: str = "org.freedesktop.DBus.Properties"
+
+/// The properties are calls to us as well, as those of a tray in `ui_gtk`.
+const XML: str = """
+<node>
+  <interface name="org.mpris.MediaPlayer2">
+    <method name="Raise"/><method name="Quit"/>
+    <property name="CanQuit" type="b" access="read"/><property name="CanRaise" type="b" access="read"/><property name="HasTrackList" type="b" access="read"/>
+    <property name="Identity" type="s" access="read"/><property name="DesktopEntry" type="s" access="read"/>
+    <property name="SupportedUriSchemes" type="as" access="read"/><property name="SupportedMimeTypes" type="as" access="read"/>
+  </interface>
+  <interface name="org.mpris.MediaPlayer2.Player">
+    <method name="Next"/><method name="Previous"/><method name="Pause"/><method name="PlayPause"/><method name="Stop"/><method name="Play"/>
+    <method name="Seek"><arg name="Offset" type="x" direction="in"/></method>
+    <method name="SetPosition"><arg name="TrackId" type="o" direction="in"/><arg name="Position" type="x" direction="in"/></method>
+    <method name="OpenUri"><arg name="Uri" type="s" direction="in"/></method>
+    <signal name="Seeked"><arg name="Position" type="x"/></signal>
+    <property name="PlaybackStatus" type="s" access="read"/><property name="Rate" type="d" access="read"/><property name="Metadata" type="a{sv}" access="read"/>
+    <property name="Volume" type="d" access="read"/><property name="Position" type="x" access="read"/>
+    <property name="MinimumRate" type="d" access="read"/><property name="MaximumRate" type="d" access="read"/>
+    <property name="CanGoNext" type="b" access="read"/><property name="CanGoPrevious" type="b" access="read"/><property name="CanPlay" type="b" access="read"/>
+    <property name="CanPause" type="b" access="read"/><property name="CanSeek" type="b" access="read"/><property name="CanControl" type="b" access="read"/>
+  </interface>
+  <interface name="org.freedesktop.DBus.Properties">
+    <method name="Get"><arg name="interface" type="s" direction="in"/><arg name="name" type="s" direction="in"/><arg name="value" type="v" direction="out"/></method>
+    <method name="GetAll"><arg name="interface" type="s" direction="in"/><arg name="values" type="a{sv}" direction="out"/></method>
+    <method name="Set"><arg name="interface" type="s" direction="in"/><arg name="name" type="s" direction="in"/><arg name="value" type="v" direction="in"/></method>
+    <signal name="PropertiesChanged"><arg name="interface" type="s"/><arg name="changed" type="a{sv}"/><arg name="gone" type="as"/></signal>
+  </interface>
+</node>
+"""
+
+pub layer Bus: playing.Players needs { ui_gtk.Kit, ui_gtk.Views } {
+    let deck: std.sync.Mutex<Deck> = std.sync.Mutex.new(Deck {});
+    defer closed(deck);
+    fn listen(in_a_row: bool) { deck.with { mut d => d.listen(in_a_row) } }
+    fn show(track: playing.Track, at: f64, moving: bool) { deck.with { mut d => d.show(track, at, moving) } }
+    fn wishes() -> Vec<playing.Wish> { deck.with { mut d => d.wishes() } }
+    fn end() { deck.with { mut d => d.end() } }
+}
+
+fn closed(deck: std.sync.Mutex<Deck>) needs { ui_gtk.Kit } { deck.with { mut d => d.end() } }
+
+struct Deck {
+    bus: Option<glib.Ref> = .None
+    grips: Vec<u32> = []
+    in_a_row: bool = false
+    track: playing.Track = playing.Track { title: "" }
+    /// Counts the tracks: each has a name of its own on the bus.
+    turn: u64 = 0
+    /// Where it was, and when that was.
+    at: f64 = 0.0
+    seen: f64 = 0.0
+    moving: bool = false
+    /// Something was shown.
+    known: bool = false
+}
+
+fn now() -> f64 needs { ui_gtk.Kit } { glib.monotonic_time().to_f64() / 1.0e6 }
+
+fn Deck.place(d: Deck) -> f64 needs { ui_gtk.Kit } {
+    let at = if d.moving { d.at + now() - d.seen } else { d.at }
+    if d.track.length > 0.0 { at.min(d.track.length) } else { at }
+}
+
+/// In millionths of a second.
+fn small(seconds: f64) -> i64 { std.f64.round(seconds * 1.0e6).to_i64() }
+
+/// Another app has the plain name if it is the same program once more, so the number of the process is in it.
+fn bus_name() -> str needs { ui_gtk.Kit } {
+    let name = glib.prgname() ?? "blood"
+    let own = ""
+    for i in 0..name.len() { own = "$own${if is_plain(name.byte(i)) { name[i..i + 1].clone() } else { "_" }}" }
+    let f = gio.File.new_for_path("/proc/self/stat")
+    defer f.release()
+    let number = try { let (bytes, _) = f.get().load_contents(.None)?; std.text.split(std.text.from_utf8_lossy(bytes), " ")[0].clone() } catch { glib.GError { .. } => "0" }
+    "$APP.${own}.instance$number"
+}
+
+fn is_plain(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '_' || c == '-' }
+
+fn Deck.listen(mut d: Deck, in_a_row: bool) needs { ui_gtk.Kit } {
+    d.end()
+    d.in_a_row = in_a_row
+    try {
+        let raw = gio.bus_get_sync(.Session, .None)?.into_ref()
+        d.bus = .Some(raw)
+        let bus = glib.Handle.wrap<gio.DBusConnection>(raw)
+        bus.set_exit_on_close(false)
+        d.grips = ui_gtk.serve(bus, XML, PATH, [APP, PLAYER, PROPERTIES], playing.WISHED)?
+        d.name(bus, "RequestName", "(su)", "(${ui_gtk.quoted(bus_name())}, 4)")
+    } catch { glib.GError { .. } => {} }
+}
+
+fn Deck.name(_d: Deck, bus: gio.DBusConnection, method: str, kind: str, text: str) needs { ui_gtk.Kit } {
+    let .Some(v) = ui_gtk.value_of(kind, text) else { return }
+    defer v.release()
+    bus.call(.Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", "org.freedesktop.DBus", method, .Some(v.get()), .None, std.Flags.empty(), -1, .None, ui_gtk.UNHEARD)
+}
+
+fn Deck.show(mut d: Deck, track: playing.Track, at: f64, moving: bool) needs { ui_gtk.Kit } {
+    let jumped = (d.place() - at).abs() > 1.0
+    let another = !d.known || track != d.track
+    let changed: Vec<str> = []
+    if another { d.turn += 1; d.track = track.clone(); changed.push("Metadata"); changed.push("CanSeek") }
+    if !d.known || moving != d.moving { changed.push("PlaybackStatus") }
+    d.known = true
+    d.at = at
+    d.seen = now()
+    d.moving = moving
+    if !changed.is_empty() { d.say(PROPERTIES, "PropertiesChanged", "(sa{sv}as)", "('$PLAYER', ${dictionary([p.clone() for p in d.about_player() if changed.contains(p.0)])}, [])") }
+    // The desktops count on by themselves, and do not ask.
+    if jumped && !another { d.say(PLAYER, "Seeked", "(x)", "(${small(at)},)") }
+}
+
+fn Deck.say(d: Deck, interface_name: str, name: str, kind: str, text: str) needs { ui_gtk.Kit } {
+    let .Some(raw) = d.bus else { return }
+    let .Some(v) = ui_gtk.value_of(kind, text) else { return }
+    let _ = try glib.Handle.wrap<gio.DBusConnection>(raw).emit_signal(.None, PATH, interface_name, name, .Some(v.get()))
+    v.release()
+}
+
+fn dictionary(said: [(str, str)]) -> str { "@a{sv} {${std.text.join(["'${s.0}': <${s.1}>" for s in said], ", ")}}" }
+
+fn about_app() -> Vec<(str, str)> needs { ui_gtk.Kit } {
+    let own = glib.prgname() ?? ""
+    [("CanQuit", "false"), ("CanRaise", "true"), ("HasTrackList", "false"), ("Identity", ui_gtk.quoted(glib.application_name() ?? own)), ("DesktopEntry", ui_gtk.quoted(own)), ("SupportedUriSchemes", "@as []"), ("SupportedMimeTypes", "@as []")]
+}
+
+fn Deck.track_path(d: Deck) -> str { "/org/blood/track/${d.turn}" }
+
+fn Deck.about_player(d: Deck) -> Vec<(str, str)> needs { ui_gtk.Kit } {
+    let t = d.track
+    let what: Vec<(str, str)> = [("mpris:trackid", "objectpath '${d.track_path()}'"), ("xesam:title", ui_gtk.quoted(t.title))]
+    if t.length > 0.0 { what.push(("mpris:length", "int64 ${small(t.length)}")) }
+    if !t.artist.is_empty() { what.push(("xesam:artist", "[${ui_gtk.quoted(t.artist)}]")) }
+    if !t.album.is_empty() { what.push(("xesam:album", ui_gtk.quoted(t.album))) }
+    let row = if d.in_a_row { "true" } else { "false" }
+    [
+        ("PlaybackStatus", if !d.known { "'Stopped'" } else if d.moving { "'Playing'" } else { "'Paused'" }), ("Rate", "1.0"), ("MinimumRate", "1.0"), ("MaximumRate", "1.0"), ("Volume", "1.0")
+        ("Metadata", if d.known { dictionary(what) } else { "@a{sv} {}" }), ("Position", "int64 ${small(d.place())}"), ("CanGoNext", row.clone()), ("CanGoPrevious", row)
+        ("CanPlay", "true"), ("CanPause", "true"), ("CanSeek", if t.length > 0.0 { "true" } else { "false" }), ("CanControl", "true")
+    ]
+}
+
+fn Deck.wishes(mut d: Deck) -> Vec<playing.Wish> needs { ui_gtk.Kit, ui_gtk.Views } {
+    let out: Vec<playing.Wish> = []
+    for s in ui_gtk.Views.said(playing.WISHED) { if s.call is .Some(call) { ui_gtk.answer_call(call, d.answer(s.name, s.about, mut out)) } }
+    out
+}
+
+/// The answer as a kind and a text, both "" for nothing; none if there is no such thing.
+fn Deck.answer(mut d: Deck, name: str, about: str, mut out: Vec<playing.Wish>) -> Option<(str, str)> needs { ui_gtk.Kit, ui_gtk.Views } {
+    let nothing: Option<(str, str)> = .Some(("", ""))
+    match name {
+        "Play" => out.push(.Play)
+        "Pause" | "Stop" => out.push(.Pause)
+        "PlayPause" => out.push(.Turn)
+        "Next" => if d.in_a_row { out.push(.Next) }
+        "Previous" => if d.in_a_row { out.push(.Previous) }
+        "Seek" => out.push(.GoTo((d.place() + number_after(about, "(int64 ") / 1.0e6).max(0.0)))
+        // Meant for a track that may be over.
+        "SetPosition" => if about.contains("'${d.track_path()}'") { out.push(.GoTo((number_after(about, ", int64 ") / 1.0e6).max(0.0))) }
+        "Raise" => if ui_gtk.front_window() is .Some(w) { w.present() }
+        "Quit" | "Set" => {}
+        "Get" | "GetAll" => {
+            let kind = if name == "Get" { "(ss)" } else { "(s)" }
+            let .Some(v) = ui_gtk.value_of(kind, about) else { return .None }
+            let (of, wanted) = (ui_gtk.text_in(v.get(), 0), if name == "Get" { ui_gtk.text_in(v.get(), 1) } else { "" })
+            v.release()
+            let said = if of == APP { about_app() } else if of == PLAYER { d.about_player() } else { return .None }
+            if name == "GetAll" { return .Some(("(a{sv})", "(${dictionary(said)},)")) }
+            for (what, text) in said { if what == wanted { return .Some(("(v)", "(<$text>,)")) } }
+            return .None
+        }
+        _ => return .None
+    }
+    nothing
+}
+
+/// The number that follows `mark` in a value as GLib prints it.
+fn number_after(text: str, mark: str) -> f64 {
+    let parts = std.text.split(text, mark)
+    if parts.len() < 2 { return 0.0 }
+    let end: u64 = 0
+    while end < parts[1].len() && (parts[1].byte(end) >= '0' && parts[1].byte(end) <= '9' || parts[1].byte(end) == '-') { end += 1 }
+    std.num.parse_f64(parts[1][0..end]) ?? 0.0
+}
+
+fn Deck.end(mut d: Deck) needs { ui_gtk.Kit } {
+    let .Some(raw) = d.bus else { return }
+    let bus: glib.Owned<gio.DBusConnection> = glib.adopted(raw)
+    d.name(bus.get(), "ReleaseName", "(s)", "(${ui_gtk.quoted(bus_name())},)")
+    for g in d.grips { let _ = bus.get().unregister_object(g) }
+    let _ = try bus.get().flush_sync(.None)
+    bus.release()
+    d.bus = .None
+    d.grips = []
+    d.known = false
+    d.moving = false
+}

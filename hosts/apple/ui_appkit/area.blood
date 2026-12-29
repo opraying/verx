@@ -1,0 +1,476 @@
+/// Text of several lines: an `NSTextView` in a scroll view, as in MBT. The system gives the caret, the selection, input
+/// methods, undo and spelling.
+namespace ui_appkit
+
+/// What the host knows of such a view.
+struct Writing {
+    /// The text as both sides know it.
+    told: str = "",
+    /// Its height when the class says none.
+    rows: f64 = 2.0,
+    /// It is as high as its text, up to so many: 0 for any, and less if it stays at `rows`.
+    most: f64 = -1.0,
+    line: f64 = 0.0,
+    /// The placeholder, behind the text view: a press goes through to that.
+    hint: Option<objc.Ref> = .None,
+    tones: Vec<ui_host.Run> = [],
+    stretches: Vec<ui_host.Stretch> = [],
+    /// They could not be shown while a word was composed.
+    stale: bool = false,
+    /// What the letters wear by now, once they were written; and the text is another one, for which the app may still say something else.
+    laid: ui_host.Laid = ui_host.Laid {},
+    known: bool = false,
+    owes: bool = false,
+    /// The selection the app knows of, in UTF-16 units.
+    from: u64 = 0,
+    to: u64 = 0,
+    /// Where the app put the selection last, if it was not heard of since.
+    placed: Option<foundation.NsRange> = .None,
+    /// No text was put in yet. The caret of the first one is at its start, as in a browser.
+    fresh: bool = true,
+    /// What the app wants selected in a field nobody is in, in bytes: once somebody is.
+    wish: Option<(u64, u64)> = .None,
+}
+
+/// As wide as this when nothing says how wide.
+const AREA_WIDTH: f64 = 240.0
+
+const UNDONE: std.ffi.CStr = c"bloodUiUndone:"
+
+/// Put the parts into `outer`: the placeholder, the scroll view and its text view.
+fn fill_area(outer: objc.Ref, target: objc.Ref) -> (objc.Ref, objc.Ref, objc.Ref) needs { Kit } {
+    let hint = make_view(appkit.SysT.ns_text_field_class())
+    plain_field(hint.to<appkit.NsTextField>())
+    // The text view tells what it says.
+    hint.to<appkit.NsView>().set_accessibility_element(false)
+    let scroll = make_view(appkit.SysS.ns_scroll_view_class())
+    let s = scroll.to<appkit.NsScrollView>()
+    s.set_draws_background(false)
+    s.set_scroller_style(.Overlay)
+    s.set_has_vertical_scroller(true)
+    s.set_autohides_scrollers(true)
+    s.set_automatically_adjusts_content_insets(false)
+    // TextKit 2 takes the rise of the letters off the height of their line: 22 points would be 19.
+    let text = appkit.SysT.ns_text_view_using_text_layout_manager(objc.Objects.alloc(area_class()), false)
+    let t = text.to<appkit.NsText>()
+    t.set_rich_text(false)
+    t.set_draws_background(false)
+    t.set_vertically_resizable(true)
+    t.set_horizontally_resizable(false)
+    let v = text.to<appkit.NsTextView>()
+    v.set_allows_undo(true)
+    if kept_some(v.text_container()) is .Some(c) {
+        c.set_line_fragment_padding(0.0)
+        c.set_width_tracks_text_view(true)
+    }
+    t.set_delegate(.Some(target.to<foundation.NsObject>()))
+    s.set_document_view(.Some(text.to<appkit.NsView>()))
+    let o = outer.to<appkit.NsView>()
+    o.add_subview(hint.to<appkit.NsView>())
+    o.add_subview(scroll.to<appkit.NsView>())
+    // Each is kept by what it is in.
+    for one in [hint, scroll, text] { objc.Objects.release(one) }
+    (hint, scroll, text)
+}
+
+/// Undo does not always tell the delegate.
+fn watch_undo(target: objc.Ref, on_now: bool) needs { appkit.AppKit } {
+    let center = kept(foundation.NsNotificationCenter.default_center())
+    if !on_now { center.remove_observer(target.to<foundation.NsObject>()); return }
+    watch_for(target, center, foundation.ns_undo_manager_did_undo_change_notification())
+    watch_for(target, center, foundation.ns_undo_manager_did_redo_change_notification())
+}
+
+fn watch_for(target: objc.Ref, center: foundation.NsNotificationCenter, move name: Option<objc.Owned<foundation.NsString>>) needs { appkit.AppKit } {
+    let .Some(n) = move name else { return }
+    center.add_observer(target.to<foundation.NsObject>(), objc.Objects.selector(UNDONE), .Some(n.get()), .None)
+    n.release()
+}
+
+/// Tab goes on to the next control, as in a browser; Return is a new line.
+fn leaves_area(view: objc.Ref, command: objc.ObjcSel) -> bool needs { appkit.AppKit } {
+    let is = command.raw_value()
+    let on = is == objc.Objects.selector(c"insertTab:").raw_value()
+    if !on && is != objc.Objects.selector(c"insertBacktab:").raw_value() { return false }
+    let v = view.to<appkit.NsView>()
+    let .Some(w) = kept_some(v.window()) else { return false }
+    if on { w.select_key_view_following_view(v) } else { w.select_key_view_preceding_view(v) }
+    true
+}
+
+fn words_in(area: objc.Ref) -> str needs { appkit.AppKit } {
+    let s = area.to<appkit.NsText>().string()
+    let out = s.get().to_str()
+    s.release()
+    out
+}
+
+/// Whether `view` is what its window sends the keys to.
+fn is_first(view: objc.Ref) -> bool needs { appkit.AppKit } {
+    let .Some(w) = kept_some(view.to<appkit.NsView>().window()) else { return false }
+    match kept_some(w.first_responder()) { .Some(r) => r.handle() == view, .None => false }
+}
+
+/// Whether an input method is in the middle of a word there: every key is for it.
+fn is_composing(window: appkit.NsWindow) -> bool needs { appkit.AppKit } {
+    let .Some(r) = kept_some(window.first_responder()) else { return false }
+    match kept_some(appkit.NsTextView.downcast(r)) { .Some(t) => t.has_marked_text(), .None => false }
+}
+
+/// Put `next` in place of the text by replacing only what differs, the way typing would: the caret stays with its words,
+/// and Undo takes it back. Not in the middle of a word that is being composed.
+fn replace_words(area: objc.Ref, next: str, fresh: bool) needs { appkit.AppKit } {
+    let v = area.to<appkit.NsTextView>()
+    let t = area.to<appkit.NsText>()
+    let before = words_in(area)
+    if v.has_marked_text() || before == next { return }
+    let e = ui_host.Edited.of(before, next)
+    let was = t.selected_range()
+    let range = foundation.NsRange { location: e.start, length: e.gone }
+    let s = foundation.NsString.from_str(e.part)
+    if !before.is_empty() && v.should_change_text_in_range(range, .Some(s.get())) {
+        t.replace_characters_in_range_with_string(range, s.get())
+        v.did_change_text()
+    } else {
+        let all = foundation.NsString.from_str(next)
+        t.set_string(all.get())
+        all.release()
+    }
+    s.release()
+    let from = e.moved(was.location)
+    let to = e.moved(was.location + was.length)
+    // The caret of a text nobody is in is at its end.
+    if fresh { t.set_selected_range(foundation.NsRange { location: 0, length: 0 }) }
+    else if is_first(area) { t.set_selected_range(foundation.NsRange { location: from, length: to - from }) }
+    else { t.set_selected_range(foundation.NsRange { location: ui_host.units_before(next)[next.len()], length: 0 }) }
+}
+
+/// The app wants these bytes selected.
+fn AppKitHost.select_words(mut h: AppKitHost, node: u32, from: u64, to: u64) needs { Kit } {
+    let at = node.to_u64()
+    if h.views[at].role == .Field {
+        h.areas[at].wish = .Some((from, to))
+        h.select_wished(node)
+        return
+    }
+    let control = h.views[at].control
+    if control.to<appkit.NsTextView>().has_marked_text() { return }
+    let units = ui_host.units_before(words_in(control))
+    let last = units.len() - 1
+    let a = units[std.num.min(from, last)]
+    let b = std.num.max(units[std.num.min(to, last)], a)
+    h.areas[at].from = a
+    h.areas[at].to = b
+    let range = foundation.NsRange { location: a, length: b - a }
+    h.areas[at].placed = .Some(range)
+    control.to<appkit.NsText>().set_selected_range(range)
+    control.to<appkit.NsText>().scroll_range_to_visible(range)
+}
+
+/// What letters ask of the line they are in: its height, how far they go up in it, and how far they reach below their feet.
+@derive(Copy, Eq)
+struct Footing { height: f64, rise: f64, deep: f64 }
+
+fn footing_of(s: fabric.NodeVisuals, font: appkit.NsFont) -> Footing needs { appkit.AppKit } {
+    Footing { height: s.line_height ?? line_of(font).0, rise: rise_of(s, font), deep: -font.descender() }
+}
+
+/// Paragraphs with letters of several kinds: AppKit takes the height of all from the first letter, and lets each stand where
+/// it would alone. As in a browser, the highest line counts, and all stand on the feet of that. A paragraph is wrapped in
+/// one height.
+fn level(text: str, units: [u64], a: Writing, made: [(objc.Ref, Footing)], base: fabric.NodeVisuals, usual: Footing, all: foundation.NsMutableAttributedString) needs { appkit.AppKit } {
+    if base.line_height is .None || !made.any(|m| m.1 != usual) { return }
+    let starts: Vec<u64> = [0]
+    for i in 0..text.len() { if text.byte(i) == 10u8 { starts.push(i + 1) } }
+    starts.push(text.len() + 1)
+    // The highest line in each paragraph, and how far any letter reaches down.
+    let most: Vec<Option<(Footing, f64)>> = [.None for _ in 1..starts.len()]
+    for s in a.stretches {
+        let own = made[s.tone].1
+        if s.length == 0 || own == usual { continue }
+        let (low, high): (u64, u64) = (0, most.len())
+        while high - low > 1 { let mid = (low + high) / 2; if starts[mid] <= s.from { low = mid } else { high = mid } }
+        while low < most.len() && starts[low] < s.from + s.length {
+            let (top, deep) = most[low] ?? (usual, usual.deep)
+            most[low] = .Some((if own.height > top.height { own } else { top }, deep.max(own.deep)))
+            low += 1
+        }
+    }
+    let (kinds, last): (Vec<(f64, objc.Ref)>, u64) = ([], units.len() - 1)
+    let (lines, foot) = (foundation.NsString.from_str("NSParagraphStyle"), foundation.NsString.from_str("NSBaselineOffset"))
+    for i in 0..most.len() {
+        let .Some((top, deep)) = most[i] else { continue }
+        let from = units[std.num.min(starts[i], last)]
+        let range = foundation.NsRange { location: from, length: units[std.num.min(starts[i + 1], last)] - from }
+        let known: Option<objc.Ref> = .None
+        for k in kinds { if k.0 == top.height { known = .Some(k.1) } }
+        let style = match known {
+            .Some(k) => k
+            .None => {
+                let like = base.clone()
+                like.line_height = .Some(top.height)
+                let p = paragraph(like, false).into_ref()
+                kinds.push((top.height, p))
+                p
+            }
+        }
+        all.add_attribute(lines.get(), style.to<foundation.NsObject>(), range)
+        let up = foundation.NsNumber.with_double((top.rise + top.deep - deep).max(0.0))
+        all.add_attribute(foot.get(), up.get(), range)
+        up.release()
+    }
+    for k in kinds { objc.Objects.release(k.1) }
+    lines.release()
+    foot.release()
+}
+
+/// Make the stretches look like their tones. `base` is the look of the rest, and `usual` its line.
+fn AppKitHost.dye(h: AppKitHost, node: u32, base: fabric.NodeVisuals, usual: Footing, all: foundation.NsMutableAttributedString) needs { appkit.AppKit } {
+    let a = h.areas[node.to_u64()]
+    if a.stretches.is_empty() { return }
+    let text = words_in(h.views[node.to_u64()].control)
+    let units = ui_host.units_before(text)
+    let last = units.len() - 1
+    let made = move [h.look_of(t, base) for t in a.tones]
+    for s in a.stretches {
+        let (from, to) = (units[std.num.min(s.from, last)], units[std.num.min(s.from + s.length, last)])
+        if to > from { all.set_attributes(.Some(made[s.tone].0.to<foundation.NsDictionary>()), foundation.NsRange { location: from, length: to - from }) }
+    }
+    level(text, units, a, made, base, usual, all)
+    for m in made { objc.Objects.release(m.0) }
+}
+
+/// The attributes of a tone, which the caller releases, and what it asks of its line.
+fn AppKitHost.look_of(h: AppKitHost, tone: ui_host.Run, base: fabric.NodeVisuals) -> (objc.Ref, Footing) needs { appkit.AppKit } {
+    let s = tone.visuals.clone()
+    s.max_lines = .None
+    let (size, usual) = (s.font_size ?? fabric.DEFAULT_FONT_SIZE, base.font_size ?? fabric.DEFAULT_FONT_SIZE)
+    // Larger letters have a higher line, unless their class says how high.
+    if size > usual && s.line_height is .Some(l) && s.line_height == base.line_height { s.line_height = .Some(l * size / usual) }
+    let font = font_of(s, std.Map.lookup(h.fonts, s.look.font.raw) ?? "")
+    let made = attributes_of(s, font.get(), paragraph(s, false), rise_of(s, font.get()), 0u32)
+    if (s.background & 255u32) != 0u32 { put(made.get(), GROUND, color_of(s.background)) }
+    let feet = footing_of(s, font.get())
+    font.release()
+    (made.into_ref(), feet)
+}
+
+/// The app says the text is `next`.
+fn AppKitHost.set_words(mut h: AppKitHost, node: u32, next: str) needs { Kit } {
+    // What the text view tells now is no news.
+    h.areas[node.to_u64()].told = next.clone()
+    let fresh = h.areas[node.to_u64()].fresh
+    h.areas[node.to_u64()].fresh = false
+    let control = h.views[node.to_u64()].control
+    replace_words(control, next, fresh)
+    h.areas[node.to_u64()].placed = .Some(control.to<appkit.NsText>().selected_range())
+    if control.to<appkit.NsTextView>().has_marked_text() { h.write(node) } else { h.follow_text(node, next, .None) }
+    // The caret may have moved, and nothing else happen.
+    wake()
+}
+
+/// What the user made of the text and the selection, once a word is complete. The selection comes first: with a new text the
+/// app hears where the caret is in it.
+fn AppKitHost.hear_area(mut h: AppKitHost, node: u32, mut out: Vec<(u32, ui_core.HostEvent)>) needs { Kit } {
+    let at = node.to_u64()
+    let control = h.views[at].control
+    h.hint_shown(node)
+    if control.to<appkit.NsTextView>().has_marked_text() { return }
+    let now = words_in(control)
+    let wrote = now != h.areas[at].told
+    h.areas[at].told = now.clone()
+    let r = control.to<appkit.NsText>().selected_range()
+    let (from, to) = (r.location, r.location + r.length)
+    if wrote || from != h.areas[at].from || to != h.areas[at].to {
+        h.areas[at].from = from
+        h.areas[at].to = to
+        let by_app = h.areas[at].placed is .Some(p) && p.location == r.location && p.length == r.length
+        let by_hand = if wrote || by_app { 0.0 } else { 1.0 }
+        out.push((node, .Custom(ui_host.SELECTION, [.Num(ui_host.byte_after(now, from).to_f64()), .Num(ui_host.byte_after(now, to).to_f64()), .Num(by_hand)])))
+    }
+    h.areas[at].placed = .None
+    // What is typed after a stretch looks like it until then.
+    if h.areas[at].stale { h.write(node) } else if wrote && h.areas[at].stretches.is_empty() { h.areas[at].known = false } else if wrote { h.follow_text(node, now, .Some(ui_host.byte_after(now, to))) }
+    if wrote { out.push((node, .Edit(now))) }
+}
+
+/// The text is `now`: the letters that came look like the rest, and the others keep what they wear until the app has said what is to
+/// be colored now.
+fn AppKitHost.follow_text(mut h: AppKitHost, node: u32, now: str, caret: Option<u64>) needs { Kit } {
+    let at = node.to_u64()
+    if !h.areas[at].known { h.write(node); return }
+    if h.areas[at].laid.follow(now, caret) is .Some((from, to)) && !h.dye_part(node, from, to, false) { h.write(node); return }
+    h.areas[at].owes = true
+    if !h.owing.contains(node) { h.owing.push(node) }
+    wake()
+}
+
+/// Set only that again which is to look different. With letters of several sizes in it whole lines depend on it, and all is written.
+fn AppKitHost.dye_again(mut h: AppKitHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    h.areas[at].owes = false
+    if h.areas[at].stale || h.views[at].control.to<appkit.NsTextView>().has_marked_text() { h.areas[at].stale = true; return }
+    let (tones, stretches) = (h.areas[at].tones.clone(), h.areas[at].stretches.clone())
+    if !h.areas[at].known { h.write(node); return }
+    if h.areas[at].laid.take(tones, stretches) is .Some((from, to)) && !h.dye_part(node, from, to, true) { h.write(node) }
+}
+
+/// Undo brings letters back in the colors they had, and nobody tells which: such a text is written whole.
+fn AppKitHost.undone(mut h: AppKitHost) needs { Kit } {
+    for n in 0..h.views.len() {
+        if !h.views[n].live || h.views[n].role != .Area || h.areas[n].stretches.is_empty() { continue }
+        if h.owing.contains(n.to_u32()) || words_in(h.views[n].control) != h.areas[n].told { h.areas[n].known = false }
+    }
+}
+
+/// Areas whose text is another one, for which the app had nothing new to say.
+fn AppKitHost.pay_areas(mut h: AppKitHost) needs { Kit } {
+    for n in std.mem.take(mut h.owing) { if h.views[n.to_u64()].live && h.areas[n.to_u64()].owes { h.dye_again(n) } }
+}
+
+/// Write the bytes `from..to` anew, with their stretches if `dressed`. Not if letters of several heights are in the text.
+fn AppKitHost.dye_part(mut h: AppKitHost, node: u32, from: u64, to: u64, dressed: bool) -> bool needs { Kit } {
+    let (tones, stretches, text) = (h.areas[node.to_u64()].tones.clone(), h.areas[node.to_u64()].stretches.clone(), h.areas[node.to_u64()].laid.text.clone())
+    let v = h.views[node.to_u64()].control.to<appkit.NsTextView>()
+    let .Some(storage) = kept_some(v.text_storage()) else { return true }
+    let s = h.look_written(node)
+    s.max_lines = .None
+    let font = h.font(s)
+    if s.line_height is .None { s.line_height = .Some(normal_line(font.get())) }
+    let usual = footing_of(s, font.get())
+    let made = move [h.look_of(t, s) for t in tones]
+    let even = !made.any(|m| m.1 != usual)
+    if even {
+        let looks = attributes_of(s, font.get(), paragraph(s, false), rise_of(s, font.get()), 0u32)
+        let all = storage.handle().to<foundation.NsMutableAttributedString>()
+        let start = ui_host.units_between(text, 0, from)
+        let long = ui_host.units_between(text, from, to)
+        if long > 0 {
+            all.begin_editing()
+            all.set_attributes(.Some(looks.get().as_ns_dictionary()), foundation.NsRange { location: start, length: long })
+            // Most begin behind the one before: it is counted on from there.
+            let (byte, unit) = (from, start)
+            if dressed { for k in stretches {
+                let (low, high) = (std.num.max(k.from, from), std.num.min(k.from + k.length, to))
+                if low >= high { continue }
+                if low < byte { byte = from; unit = start }
+                unit += ui_host.units_between(text, byte, low)
+                byte = low
+                let range = foundation.NsRange { location: unit, length: ui_host.units_between(text, low, high) }
+                all.set_attributes(.Some(made[k.tone].0.to<foundation.NsDictionary>()), range)
+            } }
+            all.end_editing()
+        }
+        v.set_typing_attributes(looks.get().as_ns_dictionary())
+        looks.release()
+    }
+    for m in made { objc.Objects.release(m.0) }
+    font.release()
+    even
+}
+
+fn AppKitHost.hint_shown(h: AppKitHost, node: u32) needs { appkit.AppKit } {
+    let .Some(hint) = h.areas[node.to_u64()].hint else { return }
+    hint.to<appkit.NsView>().set_hidden(!words_in(h.views[node.to_u64()].control).is_empty())
+}
+
+fn AppKitHost.write_area(mut h: AppKitHost, node: u32, move s: fabric.NodeVisuals, font: appkit.NsFont) needs { appkit.AppKit } {
+    let at = node.to_u64()
+    let v = h.views[at].control.to<appkit.NsTextView>()
+    let t = h.views[at].control.to<appkit.NsText>()
+    s.max_lines = .None
+    let (natural, up) = line_of(font)
+    h.areas[at].line = s.line_height ?? natural
+    h.views[at].baseline = .Some(rise_of(s, font) + up)
+    // Code keeps its quotes and dashes as they are typed.
+    let words = !font.is_fixed_pitch()
+    v.set_automatic_quote_substitution_enabled(words)
+    v.set_automatic_dash_substitution_enabled(words)
+    v.set_automatic_text_replacement_enabled(words)
+    v.set_automatic_spelling_correction_enabled(words)
+    if !words { v.set_continuous_spell_checking_enabled(false) }
+    let ink = color_of(s.look.caret ?? s.text_color)
+    v.set_insertion_point_color(.Some(ink.get()))
+    ink.release()
+    h.areas[at].stale = v.has_marked_text()
+    if !v.has_marked_text() && kept_some(v.text_storage()) is .Some(storage) {
+        let lines = paragraph(s, false)
+        v.set_default_paragraph_style(.Some(lines.get().as_ns_paragraph_style()))
+        let looks = attributes_of(s, font, move lines, rise_of(s, font), 0u32)
+        let all = storage.handle().to<foundation.NsMutableAttributedString>()
+        let count = storage.handle().to<foundation.NsAttributedString>().length()
+        if count > 0 {
+            all.begin_editing()
+            all.set_attributes(.Some(looks.get().as_ns_dictionary()), foundation.NsRange { location: 0, length: count })
+            h.dye(node, s, footing_of(s, font), all)
+            all.end_editing()
+        }
+        h.areas[at].laid = ui_host.Laid.of(words_in(h.views[at].control), h.areas[at].tones, h.areas[at].stretches)
+        h.areas[at].known = true
+        h.areas[at].owes = false
+        v.set_typing_attributes(looks.get().as_ns_dictionary())
+        looks.release()
+    }
+    t.set_alignment(alignment_of(s))
+    t.set_base_writing_direction(direction_of(s))
+    let .Some(hint) = h.areas[at].hint else { return }
+    if h.runs[at].is_empty() { s.text_color = ui_host.half(s.text_color) } else {
+        // It stands on the lines of the text.
+        let height = s.line_height
+        s = h.runs[at][0].visuals.clone()
+        s.line_height = height
+    }
+    let own = font_of(s, std.Map.lookup(h.fonts, s.look.font.raw) ?? "")
+    let shown = styled(h.texts[at], s, own.get(), false)
+    own.release()
+    hint.to<appkit.NsControl>().set_attributed_string_value(shown.get())
+    shown.release()
+    h.hint_shown(node)
+}
+
+/// Lay out the parts. The padding is in the text view, so that the text scrolls through it.
+fn AppKitHost.place_area(h: AppKitHost, node: u32) needs { Kit } {
+    let v = h.views[node.to_u64()]
+    let (f, i) = (v.seat(), v.insets)
+    let edge = match h.looks[node.to_u64()] { .Some(s) => s.border_width, .None => 0.0 }
+    set_frame(v.raw, f.x, f.y, f.width, f.height)
+    let (width, height) = ((f.width - edge * 2.0).max(0.0), (f.height - edge * 2.0).max(0.0))
+    set_frame(v.body, edge, edge, width, height)
+    // TextKit knows no padding that differs from side to side.
+    let inset = objc.CgSize.new(((i.left + i.right) / 2.0 - edge).max(0.0), ((i.top + i.bottom) / 2.0 - edge).max(0.0))
+    v.control.to<appkit.NsTextView>().set_text_container_inset(inset)
+    let t = v.control.to<appkit.NsText>()
+    // At least as high as what is seen, so that a press below the text is in it, and free to grow.
+    t.set_min_size(objc.CgSize.new(0.0, height))
+    t.set_max_size(objc.CgSize.new(UNBOUNDED, UNBOUNDED * 100.0))
+    v.control.to<appkit.NsView>().set_frame_size(objc.CgSize.new(width, height))
+    t.size_to_fit()
+    if h.areas[node.to_u64()].hint is .Some(hint) {
+        let side = edge + inset.width
+        set_frame(hint, side - 2.0, edge + inset.height, (f.width - side * 2.0).max(0.0) + 4.0, (f.height - (edge + inset.height) * 2.0).max(0.0))
+    }
+}
+
+fn AppKitHost.measure_area(h: AppKitHost, node: u32, input: taffy.LayoutInput) -> taffy.LayoutOutput needs { appkit.AppKit } {
+    let a = h.areas[node.to_u64()]
+    let width = input.known_width ?? match input.available.width { .Definite(w) => std.f64.min(w, AREA_WIDTH), _ => AREA_WIDTH }
+    let least = std.f64.ceil(a.line * a.rows)
+    let height = if input.known_height is .Some(t) { t } else if a.most < 0.0 { least } else {
+        let all = words_high(h.views[node.to_u64()].control.to<appkit.NsTextView>(), width).max(least)
+        if a.most > 0.0 { all.min(std.f64.ceil(a.line * a.most).max(least)) } else { all }
+    }
+    taffy.LayoutOutput { width, height, content_width: width, content_height: height, first_baseline: h.views[node.to_u64()].baseline }
+}
+
+/// How high the text is where it is so wide. TextKit breaks its lines, in the room it is given for that.
+fn words_high(v: appkit.NsTextView, width: f64) -> f64 needs { appkit.AppKit } {
+    let (.Some(m), .Some(room)) = (kept_some(v.layout_manager()), kept_some(v.text_container())) else { return 0.0 }
+    let before = room.size()
+    let other = std.f64.abs(before.width - width) > 0.01
+    // The text view grows with its lines, and a container that follows its width goes back to that in the middle of it.
+    if other { room.set_width_tracks_text_view(false); room.set_size(objc.CgSize.new(width, UNBOUNDED * 100.0)) }
+    m.ensure_layout_for_text_container(room)
+    let high = m.used_rect_for_text_container(room).size.height
+    if other { room.set_size(before); room.set_width_tracks_text_view(true) }
+    std.f64.ceil(high - 0.01)
+}

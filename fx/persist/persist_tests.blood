@@ -1,0 +1,169 @@
+namespace fx.persist
+
+@derive(Eq, fx.schema.Schema)
+struct User { id: i64, name: str }
+@derive(Eq, fx.schema.Schema)
+struct OldUser { id: i64 }
+
+priv fn secs(n: i64) -> std.time.Duration { std.time.seconds(n) }
+priv fn user(id: i64, name: str) -> User { User { id, name: "${name}" } }
+priv fn users(config: Config) -> Kept<i64, User, str> fails { cache.Error } { new<i64, User, str>("users", config)? }
+
+// From the tests of Effect's PersistedCache and BackingPersistence.
+test "kept: loads once, also for the next program" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, Persistence.InStore, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let calls: i64 = 0
+        let a = users(Config { ttl: .Some(secs(5)) })?
+        defer (move a).release()
+        assert a.try_get(1, { id => calls += 1; .Ok(user(id, "John")) })? == .Ok(user(1, "John"))
+        assert a.try_get(1, { id => calls += 1; .Ok(user(id, "Jane")) })? == .Ok(user(1, "John"))
+        assert calls == 1 && a.peek(1)? == .Some(user(1, "John")) && a.peek(2)? is .None
+        let b = users(Config { ttl: .Some(secs(5)) })?
+        defer (move b).release()
+        assert b.try_get(1, { id => calls += 1; .Ok(user(id, "Jane")) })? == .Ok(user(1, "John"))
+        assert calls == 1
+        // expired in the store and in memory, though memory would keep it for longer
+        std.sys.Clock.sleep(secs(5))
+        assert b.peek(1)? is .None
+        assert b.try_get(1, { id => calls += 1; .Ok(user(id, "Jane")) })? == .Ok(user(1, "Jane"))
+        assert calls == 2
+    }
+}
+test "kept: failures" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, Persistence.InStore, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let calls: i64 = 0
+        let c = users(Config { failed_ttl: .Some(secs(2)) })?
+        defer (move c).release()
+        assert c.try_get(1, { _id => calls += 1; .Err("no such user") })? == .Err(.Load { error: "no such user" })
+        assert c.try_get(1, { id => calls += 1; .Ok(user(id, "John")) })? == .Err(.Load { error: "no such user" })
+        assert calls == 1 && c.peek(1)? is .None
+        std.sys.Clock.sleep(secs(2))
+        assert c.try_get(1, { id => calls += 1; .Ok(user(id, "John")) })? == .Ok(user(1, "John"))
+        // unless told otherwise they aren't kept
+        let d = new<i64, User, str>("others")?
+        defer (move d).release()
+        assert d.try_get(1, { _id => calls += 1; .Err("busy") })? == .Err(.Load { error: "busy" })
+        assert d.try_get(1, { id => calls += 1; .Ok(user(id, "John")) })? == .Ok(user(1, "John"))
+        assert calls == 4
+    }
+}
+test "kept: an entry of another shape is loaded again" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, Persistence.InStore, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let old = new<i64, OldUser, str>("users")?
+        defer (move old).release()
+        old.set(1, OldUser { id: 1 })?
+        for _ in 0..2 {
+            let c = users(Config {})?
+            defer (move c).release()
+            assert c.peek(1)? == c.peek(1)?
+            assert c.try_get(1, { id => .Ok(user(id, "new")) })? == .Ok(user(1, "new"))
+        }
+        let c = users(Config {})?
+        defer (move c).release()
+        assert c.try_get(1, { _id => .Err("not asked") })? == .Ok(user(1, "new"))
+    }
+}
+priv fn by_id(k: i64, good: bool) -> Option<std.time.Duration> { .Some(secs(if good { k } else { 1 })) }
+test "kept: how long depends on the key" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, Persistence.InStore, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let calls: i64 = 0
+        let c = users(Config {})?
+        defer (move c).release()
+        for _ in 0..2 { assert c.try_get_for(0, { id => calls += 1; .Ok(user(id, "never")) }, { r => by_id(0, r is .Ok(_)) })? == .Ok(user(0, "never")) }
+        assert calls == 2 && fx.store.Store.is_empty()?
+        let _ = c.try_get_for(1, { id => .Ok(user(id, "one")) }, { r => by_id(1, r is .Ok(_)) })?
+        let _ = c.try_get_for(3, { id => .Ok(user(id, "three")) }, { r => by_id(3, r is .Ok(_)) })?
+        std.sys.Clock.sleep(secs(1))
+        assert c.peek(1)? is .None && c.peek(3)? == .Some(user(3, "three"))
+        assert fx.store.Store.count()? == 2 && c.purge()? == 1 && fx.store.Store.count()? == 1
+        c.set_for(0, user(0, "zero"), .Some(secs(0)))?
+        assert c.peek(0)? is .None
+    }
+}
+test "kept: set, forget, share" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, Persistence.InStore, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let c = new<str, User, std.tasks.NoError>("by name")?
+        defer (move c).release()
+        c.set("a/b", user(1, "A"))?
+        let d = c.share()
+        defer (move d).release()
+        assert d.get("a/b", { _n => user(9, "loaded") })? == user(1, "A")
+        d.forget("a/b")?
+        assert c.get("a/b", { _n => user(9, "loaded") })? == user(9, "loaded")
+        c.set("x", user(2, "X"))?
+        c.forget_all()?
+        assert d.peek("x")? is .None && fx.store.Store.is_empty()?
+    }
+}
+test "persistence: rooms are apart" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, Persistence.InStore, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let rooms = ["cache", "cacheusers", "cache:users", "c*", "cache/users", "cache%2Fusers", ""]
+        for r in rooms { Persistence.write(r, "1", Saved { text: "in ${r}" })?; Persistence.write(r, "users/1", Saved { text: "also" })? }
+        assert fx.store.Store.count()? == 14
+        for r in rooms { assert Persistence.read(r, "1")?.map({ move s => s.text }) == .Some("in ${r}") }
+        Persistence.clear("cache")?
+        Persistence.clear("c*")?
+        Persistence.clear("")?
+        assert fx.store.Store.count()? == 8
+        for r in ["cache", "c*", ""] { assert Persistence.read(r, "1")? is .None }
+        for r in ["cacheusers", "cache:users", "cache/users", "cache%2Fusers"] { assert Persistence.read(r, "1")? is .Some(_) }
+    }
+}
+test "persistence: what others wrote there" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, Persistence.InStore, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let others = ["", "x", "x\ny", "12", "\n", "-1\nold"]
+        for i in 0..6 { fx.store.Store.set("r/${i}", others[i])? }
+        fx.store.Store.set("r/ok", "-\ntwo\nlines")?
+        for i in 0..6 { assert Persistence.read("r", "${i}")? is .None }
+        assert Persistence.read("r", "ok")?.map({ move s => s.text }) == .Some("two\nlines")
+        assert Persistence.purge("r")? == 6 && fx.store.Store.keys("")? == ["r/ok"]
+    }
+}test "kept: several at once" {
+    provide { std.sys.Clock.Test, fx.store.Store.Memory, Persistence.InStore, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let a = users(Config {})?
+        defer (move a).release()
+        a.set(1, user(1, "one"))?
+        let c = users(Config {})?
+        defer (move c).release()
+        c.set(2, user(2, "two"))?
+        let asked: Vec<i64> = []
+        let got = c.try_get_all([1, 2, 3, 4, 3], { ids => for id in ids { asked.push(id) }; .Ok([(3, user(3, "three"))]) })?
+        assert asked == [3, 4]
+        assert got == .Ok([.Some(user(1, "one")), .Some(user(2, "two")), .Some(user(3, "three")), .None, .Some(user(3, "three"))])
+        assert Persistence.read("users", "3")? is .Some(_) && Persistence.read("users", "4")? is .None
+        assert c.try_get_all([5], { _ids => .Err("down") })? == .Err(.Load { error: "down" })
+    }
+}
+test "kept: many threads, one load" {
+    provide { std.sys.Clock.Live, fx.store.Store.Memory, Persistence.InStore, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let calls: std.sync.Atomic<i64> = std.sync.Atomic.new(0)
+        let c = new<i64, User, str>("threads")?
+        defer (move c).release()
+        scope {
+            let a = fork { slow(c, calls) }
+            let b = fork { slow(c, calls) }
+            let d = fork { slow(c, calls) }
+            assert slow(c, calls) + std.tasks.Task.join_ok(move a) + std.tasks.Task.join_ok(move b) + std.tasks.Task.join_ok(move d) == 28
+        }
+        assert calls.load(.Acquire) == 1
+    }
+}
+priv fn slow(c: Kept<i64, User, str>, calls: std.sync.Atomic<i64>) -> i64 needs { Persistence, std.sys.Clock, std.tasks.Tasks } {
+    let r = c.try_get(7, |k: i64| -> Result<User, str> { let _ = calls.fetch_add(1, .AcqRel); std.sys.Clock.sleep(std.time.millis(30)); .Ok(User { id: k, name: "slow" }) }) ?? .Err(.Load { error: "stopped" })
+    match r { .Ok(u) => u.id, .Err(_) => -100 }
+}
+test "kept: a load that was stopped leaves no failure behind" {
+    provide { std.sys.Clock.Live, fx.store.Store.Memory, Persistence.InStore, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let c = users(Config { failed_ttl: .Some(secs(30)) })?
+        defer (move c).release()
+        assert stopped_load(c)
+        assert fx.store.Store.is_empty()?
+        assert c.try_get(1, { id => .Ok(user(id, "John")) })? == .Ok(user(1, "John"))
+    }
+}
+priv fn stopped_load(c: Kept<i64, User, str>) -> bool needs { Persistence, std.sys.Clock, std.tasks.Tasks } {
+    scope {
+        std.tasks.scope_token().cancel()
+        try { let _ = c.try_get(1, { _id => .Err("no connection") })?; false } catch { std.tasks.Cancelled { .. } => true }
+    }
+}

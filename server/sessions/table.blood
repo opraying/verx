@@ -1,0 +1,56 @@
+namespace sessions
+
+/// What `Sessions.Table` needs, for the migrations of the app.
+pub const TABLE: str = "create table sessions (hash text primary key not null, user text not null, device text not null, since integer not null, used integer not null); create index sessions_user on sessions (user); create index sessions_used on sessions (used)"
+
+/// In a table of the `database.Database` there is: SQLite, or one without `begin` such as D1.
+///
+/// Each `start` takes up to 100 of those away that nobody has used for `idle`.
+pub layer Sessions.Table(rules: Rules): Sessions needs { database.Database, std.sys.Clock, std.sys.Random } {
+    fn start(user: str, device: str, before: str) -> std.Redacted<str> fails { Broken } {
+        let token = made()?
+        put(token, user, device, before, now(), rules) catch { e => fail told(e) }
+        std.Redacted.new<str>(move token)
+    }
+    fn who(token: str) -> Option<Session> fails { Broken } {
+        if token.len() != LONG { return .None }
+        found(token, now(), rules) catch { e => fail told(e) }
+    }
+    fn end(token: str) fails { Broken } { changed("delete from sessions where hash = ?", [.Text(hashed(token))]) catch { e => fail told(e) } }
+    fn end_all(user: str) fails { Broken } { changed("delete from sessions where user = ?", [.Text(user.clone())]) catch { e => fail told(e) } }
+}
+
+const BYTES: u64 = 32
+/// 32 bytes in base64.
+const LONG: u64 = 43
+const DEVICE: u64 = 100
+
+fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+fn hashed(token: str) -> str { std.enc.hex_32(std.crypto.sha256(token)) }
+fn told(e: sql.Error) -> Broken needs { database.Database } { Broken { why: "$e: ${database.Database.why()}" } }
+fn made() -> str needs { std.sys.Random } fails { Broken } {
+    let raw = std.sys.Random.bytes(BYTES) catch { e => fail Broken { why: "no random numbers: $e" } }
+    if raw.len() != BYTES { fail Broken { why: "too few random numbers" } }
+    std.enc.base64_str(raw.view_of(), std.enc.Base64.UrlNoPad)
+}
+
+fn put(token: str, user: str, device: str, before: str, at: i64, rules: Rules) needs { database.Database } fails { sql.Error } {
+    let name = device[0..std.text.floor_char_boundary(device, std.num.min(device.len(), DEVICE))].clone()
+    let _ = database.Database.together([
+        sql.BatchOp { kind: .Exec, sql: "delete from sessions where hash = ?", params: [.Text(hashed(before))] }
+        sql.BatchOp { kind: .Exec, sql: "insert into sessions (hash, user, device, since, used) values (?, ?, ?, ?, ?)", params: [.Text(hashed(token)), .Text(user.clone()), .Text(name), .Int(at), .Int(at)] }
+        sql.BatchOp { kind: .Exec, sql: "delete from sessions where hash in (select hash from sessions where used <= ? limit 100)", params: [.Int(at - rules.idle)] }
+    ])?
+}
+fn found(token: str, at: i64, rules: Rules) -> Option<Session> needs { database.Database } fails { sql.Error } {
+    let hash = hashed(token)
+    let got = database.Database.run(.Auto, .Query, "select user, device, since, used from sessions where hash = ? and used > ? and since > ?", [.Text(hash.clone()), .Int(at - rules.idle), .Int(at - rules.longest)], 0)?
+    let .Rows { rows } = got else { fail .Internal }
+    if rows.items.is_empty() { return .None }
+    let v = rows.items[0].vals
+    let (.Text(user), .Text(device), .Int(since), .Int(used)) = (v[0].clone(), v[1].clone(), v[2].clone(), v[3].clone()) else { fail .Decode }
+    // Only a row that is still there: whoever was signed out meanwhile stays out. If it cannot be written now, then at the next request.
+    if at - used >= rules.touch { changed("update sessions set used = ? where hash = ? and used < ?", [.Int(at), .Text(hash), .Int(at)]) ?? () }
+    .Some(Session { user, device, since, fresh: at - since < rules.fresh })
+}
+fn changed(s: str, params: [sql.Val]) needs { database.Database } fails { sql.Error } { let _ = database.Database.run(.Auto, .Exec, s, params, 0)? }

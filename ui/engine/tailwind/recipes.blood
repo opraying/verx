@@ -1,0 +1,618 @@
+/// Platform surface styles (HCT tonal, translucent glass, layered mica),
+/// contrast targets, `ThemeShape`, `StyleRecipe` presets, and theme generation.
+/// Ported from `opraying/tailwind/TailwindTokens/{theme_generator,surface_materials,style_recipes}.mbt`.
+namespace tailwind
+
+// ── Helpers ──────────────────────────────────────────────────────────────────
+
+priv fn round_px(v: f64) -> f64 {
+    std.f64.round(v * 10.0) / 10.0
+}
+
+priv fn clamp_d(v: f64, lo: f64, hi: f64) -> f64 {
+    if (v < lo) { lo } else if (v > hi) { hi } else { v }
+}
+
+priv fn color_to_u32(c: colors.Color) -> u32 {
+    c.packed
+}
+
+priv fn u32_alpha(c: colors.Color, alpha: f64) -> u32 {
+    let a = clamp_d(std.f64.round(alpha * 255.0), 0.0, 255.0).to_i32()
+    colors.Color.set_alpha(c, a).packed
+}
+
+priv fn composite_over(top: u32, backdrop: colors.Color) -> colors.Color {
+    let alpha = (top & 0xFFu32).to_i32().to_f64() / 255.0
+    backdrop.lerp(colors.Color.from_packed(top | 0xFFu32), alpha)
+}
+
+priv fn contrast(fg: colors.Color, bg: colors.Color) -> f64 {
+    colors.wcag_contrast(fg.to_rgba(), bg.to_rgba())
+}
+
+/// `fg` moved just far enough to reach `ratio` on `bg`, black or white if nothing nearer does.
+priv fn fit_contrast(fg: colors.Color, bg: colors.Color, ratio: f64) -> colors.Color {
+    if (contrast(fg, bg) >= ratio) { return fg }
+    // The solver may settle a hair low and 8-bit rounding takes a little more, so aim higher step by step.
+    for bump in [0.02f64, 0.06, 0.15, 0.3] {
+        let solved = colors.Color.from_rgba(colors.solve_for_contrast(fg.to_rgba(), bg.to_rgba(), ratio + bump, .None))
+        if (contrast(solved, bg) >= ratio) { return solved }
+    }
+    let ensured = colors.Color.from_rgba(colors.ensure_contrast(fg.to_rgba(), bg.to_rgba(), ratio + 0.05))
+    if (contrast(ensured, bg) >= ratio) { return ensured }
+    let white = colors.Color.rgb(255, 255, 255)
+    let black = colors.Color.rgb(0, 0, 0)
+    if (contrast(white, bg) >= contrast(black, bg)) { white } else { black }
+}
+
+priv fn map_put(mut m: std.Map<str, u32>, k: str, v: u32) {
+    std.Map.insert_str_view(mut m, k, v)
+}
+
+priv fn map_get(m: std.Map<str, u32>, k: str) -> Option<u32> {
+    std.Map.lookup_str(m, k)
+}
+
+priv fn map_del(mut m: std.Map<str, u32>, k: str) {
+    let _ = std.Map.remove(mut m, k)
+}
+
+// ── ContrastTarget ───────────────────────────────────────────────────────────
+
+@derive(Eq, Copy)
+pub enum ContrastTarget {
+    Soft,
+    Standard,
+    High,
+}
+
+pub fn ContrastTarget.parse(s: str) -> ContrastTarget {
+    match std.text.ascii_lower_str(s.trim()) {
+        "soft" | "aa-large" | "low" => .Soft,
+        "aaa" | "high" | "high-contrast" => .High,
+        _ => .Standard,
+    }
+}
+
+pub fn ContrastTarget.name(t: ContrastTarget) -> str {
+    match t { .Soft => "soft", .Standard => "aa", .High => "aaa" }
+}
+
+/// The least WCAG ratio of each role.
+@derive(Eq, Copy)
+pub struct ContrastThresholds {
+    pub body: f64,
+    /// Secondary and accent text, text on panels and secondary buttons.
+    pub secondary: f64,
+    pub tertiary: f64,
+    /// Text on accent and semantic fills.
+    pub on_fill: f64,
+    /// The APCA floor of the same pairs.
+    pub on_fill_apca: f64,
+    /// What is not text, such as the focus ring.
+    pub ui: f64,
+}
+
+pub fn ContrastTarget.thresholds(t: ContrastTarget) -> ContrastThresholds {
+    match t {
+        .Soft => ContrastThresholds { body: 4.5, secondary: 3.0, tertiary: 2.2, on_fill: 3.0, on_fill_apca: 45.0, ui: 2.0 },
+        .Standard => ContrastThresholds { body: 7.0, secondary: 4.5, tertiary: 3.0, on_fill: 4.5, on_fill_apca: 60.0, ui: 3.0 },
+        .High => ContrastThresholds { body: 7.0, secondary: 7.0, tertiary: 4.5, on_fill: 7.0, on_fill_apca: 75.0, ui: 4.5 },
+    }
+}
+
+/// The audit of a scheme, with what `target` asks of each pair.
+pub fn audit_for_target(scheme: colors.SurfaceScheme, target: ContrastTarget) -> Vec<colors.ContrastAuditEntry> {
+    let t = target.thresholds()
+    let out = scheme.audit()
+    for e in mut out {
+        e.required = match e.pair {
+            "text_primary / surface" => t.body,
+            "text_tertiary / surface" => t.tertiary,
+            "border_focus / surface" => t.ui,
+            "on_accent / accent" | "on_success / success" | "on_warning / warning" | "on_danger / danger" | "on_info / info" => t.on_fill,
+            _ => t.secondary,
+        }
+        e.passed = e.wcag >= e.required
+    }
+    out
+}
+
+/// Solve every audited pair of the scheme again for `target`; one whose seed does not enforce WCAG stays as it is.
+/// The text color on a fill is chosen once and the fill moves in lightness, so a green button never gets black text.
+pub fn apply_contrast_target(move scheme: colors.SurfaceScheme, target: ContrastTarget) -> colors.SurfaceScheme {
+    if (!scheme.seed.enforce_wcag) { return scheme }
+    let t = target.thresholds()
+    let seed = scheme.seed
+    let s = if (target == .Soft) {
+        let raw = seed
+        raw.enforce_wcag = false
+        colors.generate_surface_scheme(raw)
+    } else {
+        move scheme
+    }
+    refit_text(mut s, t)
+    s.text_tertiary = fit_contrast(s.text_tertiary, s.surface, t.tertiary)
+    s.text_accent = fit_contrast(s.text_accent, s.surface, t.secondary)
+    s.icon_tertiary = s.text_tertiary
+    s.icon_accent = s.text_accent
+    s.border_focus = fit_contrast(s.border_focus, s.surface, t.ui)
+    let accent = colors.solve_fill_pair(seed.accent, t.on_fill, t.on_fill_apca)
+    let success = colors.solve_fill_pair(seed.success, t.on_fill, t.on_fill_apca)
+    let warning = colors.solve_fill_pair(seed.warning, t.on_fill, t.on_fill_apca)
+    let danger = colors.solve_fill_pair(seed.danger, t.on_fill, t.on_fill_apca)
+    let info = colors.solve_fill_pair(seed.info, t.on_fill, t.on_fill_apca)
+    s.accent = accent.fill
+    s.on_accent = accent.on
+    s.button_primary = accent.fill
+    s.on_button_primary = accent.on
+    s.success = success.fill
+    s.on_success = success.on
+    s.warning = warning.fill
+    s.on_warning = warning.on
+    s.danger = danger.fill
+    s.on_danger = danger.on
+    s.info = info.fill
+    s.on_info = info.on
+    s
+}
+
+/// Fit the text roles to the surfaces now under them.
+priv fn refit_text(mut s: colors.SurfaceScheme, t: ContrastThresholds) {
+    s.text_primary = fit_contrast(fit_contrast(s.text_primary, s.surface, t.body), s.panel, t.secondary)
+    s.text_secondary = fit_contrast(s.text_secondary, s.surface, t.secondary)
+    s.icon_primary = s.text_primary
+    s.icon_secondary = s.text_secondary
+    s.on_button_secondary = fit_contrast(s.on_button_secondary, s.button_secondary, t.secondary)
+}
+
+// ── RadiusStyle / SurfaceStyle / SurfaceTexture / ThemeShape ─────────────────
+
+@derive(Eq, Copy)
+pub enum RadiusStyle { Sharp, Default, Rounded, Pill }
+
+pub fn RadiusStyle.parse(s: str) -> RadiusStyle {
+    match s.trim() {
+        "sharp" | "none" | "square" => .Sharp,
+        "rounded" | "soft" => .Rounded,
+        "pill" | "full" => .Pill,
+        _ => .Default,
+    }
+}
+
+pub fn RadiusStyle.name(r: RadiusStyle) -> str {
+    match r {
+        .Sharp => "sharp",
+        .Default => "default",
+        .Rounded => "rounded",
+        .Pill => "pill",
+    }
+}
+
+@derive(Eq, Copy)
+pub enum SurfaceStyle { Soft, Tactile, Pixel, Tonal, Glass, Mica }
+
+pub fn SurfaceStyle.parse(s: str) -> SurfaceStyle {
+    match s.trim() {
+        "tactile" | "lip" | "raised" => .Tactile,
+        "pixel" | "offset" | "hard" => .Pixel,
+        "tonal" | "hct" => .Tonal,
+        "glass" | "vibrancy" | "translucent" => .Glass,
+        "mica" | "acrylic" | "layered" => .Mica,
+        _ => .Soft,
+    }
+}
+
+pub fn SurfaceStyle.name(s: SurfaceStyle) -> str {
+    match s {
+        .Soft => "soft",
+        .Tactile => "tactile",
+        .Pixel => "pixel",
+        .Tonal => "tonal",
+        .Glass => "glass",
+        .Mica => "mica",
+    }
+}
+
+@derive(Eq, Copy)
+pub enum SurfaceTexture { Plain, Halftone, Scanlines, Grid }
+
+pub fn SurfaceTexture.parse(s: str) -> SurfaceTexture {
+    match s.trim() {
+        "halftone" | "dots" | "paper" => .Halftone,
+        "scanlines" | "crt" => .Scanlines,
+        "grid" => .Grid,
+        _ => .Plain,
+    }
+}
+
+pub fn SurfaceTexture.name(t: SurfaceTexture) -> str {
+    match t {
+        .Plain => "plain",
+        .Halftone => "halftone",
+        .Scanlines => "scanlines",
+        .Grid => "grid",
+    }
+}
+
+// ── Tonal palettes & surface materials ───────────────────────────────────────
+
+@derive(Eq)
+pub struct TonalPalettes {
+    pub primary: colors.TonalPalette,
+    pub secondary: colors.TonalPalette,
+    pub tertiary: colors.TonalPalette,
+    pub neutral: colors.TonalPalette,
+    pub neutral_variant: colors.TonalPalette,
+}
+
+pub fn TonalPalettes.from_seed(seed: colors.Color) -> TonalPalettes {
+    let hct = colors.Hct.from_color(seed)
+    let source = colors.TonalPalette.from_color(seed)
+    let p_primary = if (hct.chroma >= 48.0) {
+        source
+    } else {
+        colors.TonalPalette.from_hue_and_chroma(hct.hue, 48.0)
+    }
+    TonalPalettes {
+        primary: p_primary,
+        secondary: colors.TonalPalette.from_hue_and_chroma(hct.hue, 16.0),
+        tertiary: colors.TonalPalette.from_hue_and_chroma(hct.hue + 60.0, 24.0),
+        neutral: colors.TonalPalette.from_hue_and_chroma(hct.hue, 6.0),
+        neutral_variant: colors.TonalPalette.from_hue_and_chroma(hct.hue, 8.0),
+    }
+}
+
+priv fn put_tone(
+    mut out: std.Map<str, u32>,
+    name: str,
+    palette: colors.TonalPalette,
+    light: f64,
+    night: f64,
+    dark: bool,
+) {
+    map_put(mut out, name, color_to_u32(palette.tone(if (dark) { night } else { light })))
+}
+
+pub fn tonal_role_tokens(seed: colors.Color, dark: bool) -> std.Map<str, u32> {
+    let p = TonalPalettes.from_seed(seed)
+    let out: std.Map<str, u32> = std.Map.new()
+    put_tone(mut out, "primary", p.primary, 40.0, 80.0, dark)
+    put_tone(mut out, "on-primary", p.primary, 100.0, 20.0, dark)
+    put_tone(mut out, "primary-container", p.primary, 90.0, 30.0, dark)
+    put_tone(mut out, "on-primary-container", p.primary, 10.0, 90.0, dark)
+    put_tone(mut out, "secondary", p.secondary, 40.0, 80.0, dark)
+    put_tone(mut out, "on-secondary", p.secondary, 100.0, 20.0, dark)
+    put_tone(mut out, "secondary-container", p.secondary, 90.0, 30.0, dark)
+    put_tone(mut out, "on-secondary-container", p.secondary, 10.0, 90.0, dark)
+    put_tone(mut out, "tertiary", p.tertiary, 40.0, 80.0, dark)
+    put_tone(mut out, "on-tertiary", p.tertiary, 100.0, 20.0, dark)
+    put_tone(mut out, "tertiary-container", p.tertiary, 90.0, 30.0, dark)
+    put_tone(mut out, "on-tertiary-container", p.tertiary, 10.0, 90.0, dark)
+    put_tone(mut out, "surface", p.neutral, 98.0, 6.0, dark)
+    put_tone(mut out, "surface-dim", p.neutral, 87.0, 6.0, dark)
+    put_tone(mut out, "surface-bright", p.neutral, 98.0, 24.0, dark)
+    put_tone(mut out, "surface-container-lowest", p.neutral, 100.0, 4.0, dark)
+    put_tone(mut out, "surface-container-low", p.neutral, 96.0, 10.0, dark)
+    put_tone(mut out, "surface-container", p.neutral, 94.0, 12.0, dark)
+    put_tone(mut out, "surface-container-high", p.neutral, 92.0, 17.0, dark)
+    put_tone(mut out, "surface-container-highest", p.neutral, 90.0, 22.0, dark)
+    put_tone(mut out, "on-surface", p.neutral, 10.0, 90.0, dark)
+    put_tone(mut out, "inverse-surface", p.neutral, 20.0, 90.0, dark)
+    put_tone(mut out, "inverse-on-surface", p.neutral, 95.0, 20.0, dark)
+    put_tone(mut out, "inverse-primary", p.primary, 80.0, 40.0, dark)
+    put_tone(mut out, "on-surface-variant", p.neutral_variant, 30.0, 80.0, dark)
+    put_tone(mut out, "outline", p.neutral_variant, 50.0, 60.0, dark)
+    put_tone(mut out, "outline-variant", p.neutral_variant, 80.0, 30.0, dark)
+    out
+}
+
+priv fn pick_tone(palette: colors.TonalPalette, light: f64, night: f64, dark: bool) -> colors.Color {
+    palette.tone(if (dark) { night } else { light })
+}
+
+pub fn tonal_surface_scheme(seed: colors.ThemeSeed, target: ContrastTarget) -> colors.SurfaceScheme {
+    let p = TonalPalettes.from_seed(seed.accent)
+    let dark = seed.is_dark
+    let (fill_light, fill_night, on_light, on_night, dim): (f64, f64, f64, f64, f64) = match target {
+        .High => (30.0, 90.0, 100.0, 10.0, 10.0),
+        .Soft | .Standard => (40.0, 80.0, 100.0, 20.0, 0.0),
+    }
+    let surface = pick_tone(p.neutral, 98.0, 6.0, dark)
+    let ink = pick_tone(p.neutral, 10.0, 90.0, dark)
+    let accent = pick_tone(p.primary, fill_light, fill_night, dark)
+    let on_accent = pick_tone(p.primary, on_light, on_night, dark)
+    let sp = colors.TonalPalette.from_color(seed.success)
+    let wp = colors.TonalPalette.from_color(seed.warning)
+    let dp = colors.TonalPalette.from_color(seed.danger)
+    let ip = colors.TonalPalette.from_color(seed.info)
+    let ts = pick_tone(p.neutral_variant, 30.0 - dim, 80.0 + dim, dark)
+    let tt = pick_tone(p.neutral_variant, 50.0 - dim, 60.0 + dim, dark)
+    let container = pick_tone(p.secondary, 90.0, 30.0, dark)
+    let on_container = pick_tone(p.secondary, 10.0, 90.0, dark)
+    let tonal_seed = colors.ThemeSeed {
+        accent: seed.accent,
+        surface,
+        ink,
+        contrast: seed.contrast,
+        is_dark: seed.is_dark,
+        success: seed.success,
+        warning: seed.warning,
+        danger: seed.danger,
+        info: seed.info,
+        enforce_wcag: seed.enforce_wcag,
+    }
+    let base = colors.generate_surface_scheme(tonal_seed)
+    colors.SurfaceScheme {
+        seed: tonal_seed,
+        surface,
+        surface_under: pick_tone(p.neutral, 96.0, 10.0, dark),
+        panel: pick_tone(p.neutral, 94.0, 12.0, dark),
+        elevated_primary: pick_tone(p.neutral, 92.0, 17.0, dark),
+        elevated_secondary: pick_tone(p.neutral, 92.0, 17.0, dark),
+        control: pick_tone(p.neutral, 90.0, 22.0, dark),
+        editor: pick_tone(p.neutral, 100.0, 4.0, dark),
+        text_primary: ink,
+        text_secondary: ts,
+        text_tertiary: tt,
+        text_accent: accent,
+        icon_primary: ink,
+        icon_secondary: ts,
+        icon_tertiary: tt,
+        icon_accent: accent,
+        border_light: pick_tone(p.neutral_variant, 90.0, 20.0, dark),
+        border: pick_tone(p.neutral_variant, 86.0, 26.0, dark),
+        border_heavy: pick_tone(p.neutral_variant, 50.0, 60.0, dark),
+        border_focus: accent,
+        scrim: base.scrim,
+        accent,
+        on_accent,
+        accent_bg: container,
+        accent_bg_hover: pick_tone(p.neutral_variant, 90.0, 24.0, dark),
+        accent_bg_active: pick_tone(p.secondary, 80.0, 40.0, dark),
+        button_primary: accent,
+        on_button_primary: on_accent,
+        button_secondary: container,
+        on_button_secondary: on_container,
+        success: pick_tone(sp, fill_light, fill_night, dark),
+        on_success: pick_tone(sp, on_light, on_night, dark),
+        success_soft: pick_tone(sp, 90.0, 30.0, dark),
+        warning: pick_tone(wp, fill_light, fill_night, dark),
+        on_warning: pick_tone(wp, on_light, on_night, dark),
+        warning_soft: pick_tone(wp, 90.0, 30.0, dark),
+        danger: pick_tone(dp, fill_light, fill_night, dark),
+        on_danger: pick_tone(dp, on_light, on_night, dark),
+        danger_soft: pick_tone(dp, 90.0, 30.0, dark),
+        info: pick_tone(ip, fill_light, fill_night, dark),
+        on_info: pick_tone(ip, on_light, on_night, dark),
+        info_soft: pick_tone(ip, 90.0, 30.0, dark),
+        selection: pick_tone(p.primary, 90.0, 30.0, dark),
+        accent_scale: base.accent_scale,
+        neutral_scale: base.neutral_scale,
+        success_scale: base.success_scale,
+        warning_scale: base.warning_scale,
+        danger_scale: base.danger_scale,
+    }
+}
+
+priv fn glass_tokens(surface: colors.Color, accent: colors.Color, dark: bool) -> std.Map<str, u32> {
+    let white = colors.Color.rgb(255, 255, 255)
+    let black = colors.Color.rgb(0, 0, 0)
+    let fill = colors.Color.rgb(120, 120, 128)
+    let line = if (dark) { white } else { black }
+    let quiet = u32_alpha(fill, if (dark) { 0.18 } else { 0.10 })
+    let out: std.Map<str, u32> = std.Map.new()
+    map_put(mut out, "window", u32_alpha(surface, if (dark) { 0.72 } else { 0.74 }))
+    map_put(mut out, "card", u32_alpha(white, if (dark) { 0.07 } else { 0.72 }))
+    map_put(mut out, "popover", if (dark) { u32_alpha(surface.lerp(white, 0.1), 0.84) } else { u32_alpha(white, 0.86) })
+    map_put(mut out, "sidebar", if (dark) { u32_alpha(black, 0.16) } else { u32_alpha(white, 0.36) })
+    map_put(mut out, "field", u32_alpha(white, if (dark) { 0.06 } else { 0.85 }))
+    map_put(mut out, "control", u32_alpha(fill, if (dark) { 0.24 } else { 0.12 }))
+    map_put(mut out, "secondary", u32_alpha(fill, if (dark) { 0.32 } else { 0.16 }))
+    map_put(mut out, "muted", quiet)
+    map_put(mut out, "panel", quiet)
+    map_put(mut out, "elevated", quiet)
+    map_put(mut out, "code", quiet)
+    map_put(mut out, "hover", u32_alpha(fill, if (dark) { 0.42 } else { 0.24 }))
+    map_put(mut out, "accent", u32_alpha(accent, if (dark) { 0.24 } else { 0.14 }))
+    map_put(mut out, "sidebar-accent", u32_alpha(fill, if (dark) { 0.30 } else { 0.18 }))
+    map_put(mut out, "raised", u32_alpha(fill, if (dark) { 0.40 } else { 0.28 }))
+    map_put(mut out, "border", u32_alpha(line, if (dark) { 0.12 } else { 0.10 }))
+    map_put(mut out, "line", u32_alpha(line, if (dark) { 0.12 } else { 0.10 }))
+    map_put(mut out, "border-soft", u32_alpha(line, if (dark) { 0.07 } else { 0.06 }))
+    map_put(mut out, "sidebar-border", u32_alpha(line, if (dark) { 0.07 } else { 0.06 }))
+    map_put(mut out, "input", u32_alpha(line, if (dark) { 0.16 } else { 0.12 }))
+    map_put(mut out, "border-heavy", u32_alpha(line, if (dark) { 0.28 } else { 0.22 }))
+    out
+}
+
+priv fn glass_surface_scheme(move base: colors.SurfaceScheme, target: ContrastTarget) -> colors.SurfaceScheme {
+    let surface = base.surface
+    let tokens = glass_tokens(surface, base.accent, base.seed.is_dark)
+    let s = move base
+    match map_get(tokens, "sidebar") { .Some(v) => { s.surface_under = composite_over(v, surface) }, .None => () }
+    match map_get(tokens, "card") { .Some(v) => { s.panel = composite_over(v, surface) }, .None => () }
+    match map_get(tokens, "popover") { .Some(v) => { s.elevated_primary = composite_over(v, surface) }, .None => () }
+    match map_get(tokens, "muted") { .Some(v) => { s.elevated_secondary = composite_over(v, surface) }, .None => () }
+    match map_get(tokens, "field") { .Some(v) => { s.control = composite_over(v, surface) }, .None => () }
+    match map_get(tokens, "border-soft") { .Some(v) => { s.border_light = composite_over(v, surface) }, .None => () }
+    match map_get(tokens, "border") { .Some(v) => { s.border = composite_over(v, surface) }, .None => () }
+    match map_get(tokens, "border-heavy") { .Some(v) => { s.border_heavy = composite_over(v, surface) }, .None => () }
+    match map_get(tokens, "accent") { .Some(v) => { s.accent_bg = composite_over(v, surface) }, .None => () }
+    match map_get(tokens, "hover") { .Some(v) => { s.accent_bg_hover = composite_over(v, surface) }, .None => () }
+    match map_get(tokens, "secondary") { .Some(v) => { s.button_secondary = composite_over(v, surface) }, .None => () }
+    if (s.seed.enforce_wcag) { refit_text(mut s, target.thresholds()) }
+    s
+}
+
+priv fn mica_surface_scheme(move base: colors.SurfaceScheme, target: ContrastTarget) -> colors.SurfaceScheme {
+    let surface = base.surface
+    let dark = base.seed.is_dark
+    let white = colors.Color.rgb(255, 255, 255)
+    let black = colors.Color.rgb(0, 0, 0)
+    let tp = base.text_primary
+    let acc = base.accent
+    let card = surface.lerp(white, if (dark) { 0.054 } else { 0.7 })
+    let s = move base
+    s.surface_under = surface
+    s.panel = card
+    s.elevated_primary = surface.lerp(white, if (dark) { 0.081 } else { 1.0 })
+    s.elevated_secondary = if (dark) { surface.lerp(white, 0.035) } else { surface.lerp(black, 0.028) }
+    s.control = surface.lerp(white, if (dark) { 0.06 } else { 0.9 })
+    s.border_light = if (dark) { surface.lerp(white, 0.05) } else { surface.lerp(black, 0.03) }
+    s.border = if (dark) { surface.lerp(white, 0.09) } else { surface.lerp(black, 0.058) }
+    s.border_heavy = surface.lerp(tp, if (dark) { 0.54 } else { 0.45 })
+    s.accent_bg = card.lerp(acc, if (dark) { 0.18 } else { 0.10 })
+    s.accent_bg_hover = if (dark) { surface.lerp(white, 0.12) } else { surface.lerp(black, 0.045) }
+    s.accent_bg_active = if (dark) { surface.lerp(white, 0.16) } else { surface.lerp(black, 0.07) }
+    s.button_secondary = surface.lerp(white, if (dark) { 0.09 } else { 0.95 })
+    s.on_button_secondary = tp
+    if (s.seed.enforce_wcag) { refit_text(mut s, target.thresholds()) }
+    s
+}
+
+pub fn solve_surface_scheme(
+    seed: colors.ThemeSeed,
+    target: ContrastTarget,
+    surface: SurfaceStyle,
+) -> colors.SurfaceScheme {
+    match surface {
+        .Tonal => tonal_surface_scheme(seed, target),
+        .Soft | .Tactile | .Pixel | .Glass | .Mica => {
+            let solved = apply_contrast_target(move colors.generate_surface_scheme(seed), target)
+            match surface {
+                .Glass => glass_surface_scheme(move solved, target),
+                .Mica => mica_surface_scheme(move solved, target),
+                _ => solved,
+            }
+        },
+    }
+}
+
+pub fn surface_material_tokens(scheme: colors.SurfaceScheme, shape: ThemeShape) -> std.Map<str, u32> {
+    let dark = scheme.seed.is_dark
+    match shape.surface {
+        .Soft | .Tactile | .Pixel => std.Map.new(),
+        .Tonal => {
+            let out = tonal_role_tokens(scheme.seed.accent, dark)
+            let container = map_get(out, "secondary-container")
+            let on_container = map_get(out, "on-secondary-container")
+            map_del(mut out, "surface")
+            map_del(mut out, "secondary")
+            map_del(mut out, "on-secondary")
+            map_put(mut out, "primary", color_to_u32(scheme.accent))
+            map_put(mut out, "on-primary", color_to_u32(scheme.on_accent))
+            match container {
+                .Some(v) => {
+                    map_put(mut out, "secondary", v)
+                    map_put(mut out, "sidebar-accent", v)
+                },
+                .None => (),
+            }
+            match on_container {
+                .Some(v) => {
+                    map_put(mut out, "secondary-foreground", v)
+                    map_put(mut out, "accent-foreground", v)
+                    map_put(mut out, "sidebar-accent-foreground", v)
+                },
+                .None => (),
+            }
+            map_put(mut out, "input", color_to_u32(scheme.border_heavy))
+            match map_get(out, "outline-variant") {
+                .Some(v) => map_put(mut out, "raised", v),
+                .None => (),
+            }
+            out
+        },
+        .Glass => glass_tokens(scheme.seed.surface, scheme.accent, dark),
+        .Mica => {
+            let white = colors.Color.rgb(255, 255, 255)
+            let black = colors.Color.rgb(0, 0, 0)
+            let surface = scheme.surface
+            let out: std.Map<str, u32> = std.Map.new()
+            map_put(mut out, "secondary", color_to_u32(scheme.button_secondary))
+            map_put(mut out, "secondary-foreground", color_to_u32(scheme.on_button_secondary))
+            map_put(mut out, "popover", u32_alpha(scheme.elevated_primary, 0.86))
+            map_put(mut out, "window", u32_alpha(surface, 0.86))
+            map_put(mut out, "raised", color_to_u32(if (dark) { surface.lerp(white, 0.2) } else { surface.lerp(black, 0.16) }))
+            map_put(mut out, "sidebar-accent", color_to_u32(if (dark) { surface.lerp(white, 0.09) } else { surface.lerp(black, 0.06) }))
+            out
+        },
+    }
+}
+
+pub fn surface_scheme_to_token_map(scheme: colors.SurfaceScheme) -> std.Map<str, u32> {
+    let chart5 = scheme.accent.lerp_oklab(scheme.text_primary, if (scheme.seed.is_dark) { 0.24 } else { 0.32 })
+    let code_hl = scheme.text_primary.lerp_oklab(scheme.elevated_secondary, if (scheme.seed.is_dark) { 0.90 } else { 0.94 })
+    let m: std.Map<str, u32> = std.Map.new()
+    map_put(mut m, "canvas", color_to_u32(scheme.surface))
+    map_put(mut m, "background", color_to_u32(scheme.surface))
+    map_put(mut m, "surface", color_to_u32(scheme.surface))
+    map_put(mut m, "surface-under", color_to_u32(scheme.surface_under))
+    map_put(mut m, "panel", color_to_u32(scheme.elevated_secondary))
+    map_put(mut m, "card", color_to_u32(scheme.panel))
+    map_put(mut m, "card-foreground", color_to_u32(scheme.text_primary))
+    map_put(mut m, "popover", color_to_u32(scheme.elevated_primary))
+    map_put(mut m, "popover-foreground", color_to_u32(scheme.text_primary))
+    map_put(mut m, "elevated", color_to_u32(scheme.elevated_secondary))
+    map_put(mut m, "hover", color_to_u32(scheme.accent_bg_hover))
+    map_put(mut m, "control", color_to_u32(scheme.control))
+    map_put(mut m, "label", color_to_u32(scheme.text_primary))
+    map_put(mut m, "foreground", color_to_u32(scheme.text_primary))
+    map_put(mut m, "primary", color_to_u32(scheme.accent))
+    map_put(mut m, "primary-foreground", color_to_u32(scheme.on_accent))
+    map_put(mut m, "accent", color_to_u32(scheme.accent_bg))
+    map_put(mut m, "accent-foreground", color_to_u32(scheme.text_primary))
+    map_put(mut m, "on-accent", color_to_u32(scheme.on_accent))
+    map_put(mut m, "text-accent", color_to_u32(scheme.text_accent))
+    put_all(mut m, status_texts(scheme))
+    map_put(mut m, "secondary", color_to_u32(scheme.surface_under))
+    map_put(mut m, "secondary-foreground", color_to_u32(scheme.text_primary))
+    map_put(mut m, "muted", color_to_u32(scheme.elevated_secondary))
+    map_put(mut m, "muted-foreground", color_to_u32(scheme.text_secondary))
+    map_put(mut m, "tertiary-foreground", color_to_u32(scheme.text_tertiary))
+    map_put(mut m, "danger", color_to_u32(scheme.danger))
+    map_put(mut m, "destructive", color_to_u32(scheme.danger))
+    map_put(mut m, "destructive-foreground", color_to_u32(scheme.on_danger))
+    map_put(mut m, "destructive-soft", color_to_u32(scheme.danger_soft))
+    map_put(mut m, "success", color_to_u32(scheme.success))
+    map_put(mut m, "success-foreground", color_to_u32(scheme.on_success))
+    map_put(mut m, "success-soft", color_to_u32(scheme.success_soft))
+    map_put(mut m, "warning", color_to_u32(scheme.warning))
+    map_put(mut m, "warning-foreground", color_to_u32(scheme.on_warning))
+    map_put(mut m, "warning-soft", color_to_u32(scheme.warning_soft))
+    map_put(mut m, "info", color_to_u32(scheme.info))
+    map_put(mut m, "info-foreground", color_to_u32(scheme.on_info))
+    map_put(mut m, "info-soft", color_to_u32(scheme.info_soft))
+    map_put(mut m, "line", color_to_u32(scheme.border))
+    map_put(mut m, "border", color_to_u32(scheme.border))
+    map_put(mut m, "border-soft", color_to_u32(scheme.border_light))
+    map_put(mut m, "border-heavy", color_to_u32(scheme.border_heavy))
+    map_put(mut m, "input", color_to_u32(scheme.border))
+    map_put(mut m, "ring", color_to_u32(scheme.border_focus))
+    map_put(mut m, "selection", color_to_u32(scheme.selection))
+    map_put(mut m, "selection-foreground", color_to_u32(scheme.text_primary))
+    map_put(mut m, "sidebar", color_to_u32(scheme.surface_under))
+    map_put(mut m, "sidebar-foreground", color_to_u32(scheme.text_primary))
+    map_put(mut m, "sidebar-primary", color_to_u32(scheme.accent))
+    map_put(mut m, "sidebar-primary-foreground", color_to_u32(scheme.on_accent))
+    map_put(mut m, "sidebar-accent", color_to_u32(scheme.elevated_secondary))
+    map_put(mut m, "sidebar-accent-foreground", color_to_u32(scheme.text_primary))
+    map_put(mut m, "sidebar-border", color_to_u32(scheme.border_light))
+    map_put(mut m, "sidebar-ring", color_to_u32(scheme.border_focus))
+    map_put(mut m, "chart-1", color_to_u32(scheme.accent))
+    map_put(mut m, "chart-2", color_to_u32(scheme.info))
+    map_put(mut m, "chart-3", color_to_u32(scheme.success))
+    map_put(mut m, "chart-4", color_to_u32(scheme.danger))
+    map_put(mut m, "chart-5", color_to_u32(chart5))
+    map_put(mut m, "code", color_to_u32(scheme.elevated_secondary))
+    map_put(mut m, "code-foreground", color_to_u32(scheme.text_primary))
+    map_put(mut m, "code-highlight", color_to_u32(code_hl))
+    map_put(mut m, "code-number", color_to_u32(scheme.text_secondary))
+    map_put(mut m, "raised", color_to_u32(if (scheme.seed.is_dark) { scheme.elevated_primary } else { scheme.border_light }))
+    map_put(mut m, "inactive-accent", color_to_u32(scheme.text_tertiary))
+    map_put(mut m, "field", color_to_u32(scheme.control))
+    map_put(mut m, "window", color_to_u32(scheme.surface))
+    m
+}

@@ -1,0 +1,111 @@
+/// `bindgen BINDINGS LISTS android.jar SOURCES api-versions.xml LIBRARIES`: writes the packages in BINDINGS, `bindings/android`.
+/// LISTS is `gen/android`, with the lists of classes. SOURCES are those that come with the SDK, LIBRARIES what
+/// `scripts/android_libraries.py unpack` has made of those of AndroidX and Google.
+namespace android_bindgen
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 6 {
+        std.sys.Stdio.eprintln("usage: bindgen BINDINGS LISTS android.jar SOURCES api-versions.xml LIBRARIES")
+        return 2
+    }
+    try { run(args)? } catch {
+        std.sys.IoError { path, .. } => {
+            std.sys.Stdio.eprintln("bindgen: cannot read or write $path")
+            1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("bindgen: an input is not UTF-8")
+            1
+        }
+    }
+}
+
+/// The files of a folder with that ending, in the order of their names.
+fn files_in(dir: str, ending: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? { if e.name.ends_with(ending) { out.push(e.name.clone()) } }
+    out.sort()
+    out
+}
+
+fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    let (bindings, lists, libraries) = (args[0].clone(), args[1].clone(), args[5].clone())
+    let jars = Jars { all: [] }
+    let all = std.path.join(libraries, "all")
+    let paths: Vec<str> = [args[2].clone()]
+    for name in files_in(all, ".jar")? { paths.push(std.path.join(all, name)) }
+    for path in paths {
+        let .Some(jar) = Jar.open(std.sys.Fs.read(path)?) else {
+            std.sys.Stdio.eprintln("bindgen: $path is no zip file")
+            return 1
+        }
+        jars.all.push(jar)
+    }
+    let homes: Vec<Home> = [Home { name: "android", choices: read_choices(std.sys.Fs.read_text(std.path.join(lists, "classes.txt"))?), own: [], from: "`android.jar`" }]
+    let sources = Sources.new()
+    for line in std.sys.Fs.read_text(std.path.join(lists, "libraries.tsv"))?.lines() {
+        if line.starts_with("#") || line.trim().is_empty() { continue }
+        let words = line.replace("\t", " ").split(" ")
+        let h = Home { name: words[0].clone(), choices: read_choices(std.sys.Fs.read_text(std.path.join(lists, "libraries/${words[0]}.txt"))?), own: [], from: "`${words[1]}`" }
+        let place = std.path.join(libraries, words[0])
+        for name in files_in(std.path.join(place, "own"), ".jar")? {
+            let .Some(jar) = Jar.open(std.sys.Fs.read(std.path.join(place, "own/$name"))?) else { continue }
+            for f in jar.files.keys() { if f.ends_with(".class") { h.own.push(f[0..f.len() - 6].clone()) } }
+        }
+        h.own.sort()
+        for name in files_in(std.path.join(place, "sources"), "")? {
+            let text = std.sys.Fs.read_text(std.path.join(place, "sources/$name"))?
+            if name.ends_with(".kt") { sources.read_kotlin(text) } else { sources.read(package_in(text), text) }
+        }
+        homes.push(h)
+    }
+    for h in homes {
+        for c in h.choices {
+            if !c.name.ends_with("*") && !c.name.starts_with("-") && load(jars, c.name) is .None {
+                std.sys.Stdio.eprintln("bindgen: there is no class ${c.name}")
+                return 1
+            }
+        }
+    }
+    let m = Model.build(jars, homes, sources, Levels.read(std.sys.Fs.read_text(args[4])?))
+    for line in std.sys.Fs.read_text(std.path.join(lists, "nulls.txt"))?.lines() {
+        let w = line.trim().split(" ")
+        if w.len() == 2 && !line.starts_with("#") { m.nulls.insert(w[0].clone(), w[1] == "maybe") }
+    }
+    let by_hand = std.path.join(bindings, "jni/stubs")
+    for e in std.sys.Fs.list(by_hand)? {
+        let text = std.sys.Fs.read_text(std.path.join(by_hand, e.name))?
+        if emit.quoted_between(text, "class ", "\n") is .Some(name) { m.stubs.insert(name, text) }
+    }
+    // The sources of the parents say what the methods they hand down are about.
+    let files: Set<str> = Set.new()
+    for i in 0..m.kinds.len() { let _ = files.insert(outermost(m.kinds[i].java)) }
+    for k in m.others.keys() { let _ = files.insert(outermost(k)) }
+    let read: Vec<(str, str)> = []
+    for f in files.items_view() {
+        let path = std.path.join(args[3], "$f.java")
+        if std.sys.Fs.exists(path)? { read.push((f[0..(std.text.rfind(f, "/") ?? 0)].clone(), std.sys.Fs.read_text(path)?)) }
+    }
+    for (package, text) in read { m.sources.read(package, text) }
+
+    for home in 0..m.homes.len() {
+        m.now = home
+        let dir = std.path.join(bindings, m.homes[home].name)
+        let out = m.write(home, emit.by_hand_in(dir, ".c")?)
+        let sdk = std.path.join(dir, "sdk")
+        for f in out.files {
+            let folder = f.name[0..(f.name.find("/") ?? 0)].clone()
+            std.sys.Fs.make_dir_all(std.path.join(sdk, folder))?
+        }
+        out.put(dir, m.homes[home].name)?
+        let stubs = std.path.join(dir, "stubs")
+        std.sys.Fs.make_dir_all(stubs)?
+        for i in 0..m.kinds.len() {
+            let k = m.kinds[i]
+            if k.home != home || !k.can_hear() || !k.choice.stub.is_empty() { continue }
+            std.sys.write_text(std.path.join(stubs, "${k.space}.${k.name}.stub"), m.stub(i))?
+        }
+    }
+    0
+}

@@ -1,0 +1,208 @@
+/// Films: the player of Windows, without its buttons, in the element WinUI has for it. After `ui_film_av`, whose answers these are too.
+namespace ui_winui
+
+struct Film {
+    node: u32
+    /// Of these the film has a reference each.
+    player: win32.Ref
+    session: win32.Ref
+    /// Something was to be shown, it can be played, and it was.
+    loaded: bool = false
+    open: bool = false
+    begun: bool = false
+    plays: bool = false
+    /// It came to its end by itself.
+    ended: bool = false
+    /// Where to go once it is ready, and where it is going.
+    wanted: Option<f64> = .None
+    going: Option<f64> = .None
+    size: Room = Room {}
+    refused: str = ""
+    told: Option<ui_host.Played> = .None
+}
+
+/// How often it tells how far it is, in seconds.
+const BEAT: f64 = 0.1
+/// Windows counts time in these.
+const TINY: f64 = 1.0e7
+
+fn Host.film_at(h: Host, node: u32) -> Option<u64> { for i in 0..h.films.len() { if h.films[i].node == node { return .Some(i) } }; .None }
+
+fn Host.open_film(mut h: Host, node: u32) -> win32.Ref needs { Kit } fails { win32.Error } {
+    let element = winui.MediaPlayerElement.new()?
+    let made = try { new_film(element.get(), node)? }
+    match move made {
+        .Ok(f) => h.films.push(f)
+        .Err(wrong) => { element.release(); fail wrong }
+    }
+    element.into_ref()
+}
+
+fn new_film(element: winui.MediaPlayerElement, node: u32) -> Film needs { Kit } fails { win32.Error } {
+    let player = windows_media.MediaPlayer.new()?
+    defer player.release()
+    let p = player.get()
+    p.set_auto_play(false)?
+    // The keys of the keyboard are for what the app plays: see `playing_smtc`.
+    let keys = p.command_manager()?
+    defer keys.release()
+    keys.get().set_is_enabled(false)?
+    let _ = p.on_media_opened(about(FILM_OPEN, node))?
+    let _ = p.on_media_ended(about(FILM_ENDED, node))?
+    let _ = p.on_media_failed(about(FILM_FAILED, node))?
+    let session = p.playback_session()?
+    defer session.release()
+    let _ = session.get().on_seek_completed(about(FILM_SOUGHT, node))?
+    element.set_are_transport_controls_enabled(false)?
+    element.set_auto_play(false)?
+    element.set_media_player(.Some(p))?
+    Film { node, player: player.share().into_ref(), session: session.share().into_ref() }
+}
+
+fn Film.reel(f: Film) -> windows_media.MediaPlayer { as_a<windows_media.MediaPlayer>(f.player) }
+fn Film.clock(f: Film) -> windows_media.MediaPlaybackSession { as_a<windows_media.MediaPlaybackSession>(f.session) }
+
+/// Show another one from its beginning, still.
+fn Film.load(mut f: Film, source: ui_host.Source) needs { Kit } fails { win32.Error } {
+    f.reel().pause()?
+    f.reel().set_source(.None)?
+    f = Film { node: f.node, player: f.player, session: f.session, loaded: true, size: f.size, told: std.mem.take(mut f.told) }
+    let address = match source { .Address(a) => std.text.trim(a).clone(), _ => "" }
+    let .Some(film) = move film_from(address)? else {
+        f.refused = "not a film: ${if address.starts_with("data:") { "what its data: address holds" } else { address }}"
+        return
+    }
+    defer film.release()
+    f.reel().set_source(.Some(film.get().as_media_playback_source()))?
+}
+
+const DATA: str = "data:video/"
+const IN_BASE64: str = ";base64,"
+
+fn film_from(address: str) -> Option<win32.Owned<windows_media.MediaSource>> needs { Kit } fails { win32.Error } {
+    if address.starts_with(DATA) { return film_in(address)? }
+    let at = if is_path(address) { file_address(address) } else if address.contains("://") { address.clone() } else { return .None }
+    let made = try { winrt.Uri.new(at)? }
+    let uri = match move made { .Ok(u) => u, .Err(_) => return .None }
+    defer uri.release()
+    .Some(windows_media.MediaSource.create_from_uri(uri.get())?)
+}
+
+/// One that is in its address.
+fn film_in(address: str) -> Option<win32.Owned<windows_media.MediaSource>> needs { Kit } fails { win32.Error } {
+    let (kind, coded) = try { let s = std.text.split_once(address, IN_BASE64)?; (s.before.clone(), s.after.clone()) } catch { std.NotFound { .. } => return .None }
+    let read = try { windows_core.CryptographicBuffer.decode_from_base64_string(coded)? }
+    let bytes = match move read { .Ok(b) => b, .Err(_) => return .None }
+    defer bytes.release()
+    let stream = windows_core.InMemoryRandomAccessStream.new()?
+    defer stream.release()
+    let writes = stream.get().as_output_stream().write_async(bytes.get())?
+    defer writes.release()
+    let _ = writes.get().wait(5000)?
+    stream.get().as_i_random_access_stream().seek(0)?
+    .Some(windows_media.MediaSource.create_from_stream(stream.get(), std.text.replace(kind, "data:", ""))?)
+}
+
+fn Film.run(mut f: Film, step: ui_host.FilmStep) needs { Kit } fails { win32.Error } {
+    match step {
+        .Play => {
+            if f.now()?.state == .Ended { f.go(0.0)? }
+            f.begun = true
+            f.plays = true
+            if f.open { f.reel().play()? }
+        }
+        .Pause => { f.plays = false; if f.open { f.reel().pause()? } }
+        .Seek(to) => f.go(to.max(0.0))?
+    }
+}
+
+fn Film.go(mut f: Film, to: f64) needs { Kit } fails { win32.Error } {
+    if !f.open { f.wanted = .Some(to); return }
+    let length = f.length()?
+    let aim = if length > 0.0 { to.min(length) } else { to }
+    f.ended = false
+    f.going = .Some(aim)
+    f.clock().set_position(winrt.TimeSpan { duration: (aim * TINY).to_i64() })?
+}
+
+fn Film.length(f: Film) -> f64 needs { Kit } fails { win32.Error } { f.clock().natural_duration()?.duration.to_f64().max(0.0) / TINY }
+
+/// It can be played, unless this is still about the one before.
+fn Film.opened(mut f: Film) needs { Kit } fails { win32.Error } {
+    if !f.loaded || f.open || !f.refused.is_empty() { return }
+    let how = f.clock().playback_state()?
+    if how is .None || how is .Opening { return }
+    f.open = true
+    f.size = Room { width: f.clock().natural_video_width()?.to_f64(), height: f.clock().natural_video_height()?.to_f64() }
+    if std.mem.take(mut f.wanted) is .Some(to) { f.go(to)? }
+    if f.plays { f.reel().play()? }
+}
+
+fn Film.now(f: Film) -> ui_host.Played needs { Kit } fails { win32.Error } {
+    if !f.refused.is_empty() { return ui_host.Played { state: .Failed, problem: f.refused.clone() } }
+    if !f.open { return ui_host.Played { at: f.wanted ?? 0.0 } }
+    let length = f.length()?
+    let at = f.going ?? f.clock().position()?.duration.to_f64() / TINY
+    if length > 0.0 { at = if f.ended { length } else { at.min(length) } }
+    // As in a browser: at the end is at the end, however it came there.
+    let state: ui_host.FilmState = if f.plays { .Playing } else if f.ended || (length > 0.0 && at >= length - 0.001) { .Ended } else if f.begun { .Paused } else { .Ready }
+    ui_host.Played { state, at, length }
+}
+
+/// How it is doing, if the app is to hear of it: something is different, and not only the time a little.
+fn Film.news(mut f: Film) -> Option<ui_host.Played> needs { Kit } fails { win32.Error } {
+    let now = f.now()?
+    if f.told is .Some(t) && t.state == now.state && t.length == now.length && t.problem == now.problem {
+        let gone = now.at - t.at
+        if gone == 0.0 || (now.state == .Playing && gone > 0.0 && gone < BEAT) { return .None }
+    }
+    f.told = .Some(ui_host.Played { state: now.state, at: now.at, length: now.length, problem: now.problem.clone() })
+    .Some(now)
+}
+
+/// Does something with a film, and tells the app what came of it.
+fn Host.with_film(mut h: Host, node: u32, act: |mut Film| -> Result<(), win32.Error>) needs { Kit } {
+    let .Some(i) = h.film_at(node) else { return }
+    let size = h.films[i].size
+    if act(mut h.films[i]) is .Err(wrong) { h.films[i].refused = wrong.message(); h.films[i].plays = false }
+    if h.films[i].size.width != size.width || h.films[i].size.height != size.height {
+        h.resized.push(node)
+        // Its box may be the same as before.
+        try { h.arrange(node)? } catch { win32.Error { code } => h.report("a film: ${win32.Error { code }.message()}") }
+    }
+    h.tell_film(i)
+}
+
+fn Host.tell_film(mut h: Host, i: u64) needs { Kit } {
+    match try { h.films[i].news()? } {
+        .Ok(news) => if news is .Some(p) { h.events.push((h.films[i].node, p.event())) }
+        .Err(wrong) => h.report("a film: ${wrong.message()}")
+    }
+}
+
+/// Those that play say how far they are. Whether there is one.
+fn Host.watch_films(mut h: Host) -> bool needs { Kit } {
+    let any = false
+    for i in 0..h.films.len() { if h.films[i].plays && h.films[i].open { any = true; h.tell_film(i) } }
+    any
+}
+
+/// It goes, and is silent from now on.
+fn Host.end_film(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    let .Some(i) = h.film_at(node) else { return }
+    let f = h.films.remove(i) catch { std.NotFound { .. } => return }
+    defer let_go(f.player)
+    defer let_go(f.session)
+    f.reel().pause()?
+    as_a<winui.MediaPlayerElement>(h.items[node.to_u64()].control).set_media_player(.None)?
+    f.reel().set_source(.None)?
+}
+
+fn why_no_film(args: windows_media.MediaPlayerFailedEventArgs) -> str needs { Kit } fails { win32.Error } {
+    match args.error()? {
+        .NetworkError => "the network did not bring it"
+        .DecodingError => "it is broken"
+        .SourceNotSupported => "Windows cannot play this kind, or there is no such film"
+        _ => { let said = args.error_message()?; if said.is_empty() { "it cannot be played" } else { said } }
+    }
+}

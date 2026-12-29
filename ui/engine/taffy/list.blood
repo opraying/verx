@@ -1,0 +1,944 @@
+/// A virtualized list without views: how large its items are, which of them are on the way into sight, in which
+/// recycled cell each is shown, and where the content has to scroll so that what the user looks at stays put.
+/// Ported from `opraying/taffy/TaffyVirtual/list_*.mbt`.
+///
+/// Positions are *natural*, from the first item on, or *content* positions, as the platform scrolls. They differ
+/// in an inverted list only. The way of one frame:
+///
+/// 1. `reported` with the platform's offset, `splice`, `set_count`, `configure`: what has changed;
+/// 2. `update`: which slots are to show which items; `attach` and `shown` tell what became of it;
+/// 3. `measured` for every cell laid out;
+/// 4. `follow`: the scroll the platform has to do, if any, and `sticky_moves`.
+namespace taffy
+
+/// How far beyond the viewport cells are kept, in viewports.
+pub const LIST_OVERSCAN: f64 = 1.0
+/// Platforms round offsets to pixels: this far apart they still count as the same.
+pub const LIST_SLACK: f64 = 1.0
+
+/// When an item counts as seen.
+@derive(Eq, Copy)
+pub enum ListVisibility {
+    /// Any part of it shows.
+    Any
+    /// It covers this share of the viewport, or shows whole.
+    Covers(f64)
+    /// This share of it shows.
+    Shows(f64)
+}
+
+@derive(Eq)
+pub struct ListOptions {
+    /// The length of an item that was not measured yet.
+    pub estimated: f64 = 50.0
+    /// Items per row.
+    pub columns: u64 = 1
+    pub padding: Edges = Edges { left: 0.0, right: 0.0, top: 0.0, bottom: 0.0 }
+    pub row_gap: f64 = 0.0
+    pub column_gap: f64 = 0.0
+    pub horizontal: bool = false
+    /// A horizontal list read from right to left.
+    pub mirrored: bool = false
+    /// The first item is at the bottom, as in a chat.
+    pub inverted: bool = false
+    /// Stay at the end when it moves away, if no further from it than this.
+    pub follow_end: Option<f64> = .None
+    /// The list does not scroll: it is a part of a larger page (`place`). `inverted` and `follow_end` rest meanwhile.
+    pub in_page: bool = false
+    /// Sticky items stop this far below the top.
+    pub sticky_offset: f64 = 0.0
+    pub visibility: ListVisibility = .Any
+    /// `near_end` and `near_start` are reported this many viewports ahead.
+    pub end_threshold: f64 = 1.0
+    pub start_threshold: f64 = 1.0
+    /// More items come in at the start, so an inverted list also keeps its place there.
+    pub loads_at_start: bool = false
+    /// `update` binds only what is in sight or about to be; the rest waits for `take_paced`.
+    pub paced: bool = false
+}
+
+priv fn ListOptions.turned(o: ListOptions) -> bool { o.inverted && !o.in_page }
+priv fn ListOptions.follows(o: ListOptions) -> Option<f64> { if o.in_page { .None } else { o.follow_end } }
+priv fn ListOptions.main_gap(o: ListOptions) -> f64 { if o.horizontal { o.column_gap } else { o.row_gap } }
+priv fn ListOptions.cross_gap(o: ListOptions) -> f64 { if o.horizontal { o.row_gap } else { o.column_gap } }
+
+priv fn ListOptions.main_padding(o: ListOptions) -> (f64, f64) {
+    if !o.horizontal { return (o.padding.top, o.padding.bottom) }
+    if o.mirrored { (o.padding.right, o.padding.left) } else { (o.padding.left, o.padding.right) }
+}
+
+priv fn ListOptions.cross_padding(o: ListOptions) -> (f64, f64) {
+    if o.horizontal { (o.padding.top, o.padding.bottom) } else { (o.padding.left, o.padding.right) }
+}
+
+/// The items `first` to `last`, both included.
+@derive(Eq, Copy)
+pub struct ListSpan {
+    pub first: u64
+    pub last: u64
+}
+
+/// The cells beside the items. `Empty` shows while there are none.
+@derive(Eq, Copy)
+pub enum ListExtra { Header, Footer, Empty }
+
+@derive(Eq, Copy)
+priv struct ExtraCell {
+    cell: Option<u32> = .None
+    size: f64 = 0.0
+}
+
+/// Where the parts of the content begin, in natural positions.
+@derive(Eq, Copy)
+pub struct ListBlocks {
+    pub header: f64
+    /// The first row, or the empty placeholder.
+    pub body: f64
+    pub footer: f64
+    /// The length of everything, padding included.
+    pub total: f64
+}
+
+/// A place for one cell, which shows one item after the other.
+@derive(Eq, Copy)
+pub struct ListSlot {
+    /// The view, by whatever number the caller knows it.
+    pub cell: Option<u32> = .None
+    /// The item it is meant for.
+    pub item: Option<u64> = .None
+    /// The item the caller was last asked to show in it.
+    asked: Option<u64> = .None
+    /// The item the cell shows.
+    shows: Option<u64> = .None
+    /// The item asked for has a new number.
+    renumbered: bool = false
+}
+
+/// Its cell shows the item it is meant for, so that the cell's size is the item's.
+pub fn ListSlot.is_ready(s: ListSlot) -> bool {
+    s.cell.is_some() && s.item.is_some() && s.item == s.shows
+}
+
+/// `slot` is to show `item`.
+@derive(Eq, Copy)
+pub struct ListBind {
+    pub slot: u64
+    pub item: u64
+}
+
+@derive(Eq)
+pub struct ListUpdate {
+    pub binds: Vec<ListBind>
+    /// The end came near; said once for each number of items.
+    pub near_end: bool
+    pub near_start: bool
+}
+
+/// What a scroll wants to show.
+@derive(Eq, Copy)
+pub enum ListTarget {
+    End
+    /// `position` is where the item goes, from 0 (start of the viewport) to 1 (its end); `offset` moves it on from there.
+    Item { item: u64, position: f64, offset: f64 }
+}
+
+@derive(Eq, Copy)
+pub enum ListMove {
+    By(f64)
+    To(f64)
+}
+
+/// A scroll for the platform. It gives back the `number` of the last one it did with every offset it reports.
+@derive(Eq, Copy)
+pub struct ListScroll {
+    pub number: u64
+    pub move_: ListMove
+    pub animated: bool
+}
+
+/// Scroll offsets between which a sticky cell stays at the top.
+@derive(Eq, Copy)
+pub struct ListSticky {
+    pub cell: u32
+    pub start: f64
+    pub end: f64
+}
+
+@derive(Copy)
+priv struct ListPin {
+    target: ListTarget
+    /// Where the list was last sent.
+    at: f64
+    animating: bool
+}
+
+pub struct ListState {
+    options: ListOptions
+    /// Lengths along the list; none before an item was measured.
+    sizes: Vec<Option<f64>>
+    /// The longest item of each row, and the gap after it.
+    rows: Fenwick
+    slots: Vec<ListSlot>
+    /// Slots without an item; the last one is taken first.
+    free: Vec<u64>
+    header: ExtraCell
+    footer: ExtraCell
+    empty: ExtraCell
+    /// In ascending order.
+    sticky: Vec<u64>
+    kept: Vec<u64>
+    sent_sticky: Vec<ListSticky>
+    offset: f64
+    viewport: f64
+    dirty: bool
+    /// The number of items for which the end or start was reported.
+    end_said: Option<u64>
+    start_said: Option<u64>
+    /// The user or a command has scrolled at least once.
+    scrolled: bool
+    /// Where the end was when the list last stuck to it.
+    end_was: Option<f64>
+    issued: u64
+    pending: Vec<ListScroll>
+    /// The last step of the scroll, in natural direction.
+    lead: f64
+    /// Already in `offset`, but not yet told to the platform.
+    owed: f64
+    pin: Option<ListPin>
+    /// In a page: where the list starts in it, and the offsets that can be reached.
+    page_start: Option<f64>
+    limits: (f64, f64)
+}
+
+pub fn ListState.new(move options: ListOptions, count: u64) -> ListState {
+    let l = ListState {
+        options
+        sizes: []
+        rows: Fenwick.empty()
+        slots: []
+        free: []
+        header: ExtraCell {}
+        footer: ExtraCell {}
+        empty: ExtraCell {}
+        sticky: []
+        kept: []
+        sent_sticky: []
+        offset: 0.0
+        viewport: 0.0
+        dirty: true
+        end_said: .None
+        start_said: .None
+        scrolled: false
+        end_was: .None
+        issued: 0
+        pending: []
+        lead: 0.0
+        owed: 0.0
+        pin: .None
+        page_start: .None
+        limits: (0.0, 0.0)
+    }
+    l.set_count(count)
+    l
+}
+
+pub fn ListState.options(l: ListState) -> ListOptions { l.options.clone() }
+pub fn ListState.count(l: ListState) -> u64 { l.sizes.len() }
+/// Where it is scrolled to, as the platform counts, with the scrolls it was asked for already done.
+pub fn ListState.offset(l: ListState) -> f64 { l.offset }
+pub fn ListState.viewport(l: ListState) -> f64 { l.viewport }
+/// `update` may have something new to say.
+pub fn ListState.is_dirty(l: ListState) -> bool { l.dirty }
+/// By slot number.
+pub fn ListState.slots(l: ListState) -> [ListSlot] { l.slots.view_of() }
+/// A scroll command still holds the list at its target.
+pub fn ListState.is_pinned(l: ListState) -> bool { l.pin.is_some() }
+/// The platform has done every scroll it was asked for.
+pub fn ListState.is_settled(l: ListState) -> bool { l.pending.is_empty() }
+
+// ── What changes ─────────────────────────────────────────────────────────────
+
+/// Take over new options. What was measured stays unless the direction or the number of columns changes.
+pub fn ListState.configure(mut l: ListState, move options: ListOptions) {
+    if options.columns == 0 { options.columns = 1 }
+    if !(options.estimated > 0.0) { options.estimated = l.options.estimated }
+    if !options.sticky_offset.is_finite() { options.sticky_offset = 0.0 }
+    if options == l.options { return }
+    let was = std.mem.replace(mut l.options, move options)
+    if was.columns != l.options.columns || was.horizontal != l.options.horizontal {
+        for size in mut l.sizes { size = .None }
+    }
+    l.rebuild()
+    if was.turned() != l.options.turned() { l.end_was = .None }
+    if was.follows() != l.options.follows() {
+        l.end_was = if l.options.follows().is_some() && l.viewport > 0.0 { .Some(l.last_offset()) } else { .None }
+    }
+    if was.in_page != l.options.in_page {
+        l.end_was = .None
+        l.page_start = .None
+        l.pin = .None
+    }
+}
+
+/// Items come or go at the end.
+pub fn ListState.set_count(mut l: ListState, count: u64) {
+    let was = l.sizes.len()
+    if count == was { return }
+    if count < was {
+        l.sizes.truncate(count)
+        for at in 0..l.slots.len() {
+            if l.slots[at].item is .Some(i) && i >= count { l.unbind(at) }
+            let gone = count == 0 || (l.slots[at].asked is .Some(i) && i >= count) || (l.slots[at].shows is .Some(j) && j >= count)
+            if gone { l.slots[at].forget() }
+        }
+        l.kept.retain(|i: u64| -> bool { i < count })
+    } else {
+        for _ in was..count { l.sizes.push(.None) }
+    }
+    l.end_said = .None
+    l.rebuild()
+}
+
+/// `inserted` new items take the place of `removed` ones from `at` on. What is in sight stays where it is, and
+/// cells go on with their items. Sticky items are the caller's to set again.
+pub fn ListState.splice(mut l: ListState, at: u64, removed: u64, inserted: u64) {
+    let count = l.count()
+    let from = std.num.min(at, count)
+    let edit = ListEdit { at: from, removed: std.num.min(removed, count - from), inserted }
+    if edit.removed == 0 && inserted == 0 { return }
+    l.pin = .None
+    let top = l.natural_offset()
+    let anchors = count > 0 && l.viewport > 0.0 && l.keeps_place() && (!l.options.in_page || l.offset > 0.0)
+    let anchor = if anchors { std.num.min(l.row_at(top) * l.options.columns, count - 1) } else { 0 }
+    let below_top = if anchors { l.item_start(anchor) - top } else { 0.0 }
+
+    let sizes: Vec<Option<f64>> = Vec.with_capacity(count - edit.removed + inserted)
+    for i in 0..from { sizes.push(l.sizes[i]) }
+    for _ in 0..inserted { sizes.push(.None) }
+    for i in from + edit.removed..count { sizes.push(l.sizes[i]) }
+    l.sizes = sizes
+    let kept: Vec<u64> = []
+    for i in l.kept { if edit.moved(i) is .Some(n) { kept.push(n) } }
+    l.kept = kept
+    for s in 0..l.slots.len() { l.renumber(s, edit) }
+    l.free.sort()
+    l.end_said = .None
+    l.rebuild()
+
+    if anchors && anchor >= from + edit.removed {
+        let next = l.item_start(anchor - edit.removed + inserted) - below_top
+        l.shift(if l.options.turned() { top - next.max(0.0) } else { next - l.natural_offset() })
+    }
+}
+
+/// A new length of the viewport along the list.
+pub fn ListState.set_viewport(mut l: ListState, length: f64) {
+    if length == l.viewport { return }
+    l.viewport = length
+    l.dirty = true
+}
+
+/// Items to keep in a cell wherever the list is, such as the one with the focus.
+pub fn ListState.set_kept(mut l: ListState, items: [u64]) {
+    let next = in_order(items)
+    if next == l.kept { return }
+    l.kept = next
+    l.dirty = true
+}
+
+/// Items that stay at the top until the next one pushes them out. Only in a list with one column that is not inverted.
+pub fn ListState.set_sticky(mut l: ListState, items: [u64]) {
+    let next = in_order(items)
+    if next == l.sticky { return }
+    l.sticky = next
+    l.dirty = true
+}
+
+/// The platform is at `offset` and has done the scrolls up to `applied`.
+pub fn ListState.reported(mut l: ListState, offset: f64, applied: u64) {
+    let waiting: Vec<ListScroll> = []
+    let at = offset
+    for s in l.pending {
+        if s.number <= applied { continue }
+        at = match s.move_ { .By(way) => at + way, .To(there) => there }
+        waiting.push(s)
+    }
+    l.pending = waiting
+    l.moved_to(at, l.pending.is_empty())
+}
+
+/// For a list in a page: it starts at `start` of the page, which shows `viewport` from `offset` on and can scroll to
+/// `last`. `settled` when the page does not wait for a scroll. Whether `update` may have something new to say.
+pub fn ListState.place(mut l: ListState, start: f64, offset: f64, viewport: f64, last: f64, settled: bool) -> bool {
+    if l.page_start is .Some(was) && l.pin is .Some(pin) { l.pin = .Some(ListPin { at: pin.at - (start - was), ..pin }) }
+    l.page_start = .Some(start)
+    l.limits = (0.0 - start, (last - start).max(0.0 - start))
+    let before = l.offset
+    let resized = viewport != l.viewport
+    l.set_viewport(viewport)
+    l.moved_to(offset - start, settled)
+    resized || before != l.offset
+}
+
+priv fn ListState.moved_to(mut l: ListState, at: f64, settled: bool) {
+    if at != l.offset {
+        let step = at - l.offset
+        l.lead = if l.options.turned() { 0.0 - step } else { step }
+        if step.abs() > LIST_SLACK { l.scrolled = true }
+        l.offset = at
+        l.dirty = true
+    }
+    if !settled { return }
+    if l.pin is .Some(pin) {
+        if (at - pin.at).abs() <= LIST_SLACK {
+            if pin.animating { l.dirty = true }
+            l.pin = .Some(ListPin { animating: false, ..pin })
+        } else if !pin.animating {
+            // The user scrolled away.
+            l.pin = .None
+        }
+    }
+}
+
+// ── Measures ─────────────────────────────────────────────────────────────────
+
+/// `item` is `size` long. When it is above the viewport the content moves with it.
+pub fn ListState.measured(mut l: ListState, item: u64, size: f64) {
+    if !size.is_finite() || item >= l.count() { return }
+    let length = size.max(0.0)
+    if l.sizes[item] == .Some(length) { return }
+    let row = item / l.options.columns
+    let before = l.row_size(row)
+    let start = l.item_start(item)
+    let top = l.natural_offset()
+    l.sizes[item] = .Some(length)
+    let grown = l.row_size(row) - before
+    if grown != 0.0 { l.rows.add(row.to_i32(), grown) }
+    l.dirty = true
+    if start < top && start + before <= top { l.grew_above(grown, top) }
+}
+
+/// The header, footer or placeholder is `size` long.
+pub fn ListState.measured_extra(mut l: ListState, kind: ListExtra, size: f64) {
+    let blocks = l.blocks()
+    let top = l.natural_offset()
+    let cell = l.extra(kind)
+    if cell.size == size { return }
+    let start = match kind { .Header => blocks.header, .Footer => blocks.footer, .Empty => blocks.body }
+    l.set_extra(kind, ExtraCell { cell: cell.cell, size })
+    if start < top && start + cell.size <= top { l.grew_above(size - cell.size, top) }
+}
+
+priv fn ListState.grew_above(mut l: ListState, by: f64, top: f64) {
+    if !l.keeps_place() { return }
+    l.shift(if l.options.turned() { 0.0 - by.max(0.0 - top) } else { by })
+}
+
+/// Whether what is in sight stays put when something before it changes. An inverted list at its first item does
+/// not: there new items push the others on.
+priv fn ListState.keeps_place(l: ListState) -> bool {
+    !l.options.turned() || (l.options.loads_at_start && l.end_was.is_some() && l.natural_offset() > LIST_SLACK)
+}
+
+priv fn ListState.shift(mut l: ListState, by: f64) {
+    if by == 0.0 { return }
+    l.offset += by
+    l.owed += by
+    l.dirty = true
+}
+
+/// Whether `item` was measured, also as 0.
+pub fn ListState.measured_size(l: ListState, item: u64) -> Option<f64> {
+    if item < l.count() { l.sizes[item] } else { .None }
+}
+
+// ── Scrolls ──────────────────────────────────────────────────────────────────
+
+/// Show `target`, and hold on to it while the items on the way there are measured, until the user scrolls away.
+pub fn ListState.scroll_to(mut l: ListState, target: ListTarget, animated: bool) -> ListScroll {
+    let at = l.offset_of(target)
+    l.scrolled = true
+    l.pin = .Some(ListPin { target, at, animating: animated })
+    if !animated { l.jump(at) }
+    l.owed = 0.0
+    l.issue(.To(at), animated)
+}
+
+/// Let go of the target of `scroll_to`.
+pub fn ListState.unpin(mut l: ListState) { l.pin = .None }
+
+/// After measuring: the scroll that keeps the content in place, the list at its end, or a target in sight.
+pub fn ListState.follow(mut l: ListState) -> Option<ListScroll> {
+    l.stick_to_end()
+    let owed = l.owed
+    if l.pin is .Some(pin) && l.viewport > 0.0 {
+        let target = l.offset_of(pin.target)
+        if pin.animating {
+            if (target - (pin.at + owed)).abs() > LIST_SLACK {
+                l.pin = .Some(ListPin { at: target, ..pin })
+                l.owed = 0.0
+                return .Some(l.issue(.To(target), true))
+            }
+            l.pin = .Some(ListPin { at: pin.at + owed, ..pin })
+        } else {
+            owed += target - l.offset
+            if target != l.offset { l.jump(target) }
+            l.pin = if l.sight_measured() { .None } else { .Some(ListPin { at: target, ..pin }) }
+        }
+    }
+    l.owed = 0.0
+    if owed == 0.0 { .None } else { .Some(l.issue(.By(owed), false)) }
+}
+
+priv fn ListState.issue(mut l: ListState, move_: ListMove, animated: bool) -> ListScroll {
+    l.issued += 1
+    let s = ListScroll { number: l.issued, move_, animated }
+    l.pending.push(s)
+    s
+}
+
+priv fn ListState.jump(mut l: ListState, offset: f64) {
+    l.offset = offset
+    if l.options.turned() { l.end_was = .Some(l.last_offset()) }
+    l.dirty = true
+}
+
+priv fn ListState.stick_to_end(mut l: ListState) {
+    if l.viewport <= 0.0 { return }
+    let end = l.last_offset()
+    let was = l.end_was
+    if l.options.turned() {
+        l.end_was = .Some(end)
+        l.shift(end - (was ?? l.offset))
+    } else if l.options.follows() is .Some(slack) {
+        l.end_was = .Some(end)
+        if was is .Some(w) && end > w && w - l.offset <= slack { l.shift(end - l.offset) }
+    }
+}
+
+/// Where `target` is, as far as it can be reached.
+pub fn ListState.offset_of(l: ListState, target: ListTarget) -> f64 {
+    let turned = l.options.turned()
+    let at = match target {
+        .End => if turned { 0.0 } else { l.content_length() - l.viewport }
+        .Item { item, position, offset } => {
+            let i = if l.count() == 0 { 0 } else { std.num.min(item, l.count() - 1) }
+            let size = l.row_length(i)
+            let start = l.to_content(l.item_start(i), size)
+            let room = l.viewport - size
+            if turned { start - (1.0 - position) * room + offset } else { start - position * room - offset }
+        }
+    }
+    l.clamped(at)
+}
+
+/// The nearest offset that can be scrolled to.
+pub fn ListState.clamped(l: ListState, offset: f64) -> f64 {
+    let (low, high): (f64, f64) = if l.options.in_page { l.limits } else { (0.0, l.last_offset()) }
+    offset.min(high).max(low)
+}
+
+priv fn ListState.last_offset(l: ListState) -> f64 { (l.content_length() - l.viewport).max(0.0) }
+
+priv fn ListState.sight_measured(l: ListState) -> bool {
+    let top = l.natural_offset()
+    let .Some(span) = l.items_between(top, top + l.viewport) else { return true }
+    for i in span.first..span.last + 1 { if l.sizes[i].is_none() { return false } }
+    true
+}
+
+// ── Geometry ─────────────────────────────────────────────────────────────────
+
+priv fn ListState.row_count(l: ListState) -> u64 { (l.count() + l.options.columns - 1) / l.options.columns }
+
+/// The longest item of the row.
+priv fn ListState.row_size(l: ListState, row: u64) -> f64 {
+    let first = row * l.options.columns
+    let longest = 0.0
+    for i in first..std.num.min(first + l.options.columns, l.count()) {
+        longest = longest.max(l.sizes[i] ?? l.options.estimated)
+    }
+    longest
+}
+
+/// The row at a natural position; the number of rows past the last.
+priv fn ListState.row_at(l: ListState, at: f64) -> u64 { l.rows.find((at - l.body_start()).max(0.0)).to_u64() }
+
+priv fn ListState.rebuild(mut l: ListState) {
+    let gap = l.options.main_gap()
+    let sizes: Vec<f64> = Vec.with_capacity(l.row_count())
+    for r in 0..l.row_count() { sizes.push(l.row_size(r) + gap) }
+    l.rows = Fenwick.from_sizes(sizes)
+    l.dirty = true
+}
+
+priv fn ListState.body_start(l: ListState) -> f64 {
+    let start = l.options.main_padding().0
+    if l.header.cell.is_none() { start } else { start + l.header.size + l.options.main_gap() }
+}
+
+priv fn ListState.items_length(l: ListState) -> f64 {
+    if l.count() == 0 { 0.0 } else { l.rows.total() - l.options.main_gap() }
+}
+
+pub fn ListState.blocks(l: ListState) -> ListBlocks {
+    let (at, end) = l.options.main_padding()
+    let gap = l.options.main_gap()
+    let body: Option<f64> = if l.count() > 0 { .Some(l.items_length()) } else { l.empty.length() }
+    let starts: [f64; 3] = [0.0, 0.0, 0.0]
+    let any = false
+    let parts = [l.header.length(), body, l.footer.length()]
+    for i in 0..3 {
+        let part = parts[i]
+        if part.is_some() && any { at += gap }
+        starts[i] = at
+        if part is .Some(length) { at += length; any = true }
+    }
+    ListBlocks { header: starts[0], body: starts[1], footer: starts[2], total: at + end }
+}
+
+/// The length of what scrolls. A short inverted list fills the viewport, with its items at the bottom.
+pub fn ListState.content_length(l: ListState) -> f64 {
+    let total = l.blocks().total
+    if l.options.turned() { total.max(l.viewport) } else { total }
+}
+
+/// Where something of length `size` at the natural position `at` is in the content.
+pub fn ListState.to_content(l: ListState, at: f64, size: f64) -> f64 {
+    if l.options.turned() { l.content_length() - at - size } else { at }
+}
+
+/// The natural position at the edge of the viewport where the first items are.
+pub fn ListState.natural_offset(l: ListState) -> f64 {
+    if l.options.turned() { l.content_length() - l.offset - l.viewport } else { l.offset }
+}
+
+/// The natural position of the row `item` is in.
+pub fn ListState.item_start(l: ListState, item: u64) -> f64 {
+    l.body_start() + l.rows.prefix((item / l.options.columns).to_i32())
+}
+
+/// How long the row `item` is in is.
+pub fn ListState.row_length(l: ListState, item: u64) -> f64 { l.row_size(item / l.options.columns) }
+
+/// Start and width of the column `item` is in, for a list `cross` wide.
+pub fn ListState.column(l: ListState, item: u64, cross: f64) -> (f64, f64) {
+    let (start, end) = l.options.cross_padding()
+    let gap = l.options.cross_gap()
+    let n = l.options.columns.to_f64()
+    let width = ((cross - start - end - gap * (n - 1.0)) / n).max(0.0)
+    (start + (item % l.options.columns).to_f64() * (width + gap), width)
+}
+
+/// Start and width of a header or footer.
+pub fn ListState.full_width(l: ListState, cross: f64) -> (f64, f64) {
+    let (start, end) = l.options.cross_padding()
+    (start, (cross - start - end).max(0.0))
+}
+
+/// The items with a part between two natural positions, whole rows of them.
+pub fn ListState.items_between(l: ListState, start: f64, end: f64) -> Option<ListSpan> {
+    let body = l.body_start()
+    if l.count() == 0 || end < body || start > body + l.items_length() { return .None }
+    let last = std.num.min(l.row_at(end), l.row_count() - 1)
+    .Some(l.rows_span(l.row_at(start), last))
+}
+
+priv fn ListState.rows_span(l: ListState, first: u64, last: u64) -> ListSpan {
+    ListSpan { first: first * l.options.columns, last: std.num.min((last + 1) * l.options.columns, l.count()) - 1 }
+}
+
+/// The items the user sees, by `visibility`.
+pub fn ListState.visible_items(l: ListState) -> Option<ListSpan> {
+    if l.viewport <= 0.0 { return .None }
+    let top = l.natural_offset()
+    let span = l.items_between(top, top + l.viewport)?
+    let first: Option<u64> = .None
+    let last: u64 = 0
+    for row in span.first / l.options.columns..span.last / l.options.columns + 1 {
+        if l.is_visible(row, top) {
+            first = .Some(first ?? row)
+            last = row
+        }
+    }
+    .Some(l.rows_span(first?, last))
+}
+
+priv fn ListState.is_visible(l: ListState, row: u64, top: f64) -> bool {
+    let start = l.item_start(row * l.options.columns)
+    let size = l.row_size(row)
+    let bottom = top + l.viewport
+    if start >= top && start + size <= bottom { return true }
+    let shown = ((start + size).min(bottom) - start.max(top)).max(0.0)
+    let (share, least): (f64, f64) = match l.options.visibility {
+        .Any => (shown, 0.0)
+        .Covers(least) => (shown / l.viewport, least)
+        .Shows(least) => (shown / size.max(std.f64.EPSILON), least)
+    }
+    if least > 0.0 { share >= least } else { shown > 0.0 }
+}
+
+// ── Cells ────────────────────────────────────────────────────────────────────
+
+/// `cell` was made for `slot`.
+pub fn ListState.attach(mut l: ListState, slot: u64, cell: u32) {
+    for _ in l.slots.len()..slot + 1 { l.slots.push(ListSlot {}) }
+    l.slots[slot].cell = .Some(cell)
+    l.dirty = true
+}
+
+/// `cell` is the header, footer or placeholder. Its size is 0 until it is measured.
+pub fn ListState.attach_extra(mut l: ListState, kind: ListExtra, cell: u32) {
+    l.set_extra(kind, ExtraCell { cell: .Some(cell) })
+}
+
+/// `cell` was destroyed.
+pub fn ListState.detach(mut l: ListState, cell: u32) {
+    for at in 0..l.slots.len() {
+        if l.slots[at].cell != .Some(cell) { continue }
+        l.slots[at].forget()
+        l.slots[at].cell = .None
+        l.dirty = true
+    }
+    for kind in [ListExtra.Header, .Footer, .Empty] {
+        if l.extra(kind).cell == .Some(cell) { l.set_extra(kind, ExtraCell {}) }
+    }
+}
+
+/// `cell` shows `item` now.
+pub fn ListState.shown(mut l: ListState, cell: u32, item: u64) {
+    for at in 0..l.slots.len() {
+        if l.slots[at].cell != .Some(cell) { continue }
+        l.slots[at].shows = .Some(item)
+        l.dirty = true
+        return
+    }
+}
+
+/// Which slots are to show another item, and whether an end came near. Cells that went out of reach are used again.
+pub fn ListState.update(mut l: ListState) -> ListUpdate {
+    l.dirty = false
+    let out = ListUpdate { binds: [], near_end: false, near_start: false }
+    for at in 0..l.slots.len() {
+        if l.slots[at].renumbered && l.slots[at].asked is .Some(item) { out.binds.push(ListBind { slot: at, item }) }
+        l.slots[at].renumbered = false
+    }
+    if l.count() == 0 || l.viewport <= 0.0 {
+        for at in 0..l.slots.len() { l.unbind(at) }
+        return out
+    }
+    let top = l.natural_offset()
+    let more = l.viewport * LIST_OVERSCAN
+    let span = l.items_between(top - more, top + l.viewport + more)
+    let held = l.held()
+    for at in 0..l.slots.len() {
+        if l.slots[at].item is .Some(i) && !spans(span, i) && !held.contains(i) { l.unbind(at) }
+    }
+    if span is .Some(s) {
+        let has: Vec<bool> = []
+        for _ in s.first..s.last + 1 { has.push(false) }
+        for slot in l.slots { if slot.item is .Some(i) && spans(span, i) { has[i - s.first] = true } }
+        for i in s.first..s.last + 1 { if !has[i - s.first] { l.bind(i) } }
+    }
+    for i in held { if !l.is_bound(i) { l.bind(i) } }
+
+    let (from, to) = l.urgent(top)
+    let fresh: Vec<ListBind> = []
+    for at in 0..l.slots.len() {
+        if !l.slots[at].is_waiting() { continue }
+        let item = l.slots[at].item ?? 0
+        let start = l.item_start(item)
+        if l.options.paced && !held.contains(item) && !(start < to && start + l.row_length(item) > from) { continue }
+        l.slots[at].asked = .Some(item)
+        fresh.push(ListBind { slot: at, item })
+    }
+    fresh.sort_by_key(|b: ListBind| -> u64 { b.item })
+    for b in fresh { out.binds.push(b) }
+
+    if top + l.viewport < l.blocks().total - l.viewport * l.options.end_threshold {
+        l.end_said = .None
+    } else if span is .Some(s) && s.last + 1 == l.count() && l.end_said != .Some(l.count()) {
+        l.end_said = .Some(l.count())
+        out.near_end = true
+    }
+    if top > l.viewport * l.options.start_threshold {
+        l.start_said = .None
+    } else if l.scrolled && l.start_said != .Some(l.count()) {
+        l.start_said = .Some(l.count())
+        out.near_start = true
+    }
+    out
+}
+
+/// Up to `most` of the items that wait, the nearest in the direction of the scroll first.
+pub fn ListState.take_paced(mut l: ListState, most: u64) -> Vec<ListBind> {
+    let binds: Vec<ListBind> = []
+    while binds.len() < most {
+        let .Some(b) = l.nearest_waiting() else { break }
+        l.slots[b.slot].asked = .Some(b.item)
+        binds.push(b)
+    }
+    binds
+}
+
+/// Whether items wait for `take_paced`.
+pub fn ListState.has_paced(l: ListState) -> bool {
+    for s in l.slots { if s.is_waiting() { return true } }
+    false
+}
+
+/// The sticky item at the top.
+pub fn ListState.active_sticky(l: ListState) -> Option<u64> {
+    let active: Option<u64> = .None
+    if !l.sticks() { return active }
+    let at = l.natural_offset() + l.options.sticky_offset
+    for s in l.sticky {
+        if s >= l.count() || l.item_start(s) > at { break }
+        active = .Some(s)
+    }
+    active
+}
+
+/// Where the sticky cells stay, by cell number, when that is not what was said last. Empty: nowhere.
+pub fn ListState.sticky_moves(mut l: ListState) -> Option<Vec<ListSticky>> {
+    let out: Vec<ListSticky> = []
+    if l.sticks() {
+        for s in l.slots {
+            if !s.is_ready() { continue }
+            if s.item is .Some(item) && s.cell is .Some(cell) && l.sticky.contains(item) { out.push(l.sticky_range(item, cell)) }
+        }
+    }
+    out.sort_by_key(|s: ListSticky| -> u32 { s.cell })
+    if out == l.sent_sticky { return .None }
+    l.sent_sticky = out.clone()
+    .Some(out)
+}
+
+priv fn ListState.sticks(l: ListState) -> bool { !l.sticky.is_empty() && l.options.columns == 1 && !l.options.turned() }
+
+priv fn ListState.sticky_range(l: ListState, item: u64, cell: u32) -> ListSticky {
+    let inset = l.options.sticky_offset
+    let start = l.item_start(item) - inset
+    // In a page the last one leaves with the list; otherwise it stays.
+    let end = if l.options.in_page { l.blocks().total - l.options.main_padding().1 } else { std.f64.INFINITY }
+    for s in l.sticky {
+        if s > item && s < l.count() { end = l.item_start(s); break }
+    }
+    let page = if l.options.in_page { l.page_start ?? 0.0 } else { 0.0 }
+    ListSticky { cell, start: page + start, end: page + (end - l.row_length(item) - inset).max(start) }
+}
+
+/// Items with a cell wherever the list is: the active sticky one, the one before it, for the way back, and the kept.
+priv fn ListState.held(l: ListState) -> Vec<u64> {
+    let held: Vec<u64> = []
+    if l.active_sticky() is .Some(active) {
+        for s in l.sticky { if s < active { held = [s] } }
+        held.push(active)
+    }
+    for i in l.kept { if i < l.count() { held.push(i) } }
+    held
+}
+
+/// What a paced `update` does not put off: the viewport, and as much ahead of it as two more steps like the last
+/// one. After a jump nothing ahead: who knows where it goes on.
+priv fn ListState.urgent(l: ListState, top: f64) -> (f64, f64) {
+    let step = l.lead.abs()
+    let ahead = if step <= l.viewport { (2.0 * step).min(l.viewport * LIST_OVERSCAN) } else { 0.0 }
+    if l.lead > 0.0 { (top, top + l.viewport + ahead) } else { (top - ahead, top + l.viewport) }
+}
+
+priv fn ListState.nearest_waiting(l: ListState) -> Option<ListBind> {
+    let top = l.natural_offset()
+    let bottom = top + l.viewport
+    let best: Option<ListBind> = .None
+    let best_behind = false
+    let best_way = 0.0
+    for at in 0..l.slots.len() {
+        if !l.slots[at].is_waiting() { continue }
+        let item = l.slots[at].item ?? 0
+        let start = l.item_start(item)
+        let after = start >= bottom
+        let way = if after { start - bottom } else { (top - start - l.row_length(item)).max(0.0) }
+        let behind = after != (l.lead >= 0.0)
+        if best.is_none() || (best_behind && !behind) || (best_behind == behind && way < best_way) {
+            best = .Some(ListBind { slot: at, item })
+            best_behind = behind
+            best_way = way
+        }
+    }
+    best
+}
+
+priv fn ListState.is_bound(l: ListState, item: u64) -> bool {
+    for s in l.slots { if s.item == .Some(item) { return true } }
+    false
+}
+
+/// `item` must not have a slot yet.
+priv fn ListState.bind(mut l: ListState, item: u64) {
+    let at = l.free.pop() ?? {
+        l.slots.push(ListSlot {})
+        l.slots.len() - 1
+    }
+    l.slots[at].item = .Some(item)
+}
+
+priv fn ListState.unbind(mut l: ListState, at: u64) {
+    if l.slots[at].item.is_none() { return }
+    l.slots[at].item = .None
+    l.free.push(at)
+}
+
+priv fn ListSlot.is_waiting(s: ListSlot) -> bool { s.item.is_some() && s.item != s.asked }
+
+priv fn ListSlot.forget(mut s: ListSlot) {
+    s.asked = .None
+    s.shows = .None
+    s.renumbered = false
+}
+
+@derive(Copy)
+priv struct ListEdit { at: u64, removed: u64, inserted: u64 }
+
+/// The new number of an item; none when it was removed.
+priv fn ListEdit.moved(e: ListEdit, item: u64) -> Option<u64> {
+    if item < e.at { .Some(item) } else if item >= e.at + e.removed { .Some(item - e.removed + e.inserted) } else { .None }
+}
+
+priv fn ListState.renumber(mut l: ListState, at: u64, edit: ListEdit) {
+    let s = l.slots[at]
+    let item: Option<u64> = match s.item { .Some(i) => edit.moved(i), .None => .None }
+    let asked: Option<u64> = match s.asked { .Some(i) => edit.moved(i), .None => .None }
+    if item.is_none() {
+        l.unbind(at)
+        // Its cell may show an item that has another number now.
+        l.slots[at].forget()
+        return
+    }
+    l.slots[at].item = item
+    l.slots[at].shows = match s.shows { .Some(i) if asked.is_some() => edit.moved(i), _ => .None }
+    l.slots[at].asked = asked
+    l.slots[at].renumbered = asked.is_some() && (s.renumbered || asked != s.asked)
+}
+
+priv fn ListState.extra(l: ListState, kind: ListExtra) -> ExtraCell {
+    match kind { .Header => l.header, .Footer => l.footer, .Empty => l.empty }
+}
+
+priv fn ListState.set_extra(mut l: ListState, kind: ListExtra, cell: ExtraCell) {
+    match kind { .Header => { l.header = cell }, .Footer => { l.footer = cell }, .Empty => { l.empty = cell } }
+    l.dirty = true
+}
+
+priv fn ExtraCell.length(e: ExtraCell) -> Option<f64> { if e.cell.is_some() { .Some(e.size) } else { .None } }
+
+priv fn spans(span: Option<ListSpan>, item: u64) -> bool { span is .Some(s) && item >= s.first && item <= s.last }
+
+/// Ascending, each once.
+priv fn in_order(items: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in items { out.push(i) }
+    out.sort()
+    out.dedup()
+    out
+}

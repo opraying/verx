@@ -1,0 +1,387 @@
+/// A guest with its services.
+///
+/// ```blood
+/// let first = guest_host.Runner.open(file, HAS, guest_host.Limits {})?
+/// // for each thread, or for work that must not wait for other work
+/// let r = first.again()?
+/// let report: Report = r.tell(job, { => !token.is_cancelled() }) { id, mut ask, beside => answer(id, mut ask, beside) }?
+///
+/// /// The services this app has for guests. One line for each: S.answers and S.reply are written by `@derive(crossing.Crosses)`.
+/// fn answer(id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8> needs { database.Database, clipboard.Clipboard } {
+///     try {
+///         if database.Database.answers(id) { database.Database.reply(id, mut ask, beside)? }
+///         else if clipboard.Clipboard.answers(id) { clipboard.Clipboard.reply(id, mut ask, beside)? }
+///         else { [] }
+///     } catch { _ => [] }
+/// }
+/// ```
+///
+/// While the host answers, the guest stands still: give work that waits a runner and a thread of its own. What was opened for a guest is closed with the `provide` around its
+/// runner, however the guest ended.
+///
+/// `Limits` says how long one answer may take and how large it may be. Beyond that the guest ends, with the name of the operation. An answer that takes too long is told to stop as any
+/// job is, by the scope around it: `std.tasks.sleep`, channels and `http_apple` hear that at once. What does not hear it, such as a query of SQLite without a limit, is waited for, and the
+/// guest ends when it is done. Either way it may have done what it was asked for.
+namespace guest_host
+
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    /// The most memory a guest may have, in pages of 64 KiB.
+    pub pages: u64 = 4096
+    /// The most for one job in the background, see `Runner.again_for_work`. Each has a memory of its own: all of them together have this as often as the app lets jobs run at the same time.
+    pub work_pages: u64 = 1024
+    /// How long one job in the background may work, in milliseconds; 0 for as long as it likes. The time of the answers does not count: a job may wait all day.
+    pub work_ms: u64 = 300_000
+    /// How many bytes the file may have.
+    pub file_bytes: u64 = 67_108_864
+    /// After how many calls and jumps back it is asked whether the guest goes on: a few milliseconds. It is asked at every question to the host too.
+    pub slice: u64 = 1_000_000
+    /// How long the host may take for one answer, in milliseconds; 0 for as long as it likes. Longer than what `http` waits by itself, so that a slow server is an
+    /// error for the guest and not its end, and than `events.LONGEST`.
+    pub answer_ms: u64 = 180_000
+    /// How many bytes one answer may have; 0 for any number. The host has made it by then: this keeps it out of the guest.
+    pub answer_bytes: u64 = 67_108_864
+    /// How many bytes the guest may hand over at once, with a question or as what it says in the end.
+    pub ask_bytes: u64 = 67_108_864
+}
+
+/// Why a file is not opened.
+@derive(Eq, Show)
+pub enum Refused {
+    /// It is damaged, or uses something of WebAssembly that we do not have.
+    NotForUs(str)
+    /// It was made for another version of this app: it asks for these operations, somewhere in its code. They are in words, as `crossing.missing` says them.
+    Needs(Vec<str>)
+}
+
+/// How a guest ended before it was done. It cannot be called again; `again` gives a new one.
+@derive(Eq, Show)
+pub enum End {
+    Crashed { how: guest_vm.Stop, why: str }
+    /// `goes_on` said no.
+    Stopped
+    /// It answered something else than was asked for.
+    Damaged
+    /// The answer to one question took longer than `Limits.answer_ms`: so many milliseconds.
+    TooLong { op: str, ms: u64 }
+    /// It had more bytes than `Limits.answer_bytes`.
+    TooLarge { op: str, bytes: u64 }
+    /// It worked for longer than `Limits.work_ms`, without the time of the answers.
+    TooBusy { ms: u64 }
+    /// It handed over so many bytes at once, more than `Limits.ask_bytes`.
+    TooMuch { bytes: u64 }
+    /// It had ended before.
+    Over
+}
+
+/// For a report: how it ended without quotation marks, for what is between those is left out there as the words of a user. These are only ours.
+pub fn End.in_words(e: End) -> str { match e { .Crashed { how, why } => "${std.text.replace("$how", "Stop.", "")} $why", _ => "$e" } }
+
+/// The innermost functions by their numbers, as `verx symbolize` reads them.
+fn where_it_ended(g: guest_vm.Guest) -> str {
+    let at = g.ended_in()
+    let near: Vec<str> = []
+    for k in 0..at.len() { if k < 16 { near.push("function ${at[k]}") } }
+    let more = if at.len() > near.len() { " and ${at.len() - near.len()} more" } else { "" }
+    let problem = g.tr.problem.clone()
+    if near.is_empty() { problem } else { "${if problem.is_empty() { "" } else { "$problem, " }}in ${std.text.join(near, ", from ")}$more" }
+}
+
+priv enum Call { Ask, Take, Give }
+
+pub struct Runner {
+    g: guest_vm.Guest
+    calls: Vec<Call>
+    limits: Limits
+    /// What it said it needs, for the names.
+    needs: Vec<crossing.Op> = []
+    /// What it can do without: it only tries them.
+    may: Vec<crossing.Op> = []
+    /// The operations of this app.
+    has: Vec<u64> = []
+    /// What the guest fetches next, and what it gave.
+    put: Vec<u8> = []
+    out: Vec<u8> = []
+    over: bool = false
+    /// It works in the background: how long it has worked, in nanoseconds.
+    works: bool = false
+    worked_ns: u64 = 0
+    times: Times = Times {}
+}
+
+/// `has`: the operations that this app answers. Every function of the file is checked: for a file from elsewhere.
+pub fn Runner.open(move file: Vec<u8>, has: [crossing.Op], limits: Limits) -> Runner needs { guest_vm.Kernel } fails { Refused } {
+    opened(try open_file(move file, .None, guest_vm.How { pages: limits.pages }, limits), has, limits)?
+}
+/// Without the fast loop if `use_kernel` is false: to compare the two.
+pub fn Runner.open_with(move file: Vec<u8>, has: [crossing.Op], limits: Limits, use_kernel: bool) -> Runner needs { guest_vm.Kernel } fails { Refused } {
+    opened(try open_file(move file, .None, guest_vm.How { kernel: use_kernel, pages: limits.pages }, limits), has, limits)?
+}
+/// The same as `open_kept`, but the functions are not checked, which takes 4 ms for 2 MB and 40 for 13: for the file that lies in the app, where the packer has put it after checking it. A damaged one can end the
+/// app, so it is not for a file in a folder where the app or the user writes: that one could be another by now.
+pub fn Runner.open_installed(move file: Vec<u8>, move kept: Option<Vec<u8>>, has: [crossing.Op], limits: Limits) -> Runner needs { guest_vm.Kernel } fails { Refused } {
+    opened(try open_file(move file, move kept, guest_vm.How { installed: true, pages: limits.pages }, limits), has, limits)?
+}
+priv fn open_file(move file: Vec<u8>, move kept: Option<Vec<u8>>, how: guest_vm.How, limits: Limits) -> guest_vm.Guest needs { guest_vm.Kernel } fails { guest_vm.Unsupported } {
+    if file.len() > limits.file_bytes { fail guest_vm.Unsupported { what: "it is larger than ${limits.file_bytes} bytes", at: 0 } }
+    guest_vm.Guest.open_as(move file, move kept, how)?
+}
+
+priv fn opened(move got: Result<guest_vm.Guest, guest_vm.Unsupported>, has: [crossing.Op], limits: Limits) -> Runner needs { guest_vm.Kernel } fails { Refused } {
+    let r = alone(move got, limits)?
+    let lacks = crossing.missing([o.clone() for o in r.needs if !crossing.Offers.answers(o.id)], has)
+    if !lacks.is_empty() { fail Refused.Needs(lacks) }
+    r.has = [o.id for o in has]
+    r
+}
+/// Whatever it needs.
+priv fn alone(move got: Result<guest_vm.Guest, guest_vm.Unsupported>, limits: Limits) -> Runner needs { guest_vm.Kernel } fails { Refused } {
+    let g = match move got { .Ok(g) => g, .Err(e) => fail Refused.NotForUs("${e.what} at ${e.at}") }
+    let calls: Vec<Call> = []
+    for i in g.m.imports {
+        calls.push(match (i.name.clone(), i.params, i.gives != 0) {
+            ("host_ask", 4, true) => .Ask
+            ("host_take", 2, false) => .Take
+            ("host_give", 2, false) => .Give
+            _ => fail Refused.NotForUs("it calls ${i.module}.${i.name}")
+        })
+    }
+    if (try g.find("guest_call")) is .Err(_) { fail Refused.NotForUs("it has no function guest_call") }
+    let r = Runner { g, calls, limits }
+    // `guest_needs` names whole services. `scripts/pack.py` puts into the file which of their operations the code asks for: only those must be there.
+    let bytes = match r.g.section("blood.needs") {
+        .Some(b) => b
+        .None => r.run("guest_needs", [], { => false }) { _, mut _r, _ => .Ok([]) } catch { e => fail Refused.NotForUs("it does not say what it needs: $e") }
+    }
+    r.needs = crossing.ops_of_bytes(bytes) catch { _ => fail Refused.NotForUs("it does not say what it needs") }
+    if r.g.section("blood.may") is .Some(b) { r.may = crossing.ops_of_bytes(b) catch { _ => fail Refused.NotForUs("it does not say what it needs") } }
+    r
+}
+
+/// What a tool wants to know of a guest before it goes into an app: `guest_check`. The file is checked as by `open`.
+pub struct Look {
+    /// Whether the host has them or not.
+    pub needs: Vec<crossing.Op>
+    /// Those that it only tries, and can do without.
+    pub may: Vec<crossing.Op>
+    /// Functions that cannot be run, which nobody would notice before they are called.
+    pub refused: Vec<str>
+}
+pub fn look(move file: Vec<u8>) -> Look needs { guest_vm.Kernel } fails { Refused } {
+    let r = alone(try guest_vm.Guest.open(move file), Limits {})?
+    let refused = r.g.refused()
+    Look { needs: r.needs, may: r.may, refused }
+}
+/// With what `Runner.kept` gave at an earlier start, from a place where only the app writes: the engine trusts it. What does not fit, or is of another version of the app, is as good as not there.
+pub fn Runner.open_kept(move file: Vec<u8>, move kept: Option<Vec<u8>>, has: [crossing.Op], limits: Limits) -> Runner needs { guest_vm.Kernel } fails { Refused } {
+    opened(try open_file(move file, move kept, guest_vm.How { pages: limits.pages }, limits), has, limits)?
+}
+
+/// Another one of the same file, with a memory of its own. Nothing of the first one's work is in it, also if that ended badly.
+pub fn Runner.again(r: Runner) -> Runner needs { guest_vm.Kernel } fails { Refused } { r.another(r.limits.pages)? }
+/// The same for one job in the background: with `Limits.work_pages` and `Limits.work_ms`.
+pub fn Runner.again_for_work(r: Runner) -> Runner needs { guest_vm.Kernel } fails { Refused } {
+    let new = r.another(std.num.min(r.limits.pages, r.limits.work_pages))?
+    new.works = true
+    new
+}
+priv fn Runner.another(r: Runner, pages: u64) -> Runner needs { guest_vm.Kernel } fails { Refused } {
+    let g = r.g.again_with(pages) catch { e => fail Refused.NotForUs(e.what) }
+    Runner { g, calls: r.calls.clone(), limits: r.limits, needs: r.needs.clone(), may: r.may.clone(), has: r.has.clone() }
+}
+
+pub fn Runner.is_over(r: Runner) -> bool { r.over }
+/// For a report: how it ended, and which build it is, as `verx symbolize` finds the names by it. `verx` writes that into the file; without it only how it ended.
+pub fn Runner.report(r: Runner, e: End) -> str {
+    let id = r.g.section("blood.id") ?? []
+    if id.len() == 8 { "guest ${std.enc.hex_str(id.view_of())}: ${e.in_words()}" } else { e.in_words() }
+}
+/// What the operation with this number is called.
+pub fn Runner.name_of(r: Runner, id: u64) -> str { if is_among(id, r.may.view_of()) { name_of(r.may.view_of(), id) } else { name_of(r.needs.view_of(), id) } }
+priv fn is_among(id: u64, ops: [crossing.Op]) -> bool { for o in ops { if o.id == id { return true } }; false }
+/// How much memory the guest has, in bytes. It never gets less.
+pub fn Runner.size(r: Runner) -> u64 { r.g.memory.len() }
+/// What was translated so far, for `open_kept` with the same file at the next start: the first frame then comes in about a third of the time. It takes a few milliseconds.
+pub fn Runner.kept(mut r: Runner) -> Vec<u8> { r.g.keep() }
+/// How much was translated so far. It never gets less.
+pub fn Runner.translated(r: Runner) -> u64 { r.g.translated() }
+/// Makes the code that was translated so far faster. Best when nobody waits.
+pub fn Runner.settle(mut r: Runner) { r.g.tr.settle_down() }
+
+/// Calls the guest with `a` and waits for what it says to it.
+pub fn Runner.tell<A: crossing.Wire, B: crossing.Wire>(mut r: Runner, a: A, goes_on: || -> bool, answer: |u64, mut crossing.Reader, [u8]| -> Vec<u8>) -> B needs { guest_vm.Kernel, std.tasks.Tasks } fails { End } {
+    let w = crossing.Writer {}
+    crossing.put(a, mut w)
+    let said = r.watched(w.bytes.view_of(), goes_on, answer)?
+    let from = crossing.Reader.of(said)
+    let b: B = crossing.take(mut from) catch { _ => { r.over = true; fail End.Damaged } }
+    if !from.is_done() { r.over = true; fail End.Damaged }
+    b
+}
+
+/// The same on the thread of the windows, where nobody may wait: no other thread watches how long an answer takes, which would cost more than most calls. A guest that is not done after `most_ms` is
+/// ended at its next jump back or question. An answer that takes too long holds up the windows, as it would without a guest.
+pub fn Runner.tell_here<A: crossing.Wire, B: crossing.Wire>(mut r: Runner, a: A, most_ms: u64, answer: |u64, mut crossing.Reader, [u8]| -> Vec<u8>) -> B needs { guest_vm.Kernel } fails { End } {
+    let w = crossing.Writer {}
+    crossing.put(a, mut w)
+    let until = std.perf.now_ns() + std.num.min(most_ms, 10_000_000_000) * 1_000_000
+    let most = r.limits.answer_bytes
+    let needs = r.needs.clone()
+    for o in r.may { needs.push(o.clone()) }
+    let said = r.run("guest_call", w.bytes.view_of(), { => std.perf.now_ns() < until }) { id, mut from, beside =>
+        let bytes = answer(id, mut from, beside)
+        if most > 0 && bytes.len() > most { .Err(.TooLarge { op: name_of(needs.view_of(), id), bytes: bytes.len() }) } else { .Ok(bytes) }
+    }?
+    let from = crossing.Reader.of(said)
+    let b: B = crossing.take(mut from) catch { _ => { r.over = true; fail End.Damaged } }
+    if !from.is_done() { r.over = true; fail End.Damaged }
+    b
+}
+
+/// When the answer began that is being made, in nanoseconds; 0 between two of them.
+priv struct Clock { since: std.sync.Atomic<u64>, alone: std.sync.Atomic<bool> }
+/// It took too long, and was told to stop.
+const LATE: u64 = 0xffff_ffff_ffff_ffff
+
+/// Tells the scope of `token` to stop when an answer takes too long. It looks eight times in `limit`, and at the first moment at which one can be late, however many begin and end meanwhile.
+priv fn watch(c: Clock, limit: u64, token: std.tasks.CancelToken, guest: u64) needs { std.tasks.Tasks } {
+    // Without a thread for it (`Tasks.Deterministic`, or a pool that has no more) it would run before the guest and hold it up. Then an answer is only looked at when it is there.
+    if std.perf.thread_id() == guest { c.alone.store(true, .Release); return }
+    // In pieces, to notice when the whole program stood still, as an app does that the system puts to sleep in the background: that time does not count.
+    let piece = limit / 8 + 1
+    loop {
+        let since = c.since.load(.Acquire)
+        let now = std.perf.now_ns()
+        // One that begins now is not late before `limit` from now.
+        let wait = if since == 0 { limit } else if now < since + limit { since + limit - now } else {
+            // It may have ended this moment: then it was just in time.
+            if c.since.compare_exchange(since, LATE, .AcqRel, .Acquire).1 { token.cancel(); return }
+            limit
+        }
+        let until = now + std.num.min(wait, piece)
+        if (try std.tasks.sleep(std.time.nanos(until - now))) is .Err(_) { return }
+        let woke = std.perf.now_ns()
+        let from = c.since.load(.Acquire)
+        // If that answer is done, there is nothing to put right.
+        if from != 0 { let _ = c.since.compare_exchange(from, without_sleep(from, until, woke), .AcqRel, .Acquire) }
+    }
+}
+/// When an answer began, or would have, had the program not stood still: it was to look again at `until`, and did so at `woke`. A second late is only a busy machine.
+priv fn without_sleep(since: u64, until: u64, woke: u64) -> u64 { if woke < until + 1_000_000_000 { since } else { std.num.min(since + (woke - until), woke) } }
+
+@inline
+priv fn Runner.watched(mut r: Runner, ask: [u8], goes_on: || -> bool, answer: |u64, mut crossing.Reader, [u8]| -> Vec<u8>) -> Vec<u8> needs { guest_vm.Kernel, std.tasks.Tasks } fails { End } {
+    let limits = r.limits
+    let needs = r.needs.clone()
+    for o in r.may { needs.push(o.clone()) }
+    // No limit is about four months: no sum of it and a time runs over.
+    let limit = (if limits.answer_ms == 0 { 10_000_000_000 } else { std.num.min(limits.answer_ms, 10_000_000_000) }) * 1_000_000
+    let c = Clock { since: std.sync.Atomic.new(0u64), alone: std.sync.Atomic.new(false) }
+    let out: Result<Vec<u8>, End> = .Err(.Over)
+    scope {
+        let token = std.tasks.scope_token()
+        let guest = std.perf.thread_id()
+        let dog = fork { watch(c, limit, token, guest) }
+        out = try r.run("guest_call", ask, goes_on) { id, mut from, beside =>
+            let began = std.perf.now_ns()
+            c.since.store(began, .Release)
+            let bytes = answer(id, mut from, beside)
+            let told = c.since.swap(0, .AcqRel) == LATE
+            let took = std.perf.now_ns() - began
+            // The other thread knows better: it leaves out the time in which the program stood still.
+            if told || c.alone.load(.Acquire) && took >= limit { .Err(.TooLong { op: name_of(needs.view_of(), id), ms: took / 1_000_000 }) }
+            else if limits.answer_bytes > 0 && bytes.len() > limits.answer_bytes { .Err(.TooLarge { op: name_of(needs.view_of(), id), bytes: bytes.len() }) }
+            else { .Ok(bytes) }
+        }
+        // The guest is done: this wakes the other one.
+        token.cancel()
+        dog.join_ok()
+    }
+    out?
+}
+priv fn name_of(ops: [crossing.Op], id: u64) -> str { for o in ops { if o.id == id { return o.name.clone() } }; "operation $id" }
+
+priv fn Runner.give(mut r: Runner) {
+    r.g.fuel = if r.times.on { r.times.every } else { r.limits.slice }
+    if r.times.on { r.times.last = std.perf.now_ns() }
+}
+
+/// When it goes on working, if anybody counts.
+@inline
+priv fn Runner.begins(r: Runner) -> u64 { if r.works { std.perf.now_ns() } else { 0 } }
+@inline
+priv fn Runner.has_worked(mut r: Runner, since: u64) fails { End } {
+    if !r.works { return }
+    // Between two looks lie a few milliseconds. Where it was more than a second, the program stood still, as when the system puts it to sleep.
+    r.worked_ns += std.num.min(std.perf.now_ns() - since, 1_000_000_000)
+    if r.limits.work_ms > 0 && r.worked_ns / 1_000_000 >= r.limits.work_ms { fail End.TooBusy { ms: r.worked_ns / 1_000_000 } }
+}
+
+priv fn Runner.run(mut r: Runner, name: str, ask: [u8], goes_on: || -> bool, answer: |u64, mut crossing.Reader, [u8]| -> Result<Vec<u8>, End>) -> Vec<u8> needs { guest_vm.Kernel } fails { End } {
+    if r.over { fail End.Over }
+    let f = r.g.find(name) catch { e => fail End.Crashed { how: .BadCode, why: e.what } }
+    // Until it came back well.
+    r.over = true
+    r.put = ask.to_vec()
+    r.out = []
+    r.give()
+    let args: Vec<u64> = if name == "guest_call" { [ask.len()] } else { [] }
+    let began = r.begins()
+    let how = r.g.call(f, args.view_of())
+    loop {
+        match how {
+            .Done => break
+            .Interrupted => {
+                r.has_worked(began)?
+                if !goes_on() { fail End.Stopped }
+                began = r.begins()
+                if r.times.on { r.times.look(r.g.at_work()) }
+                r.give()
+                how = r.g.go_on()
+            }
+            .Asks => {
+                let (at, n) = (r.g.arg(0), r.g.arg(1))
+                if !r.g.has(at, n) { fail End.Crashed { how: .OutOfBounds, why: "it gave an address outside its memory" } }
+                let back = 0u64
+                match r.calls[r.g.asked()] {
+                    .Ask => {
+                        r.has_worked(began)?
+                        // Here as well: one that asks and asks uses next to none of its fuel.
+                        if !goes_on() { fail End.Stopped }
+                        let (lies, m) = (r.g.arg(2), r.g.arg(3))
+                        if !r.g.has(lies, m) { fail End.Crashed { how: .OutOfBounds, why: "it gave an address outside its memory" } }
+                        if n + m > r.limits.ask_bytes { fail End.TooMuch { bytes: n + m } }
+                        let from = crossing.Reader.of(r.g.memory.view_range(at, at + n).to_vec())
+                        // Something that is no question gets no answer, and a guest without an answer ends.
+                        let id: u64 = crossing.take(mut from) catch { _ => 0 }
+                        // Also if this app could answer it: another version may not, and there it must not be the first time that somebody notices.
+                        let known = r.needs.any({ o => o.id == id })
+                        // `S.Try` has another number for the same operation.
+                        let tried = crossing.asked_of(id)
+                        if !known && !r.may.any({ o => o.id == tried }) && !r.needs.any({ o => o.id == tried }) { fail End.Crashed { how: .Trapped, why: "it asked for operation $id, which is not among those that it said it needs" } }
+                        // What there is, nobody knows better than we.
+                        r.put = if crossing.Offers.answers(id) { crossing.offers(r.has.view_of(), mut from) }
+                            else if !known && !r.has.contains(tried) { crossing.without() }
+                            else { answer(if known { id } else { tried }, mut from, r.g.memory.view_range(lies, lies + m))? }
+                        // Whoever is told to stop while it waits has nothing to say either.
+                        if r.put.is_empty() && !goes_on() { fail End.Stopped }
+                        if r.put.is_empty() { fail End.Crashed { how: .Trapped, why: "it asked something that nobody answers" } }
+                        back = r.put.len()
+                        began = r.begins()
+                    }
+                    .Take => {
+                        if n != r.put.len() { fail End.Crashed { how: .Trapped, why: "it took another number of bytes than there are" } }
+                        let _ = r.g.write(at, r.put.view_of())
+                        r.put = []
+                    }
+                    .Give => { if n > r.limits.ask_bytes { fail End.TooMuch { bytes: n } }; r.out = r.g.read(at, n) ?? [] }
+                }
+                if r.times.on { r.give() }
+                how = r.g.answer(back)
+            }
+            _ => fail End.Crashed { how, why: where_it_ended(r.g) }
+        }
+    }
+    r.over = false
+    std.mem.replace(mut r.out, [])
+}

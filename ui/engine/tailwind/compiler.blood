@@ -1,0 +1,217 @@
+/// O(1) arena doubly-linked LRU `TailwindCompiler` parameterized by `DesignSystemSpec`.
+/// Ported from `opraying/tailwind/Tailwind/compiler.mbt`.
+namespace tailwind
+
+pub const DEFAULT_CACHE_MAX: u64 = 4096
+
+priv struct ArenaLru {
+    max_entries: u64,
+    index: std.Map<str, u64>,
+    keys: Vec<str>,
+    vals: Vec<CompiledClassList>,
+    prev: Vec<i64>,
+    next: Vec<i64>,
+    free_slots: Vec<u64>,
+    head: i64,
+    tail: i64,
+}
+
+priv fn ArenaLru.new(max_entries: u64) -> ArenaLru {
+    let cap = if (max_entries > 0) { max_entries } else { DEFAULT_CACHE_MAX }
+    ArenaLru {
+        max_entries: cap,
+        index: std.Map.new(),
+        keys: Vec.new(),
+        vals: Vec.new(),
+        prev: Vec.new(),
+        next: Vec.new(),
+        free_slots: Vec.new(),
+        head: -1i64,
+        tail: -1i64,
+    }
+}
+
+priv fn ArenaLru.clear(mut lru: ArenaLru) {
+    lru.index.clear()
+    lru.keys.clear()
+    lru.vals.clear()
+    lru.prev.clear()
+    lru.next.clear()
+    lru.free_slots.clear()
+    lru.head = -1i64
+    lru.tail = -1i64
+}
+
+priv fn ArenaLru.len(lru: ArenaLru) -> u64 {
+    lru.index.len()
+}
+
+priv fn ArenaLru.move_to_head(mut lru: ArenaLru, slot: u64) {
+    let si = slot.to_i64()
+    if (lru.head == si) { return }
+    let n_len = lru.prev.len().to_i64()
+    if (si < 0i64 || si >= n_len) { return }
+    let p = lru.prev[slot]
+    let n = lru.next[slot]
+    if (p >= 0i64 && p < n_len) {
+        lru.next[p.to_u64()] = n
+    }
+    if (n >= 0i64 && n < n_len) {
+        lru.prev[n.to_u64()] = p
+    } else if (n < 0i64) {
+        lru.tail = p
+    }
+    let old_head = lru.head
+    lru.prev[slot] = -1i64
+    lru.next[slot] = old_head
+    if (old_head >= 0i64 && old_head < n_len) {
+        lru.prev[old_head.to_u64()] = si
+    }
+    lru.head = si
+    if (lru.tail < 0i64) {
+        lru.tail = si
+    }
+}
+
+priv fn ArenaLru.get_or_insert(mut lru: ArenaLru, cls: str, design: DesignSystemSpec, mut words: Words) -> (u64, bool) {
+    match std.Map.lookup_str(lru.index, cls) {
+        .Some(slot) => {
+            lru.move_to_head(slot)
+            return (slot, true)
+        },
+        .None => (),
+    }
+    let compiled = words.read(design.with_parts_written(cls), design)
+    if (lru.index.len() >= lru.max_entries && lru.tail >= 0i64) {
+        let victim = lru.tail.to_u64()
+        let old_key = lru.keys[victim].clone()
+        let _ = std.Map.remove(mut lru.index, old_key)
+        lru.keys[victim] = cls.clone()
+        let _ = std.mem.replace(mut lru.vals[victim], move compiled)
+        std.Map.insert_str_view(mut lru.index, cls, victim)
+        lru.move_to_head(victim)
+        return (victim, false)
+    }
+    if (lru.free_slots.len() > 0) {
+        let slot = lru.free_slots.pop() catch { std.NotFound { .. } => 0 }
+        let old_head = lru.head
+        lru.keys[slot] = cls.clone()
+        let _ = std.mem.replace(mut lru.vals[slot], move compiled)
+        lru.prev[slot] = -1i64
+        lru.next[slot] = old_head
+        if (old_head >= 0i64) { lru.prev[old_head.to_u64()] = slot.to_i64() }
+        lru.head = slot.to_i64()
+        if (lru.tail < 0i64) { lru.tail = slot.to_i64() }
+        std.Map.insert_str_view(mut lru.index, cls, slot)
+        return (slot, false)
+    }
+    let slot = lru.keys.len()
+    let old_head = lru.head
+    lru.keys.push(cls.clone())
+    lru.vals.push(move compiled)
+    lru.prev.push(-1i64)
+    lru.next.push(old_head)
+    if (old_head >= 0i64) { lru.prev[old_head.to_u64()] = slot.to_i64() }
+    lru.head = slot.to_i64()
+    if (lru.tail < 0i64) { lru.tail = slot.to_i64() }
+    std.Map.insert_str_view(mut lru.index, cls, slot)
+    (slot, false)
+}
+
+/// Bounded-LRU Tailwind v4 compiler with O(1) arena doubly-linked eviction.
+pub struct TailwindCompiler {
+    pub design: DesignSystemSpec,
+    pub design_version: u64 = 0u64,
+    /// The theme's own sans font; none if it is the platform's.
+    own_font: Option<str>,
+    lru: ArenaLru,
+    words: Words,
+    /// The animations read so far.
+    keyframes: Vec<(str, Vec<WrittenStep>)>,
+    pub hit_count: i64,
+    pub miss_count: i64,
+}
+
+priv fn own_font_of(design: DesignSystemSpec) -> Option<str> {
+    if std.Map.lookup_str(design.tokens.fonts, "sans") is .Some(stack) {
+        let family = normalize_font_family_stack(stack)
+        if !family.is_empty() && family != "sans" { return .Some(family) }
+    }
+    .None
+}
+
+/// The font text starts with where no class around it names one, or none for the platform's. It is
+/// not in `resolve`: every element would name it then, and none would take over the font around it.
+pub fn TailwindCompiler.own_font(tc: TailwindCompiler) -> Option<str> { tc.own_font.clone() }
+
+pub fn TailwindCompiler.new(move design: DesignSystemSpec, max_entries: u64) -> TailwindCompiler {
+    let own_font = own_font_of(design)
+    TailwindCompiler {
+        design,
+        own_font,
+        lru: ArenaLru.new(max_entries),
+        words: Words {},
+        keyframes: Vec.new(),
+        hit_count: 0i64,
+        miss_count: 0i64,
+    }
+}
+
+pub fn TailwindCompiler.default() -> TailwindCompiler {
+    TailwindCompiler.new(default_design_system(), DEFAULT_CACHE_MAX)
+}
+
+pub fn TailwindCompiler.set_design(mut tc: TailwindCompiler, move design: DesignSystemSpec) {
+    if design == tc.design { return }
+    // Nothing was read yet, as at the start of every app that has a design of its own.
+    let read = tc.lru.len() > 0 || !tc.keyframes.is_empty()
+    if read && design.structure_fingerprint() != tc.design.structure_fingerprint() {
+        tc.keyframes.clear()
+        tc.lru.clear()
+        tc.words.known.clear()
+    }
+    tc.own_font = own_font_of(design)
+    tc.design = move design
+    tc.design_version += 1u64
+}
+
+pub fn TailwindCompiler.cache_len(tc: TailwindCompiler) -> u64 { tc.lru.len() }
+pub fn TailwindCompiler.hits(tc: TailwindCompiler) -> i64 { tc.hit_count }
+pub fn TailwindCompiler.misses(tc: TailwindCompiler) -> i64 { tc.miss_count }
+
+/// Compile and immediately resolve `cls` for `ctx` with zero clone of the cached `CompiledClassList`.
+pub fn TailwindCompiler.resolve(mut tc: TailwindCompiler, cls: str, ctx: TwContext) -> ResolvedStyle {
+    let (slot, hit) = tc.lru.get_or_insert(cls, tc.design, mut tc.words)
+    if (hit) { tc.hit_count = tc.hit_count + 1i64 } else { tc.miss_count = tc.miss_count + 1i64 }
+    tc.lru.vals[slot].resolve(ctx, tc.design)
+}
+
+/// Compile and resolve `cls` for `ctx` in a single LRU lookup, returning `(style, deps)`.
+pub fn TailwindCompiler.resolve_with_deps(mut tc: TailwindCompiler, cls: str, ctx: TwContext) -> (ResolvedStyle, u32) {
+    let (slot, hit) = tc.lru.get_or_insert(cls, tc.design, mut tc.words)
+    if (hit) { tc.hit_count = tc.hit_count + 1i64 } else { tc.miss_count = tc.miss_count + 1i64 }
+    let c = tc.lru.vals[slot]
+    (c.resolve(ctx, tc.design), c.deps)
+}
+
+/// Compile `cls` into the cache and return `(unknown_count, rule_count, deps)`.
+pub fn TailwindCompiler.compile_stats(mut tc: TailwindCompiler, cls: str) -> (u64, u64, u32) {
+    let (slot, hit) = tc.lru.get_or_insert(cls, tc.design, mut tc.words)
+    if (hit) { tc.hit_count = tc.hit_count + 1i64 } else { tc.miss_count = tc.miss_count + 1i64 }
+    let c = tc.lru.vals[slot]
+    (c.unknown.len(), c.rules.len(), c.deps)
+}
+
+/// Compile `cls` into the cache and return its generated CSS rule strings.
+pub fn TailwindCompiler.compile_css_rules(mut tc: TailwindCompiler, cls: str) -> Vec<str> {
+    let (slot, hit) = tc.lru.get_or_insert(cls, tc.design, mut tc.words)
+    if (hit) { tc.hit_count = tc.hit_count + 1i64 } else { tc.miss_count = tc.miss_count + 1i64 }
+    tc.lru.vals[slot].to_css_rules(tc.design)
+}
+
+/// Compile `cls` into the cache and add its rules into `sheet`.
+pub fn TailwindCompiler.add_to_sheet(mut tc: TailwindCompiler, cls: str, mut sheet: TailwindSheet) {
+    let (slot, hit) = tc.lru.get_or_insert(cls, tc.design, mut tc.words)
+    if (hit) { tc.hit_count = tc.hit_count + 1i64 } else { tc.miss_count = tc.miss_count + 1i64 }
+    sheet.add_compiled(tc.lru.vals[slot])
+}

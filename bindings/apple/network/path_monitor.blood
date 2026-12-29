@@ -1,0 +1,136 @@
+/// The way to the network, and its changes.
+///
+///     let monitor = network.PathMonitor.start()
+///     // later, while the program's run loop goes around
+///     match monitor.path() {
+///         .Some(p) => p.is_open()
+///         .None => …          // the system has not said yet
+///     }
+///     monitor.end()
+namespace network
+
+/// All that this package needs.
+pub bundle Network = { objc.Objects, objc.MainQueueSys, PathSys, PathBlocks }
+
+pub extern service PathSys {
+    fn create() -> objc.Ref = "nw_path_monitor_create"
+    fn set_queue(monitor: objc.Ref, queue: std.ffi.Ptr<objc.DispatchQueueRaw>) = "nw_path_monitor_set_queue"
+    fn set_update_handler(monitor: objc.Ref, body: objc.ObjcBlock<fn(objc.Ref) -> ()>) = "nw_path_monitor_set_update_handler"
+    fn set_cancel_handler(monitor: objc.Ref, body: objc.ObjcBlock<fn() -> ()>) = "nw_path_monitor_set_cancel_handler"
+    fn start(monitor: objc.Ref) = "nw_path_monitor_start"
+    fn cancel(monitor: objc.Ref) = "nw_path_monitor_cancel"
+    fn status(path: objc.Ref) -> i32 = "nw_path_get_status"
+    fn is_expensive(path: objc.Ref) -> bool = "nw_path_is_expensive"
+    fn is_constrained(path: objc.Ref) -> bool = "nw_path_is_constrained"
+    fn uses(path: objc.Ref, kind: i32) -> bool = "nw_path_uses_interface_type"
+    // What is to stay as long as the monitor does.
+    priv fn keep(monitor: objc.Ref, key: u64, it: Option<objc.Ref>, how: u64) = "objc_setAssociatedObject"
+    priv fn keep_block(monitor: objc.Ref, key: u64, it: objc.ObjcBlock<fn(objc.Ref) -> ()>, how: u64) = "objc_setAssociatedObject"
+    priv fn kept(monitor: objc.Ref, key: u64) -> Option<objc.Ref> = "objc_getAssociatedObject"
+    priv fn tell(block: objc.Ref, path: objc.Ref) = "blood_objc_call_block"
+}
+
+pub extern service PathBlocks {
+    /// For `PathMonitor.start_telling`.
+    @objc_block("repeatable")
+    fn of_path(f: |objc.Ref| -> ()) -> objc.ObjcBlock<fn(objc.Ref) -> ()>
+
+    @objc_block("repeatable")
+    priv fn plain(f: || -> ()) -> objc.ObjcBlock<fn() -> ()>
+}
+
+const PATH: u64 = 1
+const TOLD: u64 = 2
+const RETAIN: u64 = 769
+const COPY: u64 = 771
+
+/// Whether data can go out. `Satisfiable` is for a way that opens when somebody uses it, as some VPNs do.
+@derive(Copy, Eq, Show)
+pub enum Status { Invalid, Satisfied, Unsatisfied, Satisfiable }
+
+/// The way as it was when the system told of it.
+@derive(Copy, Eq, Show)
+pub struct Path {
+    pub status: Status
+    /// Paid by use, as a phone network or a phone's hotspot.
+    pub is_expensive: bool
+    /// The user wants to save data here.
+    pub is_constrained: bool
+    pub uses_wifi: bool
+    pub uses_cellular: bool
+    pub uses_cable: bool
+}
+
+/// What a block of `PathBlocks.of_path` was given, read while the block runs.
+pub fn Path.read(path: objc.Ref) -> Path needs { PathSys } {
+    Path {
+        status: match PathSys.status(path) { 1 => .Satisfied, 2 => .Unsatisfied, 3 => .Satisfiable, _ => .Invalid }
+        is_expensive: PathSys.is_expensive(path)
+        is_constrained: PathSys.is_constrained(path)
+        uses_wifi: PathSys.uses(path, 1)
+        uses_cellular: PathSys.uses(path, 2)
+        uses_cable: PathSys.uses(path, 3)
+    }
+}
+
+/// Whether there is a way now.
+pub fn Path.is_open(p: Path) -> bool { p.status == .Satisfied }
+
+/// Follows the network until it is ended. For the main thread: what the system tells arrives there, when the run loop goes
+/// around, the first time soon after the start.
+pub linear struct PathMonitor { priv ref: objc.Ref }
+
+pub fn PathMonitor.start() -> PathMonitor needs { Network } {
+    let monitor = PathSys.create()
+    begin(monitor)
+    PathMonitor { ref: monitor }
+}
+
+/// The same, and calls `changed` at the first answer and after each change, on the main thread:
+/// `PathBlocks.of_path(|path| … network.Path.read(path) …)`.
+pub fn PathMonitor.start_telling(move changed: objc.ObjcBlock<fn(objc.Ref) -> ()>) -> PathMonitor needs { Network } {
+    let monitor = PathSys.create()
+    PathSys.keep_block(monitor, TOLD, changed, COPY)
+    objc.end_block(move changed)
+    begin(monitor)
+    PathMonitor { ref: monitor }
+}
+
+fn begin(monitor: objc.Ref) needs { Network } {
+    PathSys.set_queue(monitor, objc.MainQueueSys.main_queue_ptr())
+    let updated = PathBlocks.of_path(|path| {
+        PathSys.keep(monitor, PATH, .Some(path), RETAIN)
+        if PathSys.kept(monitor, TOLD) is .Some(block) { PathSys.tell(block, path) }
+    })
+    PathSys.set_update_handler(monitor, updated)
+    objc.end_block(move updated)
+    // An update may be on its way when the monitor is ended. After this one there is none.
+    let ended = PathBlocks.plain(|| objc.Objects.release(monitor))
+    PathSys.set_cancel_handler(monitor, ended)
+    objc.end_block(move ended)
+    PathSys.start(monitor)
+}
+
+/// The way as last heard. None until the system has told of it.
+pub fn PathMonitor.path(m: PathMonitor) -> Option<Path> needs { PathSys } {
+    match PathSys.kept(m.ref, PATH) {
+        .Some(p) => .Some(Path.read(p))
+        .None => .None
+    }
+}
+
+/// Nothing is told from here on.
+pub fn PathMonitor.end(move m: PathMonitor) needs { PathSys } {
+    let PathMonitor { ref } = move m
+    PathSys.keep(ref, TOLD, .None, RETAIN)
+    PathSys.cancel(ref)
+}
+
+/// The monitor as a reference to keep in a state of the program's. It goes on until `from_ref` gives it back and it is ended.
+pub fn PathMonitor.into_ref(move m: PathMonitor) -> objc.Ref {
+    let PathMonitor { ref } = move m
+    ref
+}
+
+/// Takes back what `into_ref` gave, once. The caller answers for it being that.
+pub fn PathMonitor.from_ref(ref: objc.Ref) -> PathMonitor { PathMonitor { ref } }

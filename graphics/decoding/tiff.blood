@@ -1,0 +1,316 @@
+/// TIFF: photos and scans in whole colors, grays, palettes and inks, as they are or packed with LZW, Deflate, PackBits or JPEG.
+namespace decoding
+
+/// A part of a file, and where it is in it.
+pub struct Piece { pub at: u64, pub bytes: Vec<u8> }
+
+/// The pieces there are of a file, and what was looked for in vain.
+struct Sheet { pieces: Vec<Piece>, little: bool = false, big: bool = false, lacks: Option<(u64, u64)> = .None }
+
+/// `n` bytes from there on.
+fn Sheet.bytes(mut s: Sheet, at: u64, n: u64) -> Option<Vec<u8>> {
+    for p in s.pieces { if at >= p.at && at - p.at <= p.bytes.len() && n <= p.bytes.len() - (at - p.at) { return .Some(p.bytes[at - p.at..at - p.at + n].to_vec()) } }
+    if s.lacks is .None { s.lacks = .Some((at, n)) }
+    .None
+}
+
+fn Sheet.number(mut s: Sheet, at: u64, n: u64) -> Option<u64> { let b = s.bytes(at, n)?; .Some(number(b, s.little, 0, n)) }
+
+/// What is said about one thing: its kind, how much there is, and where.
+@derive(Copy)
+struct Entry { kind: u64, count: u64, at: u64 }
+
+fn Entry.wide(e: Entry) -> u64 { match e.kind { 3 | 8 => 2, 4 | 9 | 13 | 11 => 4, 5 | 10 | 12 | 16 | 17 | 18 => 8, _ => 1 } }
+
+/// The numbers, `most` at most.
+fn Sheet.list(mut s: Sheet, e: Entry, most: u64) -> Option<Vec<u64>> {
+    let (n, wide) = (std.num.min(e.count, most), e.wide())
+    if n > 16_777_216 || wide * n == 0 { return .None }
+    let b = s.bytes(e.at, n * wide)?
+    .Some([number(b, s.little, i * wide, wide) for i in 0..n])
+}
+
+/// The piece that lacked, out of the whole file.
+fn Sheet.fetch(mut s: Sheet, b: [u8]) -> Option<()> {
+    let (at, n) = s.lacks?
+    if at > b.len() || n > b.len() - at || s.pieces.len() > 64 { return .None }
+    s.pieces.push(Piece { at, bytes: b[at..std.num.min(at + std.num.max(n, 4096), b.len())].to_vec() })
+    s.lacks = .None
+    .Some(())
+}
+
+fn Sheet.gather(mut s: Sheet, b: [u8], e: Entry, most: u64) -> Option<Vec<u64>> {
+    if s.list(e, most) is .Some(v) { return .Some(v) }
+    s.fetch(b)?
+    s.list(e, most)
+}
+
+struct Tiff {
+    wide: u64 = 0
+    high: u64 = 0
+    /// Bits of each number, and how many numbers a pixel has.
+    deep: u64 = 1
+    parts: u64 = 1
+    packed: u64 = 1
+    /// What the numbers mean: 0 white to black, 1 black to white, 2 colors, 3 from the palette, 5 inks, 6 light and two differences.
+    kind: u64 = 99
+    lies: u8 = 1u8
+    /// A row or a tile of it is one after the other for each part of the color.
+    apart: bool = false
+    /// Each number is what is to be added to the one before.
+    sums: bool = false
+    /// So large are the tiles. Rows are tiles as wide as the picture.
+    tile_wide: u64 = 0
+    tile_high: u64 = 0
+    tiled: bool = false
+    /// The first number after the colors: 0 for nothing we know, 1 for an alpha with which they were multiplied, 2 for one with which not.
+    alpha: u64 = 0
+    icc: Vec<u8> = []
+    little: bool = false
+    from: Option<Entry> = .None
+    sizes: Option<Entry> = .None
+    palette: Option<Entry> = .None
+    tables: Option<Entry> = .None
+}
+
+/// How many numbers the color itself has.
+fn Tiff.inks(t: Tiff) -> u64 { match t.kind { 2 | 6 => 3, 5 => 4, _ => 1 } }
+
+/// What the first picture in it is like. `.None` for damaged ones, kinds we do not read, and where a piece lacks.
+fn tiff_in(mut s: Sheet) -> Option<Tiff> {
+    let head = s.bytes(0, 8)?
+    s.little = head[0] == 'I'
+    s.big = number(head, s.little, 2, 2) == 43
+    let (word, at) = if s.big { (8u64, s.number(8, 8)?) } else { (4u64, number(head, s.little, 4, 4)) }
+    let count = if s.big { s.number(at, 8)? } else { s.number(at, 2)? }
+    let (first, step): (u64, u64) = if s.big { (at + 8, 20) } else { (at + 2, 12) }
+    if count == 0 || count > 4096 { return .None }
+    let all = s.bytes(first, count * step)?
+    let (t, bits, forms, rows): (Tiff, Vec<u64>, Vec<u64>, u64) = (Tiff {}, [1], [1], 0)
+    for i in 0..count {
+        let one = i * step
+        let (tag, e) = (number(all, s.little, one, 2), Entry { kind: number(all, s.little, one + 2, 2), count: number(all, s.little, one + 4, word), at: first + one + 4 + word })
+        if e.count == 0 || e.count > 1 << 40 { continue }
+        if e.count * e.wide() > word { e = Entry { at: number(all, s.little, one + 4 + word, word), ..e } }
+        match tag {
+            256 => t.wide = s.list(e, 1)?[0]
+            257 => t.high = s.list(e, 1)?[0]
+            258 => bits = s.list(e, 16)?
+            259 => t.packed = s.list(e, 1)?[0]
+            262 => t.kind = s.list(e, 1)?[0]
+            273 | 324 => t.from = .Some(e)
+            274 => { let v = s.list(e, 1)?[0]; if v >= 1 && v <= 8 { t.lies = v.to_u8() } }
+            277 => t.parts = s.list(e, 1)?[0]
+            278 => rows = s.list(e, 1)?[0]
+            279 | 325 => t.sizes = .Some(e)
+            284 => t.apart = s.list(e, 1)?[0] == 2
+            317 => { let v = s.list(e, 1)?[0]; if v > 2 { return .None }; t.sums = v == 2 }
+            320 => t.palette = .Some(e)
+            322 => { t.tile_wide = s.list(e, 1)?[0]; t.tiled = true }
+            323 => t.tile_high = s.list(e, 1)?[0]
+            338 => t.alpha = s.list(e, 1)?[0]
+            339 => forms = s.list(e, 16)?
+            347 => t.tables = .Some(e)
+            34675 => if e.count <= LARGEST_PROFILE { t.icc = s.bytes(e.at, e.count)? }
+            _ => {}
+        }
+    }
+    t.deep = bits[0]
+    t.little = s.little
+    for v in bits { if v != t.deep { return .None } }
+    for v in forms { if v != 1 { return .None } }
+    if !t.tiled { t.tile_wide = t.wide; t.tile_high = if rows == 0 { t.high } else { std.num.min(rows, t.high) } }
+    let jpeg = t.packed == 7
+    let known = match t.packed { 1 | 5 | 7 | 8 | 32773 | 32946 => true, _ => false }
+    let deep = t.deep == 8 || (t.deep == 16 && !jpeg) || (t.parts == 1 && !jpeg && (t.deep == 1 || t.deep == 2 || t.deep == 4))
+    let kind = match t.kind { 0 | 1 | 2 | 5 => true, 3 => t.palette is .Some(_) && t.deep <= 8 && !jpeg, 6 => jpeg && !t.apart, _ => false }
+    if !known || !deep || !kind || t.wide == 0 || t.high == 0 || t.wide > 1 << 20 || t.high > 1 << 20 || t.parts < t.inks() || t.parts > 16 || (jpeg && t.parts > 4) { return .None }
+    if t.tile_wide == 0 || t.tile_high == 0 || t.tile_wide > 1 << 20 || t.tile_high > 1 << 20 || t.from is .None || (t.sums && (t.deep < 8 || jpeg)) { return .None }
+    if t.parts == t.inks() { t.alpha = 0 }
+    .Some(t)
+}
+
+fn look_tiff(mut s: Sheet, mut p: Profile) -> Look {
+    let .Some(t) = tiff_in(mut s) else { return if s.lacks is .Some((at, size)) { .Part(at, size) } else { .Foreign } }
+    p.icc = t.icc.clone()
+    p.ink = t.kind == 5
+    p.gray = t.inks() == 1 && t.kind != 3
+    upright(Facts { kind: .Tiff, wide: t.wide, high: t.high, lies: t.lies })
+}
+
+/// Its pixels as they lie in the file, `by` of them each way made one. Inks are still inks if there is a profile for them.
+fn read_tiff(b: [u8], by: u64, inks: bool) -> Option<image.Image> {
+    let s = Sheet { pieces: [Piece { at: 0, bytes: b[0..std.num.min(b.len(), 65536)].to_vec() }] }
+    let t = loop {
+        if tiff_in(mut s) is .Some(t) { break t }
+        s.fetch(b)?
+    }
+    let (across, down) = (up(t.wide, t.tile_wide), up(t.high, t.tile_high))
+    let layers: u64 = if t.apart { t.parts } else { 1 }
+    let count = across * down * layers
+    let from = s.gather(b, t.from?, count)?
+    if from.len() < count { return .None }
+    let sizes: Vec<u64> = match t.sizes { .Some(e) => s.gather(b, e, count)?, .None => if t.packed == 1 && !t.tiled { [] } else { return .None } }
+    let palette: Vec<u64> = match t.palette { .Some(e) => s.gather(b, e, 768)?, .None => [] }
+    if t.kind == 3 && palette.len() < 3 << t.deep { return .None }
+    let tables: Vec<u8> = match t.tables { .Some(e) => if e.at <= b.len() && e.count <= b.len() - e.at { b[e.at..e.at + e.count].to_vec() } else { return .None }, .None => [] }
+    let each = if t.apart { 1u64 } else { t.parts }
+    let stride = (t.tile_wide * each * t.deep + 7) / 8
+    if stride * t.tile_high * across * layers > LARGEST * 2 { return .None }
+    let (out, line) = (Shrink.of(t.wide, t.high, by), std.Vec.zeroed_u8(t.wide * 4))
+    for y in 0..down {
+        let high = std.num.min(t.tile_high, t.high - y * t.tile_high)
+        // All tiles of this row, those of one part of the color after those of the one before.
+        let tiles: Vec<Vec<u8>> = []
+        for l in 0..layers { for x in 0..across {
+            let i = (l * down + y) * across + x
+            let full = stride * (if t.tiled { t.tile_high } else { high })
+            let size = if i < sizes.len() { sizes[i] } else { full }
+            if from[i] > b.len() || size > b.len() - from[i] { return .None }
+            tiles.push(t.unpacked(b[from[i]..from[i] + size], tables, each, full)?)
+        } }
+        for row in 0..high {
+            for x in 0..across { t.paint(tiles, x, across, layers, row * stride, x * t.tile_wide, palette, inks, mut line) }
+            out.take(line)
+        }
+    }
+    .Some(image.Image { w: out.out_wide.to_u32(), h: up(t.high, by).to_u32(), pixels: out.dots })
+}
+
+/// One tile, `full` bytes of it.
+fn Tiff.unpacked(t: Tiff, b: [u8], tables: Vec<u8>, each: u64, full: u64) -> Option<Vec<u8>> {
+    if t.packed == 7 {
+        let f = read_frame(b, tables, 8)?
+        if f.count != each || f.wide != t.tile_wide || f.dots.len() < full { return if f.count == each && f.wide >= t.tile_wide { f.cut(t.tile_wide, full) } else { .None } }
+        return .Some(f.dots)
+    }
+    let out = match t.packed {
+        1 => b[0..std.num.min(b.len(), full)].to_vec()
+        5 => unlzw(b, full)?
+        32773 => unrun(b, full)
+        _ => {
+            let got: Vec<u8> = []
+            let f = Flow { at: 2 }
+            while got.len() < full {
+                let n = std.num.min(full - got.len(), 65536)
+                if !f.ready(b, n) { return .None }
+                got.push_bytes(f.out[f.taken - f.gone..f.taken - f.gone + n])
+                f.taken += n
+            }
+            got
+        }
+    }
+    // Some programs leave the end out.
+    if out.len() < full { if out.len() * 2 < full { return .None }; pad(mut out, full) }
+    if t.sums { t.add_up(mut out, each) }
+    .Some(out)
+}
+
+fn pad(mut out: Vec<u8>, full: u64) { if out.len() < full { out.push_bytes(std.Vec.zeroed_u8(full - out.len())) } }
+
+fn Frame.cut(f: Frame, wide: u64, full: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for y in 0..f.high { if out.len() < full { out.push_bytes(f.dots[y * f.wide * f.count..(y * f.wide + wide) * f.count]) } }
+    pad(mut out, full)
+    .Some(out)
+}
+
+fn Tiff.add_up(t: Tiff, mut dots: Vec<u8>, each: u64) {
+    let stride = t.tile_wide * each * t.deep / 8
+    for y in 0..dots.len() / stride {
+        let at = y * stride
+        if t.deep == 8 { for i in at + each..at + stride { dots[i] = dots[i].wrapping_add(dots[i - each]) }; continue }
+        for k in each..stride / 2 {
+            let i = at + k * 2
+            let v = (number(dots, t.little, i, 2) + number(dots, t.little, i - each * 2, 2)) & 0xFFFF
+            let (low, top) = ((v & 255).to_u8(), (v >> 8).to_u8())
+            dots[i] = if t.little { low } else { top }
+            dots[i + 1] = if t.little { top } else { low }
+        }
+    }
+}
+
+/// A part of a row as red, green, blue and alpha, or inks.
+fn Tiff.paint(t: Tiff, tiles: Vec<Vec<u8>>, tile: u64, across: u64, layers: u64, at: u64, x: u64, palette: Vec<u64>, inks: bool, mut line: Vec<u8>) {
+    let (parts, wide, top) = (if t.apart { 1u64 } else { t.parts }, std.num.max(t.deep / 8, 1), if t.little { t.deep / 8 - std.num.min(t.deep / 8, 1) } else { 0 })
+    let (n, most) = (std.num.min(t.tile_wide, t.wide - x), (1u64 << std.num.min(t.deep, 8)) - 1)
+    let colors = t.inks()
+    // Most are like this.
+    if t.kind == 2 && t.deep == 8 && layers == 1 && t.alpha == 0 {
+        let (from, to) = (tiles[tile][at..at + n * parts], line.slice_mut(x * 4, (x + n) * 4))
+        for i in 0..n {
+            to[i * 4] = from[i * parts]
+            to[i * 4 + 1] = from[i * parts + 1]
+            to[i * 4 + 2] = from[i * parts + 2]
+            to[i * 4 + 3] = 255
+        }
+        return
+    }
+    for i in 0..n {
+        let to = (x + i) * 4
+        let c: [u8; 5] = [0u8, 0, 0, 0, 255]
+        for k in 0..std.num.min(t.parts, colors + (if t.alpha == 0 { 0 } else { 1 })) {
+            let v = if t.deep < 8 { (tiles[tile][at + i * t.deep / 8].to_u64() >> (8 - t.deep - i * t.deep % 8)) & most }
+                else if layers > 1 { tiles[k * across + tile][at + i * wide + top].to_u64() }
+                else { tiles[tile][at + (i * parts + k) * wide + top].to_u64() }
+            if k == colors { c[4] = v.to_u8() } else { c[k] = v.to_u8() }
+        }
+        if t.kind == 3 { let v = c[0].to_u64(); for k in 0u64..3 { c[k] = (palette[(k << t.deep) + v] >> 8).to_u8() } }
+        else if colors == 1 { let v = (c[0].to_u64() * 255 / most).to_u8(); let g = if t.kind == 0 { 255 - v } else { v }; c[0] = g; c[1] = g; c[2] = g }
+        else if t.kind == 6 { let (r, g, b) = unmixed(c[0], c[1], c[2]); c[0] = r; c[1] = g; c[2] = b }
+        else if t.kind == 5 {
+            if !inks { let k = 255 - c[3].to_u32(); for j in 0u64..3 { c[j] = (((255 - c[j].to_u32()) * k + 127) / 255).to_u8() } } else { c[4] = c[3] }
+        }
+        // The colors are wanted as they were before.
+        if t.alpha == 1 && colors < 4 && c[4] != 255 && c[4] != 0 { for j in 0u64..3 { c[j] = std.num.min(c[j].to_u32() * 255 / c[4].to_u32(), 255).to_u8() } }
+        line[to] = c[0]; line[to + 1] = c[1]; line[to + 2] = c[2]; line[to + 3] = c[4]
+    }
+}
+
+/// Runs of one byte, and of others as they are.
+fn unrun(b: [u8], full: u64) -> Vec<u8> {
+    let (out, at): (Vec<u8>, u64) = ([], 0)
+    while at + 1 < b.len() && out.len() < full {
+        let n = b[at].to_u64()
+        if n < 128 { let end = std.num.min(at + 2 + n, b.len()); out.push_bytes(b[at + 1..end]); at = end }
+        else { if n > 128 { for _ in 0..257 - n { out.push(b[at + 1]) }; at += 1 }; at += 1 }
+    }
+    out.truncate(std.num.min(out.len(), full))
+    out
+}
+
+/// LZW with the first bit of a byte first, whose codes get longer one too early, as all TIFF files have it.
+fn unlzw(b: [u8], full: u64) -> Option<Vec<u8>> {
+    // Every code stands for bytes that came out before: where, and how many.
+    let (from, size) = ([0u64 for _ in 0..4097u64], [0u64 for _ in 0..4097u64])
+    let out: Vec<u8> = std.Vec.with_capacity_u8(full + 4096)
+    let (at, held, count, long, next): (u64, u64, u64, u64, u64) = (0, 0, 0, 9, 258)
+    let was: Option<(u64, u64)> = .None
+    while out.len() < full {
+        while count < long {
+            if at >= b.len() { return .Some(out) }
+            held = ((held << 8) | b[at].to_u64()) & 0xFFFF_FFFF
+            at += 1
+            count += 8
+        }
+        let code = (held >> (count - long)) & ((1u64 << long) - 1)
+        count -= long
+        if code == 257 { break }
+        if code == 256 { long = 9; next = 258; was = .None; continue }
+        let start = out.len()
+        if code < 256 { out.push(code.to_u8()) }
+        else if code < next && was is .Some(_) { for i in 0..size[code] { out.push(out[from[code] + i]) } }
+        else if code == next && was is .Some((a, n)) { for i in 0..n { out.push(out[a + i]) }; out.push(out[a]) }
+        else { return .None }
+        if was is .Some((a, n)) { if next < 4096 {
+            // The one before and the first byte of this one lie side by side.
+            from[next] = a
+            size[next] = n + 1
+            next += 1
+        } }
+        if next + 1 >= 1u64 << long && long < 12 { long += 1 }
+        was = .Some((start, out.len() - start))
+    }
+    out.truncate(std.num.min(out.len(), full))
+    .Some(out)
+}

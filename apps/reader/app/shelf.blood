@@ -1,0 +1,144 @@
+/// What the device knows: every list and every thread that was seen, for when there is no network, and what the user keeps.
+namespace ui_reader
+
+const TABLES: str = "
+create table if not exists stories (id integer primary key, title text not null, by text not null, points integer not null, comments integer not null, at integer not null, url text not null, words text not null, kept integer not null default 0, seen integer not null default 0);
+create table if not exists lists (name text not null, place integer not null, story integer not null, primary key (name, place)) without rowid;
+create table if not exists comments (story integer not null, place integer not null, id integer not null, depth integer not null, by text not null, at integer not null, words text not null, primary key (story, place)) without rowid;
+create table if not exists settings (name text primary key, value text not null) without rowid;"
+
+@derive(sql.Row)
+struct Number { id: i64 }
+@derive(sql.Row)
+struct Text { value: str }
+
+/// What the app has to know before anything is read.
+@derive(Eq, Show)
+pub struct Begun { pub kept: Vec<i64>, pub seen: Vec<i64>, pub dark: str, pub server: str = "" }
+
+/// The same for either place: `Shelf.InDatabase`, and `Shelf.InStore` for a web page, which has no database. `shelf_suite` says what both do.
+///
+/// It is a part of the app, or of its guest, and does not cross to the host: that has the database, or the store.
+pub shareable service Shelf {
+    /// First of all.
+    fn begin() -> Begun fails { NotKept }
+    /// The address of the server of one's own, or "".
+    fn server() -> str fails { NotKept }
+    /// Seconds since 1970.
+    fn now() -> i64 fails { NotKept }
+    /// "kept" is what is kept, the last one first.
+    fn list(name: str) -> Vec<reader_api.Story> fails { NotKept }
+    /// One that begins with `reader_api.FIND` is not kept as a list, only its stories are.
+    fn put_list(name: str, all: [reader_api.Story]) fails { NotKept }
+    /// None if it was never read. Without comments if they were taken away since.
+    fn thread(id: i64) -> Option<reader_api.Thread> fails { NotKept }
+    fn put_thread(all: reader_api.Thread) fails { NotKept }
+    /// Only if it is not here in any way: what is here may be newer, and have more to it.
+    fn put_new(s: reader_api.Story) fails { NotKept }
+    fn keep(id: i64, on: bool) fails { NotKept }
+    fn see(id: i64) fails { NotKept }
+    fn set(name: str, value: str) fails { NotKept }
+    /// What is kept while the story itself is not here any more: it has to be read again.
+    fn gone() -> Vec<i64> fails { NotKept }
+}
+pub struct NotKept { pub why: str }
+
+pub layer Shelf.InDatabase: Shelf needs { database.Database } {
+    fn begin() -> Begun fails { NotKept } { ui_reader.begin() catch { e => fail NotKept { why: "$e" } } }
+    fn server() -> str fails { NotKept } { ui_reader.server() catch { e => fail NotKept { why: "$e" } } }
+    fn now() -> i64 fails { NotKept } { ui_reader.now() catch { e => fail NotKept { why: "$e" } } }
+    fn list(name: str) -> Vec<reader_api.Story> fails { NotKept } { ui_reader.list(name) catch { e => fail NotKept { why: "$e" } } }
+    fn put_list(name: str, all: [reader_api.Story]) fails { NotKept } { ui_reader.put_list(name, all) catch { e => fail NotKept { why: "$e" } } }
+    fn thread(id: i64) -> Option<reader_api.Thread> fails { NotKept } { ui_reader.thread(id) catch { e => fail NotKept { why: "$e" } } }
+    fn put_thread(all: reader_api.Thread) fails { NotKept } { ui_reader.put_thread(all) catch { e => fail NotKept { why: "$e" } } }
+    fn put_new(s: reader_api.Story) fails { NotKept } { ui_reader.put_new(s) catch { e => fail NotKept { why: "$e" } } }
+    fn keep(id: i64, on: bool) fails { NotKept } { ui_reader.keep(id, on) catch { e => fail NotKept { why: "$e" } } }
+    fn see(id: i64) fails { NotKept } { ui_reader.see(id) catch { e => fail NotKept { why: "$e" } } }
+    fn set(name: str, value: str) fails { NotKept } { ui_reader.set(name, value) catch { e => fail NotKept { why: "$e" } } }
+    // The row that says that it is kept is the story.
+    fn gone() -> Vec<i64> fails { NotKept } { [] }
+}
+
+pub fn begin() -> Begun needs { database.Database } fails { sql.Error } {
+    database.Database.exec_script(TABLES)?
+    provide { database.Sql } {
+        let dark = sql"select value from settings where name = 'dark'".query_as<Text>()?
+        Begun {
+            kept: [n.id for n in sql"select id from stories where kept > 0".query_as<Number>()?]
+            seen: [n.id for n in sql"select id from stories where seen > 0".query_as<Number>()?]
+            dark: if dark.is_empty() { "system" } else { dark[0].value.clone() }
+            server: server()?
+        }
+    }
+}
+
+/// The address of the server of one's own, or "".
+pub fn server() -> str needs { database.Database } fails { sql.Error } {
+    provide { database.Sql } { let all = sql"select value from settings where name = 'server'".query_as<Text>()?; if all.is_empty() { "" } else { all[0].value.clone() } }
+}
+
+/// The clock of the database: a guest has none of its own that knows the date.
+pub fn now() -> i64 needs { database.Database } fails { sql.Error } { provide { database.Sql } { sql"select cast(strftime('%s', 'now') as integer)".scalar<i64>()? } }
+
+fn put(mut t: sql.Tx, s: reader_api.Story) needs { sql.Db } fails { sql.Error } {
+    // A list does not always have the text that the thread has.
+    let _ = t.exec(sql"insert into stories (id, title, by, points, comments, at, url, words) values (${s.id}, ${s.title}, ${s.by}, ${s.points}, ${s.comments}, ${s.at}, ${s.url}, ${s.words})
+        on conflict (id) do update set title = excluded.title, points = excluded.points, comments = excluded.comments, url = excluded.url, words = case excluded.words when '' then words else excluded.words end")?
+}
+
+pub fn put_list(name: str, all: [reader_api.Story]) needs { database.Database } fails { sql.Error } {
+    provide { database.Sql } {
+        sql.tx_write { mut t =>
+            for s in all { put(mut t, s)? }
+            // What was found is found again.
+            if !name.starts_with(reader_api.FIND) {
+                let _ = t.exec(sql"delete from lists where name = $name")?
+                for i in 0..all.len { let (place, id) = (i.to_i64(), all[i].id); let _ = t.exec(sql"insert into lists (name, place, story) values ($name, $place, $id)")? }
+                // Threads that nothing leads to any more.
+                let _ = t.exec(sql"delete from comments where story not in (select story from lists) and story not in (select id from stories where kept > 0)")?
+            }
+        }?
+    }
+}
+
+pub fn list(name: str) -> Vec<reader_api.Story> needs { database.Database } fails { sql.Error } {
+    provide { database.Sql } {
+        if name == "kept" { sql"select id, title, by, points, comments, at, url, words from stories where kept > 0 order by kept desc, id desc".query_as<reader_api.Story>()? }
+        else { sql"select s.id, s.title, s.by, s.points, s.comments, s.at, s.url, s.words from lists l join stories s on s.id = l.story where l.name = $name order by l.place".query_as<reader_api.Story>()? }
+    }
+}
+
+pub fn put_thread(all: reader_api.Thread) needs { database.Database } fails { sql.Error } {
+    let story = all.story.id
+    provide { database.Sql } {
+        sql.tx_write { mut t =>
+            put(mut t, all.story)?
+            let _ = t.exec(sql"delete from comments where story = $story")?
+            for i in 0..all.comments.len() {
+                let c = all.comments[i]
+                let place = i.to_i64()
+                let _ = t.exec(sql"insert into comments (story, place, id, depth, by, at, words) values ($story, $place, ${c.id}, ${c.depth}, ${c.by}, ${c.at}, ${c.words})")?
+            }
+        }?
+    }
+}
+
+/// None if it was never read.
+pub fn thread(id: i64) -> Option<reader_api.Thread> needs { database.Database } fails { sql.Error } {
+    provide { database.Sql } {
+        let found = sql"select id, title, by, points, comments, at, url, words from stories where id = $id".query_as<reader_api.Story>()?
+        if found.is_empty() { return .None }
+        let comments = sql"select id, depth, by, at, words from comments where story = $id order by place".query_as<reader_api.Comment>()?
+        .Some(reader_api.Thread { story: found[0].clone(), comments })
+    }
+}
+
+pub fn put_new(s: reader_api.Story) needs { database.Database } fails { sql.Error } {
+    provide { database.Sql } { let _ = sql"insert into stories (id, title, by, points, comments, at, url, words) values (${s.id}, ${s.title}, ${s.by}, ${s.points}, ${s.comments}, ${s.at}, ${s.url}, ${s.words}) on conflict (id) do nothing".exec()? }
+}
+pub fn keep(id: i64, on: bool) needs { database.Database } fails { sql.Error } {
+    let at = if on { now()? } else { 0 }
+    provide { database.Sql } { let _ = sql"update stories set kept = $at where id = $id".exec()? }
+}
+pub fn see(id: i64) needs { database.Database } fails { sql.Error } { provide { database.Sql } { let _ = sql"update stories set seen = 1 where id = $id".exec()? } }
+pub fn set(name: str, value: str) needs { database.Database } fails { sql.Error } { provide { database.Sql } { let _ = sql"insert into settings (name, value) values ($name, $value) on conflict (name) do update set value = excluded.value".exec()? } }

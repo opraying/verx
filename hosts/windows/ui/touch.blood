@@ -1,0 +1,314 @@
+/// Fingers on the screen, two of them on a trackpad, and the wheel. A `ScrollViewer` scrolls by itself; the rest is up to the app.
+namespace ui_winui
+
+/// The wheel turned, or fingers moved on a trackpad.
+const WHEELED: u64 = 0xB100_D000_0000_004A
+
+/// The same, told by the content of a `ScrollViewer` before that hears of it.
+const WHEELED_IN: u64 = 0xB100_D000_0000_005F
+/// A finger moves what is in a `ScrollViewer` from now on, and no longer: nobody else hears of that finger. Where it does not run on, that is
+/// when it goes up. After a wheel WinUI may say neither: see `Touch.grip`.
+const GRIPPED: u64 = 0xB100_D000_0000_0060
+const UNGRIPPED: u64 = 0xB100_D000_0000_0061
+/// It is about to move, perhaps by itself.
+const MOVES_ON: u64 = 0xB100_D000_0000_0062
+/// So much of what is seen a notch goes on, as `ScrollViewer` has it, and so long, in milliseconds, one after another counts as going on.
+const STEP_OF_VIEW: f64 = 0.15
+const GOES_ON: u64 = 500
+
+/// A finger that moved this far does not rest any more.
+const SLACK: f64 = 8.0
+/// How long one rests until it asks for a menu, in milliseconds.
+const LONG: u64 = 500
+/// How far a notch of a wheel goes sideways.
+const NOTCH: f64 = 40.0
+/// What Windows tells for a notch. A trackpad tells parts of it.
+const WHOLE: i32 = 120
+/// Nobody tells when the fingers leave the trackpad: after so many milliseconds without anything they have.
+const STILL: u64 = 90
+
+@derive(Copy)
+struct Tip { id: u32, x: f64, y: f64 }
+
+/// Fingers on the trackpad, and when they count as gone.
+@derive(Copy)
+struct Stroke { surface: u32, x: f64, y: f64, until: u64, at_top: bool = false, scrolls: bool = false }
+
+struct Touch {
+    /// Those on the screen, the first of them first, on this surface.
+    tips: Vec<Tip> = [],
+    surface: u32 = 0,
+    does: ui_host.Finger = ui_host.Finger {},
+    /// Where and since when the only one has not moved.
+    rests: Option<(f64, f64, u64)> = .None,
+    /// It is on a control or on a text that can be selected.
+    held: bool = false,
+    /// It is on what takes fingers, and no `ScrollViewer` has it before that gives it back.
+    kept: bool = false,
+    /// No `ScrollViewer` gets it any more.
+    ours: bool = false,
+    /// Where the first came down, and whether that is a control of WinUI.
+    from: Offset = Offset {},
+    on_control: bool = false,
+    /// It, or two on the trackpad, pull something beyond its top. Or did, and go on up.
+    pulls: bool = false,
+    pulled: bool = false,
+    /// How far two that make something larger were apart.
+    apart: Option<f64> = .None,
+    stroke: Option<Stroke> = .None,
+    /// A `ScrollViewer` has the finger, which was here on this surface, and has not let go.
+    grip: Option<(u32, f64, f64)> = .None,
+    /// The wheel that turns now was kept from everything that scrolls.
+    kept_back: bool = false,
+}
+
+fn Touch.middle(t: Touch) -> (f64, f64) { ((t.tips[0].x + t.tips[1].x) / 2.0, (t.tips[0].y + t.tips[1].y) / 2.0) }
+fn Touch.distance(t: Touch) -> f64 { std.f64.sqrt(std.f64.pow(t.tips[0].x - t.tips[1].x, 2.0) + std.f64.pow(t.tips[0].y - t.tips[1].y, 2.0)).max(1.0) }
+
+fn finger_down<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut t: Touch, surface: u32, tip: Tip) needs { Kit, Views } {
+    t.tips.push(tip)
+    if t.tips.len() == 1 {
+        let under = app.scene.hit_on(surface, tip.x, tip.y)
+        t.surface = surface
+        t.held = under is .Some(n) && (app.scene.is_control(n) || app.scene.is_selectable(n))
+        t.rests = .Some((tip.x, tip.y, clock()))
+        t.kept = false
+        t.from = Offset { x: tip.x, y: tip.y }
+        t.on_control = under is .Some(n) && app.scene.is_control(n)
+        t.pulled = false
+        if under is .Some(n) {
+            let who = app.scene.takes_fingers()
+            // A control follows a finger itself, but what it is in does not scroll under one if it is pulled.
+            for p in app.scene.path(n) { if who.contains(p) && (!t.on_control || app.scene.handles(p, ui_host.HANDLES_PULL)) { t.kept = true } }
+        }
+        t.ours = false
+        t.does.down(mut app, surface, tip.x, tip.y)
+        return
+    }
+    t.rests = .None
+    t.lets_back(mut app)
+    t.does.gone(mut app)
+    if t.tips.len() != 2 { return }
+    let (x, y) = t.middle()
+    if app.zoom(t.surface, x, y, .Start, .Pinch, 0.0) {
+        t.apart = .Some(t.distance())
+        t.keep(app)
+    }
+}
+
+fn finger_moved<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut t: Touch, tip: Tip) needs { Kit, Views } {
+    let (known, was_y) = (false, tip.y)
+    for i in 0..t.tips.len() { if t.tips[i].id == tip.id { was_y = t.tips[i].y; t.tips[i] = tip; known = true } }
+    if !known { return }
+    if t.apart is .Some(was) && t.tips.len() >= 2 {
+        let (x, y) = t.middle()
+        let now = t.distance()
+        t.apart = .Some(now)
+        let _ = app.zoom(t.surface, x, y, .Move, .Pinch, now / was - 1.0)
+        return
+    }
+    if t.tips.len() != 1 { return }
+    if t.rests is .Some((x, y, _)) && (tip.x - x).abs().max((tip.y - y).abs()) > SLACK { t.rests = .None }
+    if t.pulls {
+        // Back at the top it scrolls, if the finger goes on.
+        if !Views.pull_on(tip.y - was_y) { t.pulls = false; t.pulled = true }
+        return
+    }
+    t.does.moved(mut app, tip.x, tip.y)
+    if t.kept && !t.ours && t.does.is_free() && t.goes_down() && app.scene.hit_on(t.surface, t.from.x, t.from.y) is .Some(under) && Views.take_hold(app.scene.path(under)) {
+        t.does.gone(mut app)
+        app.scene.take_hold_at(t.surface, t.from.x, t.from.y)
+        t.pulls = Views.pull_on(tip.y - t.from.y)
+        return
+    }
+    if !t.does.stills(app).is_empty() { t.keep(app) }
+}
+
+fn Touch.goes_down(t: Touch) -> bool { t.tips[0].y - t.from.y > (t.tips[0].x - t.from.x).abs() }
+
+/// What was pulled goes back, and the app hears that they let go while it is still out.
+fn Touch.lets_back<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut t: Touch, mut app: ui_host.Window<A, Msg, Cmd, Work>) needs { Kit, Views } {
+    if !t.pulls { return }
+    t.pulls = false
+    if Views.let_back() is .Some(node) { let _ = app.let_go_of(node, true) }
+    app.scene.leave_all()
+}
+
+/// Whether what scrolls may have it now, which is told once. What takes fingers keeps them from it until then.
+fn Touch.gives(mut t: Touch) -> bool {
+    if t.ours || !t.kept || t.pulls || t.tips.len() != 1 || !(t.does.is_free() || t.pulled) { return false }
+    if t.on_control && (t.tips[0].y - t.from.y).abs() <= (t.tips[0].x - t.from.x).abs() { return false }
+    t.ours = true
+    true
+}
+
+/// `ScrollViewer` takes a finger as it comes down, before anybody is told. Not from an element that says so before.
+fn Host.keep_fingers(mut h: Host, nodes: [u32]) needs { Kit } {
+    let now = nodes.to_vec()
+    if h.keeping == now { return }
+    let before = std.mem.replace(mut h.keeping, now.clone())
+    for n in now { if !before.contains(n) { h.let_scroll(n, false) } }
+    for n in before { if !now.contains(n) { h.let_scroll(n, true) } }
+}
+
+fn Host.let_scroll(mut h: Host, node: u32, on: bool) needs { Kit } {
+    if !h.has(node) { return }
+    let how: std.Flags<winui.ManipulationModes> = if on { std.Flags.of(.System) } else { std.Flags.empty() }
+    let i = h.items[node.to_u64()]
+    // What is pulled scrolls itself, and what is in it says so.
+    try {
+        if i.role == .Scroll && (on || i.pulls) { as_a<winui.UiElement>(i.body).set_manipulation_mode(how)? }
+        if on || !i.pulls { as_a<winui.UiElement>(i.raw).set_manipulation_mode(how)? }
+        // Without a background the finger is on what lies under it, which says nothing of the kind.
+        if !on { as_a<winui.Panel>(i.raw).set_background(.Some(as_a<winui.Brush>(h.brush(0u32)?)))? }
+    } catch { win32.Error { code } => h.report("fingers: ${win32.Error { code }.message()}") }
+}
+
+/// It is up, or with `lost` the system has it: a `ScrollViewer` scrolls with it.
+fn finger_up<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut t: Touch, tip: Tip, lost: bool) needs { Kit, ui_host.Platform, Views } {
+    if !t.tips.any({ o => o.id == tip.id }) { return }
+    if t.tips.len() == 1 { t.lets_back(mut app) }
+    let alone = t.tips.len() == 1
+    if t.apart is .Some(_) {
+        let (x, y) = t.middle()
+        t.apart = .None
+        let _ = app.zoom(t.surface, x, y, .End, .Pinch, 0.0)
+    }
+    t.tips.retain({ o => o.id != tip.id })
+    t.rests = .None
+    if lost { t.does.gone(mut app); t.grips(mut app) } else if alone && t.does.up(mut app, tip.x, tip.y) && !t.held { Views.blur() }
+}
+
+/// What is under the finger goes with it from now on, and nowhere by itself.
+fn Touch.grips<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut t: Touch, mut app: ui_host.Window<A, Msg, Cmd, Work>) {
+    if t.grip is .Some(_) { return }
+    t.grip = .Some((t.surface, t.from.x, t.from.y))
+    app.scene.take_hold_at(t.surface, t.from.x, t.from.y)
+}
+
+/// The finger is up: what has places to rest at goes there. The first who says so counts.
+fn Touch.ungrips<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut t: Touch, mut app: ui_host.Window<A, Msg, Cmd, Work>) needs { Views } {
+    let .Some((surface, x, y)) = t.grip else { return }
+    t.grip = .None
+    // The scene has to know how far it came.
+    for e in Views.take_events() { let _ = app.event(e.0, e.1) }
+    let _ = app.let_go(surface, x, y, true)
+}
+
+/// From here on it scrolls nothing around it.
+fn Touch.keep<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut t: Touch, app: ui_host.Window<A, Msg, Cmd, Work>) needs { Kit, Views } {
+    if t.ours { return }
+    t.ours = true
+    let .Some(under) = app.scene.hit_on(t.surface, t.tips[0].x, t.tips[0].y) else { return }
+    let e = Views.element_of(under)
+    if e != win32.Ref.NONE { let _ = try as_a<winui.UiElement>(e).cancel_direct_manipulations() }
+}
+
+/// What time brings: a finger that rested, fingers that left the trackpad, and what runs on after them.
+fn hands_wait<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut t: Touch) needs { Kit, Views } {
+    let now = clock()
+    if t.rests is .Some((_, _, since)) && now >= since + LONG {
+        t.rests = .None
+        app.note(now.to_f64(), ui_host.Held {})
+        if t.does.rested(mut app) || t.does.is_free() { t.keep(app) }
+    }
+    if t.stroke is .Some(s) && now >= s.until {
+        t.stroke = .None
+        app.note(now.to_f64(), ui_host.Held {})
+        let pulled = t.pulls
+        t.lets_back(mut app)
+        t.does.pulled(mut app, s.surface, s.x, s.y, .Up, 0.0, 0.0)
+        // What they scrolled goes to where it rests.
+        if s.scrolls && !pulled { let _ = app.let_go(s.surface, s.x, s.y, true) }
+    }
+    if t.does.is_rolling() { t.does.run(mut app, now.to_f64()) }
+}
+
+/// When `hands_wait` has something to do, on the clock.
+fn Touch.due(t: Touch) -> Option<u64> needs { Kit } {
+    let out: Option<u64> = .None
+    let all: Vec<Option<u64>> = [if t.rests is .Some((_, _, since)) { .Some(since + LONG) } else { .None }, if t.stroke is .Some(s) { .Some(s.until) } else { .None }]
+    if t.does.due(clock().to_f64()) is .Some(ms) { all.push(.Some(clock() + std.f64.ceil(ms).to_u64())) }
+    for a in all { if a is .Some(w) { out = .Some(match out { .Some(o) => std.num.min(o, w), .None => w }) } }
+    out
+}
+
+/// Where `ScrollViewer` does otherwise than a browser. With Shift the wheel goes sideways, not up and down. What only goes sideways, or is at
+/// its end since half a second, leaves the wheel to what is around it; a `ScrollViewer` takes it and does nothing.
+fn wheel_in<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(app: ui_host.Window<A, Msg, Cmd, Work>, mut t: Touch, node: u32, args: winui.PointerRoutedEventArgs) needs { Kit, Views } fails { win32.Error } {
+    let keys = args.key_modifiers()?
+    if args.handled()? || keys.contains(.Control) { return }
+    let across = keys.contains(.Shift)
+    let e = Views.element_of(node)
+    if e == win32.Ref.NONE { return }
+    let point = win32.needed(args.current_point(as_a<winui.UiElement>(e))?)?
+    defer point.release()
+    let how = point.get().properties()?
+    defer how.release()
+    if how.get().is_horizontal_mouse_wheel()? { return }
+    let notches = -how.get().mouse_wheel_delta()?.to_f64() / WHOLE.to_f64()
+    if !across && Views.wheels_itself(node, notches) { return }
+    // The page behind a popover stays where it is.
+    let surface = app.scene.surface_of(node)
+    let around = [n for n in app.scene.path(node) if app.scene.surface_of(n) == surface]
+    if !Views.wheel_on(around, across, notches) { t.kept_back = true }
+    args.set_handled(true)?
+}
+
+/// What the wheel moves, where it is on its way to unless `ScrollViewer` knows, and until when another notch is still for it.
+@derive(Copy)
+struct Wheeling { node: u32, across: bool, to: Option<f64>, until: u64 }
+
+/// Whether `ScrollViewer` can go on that way.
+fn Host.wheels_itself(mut h: Host, node: u32, notches: f64) -> bool needs { Kit } {
+    if !h.has(node) { return false }
+    let s = as_a<winui.ScrollViewer>(h.items[node.to_u64()].control)
+    // What is on its way elsewhere by `wheel_on` goes on so.
+    if h.wheeling is .Some(w) && clock() < w.until && (w.node != node || w.to is .Some(_)) { return false }
+    let goes = (try { if notches > 0.0 { s.vertical_offset()? < s.scrollable_height()? } else { s.vertical_offset()? > 0.0 } }) is .Ok(true)
+    if goes { h.wheeling = .Some(Wheeling { node, across: false, to: .None, until: clock() + GOES_ON }) }
+    goes
+}
+
+/// Whether one of these, the innermost first, can go on that way or was at it just now.
+fn Host.wheel_on(mut h: Host, path: [u32], across: bool, notches: f64) -> bool needs { Kit } {
+    let now = clock()
+    // Whatever began to move goes on, even if the pointer is over something else in it by now.
+    let going: Option<u32> = .None
+    if h.wheeling is .Some(w) && w.across == across && now < w.until { for n in path { if n == w.node { going = .Some(n) } } }
+    for node in path {
+        if going is .Some(g) && g != node { continue }
+        if !h.has(node) || h.items[node.to_u64()].role != .Scroll { continue }
+        let s = as_a<winui.ScrollViewer>(h.items[node.to_u64()].control)
+        let gone = try {
+            let (at, view, room) = if across { (s.horizontal_offset()?, s.viewport_width()?, s.scrollable_width()?) } else { (s.vertical_offset()?, s.viewport_height()?, s.scrollable_height()?) }
+            // The last notch may still be on its way.
+            let (from, mine) = match h.wheeling { .Some(w) if w.node == node && w.across == across && now < w.until => (w.to ?? at, true), _ => (at, false) }
+            let to = (from + notches * STEP_OF_VIEW * view).min(room).max(0.0)
+            if to != from { let _ = if across { s.change_view(.Some(to), .None, .None)? } else { s.change_view(.None, .Some(to), .None)? } }
+            if to != from || mine { h.wheeling = .Some(Wheeling { node, across, to: .Some(to), until: now + GOES_ON }) }
+            to != from || mine
+        } catch { win32.Error { code } => { h.report("the wheel: ${win32.Error { code }.message()}"); false } }
+        if gone { return true }
+    }
+    false
+}
+
+/// True if the app has a use for it. `delta` is as Windows counts it, `scrolled` whether something scrolled with it.
+fn wheel_turned<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut t: Touch, surface: u32, x: f64, y: f64, delta: i32, sideways: bool, held: (bool, bool), scrolled: bool) -> bool needs { Kit, Views } {
+    let part = delta.to_f64() / WHOLE.to_f64()
+    // So come two fingers that move apart, too.
+    if held.0 { return !scrolled && app.zoom(surface, x, y, .Move, .Wheel, (part * 0.05).max(-0.5).min(0.5)) }
+    let (dx, dy) = if sideways { (-part * NOTCH, 0.0f64) } else if held.1 { (part * NOTCH, 0.0f64) } else { (0.0f64, part * NOTCH) }
+    if t.stroke is .None && delta % WHOLE == 0 { return dx != 0.0 && !scrolled && app.notch(surface, x, y, dx) }
+    // What runs on to the top after the fingers left does not pull there.
+    let at_top = match t.stroke { .Some(s) => s.at_top, .None => app.scene.hit_on(surface, x, y) is .Some(n) && Views.can_pull(app.scene.path(n)) }
+    if t.stroke is .None { t.does.pulled(mut app, surface, x, y, .Down, 0.0, 0.0) }
+    let scrolls = t.stroke is .Some(s) && s.scrolls
+    if scrolled && !scrolls { scrolls = true; app.scene.take_hold_at(surface, x, y) }
+    t.stroke = .Some(Stroke { surface, x, y, until: clock() + STILL, at_top, scrolls })
+    if t.pulls { t.pulls = Views.pull_on(dy); return true }
+    if at_top && !scrolled && dy > dx.abs() && app.scene.hit_on(surface, x, y) is .Some(n) && Views.take_hold(app.scene.path(n)) { app.scene.take_hold_at(surface, x, y); t.pulls = Views.pull_on(dy); return true }
+    t.does.pulled(mut app, surface, x, y, .Move, dx, dy)
+    false
+}

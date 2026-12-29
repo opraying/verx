@@ -1,0 +1,277 @@
+/// The clipboard of Windows.
+///
+/// ```blood
+/// provide { ui_winui.WinUi3, clipboard_win.Win32 } { app() }
+/// ```
+///
+/// What was copied stays when the program ends. Lines end with a line feed here, and with two characters on the clipboard, as programs of
+/// Windows expect it.
+namespace clipboard_win
+
+const HTML: str = "HTML Format"
+/// Browsers and Office put it there under this name.
+const PNG: str = "PNG"
+/// The history of the clipboard, and programs like it, leave out what has these.
+const SECRET: [str; 4] = ["ExcludeClipboardContentFromMonitorProcessing", "CanIncludeInClipboardHistory", "CanUploadToCloudClipboard", "Clipboard Viewer Ignore"]
+
+pub layer Win32: clipboard.Clipboard needs { ui_winui.Kit, ui_winui.Views, std.Unsafe } {
+    fn kinds() -> Vec<clipboard.Kind> { kinds_now() }
+    fn read() -> clipboard.Clip { clip_now(ui_winui.front_window()) }
+    fn write(c: clipboard.Clip, secret: bool) -> bool { clip_to(ui_winui.front_window(), c, secret) }
+    fn turn() -> i64 { windowing.get_clipboard_sequence_number().to_i64() }
+}
+
+fn number_of(f: shell.ClipboardFormat) -> u32 { f.to_raw().to_u32() }
+fn is_there(format: u32) -> bool needs { ui_winui.Kit } { (try windowing.is_clipboard_format_available(format)) is .Ok(_) }
+
+/// Asks only for the names of what is there.
+fn kinds_now() -> Vec<clipboard.Kind> needs { ui_winui.Kit } {
+    let out: Vec<clipboard.Kind> = []
+    if is_there(number_of(.UnicodeText)) { out.push(.Text) }
+    if is_there(windowing.register_clipboard_format(HTML)) { out.push(.Html) }
+    // Windows makes this one of every other picture.
+    if is_there(windowing.register_clipboard_format(PNG)) || is_there(number_of(.Dib)) { out.push(.Picture) }
+    if is_there(number_of(.HdRop)) { out.push(.Files) }
+    out
+}
+
+/// Only one program has it open at a time, for a moment.
+fn opened(window: win32.Hwnd) -> bool needs { ui_winui.Kit } {
+    for _ in 0..20 {
+        if (try windowing.open_clipboard(window)) is .Ok(_) { return true }
+        kernel.sleep(10)
+    }
+    false
+}
+
+fn clip_now(window: win32.Hwnd) -> clipboard.Clip needs { ui_winui.Kit, std.Unsafe } {
+    let out = clipboard.Clip {}
+    if !opened(window) { return out }
+    if bytes_on(number_of(.UnicodeText)) is .Some(b) {
+        let text = std.text.replace(text_of(b), "\r\n", "\n")
+        if !text.is_empty() { out.text = .Some(text) }
+    }
+    if bytes_on(windowing.register_clipboard_format(HTML)) is .Some(b) { out.html = fragment_in(b) }
+    let picture = bytes_on(windowing.register_clipboard_format(PNG))
+    let dots: Option<Vec<u8>> = if picture is .None { bytes_on(number_of(.Dib)) } else { .None }
+    out.files = files_on()
+    let _ = try windowing.close_clipboard()
+    out.picture = match dots { .Some(d) => png_of(with_head(d)), .None => picture }
+    out
+}
+
+fn text_of(bytes: [u8]) -> str {
+    let units: Vec<u16> = []
+    for i in 0..bytes.len() / 2 {
+        let u = bytes[i * 2].to_u16() | (bytes[i * 2 + 1].to_u16() << 8u16)
+        if u == 0 { break }
+        units.push(u)
+    }
+    win32.text_in(units)
+}
+
+fn bytes_on(format: u32) -> Option<Vec<u8>> needs { ui_winui.Kit, std.Unsafe } {
+    if !is_there(format) { return .None }
+    let h = try { windowing.get_clipboard_data(format)? } catch { win32.Error { .. } => return .None }
+    let mem = win32.Hglobal { raw: h.raw }
+    let at = kernel.global_lock(mem)
+    if at == 0 { return .None }
+    let out = win32.bytes_at(at, kernel.global_size(mem))
+    let _ = try kernel.global_unlock(mem)
+    .Some(out)
+}
+
+fn files_on() -> Vec<file_panel.File> needs { ui_winui.Kit } {
+    let format = number_of(.HdRop)
+    if !is_there(format) { return [] }
+    let h = try { windowing.get_clipboard_data(format)? } catch { win32.Error { .. } => return [] }
+    let drop = shell.HdRop { raw: h.raw }
+    let none: Vec<u16> = []
+    let out: Vec<file_panel.File> = []
+    for i in 0u32..shell.drag_query_file(drop, 0xFFFF_FFFF, mut none) {
+        let room: Vec<u16> = [0u16 for _ in 0..32768]
+        let n = shell.drag_query_file(drop, i, mut room)
+        if n > 0 { out.push(file_at(win32.text_in(room[..n.to_u64()]))) }
+    }
+    out
+}
+
+/// `file_panel.File.at` knows the other slash only.
+fn file_at(path: str) -> file_panel.File {
+    let name = path.clone()
+    for part in path.split("\\") { if part != "" { name = part.clone() } }
+    file_panel.File { name, address: path.clone() }
+}
+
+fn clip_to(window: win32.Hwnd, c: clipboard.Clip, secret: bool) -> bool needs { ui_winui.Kit, std.Unsafe } {
+    // All is made before the old goes.
+    let all: Vec<(u32, Vec<u8>)> = []
+    if !c.files.is_empty() { all.push((number_of(.HdRop), drop_of([f.address.clone() for f in c.files]))) }
+    if c.picture is .Some(p) && dots_of(p) is .Some((wide, high, dots)) {
+        // As it is, if it is one already.
+        if is_png(p) { all.push((windowing.register_clipboard_format(PNG), p.clone())) } else if png_of(p) is .Some(png) { all.push((windowing.register_clipboard_format(PNG), png)) }
+        all.push((number_of(.Dib), dib_of(wide, high, dots)))
+    }
+    if c.html is .Some(h) && !h.is_empty() { all.push((windowing.register_clipboard_format(HTML), html_of(h))) }
+    if c.text is .Some(t) && !t.is_empty() {
+        let bytes: Vec<u8> = []
+        for u in win32.wide(std.text.replace(std.text.replace(t, "\r\n", "\n"), "\n", "\r\n")) { bytes.push((u & 0xFF).to_u8()); bytes.push((u >> 8u16).to_u8()) }
+        all.push((number_of(.UnicodeText), bytes))
+    }
+    if all.is_empty() { return false }
+    if secret { for name in SECRET { all.push((windowing.register_clipboard_format(name), [0u8, 0u8, 0u8, 0u8])) } }
+    if !opened(window) { return false }
+    let done = false
+    if (try windowing.empty_clipboard()) is .Ok(_) { for (format, bytes) in all { if put(format, bytes) { done = true } } }
+    let _ = try windowing.close_clipboard()
+    done
+}
+
+fn put(format: u32, bytes: [u8]) -> bool needs { ui_winui.Kit, std.Unsafe } {
+    let mem = try { kernel.global_alloc(std.Flags.of(kernel.GlobalAllocFlags.GmemMoveable), bytes.len())? } catch { win32.Error { .. } => return false }
+    let at = kernel.global_lock(mem)
+    if at != 0 {
+        win32.put_all<u8>(at, bytes.len(), bytes)
+        let _ = try kernel.global_unlock(mem)
+        // It is the clipboard's from now on.
+        if (try windowing.set_clipboard_data(format, win32.Handle { raw: mem.raw })) is .Ok(_) { return true }
+    }
+    let _ = try win32.global_free(mem)
+    false
+}
+
+fn push_u32(mut to: Vec<u8>, n: u32) { for shift in [0u32, 8, 16, 24] { to.push(((n >> shift) & 0xFF).to_u8()) } }
+fn u32_at(b: [u8], at: u64) -> u32 { if at + 4 > b.len() { 0 } else { b[at].to_u32() | (b[at + 1].to_u32() << 8u32) | (b[at + 2].to_u32() << 16u32) | (b[at + 3].to_u32() << 24u32) } }
+
+/// A `DROPFILES` with the paths behind it, each with a zero at its end, and one more.
+fn drop_of(paths: [str]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in [20u32, 0, 0, 0, 1] { push_u32(mut out, n) }
+    for p in paths { for u in win32.wide(p) { out.push((u & 0xFF).to_u8()); out.push((u >> 8u16).to_u8()) } }
+    out.push(0u8)
+    out.push(0u8)
+    out
+}
+
+const HTML_BEFORE: str = "<html><body>\r\n<!--StartFragment-->"
+const HTML_AFTER: str = "<!--EndFragment-->\r\n</body></html>"
+
+/// The text begins with where everything is, in bytes.
+fn html_of(part: str) -> Vec<u8> {
+    let head = 105u64
+    let from = head + HTML_BEFORE.len()
+    let to = from + part.len()
+    let text = "Version:0.9\r\nStartHTML:${ten(head)}\r\nEndHTML:${ten(to + HTML_AFTER.len())}\r\nStartFragment:${ten(from)}\r\nEndFragment:${ten(to)}\r\n$HTML_BEFORE$part$HTML_AFTER"
+    let out = std.bytes.of_str(text)
+    out.push(0u8)
+    out
+}
+fn ten(n: u64) -> str {
+    let out = "$n"
+    while out.len() < 10 { out = "0$out" }
+    out
+}
+
+fn fragment_in(bytes: [u8]) -> Option<str> {
+    let head = std.text.from_utf8_lossy(bytes[..std.num.min(bytes.len(), 400)])
+    let (from, to) = (told_in(head, "StartFragment:") ?? return .None, told_in(head, "EndFragment:") ?? return .None)
+    if to <= from || to > bytes.len() { return .None }
+    .Some(std.text.from_utf8_lossy(bytes[from..to]))
+}
+fn told_in(head: str, name: str) -> Option<u64> {
+    for line in head.lines() {
+        if !line.starts_with(name) { continue }
+        let n = 0u64
+        for c in std.bytes.of_str(std.text.trim(line[name.len()..line.len()])) { if c < 48 || c > 57 { return .None }; n = n * 10 + (c - 48).to_u64() }
+        return .Some(n)
+    }
+    .None
+}
+
+// Pictures
+
+fn is_png(b: [u8]) -> bool { b.len() > 8 && b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47 }
+
+/// What a file of a bitmap has before the rest: how large it is, and where its dots begin.
+fn with_head(dib: [u8]) -> Vec<u8> {
+    let size = u32_at(dib, 0)
+    let bits = u32_at(dib, 12) >> 16u32
+    let masks = if size == 40 && u32_at(dib, 16) == 3 { 12u32 } else { 0u32 }
+    let named = u32_at(dib, 32)
+    let colors = if named > 0 { named } else if bits > 0 && bits <= 8 { 1u32 << bits } else { 0u32 }
+    let out: Vec<u8> = [0x42u8, 0x4Du8]
+    for n in [dib.len().to_u32() + 14, 0, 14 + size + masks + colors * 4] { push_u32(mut out, n) }
+    for b in dib { out.push(b) }
+    out
+}
+
+/// Without transparency, for programs that know nothing of it: over white. From the lowest row up.
+fn dib_of(wide: u32, high: u32, dots: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in [40u32, wide, high, 0x0020_0001, 0, wide * high * 4, 2835, 2835, 0, 0] { push_u32(mut out, n) }
+    let row = wide.to_u64() * 4
+    for y in 0..high.to_u64() {
+        let from = (high.to_u64() - 1 - y) * row
+        for x in 0..wide.to_u64() {
+            let at = from + x * 4
+            let through = 255 - dots[at + 3].to_u32()
+            for i in 0u64..3 { out.push(std.num.min(dots[at + i].to_u32() + through, 255).to_u8()) }
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+/// The dots of any picture Windows knows, blue first, already dimmed by how opaque they are. None if it is no picture.
+fn dots_of(bytes: [u8]) -> Option<(u32, u32, Vec<u8>)> needs { ui_winui.Kit, std.Unsafe } {
+    if bytes.is_empty() { return .None }
+    try {
+        let maker = com.co_create_instance<imaging.IWICImagingFactory>(imaging.CLSID_WICImagingFactory, .None, std.Flags.of(com.Clsctx.InProcServer))?
+        defer maker.release()
+        let stream = maker.get().create_stream()?
+        defer stream.release()
+        stream.get().initialize_from_memory(bytes)?
+        let decoder = maker.get().create_decoder_from_stream(stream.get(), .None, .Demand)?
+        defer decoder.release()
+        let frame = decoder.get().frame(0)?
+        defer frame.release()
+        let plain = imaging.convert_bitmap_source(imaging.GUID_WICPixelFormat32bppPBGRA, frame.get())?
+        defer plain.release()
+        let (wide, high) = plain.get().size()?
+        let dots: Vec<u8> = [0u8 for _ in 0..wide.to_u64() * high.to_u64() * 4]
+        plain.get().copy_pixels(.None, wide * 4, mut dots)?
+        .Some((wide, high, dots))
+    } catch { win32.Error { .. } => .None }
+}
+
+fn png_of(bytes: [u8]) -> Option<Vec<u8>> needs { ui_winui.Kit, std.Unsafe } {
+    try {
+        let maker = com.co_create_instance<imaging.IWICImagingFactory>(imaging.CLSID_WICImagingFactory, .None, std.Flags.of(com.Clsctx.InProcServer))?
+        defer maker.release()
+        let stream = maker.get().create_stream()?
+        defer stream.release()
+        stream.get().initialize_from_memory(bytes)?
+        let decoder = maker.get().create_decoder_from_stream(stream.get(), .None, .Demand)?
+        defer decoder.release()
+        let frame = decoder.get().frame(0)?
+        defer frame.release()
+        let to = com.create_stream_on_h_global(win32.Hglobal.NONE, true)?
+        defer to.release()
+        let writer = maker.get().create_encoder(imaging.GUID_ContainerFormatPng, .None)?
+        defer writer.release()
+        writer.get().initialize(to.get(), .NoCache)?
+        let page = writer.get().create_new_frame(0)?
+        defer page.release()
+        page.get().initialize(.None)?
+        page.get().write_source(frame.get(), .None)?
+        page.get().commit()?
+        writer.get().commit()?
+        let mem = com.get_h_global_from_stream(to.get())?
+        // The memory may be larger than what was written.
+        let size = to.get().stat(1)?.cb_size
+        let at = kernel.global_lock(mem)
+        let out = win32.bytes_at(at, size)
+        let _ = try kernel.global_unlock(mem)
+        .Some(out)
+    } catch { win32.Error { .. } => .None }
+}

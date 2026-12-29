@@ -1,0 +1,327 @@
+/// The network of Android behind `http.Client`.
+///
+/// ```blood
+/// provide { jni.Android, std.tasks.PoolTasks, http_android.Keeping, http.Client.Redirects(http.RedirectConfig {}) } { app() }
+/// // In a job, never on the thread of the windows: it waits, and Android forbids it there.
+/// let repo = http.Client.get("https://api.github.com/repos/$name")?.filter_status_ok()?.json<Repo>()?
+/// ```
+///
+/// The certificates, proxies and VPN of the system, IPv6; HTTP/1.1, for Android speaks nothing newer here. It takes one step at a time, so `http.Client.Redirects` and
+/// `http.Client.Retry` go around it, and `http.Client.Cookies` for one that signs in. Tests take `http.Client.Stub`.
+///
+/// Java waits until something comes. Somebody stands beside it and closes the connection when it takes too long or the job is told to stop.
+/// With more requests at once than the machine has cores it may come a second or two late.
+/// Only while the name of a server is looked up Android listens to nobody; that ends by itself.
+///
+/// Android sends no body with `GET`, and reaches `http://` only if the manifest allows it: `RequestError.Insecure`.
+namespace http_android
+
+/// So much is kept on disk.
+const KEPT: i64 = 20_971_520
+/// So much Java gives at once.
+const PART: u64 = 8192
+
+/// A request that is open: its `HttpURLConnection` and what comes out of it, which belong to it.
+@derive(Copy)
+struct Open { at: jni.Ref, body: Option<jni.Ref> = .None, how: http.Method, idle: u64, total: u64, began: u64, done: bool = false }
+
+struct Place { gen: u32 = 0, open: Option<Open> = .None, url: str = "" }
+struct Desk { cap: http.BodyMintCap, places: Vec<Place> = [] }
+
+/// Answers are kept on disk as their server allows, and are given again without the network or after asking whether they still hold.
+pub layer Keeping: http.Client needs { jni.Runtime, std.tasks.Tasks } {
+    let desk: std.sync.Mutex<Desk> = keeping_desk()
+    defer close(desk)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { opened(desk, req, true)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { more(desk, handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { shut(desk, move handle) }
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { every(desk, reqs, true) }
+}
+
+/// Nothing of it stays.
+pub layer Forgetting: http.Client needs { jni.Runtime, std.tasks.Tasks } {
+    let desk: std.sync.Mutex<Desk> = new_desk()
+    defer close(desk)
+    fn open(req: http.ClientRequest) -> http.OpenedResponse fails { http.ClientError } { opened(desk, req, false)? }
+    fn read_body(mut handle: http.BodyHandle, max_bytes: u64) -> http.ClientBodyChunk fails { http.ClientError } { more(desk, handle, max_bytes)? }
+    fn close_body(move handle: http.BodyHandle) fails { http.ClientError } { shut(desk, move handle) }
+    fn execute_all(reqs: [http.ClientRequest], _max_in_flight: u64) -> Vec<Result<http.ClientResponse, http.ClientError>> { every(desk, reqs, false) }
+}
+
+fn new_desk() -> std.sync.Mutex<Desk> { std.sync.Mutex.new(Desk { cap: http.next_client_issuer() }) }
+
+/// There is one place for answers in an app, in the folder that Android empties when it needs room. Without it all goes over the network.
+fn keeping_desk() -> std.sync.Mutex<Desk> needs { jni.Runtime } {
+    let app = jni.application()
+    let folder = jni.Handle.wrap<android.content.Context>(app.get().handle()).cache_dir()
+    app.release()
+    if folder is .Some(f) {
+        let own = android.java.io.File.new_with_parent_child_file(f.get(), "http")
+        try { android.net.http.HttpResponseCache.install(own.get(), KEPT)?.release() } catch { jni.Thrown { .. } => {} }
+        own.release()
+    }
+    let _ = jni.release_some(move folder)
+    new_desk()
+}
+
+fn close(desk: std.sync.Mutex<Desk>) needs { jni.Runtime } {
+    desk.with { mut d =>
+        for p in d.places { if p.open is .Some(o) { o.end() } }
+        d.places.clear()
+    }
+}
+
+fn Open.end(o: Open) needs { jni.Runtime } {
+    // The next request goes over the same connection, if this one has come to its end.
+    if !o.done { jni.Handle.wrap<android.java.net.HttpURLConnection>(o.at).disconnect() }
+    if o.body is .Some(b) {
+        if o.done { try { jni.Handle.wrap<android.java.io.InputStream>(b).close()? } catch { jni.Thrown { .. } => {} } }
+        jni.release_ref(b)
+    }
+    jni.release_ref(o.at)
+}
+
+fn now() -> u64 needs { jni.Runtime } { android.os.SystemClock.uptime_millis().to_u64() }
+
+fn refused(how: http.Method, url: str, move kind: http.RequestError) -> http.ClientError { .Request { method: how, url: url.clone(), kind } }
+
+// -- Waiting --------------------------------------------------------------------------
+
+/// Why Java did not get to its end.
+enum Cut { Late, Stopped, Thrown(str) }
+
+struct Watch { over: bool = false, late: bool = false, stopped: bool = false }
+
+/// `work` asks Java, which waits. After so many milliseconds, or when this job is told to stop, the connection is closed under it.
+/// Where no thread is left to stand beside it, only the times that Java itself keeps hold.
+fn watched<R>(at: jni.Ref, within: Option<u64>, work: || -> Result<R, jni.Thrown>) -> Result<R, Cut> needs { jni.Runtime, std.tasks.Tasks } {
+    let state: std.sync.Mutex<Watch> = std.sync.Mutex.new(Watch {})
+    let out = scope {
+        let me = android.os.Process.my_tid()
+        let beside = fork { if android.os.Process.my_tid() != me { watch(at, within, state) } }
+        let r = work()
+        state.with { mut s => s.over = true }
+        std.tasks.Task.cancel(move beside)
+        r
+    }
+    let Watch { late, stopped, .. } = std.sync.Mutex.into_inner(move state)
+    if stopped { return .Err(.Stopped) }
+    if late { return .Err(.Late) }
+    match move out { .Ok(r) => .Ok(r), .Err(t) => .Err(.Thrown(t.what)) }
+}
+
+fn watch(at: jni.Ref, within: Option<u64>, state: std.sync.Mutex<Watch>) needs { jni.Runtime, std.tasks.Tasks } {
+    // A day, if it may take as long as it likes.
+    let late = try { std.tasks.sleep(std.time.millis((within ?? 86_400_000).to_i64()))?; true } catch { std.tasks.Cancelled { .. } => false }
+    // More than once: what is closed before it has begun goes on.
+    loop {
+        let over = state.with { mut s =>
+            if !s.over { if late { s.late = true } else { s.stopped = true } }
+            s.over
+        }
+        if over { return }
+        jni.Handle.wrap<android.java.net.HttpURLConnection>(at).disconnect()
+        android.os.SystemClock.sleep(20)
+    }
+}
+
+/// How long this step may take, and which of the times of `http` that is.
+fn time_for(phase: http.TimeoutPhase, most: u64, total: u64, began: u64, at: u64) -> (Option<u64>, http.TimeoutPhase) {
+    let left: Option<u64> = if total == 0 { .None } else { .Some(std.u64.saturating_sub(began + total, at)) }
+    match left {
+        .Some(l) if most == 0 || l < most => (.Some(l), .Total)
+        _ => (if most == 0 { .None } else { .Some(most) }, phase)
+    }
+}
+
+// -- Asking ---------------------------------------------------------------------------
+
+fn opened(desk: std.sync.Mutex<Desk>, req: http.ClientRequest, keeps: bool) -> http.OpenedResponse needs { jni.Runtime, std.tasks.Tasks } fails { http.ClientError } {
+    let (how, url) = (req.method, req.url.clone())
+    let host = host_of(url)
+    if host.is_empty() { fail refused(how, url, .InvalidUrl { detail: "not an address of http" }) }
+    if !req.body.is_empty() && (how == .Get || how == .Head || how == .Trace) { fail refused(how, url, .Transport { detail: "Android sends no body with ${http.method_name(how)}" }) }
+    let t = req.timeout
+    let o = match try written(req, keeps) { .Ok(at) => Open { at, how, idle: t.idle_ms, total: t.total_ms, began: now() }, .Err(t) => { fail refused(how, url, wrong(t.what, .Connect, host)) } }
+    errdefer o.end()
+    let c = jni.Handle.wrap<android.java.net.HttpURLConnection>(o.at)
+    let (first, one) = time_for(.Connect, t.connect_ms, t.total_ms, o.began, o.began)
+    match watched(o.at, first, { => try c.as_url_connection().connect() }) { .Ok(_) => {}, .Err(e) => { fail refused(how, url, cut(e, .Connect, one, host)) } }
+    let (second, two) = time_for(.Header, t.headers_ms, t.total_ms, o.began, now())
+    let status = match watched(o.at, second, { => try { send(c, req)?; c.response_code()? } }) { .Ok(n) => n, .Err(e) => { fail refused(how, url, cut(e, .Header, two, host)) } }
+    if status < 100 { fail refused(how, url, .Transport { detail: "this is no answer of http" }) }
+    let body: Option<jni.Ref> = .None
+    match watched(o.at, second, { => try {
+        // An answer that is no good comes out of another place, and may have nothing to say.
+        let s = if status >= 400 { c.error_stream() } else { c.as_url_connection().input_stream()? }
+        if move s is .Some(it) { body = .Some(it.into_ref()) }
+    } }) { .Ok(_) => {}, .Err(e) => { fail refused(how, url, cut(e, .Header, two, host)) } }
+    let heads = heads_of(c)
+    let (cap, slot, gen) = desk.with { mut d => d.seat(Open { at: o.at, body, how, idle: o.idle, total: o.total, began: o.began }, url) }
+    http.OpenedResponse.new(status.to_u16(), move heads, http.BodyHandle.mint(cap, slot, gen))
+}
+
+/// Empty if it is no address that this could ask.
+fn host_of(url: str) -> str {
+    let low = std.text.lower(url)
+    if !low.starts_with("http://") && !low.starts_with("https://") { return "" }
+    try { http.parse_url(url)?.host } catch { _ => "" }
+}
+
+/// The request in the words of Java, not sent yet.
+fn written(req: http.ClientRequest, keeps: bool) -> jni.Ref needs { jni.Runtime } fails { jni.Thrown } {
+    let place = android.java.net.URL.new(req.url)?
+    defer place.release()
+    let .Some(any) = place.get().open_connection()? else { fail jni.Thrown { what: "no connection" } }
+    let raw = any.into_ref()
+    errdefer jni.release_ref(raw)
+    let c = jni.Handle.wrap<android.java.net.HttpURLConnection>(raw)
+    let u = c.as_url_connection()
+    c.set_request_method(http.method_name(req.method))?
+    // Where it leads is for the caller to follow.
+    c.set_instance_follow_redirects(false)
+    u.set_use_caches(keeps)
+    let t = req.timeout
+    u.set_connect_timeout(short(t.connect_ms))
+    // Should nobody be free to stand beside it.
+    u.set_read_timeout(if t.headers_ms == 0 || t.idle_ms == 0 { 0 } else { short(std.num.max(t.headers_ms, t.idle_ms)) })
+    for h in req.headers.entries() { u.add_request_property(h.name, std.bytes.to_str(h.value.view_of()) ?? "") }
+    if req.method == .Post || req.method == .Put || req.method == .Patch || !req.body.is_empty() {
+        // Java would call it a form.
+        if !req.headers.contains("Content-Type") { u.set_request_property("Content-Type", req.body.default_content_type() ?? "application/octet-stream") }
+        u.set_do_output(true)
+        // So it is not kept, and not sent a second time by itself.
+        c.set_fixed_length_streaming_mode_with_long(req.body.len().to_i64())
+    }
+    raw
+}
+
+fn short(ms: u64) -> i32 { std.num.min(ms, 2_000_000_000).to_i32() }
+
+fn send(c: android.java.net.HttpURLConnection, req: http.ClientRequest) needs { jni.Runtime } fails { jni.Thrown } {
+    if !c.as_url_connection().do_output() { return }
+    let .Some(out) = c.as_url_connection().output_stream()? else { return }
+    defer out.release()
+    match req.body {
+        .Empty => {}
+        .Bytes { data } => out.get().write_with_bytes(signed(data.view_of()))?
+        .Text { data } | .Json { data } => out.get().write_with_bytes(signed(std.bytes.of_str(data)))?
+    }
+    out.get().close()?
+}
+
+/// Java's bytes go from -128 to 127.
+fn signed(b: [u8]) -> Vec<i8> { [(if x > 127 { x.to_i32() - 256 } else { x.to_i32() }).to_i8() for x in b] }
+
+fn Desk.seat(mut d: Desk, o: Open, url: str) -> (http.BodyMintCap, u32, u32) {
+    let free = d.places.len()
+    for i in 0..d.places.len() { if d.places[i].open is .None { free = i; break } }
+    if free == d.places.len() { d.places.push(Place {}) }
+    let gen = d.places[free].gen + 1
+    d.places[free] = Place { gen, open: .Some(o), url: url.clone() }
+    (d.cap, free.to_u32(), gen)
+}
+
+// -- The answer -----------------------------------------------------------------------
+
+fn heads_of(c: android.java.net.HttpURLConnection) -> http.ClientHeaders needs { jni.Runtime } {
+    let (u, out) = (c.as_url_connection(), http.ClientHeaders.new())
+    let i: i32 = 0
+    loop {
+        let .Some(value) = u.header_field_with_n(i) else { break }
+        let name = u.header_field_key(i) ?? ""
+        i += 1
+        // The first is the line with the status, and some are Android's own.
+        if name.is_empty() || std.text.lower(name).starts_with("x-android-") { continue }
+        // One that nobody may send is left out.
+        try { out.append(name, value)? } catch { _ => {} }
+    }
+    out
+}
+
+fn Desk.place(d: Desk, who: Option<(u32, u32)>) -> Option<(Open, str)> {
+    let .Some((slot, gen)) = who else { return .None }
+    let i = slot.to_u64()
+    if i >= d.places.len() || d.places[i].gen != gen { return .None }
+    if d.places[i].open is .Some(o) { .Some((o, d.places[i].url.clone())) } else { .None }
+}
+
+fn Desk.finish(mut d: Desk, who: Option<(u32, u32)>) {
+    let .Some((o, _)) = d.place(who) else { return }
+    if who is .Some((slot, _)) { d.places[slot.to_u64()].open = .Some(Open { at: o.at, body: o.body, how: o.how, idle: o.idle, total: o.total, began: o.began, done: true }) }
+}
+
+fn more(desk: std.sync.Mutex<Desk>, handle: http.BodyHandle, most: u64) -> http.ClientBodyChunk needs { jni.Runtime, std.tasks.Tasks } fails { http.ClientError } {
+    let .Some((o, url)) = desk.with { mut d => d.place(http.BodyHandle.parts(d.cap, handle)) } else { fail http.invalid_body_handle_error(.Get, "", "this is not open here") }
+    let .Some(raw) = o.body else { return http.ClientBodyChunk { done: true } }
+    let from = jni.Handle.wrap<android.java.io.InputStream>(raw)
+    let room: Vec<i8> = [0i8 for _ in 0..std.num.clamp(most, 1, PART)]
+    let (within, phase) = time_for(.Idle, o.idle, o.total, o.began, now())
+    let n = match watched(o.at, within, { => try from.read_with_b(mut room) }) { .Ok(n) => n, .Err(e) => { fail refused(o.how, url, cut(e, .Idle, phase, host_of(url))) } }
+    if n < 0 {
+        desk.with { mut d => d.finish(http.BodyHandle.parts(d.cap, handle)) }
+        return http.ClientBodyChunk { done: true }
+    }
+    http.ClientBodyChunk { data: [(if x < 0 { x.to_i32() + 256 } else { x.to_i32() }).to_u8() for x in room[0..n.to_u64()]] }
+}
+
+fn shut(desk: std.sync.Mutex<Desk>, move handle: http.BodyHandle) needs { jni.Runtime } {
+    let o: Option<Open> = desk.with { mut d =>
+        let who = http.BodyHandle.unpack(d.cap, move handle)
+        let .Some((o, _)) = d.place(who) else { return .None }
+        if who is .Some((slot, gen)) { d.places[slot.to_u64()] = Place { gen } }
+        .Some(o)
+    }
+    if o is .Some(o) { o.end() }
+}
+
+/// `step` is what was done, `late` the time that was the shortest.
+fn cut(e: Cut, step: http.TimeoutPhase, late: http.TimeoutPhase, host: str) -> http.RequestError {
+    match e { .Late => .Timeout { phase: late }, .Stopped => .Cancelled, .Thrown(what) => wrong(what, step, host) }
+}
+
+/// Android does not say of every certificate what is wrong with it: one that has expired may be only a `BadCert`.
+/// What Java says went wrong, in the words of `http`: `is_retryable` and `http.Client.Retry` go by them.
+fn wrong(what: str, step: http.TimeoutPhase, host: str) -> http.RequestError {
+    // "java.net.ConnectException: Failed to connect to …"
+    let from = std.text.find(what, ": ") ?? 0
+    let detail = if from == 0 { what.clone() } else { what[from + 2..what.len()].clone() }
+    if what.contains("NetworkOnMainThread") { return .Transport { detail: "Android lets nobody wait for the network on the thread of the windows: ask in a job" } }
+    if what.contains("UnknownHostException") { return .Dns { host: host.clone(), detail } }
+    if what.contains("SocketTimeoutException") { return .Timeout { phase: step } }
+    if std.text.lower(what).contains("cleartext") { return .Insecure }
+    if what.contains("SSLPeerUnverified") { return .Tls { kind: .HostnameMismatch, detail } }
+    if what.contains("SSLHandshake") || what.contains("CertPath") || what.contains("java.security.cert") {
+        let kind: http.TlsErrorKind = if what.contains("expired") || what.contains("Expired") { .Expired } else if what.contains("Trust anchor") { .UnknownCa } else if what.contains("Cert") { .BadCert } else { .Handshake }
+        return .Tls { kind, detail }
+    }
+    match step {
+        .Connect => .Connect { detail }
+        .Idle => .BodyRead { detail }
+        _ => if what.contains("ConnectException") || what.contains("NoRouteToHost") { .Connect { detail } } else { .Transport { detail } }
+    }
+}
+
+/// One after the other. For several at once use several jobs, or `fork`.
+fn every(desk: std.sync.Mutex<Desk>, reqs: [http.ClientRequest], keeps: bool) -> Vec<Result<http.ClientResponse, http.ClientError>> needs { jni.Runtime, std.tasks.Tasks } {
+    let out: Vec<Result<http.ClientResponse, http.ClientError>> = []
+    let kept: u64 = 0
+    for r in reqs {
+        let one = try whole(desk, r, kept, keeps)
+        if one is .Ok(a) { kept += a.body.len() }
+        out.push(move one)
+    }
+    out
+}
+
+fn whole(desk: std.sync.Mutex<Desk>, req: http.ClientRequest, kept: u64, keeps: bool) -> http.ClientResponse needs { jni.Runtime, std.tasks.Tasks } fails { http.ClientError } {
+    let (status, headers, handle) = http.OpenedResponse.into_parts(opened(desk, req, keeps)?)
+    defer shut(desk, move handle)
+    let body: Vec<u8> = []
+    loop {
+        let c = more(desk, handle, http.client_batch_next_read(http.client_batch_budget(req, body.len(), kept)))?
+        http.client_batch_append(req, status, headers, kept, mut body, c.data.view_of())?
+        if c.done { break }
+    }
+    http.ClientResponse { status, headers, body, method: req.method, url: req.url.clone() }
+}

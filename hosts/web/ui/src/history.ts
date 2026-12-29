@@ -1,0 +1,199 @@
+// The address of the page and the way back and forward. Each entry of the browser keeps the address and what the app wrote down of where one was
+// (`Ui.here`, `Ui.resumes`); going there gives the app that back, or the address where it can do nothing with it.
+import { Scrolls, type Tops } from './scrolls.ts'
+import type { Dom } from './dom.ts'
+import { before, type Languages, NONE, saysLanguage } from './languages.ts'
+import type { GuestUiHeard, GuestUiPoke, UiHostOutside } from './wire.gen.ts'
+
+interface Place { url: string, resume: string | null }
+/** `before` is what the entry before says, to know when the app itself goes back there. */
+interface Kept extends Place { at: number, before: Place | null, tops?: Tops }
+
+const same = (a: Place, b: Place) => a.url === b.url && a.resume === b.resume
+const path = (url: string) => url.replace(/[?#].*/s, '')
+const heard = (it: GuestUiHeard): GuestUiPoke => ({ is: 'Heard', 0: it })
+
+/** The entries of a browser, or of an app that has none there. */
+export interface Entries {
+  readonly href: string
+  readonly state: unknown
+  push(state: unknown, path: string): void
+  replace(state: unknown, path?: string): void
+  go(by: number): void
+  /** Hears when it went somewhere. */
+  popped(f: (state: unknown) => void): void
+  title(title: string): void
+  /** Whether there is nothing at this address: no search engine is to keep it. */
+  nowhere(yes: boolean): void
+  /** What the page says of itself to search engines, each empty if there is nothing to say. `at` is an address in the app, or a whole one. The app lies at `base` here. */
+  about(text: string, at: string, base: string): void
+}
+function tag<T extends 'meta' | 'link'>(which: string, name: T, how: Partial<HTMLElementTagNameMap[T]>, value: Partial<HTMLElementTagNameMap[T]> | null) {
+  const had = document.head.querySelector<HTMLElementTagNameMap[T]>(which)
+  if (!value) had?.remove(); else if (had) Object.assign(had, value); else document.head.append(Object.assign(document.createElement(name), how, value))
+}
+export function browser(languages: Languages = NONE): Entries {
+  history.scrollRestoration = 'manual'
+  return {
+    get href() { return location.href }, get state() { return history.state },
+    push: (state, path) => history.pushState(state, '', path), replace: (state, path) => history.replaceState(state, '', path), go: by => history.go(by),
+    popped: f => addEventListener('popstate', e => f(e.state)), title: title => { document.title = title },
+    nowhere: yes => { const had = document.querySelector('meta[name=robots]'); if (!yes) had?.remove(); else if (!had) document.head.append(Object.assign(document.createElement('meta'), { name: 'robots', content: 'noindex' })) },
+    about(text, at, base) {
+      tag('meta[name=description]', 'meta', { name: 'description' }, text ? { content: text } : null)
+      // Whoever runs the site said by which name it goes, and this browser may have come by another one: `opened` in ui/html/document.blood. Put together as in card.blood.
+      const said = document.documentElement.dataset.site, tongue = before(languages, languages.now), root = said ?? location.origin + base.slice(0, base.length - 1 - tongue.length), site = root + tongue
+      const own = at && (at.startsWith('/') ? site + at : at)
+      // What the server wrote of this page knows more: which languages it is there in, and as which of them it counts.
+      if (languages.all.length) {
+        const had = document.head.querySelector<HTMLLinkElement>('link[rel=canonical]')?.href
+        if (had && at.startsWith('/') && languages.all.some(l => new URL(root + before(languages, l) + at).href === had)) return
+        for (const e of document.head.querySelectorAll('link[rel=alternate][hreflang]')) e.remove()
+      }
+      tag('link[rel=canonical]', 'link', { rel: 'canonical' }, own ? { href: own } : null)
+    },
+  }
+}
+/** For an app in somebody else's page. `told` hears where it is. */
+export function memory(at: string, told: (here: { url: string, title: string }) => void): Entries {
+  const all: Array<{ path: string, state: unknown }> = [{ path: at, state: null }]
+  let now = 0, heard: (state: unknown) => void = () => {}, title = '', said = ''
+  const tell = () => { const here = { url: all[now]!.path, title }, next = JSON.stringify(here); if (next !== said) { said = next; queueMicrotask(() => told(here)) } }
+  return {
+    get href() { return new URL(all[now]!.path, location.origin).href }, get state() { return all[now]!.state },
+    push(state, path) { all.splice(++now); all.push({ path, state }); tell() },
+    replace(state, path) { all[now] = { path: path ?? all[now]!.path, state }; tell() },
+    go(by) { const to = now + by; if (all[to]) queueMicrotask(() => { now = to; heard(all[to]!.state); tell() }) },
+    popped(f) { heard = f }, title(t) { title = t; tell() }, nowhere() {}, about() {},
+  }
+}
+
+export class History {
+  /** Where everything of the app lies: `/`, or `/mail/`. */
+  readonly #base: string
+  readonly #poke: (...all: GuestUiPoke[]) => boolean
+  /** The entry the browser is at. */
+  #now: Kept
+  /** What the app said last. */
+  #said: Place | null = null
+  /** The user wanted to go there and the app asked first. */
+  #wanted: Kept | null = null
+  /** The browser is on its way because we said so. */
+  #going = false
+  /** The app is being told, and is not to be followed meanwhile. */
+  #telling = false
+  readonly #scrolls: Scrolls
+  readonly #entries: Entries
+
+  readonly #languages: Languages
+
+  constructor(entries: Entries, base: string, dom: Dom, ends: AbortSignal, poke: (...all: GuestUiPoke[]) => boolean, languages: Languages = NONE) {
+    this.#languages = languages
+    this.#entries = entries
+    this.#scrolls = new Scrolls(dom, ends, () => { if (!this.#going) this.#keep() })
+    this.#base = base
+    this.#poke = poke
+    this.#now = this.#entry(entries.state)
+    entries.popped(state => this.#popped(state))
+  }
+
+  /** Brings the app to where the address says, before it is shown for the first time. */
+  begin() {
+    const { url, resume, tops } = this.#now
+    this.#telling = true
+    if (resume !== null) this.#poke(heard({ is: 'Resumed', 0: resume }))
+    if (this.#said?.url !== url && url !== '/') this.#poke(heard({ is: 'Opened', 0: url }))
+    this.#telling = false
+    // An address without a page: it says where the app is instead.
+    if (this.#said) this.#replace(this.#said)
+    this.#first = tops
+  }
+  #first: Tops | undefined
+  /** After each frame. */
+  shown() { if (this.#first) { const tops = this.#first; this.#first = undefined; this.#scrolls.back(tops, this.#scrolls.moved()) } else this.#scrolls.shown() }
+
+  #nowhere = false
+  #about = ''
+  /** What the view declared. */
+  told(o: UiHostOutside) {
+    if (o.nowhere !== this.#nowhere) this.#entries.nowhere(this.#nowhere = o.nowhere)
+    if (o.here?.title) this.#entries.title(o.here.title)
+    const at = o.here?.url ? new URL(o.here.url, location.origin) : null
+    const about: [string, string] = o.nowhere ? ['', ''] : [o.about?.text.trim().split(/\s+/).join(' ') ?? '', o.about?.counts_as || (at ? at.pathname + at.search : '')]
+    if (about.join('\n') !== this.#about) { this.#about = about.join('\n'); this.#entries.about(...about, this.#base) }
+    if (!at) return
+    this.#said = { url: at.pathname + at.search + at.hash, resume: o.resumes?.[1] ?? null }
+  }
+
+  /** Once the app is done: the address follows it. */
+  follow() {
+    const said = this.#said, now = this.#now
+    if (!said || this.#going || this.#telling || same(said, now)) return
+    if (this.#wanted && same(said, this.#wanted)) this.#go(this.#wanted.at - now.at)
+    // The same page, with something else about it.
+    else if (path(said.url) === path(now.url)) this.#replace(said)
+    else if (now.before && said.resume !== null && same(said, now.before)) this.#go(-1)
+    else {
+      this.#keep()
+      this.#scrolls.leave()
+      this.#now = { ...said, at: now.at + 1, before: { url: now.url, resume: now.resume } }
+      this.#entries.push({ blood: this.#now }, this.#href(said.url))
+    }
+    this.#wanted = null
+  }
+
+  /** Goes to an address of the app. False if it has no such page. */
+  open(href: string): boolean {
+    const url = this.inside(href)
+    if (url === null) return false
+    if (this.#said?.url === url) return true
+    this.#poke(heard({ is: 'Opened', 0: url }))
+    return this.#said?.url === url
+  }
+
+  /** `href` as the app says it, or null if it leads out of it. */
+  inside(href: string): string | null {
+    const to = new URL(href, this.#entries.href)
+    // That of the first language is before all others too.
+    return to.origin === location.origin && to.pathname.startsWith(this.#base) && !saysLanguage(this.#languages, '/' + to.pathname.slice(this.#base.length)) ? '/' + to.pathname.slice(this.#base.length) + to.search + to.hash : null
+  }
+
+  /** Whether it is a page of this site in a language that its address names, and not the one that is shown. */
+  leaves(href: string): boolean {
+    const to = new URL(href, this.#entries.href)
+    const { base } = this.#languages
+    return to.origin === location.origin && to.pathname.startsWith(base + '/') && saysLanguage(this.#languages, to.pathname.slice(base.length)) && this.inside(href) === null
+  }
+
+  #href(url: string): string { return this.#base + url.slice(1) }
+  #entry(state: unknown): Kept {
+    const url = this.inside(this.#entries.href) ?? '/', was = (state as { blood?: Kept } | null)?.blood
+    return was && was.url === url ? was : { url, resume: null, at: 0, before: null }
+  }
+  #replace(to: Place) {
+    this.#now = { ...this.#now, ...to }
+    this.#entries.replace({ blood: this.#now }, this.#href(to.url))
+  }
+  /** The entry as it is, with how far everything is scrolled. */
+  #keep() { this.#now = { ...this.#now, tops: this.#scrolls.tops }; this.#entries.replace({ blood: this.#now }) }
+  #go(by: number) { if (by) { this.#going = true; this.#entries.go(by) } }
+
+  #popped(state: unknown) {
+    const from = this.#now, to = this.#entry(state), had = this.#scrolls.here()
+    this.#now = to
+    if (this.#going) { this.#going = false; this.follow(); if (this.#now.at === to.at) this.#scrolls.back(to.tops, this.#scrolls.moved()); return }
+    this.#wanted = null
+    this.#telling = true
+    // Something was seen to happen: it goes there, or it asks whether it may.
+    let did = to.resume !== null && this.#poke(heard({ is: 'Resumed', 0: to.resume }))
+    if (this.#said?.url !== to.url && !did) did = this.#poke(heard({ is: 'Opened', 0: to.url }))
+    this.#telling = false
+    if (!this.#said) return
+    if (this.#said.url === to.url) this.#scrolls.back(to.tops, had)
+    if (this.#said.url === to.url) { if (!same(this.#said, to)) this.#replace(this.#said); return }
+    // The app stays where it is, so the browser goes back to there.
+    this.#wanted = to
+    if (from.at !== to.at) this.#go(from.at - to.at)
+    else this.#replace(this.#said)
+  }
+}

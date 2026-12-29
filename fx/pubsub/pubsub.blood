@@ -1,0 +1,115 @@
+/// Publishers and subscribers: every subscriber gets every message.
+///
+/// `PubSub` is a plain value for one thread: no lock, and nothing waits. `SharedPubSub` is for more threads.
+namespace fx.pubsub
+
+/// One log of messages, and for each subscriber how far it has read. What all have read is forgotten.
+pub struct PubSub<A> {
+    priv log: Vec<A>,
+    /// The number of the first message in `log`, counted from the start.
+    priv from_: u64,
+    priv readers: Vec<Reader>,
+    priv next: u64,
+    priv limit: Option<u64>,
+    priv slides: bool,
+    priv replay: u64,
+    priv over: bool,
+}
+@derive(Copy) priv struct Reader {
+    id: u64
+    /// The next message it reads.
+    at: u64
+    /// The first message that counts against the limit. Those that were replayed do not.
+    live: u64
+}
+/// A subscriber of one `PubSub`. Give it back with `unsubscribe`: until then its messages are kept for it.
+@derive(std.Eq, Copy) pub struct Subscription { priv id: u64 }
+
+priv fn make<A>(limit: Option<u64>, slides: bool, replay: u64) -> PubSub<A> { PubSub { log: [], from_: 0, readers: [], next: 0, limit, slides, replay, over: false } }
+/// Keeps all that some subscriber has not read. A new subscriber starts with the last `replay` messages.
+pub fn unbounded<A>(replay: u64 = 0) -> PubSub<A> { make<A>(.None, false, replay) }
+/// Refuses a message when a subscriber has `limit` unread, replayed ones aside. As nothing waits here, this is Effect's `dropping` too.
+pub fn bounded<A>(limit: u64, replay: u64 = 0) -> PubSub<A> { make<A>(.Some(limit), false, replay) }
+/// A subscriber with `limit` unread messages loses its oldest to a new one. The others lose nothing.
+pub fn sliding<A>(limit: u64, replay: u64 = 0) -> PubSub<A> { make<A>(.Some(limit), true, replay) }
+
+priv fn PubSub.end_at<A>(p: PubSub<A>) -> u64 { p.from_ + p.log.len() }
+priv fn PubSub.place<A>(p: PubSub<A>, s: Subscription) -> Option<u64> { for i in 0..p.readers.len() { if p.readers[i].id == s.id { return .Some(i) } }; .None }
+
+/// Forgets what nobody will ask for. It moves the rest only when that is the smaller part, so that a message costs little.
+priv fn PubSub.trim<A: std.Clone + std.Storable>(mut p: PubSub<A>) {
+    let keep = std.u64.saturating_sub(p.end_at(), p.replay)
+    for r in p.readers { if r.at < keep { keep = r.at } }
+    let gone = keep - p.from_
+    if gone == p.log.len() { p.log.clear() } else if gone * 2 > p.log.len() {
+        let left = p.log.len() - gone
+        p.log.reverse()
+        p.log.truncate(left)
+        p.log.reverse()
+    } else { return }
+    p.from_ = keep
+}
+
+/// Tells every subscriber. False: the hub has ended, or it is bounded and a subscriber has no room.
+pub fn PubSub.publish<A: std.Clone + std.Storable>(mut p: PubSub<A>, move x: A) -> bool {
+    if p.over { return false }
+    if p.limit is .Some(limit) {
+        let now = p.end_at()
+        for i in 0..p.readers.len() {
+            let r = p.readers[i]
+            if now - (if r.at > r.live { r.at } else { r.live }) < limit { continue }
+            if !p.slides || limit == 0 { return false }
+            // Its unread messages are one row, so what is replayed slides with the rest.
+            p.readers[i].at = r.at + 1
+            p.readers[i].live = r.live + 1
+        }
+    }
+    p.log.push(move x)
+    p.trim()
+    true
+}
+/// Publishes in order, and gives back those that were not taken.
+pub fn PubSub.publish_all<A: std.Clone + std.Storable>(mut p: PubSub<A>, move xs: Vec<A>) -> Vec<A> {
+    let left: Vec<A> = []
+    for x in move xs { if left.len() > 0 || !p.publish(x.clone()) { left.push(move x) } }
+    left
+}
+/// A new subscriber: it gets the replayed messages, and then what is published from now on.
+pub fn PubSub.subscribe<A>(mut p: PubSub<A>) -> Subscription {
+    let id = p.next
+    p.next = id + 1
+    let start = std.u64.saturating_sub(p.end_at(), p.replay)
+    p.readers.push(Reader { id, at: if start > p.from_ { start } else { p.from_ }, live: p.end_at() })
+    Subscription { id }
+}
+pub fn PubSub.unsubscribe<A: std.Clone + std.Storable>(mut p: PubSub<A>, s: Subscription) {
+    if p.place(s) is .Some(i) { let _ = p.readers.swap_remove(i) catch { std.NotFound {} => return }; p.trim() }
+}
+/// The next message. `Wait`: there is none now. `End`: the hub has ended and all is read, or `s` was given back.
+pub fn PubSub.take<A: std.Clone + std.Storable>(mut p: PubSub<A>, s: Subscription) -> fx.stream.Step<A, std.tasks.NoError> {
+    let .Some(i) = p.place(s) else { return .End }
+    let at = p.readers[i].at
+    if at == p.end_at() { return if p.over { .End } else { .Wait } }
+    let slot: Option<A> = .Some(p.log[at - p.from_].clone())
+    p.readers[i].at = at + 1
+    p.trim()
+    match std.mem.replace<Option<A>>(mut slot, .None) { .Some(value) => .Item { value }, .None => .End }
+}
+/// The unread messages, at most `max`.
+pub fn PubSub.take_up_to<A: std.Clone + std.Storable>(mut p: PubSub<A>, s: Subscription, max: u64) -> Vec<A> {
+    let out: Vec<A> = []
+    let .Some(i) = p.place(s) else { return out }
+    let at = p.readers[i].at
+    let end = p.end_at()
+    while at < end && out.len() < max { out.push(p.log[at - p.from_].clone()); at = at + 1 }
+    p.readers[i].at = at
+    p.trim()
+    out
+}
+pub fn PubSub.take_all<A: std.Clone + std.Storable>(mut p: PubSub<A>, s: Subscription) -> Vec<A> { p.take_up_to(s, std.u64.MAX) }
+/// How many messages `s` has not read.
+pub fn PubSub.remaining<A>(p: PubSub<A>, s: Subscription) -> u64 { if p.place(s) is .Some(i) { p.end_at() - p.readers[i].at } else { 0 } }
+pub fn PubSub.subscribers<A>(p: PubSub<A>) -> u64 { p.readers.len() }
+/// Takes no more messages. Subscribers read what is left, and then `End`. False if it had ended before.
+pub fn PubSub.end<A>(mut p: PubSub<A>) -> bool { let first = !p.over; p.over = true; first }
+pub fn PubSub.is_ended<A>(p: PubSub<A>) -> bool { p.over }

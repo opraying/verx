@@ -1,0 +1,312 @@
+namespace guest_vm
+
+/// The module is not one that the Blood compiler makes today, or is damaged.
+pub struct Unsupported { pub what: str, pub at: u64 }
+
+@derive(Copy)
+priv struct Signature { from: u64, params: u64, to: u64, results: u64 }
+
+pub struct Export { pub name: str, pub index: u64 }
+
+/// A function of the host that the guest calls. params and gives: how many arguments, and the type of the result as the file has it, 0 for none.
+/// narrow: a bit for each argument of 32 bits.
+pub struct Import { pub module: str, pub name: str, pub params: u64, pub gives: u8, narrow: u64 }
+
+/// What loading reads: everything but the code of the functions.
+pub struct Module {
+    pub data: Vec<u8>
+    types: Vec<Signature> = []
+    /// type of each function
+    of: Vec<u32> = []
+    /// the same, with equal types given one number
+    pub kind: Vec<u32> = []
+    same: Vec<u32> = []
+    body: Vec<u32> = []
+    end: Vec<u32> = []
+    pub table: Vec<u32> = []
+    pub exports: Vec<Export> = []
+    /// The first functions of the module are these.
+    pub imports: Vec<Import> = []
+    pub max_pages: u64 = 0
+    pages: u64 = 0
+    /// The first global where it is an i32 that changes: that is the guest's pointer into its stack, and the loop keeps it at hand.
+    global: u64 = 0
+    /// Type and place of each global. Place NONE: the one above. The others lie in the stack, before the first frame.
+    globals: Vec<(u8, u64)> = []
+    /// What they begin with.
+    first: Vec<u64> = []
+    /// A function to call when the module is opened, plus one.
+    pub start: u64 = 0
+    /// For each function the number the packer gave it, 0 for none; empty if it named none.
+    native: Vec<u8> = []
+    /// Where the guest keeps its list of free blocks, if the packer named the functions that use it.
+    pub heap: u64 = 0
+    /// from, to, address
+    segments: Vec<(u64, u64, u64)> = []
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn leb(d: [u8], mut p: u64) -> u64 {
+    let c = d[p].to_u64()
+    p += 1
+    if c < 128 { return c }
+    let r = c & 127
+    let s: u64 = 7
+    while s < 64 {
+        c = d[p].to_u64()
+        p += 1
+        r |= (c & 127) << s
+        s += 7
+        if c < 128 { return r }
+    }
+    r
+}
+
+@inline(always)
+@overflow(wrap)
+pub fn sleb(d: [u8], mut p: u64) -> u64 {
+    let c = d[p].to_u64()
+    p += 1
+    if c < 128 { return if c & 64 != 0 { c | ~127u64 } else { c } }
+    let r = c & 127
+    let s: u64 = 7
+    while s < 70 {
+        c = d[p].to_u64()
+        p += 1
+        r |= (c & 127) << (s & 63)
+        s += 7
+        if c < 128 {
+            if s < 64 && c & 64 != 0 { r |= ~0u64 << s }
+            return r
+        }
+    }
+    r
+}
+
+pub fn Module.read(move data: Vec<u8>) -> Module fails { Unsupported } {
+    validate_structure(data.view_of())?
+    let m = Module { data: [] }
+    {
+        let d = data.view_of()
+        if d.len() < 8 { fail Unsupported { what: "not a module", at: 0 } }
+        let p: u64 = 8
+        while p < d.len() {
+            let id = d[p]
+            p += 1
+            let size = leb(d, mut p)
+            let next = p + size
+            if next > d.len() { fail Unsupported { what: "cut off", at: p } }
+            section(mut m, d, id, p)?
+            p = next
+        }
+    }
+    m.data = data
+    m
+}
+
+/// The value of an expression that is known before anything runs, as one or two words.
+priv fn constant(m: Module, d: [u8], mut p: u64) -> (u64, u64) fails { Unsupported } {
+    let o = d[p]
+    p += 1
+    let low: u64 = 0
+    let high: u64 = 0
+    match o {
+        0x41 => { low = sleb(d, mut p) & 0xffff_ffff }
+        0x42 => { low = sleb(d, mut p) }
+        0x43 => {
+            low = std.bytes.load_u32_le(d, p).to_u64()
+            p += 4
+        }
+        0x44 => {
+            low = std.bytes.load_u64_le(d, p)
+            p += 8
+        }
+        0x23 => {
+            let i = leb(d, mut p)
+            if i >= m.globals.len() { fail Unsupported { what: "global $i", at: p } }
+            let (_, place) = m.globals[i]
+            if place == NONE { low = m.global } else {
+                low = m.first[place]
+                if place + 1 < m.first.len() { high = m.first[place + 1] }
+            }
+        }
+        0xfd => {
+            if d[p] != 12 { fail Unsupported { what: "constant", at: p } }
+            low = std.bytes.load_u64_le(d, p + 1)
+            high = std.bytes.load_u64_le(d, p + 9)
+            p += 17
+        }
+        _ => { fail Unsupported { what: "constant", at: p } }
+    }
+    if d[p] != 0x0b { fail Unsupported { what: "constant of several parts", at: p } }
+    p += 1
+    (low, high)
+}
+
+priv fn right(m: Module, d: [u8], f: u64, params: [u8], result: u8) -> bool {
+    if f >= m.of.len() { return false }
+    let y = m.types[m.of[f].to_u64()]
+    if d[y.from..y.from + y.params] != params { return false }
+    if result == 0 { y.results == 0 } else { y.results == 1 && d[y.to] == result }
+}
+
+priv fn section(mut m: Module, d: [u8], id: u8, start: u64) fails { Unsupported } {
+    let p = start
+    match id {
+        0 => {
+            let l = leb(d, mut p)
+            if d[p..p + l] != std.bytes.of_str("blood.native").view_of() { return }
+            p += l
+            m.native = Vec.filled(m.of.len(), 0u8)
+            for _ in 0..leb(d, mut p) {
+                let f = leb(d, mut p)
+                let which = leb(d, mut p)
+                // One that a later packer knows and we do not is run as it is written.
+                if f < m.native.len() && (which == 1 && right(m, d, f, [0x7f, 0x7f, 0x7f], 0x7f) || which == 2 && right(m, d, f, [0x7f, 0x7e, 0x7e, 0x7e, 0x7e], 0)
+                    || which == 3 && right(m, d, f, [0x7f, 0x7f], 0x7f) || which == 4 && right(m, d, f, [0x7f], 0)
+                    || which == 5 && right(m, d, f, [0x7f, 0x7f, 0x7e, 0x7f, 0x7f, 0x7f, 0x7e, 0x7f], 0) || which == 6 && right(m, d, f, [0x7f, 0x7e, 0x7e], 0x7e)) { m.native[f] = which.to_u8() }
+            }
+            m.heap = leb(d, mut p) & 0xffff_ffff
+        }
+        1 => {
+            let n = leb(d, mut p)
+            let seen: Map<str, u32> = Map.new()
+            for i in 0..n {
+                p += 1
+                let params = leb(d, mut p)
+                let from = p
+                p += params
+                let results = leb(d, mut p)
+                let to = p
+                p += results
+                // Types are bytes below 128, and none is 0x60: two keys are the same only if the types are.
+                let key = d[from..from + params].to_vec()
+                key.push(0x60)
+                key.push_bytes(d[to..to + results])
+                let name = std.bytes.Bytes.from_vec(key).into_str_lossy()
+                let same = seen.get(name) ?? i.to_u32()
+                if same == i.to_u32() { seen.insert(name, same) }
+                m.types.push(Signature { from, params, to, results })
+                m.same.push(same)
+            }
+        }
+        2 => {
+            for _ in 0..leb(d, mut p) {
+                let words: Vec<str> = []
+                for _ in 0u64..2 {
+                    let l = leb(d, mut p)
+                    words.push(std.bytes.Bytes.from_vec(d[p..p + l].to_vec()).into_str_lossy())
+                    p += l
+                }
+                if d[p] != 0 { fail Unsupported { what: "unsupported: imports of something else than functions", at: p } }
+                p += 1
+                let t = leb(d, mut p)
+                let y = m.types[t]
+                let narrow: u64 = 0
+                for i in 0..y.params {
+                    let ty = d[y.from + i]
+                    if ty == 0x7f || ty == 0x7d { narrow |= 1 << i }
+                }
+                m.imports.push(Import { module: words[0].clone(), name: words[1].clone(), params: y.params, gives: if y.results == 0 { 0 } else { d[y.to] }, narrow })
+                m.of.push(t.to_u32())
+                m.kind.push(m.same[t])
+                // There is nothing of it in the file.
+                m.body.push(0)
+                m.end.push(0)
+            }
+        }
+        3 => {
+            let n = leb(d, mut p)
+            for _ in 0..n {
+                let t = leb(d, mut p)
+                m.of.push(t.to_u32())
+                m.kind.push(m.same[t])
+            }
+        }
+        4 => {
+            let n = leb(d, mut p)
+            if n > 1 { fail Unsupported { what: "tables", at: p } }
+            if n == 1 {
+                if d[p] != 0x70 { fail Unsupported { what: "table of something else", at: p } }
+                if d[p + 1] > 1 { fail Unsupported { what: "large table", at: p } }
+                p += 2
+                m.table = Vec.filled(leb(d, mut p), 0xffff_ffffu32)
+            }
+        }
+        5 => {
+            let n = leb(d, mut p)
+            if n > 1 { fail Unsupported { what: "memories", at: p } }
+            if n == 1 {
+                let most = d[p]
+                if most > 1 { fail Unsupported { what: "shared or large memory", at: p } }
+                p += 1
+                m.pages = leb(d, mut p)
+                m.max_pages = if most == 1 { leb(d, mut p) } else { MAX_PAGES }
+                if m.max_pages > MAX_PAGES { m.max_pages = MAX_PAGES }
+            }
+        }
+        6 => {
+            let n = leb(d, mut p)
+            for i in 0..n {
+                let ty = d[p]
+                let changes = d[p + 1] == 1
+                if ty < 0x7b || ty > 0x7f { fail Unsupported { what: "global of type $ty", at: p } }
+                p += 2
+                let (low, high) = constant(m, d, mut p)?
+                if i == 0 && ty == 0x7f && changes {
+                    m.global = low
+                    m.globals.push((ty, NONE))
+                } else {
+                    m.globals.push((ty, m.first.len()))
+                    m.first.push(low)
+                    if ty == 0x7b { m.first.push(high) }
+                }
+            }
+        }
+        7 => {
+            let n = leb(d, mut p)
+            for _ in 0..n {
+                let l = leb(d, mut p)
+                let name = std.bytes.Bytes.from_vec(d[p..p + l].to_vec()).into_str_lossy()
+                p += l
+                let k = d[p]
+                p += 1
+                let index = leb(d, mut p)
+                if k == 0 { m.exports.push(Export { name, index }) }
+            }
+        }
+        8 => { m.start = leb(d, mut p) + 1 }
+        9 => {
+            let n = leb(d, mut p)
+            for _ in 0..n {
+                if leb(d, mut p) != 0 { fail Unsupported { what: "elements", at: p } }
+                let (at, _) = constant(m, d, mut p)?
+                let count = leb(d, mut p)
+                if at > m.table.len() || count > m.table.len() - at { fail Unsupported { what: "elements outside the table", at: p } }
+                for k in 0..count { m.table[at + k] = leb(d, mut p).to_u32() }
+            }
+        }
+        10 => {
+            let n = leb(d, mut p)
+            for _ in 0..n {
+                let l = leb(d, mut p)
+                m.body.push(p.to_u32())
+                p += l
+                m.end.push(p.to_u32())
+            }
+        }
+        11 => {
+            let n = leb(d, mut p)
+            for _ in 0..n {
+                if leb(d, mut p) != 0 { fail Unsupported { what: "data", at: p } }
+                let (at, _) = constant(m, d, mut p)?
+                let l = leb(d, mut p)
+                if at > (m.pages << 16) || l > (m.pages << 16) - at { fail Unsupported { what: "data outside the memory", at: p } }
+                m.segments.push((p, p + l, at))
+                p += l
+            }
+        }
+        _ => {}
+    }
+}

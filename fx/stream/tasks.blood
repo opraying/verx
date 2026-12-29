@@ -1,0 +1,144 @@
+/// Streams and threads. Items and results cross between threads here, so they must be `Portable`.
+namespace fx.stream
+
+/// Runs `work` for each item on up to `limit` other threads, and `done` for each result on this one: in the order
+/// of the items, or as they come when `ordered` is false. No more than `limit` items are taken ahead of `done`.
+/// `work` runs on several threads at once, so it may only read what is around it; `done` may change it.
+/// When the scope around it is cancelled, it fails as soon as the work under way has ended.
+/// To fail, let `work` give a `Result`. When the stream fails, the items before that are finished first.
+pub fn Stream.try_par_each<S: ?Discard + Rest + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Portable + std.Storable, X, C: std.Portable + std.Storable>(move s: Stream<S, P, A, B, X>, limit: u64, work: |move B| -> C from {}, done: |move C| -> (), ordered: bool = true) -> Result<(), X> needs { std.tasks.Tasks, std.sys.Clock } fails { std.tasks.Cancelled } {
+    let n = if limit == 0 { 1 } else { limit }
+    // On one thread, as with the test layer `Tasks.Deterministic`, a worker that waits for items would wait forever.
+    if n == 1 || std.tasks.Tasks.width() <= 1 { return match s.try_live_each(|move x: B| { done(work(move x)) }) { .Ok(end) => end, .Err(_) => fail std.tasks.Cancelled {} } }
+    let s = move s
+    let jobs: std.sync.Channel<(u64, B)> = std.sync.Channel.new(n)
+    let results: Vec<std.sync.Channel<C>> = Vec.new_linear()
+    for _ in 0..n { Vec.push_linear<std.sync.Channel<C>>(mut results, std.sync.Channel.new(n)) }
+    let error = crew<S, P, A, B, X, C>(n, jobs, results, mut s, ordered, work, done)
+    jobs.release()
+    Vec.drain_with(move results) { move ch => ch.release() }
+    s.close()
+    if fx.lock.cancelled() { fail std.tasks.Cancelled {} }
+    match error { .Some(e) => .Err(e), .None => .Ok(()) }
+}
+/// Starts `more` threads that do the jobs, and steers them. One thread for each call, as after a `fork` in a loop
+/// the compiler takes `done` for moved (docs/blood_issues/001).
+priv fn crew<S: ?Discard + Rest + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Portable + std.Storable, X, C: std.Portable + std.Storable>(more: u64, jobs: std.sync.Channel<(u64, B)>, results: Vec<std.sync.Channel<C>>, mut s: Stream<S, P, A, B, X>, ordered: bool, work: |move B| -> C from {}, done: |move C| -> ()) -> Option<X> needs { std.tasks.Tasks, std.sys.Clock } {
+    if more == 0 { return steer<S, P, A, B, X, C>(jobs, results, mut s, ordered, done) }
+    scope {
+        let worker = fork {
+            loop {
+                match next_of<(u64, B)>(jobs) {
+                    .Some(job) => { let (slot, x) = move job; let _ = results[slot].send(work(move x)) }
+                    .None => break
+                }
+            }
+        }
+        let error = crew<S, P, A, B, X, C>(more - 1, jobs, results, mut s, ordered, work, done)
+        std.tasks.Task.join_ok(move worker)
+        error
+    }
+}
+/// Hands the items out and takes the results in, until the stream has ended.
+priv fn steer<S: ?Discard + Rest + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Portable + std.Storable, X, C: std.Portable + std.Storable>(jobs: std.sync.Channel<(u64, B)>, results: Vec<std.sync.Channel<C>>, mut s: Stream<S, P, A, B, X>, ordered: bool, done: |move C| -> ()) -> Option<X> needs { std.tasks.Tasks, std.sys.Clock } {
+    let n = results.len()
+    let error: Option<X> = .None
+    let sent: u64 = 0
+    let got: u64 = 0
+    let over = false
+    loop {
+        // Results that are there come first, so that `done` keeps up.
+        while got < sent { match results[if ordered { got % n } else { 0 }].try_recv() { .Ok(c) => { got = got + 1; done(move c) }, .Err(_) => break } }
+        if over && got == sent || fx.lock.cancelled() { break }
+        let wait = std.u64.MAX
+        if !over && sent - got < n {
+            let t = at(std.sys.Clock.now())
+            match s.pull_at(mut t) {
+                .Item { value } => { let _ = jobs.send((if ordered { sent % n } else { 0 }, move value)); sent = sent + 1; continue }
+                .Wait => { if got == sent { idle<S>(mut s.src, t); continue }; if t.wakes() is .Some(when) { wait = std.u64.saturating_sub(when, t.now) }; if s.src.has_rest() { wait = std.num.min<u64>(wait, 4000000) } }
+                .End => { over = true; continue }
+                .Failed { error: e } => { over = true; error = .Some(e); continue }
+            }
+        }
+        if results[if ordered { got % n } else { 0 }].recv_timeout(std.num.min<u64>(wait, LOOK_UP)) is .Ok(c) { got = got + 1; done(move c) }
+    }
+    jobs.close()
+    error
+}
+/// The next one; `None` once the channel is closed and empty.
+priv fn next_of<A: std.Portable>(ch: std.sync.Channel<A>) -> Option<A> { try { .Some(ch.recv()?) } catch { std.sync.ChannelClosed {} => .None } }
+/// Like `try_par_each`, for a stream that cannot fail.
+pub fn Stream.par_each<S: ?Discard + Rest + Source<A, std.tasks.NoError>, P: Pipe<A, B, std.tasks.NoError>, A: std.Storable, B: std.Portable + std.Storable, C: std.Portable + std.Storable>(move s: Stream<S, P, A, B, std.tasks.NoError>, limit: u64, work: |move B| -> C from {}, done: |move C| -> (), ordered: bool = true) needs { std.tasks.Tasks, std.sys.Clock } fails { std.tasks.Cancelled } {
+    sure<()>(s.try_par_each(limit, work, done, ordered)?)
+}
+
+/// Several threads fill one channel while this one reads it: `send` runs `senders` times at once, with 0, 1 and so on.
+/// The channel holds up to `cap` items (0: any number), and is closed once every sender has returned, or once `read`
+/// has: then their next `send` fails, and `into_channel` and the like stop by themselves.
+/// With one sender it is a buffer: a slow source works ahead of a slow reader.
+/// On one thread, as with the test layer `Tasks.Deterministic`, all of `send` runs before `read`, with no limit.
+pub fn gather<A: std.Portable + std.Storable, R>(senders: u64, cap: u64, send: |u64, std.sync.Channel<A>| -> () from {}, read: |std.sync.Channel<A>| -> R) -> R needs { std.tasks.Tasks } {
+    let ch: std.sync.Channel<A> = std.sync.Channel.new(if std.tasks.Tasks.width() <= 1 { 0 } else { cap })
+    let busy: std.sync.Atomic<u64> = std.sync.Atomic.new(senders)
+    if senders == 0 { ch.close() }
+    let result = gathered<A, R>(senders, ch, busy, send, read)
+    ch.release()
+    result
+}
+priv fn gathered<A: std.Portable + std.Storable, R>(more: u64, ch: std.sync.Channel<A>, busy: std.sync.Atomic<u64>, send: |u64, std.sync.Channel<A>| -> () from {}, read: |std.sync.Channel<A>| -> R) -> R needs { std.tasks.Tasks } {
+    if more == 0 { let r = read(ch); ch.close(); return r }
+    scope {
+        let sender = fork { send(more - 1, ch); if busy.fetch_sub(1, .AcqRel) == 1 { ch.close() } }
+        let r = gathered<A, R>(more - 1, ch, busy, send, read)
+        std.tasks.Task.join_ok(move sender)
+        r
+    }
+}
+
+/// Gives every item to each of `readers` threads: `read` runs that many times at once, with 0, 1 and so on, and a channel
+/// of its own that holds up to `cap` items (0: any number). The stream itself runs on this thread. A reader that is slow
+/// holds up the others once its channel is full; one that returns early no longer does. When all have, the stream stops.
+/// If the stream fails, the readers get what came before, and then the end.
+/// For readers that come and go, publish into a `fx.pubsub.SharedPubSub` instead.
+/// On one thread, as with the test layer `Tasks.Deterministic`, the stream runs to its end before the first reader starts.
+pub fn Stream.try_broadcast<S: ?Discard + Rest + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Clone + std.Portable + std.Storable, X>(move s: Stream<S, P, A, B, X>, readers: u64, cap: u64, read: |u64, std.sync.Channel<B>| -> () from {}) -> Result<(), X> needs { std.tasks.Tasks, std.sys.Clock } fails { std.tasks.Cancelled } {
+    let s = move s
+    let one = std.tasks.Tasks.width() <= 1
+    let all: Vec<std.sync.Channel<B>> = Vec.new_linear()
+    for _ in 0..readers { Vec.push_linear<std.sync.Channel<B>>(mut all, std.sync.Channel.new(if one { 0 } else { cap })) }
+    let error: Option<X> = if one { hand_round<S, P, A, B, X>(all, mut s) } else { told<S, P, A, B, X>(readers, all, mut s, read) }
+    if one { for i in 0..readers { read(i, all[i]) } }
+    Vec.drain_with(move all) { move ch => ch.release() }
+    s.close()
+    if fx.lock.cancelled() { fail std.tasks.Cancelled {} }
+    match error { .Some(e) => .Err(e), .None => .Ok(()) }
+}
+priv fn told<S: ?Discard + Rest + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Clone + std.Portable + std.Storable, X>(more: u64, all: Vec<std.sync.Channel<B>>, mut s: Stream<S, P, A, B, X>, read: |u64, std.sync.Channel<B>| -> () from {}) -> Option<X> needs { std.tasks.Tasks, std.sys.Clock } {
+    if more == 0 { return hand_round<S, P, A, B, X>(all, mut s) }
+    scope {
+        let reader = fork { read(more - 1, all[more - 1]); all[more - 1].close() }
+        let error = told<S, P, A, B, X>(more - 1, all, mut s, read)
+        std.tasks.Task.join_ok(move reader)
+        error
+    }
+}
+/// Every item into every channel, and then closes them.
+priv fn hand_round<S: ?Discard + Rest + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Clone + std.Portable + std.Storable, X>(all: Vec<std.sync.Channel<B>>, mut s: Stream<S, P, A, B, X>) -> Option<X> needs { std.tasks.Tasks, std.sys.Clock } {
+    let gone: Vec<bool> = [false for _ in 0..all.len()]
+    let error: Option<X> = loop {
+        if !gone.any({ g => !g }) || fx.lock.cancelled() { break .None }
+        let t = at(std.sys.Clock.now())
+        match s.pull_at(mut t) {
+            .Item { value } => for i in 0..all.len() { if !gone[i] && all[i].send(value.clone()) is .Err(_) { gone[i] = true } }
+            .Wait => idle<S>(mut s.src, t)
+            .End => break .None
+            .Failed { error } => break .Some(error)
+        }
+    }
+    for i in 0..all.len() { all[i].close() }
+    error
+}
+/// Like `try_broadcast`, for a stream that cannot fail.
+pub fn Stream.broadcast<S: ?Discard + Rest + Source<A, std.tasks.NoError>, P: Pipe<A, B, std.tasks.NoError>, A: std.Storable, B: std.Clone + std.Portable + std.Storable>(move s: Stream<S, P, A, B, std.tasks.NoError>, readers: u64, cap: u64, read: |u64, std.sync.Channel<B>| -> () from {}) needs { std.tasks.Tasks, std.sys.Clock } fails { std.tasks.Cancelled } {
+    sure<()>(s.try_broadcast(readers, cap, read)?)
+}

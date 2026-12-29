@@ -1,0 +1,554 @@
+/// What a box shows beyond the flat color and even border its own layer draws. Ported from
+/// `HostAppKit` of mbt-ui-host.
+///
+/// Every part is a layer of its own under the layer of the view, back to front:
+///
+///     -3    outer shadows, masked to the outside of the box: CSS never paints them under it
+///     -2.5  what is behind the box, through its `backdrop-filter`, and at -2 its color
+///     -1    inset shadows, clipped to the box
+///      0    the child views
+///      1    borders whose sides differ, dashed, dotted and double ones
+///      2    the outline
+///
+/// The layer counts y from the top as CSS does: a flipped `NSView` has one that does, and every `UIView`.
+namespace ui_paint_ca
+
+/// The layers of one box. Their superlayer keeps them.
+pub struct Decor {
+    pub outer: Option<objc.Ref> = .None
+    pub behind: Option<objc.Ref> = .None
+    pub ground: Option<objc.Ref> = .None
+    pub filtered: bool = false
+    pub mask: Option<objc.Ref> = .None
+    /// One for each shadow, by its mark.
+    pub outers: Vec<(u8, objc.Ref)> = []
+    pub inner: Option<objc.Ref> = .None
+    pub inners: Vec<(u8, objc.Ref)> = []
+    /// How far from the box a shadow of it could be seen so far.
+    pub far: f64 = 0.0
+    pub gradient: Option<objc.Ref> = .None
+    pub wash: Option<Wash> = .None
+    pub blended: bool = false
+    /// Top, right, bottom, left.
+    pub edges: Vec<Option<objc.Ref>> = [.None, .None, .None, .None]
+    pub dashes: Option<objc.Ref> = .None
+    pub outline: Option<objc.Ref> = .None
+    pub veiled: Option<Veiled> = .None
+    pub trimmed: Option<Trimmed> = .None
+}
+
+/// The radii of the corners: top left, top right, bottom right, bottom left.
+@derive(Copy, Eq)
+pub struct Corners { pub tl: f64, pub tr: f64, pub br: f64, pub bl: f64 }
+
+/// A box from the top left corner of the view.
+@derive(Copy)
+pub struct Area { pub x: f64, pub y: f64, pub width: f64, pub height: f64 }
+
+pub fn Area.grown(a: Area, by: f64) -> Area { Area { x: a.x - by, y: a.y - by, width: a.width + by * 2.0, height: a.height + by * 2.0 } }
+
+pub fn Area.is_flat(a: Area) -> bool { a.width <= 0.0 || a.height <= 0.0 }
+
+/// No corner is larger than half of the box.
+pub fn Corners.of(s: fabric.NodeVisuals, width: f64, height: f64) -> Corners {
+    let most = std.f64.max(std.f64.min(width, height) / 2.0, 0.0)
+    let even = std.f64.min(s.corner_radius, most)
+    match s.corners {
+        .Some(c) => if c.curve == .Square { Corners { tl: 0.0, tr: 0.0, br: 0.0, bl: 0.0 } } else {
+            Corners { tl: std.f64.min(c.top_left, most), tr: std.f64.min(c.top_right, most), br: std.f64.min(c.bottom_right, most), bl: std.f64.min(c.bottom_left, most) }
+        }
+        .None => Corners { tl: even, tr: even, br: even, bl: even }
+    }
+}
+
+pub fn Corners.largest(c: Corners) -> f64 { std.f64.max(std.f64.max(c.tl, c.tr), std.f64.max(c.br, c.bl)) }
+
+/// A layer has one radius and a choice of corners. Corners of different radii all get the largest, as in MBT.
+pub fn Corners.mask(c: Corners) -> std.Flags<quartzcore.CaCornerMask> {
+    if c.largest() == 0.0 { return std.Flags.all() }
+    let out: std.Flags<quartzcore.CaCornerMask> = std.Flags.default()
+    if c.tl > 0.0 { out = out.with(.MinXMinYCorner) }
+    if c.tr > 0.0 { out = out.with(.MaxXMinYCorner) }
+    if c.bl > 0.0 { out = out.with(.MinXMaxYCorner) }
+    if c.br > 0.0 { out = out.with(.MaxXMaxYCorner) }
+    out
+}
+
+/// The corners of a shape `by` larger all around. A sharp corner stays sharp.
+pub fn Corners.grown(c: Corners, by: f64) -> Corners {
+    Corners { tl: grown_radius(c.tl, by), tr: grown_radius(c.tr, by), br: grown_radius(c.br, by), bl: grown_radius(c.bl, by) }
+}
+
+/// A round one stays a curve, however small.
+fn grown_radius(r: f64, by: f64) -> f64 { if r > 0.0 { std.f64.max(r + by, 0.01) } else { 0.0 } }
+
+/// Set the corners of a layer. A continuous corner needs about 1.5 times its radius of straight
+/// edge on each side; where there is less, Core Animation would flatten a pill, so it stays round.
+pub fn round_off(l: quartzcore.CaLayer, s: fabric.NodeVisuals, width: f64, height: f64) needs { Paint } {
+    let c = Corners.of(s, width, height)
+    let r = c.largest()
+    if r == 0.0 && l.corner_radius() == 0.0 { return }
+    let smooth = s.corners is .Some(spec) && spec.curve == .Continuous && r * 3.056 <= std.f64.min(width, height)
+    l.set_corner_radius(r)
+    l.set_masked_corners(c.mask())
+    let curve = foundation.NsString.from_str(if smooth { "continuous" } else { "circular" })
+    l.set_corner_curve(curve.get())
+    curve.release()
+}
+
+/// Add a box with round corners to `path`.
+fn add_box(path: coregraphics.CgPath, a: Area, corners: Corners) needs { Paint } {
+    if a.is_flat() { return }
+    let most = std.f64.min(a.width, a.height) / 2.0
+    let (left, top, right, bottom) = (a.x, a.y, a.x + a.width, a.y + a.height)
+    path.move_to_point(.None, left + a.width / 2.0, top)
+    // Straight to the circle that touches both lines through the first point, then along it.
+    path.add_arc_to_point(.None, right, top, right, bottom, std.f64.min(corners.tr, most))
+    path.add_arc_to_point(.None, right, bottom, left, bottom, std.f64.min(corners.br, most))
+    path.add_arc_to_point(.None, left, bottom, left, top, std.f64.min(corners.bl, most))
+    path.add_arc_to_point(.None, left, top, right, top, std.f64.min(corners.tl, most))
+    path.close_subpath()
+}
+
+pub const SHARP: Corners = Corners { tl: 0.0, tr: 0.0, br: 0.0, bl: 0.0 }
+
+/// Put a new layer into `parent` at `z`, which keeps it.
+pub fn adopt<L: quartzcore.AsCaLayer + objc.Object>(parent: quartzcore.CaLayer, move layer: objc.Owned<L>, z: f64) -> objc.Ref needs { Paint } {
+    let l = layer.handle().to<quartzcore.CaLayer>()
+    l.set_z_position(z)
+    parent.add_sublayer(l)
+    kept<L>(move layer).handle()
+}
+
+pub fn drop_layer(mut layer: Option<objc.Ref>) needs { Paint } {
+    if layer is .Some(l) { l.to<quartzcore.CaLayer>().remove_from_superlayer() }
+    layer = .None
+}
+
+fn spread_out(l: quartzcore.CaLayer, width: f64, height: f64, scale: f64) needs { Paint } {
+    l.set_frame(objc.CgRect.new(0.0, 0.0, width, height))
+    l.set_contents_scale(scale)
+}
+
+/// Fill holes: what is inside two outlines is outside.
+fn even_odd(shape: objc.Ref) needs { Paint } {
+    let rule = foundation.NsString.from_str("even-odd")
+    shape.to<quartzcore.CaShapeLayer>().set_fill_rule(rule.get())
+    rule.release()
+}
+
+fn set_path(shape: objc.Ref, fill: |coregraphics.CgPath| -> ()) needs { Paint } {
+    let path = coregraphics.CgPath.create_mutable()
+    fill(path.get())
+    shape.to<quartzcore.CaShapeLayer>().set_path(.Some(path.get()))
+    path.release()
+}
+
+/// The one shadow of a layer. `softness` is the standard deviation.
+fn shadow_on(l: quartzcore.CaLayer, rgba: u32, dx: f64, dy: f64, softness: f64) needs { Paint } {
+    let c = cg_color_of(rgba)
+    l.set_shadow_color(.Some(c.get()))
+    c.release()
+    l.set_shadow_offset(objc.CgSize.new(dx, dy))
+    l.set_shadow_radius(softness)
+    l.set_shadow_opacity(1.0f64.to_f32())
+}
+
+/// How far a shadow can be seen from the box.
+fn reach_of(s: fabric.Shadow) -> f64 { s.dx.abs() + s.dy.abs() + s.blur * 2.0 + s.spread.abs() + 8.0 }
+
+/// Changes to layers that are not a view's own would fade in; here they show at once.
+pub fn at_once(change: () -> ()) needs { Paint } {
+    quartzcore.CaTransaction.begin()
+    quartzcore.CaTransaction.set_disable_actions(true)
+    change()
+    quartzcore.CaTransaction.commit()
+}
+
+/// The shadows on one side, the lowest first: the first one in CSS is on top.
+fn one_side(s: fabric.NodeVisuals, inset: bool) -> Vec<fabric.Shadow> {
+    let out: Vec<fabric.Shadow> = []
+    for i in 0..s.shadows.len() { let one = s.shadows[s.shadows.len() - 1 - i]; if one.inset == inset { out.push(one) } }
+    out
+}
+
+/// Take away the layers of shadows that are gone. The others keep theirs, and what plays on them goes on.
+fn keep_only(mut layers: Vec<(u8, objc.Ref)>, shadows: [fabric.Shadow]) needs { Paint } {
+    for (mark, l) in layers { if !shadows.any({ s => s.mark == mark }) { l.to<quartzcore.CaLayer>().remove_from_superlayer() } }
+    layers.retain({ l => shadows.any({ s => s.mark == l.0 }) })
+}
+
+pub fn layer_with(layers: [(u8, objc.Ref)], mark: u8) -> Option<objc.Ref> {
+    for l in layers { if l.0 == mark { return .Some(l.1) } }
+    .None
+}
+
+/// The box with `by` more on every side, as Core Animation can turn it into that with another number: always the same curves,
+/// and a point where nothing is left.
+pub fn outline_of(box: Area, corners: Corners, by: f64) -> objc.Owned<coregraphics.CgPath> needs { Paint } {
+    let path = coregraphics.CgPath.create_mutable()
+    add_box(path.get(), solid(box.grown(by)), corners.grown(by))
+    path
+}
+
+fn solid(a: Area) -> Area {
+    let (width, height) = (a.width.max(0.01), a.height.max(0.01))
+    Area { x: a.x + (a.width - width) / 2.0, y: a.y + (a.height - height) / 2.0, width, height }
+}
+
+pub fn Decor.shade_outside(mut d: Decor, parent: quartzcore.CaLayer, s: fabric.NodeVisuals, box: Area, corners: Corners, scale: f64) needs { Paint } {
+    let shadows = one_side(s, false)
+    keep_only(mut d.outers, shadows)
+    if shadows.is_empty() {
+        drop_layer(mut d.outer)
+        d.mask = .None
+        return
+    }
+    let host = d.outer ?? adopt(parent, quartzcore.CaLayer.new(), -3.0)
+    d.outer = .Some(host)
+    let outer = host.to<quartzcore.CaLayer>()
+    let mask = d.mask ?? mask_of(outer)
+    d.mask = .Some(mask)
+    spread_out(outer, box.width, box.height, scale)
+    spread_out(mask.to<quartzcore.CaLayer>(), box.width, box.height, scale)
+    set_path(mask) { path =>
+        add_box(path, box.grown(d.far), SHARP)
+        add_box(path, box, corners)
+    }
+    for i in 0..shadows.len() {
+        let one = shadows[i]
+        let layer = layer_with(d.outers, one.mark) ?? {
+            let new = adopt(outer, quartzcore.CaLayer.new(), 0.0)
+            d.outers.push((one.mark, new))
+            new
+        }
+        let l = layer.to<quartzcore.CaLayer>()
+        l.set_z_position(i.to_f64())
+        spread_out(l, box.width, box.height, scale)
+        l.set_hidden(box.grown(one.spread).is_flat())
+        shadow_on(l, one.color, one.dx, one.dy, one.blur / 2.0)
+        let path = outline_of(box, corners, one.spread)
+        l.set_shadow_path(.Some(path.get()))
+        path.release()
+    }
+}
+
+fn mask_of(l: quartzcore.CaLayer) -> objc.Ref needs { Paint } {
+    let made = quartzcore.CaShapeLayer.new()
+    even_odd(made.handle())
+    l.set_mask(.Some(made.get().as_ca_layer()))
+    // The layer keeps it.
+    kept(move made).handle()
+}
+
+/// What casts the shadow inside a box, which comes in `spread` further than the edge: a frame that ends `far` from the box.
+pub fn hollow_of(box: Area, corners: Corners, spread: f64, far: f64) -> objc.Owned<coregraphics.CgPath> needs { Paint } {
+    let path = coregraphics.CgPath.create_mutable()
+    let a = box.grown(far)
+    // Core Animation fills a shadow path where the turns around a point do not cancel out: the outside goes the other way.
+    path.get().move_to_point(.None, a.x, a.y)
+    path.get().add_line_to_point(.None, a.x, a.y + a.height)
+    path.get().add_line_to_point(.None, a.x + a.width, a.y + a.height)
+    path.get().add_line_to_point(.None, a.x + a.width, a.y)
+    path.get().close_subpath()
+    add_box(path.get(), solid(box.grown(-spread)), corners.grown(-spread))
+    path
+}
+
+/// An inset shadow is what a frame around the box casts into it. Only the shadow is drawn, never the frame.
+pub fn Decor.shade_inside(mut d: Decor, parent: quartzcore.CaLayer, s: fabric.NodeVisuals, box: Area, corners: Corners, scale: f64) needs { Paint } {
+    let shadows = one_side(s, true)
+    keep_only(mut d.inners, shadows)
+    if shadows.is_empty() { drop_layer(mut d.inner); return }
+    let host = d.inner ?? adopt(parent, quartzcore.CaLayer.new(), -1.0)
+    d.inner = .Some(host)
+    let inner = host.to<quartzcore.CaLayer>()
+    inner.set_masks_to_bounds(true)
+    spread_out(inner, box.width, box.height, scale)
+    round_off(inner, s, box.width, box.height)
+    for i in 0..shadows.len() {
+        let one = shadows[i]
+        let layer = layer_with(d.inners, one.mark) ?? {
+            let new = adopt(inner, quartzcore.CaLayer.new(), 0.0)
+            d.inners.push((one.mark, new))
+            new
+        }
+        let l = layer.to<quartzcore.CaLayer>()
+        l.set_z_position(i.to_f64())
+        spread_out(l, box.width, box.height, scale)
+        shadow_on(l, one.color, one.dx, one.dy, one.blur / 2.0)
+        let path = hollow_of(box, corners, one.spread, d.far)
+        l.set_shadow_path(.Some(path.get()))
+        path.release()
+    }
+}
+
+pub fn Decor.fade(mut d: Decor, parent: quartzcore.CaLayer, s: fabric.NodeVisuals, box: Area, scale: f64) needs { Paint } {
+    let .Some(g) = s.gradient else {
+        drop_layer(mut d.gradient)
+        return
+    }
+    let raw = d.gradient ?? adopt(parent, quartzcore.CaGradientLayer.new(), -1.5)
+    d.gradient = .Some(raw)
+    let layer = raw.to<quartzcore.CaLayer>()
+    spread_out(layer, box.width, box.height, scale)
+    round_off(layer, s, box.width, box.height)
+    layer.set_masks_to_bounds(s.corner_radius > 0.0)
+    let (kind, start, end) = match g.shape {
+        .Linear { degrees } => {
+            let (from, to) = fabric.gradient_line(degrees, box.width, box.height)
+            let (a, b) = square_line(from, to, box)
+            ("axial", a, b)
+        }
+        .Corner { right, down } => {
+            let (from, to) = fabric.gradient_line(fabric.corner_degrees(right, down, box.width, box.height), box.width, box.height)
+            let (a, b) = square_line(from, to, box)
+            ("axial", a, b)
+        }
+        .Radial { circle, size, x, y } => {
+            let (cx, cy) = (x.at(box.width, box.height), y.at(box.width, box.height))
+            let (rx, ry) = fabric.gradient_radii(circle, size, cx, cy, box.width, box.height)
+            ("radial", (cx, cy), (cx + rx, cy + ry))
+        }
+        .Conic { degrees, x, y } => {
+            let (cx, cy) = (x.at(box.width, box.height), y.at(box.width, box.height))
+            let turn = degrees * std.f64.PI / 180.0
+            ("conic", (cx, cy), (cx + turn.sin() * box.width, cy - turn.cos() * box.width))
+        }
+    }
+    let stops = [(p.color, p.position) for p in g.stops]
+    show_gradient(raw, kind, stops, start, end, box)
+}
+
+/// Let a gradient layer as large as `box` show `stops` from `start` to `end`, in points.
+fn show_gradient(raw: objc.Ref, kind: str, stops: [(u32, f64)], start: (f64, f64), end: (f64, f64), box: Area) needs { Paint } {
+    let colors = foundation.NsMutableArray.new()
+    let places = foundation.NsMutableArray.new()
+    for (color, place) in fabric.css_gradient_stops(stops) {
+        append(colors.get(), cg_color_of(color))
+        append(places.get(), foundation.NsNumber.with_double(std.f64.min(std.f64.max(place, 0.0), 1.0)))
+    }
+    let l = raw.to<quartzcore.CaGradientLayer>()
+    let name = foundation.NsString.from_str(kind)
+    l.set_type(name.get())
+    name.release()
+    l.set_colors(.Some(colors.get().as_ns_array()))
+    l.set_locations(.Some(places.get().as_ns_array()))
+    colors.release()
+    places.release()
+    l.set_start_point(objc.CgPoint.new(start.0 / box.width, start.1 / box.height))
+    l.set_end_point(objc.CgPoint.new(end.0 / box.width, end.1 / box.height))
+}
+
+/// Hand an object over to a list.
+fn append<T: objc.Object>(list: foundation.NsMutableArray, move item: objc.Owned<T>) needs { Paint } {
+    list.add_object(item.handle().to<foundation.NsObject>())
+    item.release()
+}
+
+/// Core Animation draws a gradient in a square and stretches it to the box, which turns its bands.
+/// This is the line whose bands lie across `from`–`to` after that.
+pub fn square_line(from: (f64, f64), to: (f64, f64), box: Area) -> ((f64, f64), (f64, f64)) {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1)
+    let long = dx * dx + dy * dy
+    if long <= 0.0 { return (from, to) }
+    let (kx, ky) = (box.width * dx / long, box.height * dy / long)
+    let k = kx * kx + ky * ky
+    let (gx, gy) = (kx / k * box.width / 2.0, ky / k * box.height / 2.0)
+    let (cx, cy) = (box.width / 2.0, box.height / 2.0)
+    ((cx - gx, cy - gy), (cx + gx, cy + gy))
+}
+
+/// How wide each of the two lines of a double one is: a third in whole pixels, as Chromium has it. Half, so no gap, where
+/// there are less than three.
+fn stripe_of(width: f64, scale: f64) -> f64 {
+    let pixels = whole(width * scale, 1.0)
+    if pixels < 3.0 { width / 2.0 } else { whole(pixels / 3.0, 1.0) / scale }
+}
+
+/// Add the outlines of two lines within the edge of `box`, as wide as that from the top on around. To be filled by the
+/// even-odd rule.
+fn add_double(path: coregraphics.CgPath, box: Area, corners: Corners, widths: [f64; 4], scale: f64) needs { Paint } {
+    let ins: [[f64; 4]; 4] = [[0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0], widths]
+    for i in 0..4u64 {
+        ins[1][i] = stripe_of(widths[i], scale)
+        ins[2][i] = widths[i] - ins[1][i]
+    }
+    for by in ins {
+        let (top, right, bottom, left) = (by[0], by[1], by[2], by[3])
+        let inner = Area { x: box.x + left, y: box.y + top, width: box.width - left - right, height: box.height - top - bottom }
+        add_box(path, inner, Corners {
+            tl: grown_radius(corners.tl, -top.max(left)), tr: grown_radius(corners.tr, -top.max(right))
+            br: grown_radius(corners.br, -bottom.max(right)), bl: grown_radius(corners.bl, -bottom.max(left))
+        })
+    }
+}
+
+/// Fill `shape` with `color`, and draw no line around it.
+fn fill_with(shape: objc.Ref, color: u32) needs { Paint } {
+    even_odd(shape)
+    let l = shape.to<quartzcore.CaShapeLayer>()
+    l.set_stroke_color(.None)
+    let c = cg_color_of(color)
+    l.set_fill_color(.Some(c.get()))
+    c.release()
+}
+
+/// Stroke `shape` with a line of this style. Dashes are as long as Chromium's.
+fn stroke_with(shape: objc.Ref, width: f64, color: u32, style: tailwind.BorderLineStyle) needs { Paint } {
+    let dash: Option<(f64, f64)> = match style {
+        .Dotted => .Some((width, width))
+        .Dashed => .Some(if width >= 3.0 { (width * 2.0, width) } else { (width * 3.0, width * 2.0) })
+        _ => .None
+    }
+    let l = shape.to<quartzcore.CaShapeLayer>()
+    l.set_fill_color(.None)
+    l.set_line_width(width)
+    let c = cg_color_of(color)
+    l.set_stroke_color(.Some(c.get()))
+    c.release()
+    let .Some(d) = dash else {
+        l.set_line_dash_pattern(.None)
+        return
+    }
+    let pattern = foundation.NsMutableArray.new()
+    for part in [d.0, d.1] { append(pattern.get(), foundation.NsNumber.with_double(part)) }
+    l.set_line_dash_pattern(.Some(pattern.get().as_ns_array()))
+    pattern.release()
+}
+
+/// Sides that differ are four strips; dashes are one stroked line in the widest side's width. Two lines around are one
+/// shape, or the strips with a gap cut out where the sides have colors of their own.
+pub fn Decor.edge(mut d: Decor, parent: quartzcore.CaLayer, s: fabric.NodeVisuals, box: Area, corners: Corners, scale: f64) needs { Paint } {
+    let spec = s.border_sides
+    let dashed = spec is .Some(b) && (b.style == .Dashed || b.style == .Dotted)
+    let double = spec is .Some(b) && b.style == .Double
+    let one = double && spec is .Some(b) && b.has_one_color()
+    if !dashed && !one { drop_layer(mut d.dashes) }
+    if dashed || one || spec is .None { for i in 0..4 { drop_layer(mut d.edges[i]) } }
+    let .Some(b) = spec else { return }
+    let (w, h) = (box.width, box.height)
+    let sides = [(b.top_width, b.top_color), (b.right_width, b.right_color), (b.bottom_width, b.bottom_color), (b.left_width, b.left_color)]
+    let widths = [b.top_width, b.right_width, b.bottom_width, b.left_width]
+    if one {
+        let shape = d.dashes ?? adopt(parent, quartzcore.CaShapeLayer.new(), 1.0)
+        d.dashes = .Some(shape)
+        spread_out(shape.to<quartzcore.CaLayer>(), w, h, scale)
+        let color = 0u32
+        for (width, tint) in sides { if width > 0.0 { color = tint } }
+        fill_with(shape, color)
+        set_path(shape) { path => add_double(path, box, corners, widths, scale) }
+        return
+    }
+    if !dashed {
+        let strips = strips_of(b, w, h)
+        for i in 0..4 {
+            let (width, color) = sides[i]
+            if width <= 0.0 || (color & 255u32) == 0u32 { drop_layer(mut d.edges[i]); continue }
+            let strip = d.edges[i] ?? adopt(parent, quartzcore.CaLayer.new(), 1.0)
+            d.edges[i] = .Some(strip)
+            let a = strips[i]
+            let l = strip.to<quartzcore.CaLayer>()
+            l.set_frame(objc.CgRect.new(a.x, a.y, a.width, a.height))
+            let c = cg_color_of(color)
+            l.set_background_color(.Some(c.get()))
+            c.release()
+            if !double { l.set_mask(.None); continue }
+            let mask = match kept_some(l.mask()) { .Some(m) => m.handle(), .None => mask_of(l) }
+            spread_out(mask.to<quartzcore.CaLayer>(), a.width, a.height, scale)
+            set_path(mask) { path => add_double(path, Area { x: -a.x, y: -a.y, width: w, height: h }, corners, widths, scale) }
+        }
+        return
+    }
+    let (width, color): (f64, u32) = (0.0, 0u32)
+    let all = true
+    for (one, tint) in sides {
+        if one <= 0.0 { all = false }
+        if one > width && (tint & 255u32) != 0u32 { width = one; color = tint }
+    }
+    if width <= 0.0 { drop_layer(mut d.dashes); return }
+    let line = d.dashes ?? adopt(parent, quartzcore.CaShapeLayer.new(), 1.0)
+    d.dashes = .Some(line)
+    spread_out(line.to<quartzcore.CaLayer>(), w, h, scale)
+    stroke_with(line, width, color, b.style)
+    let half = width / 2.0
+    set_path(line) { path =>
+        if all { add_box(path, box.grown(-half), corners.grown(-half)); return }
+        let lines: Vec<(f64, f64, f64, f64)> = [(0.0, half, w, half), (w - half, 0.0, w - half, h), (0.0, h - half, w, h - half), (half, 0.0, half, h)]
+        for i in 0..4 {
+            if sides[i].0 <= 0.0 { continue }
+            path.move_to_point(.None, lines[i].0, lines[i].1)
+            path.add_line_to_point(.None, lines[i].2, lines[i].3)
+        }
+    }
+}
+
+pub fn Decor.ring(mut d: Decor, parent: quartzcore.CaLayer, s: fabric.NodeVisuals, box: Area, corners: Corners, scale: f64) needs { Paint } {
+    let shown = s.outline is .Some(o) && o.width > 0.0 && (o.color & 255u32) != 0u32
+    if !shown { drop_layer(mut d.outline) }
+    let .Some(o) = s.outline else { return }
+    if !shown { return }
+    let line = d.outline ?? adopt(parent, quartzcore.CaShapeLayer.new(), 2.0)
+    d.outline = .Some(line)
+    spread_out(line.to<quartzcore.CaLayer>(), box.width, box.height, scale)
+    if o.style == .Double { fill_with(line, o.color) } else { stroke_with(line, o.width, o.color, o.style) }
+    set_path(line) { path => ring_of(path, o, box, corners, scale) }
+}
+
+/// Where the borders are, from the top on around.
+fn strips_of(b: tailwind.BorderSides, w: f64, h: f64) -> [Area; 4] {
+    [
+        Area { x: 0.0, y: 0.0, width: w, height: b.top_width }, Area { x: w - b.right_width, y: 0.0, width: b.right_width, height: h }
+        Area { x: 0.0, y: h - b.bottom_width, width: w, height: b.bottom_width }, Area { x: 0.0, y: 0.0, width: b.left_width, height: h }
+    ]
+}
+
+/// The outline around a box.
+fn ring_of(path: coregraphics.CgPath, o: tailwind.OutlineSpec, box: Area, corners: Corners, scale: f64) needs { Paint } {
+    if o.style == .Double {
+        let out = o.offset + o.width
+        add_double(path, box.grown(out), corners.grown(out), [o.width, o.width, o.width, o.width], scale)
+        return
+    }
+    let out = o.offset + o.width / 2.0
+    add_box(path, box.grown(out), corners.grown(out))
+}
+
+/// Whether anything is painted outside the box.
+pub fn reaches_out(s: fabric.NodeVisuals) -> bool {
+    for one in s.shadows { if !one.inset { return true } }
+    for op in s.filter { if op is .DropShadow(_) { return true } }
+    s.outline is .Some(o) && o.width > 0.0
+}
+
+pub fn has_decor(s: fabric.NodeVisuals) -> bool { !s.shadows.is_empty() || s.gradient is .Some(_) || s.border_sides is .Some(_) || s.outline is .Some(_) || shows_behind(s) || !s.filter.is_empty()
+    || s.paint is .Some(_) || !s.blend.is_empty() || s.veil is .Some(_) || s.trim is .Some(_) }
+
+/// Bring the layers in line with a look and a size. `own` is the layer of the view, `top` that of its outermost coat, and
+/// `coats` are all of them from `own` on. `seen` is the part of the box that its scroll view shows. `pattern` makes a color
+/// of an image that repeats, so many points wide and high. True if a part of it has to follow a scroll.
+pub fn Decor.dress(mut d: Decor, own: quartzcore.CaLayer, top: quartzcore.CaLayer, coats: [objc.Ref], s: fabric.NodeVisuals, box: Area, scale: f64, seen: Area, pattern: |coregraphics.CgImage, f64, f64| -> objc.Owned<coregraphics.CgColor> from { pattern }) needs { Paint } {
+    let corners = Corners.of(s, box.width, box.height)
+    for one in s.shadows { d.far = d.far.max(reach_of(one)) }
+    quartzcore.CaTransaction.begin()
+    quartzcore.CaTransaction.set_disable_actions(true)
+    d.filter(coats, s)
+    d.see_through(own, s, box, scale)
+    d.shade_outside(own, s, box, corners, scale)
+    d.shade_inside(own, s, box, corners, scale)
+    d.fade(own, s, box, scale)
+    d.wash(own, s, box, scale, seen, pattern)
+    d.blend(top, s)
+    d.edge(own, s, box, corners, scale)
+    d.ring(own, s, box, corners, scale)
+    quartzcore.CaTransaction.commit()
+}
+
+/// Take its layers away.
+pub fn Decor.strip(d: Decor) needs { Paint } {
+    if d.wash is .Some(w) { w.cut.to<quartzcore.CaLayer>().remove_from_superlayer() }
+    for one in [d.outer, d.behind, d.ground, d.inner, d.gradient, d.dashes, d.outline, d.edges[0], d.edges[1], d.edges[2], d.edges[3]] {
+        let layer = one
+        drop_layer(mut layer)
+    }
+}

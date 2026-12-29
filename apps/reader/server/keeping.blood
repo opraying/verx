@@ -1,0 +1,107 @@
+namespace reader_cache
+
+/// In seconds.
+pub struct Rules {
+    /// For so long what was heard is new, and nobody is asked again.
+    pub list: i64 = 60
+    pub thread: i64 = 120
+    pub found: i64 = 300
+    /// When it went wrong, it is tried again after this.
+    pub again: i64 = 10
+    /// After this it is not shown any more, even if there is nothing newer.
+    pub keep: i64 = 604_800
+}
+
+/// How many bytes of words may be looked for. `cached` takes names of 512.
+pub const LONGEST: u64 = 480
+
+/// What was heard last, and how it went when it was tried last.
+@derive(std.Json)
+struct Entry<T> { tried: i64, wrong: Option<reader_api.Wrong>, value: Option<T> }
+
+/// The `News` around it, asked once for all who want the same at the same time, and not again while what it said is new. When it does not answer, what it said before is given, as `old`.
+///
+/// ```blood
+/// provide { http.ClientFetch(…) } { provide { reader_cache.Hurried, reader_api.Direct } { provide { reader_cache.Keeping(rules) } { … } } }
+/// ```
+///
+/// Whoever waits for Hacker News waits here, so its operations are for `body_plan: .Worker`.
+pub layer Keeping(rules: Rules): reader_api.News needs { reader_api.News, cached.Cached, std.sys.Clock } {
+    let under_way: std.sync.Mutex<UnderWay> = std.sync.Mutex.new(nothing())
+    defer over(move under_way)
+
+    fn list(name: str) -> reader_api.Listed fails { reader_api.Wrong } {
+        let known = clean(name)?
+        let flying = under_way.with(|mut u: UnderWay| -> std.sync.SingleFlight<str, reader_api.Listed, reader_api.Wrong> { u.lists.share() })
+        defer flying.release()
+        let got = flying.run_cloned(known.clone(), { => listed(known, rules) }) catch { _ => fail .Slow }
+        got?
+    }
+    fn thread(id: i64) -> reader_api.Threaded fails { reader_api.Wrong } {
+        if id <= 0 { fail .Said { status: 404 } }
+        let flying = under_way.with(|mut u: UnderWay| -> std.sync.SingleFlight<i64, reader_api.Threaded, reader_api.Wrong> { u.threads.share() })
+        defer flying.release()
+        let got = flying.run_cloned(id, { => threaded(id, rules) }) catch { _ => fail .Slow }
+        got?
+    }
+}
+
+/// What Hacker News is being asked just now.
+linear struct UnderWay { lists: std.sync.SingleFlight<str, reader_api.Listed, reader_api.Wrong>, threads: std.sync.SingleFlight<i64, reader_api.Threaded, reader_api.Wrong> }
+fn nothing() -> UnderWay { UnderWay { lists: std.sync.SingleFlight.new<str, reader_api.Listed, reader_api.Wrong>(), threads: std.sync.SingleFlight.new<i64, reader_api.Threaded, reader_api.Wrong>() } }
+fn over(move u: std.sync.Mutex<UnderWay>) { let UnderWay { lists, threads } = u.into_inner(); lists.release(); threads.release() }
+
+/// The name as it is kept: words that mean the same to Hacker News are the same here.
+fn clean(name: str) -> str fails { reader_api.Wrong } {
+    if !name.starts_with(reader_api.FIND) { return match name { "top" | "new" | "ask" => name.clone(), _ => fail .Said { status: 404 } } }
+    let words = name[reader_api.FIND.len()..name.len()].trim().clone()
+    if words.is_empty() || words.len() > LONGEST { fail .Said { status: 400 } }
+    "${reader_api.FIND}$words"
+}
+
+fn now() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+fn listed(name: str, rules: Rules) -> Result<reader_api.Listed, reader_api.Wrong> needs { reader_api.News, cached.Cached, std.sys.Clock } {
+    let (key, at) = ("list $name", now())
+    let before: Option<Entry<reader_api.Listed>> = read(key)
+    let fresh = if name.starts_with(reader_api.FIND) { rules.found } else { rules.list }
+    if before is .Some(e) && !is_due(e, at, fresh, rules) { return told_list(e) }
+    let next = match try reader_api.News.list(name) {
+        .Ok(got) => Entry<reader_api.Listed> { tried: at, wrong: .None, value: .Some(reader_api.Listed { stories: fitting(got.stories), at, old: false }) }
+        .Err(w) => Entry<reader_api.Listed> { tried: at, wrong: .Some(w), value: if before is .Some(e) && e.value is .Some(v) && still(w, v.at, at, rules) { .Some(v.clone()) } else { .None } }
+    }
+    write(key, next, if next.value is .Some(v) { v.at + rules.keep - at } else { 0 })
+    told_list(next)
+}
+fn told_list(e: Entry<reader_api.Listed>) -> Result<reader_api.Listed, reader_api.Wrong> {
+    match e.value { .Some(v) => .Ok(reader_api.Listed { stories: v.stories.clone(), at: v.at, old: e.wrong is .Some(_) }), .None => .Err(e.wrong ?? .Behind) }
+}
+
+fn threaded(id: i64, rules: Rules) -> Result<reader_api.Threaded, reader_api.Wrong> needs { reader_api.News, cached.Cached, std.sys.Clock } {
+    let (key, at) = ("thread $id", now())
+    let before: Option<Entry<reader_api.Threaded>> = read(key)
+    if before is .Some(e) && !is_due(e, at, rules.thread, rules) { return told_thread(e) }
+    let next = match try reader_api.News.thread(id) {
+        .Ok(got) => Entry<reader_api.Threaded> { tried: at, wrong: .None, value: .Some(reader_api.Threaded { thread: fitting_thread(got.thread), at, old: false }) }
+        .Err(w) => Entry<reader_api.Threaded> { tried: at, wrong: .Some(w), value: if before is .Some(e) && e.value is .Some(v) && still(w, v.at, at, rules) { .Some(v.clone()) } else { .None } }
+    }
+    write(key, next, if next.value is .Some(v) { v.at + rules.keep - at } else { 0 })
+    told_thread(next)
+}
+fn told_thread(e: Entry<reader_api.Threaded>) -> Result<reader_api.Threaded, reader_api.Wrong> {
+    match e.value { .Some(v) => .Ok(reader_api.Threaded { thread: v.thread.clone(), at: v.at, old: e.wrong is .Some(_) }), .None => .Err(e.wrong ?? .Behind) }
+}
+
+fn is_due<T>(e: Entry<T>, at: i64, fresh: i64, rules: Rules) -> bool { let past = at - e.tried; past < 0 || past >= (if e.wrong is .Some(_) { rules.again } else { fresh }) }
+/// Whether what was heard before still counts. That it is not there any more is an answer too.
+fn still(w: reader_api.Wrong, heard: i64, at: i64, rules: Rules) -> bool { !(w is .Said { status: 404 }) && at - heard < rules.keep }
+
+/// What cannot be read is as if it were not there: then Hacker News is asked.
+fn read<T: std.Json>(key: str) -> Option<Entry<T>> needs { cached.Cached } {
+    let .Some(bytes) = cached.Cached.get(key) ?? .None else { return .None }
+    match try std.json.decode_bytes<Entry<T>>(bytes) { .Ok(e) => .Some(e), .Err(_) => .None }
+}
+/// What cannot be kept is still told.
+fn write<T: std.Json>(key: str, e: Entry<T>, seconds: i64) needs { cached.Cached } {
+    cached.Cached.put(key, std.num.max(seconds, cached.LEAST.to_i64()).to_u64(), std.bytes.of_str(std.json.encode(e))) ?? ()
+}

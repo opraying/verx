@@ -1,0 +1,471 @@
+/// An app on one window: what every platform's event loop drives, whatever the app is written in.
+namespace ui_host
+
+/// What an app made of something that happened.
+@derive(Copy)
+pub enum Answer<Msg> {
+    /// Nothing in the app was waiting for it.
+    Nothing
+    /// The app used it, without a message.
+    Taken
+    Message(Msg)
+}
+
+/// What an app wants done outside of it, in order.
+pub struct Todo<Cmd, Work = ()> {
+    /// For the thread of the window, which has to be quick: opening a dialog, for example.
+    pub cmds: Vec<Cmd> = []
+    /// For a thread of its own, once and to the end: saving, for example.
+    pub work: Vec<Work> = []
+    asks: Vec<Ask> = []
+}
+
+/// How often a part is shown alone before `App.compare` looks at all of it, in apps that somebody works on.
+pub const COMPARES: u64 = 4
+
+/// What the window asks of an app. All of it is pure: an app changes a `Scene`, and the
+/// window hands that to the platform.
+pub trait App<Msg, Cmd, Work = ()> {
+    /// Take in a message and push what is to be done.
+    fn update(mut a: Self, move msg: Msg, mut todo: Todo<Cmd, Work>)
+    /// The work in the background the app needs now.
+    fn wants(a: Self) -> Vec<ui_work.Job<Work>>
+    /// Make the scene show the app as it is now.
+    fn show(mut a: Self, mut scene: Scene)
+    /// The scene is laid out. The app looks at the sizes and may scroll. Whether it has to be shown
+    /// once more, because what it declares depends on them.
+    fn settle(mut a: Self, mut scene: Scene) -> bool
+    /// Show again only what `settle` asked for just now, and nothing else happened since. False if `show` is needed.
+    fn show_some(mut _a: Self, mut _scene: Scene) -> bool { false }
+    /// From now on show all of it after `show_some` was enough so often, and report what is another one then. 0 is never, as it is at first.
+    fn compare(mut _a: Self, _after: u64) {}
+    /// Whether all that is due at `now` is that rows are made that are not in sight yet. `settle` says if there are any.
+    fn only_rows(_a: Self, _now: u64) -> bool { false }
+    /// Take every view out of the scene.
+    fn clear(mut a: Self, mut scene: Scene)
+    /// What `event`, reported about `node`, means to the app.
+    fn answer(mut a: Self, mut scene: Scene, node: u32, event: ui_core.HostEvent) -> Answer<Msg>
+    /// When the app wants its next `tick`, on the clock `tick` gets.
+    fn due(a: Self) -> Option<u64>
+    /// It is `now`, in milliseconds.
+    fn tick(mut a: Self, now: u64) -> Vec<Msg>
+    /// The user typed a chord, wherever the focus is.
+    fn chord(mut a: Self, typed: Chord) -> Answer<Msg>
+    /// Something came from outside the window. Everybody who waits for it hears of it.
+    fn hear(mut a: Self, what: News) -> Vec<Msg>
+}
+
+/// A node and its identity: ids are reused.
+@derive(Copy, Eq)
+struct Spot { node: u32, uid: u64 }
+
+/// A running app, its scene and the pointer over it.
+pub struct Window<A, Msg, Cmd, Work = ()> {
+    pub app: A
+    pub scene: Scene
+    /// What nobody has done yet.
+    pub todo: Todo<Cmd, Work>
+    inbox: Vec<Msg>
+    /// The app took in a message after it was last shown.
+    unshown: bool = false
+    /// Whether the app may want other work than before.
+    stirred: bool
+    /// The nodes under the pointer, innermost first, and those held down.
+    under: Vec<Spot>
+    held: Vec<Spot>
+    /// Where the pointer is, and where it went down last.
+    pointer: (f64, f64)
+    went_down: (f64, f64)
+    /// The button Space is held down on.
+    spaced: Option<Spot> = .None
+    /// The time of the last event.
+    now: f64 = 0.0
+    drag: Option<Dragged> = .None
+    /// The popovers that were open when a finger came down, and when the hint it left there goes.
+    were_open: Vec<u32> = []
+    lingers: Option<f64> = .None
+    swipe: Option<Swiped> = .None
+    pointed: Vec<Pointed> = []
+    /// Who has the zoom that is going on.
+    zooms: Option<Spot> = .None
+    /// The page that is on its way back.
+    leaving: Option<Spot> = .None
+    /// All that changed since the app was last shown is how far that was led.
+    led: bool = false
+    /// What files from another app are held over.
+    offered: Option<Spot> = .None
+    dirty: bool = true
+    /// The app was shown as often as one `render` does and its sizes did not agree yet: the next one goes on. And how many came to no end
+    /// before this one, with nothing else to show.
+    unsettled: bool = false
+    restless: u64 = 0
+    /// Something was scrolled since the app was last shown, and how it was around the app then.
+    slid: bool = false
+    around: Option<Surroundings> = .None
+    /// For how many nanoseconds `render` has worked, all together: what a loop measures with, once `Scene.timed`.
+    pub drawn_ns: u64 = 0
+}
+
+pub fn Window.new<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(move app: A, width: f64, height: f64, scale: f64) -> Window<A, Msg, Cmd, Work> {
+    Window { app, scene: Scene.new(width, height, scale), todo: Todo {}, inbox: [], stirred: true, under: [], held: [], pointer: (0.0, 0.0), went_down: (0.0, 0.0) }
+}
+
+/// Queue a message. `render` takes it in.
+pub fn Window.send<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, move msg: Msg) { w.inbox.push(msg); w.dirty = true }
+
+/// Whether `render` has something to do: a message to take in, or one that was taken in and is not shown yet.
+pub fn Window.has_mail<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> bool { !w.inbox.is_empty() || w.unshown }
+
+/// Whether the window has pending mail, input, or scene mutations requiring a `render()`.
+pub fn Window.needs_render<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> bool {
+    w.dirty || w.slid || w.unsettled || w.has_mail() || w.scene.needs_commit()
+}
+
+/// How it is around the app, but for the counts, which are other ones each time.
+fn Window.surroundings<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> Surroundings { Surroundings { sent: 0, count: 0, ..Shown.around(w.scene) } }
+
+/// Nothing happened since the app was last shown but that something was scrolled. A view cannot ask how far that is: what it can ask for,
+/// such as which rows of a list are needed, `App.settle` compares with what it was told, and says if it has to be shown again.
+fn Window.only_slid<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) -> bool {
+    std.mem.replace(mut w.slid, false) && !w.dirty && !w.unsettled && !w.has_mail() && w.todo.asks.is_empty() && !w.scene.resized
+        && !w.scene.themes.fresh && !w.scene.themes.parts.any({ p => p.fresh }) && w.around == .Some(w.surroundings())
+}
+
+/// Update the app with every queued message. What happens next is answered by the app as it is then, also before it is shown:
+/// a message may carry all of a state, and must not bring back what the one before it changed.
+fn Window.take_in<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) {
+    if w.inbox.is_empty() { return }
+    let queued = move w.inbox
+    w.inbox = []
+    w.stirred = true
+    w.unshown = true
+    for msg in move queued { App.update(mut w.app, move msg, mut w.todo) }
+}
+
+/// How often one `render` shows the app at most. Sizes that never agree with each other must
+/// not hold up the window.
+const PASSES: u64 = 8
+
+/// And how many of them one after the other go on with that, before the window is left as it is.
+const RESTLESS: u64 = 10
+
+/// Update the app with every queued message, then show it.
+pub fn Window.render<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) needs { Platform } {
+    let began = w.scene.now_ns()
+    w.render_now()
+    w.drawn_ns += w.scene.now_ns() - began
+}
+
+fn Window.render_now<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) needs { Platform } {
+    if std.mem.replace(mut w.led, false) && !w.dirty && !w.slid && !w.unsettled && !w.has_mail() && !w.scene.resized { w.scene.commit(); return }
+    // Something else to show may bring other sizes, and these get all their time.
+    if !w.unsettled || w.dirty || w.slid || w.has_mail() || w.scene.resized { w.restless = 0 }
+    w.unsettled = false
+    let settled = false
+    let sizes: Vec<(f64, f64)> = []
+    // Nothing is laid out anew by a scroll: where the app has to be shown for it, that is known before anything else is done. To ask here
+    // only saves a commit. What keeps it right is that the loop below asks again after the first one.
+    let slid = w.only_slid()
+    let still = slid && !App.settle(mut w.app, mut w.scene)
+    // Whether nothing but what `settle` said is a reason to show the app.
+    let some = slid
+    w.take_in()
+    w.unshown = false
+    let aside: Vec<Ask> = []
+    w.pass_on(mut aside)
+    w.scene.holds_boxes = Platform.holds_boxes()
+    w.scene.gripped = match w.drag { .Some(d) if w.alive(d.who) => .Some(d.who.node), _ => .None }
+    for pass in 0..PASSES {
+        if !still || pass > 0 {
+            if w.scene.gallery.asks { w.scene.gallery.here = Platform.gpu(); w.scene.gallery.known = true }
+            let around: Option<Surroundings> = .Some(w.surroundings())
+            if w.restless + 1 >= RESTLESS && pass + 1 == PASSES { sizes = w.scene.sizes() }
+            if !(some && w.around == around && App.show_some(mut w.app, mut w.scene)) {
+                w.around = around
+                App.show(mut w.app, mut w.scene)
+            }
+        }
+        w.scene.commit()
+        // An app that looks at what is in sight has to see where it was scrolled.
+        let again = App.settle(mut w.app, mut w.scene)
+        some = again
+        if !again && w.scene.settle_reveals() { again = true }
+        if w.tell_scrolls() { again = true; some = false }
+        // Scrolls are waiting there.
+        w.scene.flush()
+        // The last one shows what the app is, and leaves the rest for the next time.
+        if pass + 1 < PASSES && w.see_to(mut aside) { again = true; some = false }
+        if !again { settled = true; break }
+    }
+    if settled { w.restless = 0 } else {
+        w.restless += 1
+        w.unsettled = w.restless < RESTLESS
+        if !w.unsettled { w.scene.report_restless(sizes) }
+    }
+    w.scene.moving = .None
+    w.dirty = !aside.is_empty()
+    for what in move aside { w.todo.asks.push(move what) }
+}
+
+/// Give the desk the work the app wants done, and what it no longer wants. Call it after `render`.
+pub fn Window.hand_over<A: App<Msg, Cmd, Work>, Msg: std.Portable + std.Shareable, Cmd, Work: std.Portable + std.Shareable>(mut w: Window<A, Msg, Cmd, Work>, mut desk: ui_work.Desk<Work, Msg>) {
+    let once = move w.todo.work
+    w.todo.work = []
+    for job in move once { desk.once(move job) }
+    if !w.stirred { return }
+    w.stirred = false
+    let jobs = App.wants(w.app)
+    for i in 1..jobs.len() {
+        for j in 0..i {
+            if jobs[i].key == jobs[j].key { w.scene.report("two jobs have the key \"${jobs[i].key}\"") }
+        }
+    }
+    desk.want(move jobs)
+}
+
+/// Queue the answers that have come in. `render` takes them in.
+pub fn Window.collect<A, Msg: std.Portable + std.Shareable, Cmd, Work: std.Portable + std.Shareable>(mut w: Window<A, Msg, Cmd, Work>, desk: ui_work.Desk<Work, Msg>) {
+    while move desk.answer() is .Some(msg) { w.send(move msg) }
+}
+
+/// Remove every view.
+pub fn Window.stop<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) needs { Platform } {
+    w.scene.close()
+    App.clear(mut w.app, mut w.scene)
+    w.scene.commit()
+}
+
+/// Take in what the platform reports about `node`. Returns whether the app had an answer.
+/// Widget state such as hover changes either way; call `render` afterwards.
+pub fn Window.event<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, node: u32, event: ui_core.HostEvent) -> bool {
+    if Arrival.of(event) is .Some(came) && !w.scene.awaits_picture(node) {
+        if came is .Failed { w.scene.misses_picture(node) }
+        return false
+    }
+    if w.scene.in_points(node, event) is .Some(same) { return w.event_now(node, same) }
+    w.event_now(node, event)
+}
+fn Window.event_now<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, node: u32, event: ui_core.HostEvent) -> bool {
+    if event is .Focus(true) || event is .QuietFocus { w.leave(node) }
+    if event is .KeyDown(_) { w.scene.keyed = true } else if event is .Hover(true) { w.scene.keyed = false }
+    let was: (f64, f64) = if event is .Scroll(_, _) && w.scene.contains(node) { (w.scene.nodes[node.to_u64()].offset_x, w.scene.nodes[node.to_u64()].offset_y) } else { (0.0f64, 0.0f64) }
+    w.scene.observe(node, event)
+    if event is .Focus(true) { w.scene.clear_of_bars(node) }
+    if event is .Scroll(x, y) { w.scene.glide_heard(node, x, y); w.scene.stirs(node, was) }
+    if event is .Scroll(_, _) { w.slid = true } else if !(event is .Hover(_) || event is .PointerMove(_, _, _) || event is .PointerCancel) { w.dirty = true }
+    if !w.scene.is_shown(node) || (event is .Press && w.is_dead(node)) { return false }
+    if event is .Press && w.scene.open_menu(node) { return true }
+    w.take_in()
+    if event is .Scroll(_, _) { w.tell_begin(node) }
+    let heard = w.heed(move App.answer(mut w.app, mut w.scene, node, event))
+    if event is .Scroll(_, _) { w.moved_under(node) }
+    heard
+}
+
+/// Whether a press on `node` is on a disabled button, which keeps it to itself.
+fn Window.is_dead<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>, node: u32) -> bool {
+    for n in w.scene.path(node) {
+        if w.scene.is_custom(n, SYSTEM_BUTTON) { return w.scene.is_disabled(n) }
+        if w.scene.is_control(n) { return false }
+        if w.scene.is_button(n) { return w.scene.is_disabled(n) }
+    }
+    false
+}
+
+/// Space went down and nobody took it: the button that has the focus looks pressed until `space_up`. Returns whether
+/// there is one.
+pub fn Window.space_down<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) -> bool {
+    let .Some(node) = w.scene.focused() else { return false }
+    if !w.scene.is_button(node) { return false }
+    if w.spaced is .None && !w.scene.is_disabled(node) {
+        w.spaced = .Some(Spot { node, uid: w.scene.uid(node) ?? 0u64 })
+        w.scene.observe(node, .PressIn)
+        w.dirty = true
+    }
+    true
+}
+
+/// Space was let go: press, if the button still has the focus. Returns whether it was held on one.
+pub fn Window.space_up<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) -> bool {
+    let .Some(s) = w.spaced else { return false }
+    w.spaced = .None
+    w.dirty = true
+    if !w.alive(s) { return true }
+    w.scene.observe(s.node, .PressOut)
+    if w.scene.focused() == .Some(s.node) { let _ = w.event(s.node, .Press) }
+    true
+}
+
+/// Enter was typed and nobody took it: press the button that has the focus. Returns whether there is one.
+pub fn Window.activate<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) -> bool {
+    let .Some(node) = w.scene.focused() else { return false }
+    if !w.scene.is_button(node) { return false }
+    w.dirty = true
+    let _ = w.event(node, .Press)
+    true
+}
+
+/// Queue what an answer says. Returns whether the app used the event.
+fn Window.heed<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, move answer: Answer<Msg>) -> bool {
+    match move answer {
+        .Message(msg) => { w.send(move msg); true }
+        .Taken => { w.dirty = true; true }
+        .Nothing => false
+    }
+}
+
+/// The user typed a chord. Returns whether it is a shortcut of the app.
+pub fn Window.chord<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, typed: Chord) -> bool {
+    w.take_in()
+    w.heed(move App.chord(mut w.app, typed))
+}
+
+/// Something came from outside the window. What nobody waits for is lost.
+pub fn Window.hear<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, what: News) {
+    w.take_in()
+    w.dirty = true
+    if what is .FullScreen(on) { w.scene.is_full = on }
+    for msg in move App.hear(mut w.app, what) { w.send(move msg) }
+}
+
+/// It is `now`, in milliseconds of any clock that only goes forward. Call it before every
+/// `render`: timers that start there count from it.
+pub fn Window.tick<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, now: u64) {
+    w.take_in()
+    // A timer may be for the state of a component, of which no message tells.
+    if App.due(w.app) is .Some(at) && at <= now { if App.only_rows(w.app, now) { w.slid = true } else { w.dirty = true } }
+    for msg in move App.tick(mut w.app, now) { w.send(move msg) }
+    w.now = now.to_f64()
+    w.scene.now = now
+    w.run_belt()
+    w.run_hint()
+    w.run_sledges()
+    w.run_glides()
+    w.run_reels()
+    if w.scene.is_going() { w.dirty = true }
+}
+
+/// When the next timer goes off, on the clock of `tick`.
+pub fn Window.due<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> Option<u64> {
+    // The platform ticks with every frame while `is_going`; this is for one that shows none.
+    let frame: Option<u64> = if w.scene.is_going() { .Some(w.now.to_u64() + 50) } else { .None }
+    let soon: Option<u64> = match (w.belt_due(), frame) { (.Some(a), .Some(b)) => .Some(std.num.min(a, b)), (.None, b) => b, (a, .None) => a }
+    if w.unsettled { let then = w.now.to_u64() + 16; soon = .Some(std.num.min(soon ?? then, then)) }
+    if w.lingers is .Some(t) { let then = std.f64.ceil(t).to_u64(); soon = .Some(std.num.min(soon ?? then, then)) }
+    if w.scene.quiet_at() is .Some(t) { let then = std.f64.ceil(t).to_u64(); soon = .Some(std.num.min(soon ?? then, then)) }
+    match (App.due(w.app), soon) {
+        (.Some(a), .Some(b)) => .Some(std.num.min(a, b))
+        (.None, b) => b
+        (a, .None) => a
+    }
+}
+
+/// Whether an open popover wants the keys, even plain ones that are shortcuts.
+pub fn Window.has_key_popover<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> bool { w.scene.key_popover() is .Some(_) }
+
+/// A key goes to the popover that wants the keys, then to the focused node, or to the outermost one: of a dialog that is
+/// open, what is in the middle.
+pub fn Window.key<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, key: str) -> bool {
+    if w.scene.key_popover() is .Some(p) && !(w.scene.focused() is .Some(f) && w.scene.path(f).contains(p)) {
+        if w.event(p, .KeyDown(key.clone())) { return true }
+    }
+    let node = w.scene.focused() ?? (match w.scene.dialog() {
+        .Some(d) => w.scene.first_in(d)
+        .None => if w.scene.front() == ROOT { w.scene.first_in(ROOT) } else { w.scene.front() }
+    })
+    w.event(node, .KeyDown(key.clone())) || w.haul_by_key(key) || w.walk_by_key(key)
+}
+
+fn Window.spots<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>, surface: u32, x: f64, y: f64) -> Vec<Spot> {
+    // A finger is led there once, when it comes down.
+    let (aside_x, aside_y): (f64, f64) = if w.scene.by_touch { (0.0, 0.0) } else { w.scene.reach(surface, x, y, POINTED) }
+    let .Some(hit) = w.scene.hit_on(surface, x + aside_x, y + aside_y) else { return [] }
+    [Spot { node: n, uid: w.scene.uid(n) ?? 0u64 } for n in w.scene.path(hit)]
+}
+
+fn Window.alive<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>, s: Spot) -> bool {
+    w.scene.contains(s.node) && (w.scene.uid(s.node) ?? 0u64) == s.uid
+}
+
+/// The pointer is at this point of the window; a point outside leaves everything.
+/// Call it again when the content moved under a pointer at rest.
+pub fn Window.pointer_moved<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, x: f64, y: f64) { w.moved_on(ROOT, x, y) }
+
+/// The same for a pointer over a popover, from its top left corner.
+pub fn Window.moved_on<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, surface: u32, x: f64, y: f64) {
+    w.lingers = .None
+    w.pointer = (x, y)
+    if w.drag_to(x, y) { return }
+    let next = w.spots(surface, x, y)
+    let was = std.mem.replace(mut w.under, next.clone())
+    for s in was { if w.alive(s) && !next.contains(s) { let _ = w.event(s.node, .Hover(false)) } }
+    for s in next { if !was.contains(s) { let _ = w.event(s.node, .Hover(true)) } }
+    w.leave_held(surface, x, y)
+    w.tell_point(x, y)
+}
+
+/// So far beside a button the pointer still holds it down, in points: it is smaller while it is pressed.
+const HOLDS: f64 = 4.0
+
+/// A button looks pressed only as long as letting go would press it, as in the systems.
+fn Window.leave_held<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, surface: u32, x: f64, y: f64) {
+    let button: Option<u32> = .None
+    for s in w.held { if w.alive(s) && w.scene.is_button(s.node) { button = .Some(s.node); break } }
+    let .Some(n) = button else { return }
+    let (on, b) = w.scene.seen_box(n)
+    // A small one is also pressed from beside it.
+    let (wide, high) = (((POINTED - b.width) / 2.0).max(HOLDS), ((POINTED - b.height) / 2.0).max(HOLDS))
+    let over = on == surface && x >= b.x - wide && y >= b.y - high && x < b.x + b.width + wide && y < b.y + b.height + high
+    for s in w.held { if w.alive(s) { w.scene.observe(s.node, if over { .PressIn } else { .PressOut }) } }
+}
+
+/// The pointer went down. Returns whether it hit a control or a text that can be selected, which track the pointer themselves.
+pub fn Window.pointer_down<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, x: f64, y: f64) -> bool { w.down_on(ROOT, x, y) }
+
+/// The same in a popover. Popovers that are not around the press close.
+pub fn Window.down_on<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, surface: u32, x: f64, y: f64) -> bool {
+    w.dirty = true
+    w.scene.keyed = false
+    w.went_down = (x, y)
+    let used = w.press_away(surface, x, y)
+    w.held = if used { [] } else { w.spots(surface, x, y) }
+    if !w.held.is_empty() && w.is_dead(w.held[0].node) { w.held = [] }
+    for i in 0..w.held.len() { w.scene.observe(w.held[i].node, .PressIn) }
+    let first: Option<u32> = if w.held.is_empty() { .None } else { .Some(w.held[0].node) }
+    w.scene.leave_page(first)
+    for s in w.held { if w.scene.is_button(s.node) { w.scene.walked_to(s.node); break } }
+    w.scene.started = if first is .Some(n) { .Some((n, w.scene.nodes[n.to_u64()].uid)) } else { .None }
+    for s in w.held { if w.scene.takes_focus(s.node) { w.scene.focus_quietly(s.node); break } }
+    let tracked = !w.held.is_empty() && (w.scene.is_control(w.held[0].node) || w.scene.is_selectable(w.held[0].node))
+    if !tracked { w.grab(surface, x, y) }
+    // A field keeps the pointer, so an app that asks hears of the press at once.
+    if tracked && w.scene.is_field(w.held[0].node) && w.scene.handles(w.held[0].node, HANDLES_PRESS) { let _ = w.event(w.held[0].node, .Press) }
+    tracked
+}
+
+/// The pointer went up: a press if it is still on the innermost node it went down on.
+pub fn Window.pointer_up<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, x: f64, y: f64) { w.up_on(ROOT, x, y) }
+
+pub fn Window.up_on<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, surface: u32, x: f64, y: f64) {
+    w.dirty = true
+    let lifted = match w.drag { .Some(d) => d.lifted is .Some(_), .None => false }
+    let dropped = w.drop(x, y)
+    let held = std.mem.take(mut w.held)
+    for s in held { if w.alive(s) { w.scene.observe(s.node, .PressOut) } }
+    if dropped { w.moved_on(surface, x, y); return }
+    if lifted && w.ask_on(surface, x, y) { return }
+    if held.is_empty() || !w.alive(held[0]) || w.scene.is_control(held[0].node) { return }
+    if w.follow_link(held[0].node, x, y) { return }
+    // What was pressed may have moved a little under the pointer, as a button that looks pressed does. As in a browser the press is
+    // for what is around both places, but not for what is around a button that was left.
+    let now = w.spots(surface, x, y)
+    for s in held {
+        if now.contains(s) {
+            w.scene.press_spot = .Some((x, y))
+            let _ = w.event(s.node, .Press)
+            w.scene.press_spot = .None
+            return
+        }
+        if w.scene.is_button(s.node) { return }
+    }
+}

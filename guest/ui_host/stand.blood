@@ -1,0 +1,92 @@
+namespace guest_ui_host
+
+/// The guests an app has while it runs: the one that is shown, and the one before it for work that this one ordered. A new one gets the next number, its era, and what comes from another era is not
+/// taken for an answer to this one.
+///
+/// Every thread may ask it. Only what `verx dev` does needs one: see `guest_dev`.
+pub struct Stand { all: std.sync.Shared<std.sync.Mutex<Guests>> }
+
+struct Guests {
+    last: u64 = 0
+    guests: Vec<(u64, guest_host.Runner)>
+    /// How it went with the last one: its era, and why it is not shown.
+    told: Option<(u64, Result<Vec<str>, str>)> = .None
+}
+
+pub fn Stand.new(first: guest_host.Runner) -> Stand needs { guest_vm.Kernel } fails { guest_host.Refused } {
+    Stand { all: std.sync.Shared.new_mutex<Guests>(Guests { guests: [(0, first.again()?)] }) }
+}
+/// With no guest in it, for an app whose guest did not open. One may still come.
+pub fn Stand.empty() -> Stand { Stand { all: std.sync.Shared.new_mutex<Guests>(Guests { guests: [] }) } }
+pub fn Stand.release(move s: Stand) { std.sync.Shared.release_mutex_with(move s.all) { move g => let Guests { .. } = move g } }
+
+/// Another guest from now on. Answers with its era, for `guest_ui.Msg.Newer`.
+pub fn Stand.renew(s: Stand, move r: guest_host.Runner) -> u64 {
+    std.sync.Shared.with_mutex<Guests, u64>(s.all, |mut g: Guests| {
+        g.last += 1
+        // Of those before only the last is kept.
+        let last = g.last
+        g.guests.retain({ x => x.0 + 1 == last })
+        g.guests.push((g.last, move r))
+        g.last
+    })
+}
+
+/// One more of that era, if there still is one.
+fn Stand.guest(s: Stand, era: u64, works: bool = false) -> Option<guest_host.Runner> needs { guest_vm.Kernel } {
+    std.sync.Shared.with_mutex<Guests, Option<guest_host.Runner>>(s.all, |mut g: Guests| {
+        for i in 0..g.guests.len() { if g.guests[i].0 == era { return (try { if works { g.guests[i].1.again_for_work()? } else { g.guests[i].1.again()? } }).ok() } }
+        .None
+    })
+}
+
+/// How it went. One that is not shown goes, and the one before it stays.
+fn Stand.tell(s: Stand, era: u64, move how: Result<Vec<str>, str>) {
+    std.sync.Shared.with_mutex<Guests, ()>(s.all, |mut g: Guests| {
+        if how is .Err(_) { g.guests.retain({ x => x.0 != era }) }
+        g.told = .Some((era, move how))
+    })
+}
+/// `.None` until it was shown or refused; then what of the one before it begins without, or why it was refused.
+pub fn Stand.told(s: Stand, era: u64) -> Option<Result<Vec<str>, str>> {
+    std.sync.Shared.with_mutex<Guests, Option<Result<Vec<str>, str>>>(s.all, |mut g: Guests| { match g.told { .Some((e, how)) if e == era => .Some(how.clone()), _ => .None } })
+}
+
+/// As `work`, by a guest of the era in which the job was ordered.
+pub fn Stand.work(s: Stand, job: guest_ui.Job, answer: |u64, mut crossing.Reader, [u8]| -> Vec<u8>) -> Option<guest_ui.Msg> needs { crashes.Crashes, guest_vm.Kernel, std.tasks.Tasks } {
+    let .Some(r) = move s.guest(job.era, true) else { return .None }
+    worked(move r, job, answer)
+}
+
+/// As `Keeper.perform`, and with a guest of another era if the window asks for one. That gets what the one before knew; if it ends of it, it begins again without. If that does not show anything
+/// either, the one before goes on.
+pub fn Stand.perform(s: Stand, mut k: Keeper, act: guest_ui.Act, answer: |u64, mut crossing.Reader, [u8]| -> Vec<u8>) -> Option<guest_ui.Msg> needs { crashes.Crashes, guest_vm.Kernel } {
+    let guest_ui.Act.Tell { era, turn, .. } = act
+    if era == k.era { return k.perform(act, answer) }
+    let .Some(first) = move s.guest(era) else { return .Some(.Kept("it is not there")) }
+    let now = first.again() catch { e => { s.tell(era, .Err("$e")); return .Some(.Kept("$e")) } }
+    let kept = k.kept(answer)
+    let before = std.mem.replace(mut k, Keeper { first: move first, now: move now, era })
+    let lost: Vec<str> = []
+    let got: Option<guest_ui.Msg> = .None
+    match move kept {
+        .Ok(kept) => {
+            got = k.asks(0, guest_ui.Call.After { turn: turn.clone(), kept: move kept }, answer)
+            if got is .Some(.Over(why)) { lost.push("it ended with what the one before knew: $why"); got = .None }
+        }
+        .Err(why) => lost.push(move why)
+    }
+    if got is .None { got = k.perform(act, answer) }
+    if got is .Some(.Over(why)) {
+        let trouble = why.clone()
+        s.tell(era, .Err(trouble.clone()))
+        k = move before
+        return .Some(.Kept(move trouble))
+    }
+    let .Some(m) = move got else { return .None }
+    let .Some(f) = frame_in(move m) else { return .None }
+    for why in move lost { f.lost.push(move why) }
+    s.tell(era, .Ok(f.lost.clone()))
+    .Some(.Came(move f))
+}
+fn frame_in(move m: guest_ui.Msg) -> Option<guest_ui.Frame> { match move m { .Came(f) => .Some(move f), _ => .None } }

@@ -1,0 +1,168 @@
+/// Hermetic tests for `reactive` (kernel laws, topology scheduler, parking, context, store, LIS).
+namespace reactive
+
+test "epochs, generations, batch depth, and what a notice does" {
+    assert counter_sat_inc(0) == 1
+    assert counter_sat_inc(COUNTER_MAX) == COUNTER_MAX
+    assert epoch_next(0) == 1
+    assert can_stamp_epoch(3, 5) && !can_stamp_epoch(6, 5)
+    assert generation_next(0u32) == 1u32
+    assert generation_next(1u32) == 2u32
+    assert generation_next(GEN_MAX) == 1u32
+    assert depth_inc(0) == 1
+    assert depth_dec_saturating(0) == 0
+    assert depth_dec_saturating(2) == 1
+    assert should_flush_at_zero(0) && !should_flush_at_zero(1)
+
+    let d1 = notify_decision(NotifyInput { state: .Clean, is_memo: true, is_lazy: false, disposed: false, queued_this_round: false })
+    assert d1.next_state == .Stale && d1.queue_update && !d1.queue_effect && d1.propagate
+    let d2 = notify_decision(NotifyInput { state: .Clean, is_memo: true, is_lazy: true, disposed: false, queued_this_round: false })
+    assert d2.next_state == .Stale && !d2.queue_update && d2.propagate
+    let d3 = notify_decision(NotifyInput { state: .Stale, is_memo: false, is_lazy: false, disposed: true, queued_this_round: false })
+    assert d3.next_state == .Stale && !d3.queue_effect && !d3.propagate
+    assert memo_cache_hit(.Clean, false) && !memo_cache_hit(.Clean, true) && !memo_cache_hit(.Stale, false)
+}
+
+test "lis stay mask matches longest increasing subsequence" {
+    let m1: [i32; 5] = [0, 1, 2, -1, 3]
+    let k1 = lis_stay_mask(m1)
+    assert k1[0] && k1[1] && k1[2] && !k1[3] && k1[4]
+
+    let m2: [i32; 4] = [3, 0, 2, 1]
+    let k2 = lis_stay_mask(m2)
+    let kept: i32 = 0
+    for b in k2 {
+        if (b) { kept += 1 }
+    }
+    assert kept == 2
+}
+
+test "topology diamond push-pull scheduling and caching" {
+    let t = Topology.new()
+    let store: Store<i32> = Store.new()
+    let src = store.signal(mut t, 2)
+    let m1 = t.memo(.Eager)
+    let m2 = t.memo(.Eager)
+    let eff = t.effect()
+
+    // Initial eval: m1 = src + 1, m2 = src * 2, eff = m1 + m2
+    let .Some(s1) = t.begin_eval(m1) else { assert false; return }
+    let v1 = store.get_cloned(mut t, src) ?? 0
+    assert store.finish_memo(mut t, s1, v1 + 1)
+
+    let .Some(s2) = t.begin_eval(m2) else { assert false; return }
+    let v2 = store.get_cloned(mut t, src) ?? 0
+    assert store.finish_memo(mut t, s2, v2 * 2)
+
+    let .Some(se) = t.begin_eval(eff) else { assert false; return }
+    let sum = (store.get_cloned(mut t, m1) ?? 0) + (store.get_cloned(mut t, m2) ?? 0)
+    assert sum == 7
+    t.end_eval(se, .Changed)
+
+    assert t.can_use_cache(m1) && t.can_use_cache(m2)
+
+    // Update src -> 2 (unchanged) does not dirty.
+    assert !store.set(mut t, src, 2)
+    assert t.pending_count() == 0
+
+    // Update src -> 5 dirties m1, m2 (Stale) and eff (Pending).
+    assert store.set(mut t, src, 5)
+    assert t.state(m1) == .Some(.Stale)
+    assert t.state(m2) == .Some(.Stale)
+    assert t.state(eff) == .Some(.Pending)
+    assert t.pending_count() == 3
+
+    // Run queued memos then effect.
+    while (t.pop_dirty_memo() is .Some(mh)) {
+        let .Some(sc) = t.begin_eval(mh) else { continue }
+        let base = store.get_cloned(mut t, src) ?? 0
+        if (mh == m1) {
+            let _ = store.finish_memo(mut t, sc, base + 1)
+        } else {
+            let _ = store.finish_memo(mut t, sc, base * 2)
+        }
+    }
+    let .Some(eh) = t.pop_dirty_effect() else { assert false; return }
+    assert eh == eff
+    let .Some(se2) = t.begin_eval(eh) else { assert false; return }
+    let sum2 = (store.get_cloned(mut t, m1) ?? 0) + (store.get_cloned(mut t, m2) ?? 0)
+    assert sum2 == 16
+    t.end_eval(se2, .Changed)
+}
+
+test "owner disposal, slot recycling generation bump, and context lookup" {
+    let t = Topology.new()
+    let r = t.root()
+    let saved = t.enter_owner(r)
+    assert t.provide_context(42u32, 7u32)
+    let child = t.root()
+    let child_saved = t.enter_owner(child)
+    assert t.lookup_context(42u32) == .Some(7u32)
+    assert t.lookup_context(99u32) is .None
+    t.leave_owner(child_saved)
+    let sig = t.owned_signal()
+    t.leave_owner(saved)
+
+    assert t.active(r) && t.active(child) && t.active(sig)
+    t.dispose(r)
+    assert !t.live(r) && !t.live(child) && !t.live(sig)
+    let disposed = t.take_disposed()
+    assert disposed.len() == 3
+
+    // Recycled slot must have bumped generation so old handle remains stale.
+    let reused = t.root()
+    assert reused.id == r.id || reused.id == child.id || reused.id == sig.id
+    assert !t.live(r)
+    assert t.live(reused)
+}
+
+test "parking defers effects until resumed" {
+    let t = Topology.new()
+    let store: Store<i32> = Store.new()
+    let src = store.signal(mut t, 1)
+    let r = t.root()
+    let saved = t.enter_owner(r)
+    let eff = t.effect()
+    t.leave_owner(saved)
+
+    let .Some(s0) = t.begin_eval(eff) else { assert false; return }
+    let _ = store.get_cloned(mut t, src)
+    t.end_eval(s0, .Changed)
+
+    t.set_parked(r, .Parked)
+    assert t.is_parked(r)
+    assert store.set(mut t, src, 2)
+    assert t.pop_dirty_effect() is .None
+
+    t.set_parked(r, .Active)
+    assert !t.is_parked(r)
+    assert t.pop_dirty_effect() == .Some(eff)
+}
+
+test "batch coalesces notifications" {
+    let t = Topology.new()
+    let store: Store<i32> = Store.new()
+    let a = store.signal(mut t, 1)
+    let eff = t.effect()
+    let .Some(s0) = t.begin_eval(eff) else { assert false; return }
+    let _ = store.get_cloned(mut t, a)
+    t.end_eval(s0, .Changed)
+
+    t.begin_batch()
+    let e0 = t.exec_epoch()
+    assert store.set(mut t, a, 2)
+    assert store.set(mut t, a, 3)
+    assert t.exec_epoch() == e0
+    assert t.end_batch()
+    assert t.pop_dirty_effect() == .Some(eff)
+    assert t.pop_dirty_effect() is .None
+}
+
+test "the topology counts its nodes and lists them" {
+    let t = Topology.new()
+    let _ = t.signal()
+    let st = t.stats()
+    assert st.active_nodes == 1
+    let snap = t.snapshot()
+    assert snap.len() == 1
+}

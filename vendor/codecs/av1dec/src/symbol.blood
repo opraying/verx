@@ -1,0 +1,240 @@
+namespace av1dec
+
+// The symbol decoder: a multi-symbol range decoder whose probabilities adapt.
+
+/// The window on the bytes of a tile. `dif` holds the next bits, whose top 16 are compared with the
+/// range; bits past the end of the tile read as ones. Loops that read many symbols keep a copy in a
+/// local, which stays in registers.
+@derive(Copy)
+struct Window {
+    at: u64 = 0
+    dif: u64 = 0x7fff_ffff_ffff_ffff
+    range: u64 = 0x8000
+    /// Bits left before the window needs more bytes.
+    count: i64 = -15
+}
+
+/// The symbol decoder of one tile. `probs` is the whole set of adaptive probabilities, laid out as in
+/// `CDF_MODES`.
+struct Symbols {
+    data: Vec<u8>
+    w: Window = Window {}
+    adapt: bool = true
+    probs: Vec<u16> = []
+}
+
+fn Symbols.new(data: [u8], move probs: Vec<u16>, adapt: bool) -> Symbols {
+    let s = Symbols { data: std.slice.to_vec(data), probs: move probs, adapt }
+    s.w.refill(s.data)
+    s
+}
+
+@inline(always)
+@overflow(wrap)
+fn Window.refill(mut w: Window, data: [u8]) {
+    if w.at + 8 <= data.len() {
+        let shift = (40 - w.count).to_u64()
+        let n = (shift >> 3) + 1
+        w.dif ^= (std.bytes.load_u64_be(data, w.at) >> (64 - 8 * n)) << (shift & 7)
+        w.at += n
+        w.count += (8 * n).to_i64()
+    }
+    else { w = last_bytes(w, data) }
+}
+
+@inline(never)
+@overflow(wrap)
+fn last_bytes(w: Window, data: [u8]) -> Window {
+    let out = w
+    let shift = 40 - w.count
+    while shift >= 0 && out.at < data.len() {
+        out.dif ^= data[out.at].to_u64() << shift.to_u64()
+        out.at += 1
+        shift -= 8
+    }
+    // Past the end the window is full of ones for good.
+    out.count = if out.at >= data.len() && shift >= 0 { 1i64 << 60 } else { 40 - shift }
+    out
+}
+
+/// Takes the part of the range that starts at `low` and is `range` wide.
+@inline(always)
+@overflow(wrap)
+fn Window.settle(mut w: Window, data: [u8], low: u64, range: u64) {
+    let d = range.leading_zeros() - 48
+    w.dif = ((w.dif - (low << 48) + 1) << d) - 1
+    w.range = range << d
+    w.count -= d.to_i64()
+    if w.count < 0 { w.refill(data) }
+}
+
+/// Reads a symbol of `n` values, whose probabilities start at `at`, and adapts them.
+@inline
+@overflow(wrap)
+fn Symbols.symbol(mut s: Symbols, at: u64, n: u64) -> u64 {
+    let w = s.w
+    let c = w.dif >> 48
+    let r = w.range >> 8
+    let last = n - 1
+    let v = w.range
+    let u = v
+    let val: u64 = 0
+    {
+        let p = s.probs[at..at + n]
+        loop {
+            u = v
+            v = ((r * (p[val].to_u64() >> 6)) >> 1) + 4 * (last - val)
+            if c >= v || val >= last { break }
+            val += 1
+        }
+        if val == last { v = 0 }
+    }
+    w.settle(s.data, v, u - v)
+    s.w = w
+    if s.adapt {
+        if at + 16 <= s.probs.len() { adapt_16(mut s.probs.slice_mut(at, at + 16), val, last) }
+        else { adapt(mut s.probs.slice_mut(at, at + n), val, last) }
+    }
+    val
+}
+
+/// `symbol` for four values, the size that nearly all levels have, without a loop over them.
+@inline(always)
+@overflow(wrap)
+fn Window.symbol_4(mut w: Window, data: [u8], mut p: [u16], learn: bool) -> u64 {
+    let c = w.dif >> 48
+    let r = w.range >> 8
+    let p0 = p[0]
+    let p1 = p[1]
+    let p2 = p[2]
+    let v0 = ((r * (p0.to_u64() >> 6)) >> 1) + 12
+    let v1 = ((r * (p1.to_u64() >> 6)) >> 1) + 8
+    let v2 = ((r * (p2.to_u64() >> 6)) >> 1) + 4
+    let past0 = c < v0
+    let past1 = c < v1
+    let past2 = c < v2
+    let val = (if past0 { 1u64 } else { 0u64 }) + (if past1 { 1u64 } else { 0u64 }) + (if past2 { 1u64 } else { 0u64 })
+    let high = if past2 { v2 } else if past1 { v1 } else if past0 { v0 } else { w.range }
+    let low = if past2 { 0u64 } else if past1 { v2 } else if past0 { v1 } else { v0 }
+    w.settle(data, low, high - low)
+    if learn {
+        let count = p[3]
+        let rate = 5 + (count >> 4)
+        p[0] = if past0 { p0 + ((32768 - p0) >> rate) } else { p0 - (p0 >> rate) }
+        p[1] = if past1 { p1 + ((32768 - p1) >> rate) } else { p1 - (p1 >> rate) }
+        p[2] = if past2 { p2 + ((32768 - p2) >> rate) } else { p2 - (p2 >> rate) }
+        p[3] = count + (if count < 32 { 1u16 } else { 0u16 })
+    }
+    val
+}
+
+/// `adapt` for all at once. What follows the `last` ones stays as it is. No probability is 32768, so all
+/// fit in 15 bits.
+@inline(always)
+@overflow(wrap)
+fn adapt_16(mut p: [u16], val: u64, last: u64) {
+    let count = p[last]
+    let shift = (4 + (count >> 4) + (if last > 2 { 1u16 } else { 0u16 })).to_i16()
+    let rate = std.simd.i16x16.splat(shift)
+    let raw: [i16; 16] = [0; 16]
+    for i in 0..16 { raw[i] = p[i].to_i16() }
+    let v = std.simd.i16x16.from_array(raw)
+    let place = std.simd.i16x16.from_array([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15])
+    // What is left up to 32768, rounded down after the shift, from the other side.
+    let more = v - ((v + std.simd.i16x16.splat(-32768 + (1i16 << shift) - 1)) >> rate)
+    let new = std.simd.i16x16.select(place < std.simd.i16x16.splat(val.to_i16()), more, v - (v >> rate))
+    let kept = std.simd.i16x16.select(place < std.simd.i16x16.splat(last.to_i16()), new, v).to_array()
+    for i in 0..16 { p[i] = kept[i].to_u16() }
+    p[last] = count + (if count < 32 { 1u16 } else { 0u16 })
+}
+
+@inline
+@overflow(wrap)
+fn adapt(mut p: [u16], val: u64, last: u64) {
+    let count = p[last]
+    let rate = 4 + (count >> 4) + (if last > 2 { 1u16 } else { 0u16 })
+    for i in 0..last {
+        p[i] = if i < val { p[i] + ((32768 - p[i]) >> rate) } else { p[i] - (p[i] >> rate) }
+    }
+    p[last] = count + (if count < 32 { 1u16 } else { 0u16 })
+}
+
+/// Reads a flag whose probability is at `at`, and adapts it.
+@inline
+@overflow(wrap)
+fn Symbols.flag(mut s: Symbols, at: u64) -> bool {
+    let p = s.probs[at]
+    let w = s.w
+    let one = w.bool_of(s.data, p.to_u64())
+    s.w = w
+    if s.adapt {
+        let count = s.probs[at + 1]
+        let rate = 4 + (count >> 4)
+        s.probs[at] = if one { p + ((32768 - p) >> rate) } else { p - (p >> rate) }
+        s.probs[at + 1] = count + (if count < 32 { 1u16 } else { 0u16 })
+    }
+    one
+}
+
+@inline(always)
+@overflow(wrap)
+fn Window.bool_of(mut w: Window, data: [u8], p: u64) -> bool {
+    let v = (((w.range >> 8) * (p >> 6)) >> 1) + 4
+    let one = (w.dif >> 48) < v
+    w.settle(data, if one { 0 } else { v }, if one { v } else { w.range - v })
+    one
+}
+
+/// A flag that is set with the odds `p`, which do not adapt.
+@inline
+fn Symbols.odds(mut s: Symbols, p: u64) -> bool {
+    let w = s.w
+    let one = w.bool_of(s.data, p)
+    s.w = w
+    one
+}
+
+/// A bit of even odds.
+@inline
+fn Symbols.bit(mut s: Symbols) -> u64 { if s.odds(16384) { 1 } else { 0 } }
+
+/// `n` bits of even odds, most significant first.
+fn Symbols.bits(mut s: Symbols, n: u64) -> u64 {
+    let v: u64 = 0
+    for _ in 0..n { v = v << 1 | s.bit() }
+    v
+}
+
+/// A number below `n` with shorter codes for the smaller values.
+fn Symbols.below(mut s: Symbols, n: u64) -> u64 {
+    if n <= 1 { return 0 }
+    let w = floor_log2(n) + 1
+    let m = (1u64 << w) - n
+    let v = s.bits(w - 1)
+    if v < m { v } else { (v << 1) - m + s.bit() }
+}
+
+/// The default probabilities for a frame of quantizer index `q`.
+fn default_probs(q: i32) -> Vec<u16> {
+    let v = std.slice.to_vec(CDF_MODES)
+    for x in coef_defaults(q) { v.push(x) }
+    v
+}
+
+fn coef_defaults(q: i32) -> Vec<u16> {
+    if q <= 20 { std.slice.to_vec(CDF_COEF0) }
+    else if q <= 60 { std.slice.to_vec(CDF_COEF1) }
+    else if q <= 120 { std.slice.to_vec(CDF_COEF2) }
+    else { std.slice.to_vec(CDF_COEF3) }
+}
+
+/// Clears the adaptation counters, as saving the probabilities of a frame does.
+fn clear_counters(mut p: Vec<u16>) {
+    let at: u64 = 0
+    for i in 0..CDF_RUNS.len() / 2 {
+        for _ in 0..CDF_RUNS[2 * i + 1] {
+            at += CDF_RUNS[2 * i].to_u64()
+            p[at - 1] = 0
+        }
+    }
+}

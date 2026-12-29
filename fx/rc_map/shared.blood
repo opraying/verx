@@ -1,0 +1,140 @@
+namespace fx.rc_map
+
+/// An `RcMap` for several threads. A resource is made once, while whoever else asks for the same key waits, and others
+/// go on. It is borrowed for the length of a closure, by any number of threads at once, so `T`
+/// must allow that: what is marked `linear` doesn't, but a struct with a part that must be given back, such as a `Channel`, does.
+///
+/// Each thread has its own handle, from `share`, and gives it back with `release`. A `fork` can also borrow one.
+pub struct SharedRcMap<K, T> { priv inside: fx.lock.Lock<Inside<K, T>> }
+priv struct Inside<K, T> { map: RcMap<K, std.sync.Shared<T>>, making: Vec<Making<K>> }
+/// Somebody makes the resource for this key.
+priv struct Making<K> { key: K, done: fx.deferred.Deferred<bool> }
+priv enum Turn<T> { Ready { lease: Lease, value: std.sync.Shared<T> }, Wait { done: fx.deferred.Deferred<bool> }, Make { done: fx.deferred.Deferred<bool> } }
+
+/// `idle` is as for `new`. There is no thread that waits for the time to be over: what is due is closed by the next one who
+/// uses any resource, or by `expire`.
+pub fn shared<K: std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(idle: Option<std.time.Duration> = .Some(std.time.nanos(0))) -> SharedRcMap<K, T> {
+    SharedRcMap { inside: fx.lock.new<Inside<K, T>>(Inside { map: new<K, std.sync.Shared<T>>(idle), making: Vec.new_linear<Making<K>>() }) }
+}
+pub fn SharedRcMap.share<K: std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(m: SharedRcMap<K, T>) -> SharedRcMap<K, T> { SharedRcMap { inside: m.inside.share() } }
+/// Gives the handle back. The last one gets all that is left, to close it.
+pub fn SharedRcMap.release<K: std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(move m: SharedRcMap<K, T>) -> Vec<T> {
+    let SharedRcMap { inside } = move m
+    match inside.release() {
+        .Some(last) => {
+            let Inside { map, making } = move last
+            Vec.drain_with(move making) { move x => made<K>(move x) }
+            owned<T>(map.close())
+        }
+        .None => Vec.new_linear<T>()
+    }
+}
+priv fn made<K: std.Storable>(move x: Making<K>) { let Making { done, .. } = move x; done.release() }
+/// The resources themselves. Nobody else has a handle of what comes out of the map.
+priv fn owned<T: ?Discard + std.Portable + std.Shareable>(move all: Vec<std.sync.Shared<T>>) -> Vec<T> {
+    let all = move all
+    let out: Vec<T> = Vec.new_linear()
+    loop { match all.try_pop() { .Some(x) => out.push_linear(alone<T>(move x)), .None => break } }
+    Vec.drain_with(move all) { move x => unused_one<T>(move x) }
+    out
+}
+priv fn alone<T: ?Discard + std.Portable + std.Shareable>(move x: std.sync.Shared<T>) -> T { match std.sync.Shared.try_unwrap<T>(move x) { .Ok(v) => move v, .Err(again) => { unused(false); alone<T>(move again) } } }
+priv fn unused_one<T: ?Discard + std.Portable + std.Shareable>(move x: std.sync.Shared<T>) { unused(false); unused_one<T>(move x) }
+priv fn shut<T: ?Discard + std.Portable + std.Shareable>(move all: Vec<T>, close: |move T| -> () from {}) {
+    let all = move all
+    loop { match all.try_pop() { .Some(x) => close(move x), .None => break } }
+    Vec.drain_with(move all) { move x => undone<T>(move x) }
+}
+priv fn undone<T: ?Discard>(move x: T) { unused(false); undone<T>(move x) }
+
+/// Runs `body` with the resource for `k`, from `make` if there is none. Afterwards `close` gets those that nobody has any more.
+/// All three run outside of the lock. `make` must not ask for the same key: that would wait forever.
+/// If `make` fails, whoever waited for it tries for itself. Fails when the scope around it is cancelled while it waits.
+///
+/// `files.try_use(path, open, close) { f => f.read_all() }`
+pub fn SharedRcMap.try_use<K: std.Eq + std.Clone + std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable, X, R>(m: SharedRcMap<K, T>, k: K, make: |K| -> Result<T, X>, close: |move T| -> () from {}, body: |T| -> R from {}) -> Result<R, X> needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    m.expire(close)
+    loop {
+        match m.turn(k) {
+            .Ready { lease, value } => {
+                let r = value.with(body)
+                m.back(move lease, move value, close)
+                return .Ok(r)
+            }
+            .Wait { done } => { defer (move done).release(); let _ = done.wait()? }
+            .Make { done } => match make(k) {
+                .Ok(x) => {
+                    let value = std.sync.Shared.new<T>(move x)
+                    let lease = m.keep(k, value.share(), close)
+                    m.end_making(k, move done)
+                    let r = value.with(body)
+                    m.back(move lease, move value, close)
+                    return .Ok(r)
+                }
+                .Err(e) => { m.end_making(k, move done); return .Err(e) }
+            }
+        }
+    }
+}
+/// Like `try_use`, when making it can't fail.
+pub fn SharedRcMap.use_<K: std.Eq + std.Clone + std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable, R>(m: SharedRcMap<K, T>, k: K, make: |K| -> T, close: |move T| -> () from {}, body: |T| -> R from {}) -> R needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    loop { match m.try_use(k, |x: K| -> Result<T, std.tasks.NoError> { .Ok(make(x)) }, close, body)? { .Ok(r) => break r, .Err(_) => () } }
+}
+priv fn SharedRcMap.turn<K: std.Eq + std.Clone + std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(m: SharedRcMap<K, T>, k: K) -> Turn<T> {
+    let held = m.inside.take()
+    let turn = held.value.turn_of(k)
+    m.inside.put(move held)
+    turn
+}
+priv fn Inside.turn_of<K: std.Eq + std.Clone + std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(mut s: Inside<K, T>, k: K) -> Turn<T> {
+    match s.map.get(k) { .Some(lease) => { let value = RcMap.with<K, std.sync.Shared<T>, std.sync.Shared<T>>(s.map, lease, |v: std.sync.Shared<T>| -> std.sync.Shared<T> { v.share() }); return .Ready { lease: move lease, value: move value } }, .None => () }
+    for i in 0..s.making.len() { if s.making[i].key == k { return .Wait { done: s.making[i].done.share() } } }
+    let done = fx.deferred.new<bool>()
+    s.making.push_linear(Making { key: k.clone(), done: done.share() })
+    .Make { done: move done }
+}
+priv fn SharedRcMap.keep<K: std.Eq + std.Clone + std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(m: SharedRcMap<K, T>, k: K, move value: std.sync.Shared<T>, close: |move T| -> () from {}) -> Lease {
+    let held = m.inside.take()
+    let (lease, old) = held.value.map.put(k, move value)
+    m.inside.put(move held)
+    match move old { .Some(x) => close(alone<T>(move x)), .None => () }
+    lease
+}
+priv fn SharedRcMap.end_making<K: std.Eq + std.Clone + std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(m: SharedRcMap<K, T>, k: K, move done: fx.deferred.Deferred<bool>) {
+    let held = m.inside.take()
+    let n = held.value.making.len()
+    for i in 0..n {
+        if held.value.making[i].key != k { continue }
+        held.value.making.swap(i, n - 1)
+        match held.value.making.try_pop() { .Some(x) => made<K>(move x), .None => () }
+        break
+    }
+    m.inside.put(move held)
+    let _ = done.complete(true)
+    done.release()
+}
+priv fn SharedRcMap.back<K: std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(m: SharedRcMap<K, T>, move lease: Lease, move value: std.sync.Shared<T>, close: |move T| -> () from {}) needs { std.sys.Clock } {
+    // Its own handle goes first, so that the one in the map is the last.
+    std.sync.Shared.release_with(move value, close)
+    let now = std.sys.Clock.now()
+    let held = m.inside.take()
+    let last = held.value.map.give_back(move lease, now)
+    m.inside.put(move held)
+    match move last { .Some(x) => close(alone<T>(move x)), .None => () }
+}
+/// Closes those that nobody has had for as long as they are kept.
+pub fn SharedRcMap.expire<K: std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(m: SharedRcMap<K, T>, close: |move T| -> () from {}) needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let held = m.inside.take()
+    let due = held.value.map.expire(now)
+    m.inside.put(move held)
+    shut<T>(owned<T>(move due), close)
+}
+/// The next one who asks for `k` gets a new resource. The old one is closed when nobody has it any more.
+pub fn SharedRcMap.forget<K: std.Eq + std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(m: SharedRcMap<K, T>, k: K, close: |move T| -> () from {}) {
+    let held = m.inside.take()
+    let old = held.value.map.forget(k)
+    m.inside.put(move held)
+    match move old { .Some(x) => close(alone<T>(move x)), .None => () }
+}
+pub fn SharedRcMap.has<K: std.Eq + std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(m: SharedRcMap<K, T>, k: K) -> bool { let held = m.inside.take(); let r = held.value.map.has(k); m.inside.put(move held); r }

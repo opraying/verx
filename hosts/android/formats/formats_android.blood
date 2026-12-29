@@ -1,0 +1,195 @@
+/// Numbers, dates, lists and names as they are written where the reader lives, by the ICU that is in Android. What it knows of the
+/// newest currencies and countries depends on how old the phone is.
+///
+/// ```blood
+/// provide { jni.Android, formats_android.System } { app() }
+/// ```
+namespace formats_android
+
+pub layer System: formats.Formats needs { jni.Runtime } {
+    let last: std.sync.Mutex<Last> = std.sync.Mutex.new(Last {});
+    defer forget(last);
+    fn number(x: f64, locale: str, d: formats.Digits) -> str { number_as(x, locale, d) }
+    fn number_in(text: str, locale: str) -> Option<f64> { number_from(text, locale) }
+    fn date(t: std.time.Timestamp, locale: str, w: formats.When) -> str { date_as(t, locale, w) }
+    fn from_now(count: i64, unit: formats.Unit, locale: str, words: bool) -> str { from_now_as(count, unit, locale, words) }
+    fn list(items: [str], locale: str) -> str { list_as(items, locale) }
+    fn name_of(what: formats.Named, code: str, locale: str) -> Option<str> { name_as(what, code, locale) }
+    fn compare(a: str, b: str, locale: str, o: formats.Order) -> i64 { last.with { mut l => l.compare(a, b, locale, o) } }
+    fn words(text: str, locale: str) -> Vec<str> { parts_of(text, locale, true) }
+    fn sentences(text: str, locale: str) -> Vec<str> { parts_of(text, locale, false) }
+    fn languages() -> Vec<str> {
+        let all = android.os.LocaleList.adjusted_default()
+        let tags = all.get().to_language_tags()
+        all.release()
+        [t.clone() for t in tags.split(",") if !t.is_empty()]
+    }
+}
+
+fn place(locale: str) -> jni.Owned<android.icu.util.ULocale> needs { jni.Runtime } { if locale.is_empty() { android.icu.util.ULocale.default() } else { android.icu.util.ULocale.for_language_tag(locale) } }
+
+fn number_as(x: f64, locale: str, d: formats.Digits) -> str needs { jni.Runtime } {
+    let l = place(locale)
+    let f = match d.style {
+        .Plain => android.icu.text.NumberFormat.instance_with_in_locale_u_locale(l.get())
+        .Money(_) => android.icu.text.NumberFormat.currency_instance_with_in_locale_u_locale(l.get())
+        .Percent => android.icu.text.NumberFormat.percent_instance_with_in_locale_u_locale(l.get())
+    }
+    l.release()
+    defer f.release()
+    if d.style is .Money(code) {
+        if currency(code) is .Some(r) { f.get().set_currency(.Some(jni.Handle.wrap<android.icu.util.Currency>(r))); jni.release_ref(r) }
+    }
+    if d.least is .Some(n) { f.get().set_minimum_fraction_digits(n.to_i32()) }
+    if d.most is .Some(n) { f.get().set_maximum_fraction_digits(n.to_i32()) } else if d.style is .Plain { f.get().set_maximum_fraction_digits(std.num.max(3u64, d.least ?? 0).to_i32()) }
+    f.get().set_grouping_used(d.groups)
+    // `BigDecimal.ROUND_HALF_UP`.
+    f.get().set_rounding_mode(4)
+    f.get().format_with_double(x) ?? "$x"
+}
+
+/// Owned. It throws at what is not three letters.
+fn currency(code: str) -> Option<jni.Ref> needs { jni.Runtime } {
+    let made: Option<jni.Ref> = .None
+    try { jni.attempt() { made = .Some(android.icu.util.Currency.instance(code).into_ref()) }? } catch { jni.Thrown { .. } => return .None }
+    made
+}
+
+fn number_from(text: str, locale: str) -> Option<f64> needs { jni.Runtime } {
+    let what = std.text.trim(text)
+    if what.is_empty() { return .None }
+    let l = place(locale)
+    let f = android.icu.text.NumberFormat.instance_with_in_locale_u_locale(l.get())
+    l.release()
+    let at = android.java.text.ParsePosition.new(0)
+    let got = f.get().parse_with_parse_position(what, at.get())
+    // It stops at what is no number any more.
+    let whole = at.get().index().to_u64() == units_in(what)
+    at.release()
+    f.release()
+    let out: Option<f64> = if got is .Some(n) && whole { try { .Some(std.num.parse_f64(ui_android.words_of(jni.Handle.handle(n.get())))?) } catch { std.Malformed { .. } => .None } } else { .None }
+    let _ = jni.release_some(move got)
+    out
+}
+
+fn style_of(l: formats.Long) -> i32 { match l { .No => android.icu.text.DateFormat.NONE, .Short => android.icu.text.DateFormat.SHORT, .Medium => android.icu.text.DateFormat.MEDIUM, .Long => android.icu.text.DateFormat.LONG, .Full => android.icu.text.DateFormat.FULL } }
+
+fn date_as(t: std.time.Timestamp, locale: str, w: formats.When) -> str needs { jni.Runtime } {
+    if w.day == .No && w.time == .No { return "" }
+    let l = place(locale)
+    let f = if w.time == .No { android.icu.text.DateFormat.date_instance_with_style_locale(style_of(w.day), l.get()) } else if w.day == .No { android.icu.text.DateFormat.time_instance_with_style_locale(style_of(w.time), l.get()) } else { android.icu.text.DateFormat.date_time_instance_with_date_style_time_style_locale(style_of(w.day), style_of(w.time), l.get()) }
+    l.release()
+    defer f.release()
+    if !w.zone.is_empty() {
+        let z = android.icu.util.TimeZone.time_zone(w.zone)
+        if z.get().id() != .Some(android.icu.util.TimeZone.UNKNOWN_ZONE_ID) { f.get().set_time_zone(z.get()) }
+        z.release()
+    }
+    let d = android.java.util.Date.new_with_date(std.i64.div_floor(t.ns, 1000000))
+    let out = f.get().format(d.get()) ?? ""
+    d.release()
+    out
+}
+
+fn from_now_as(count: i64, unit: formats.Unit, locale: str, words: bool) -> str needs { jni.Runtime } {
+    let l = place(locale)
+    let f = android.icu.text.RelativeDateTimeFormatter.instance_with_locale(l.get())
+    l.release()
+    defer f.release()
+    let u: android.icu.text.RelativeDateTimeFormatterRelativeDateTimeUnit = match unit { .Second => .Second, .Minute => .Minute, .Hour => .Hour, .Day => .Day, .Week => .Week, .Month => .Month, .Year => .Year }
+    (if words { f.get().format_with_offset(count.to_f64(), u) } else { f.get().format_numeric(count.to_f64(), u) }) ?? ""
+}
+
+fn list_as(items: [str], locale: str) -> str needs { jni.Runtime } {
+    if items.len == 0 { return "" }
+    let l = place(locale)
+    let f = android.icu.text.ListFormatter.instance_with_locale(l.get())
+    l.release()
+    let all = android.java.util.ArrayList.new()
+    let into: android.java.util.Collection = jni.Handle.wrap(jni.Handle.handle(all.get()))
+    for i in items { let s = jni.text(i); let _ = into.add(s.get()); s.release() }
+    let out = f.get().format(all.get()) ?? ""
+    all.release()
+    f.release()
+    out
+}
+
+fn name_as(what: formats.Named, code: str, locale: str) -> Option<str> needs { jni.Runtime } {
+    if code.is_empty() { return .None }
+    let l = place(locale)
+    let got: Option<str> = if what == .Currency {
+        let here = android.java.util.Locale.for_language_tag(l.get().to_language_tag() ?? "en")
+        let name: Option<str> = if currency(code) is .Some(r) { let n = jni.Handle.wrap<android.icu.util.Currency>(r).display_name_with_locale(here.get()); jni.release_ref(r); n } else { .None }
+        here.release()
+        name
+    } else {
+        let names = android.icu.text.LocaleDisplayNames.instance(l.get())
+        let name: Option<str> = match what {
+            // "zh-Hans" is more than a language.
+            .Language => if code.contains("-") { let c = android.icu.util.ULocale.for_language_tag(code); let n = names.get().locale_display_name_with_locale(c.get()); c.release(); n } else { names.get().language_display_name(code) }
+            .Country => names.get().region_display_name(code)
+            .Script => names.get().script_display_name(code)
+            .Currency => .None
+        }
+        names.release()
+        name
+    }
+    l.release()
+    // The system gives an unknown code back.
+    if got is .Some(n) && !n.is_empty() && std.text.lower(n) != std.text.lower(code) { .Some(n.clone()) } else { .None }
+}
+
+/// A collator takes a while to make, and is asked again and again when a list is put in order.
+struct Last { tag: str = "", it: Option<jni.Ref> = .None }
+
+fn forget(last: std.sync.Mutex<Last>) needs { jni.Runtime } { last.with { mut l => if l.it is .Some(r) { jni.release_ref(r) }; l.it = .None } }
+
+fn Last.compare(mut l: Last, a: str, b: str, locale: str, o: formats.Order) -> i64 needs { jni.Runtime } {
+    let tag = "$locale ${o.numbers} ${o.same_case} ${o.same_accents}"
+    if l.it is .None || l.tag != tag {
+        if l.it is .Some(r) { jni.release_ref(r) }
+        l.it = .Some(collator(locale, o))
+        l.tag = tag
+    }
+    let .Some(r) = l.it else { return 0 }
+    jni.Handle.wrap<android.icu.text.Collator>(r).compare(a, b).to_i64()
+}
+
+/// How it is to compare is said in the name of the locale, as Unicode has it: "de-u-kn-true-ks-level3".
+fn collator(locale: str, o: formats.Order) -> jni.Ref needs { jni.Runtime } {
+    let l = place(locale)
+    let name = l.get().to_language_tag() ?? "en"
+    l.release()
+    let level = if o.same_accents { "level1" } else if o.same_case { "level2" } else { "level3" }
+    let how = "${if o.numbers { "-kn-true" } else { "" }}-ks-$level${if o.same_accents && !o.same_case { "-kc-true" } else { "" }}"
+    let made = android.icu.util.ULocale.for_language_tag(if name.contains("-u-") { "$name$how" } else { "$name-u$how" })
+    let c = android.icu.text.Collator.instance_with_locale(made.get())
+    made.release()
+    c.into_ref()
+}
+
+/// In the units that Java counts in, of 16 bits.
+fn units_in(text: str) -> u64 { let n: u64 = 0; for i in 0..text.len() { n += units_of(text.byte(i)) }; n }
+/// A letter counts at its first byte, twice if it has four.
+fn units_of(b: u8) -> u64 { if b >= 128 && b < 192 { 0 } else if b >= 240 { 2 } else { 1 } }
+
+fn parts_of(text: str, locale: str, words: bool) -> Vec<str> needs { jni.Runtime } {
+    if text.is_empty() { return [] }
+    let l = place(locale)
+    let b = if words { android.icu.text.BreakIterator.word_instance_with_where_u_locale(l.get()) } else { android.icu.text.BreakIterator.sentence_instance_with_where_u_locale(l.get()) }
+    l.release()
+    defer b.release()
+    b.get().set_text(text)
+    let out: Vec<str> = []
+    let _ = b.get().first()
+    let (from, to, units): (u64, u64, u64) = (0, 0, 0)
+    while true {
+        let next = b.get().next()
+        if next == android.icu.text.BreakIterator.DONE { break }
+        while to < text.len() && (units < next.to_u64() || units_of(text.byte(to)) == 0) { units += units_of(text.byte(to)); to += 1 }
+        // Between the words are spaces and signs.
+        if !words || b.get().rule_status() >= android.icu.text.BreakIterator.WORD_NONE_LIMIT { out.push("${text[from..to]}") }
+        from = to
+    }
+    out
+}

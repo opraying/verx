@@ -1,0 +1,428 @@
+/// Boxes in a text. A `TextBlock` has no room for them, so a text with boxes is a `RichTextBlock` in its place, and in that stands something empty for
+/// each box, as wide as the box: the box itself is an element of its own that is put over it.
+///
+/// WinUI makes a line higher for what stands on it, but not for what hangs below: the empty thing always stands on the line of the letters. What a box needs
+/// below, the next line gets above. If nothing on that line is so high, something without any width is put behind its first word.
+namespace ui_winui
+
+/// What such a text looks like on the screen: how wide it is laid out, and to which part of the text each piece belongs.
+struct Flow { width: f64, parts: Vec<Option<u64>> }
+
+/// How its lines are, before they are made higher: on which of them each box is, how many there are, and how wide all of it is.
+struct Broken { boxes: Vec<(u64, ui_host.BoxRoom)>, count: u64, width: f64, baseline: f64 }
+
+/// How the lines stand. `flat` if every box has room in its line as it is.
+struct Stack {
+    flat: bool
+    /// How high WinUI has them.
+    line: f64
+    /// How far up something has to reach in each line, or 0 if the letters are enough.
+    rises: Vec<f64>
+    height: f64
+    /// Where the letters of the first line stand, and how much further down that is than WinUI has it by itself.
+    first: f64
+    drop: f64
+}
+
+/// Lines of a text that are `line` high and have letters like `font`, as CSS has them: the letters in the middle of the line, and the line as high as it
+/// has to be for its boxes.
+fn stack_of(b: Broken, line: f64, font: Line) -> Stack {
+    let half = (line - font.height) / 2.0
+    let (up, down) = (font.baseline + half, line - font.baseline - half)
+    let flat = !b.boxes.any({ p => p.0 < b.count && (p.1.height - p.1.below > up + 0.01 || p.1.below > down + 0.01) })
+    if flat { return Stack { flat, line, rises: [0.0 for _ in 0..b.count], height: line * b.count.to_f64(), first: up, drop: up - b.baseline } }
+    // Where lines may be of any height WinUI has none that is lower than its letters.
+    if half < 0.0 { return stack_of(Broken { boxes: b.boxes.clone(), count: b.count, width: b.width, baseline: font.baseline }, font.height, font) }
+    let under = font.height - font.baseline
+    let rises: Vec<f64> = []
+    let (height, first, left) = (0.0f64, up, 0.0f64)
+    for k in 0..b.count {
+        let (above, below) = (up, down)
+        for (n, r) in b.boxes { if n == k { above = above.max(r.height - r.below); below = below.max(r.below) } }
+        height += above + below
+        if k == 0 { first = above }
+        // From where the letters stand here to where they do in the line before, less what that has below them already.
+        let rise = if k == 0 { above - half } else { above + left }
+        rises.push(if rise > font.baseline + 0.01 { rise } else { 0.0 })
+        let high = rise.max(font.baseline)
+        left = below - (line - high).max(under)
+    }
+    Stack { flat, line, rises, height, first, drop: half }
+}
+
+fn has_boxes(runs: [ui_host.Run]) -> bool { runs.any({ r => r.room is .Some(_) }) }
+
+/// A text of its own look, for its boxes. `on` is one that is on the screen.
+fn Host.dress_flow(mut h: Host, t: winui.RichTextBlock, v: fabric.NodeVisuals, line: f64, flat: bool) needs { Kit } fails { win32.Error } {
+    let size = v.font_size ?? fabric.DEFAULT_FONT_SIZE
+    t.set_font_size(size)?
+    t.set_font_family(as_a<winui.FontFamily>(h.font(v.look.font)?))?
+    t.set_font_weight(windows_core.FontWeight { weight: std.num.clamp(v.font_weight ?? 400, 1, 999).to_u16() })?
+    t.set_font_style(if v.look.italic { .Italic } else { .Normal })?
+    t.set_character_spacing(std.f64.round((v.letter_spacing ?? 0.0) / size * 1000.0).to_i32())?
+    t.set_text_wrapping(wrapping_of(v, .Text))?
+    t.set_text_alignment(alignment_of(v))?
+    t.set_line_height(line)?
+    t.set_line_stacking_strategy(if flat { .BlockLineHeight } else { .MaxHeight })?
+    t.set_text_decorations(lines_of(v))?
+    if h.asks_features() { h.set_features(t, v.look.font, v.look.tabular)? } else { winui.Typography.set_numeral_alignment(t, if v.look.tabular { .Tabular } else { .Normal })? }
+}
+
+/// Nothing to be seen, but it takes room in a line.
+fn append_room(parts: winui.InlineCollection, width: f64, height: f64) needs { Kit } fails { win32.Error } {
+    let e = winui.Border.new()?
+    defer e.release()
+    e.get().as_framework_element().set_width(width.max(0.0))?
+    e.get().as_framework_element().set_height(height)?
+    e.get().as_ui_element().set_is_hit_test_visible(false)?
+    let c = winui.InlineUiContainer.new()?
+    defer c.release()
+    c.get().set_child(e.get())?
+    parts.append(c.get())?
+}
+
+/// How high the room for a box is that has enough in its line. Its lower edge says where the letters stand.
+const LOW: f64 = 1.0
+
+/// A text that is only measured, with nothing in it yet.
+fn Host.flow_ruler(mut h: Host, v: fabric.NodeVisuals, line: f64) -> (win32.Owned<winui.RichTextBlock>, win32.Owned<winui.InlineCollection>) needs { Kit } fails { win32.Error } {
+    let t = winui.RichTextBlock.new()?
+    defer t.release()
+    t.get().as_ui_element().set_use_layout_rounding(false)?
+    t.get().set_is_text_scale_factor_enabled(false)?
+    h.dress_flow(t.get(), v, line, true)?
+    let p = winui.Paragraph.new()?
+    defer p.release()
+    let blocks = t.get().blocks()?
+    defer blocks.release()
+    blocks.get().append(p.get())?
+    let parts = p.get().inlines()?
+    (t.share(), move parts)
+}
+
+fn size_of_flow(t: winui.RichTextBlock, width: f64) -> winrt.Size needs { Kit } fails { win32.Error } {
+    let e = t.as_ui_element()
+    e.measure(winrt.Size { width: width.min(1.0e6).to_f32(), height: 1.0e6 })?
+    e.desired_size()?
+}
+
+fn lines_high(size: winrt.Size, line: f64) -> u64 { std.f64.round(size.height.to_f64() / line).max(1.0).to_u64() }
+
+/// How high a line of this text is, and its font.
+fn Host.line_in(mut h: Host, v: fabric.NodeVisuals) -> (f64, Line) needs { Kit } fails { win32.Error } {
+    let font = h.line_of(v, .Text)?
+    (match v.line_height { .Some(l) if l > 0.0 => l, _ => font.height }, font)
+}
+
+/// Breaks the text into lines of this width. WinUI says of an element that is not on the screen only how large it is, so the text is put together piece by
+/// piece: with a box at its end, it is as many lines high as the box is down.
+fn Host.break_flow(mut h: Host, runs: [ui_host.Run], v: fabric.NodeVisuals, width: f64) -> Broken needs { Kit } fails { win32.Error } {
+    let (line, _) = h.line_in(v)?
+    let (t, parts) = h.flow_ruler(v, line)?
+    defer t.release()
+    defer parts.release()
+    let boxes: Vec<(u64, ui_host.BoxRoom)> = []
+    for r in runs {
+        if r.room is .Some(room) {
+            append_room(parts.get(), room.width, LOW)?
+            boxes.push((lines_high(size_of_flow(t.get(), width)?, line) - 1, room))
+        } else { h.append_run(parts.get(), r, r.visuals.look.shown(r.text), v, false)? }
+    }
+    let count = lines_high(size_of_flow(t.get(), width)?, line)
+    if v.max_lines is .Some(most) && most > 0 && count > most.to_u64() {
+        count = most.to_u64()
+        t.get().set_max_lines(most)?
+    }
+    let size = size_of_flow(t.get(), width)?
+    Broken { boxes, count, width: size.width.to_f64(), baseline: t.get().baseline_offset()? }
+}
+
+/// Where something may be put into the text without a line breaking elsewhere, by part and byte: behind a word, behind a letter that is one by itself, and
+/// behind a box, of which the byte is 0.
+fn seams_in(runs: [ui_host.Run]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..runs.len() {
+        if runs[i].room is .Some(_) { out.push((i, 0)); continue }
+        let (at, inside) = (0u64, false)
+        for c in std.text.chars(runs[i].visuals.look.shown(runs[i].text)) {
+            let blank = is_blank(c)
+            if blank && inside { out.push((i, at)) }
+            at += std.text.from_scalar(c).len()
+            let wide = ui_host.is_wide(c)
+            if wide { out.push((i, at)) }
+            inside = !blank && !wide
+        }
+        if inside && (i + 1 == runs.len() || runs[i + 1].room is .Some(_) || begins_blank(runs[i + 1])) { out.push((i, at)) }
+    }
+    out
+}
+
+fn is_blank(c: std.text.Char) -> bool { c == 32u32 || c == 10u32 || c == 9u32 }
+
+fn begins_blank(r: ui_host.Run) -> bool { for c in std.text.chars(r.visuals.look.shown(r.text)) { return is_blank(c) }; false }
+
+/// The first of these seams on each of the lines up to `last`; none for one that a long word goes over. Each line is measured from where the one before
+/// begins, and not from the beginning of the text: that takes a few words each time.
+fn Host.first_seams(mut h: Host, runs: [ui_host.Run], seams: [(u64, u64)], v: fabric.NodeVisuals, width: f64, last: u64) -> Vec<Option<(u64, u64)>> needs { Kit } fails { win32.Error } {
+    let out: Vec<Option<(u64, u64)>> = [.None for _ in 0..last + 1]
+    if seams.is_empty() { return out }
+    let first = h.lines_between(runs, (0, 0), seams[0], v, width)? - 1
+    if first <= last { out[first] = .Some(seams[0]) }
+    // From where is measured, on which line that is, and the line and the seam that were found.
+    let (from, base, line, n) = ((0u64, 0u64), 0u64, first, 0u64)
+    while line < last {
+        // Ever further, until one is on another line. Then the first of those.
+        let (low, step) = (n + 1, 6u64)
+        let high = low
+        while high < seams.len() && base + h.lines_between(runs, from, seams[high], v, width)? - 1 == line { low = high + 1; high += step; step *= 2 }
+        high = std.num.min(high, seams.len())
+        while low < high {
+            let middle = (low + high) / 2
+            if base + h.lines_between(runs, from, seams[middle], v, width)? - 1 > line { high = middle } else { low = middle + 1 }
+        }
+        if low >= seams.len() { break }
+        let next = base + h.lines_between(runs, from, seams[low], v, width)? - 1
+        if next <= last { out[next] = .Some(seams[low]) }
+        // The word before that seam begins the line, if it is not on two of them itself.
+        if next == line + 1 { from = behind(runs, seams[low - 1]); base = next }
+        line = next
+        n = low
+    }
+    out
+}
+
+/// Where the text goes on behind a seam, without the spaces there: at the end of a line they take no room.
+fn behind(runs: [ui_host.Run], seam: (u64, u64)) -> (u64, u64) {
+    let (i, at) = if runs[seam.0].room is .Some(_) { (seam.0 + 1, 0u64) } else { seam }
+    while i < runs.len() && runs[i].room is .None {
+        let text = runs[i].visuals.look.shown(runs[i].text)
+        for c in std.text.chars(text[at..text.len()]) {
+            if !is_blank(c) { return (i, at) }
+            at += 1
+        }
+        i += 1
+        at = 0
+    }
+    (i, 0)
+}
+
+/// How many lines the text has from there to there.
+fn Host.lines_between(mut h: Host, runs: [ui_host.Run], from: (u64, u64), to: (u64, u64), v: fabric.NodeVisuals, width: f64) -> u64 needs { Kit } fails { win32.Error } {
+    let (line, _) = h.line_in(v)?
+    let (t, parts) = h.flow_ruler(v, line)?
+    defer t.release()
+    defer parts.release()
+    for i in from.0..to.0 + 1 {
+        if runs[i].room is .Some(room) { append_room(parts.get(), room.width, LOW)?; continue }
+        let text = runs[i].visuals.look.shown(runs[i].text)
+        let begin = if i == from.0 { from.1 } else { 0 }
+        let end = if i == to.0 { to.1 } else { text.len() }
+        h.append_run(parts.get(), runs[i], text[begin..end].clone(), v, false)?
+    }
+    lines_high(size_of_flow(t.get(), width)?, line)
+}
+
+/// How much room a text with boxes takes.
+fn Host.room_with_boxes(mut h: Host, node: u32, width: f64) -> Room needs { Kit } fails { win32.Error } {
+    let v = h.looks[node.to_u64()].clone()
+    let b = h.break_flow(h.parts_in(node), v, width)?
+    let (line, font) = h.line_in(v)?
+    let s = stack_of(b, line, font)
+    Room { width: b.width, height: s.height, baseline: s.first }
+}
+
+/// Puts the pieces of the text on the screen, for lines of this width.
+fn Host.lay_flow(mut h: Host, node: u32, width: f64) needs { Kit } fails { win32.Error } {
+    if std.Map.lookup(h.flows, node) is .Some(f) && f.width == width { return }
+    let v = h.looks[node.to_u64()].clone()
+    let runs = h.parts_in(node)
+    let before = runs.len() - h.runs[node.to_u64()].len()
+    let b = h.break_flow(runs, v, width)?
+    let (line, font) = h.line_in(v)?
+    let s = stack_of(b, line, font)
+    // Only for a line that has to begin further down, and has no box to see to that.
+    let struts: Vec<((u64, u64), f64)> = []
+    let propped = [k for k in 0..b.count if s.rises[k] > 0.0 && !b.boxes.any({ p => p.0 == k })]
+    if !propped.is_empty() {
+        let firsts = h.first_seams(runs, seams_in(runs), v, width, propped[propped.len() - 1])?
+        for k in propped { if firsts[k] is .Some(at) { struts.push((at, s.rises[k])) } }
+    }
+    let t = as_a<winui.RichTextBlock>(h.items[node.to_u64()].words)
+    h.dress_flow(t, v, s.line, s.flat)?
+    t.set_max_lines(v.max_lines ?? 0)?
+    t.set_text_trimming(if v.ellipsis { .CharacterEllipsis } else { .None })?
+    t.set_is_text_selection_enabled(v.look.selectable)?
+    t.set_foreground(.Some(as_a<winui.Brush>(h.ink_brush(node)?)))?
+    let marks = t.text_highlighters()?
+    defer marks.release()
+    marks.get().clear()?
+    let p = winui.Paragraph.new()?
+    defer p.release()
+    let parts = p.get().inlines()?
+    defer parts.release()
+    let own: Vec<Option<u64>> = []
+    // The letters are counted for the colors behind them; what holds room for a box is none.
+    let (n, at) = (0u64, 0u64)
+    for i in 0..runs.len() {
+        let r = runs[i]
+        let part: Option<u64> = if i < before { .None } else { .Some(i - before) }
+        if r.room is .Some(room) {
+            let k = b.boxes[n].0
+            n += 1
+            append_room(parts.get(), room.width, if k < b.count && s.rises[k] > 0.0 { s.rises[k] } else { LOW })?
+            own.push(part)
+            continue
+        }
+        let text = r.visuals.look.shown(r.text)
+        let from = 0u64
+        for ((run, to), rise) in struts {
+            if run != i { continue }
+            h.append_run(parts.get(), r, text[from..to].clone(), v, true)?
+            own.push(part)
+            at = h.mark_run(marks.get(), r.visuals, text[from..to].clone(), at)?
+            append_room(parts.get(), 0.0, rise)?
+            own.push(.None)
+            from = to
+        }
+        if from == text.len() && from > 0 { continue }
+        h.append_run(parts.get(), r, text[from..text.len()].clone(), v, true)?
+        own.push(part)
+        at = h.mark_run(marks.get(), r.visuals, text[from..text.len()].clone(), at)?
+    }
+    let blocks = t.blocks()?
+    defer blocks.release()
+    blocks.get().clear()?
+    blocks.get().append(p.get())?
+    h.items[node.to_u64()].drop = s.drop
+    let _ = h.flows.insert(node, Flow { width, parts: own })
+}
+
+/// Has a text the element it needs: one for boxes, or the usual one, in the same place and called the same.
+fn Host.change_words(mut h: Host, node: u32, boxed: bool) needs { Kit } fails { win32.Error } {
+    let i = h.items[node.to_u64()]
+    if i.boxed == boxed { return }
+    let next = if boxed {
+        let t = winui.RichTextBlock.new()?
+        defer t.release()
+        t.get().set_is_text_scale_factor_enabled(false)?
+        // It would round the height of each line, and that adds up.
+        t.get().as_ui_element().set_use_layout_rounding(false)?
+        t.share().into_ref()
+    } else {
+        let t = winui.TextBlock.new()?
+        defer t.release()
+        t.get().set_is_text_scale_factor_enabled(false)?
+        t.share().into_ref()
+    }
+    let (from, to) = (as_a<winui.UiElement>(i.words), as_a<winui.UiElement>(next))
+    let took = try {
+        winui.AutomationProperties.set_name(to, winui.AutomationProperties.name(from)?)?
+        winui.AutomationProperties.set_heading_level(to, winui.AutomationProperties.heading_level(from)?)?
+        winui.AutomationProperties.set_live_setting(to, winui.AutomationProperties.live_setting(from)?)?
+        winui.AutomationProperties.set_accessibility_view(to, winui.AutomationProperties.accessibility_view(from)?)?
+        to.set_is_hit_test_visible(from.is_hit_test_visible()?)?
+        let all = as_a<winui.Panel>(i.raw).children()?
+        defer all.release()
+        let (found, at) = all.get().index_of(from)?
+        if found { all.get().set_at(at, to)? } else { all.get().append(to)? }
+    }
+    if took is .Err(e) { let_go(next); fail e }
+    let_go(i.words)
+    h.items[node.to_u64()].words = next
+    h.items[node.to_u64()].boxed = boxed
+    let _ = h.flows.remove(node)
+}
+
+/// Where these parts of a text with boxes are, in `node`; `corner` is where its text begins.
+fn Host.places_in_flow(h: Host, node: u32, parts: [u64], corner: winrt.Point, mut out: Vec<(u64, ui_host.Frame)>) needs { Kit } fails { win32.Error } {
+    let .Some(flow) = std.Map.lookup(h.flows, node) else { return }
+    let i = h.items[node.to_u64()]
+    let blocks = as_a<winui.RichTextBlock>(i.words).blocks()?
+    defer blocks.release()
+    let first = blocks.get().at(0)?
+    defer first.release()
+    let .Some(p) = win32.cast<winui.Paragraph, winui.Block>(first.get()) else { return }
+    defer p.release()
+    let all = p.get().inlines()?
+    defer all.release()
+    for n in 0..flow.parts.len() {
+        let .Some(part) = flow.parts[n] else { continue }
+        if !parts.any({ p => p == part }) { continue }
+        let one = all.get().at(n.to_u32())?
+        defer one.release()
+        let .Some(room) = h.runs[node.to_u64()][part].room else {
+            for f in letters_in(one.get().as_text_element())? {
+                let there = ui_host.Frame { x: f.x + corner.x.to_f64(), y: f.y + corner.y.to_f64(), width: f.width, height: f.height }
+                let last = out.len()
+                // It goes on behind what holds its line apart from the one above.
+                if last > 0 && out[last - 1].0 == part && out[last - 1].1.y == there.y { out[last - 1].1.width = there.x + there.width - out[last - 1].1.x } else { out.push((part, there)) }
+            }
+            continue
+        }
+        let .Some(c) = win32.cast<winui.InlineUiContainer, winui.Inline>(one.get()) else { continue }
+        defer c.release()
+        let e = c.get().child()?
+        defer e.release()
+        let high = as_a<winui.FrameworkElement>(e.get().handle()).actual_height()?
+        // Dots stand for it, or its line is not there.
+        if high == 0.0 { continue }
+        let way = e.get().transform_to_visual(as_a<winui.UiElement>(i.raw))?
+        defer way.release()
+        let at = way.get().transform_point(winrt.Point { x: 0.0, y: high.to_f32() })?
+        out.push((part, ui_host.Frame { x: at.x.to_f64(), y: at.y.to_f64() + room.below - room.height, width: room.width, height: room.height }))
+    }
+}
+
+fn room_of(up: f64, down: f64) -> ui_host.BoxRoom { ui_host.BoxRoom { width: 40.0, height: up + down, below: down } }
+
+test "a line is as high as its boxes, and what one needs below it the next line has above" {
+    // The letters of 14 points, in lines of 20: 16 above and 4 below.
+    let font = Line { height: 18.0, baseline: 15.0 }
+    let low = Broken { boxes: [(0, room_of(12.0, 4.0)), (2, room_of(16.0, 0.0))], count: 3, width: 100.0, baseline: 16.5 }
+    let s = stack_of(low, 20.0, font)
+    assert s.flat && s.height == 60.0 && s.first == 16.0 && s.drop == -0.5 && s.rises == [0.0f64, 0.0, 0.0]
+    // Four more below in the first line: the second has them above. From there on WinUI has only 3 below the
+    // letters of a line and not 4, so the third has one more above.
+    let deep = Broken { boxes: [(0, room_of(12.0, 8.0))], count: 3, width: 100.0, baseline: 16.5 }
+    let s = stack_of(deep, 20.0, font)
+    assert !s.flat && s.height == 64.0 && s.first == 16.0 && s.drop == 1.0 && s.rises == [0.0f64, 19.0, 17.0]
+    // In the last line there is nobody to have it.
+    let s = stack_of(Broken { boxes: [(2, room_of(12.0, 8.0))], count: 3, width: 100.0, baseline: 16.5 }, 20.0, font)
+    assert s.height == 64.0 && s.rises == [0.0f64, 0.0, 0.0]
+    // One that is far up, in the first line and in the second.
+    let s = stack_of(Broken { boxes: [(0, room_of(30.0, 0.0)), (1, room_of(30.0, 0.0))], count: 3, width: 100.0, baseline: 16.5 }, 20.0, font)
+    assert s.height == 88.0 && s.first == 30.0 && s.rises == [29.0f64, 31.0, 17.0]
+    // In lines lower than the letters a box that is no lower than those has room once they are as high as the font has them.
+    let s = stack_of(Broken { boxes: [(1, room_of(10.0, 2.0))], count: 2, width: 100.0, baseline: 11.0 }, 14.0, font)
+    assert s.flat && s.line == 18.0 && s.height == 36.0 && s.drop == 0.0
+    // One in a line that is not to be seen changes nothing.
+    let s = stack_of(Broken { boxes: [(1, room_of(50.0, 0.0))], count: 1, width: 100.0, baseline: 16.5 }, 20.0, font)
+    assert s.flat && s.height == 20.0
+}
+
+test "WinUI has the letters of each line where they are to be" {
+    // What it does: a line is as high as asked for, or as what is in it, and the letters stand as far down as the highest thing reaches up.
+    let font = Line { height: 18.0, baseline: 15.0 }
+    let b = Broken { boxes: [(0, room_of(12.0, 9.0)), (1, room_of(25.0, 11.0)), (1, room_of(3.0, 14.0)), (3, room_of(16.0, 20.0))], count: 6, width: 100.0, baseline: 16.5 }
+    let s = stack_of(b, 20.0, font)
+    let (top, wanted, before) = (s.drop, 0.0f64, 0.0f64)
+    for k in 0..b.count {
+        let high = s.rises[k].max(font.baseline)
+        let stands = top + high
+        top += (high + 3.0).max(20.0)
+        let (above, below) = (16.0f64, 4.0f64)
+        for (n, r) in b.boxes { if n == k { above = above.max(r.height - r.below); below = below.max(r.below) } }
+        wanted += before + above
+        before = below
+        assert (stands - wanted).abs() < 0.02
+    }
+    assert (s.height - wanted - before).abs() < 0.001
+}
+
+test "a seam is behind a word or a letter that is one by itself" {
+    let v = fabric.NodeVisuals.default()
+    let runs: Vec<ui_host.Run> = [piece("The rope ", v), piece("", v), piece(" is pa", v), piece("id 到了", v)]
+    runs[1].room = .Some(room_of(1.0, 1.0))
+    assert seams_in(runs) == [(0u64, 3u64), (0, 8), (1, 0), (2, 3), (3, 2), (3, 6), (3, 9)]
+    assert behind(runs, (0, 3)) == (0, 4) && behind(runs, (0, 8)) == (1, 0) && behind(runs, (1, 0)) == (2, 1) && behind(runs, (3, 9)) == (4, 0)
+}

@@ -1,0 +1,99 @@
+/// Hands the layers of the views to `ui_paint_ca`, which draws what a layer alone cannot. A view that is flipped has a layer
+/// that counts y from the top, as that wants it.
+namespace ui_appkit
+
+/// Points of the view per pixel of its screen, turned around.
+fn scale_of(view: objc.Ref) -> f64 needs { appkit.AppKit } {
+    match kept_some(view.to<appkit.NsView>().window()) { .Some(w) => w.backing_scale_factor(), .None => 2.0 }
+}
+
+/// The layers of a node.
+fn AppKitHost.layers_of(h: AppKitHost, node: u32) -> ui_paint_ca.Stand needs { Kit } {
+    let v = h.views[node.to_u64()]
+    let coats: Vec<objc.Ref> = [layer_of(v.raw).handle()]
+    for i in 0..v.coats { coats.push(layer_of(up(v.raw, i + 1)).handle()) }
+    ui_paint_ca.Stand { own: coats[0], top: layer_of(v.top).handle(), coats, width: v.frame.width, height: v.frame.height, slide_x: v.slide_x, slide_y: v.slide_y, followed: v.followed, cut: if v.body != v.raw && (v.role == .Box || v.role == .Press) { .Some(layer_of(v.body).handle()) } else { .None } }
+}
+
+/// See to it that nothing cuts the shadows of `node` on their way: they may come from further out than they go.
+fn AppKitHost.make_room(mut h: AppKitHost, node: u32, changes: [ui_motion.Change]) needs { Kit } {
+    let far = ui_paint_ca.room_for(changes)
+    let short = h.decor[node.to_u64()] is .Some(d) && d.far < far
+    if !short { return }
+    if move std.mem.replace(mut h.decor[node.to_u64()], .None) is .Some(d) {
+        d.far = far
+        h.decor[node.to_u64()] = .Some(move d)
+    }
+    h.decorate(node)
+}
+
+/// Bring the layers of `node` in line with its look and size.
+fn AppKitHost.decorate(mut h: AppKitHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let v = h.views[at]
+    let s = match h.looks[at] { .Some(l) => l.clone(), .None => return }
+    let wanted = ui_paint_ca.has_decor(s)
+    if !wanted && h.decor[at] is .None { return }
+    let old = std.mem.replace(mut h.decor[at], .None)
+    let d = match move old { .Some(was) => was, .None => ui_paint_ca.Decor {} }
+    let box = ui_paint_ca.Area { x: 0.0, y: 0.0, width: v.frame.width, height: v.frame.height }
+    // Nothing to see before there is a size, and nothing to divide by.
+    let look = if box.is_flat() { fabric.NodeVisuals.default() } else { s }
+    let fixed = look.paint is .Some(p) && p.fixed
+    let p = h.layers_of(node)
+    d.dress(p.own.to<quartzcore.CaLayer>(), p.top.to<quartzcore.CaLayer>(), p.coats, look, box, scale_of(v.raw), if fixed { shown_part(v.raw, box) } else { box }) { image, w, height => pattern_of(image, w, height) }
+    d.trim(p.own.to<quartzcore.CaLayer>(), look, box, v.insets, scale_of(v.raw))
+    if !box.is_flat() { d.cover(p.top.to<quartzcore.CaLayer>(), look, box, v.insets, scale_of(v.raw)) }
+    if wanted { h.decor[at] = .Some(move d) }
+    if fixed { if !h.held.contains(node) { h.held.push(node) } } else if !box.is_flat() { h.held.retain({ n => n != node }) }
+}
+
+/// Forget the layers of a view that is about to become the inner one.
+fn AppKitHost.strip(mut h: AppKitHost, node: u32) needs { Kit } {
+    if move std.mem.replace(mut h.decor[node.to_u64()], .None) is .Some(d) { d.strip() }
+}
+
+/// A view that clips its children cannot show a shadow or an outline around itself, so then a
+/// view inside it does the clipping.
+fn AppKitHost.clip(mut h: AppKitHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let v = h.views[at]
+    let .Some(s) = h.looks[at] else { return }
+    if v.role == .Scroll {
+        // Its clip view cuts the content.
+        let window = kept(v.raw.to<appkit.NsScrollView>().content_view()).handle()
+        window.to<appkit.NsView>().set_wants_layer(true)
+        ui_paint_ca.round_off(layer_of(window), s, v.frame.width, v.frame.height)
+        window.to<appkit.NsView>().set_clips_to_bounds(true)
+        return
+    }
+    if v.role != .Box && v.role != .Press { return }
+    let apart = s.clips && ui_paint_ca.reaches_out(s)
+    let held = if apart == (v.body == v.raw) { Grasp.of(v.raw) } else { Option<Grasp>.None }
+    if apart && v.body == v.raw {
+        let inside = make_box()
+        inside.to<appkit.NsView>().set_wants_layer(true)
+        move_children(v.raw, inside)
+        v.raw.to<appkit.NsView>().add_subview(inside.to<appkit.NsView>())
+        objc.Objects.release(inside)
+        h.views[at].body = inside
+    } else if !apart && v.body != v.raw {
+        move_children(v.body, v.raw)
+        v.body.to<appkit.NsView>().remove_from_superview()
+        h.views[at].body = v.raw
+    }
+    if held is .Some(g) { g.back() }
+    if apart {
+        let inside = h.views[at].body
+        set_frame(inside, 0.0, 0.0, v.frame.width, v.frame.height)
+        ui_paint_ca.round_off(layer_of(inside), s, v.frame.width, v.frame.height)
+        inside.to<appkit.NsView>().set_clips_to_bounds(true)
+    }
+}
+
+fn move_children(from: objc.Ref, to: objc.Ref) needs { Kit } {
+    let list = from.to<appkit.NsView>().subviews()
+    // A copy: adding one takes it out of the old parent.
+    for i in 0..list.get().count() { to.to<appkit.NsView>().add_subview(kept(list.get().object_at_index(i)).handle().to<appkit.NsView>()) }
+    list.release()
+}

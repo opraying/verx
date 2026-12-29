@@ -1,0 +1,101 @@
+namespace lasting_trial
+
+/// What the server does with one caller, in order.
+pub enum Act {
+    Text(str), Bytes(Vec<u8>), Wait(i64), Pong
+    /// Waits for a word and gives it back.
+    Echo
+    Close(u16, str)
+    /// Goes without a word.
+    Leave
+    /// No WebSocket here.
+    Turn(str)
+}
+
+struct Seat { came: std.bytes.Bytes, heard: Vec<str> }
+
+/// The next frame of the caller.
+fn frame(c: std.os.Fd, mut s: Seat) -> Option<http.WsFrame> needs { std.sys.Net } {
+    loop {
+        if http.ws_decode_frame(s.came.view_of(), 1048576) is .Frame { frame, consumed } {
+            let rest = std.bytes.Bytes.new()
+            rest.push_bytes(s.came.view_of()[consumed..s.came.len()])
+            s.came = rest
+            break .Some(frame)
+        }
+        if (std.sys.Net.recv_upto(c, mut s.came, 65536) ?? 0) == 0 { break .None }
+    }
+}
+
+fn put(c: std.os.Fd, kind: u8, body: [u8]) needs { std.sys.Net } { std.sys.Net.send(c, http.ws_encode_frame(true, kind, body, .None).view_of()) ?? () }
+
+fn serve_one(c: std.os.Fd, acts: Vec<Act>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } {
+    let s = Seat { came: std.bytes.Bytes.new(), heard: [] }
+    let head = ""
+    loop {
+        head = (s.came.to_str() ?? "").clone()
+        if head.contains("\r\n\r\n") { break }
+        if (std.sys.Net.recv_upto(c, mut s.came, 65536) ?? 0) == 0 { return s.heard }
+    }
+    s.came = std.bytes.Bytes.new()
+    s.heard.push(head.clone())
+    let (key, speaks) = ("", "")
+    for line in head.split("\r\n") {
+        let low = std.text.lower(line)
+        if low.starts_with("sec-websocket-key:") { key = line[18..line.len()].trim().clone() }
+        // The last one that was offered: it knows only that.
+        if low.starts_with("sec-websocket-protocol:") { let names = line[23..line.len()].clone(); for p in names.split(",") { speaks = p.trim().clone() } }
+    }
+    if acts.len() > 0 && acts[0] is .Turn(status) { std.sys.Net.send(c, "HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n") ?? (); return s.heard }
+    std.sys.Net.send(c, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${http.websocket_accept_key(key)}\r\n${if speaks.is_empty() { "" } else { "Sec-WebSocket-Protocol: $speaks\r\n" }}\r\n") ?? ()
+    for a in acts {
+        match a {
+            .Text(t) => put(c, http.WS_OPCODE_TEXT, std.bytes.of_str(t))
+            .Bytes(b) => put(c, http.WS_OPCODE_BINARY, b.view_of())
+            .Wait(ms) => std.sys.Clock.sleep(std.time.millis(ms))
+            .Pong => if frame(c, mut s) is .Some(f) { s.heard.push("frame ${f.opcode}"); put(c, http.WS_OPCODE_PONG, f.payload.view_of()) }
+            .Echo => if frame(c, mut s) is .Some(f) { s.heard.push(std.bytes.to_str(f.payload.view_of()) ?? "?"); put(c, f.opcode, f.payload.view_of()) }
+            .Close(code, why) => {
+                let body: Vec<u8> = [(code / 256).to_u8(), (code % 256).to_u8()]
+                for b in std.bytes.of_str(why) { body.push(b) }
+                put(c, http.WS_OPCODE_CLOSE, body.view_of())
+            }
+            .Leave => return s.heard
+            .Turn(_) => ()
+        }
+    }
+    // Until the caller goes, and how.
+    loop {
+        let .Some(f) = frame(c, mut s) else { break }
+        if f.opcode == http.WS_OPCODE_PING { put(c, http.WS_OPCODE_PONG, f.payload.view_of()) }
+        if f.opcode == http.WS_OPCODE_CLOSE { s.heard.push("bye ${if f.payload.len() >= 2 { f.payload[0].to_u64() * 256 + f.payload[1].to_u64() } else { 0 }}"); break }
+    }
+    s.heard
+}
+
+fn served(l: std.os.Fd, plays: Vec<Vec<Act>>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let heard: Vec<str> = []
+    for acts in plays {
+        let c = std.sys.Net.accept(l)?
+        for h in serve_one(c, acts) { heard.push(h.clone()) }
+        std.sys.Net.close(move c) ?? ()
+    }
+    heard
+}
+
+/// Runs `ask` with the address of a server that plays these, and gives what that has heard.
+@inline
+pub fn with_server(plays: Vec<Vec<Act>>, ask: |str| -> () fails E) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, E } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer { std.sys.Net.close(move l) ?? () }
+    let at = "ws://127.0.0.1:${std.sys.Net.local_port(l)?}/room"
+    scope {
+        let server = fork { served(l, plays)? }
+        {
+            errdefer std.tasks.Task.cancel(move server)
+            ask(at)?
+        }
+        let heard = server.join()
+        heard?
+    }
+}

@@ -1,0 +1,147 @@
+/// Game controllers on Linux, from the kernel: its drivers say in the same way for all of them what is pressed.
+///
+/// ```blood
+/// provide { pads_evdev.PadSys, ui_gtk.NoPages, ui_gtk.GTK, pads_evdev.Evdev } { app() }
+/// ```
+///
+/// Who sits at the computer may read them, by the rules that every distribution has. In Flatpak it takes `--device=input`, or `all`. Old ones
+/// that the kernel only knows as a joystick, without saying which button is which, are left out.
+namespace pads_evdev
+
+pub extern service PadSys {
+    priv fn open_one(number: u32, @ptr mut name: [u8], room: u64, @ptr mut about: [i32]) -> i32 = "blood_pads_open"
+    priv fn read(fd: i32, @ptr mut pressed: [u8], @ptr mut axes: [i32]) -> i32 = "blood_pads_read"
+    priv fn shake(fd: i32, old: i32, rumble: u32, buzz: u32, ms: u32) -> i32 = "blood_pads_shake"
+    priv fn battery(number: u32) -> i32 = "blood_pads_battery"
+    priv fn close_one(fd: i32) = "blood_pads_close"
+}
+
+const FOLDER: str = "/dev/input"
+/// More are never there: each mouse and keyboard has some too.
+const MOST: u32 = 64u32
+
+pub layer Evdev: pads.Pads needs { ui_gtk.Kit, ui_gtk.Views, PadSys } {
+    let box: std.sync.Mutex<Box> = std.sync.Mutex.new(Box {});
+    defer emptied(box);
+    fn follow() { box.with { mut b => b.follow() } }
+    fn now() -> Vec<pads.Pad> { box.with { mut b => b.now() } }
+    fn shake(number: u64, how: pads.Shake) fails { trouble.Trouble } { if box.with({ mut b => b.shake(number, how.fitting()) }) is .Some(why) { fail why.clone() } }
+    fn end() { emptied(box) }
+}
+
+fn emptied(box: std.sync.Mutex<Box>) needs { ui_gtk.Kit, PadSys } { box.with { mut b => b.end() } }
+
+/// One that is open. `number` is that of its file.
+struct Held { number: u32, fd: i32, name: str, maker: i32, shakes: bool, effect: i32 = -1, level: i32 = -1, asked: i64 = -1 }
+
+/// The battery is asked this seldom: some have to be asked over the air. In millionths of a second.
+const LEVEL_LASTS: i64 = 5000000
+
+struct Box { watch: Option<glib.Ref> = .None, all: Vec<Held> = [] }
+
+fn Box.follow(mut b: Box) needs { ui_gtk.Kit, PadSys } {
+    if b.watch is .Some(_) { return }
+    let f = gio.File.new_for_path(FOLDER)
+    defer f.release()
+    try {
+        let m = f.get().monitor_directory(std.Flags.empty(), .None)?
+        m.get().set_rate_limit(100)
+        let _ = m.get().connect_changed(ui_gtk.rings(pads.CHANGED))
+        b.watch = .Some(m.into_ref())
+    } catch { glib.GError { .. } => {} }
+    b.find()
+}
+
+/// Those that came. The user may read a file only a moment after it is there, which rings once more.
+fn Box.find(mut b: Box) needs { PadSys } {
+    for number in 0u32..MOST {
+        if b.all.any({ h => h.number == number }) { continue }
+        let (name, about): (Vec<u8>, Vec<i32>) = ([0u8 for _ in 0..128], [0i32, 0])
+        let fd = PadSys.open_one(number, mut name, 128, mut about)
+        if fd < 0 { continue }
+        let end: u64 = 0
+        while end < name.len() && name[end] != 0 { end += 1 }
+        b.all.push(Held { number, fd, name: std.text.from_utf8_lossy(name[0..end].to_vec()), maker: about[0], shakes: about[1] != 0 })
+    }
+}
+
+fn Box.now(mut b: Box) -> Vec<pads.Pad> needs { ui_gtk.Kit, ui_gtk.Views, PadSys } {
+    if b.watch is .None && b.all.is_empty() { return [] }
+    if !ui_gtk.Views.said(pads.CHANGED).is_empty() { b.find() }
+    let (out, gone): (Vec<pads.Pad>, Vec<i32>) = ([], [])
+    let time = glib.monotonic_time()
+    for h in mut b.all {
+        let (keys, axes): (Vec<u8>, Vec<i32>) = ([0u8 for _ in 0..36], [0i32 for _ in 0..72])
+        if PadSys.read(h.fd, mut keys, mut axes) == 0 { gone.push(h.fd); continue }
+        let p = pads.Pad { number: h.number.to_u64(), family: maker_of(h.maker) ?? pads.family_of(h.name), name: h.name.clone(), shakes: h.shakes }
+        read(keys, axes, h.maker, mut p)
+        if h.asked < 0 || time - h.asked > LEVEL_LASTS { h.asked = time; h.level = PadSys.battery(h.number) }
+        let n = h.level
+        if n >= 0 { p.battery = .Some((n % 1000).to_f64() / 100.0); p.charging = n >= 1000 }
+        out.push(p)
+    }
+    for fd in gone { PadSys.close_one(fd) }
+    b.all.retain { h => !gone.contains(h.fd) }
+    out
+}
+
+const MICROSOFT: i32 = 0x045E
+const SONY: i32 = 0x054C
+const NINTENDO: i32 = 0x057E
+
+fn maker_of(id: i32) -> Option<pads.Family> { match id { MICROSOFT => .Some(.Xbox), SONY => .Some(.PlayStation), NINTENDO => .Some(.Nintendo), _ => .None } }
+
+/// Where the kernel has the keys of `pads.BUTTONS`, from BTN_SOUTH on; the cross is behind them.
+const KEYS: [u64; 17] = [0, 1, 4, 3, 6, 7, 8, 9, 11, 32, 33, 34, 35, 10, 12, 13, 14]
+
+/// The numbers of axes, as the kernel has them.
+const X: u64 = 0
+const Z: u64 = 2
+const RX: u64 = 3
+const RZ: u64 = 5
+const GAS: u64 = 9
+const BRAKE: u64 = 10
+const CROSS: u64 = 16
+
+/// `axes` has for each where it is, its two ends, and whether it is there.
+fn read(keys: [u8], axes: [i32], maker: i32, mut p: pads.Pad) {
+    p.pressed = [keys[k].to_f64() for k in KEYS]
+    // Sony and Nintendo go by where a button is: "west" is to the left. The others say "north" for what is called X, which is to the left as well.
+    if maker != SONY && maker != NINTENDO { let x = p.pressed[2]; p.pressed[2] = p.pressed[3]; p.pressed[3] = x }
+    // Over Bluetooth some have the right stick where others have the triggers.
+    let other = has(axes, GAS) && has(axes, BRAKE)
+    let right = if other && !has(axes, RX) { Z } else { RX }
+    p.left = pads.Stick { x: side(axes, X), y: 0.0 - side(axes, X + 1) }
+    p.right = if right == Z { pads.Stick { x: side(axes, Z), y: 0.0 - side(axes, RZ) } } else { pads.Stick { x: side(axes, RX), y: 0.0 - side(axes, RX + 1) } }
+    let (lt, rt) = if other { (BRAKE, GAS) } else { (Z, RZ) }
+    for (i, far) in [(6u64, how_far(axes, lt)), (7u64, how_far(axes, rt)), (9u64, 0.0 - side(axes, CROSS + 1)), (10u64, side(axes, CROSS + 1)), (11u64, 0.0 - side(axes, CROSS)), (12u64, side(axes, CROSS))] { p.pressed[i] = p.pressed[i].max(far) }
+}
+
+fn has(axes: [i32], a: u64) -> bool { axes[a * 4 + 3] != 0 }
+
+/// From 0 to 1.
+fn how_far(axes: [i32], a: u64) -> f64 {
+    let (now, low, high) = (axes[a * 4].to_f64(), axes[a * 4 + 1].to_f64(), axes[a * 4 + 2].to_f64())
+    if !has(axes, a) || high <= low { 0.0 } else { std.f64.clamp((now - low) / (high - low), 0.0, 1.0) }
+}
+/// From -1 to 1.
+fn side(axes: [i32], a: u64) -> f64 { if has(axes, a) { how_far(axes, a) * 2.0 - 1.0 } else { 0.0 } }
+
+fn strength(x: f64) -> u32 { std.f64.round(x * 65535.0).to_u32() }
+
+/// What is wrong, if anything.
+fn Box.shake(mut b: Box, number: u64, how: pads.Shake) -> Option<trouble.Trouble> needs { PadSys } {
+    for h in mut b.all {
+        if h.number.to_u64() != number { continue }
+        if !h.shakes { return .Some(trouble.missing(pads.NO_MOTOR)) }
+        h.effect = PadSys.shake(h.fd, h.effect, strength(how.rumble), strength(how.buzz), how.ms.to_u32())
+        return if h.effect < 0 && !how.is_nothing() { .Some(trouble.failed("This controller does not shake now")) } else { .None }
+    }
+    .Some(trouble.missing(pads.GONE))
+}
+
+fn Box.end(mut b: Box) needs { ui_gtk.Kit, PadSys } {
+    if b.watch is .Some(w) { let m: glib.Owned<gio.FileMonitor> = glib.adopted(w); let _ = m.get().cancel(); m.release() }
+    for h in b.all { PadSys.close_one(h.fd) }
+    b = Box {}
+}

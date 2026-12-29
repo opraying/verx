@@ -1,0 +1,196 @@
+namespace fx.pubsub
+
+priv fn nums(from_: i64, to: i64) -> Vec<i64> { let v: Vec<i64> = []; for i: i64 in from_..to + 1 { v.push(i) }; v }
+
+test "every subscriber gets every message from when it came" {
+    let p = unbounded<i64>()
+    assert p.publish(0)
+    let a = p.subscribe()
+    assert p.publish(1)
+    let b = p.subscribe()
+    assert p.publish_all([2, 3]) == []
+    assert p.remaining(a) == 3 && p.remaining(b) == 2
+    match p.take(a) { .Item { value } => assert value == 1, .Wait | .End | .Failed { .. } => assert false }
+    assert p.take_all(a) == [2, 3]
+    assert p.take(a) is .Wait
+    assert p.take_up_to(b, 1) == [2]
+    assert p.take_all(b) == [3]
+}
+test "what all have read is forgotten" {
+    let p = unbounded<i64>()
+    let _ = p.publish_all(nums(1, 5))
+    assert p.log.len() == 0
+    let a = p.subscribe()
+    let b = p.subscribe()
+    let _ = p.publish_all(nums(1, 100))
+    let _ = p.take_all(a)
+    assert p.log.len() == 100
+    let _ = p.take_up_to(b, 90)
+    assert p.log.len() <= 20
+    assert p.take_all(b) == nums(91, 100)
+    assert p.log.len() == 0
+    let _ = p.publish(1)
+    p.unsubscribe(b)
+    assert p.take(b) is .End && p.remaining(b) == 0 && p.subscribers() == 1
+    let _ = p.take_all(a)
+    assert p.log.len() == 0
+    // A subscriber that leaves lets go of what it did not read.
+    let _ = p.publish(2)
+    p.unsubscribe(a)
+    assert p.log.len() == 0
+}
+test "a bounded hub refuses when one subscriber is full" {
+    let p = bounded<i64>(2)
+    assert p.publish_all(nums(1, 9)) == []
+    let a = p.subscribe()
+    let b = p.subscribe()
+    assert p.publish_all(nums(1, 4)) == [3, 4]
+    assert p.take_all(a) == [1, 2]
+    assert !p.publish(5)
+    assert p.take_up_to(b, 1) == [1]
+    assert p.publish(5)
+    assert p.take_all(a) == [5] && p.take_all(b) == [2, 5]
+}
+test "a sliding hub drops only for the slow one" {
+    let p = sliding<i64>(2)
+    let slow = p.subscribe()
+    let fast = p.subscribe()
+    let seen: Vec<i64> = []
+    for i: i64 in 1..6 { assert p.publish(i); for x in p.take_all(fast) { seen.push(x) } }
+    assert seen == nums(1, 5)
+    assert p.take_all(slow) == [4, 5]
+}
+test "a new subscriber gets the last messages" {
+    let p = unbounded<i64>(3)
+    let _ = p.publish_all(nums(1, 5))
+    let a = p.subscribe()
+    assert p.publish(6)
+    let b = p.subscribe()
+    assert p.remaining(a) == 4 && p.remaining(b) == 3
+    assert p.take_up_to(a, 2) == [3, 4]
+    assert p.take_up_to(a, 2) == [5, 6]
+    assert p.take_up_to(b, 3) == [4, 5, 6]
+    assert p.log.len() <= 6
+}
+test "replayed messages do not count against the limit, and slide with the rest" {
+    let p = bounded<i64>(4, 3)
+    let _ = p.publish_all(nums(1, 5))
+    let a = p.subscribe()
+    assert p.publish_all(nums(6, 10)) == [10]
+    assert p.take_all(a) == nums(3, 9)
+    // Effect: "preserves replay order across multiple slides".
+    let s = sliding<i64>(4, 3)
+    let _ = s.publish_all(nums(1, 5))
+    let b = s.subscribe()
+    let _ = s.publish_all(nums(6, 12))
+    assert s.take_all(b) == nums(6, 12)
+}
+test "an ended hub gives what is left" {
+    let p = unbounded<i64>(1)
+    let a = p.subscribe()
+    let _ = p.publish_all([1, 2])
+    assert p.end() && !p.end() && p.is_ended()
+    assert !p.publish(3)
+    assert p.publish_all([3, 4]) == [3, 4]
+    assert p.take_all(a) == [1, 2]
+    assert p.take(a) is .End
+    let late = p.subscribe()
+    assert p.take_all(late) == [2]
+    assert p.take(late) is .End
+}
+priv fn double(move x: i64) -> i64 { x * 2 }
+test "a subscriber feeds a chain" {
+    let p = unbounded<i64>()
+    let a = p.subscribe()
+    let chain = fx.stream.open<i64, std.tasks.NoError>().map(double).group(2)
+    let got: Vec<Vec<i64>> = []
+    let _ = p.publish_all(nums(1, 3))
+    assert chain.feed_all(p.take_all(a), mut got)
+    assert got == [[2, 4]]
+    let _ = p.publish(4)
+    assert chain.feed_all(p.take_all(a), mut got)
+    assert chain.finish(mut got) is .Ok(_)
+    assert got == [[2, 4], [6, 8]]
+}
+
+test "shared: each subscriber has a channel" {
+    let p = shared<i64>(2)
+    assert p.publish(1) && p.publish(2) && p.publish(3)
+    let all = p.subscribe()
+    let slow = p.subscribe(2, .Slide)
+    let few = p.subscribe(2, .Drop)
+    assert p.subscribers() == 3
+    for i: i64 in 4..8 { assert p.publish(i) }
+    let gone = p.subscribe()
+    std.sync.Channel.release(move gone)
+    assert p.end() && !p.end()
+    assert !p.publish(9)
+    assert p.subscribers() == 0
+    assert fx.stream.receive_from<i64>(move all).collect() == nums(2, 7)
+    assert fx.stream.receive_from<i64>(move slow).collect() == [6, 7]
+    assert fx.stream.receive_from<i64>(move few).collect() == [2, 3]
+    let late = p.subscribe()
+    assert fx.stream.receive_from<i64>(move late).collect() == [6, 7]
+    p.release()
+}
+test "shared: one that left is forgotten, and the last release ends the hub" {
+    let p = shared<i64>()
+    let a = p.subscribe()
+    let b = p.subscribe(1)
+    std.sync.Channel.release(move b)
+    assert p.publish(1)
+    assert p.subscribers() == 1
+    let other = p.share()
+    p.release()
+    assert other.publish(2)
+    other.release()
+    assert fx.stream.receive_from<i64>(move a).collect() == [1, 2]
+}
+priv fn publish_many(p: SharedPubSub<i64>, from_: i64) { for i: i64 in from_..from_ + 1000 { let _ = p.publish(i) } }
+priv fn read(ch: std.sync.Channel<i64>) -> Vec<i64> { fx.stream.receive<i64>(ch).collect() }
+priv fn many(limit: u64) -> bool needs { std.tasks.Tasks } {
+    let p = shared<i64>()
+    let a = p.subscribe(limit)
+    let b = p.subscribe(limit)
+    let same = false
+    scope {
+        let ra = fork { read(a) }
+        let rb = fork { read(b) }
+        let w1 = fork { publish_many(p, 0) }
+        let w2 = fork { publish_many(p, 1000) }
+        std.tasks.Task.join_ok(move w1)
+        std.tasks.Task.join_ok(move w2)
+        let _ = p.end()
+        let xs = std.tasks.Task.join_ok(move ra)
+        let ys = std.tasks.Task.join_ok(move rb)
+        let sum: i64 = 0
+        for x in xs { sum = sum + x }
+        // The same messages in the same order for both.
+        same = xs == ys && xs.len() == 2000 && sum == 1999000
+    }
+    std.sync.Channel.release(move a)
+    std.sync.Channel.release(move b)
+    p.release()
+    same
+}
+test "shared: two publishers, two subscribers, one order" { provide { std.tasks.PoolTasks } { assert many(0); assert many(4); assert many(1) } }
+
+priv fn stuck() -> bool needs { std.tasks.Tasks } {
+    let p = shared<i64>()
+    let slow = p.subscribe(1)
+    let told = false
+    scope {
+        let _ = p.publish(1)
+        let w = fork { p.publish(2) }
+        // The publisher waits for the slow one, or is about to. Neither of these has to.
+        let more = p.subscribe()
+        std.sync.Channel.release(move more)
+        let _ = p.end()
+        let _ = std.tasks.Task.join_ok(move w)
+        told = true
+    }
+    std.sync.Channel.release(move slow)
+    p.release()
+    told
+}
+test "shared: an end frees a publisher that waits" { provide { std.tasks.PoolTasks } { for _ in 0..50 { assert stuck() } } }

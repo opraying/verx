@@ -1,0 +1,217 @@
+namespace sign_in_trial
+
+const TABLE_KEY: str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+const OTHER_KEY: str = "ffeeddccbbaa99887766554433221100ffeeddccbbaa99887766554433221100"
+const HOUR: i64 = 3_600
+
+fn wait(seconds: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.seconds(seconds)) }
+fn asked(email: str, source: str = "192.0.2.1", before: str = "") -> str needs { sign_in.SignIn } fails { sign_in.Refused } { sign_in.SignIn.ask(email, source, before)?.expose().to_owned() }
+/// What the last letter to anybody says.
+fn last_code() -> str needs { sign_in.Sent } { let all = sign_in.Sent.all(); if all.is_empty() { "none" } else { all[all.len() - 1].1.clone() } }
+fn letters_sent() -> u64 needs { sign_in.Sent } { sign_in.Sent.all().len() }
+/// Another one than the right one.
+fn another(right: str) -> str { if right == "000000" { "000001" } else { "000000" } }
+/// The user, or "" for whoever is refused as wrong.
+fn proved(ticket: str, code: str) -> str needs { sign_in.SignIn } fails { sign_in.Refused } { sign_in.SignIn.prove(ticket, code) catch { sign_in.Refused.Wrong => "", e => fail e } }
+/// For how long nobody is sent anything; 0 if a letter was sent.
+fn held(email: str, source: str = "192.0.2.1") -> i64 needs { sign_in.SignIn } fails { sign_in.Refused } { let _ = sign_in.SignIn.ask(email, source, "") catch { sign_in.Refused.Later { seconds } => return seconds, e => fail e }; 0 }
+
+test "sign in: the digits are good once, for the one who asked, and the user stays the same" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), sign_in.Post.Memory } { provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } {
+        database.Database.exec_script(sign_in.TABLE)?
+        let ticket = asked("ann@example.com")?
+        assert sign_in.Sent.all()[0].0 == "ann@example.com" && last_code().len() == 6 && ticket.len() == 43
+        let digits = last_code()
+        let ann = proved(ticket, digits)?
+        assert !ann.is_empty() && !ann.contains("@")
+        // Again.
+        assert proved(ticket, digits)? == ""
+        let bo = asked("bo@example.com")?
+        // The digits of somebody else, or those of now with the ticket of before.
+        assert proved(ticket, last_code())? == "" && proved("", last_code())? == "" && proved("A".repeat(43), last_code())? == ""
+        let user = proved(bo, last_code())?
+        assert !user.is_empty() && user != ann
+        let again = asked(" Ann@Example.com")?
+        assert proved(again, last_code())? == ann
+    } }
+}
+
+test "sign in: whoever has the digits but did not ask for them gets nothing, and takes nothing from the one who did" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), sign_in.Post.Memory } { provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } {
+        database.Database.exec_script(sign_in.TABLE)?
+        let ann = asked("ann@example.com")?
+        let of_ann = last_code()
+        // Somebody else says the address of ann too, and hopes that ann types what comes to them.
+        let evil = asked("ann@example.com", "198.51.100.9")?
+        let of_evil = last_code()
+        assert ann != evil
+        if of_ann != of_evil { assert proved(evil, of_ann)? == "" }
+        for _ in 0..9 { assert proved(evil, another(of_evil))? == "" }
+        assert !proved(ann, of_ann)?.is_empty()
+    } }
+}
+
+test "sign in: five guesses, and after them the right one is wrong too" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), sign_in.Post.Memory } { provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } {
+        database.Database.exec_script(sign_in.TABLE)?
+        let ticket = asked("ann@example.com")?
+        for _ in 0..5 { assert proved(ticket, another(last_code()))? == "" }
+        assert proved(ticket, last_code())? == ""
+        let ticket = asked("ann@example.com")?
+        for _ in 0..4 { assert proved(ticket, another(last_code()))? == "" }
+        // What has no six digits is no guess. A space between them is no matter.
+        for none in ["", "12345", "1234567", "12345a", "' or 1=1"] { assert proved(ticket, none)? == "" }
+        let right = last_code()
+        assert !proved(ticket, "${right[0..3]} ${right[3..6]} ")?.is_empty()
+    } }
+}
+
+test "sign in: ten minutes, and new digits for the same browser end those from before" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), sign_in.Post.Memory, database.Sql } { provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } {
+        database.Database.exec_script(sign_in.TABLE)?
+        let ticket = asked("ann@example.com")?
+        wait(599)
+        assert !proved(ticket, last_code())?.is_empty()
+        let ticket = asked("ann@example.com")?
+        wait(600)
+        assert proved(ticket, last_code())? == ""
+        let first = asked("bo@example.com")?
+        let of_first = last_code()
+        let second = asked("bo@example.com", "192.0.2.1", first)?
+        assert proved(first, of_first)? == "" && !proved(second, last_code())?.is_empty()
+        // What is over is not kept.
+        let _ = asked("cy@example.com")?
+        assert sql.scalar<i64>("select count(*) from sign_in_codes", [])? == 1
+    } }
+}
+
+test "sign in: an address gets three letters, then ever fewer, and neither new digits nor signing in change that" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), sign_in.Post.Memory } { provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } {
+        database.Database.exec_script(sign_in.TABLE)?
+        let last = ""
+        for _ in 0..3 { last = asked("ann@example.com")? }
+        assert !proved(last, last_code())?.is_empty()
+        // From somewhere else, and written in another way.
+        assert held("ANN@example.com ", "198.51.100.9")? == 60 && letters_sent() == 3
+        wait(59)
+        assert held("ann@example.com")? == 1 && letters_sent() == 3
+        wait(1)
+        assert held("ann@example.com")? == 0 && letters_sent() == 4
+        for seconds in [120i64, 240, 480, 960, 1920, 3600, 3600] {
+            assert held("ann@example.com", "198.51.100.10")? == seconds
+            wait(seconds)
+            assert held("ann@example.com", "198.51.100.11")? == 0
+        }
+        assert held("bo@example.com", "203.0.113.5")? == 0
+        // Who was quiet for a day begins anew.
+        wait(24 * HOUR)
+        for _ in 0..3 { assert held("ann@example.com", "203.0.113.6")? == 0 }
+        assert held("ann@example.com", "203.0.113.6")? == 60
+    } }
+}
+
+test "sign in: one source gets twenty letters for whatever addresses, and then uses up nothing of others" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), sign_in.Post.Memory } { provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } {
+        database.Database.exec_script(sign_in.TABLE)?
+        for i in 0..20 { assert held("user$i@example.com", "198.51.100.9")? == 0 }
+        for _ in 0..5 { assert held("ann@example.com", "198.51.100.9")? == 60 }
+        assert letters_sent() == 20
+        for _ in 0..3 { assert held("ann@example.com")? == 0 }
+        wait(60)
+        assert held("bo@example.com", "198.51.100.9")? == 0 && held("bo@example.com", "198.51.100.9")? == 120
+    } }
+}
+
+test "sign in: nobody learns who has an account" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), sign_in.Post.Memory, database.Sql } { provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } {
+        database.Database.exec_script(sign_in.TABLE)?
+        let ticket = asked("known@example.com")?
+        let _ = proved(ticket, last_code())?
+        assert sql.scalar<i64>("select count(*) from sign_in_users", [])? == 1
+        wait(24 * HOUR)
+        let seen: Vec<str> = []
+        for who in ["known@example.com", "new@example.com"] {
+            let before = letters_sent()
+            let first = asked(who, "")?
+            let wrong_one = try sign_in.SignIn.prove(first, another(last_code()))
+            let (second, third, fourth) = (held(who, "")?, held(who, "")?, held(who, "")?)
+            seen.push("${first.len()} ${wrong_one is .Err(.Wrong)} $second $third $fourth ${letters_sent() - before}")
+        }
+        assert seen[0] == seen[1] && seen[0] == "43 true 0 0 60 3"
+        // Asking makes no account.
+        assert sql.scalar<i64>("select count(*) from sign_in_users", [])? == 1
+    } }
+}
+
+test "sign in: who reads the database has neither digits nor tickets, and cannot find them by trying all" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), sign_in.Post.Memory, database.Sql } { 
+        database.Database.exec_script(sign_in.TABLE)?
+        let ticket = provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } { asked("ann@example.com", "192.0.2.77")? }
+        let (hash, digest, right) = (sql.scalar<str>("select hash from sign_in_codes", [])?, sql.scalar<str>("select digest from sign_in_codes", [])?, last_code())
+        assert hash != ticket && !digest.contains(right) && digest.len() == 64
+        for tried in [right.clone(), "$hash$right", "$right$hash", "$hash:$right"] { assert digest != std.enc.hex_32(std.crypto.sha256(tried)) }
+        // Neither from where somebody asked nor, for the limits, for which address.
+        assert sql.scalar<i64>("select count(*) from sign_in_asks where instr(name, '192.0.2.77') > 0 or instr(name, 'ann') > 0", [])? == 0
+        provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(OTHER_KEY)?) } { assert proved(ticket, right)? == "" && proved(hash, right)? == "" }
+        provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } { assert proved(hash, right)? == "" && !proved(ticket, right)?.is_empty() }
+    }
+}
+
+test "sign in: of two who come at once with the same digits one gets in" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), sign_in.Post.Memory, std.tasks.PoolTasks } { provide { sign_in.SignIn.Table(sign_in.Rules { letters: 1_000, from_one: 1_000 }, sign_in.Key.of(TABLE_KEY)?) } {
+        database.Database.exec_script(sign_in.TABLE)?
+        for _ in 0..50 {
+            let ticket = asked("ann@example.com")?
+            let right = last_code()
+            let (a, b) = scope {
+                let one = fork { try proved(ticket, right) }
+                let two = fork { try proved(ticket, right) }
+                (one.join_ok(), two.join_ok())
+            }
+            let in_: Vec<bool> = [r is .Ok(u) && !u.is_empty() for r in [a, b]]
+            assert in_[0] != in_[1]
+        }
+    } }
+}
+
+test "sign in: whoever used them between the question and the answer was the one" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), sign_in.Post.Memory } { 
+        database.Database.exec_script(sign_in.TABLE)?
+        let ticket = provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } { asked("ann@example.com")? }
+        provide { UsedBefore } { provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } { assert proved(ticket, last_code())? == "" } }
+    }
+}
+/// Somebody else is always a little faster.
+layer UsedBefore: database.Database needs { database.Database } {
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } { taken()?; database.Database.run(tx, kind, s, params, stmt_id)? }
+    fn together(ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } { taken()?; database.Database.together(ops)? }
+    ..
+}
+fn taken() needs { database.Database } fails { sql.Error } { let _ = database.Database.run(.Auto, .Exec, "update sign_in_codes set used = 'other' where used = ''", [], 0)? }
+
+test "sign in: it goes without begin, as on D1" {
+    provide { std.sys.Clock.Test, std.sys.Random.Live, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), sign_in.Post.Memory } { 
+        database.Database.exec_script(sign_in.TABLE)?
+        provide { NoBegin } { provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } {
+            let ticket = asked("ann@example.com")?
+            assert proved(ticket, another(last_code()))? == "" && !proved(ticket, last_code())?.is_empty()
+        } }
+    }
+}
+layer NoBegin: database.Database needs { database.Database } {
+    fn begin(_mode: sql.TxMode) -> u64 fails { sql.Error } { fail .Usage }
+    ..
+}
+
+test "sign in: when no letter goes out, or there are no random numbers, nobody gets a ticket" {
+    provide { std.sys.Clock.Test, database_sqlite.Engine, database_sqlite.Memory(database_sqlite.Options {}), sign_in.Post.Memory } { 
+        database.Database.exec_script(sign_in.TABLE)?
+        provide { std.sys.Random.Live, Away } { provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } { assert (try asked("ann@example.com")) is .Err(.Broken { .. }) } }
+        provide { Short } { provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } { assert (try asked("ann@example.com")) is .Err(.Broken { .. }) } }
+        assert letters_sent() == 0
+        provide { std.sys.Random.Live } { provide { sign_in.SignIn.Table(sign_in.Rules {}, sign_in.Key.of(TABLE_KEY)?) } { assert (try asked("no address")) == .Err(.Address) && letters_sent() == 0 } }
+    }
+}
+layer Away: sign_in.Post { fn send(_letter: sign_in.Letter) fails { sign_in.NotSent } { fail sign_in.NotSent { why: "nobody is there" } } }
+/// Half as many random bytes as were asked for.
+layer Short: std.sys.Random { fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { std.rand.stream_bytes(0, n / 2) } }

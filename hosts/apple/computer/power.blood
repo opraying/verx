@@ -1,0 +1,162 @@
+/// The battery, the heat, whether anybody is there, and staying awake.
+namespace computer
+
+@derive(Copy, Eq, Show)
+pub struct Battery {
+    /// From 0 to 1.
+    pub level: f64
+    /// It becomes fuller now.
+    pub charging: bool
+    /// The computer runs on the mains.
+    pub plugged: bool
+}
+
+/// How hot the computer is. From `Hot` on, an app is to do less.
+@derive(Copy, Eq, Show)
+pub enum Heat { Usual, Warm, Hot, TooHot }
+
+@derive(Copy, Eq, Show)
+pub struct Power {
+    /// `.None` for a computer without one.
+    pub battery: Option<Battery>
+    /// The user wants to save the battery.
+    pub saving: bool
+    pub heat: Heat
+}
+
+pub fn power() -> Power needs { Machine, foundation.Foundation } {
+    let p = foundation.NsProcessInfo.process_info()
+    let saving = p.get().is_low_power_mode_enabled()
+    let heat = match p.get().thermal_state() { .Fair => Heat.Warm, .Serious => Heat.Hot, .Critical => Heat.TooHot, _ => Heat.Usual }
+    p.release()
+    Power { battery: battery(), saving, heat }
+}
+
+fn battery() -> Option<Battery> needs { Machine, foundation.Foundation } {
+    let info = Machine.info() ?? return .None
+    defer objc.Objects.release(info)
+    let list = Machine.list(info) ?? return .None
+    defer objc.Objects.release(list)
+    let all = list.to<foundation.NsArray>()
+    for i in 0..all.count() {
+        let source = all.object_at_index(i)
+        let about = Machine.about(info, source.get().handle())
+        source.release()
+        if about is .Some(r) { if battery_of(r.to<foundation.NsDictionary>()) is .Some(b) { return .Some(b) } }
+    }
+    .None
+}
+
+/// `.None` for what is not in the computer, as a battery beside the desk that takes over when the mains fail.
+fn battery_of(d: foundation.NsDictionary) -> Option<Battery> needs { foundation.Foundation } {
+    if text_at(d, "Type") != "InternalBattery" { return .None }
+    let most = number_at(d, "Max Capacity")
+    if most <= 0.0 { return .None }
+    .Some(Battery { level: std.f64.clamp(number_at(d, "Current Capacity") / most, 0.0, 1.0), charging: number_at(d, "Is Charging") != 0.0, plugged: text_at(d, "Power Source State") == "AC Power" })
+}
+
+fn text_at(d: foundation.NsDictionary, key: str) -> str needs { foundation.Foundation } {
+    let o = move d.at(key) ?? return ""
+    let text = foundation.NsString.downcast(o.get())
+    o.release()
+    if move text is .Some(s) { read_out(move s) } else { "" }
+}
+
+/// 0 without one. A yes is 1.
+fn number_at(d: foundation.NsDictionary, key: str) -> f64 needs { foundation.Foundation } {
+    let o = move d.at(key) ?? return 0.0
+    let number = foundation.NsNumber.downcast(o.get())
+    o.release()
+    if move number is .Some(n) { let v = n.get().double_value(); n.release(); v } else { 0.0 }
+}
+
+/// Seconds since anybody last touched the keyboard, the mouse or the trackpad, in any app.
+pub fn idle_seconds() -> f64 needs { Machine } {
+    // Of the whole login, any kind of event.
+    Machine.since(0, 0xFFFFFFFFu32)
+}
+
+/// Rings when the computer is about to sleep, and when it is back.
+pub const SLEEPS: str = "computer.sleeps"
+pub const WAKES: str = "computer.wakes"
+/// Rings when the screen is locked, and when somebody has unlocked it.
+pub const LOCKED: str = "computer.locked"
+pub const UNLOCKED: str = "computer.unlocked"
+
+/// Rings `SLEEPS`, `WAKES`, `LOCKED` and `UNLOCKED` until it is ended.
+pub linear struct Rhythm { priv heard: Vec<Told> }
+
+/// One who listens at a notification center.
+linear struct Told { center: objc.Owned<foundation.NsNotificationCenter>, token: objc.Owned<foundation.NsObject> }
+
+pub fn follow_sleep() -> Rhythm needs { appkit.AppKit, bell.Ringing } {
+    let heard: Vec<Told> = []
+    heard.push(tell(centre_of_desktop(), "NSWorkspaceWillSleepNotification", SLEEPS))
+    heard.push(tell(centre_of_desktop(), "NSWorkspaceDidWakeNotification", WAKES))
+    // Of the lock only other processes are told.
+    heard.push(tell(centre_of_all(), "com.apple.screenIsLocked", LOCKED))
+    heard.push(tell(centre_of_all(), "com.apple.screenIsUnlocked", UNLOCKED))
+    Rhythm { heard }
+}
+
+fn centre_of_desktop() -> objc.Owned<foundation.NsNotificationCenter> needs { appkit.AppKit } {
+    let desk = appkit.NsWorkspace.shared_workspace()
+    let c = desk.get().notification_center()
+    desk.release()
+    c
+}
+
+/// Between processes.
+fn centre_of_all() -> objc.Owned<foundation.NsNotificationCenter> needs { foundation.Foundation, objc.MacOs } {
+    foundation.NsNotificationCenter.upcast(foundation.NsDistributedNotificationCenter.default_center())
+}
+
+fn tell(move center: objc.Owned<foundation.NsNotificationCenter>, what: str, name: str) -> Told needs { foundation.Foundation, bell.Ringing } {
+    let b = bell.Bell.named(name)
+    let text = foundation.NsString.from_str(what)
+    let token = center.get().add_observer_for_name(.Some(text.get()), .None, .None, foundation.Blocks.of_object(|_| b.ring()))
+    text.release()
+    Told { center, token }
+}
+
+fn Told.end(move t: Told) needs { foundation.Foundation } {
+    let Told { center, token } = t
+    center.get().remove_observer(token.get())
+    token.release()
+    center.release()
+}
+
+pub fn Rhythm.end(move r: Rhythm) needs { foundation.Foundation } { let Rhythm { heard } = r; std.Vec.drain_with(move heard) { move t => t.end() } }
+
+@derive(Copy, Eq, Show)
+pub enum Stays {
+    /// The screen stays on, and so the computer too.
+    Screen
+    /// The computer goes on with its work; the screen may go dark.
+    Computer
+}
+
+/// Keeps the screen or the computer awake until it is ended.
+pub linear struct Awake { priv held: objc.Owned<foundation.NsObject> }
+
+/// `why` is what the system shows someone who asks what keeps it on.
+pub fn stay_awake(what: Stays, why: str) -> Awake needs { foundation.Foundation } {
+    let p = foundation.NsProcessInfo.process_info()
+    let text = foundation.NsString.from_str(why)
+    let held = p.get().begin_activity_with_options(std.Flags.of(match what { .Screen => foundation.NsActivityOptions.IdleDisplaySleepDisabled, .Computer => foundation.NsActivityOptions.IdleSystemSleepDisabled }), text.get())
+    text.release()
+    p.release()
+    Awake { held }
+}
+
+/// For who keeps it where something linear cannot be, and back.
+pub fn Awake.into_ref(move a: Awake) -> objc.Ref { let Awake { held } = a; held.into_ref() }
+pub fn Awake.of_ref(r: objc.Ref) -> Awake { Awake { held: objc.adopted(r) } }
+
+pub fn Awake.end(move a: Awake) needs { foundation.Foundation } {
+    let Awake { held } = a
+    let p = foundation.NsProcessInfo.process_info()
+    p.get().end_activity(held.get())
+    held.release()
+    p.release()
+}

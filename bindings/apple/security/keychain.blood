@@ -1,0 +1,165 @@
+/// Passwords and other small secrets in the keychain.
+namespace security
+
+/// The secrets that an app keeps under one name, one for each account.
+///
+/// Nothing here asks the user for anything on iOS and its like. On a Mac, another program than the one that stored a
+/// secret has to be allowed by the user, and a program that is not signed is another one each time it is built.
+pub struct Keychain {
+    priv service: str,
+    priv is_protected: bool,
+    priv access: Option<Access>,
+    priv is_quiet: bool,
+}
+
+/// When a secret can be read. Those that are `Here` never go to another device. The login keychain of a Mac does not know any of it.
+@derive(Copy, Eq, Show)
+pub enum Access { Unlocked, UnlockedHere, SinceUnlocked, SinceUnlockedHere }
+
+/// Under `service`, which is best the identifier of the app. On a Mac this is the login keychain.
+pub fn Keychain.new(service: str) -> Keychain { Keychain { service: service.clone(), is_protected: false, access: .None, is_quiet: false } }
+
+/// The keychain that iOS has too, on a Mac: no other app can ask for what is in it. It takes an app that is signed with
+/// an entitlement for a keychain group; without, all fails with -34018. Elsewhere it is the same as `new`.
+pub fn Keychain.protected(service: str) -> Keychain { Keychain { service: service.clone(), is_protected: true, access: .None, is_quiet: false } }
+
+/// With this for all that is `set`, also for what was there before.
+pub fn Keychain.readable(this: Keychain, access: Access) -> Keychain { Keychain { access: .Some(access), service: this.service.clone(), is_protected: this.is_protected, is_quiet: this.is_quiet } }
+
+/// What the user would have to be asked for fails instead, with -25308. For the login keychain of a Mac there is `login_asks` as well.
+pub fn Keychain.quiet(this: Keychain) -> Keychain { Keychain { is_quiet: true, service: this.service.clone(), is_protected: this.is_protected, access: this.access } }
+
+/// Whether the login keychain may ask the user for anything, for the whole program. It does at first.
+pub fn login_asks(on: bool) needs { Security, objc.MacOs } { let _ = SysK.sec_keychain_set_user_interaction_allowed(on) }
+
+/// Keeps `secret` for `account`, in place of what was there.
+pub fn Keychain.set(this: Keychain, account: str, secret: [u8]) needs { Security } fails { objc.CocoaError } {
+    let query = this.query(account)
+    defer query.release()
+    let data = foundation.NsData.from_bytes(secret)
+    defer data.release()
+    let change = foundation.NsMutableDictionary.new()
+    defer change.release()
+    put(change.get(), sec_value_data(), data.get())
+    this.put_access(change.get())
+    if found(try sec_item_update(query.get(), change.get()))? { return }
+    put(query.get(), sec_value_data(), data.get())
+    this.put_access(query.get())
+    let _ = objc.release_some(sec_item_add(query.get())?)
+}
+
+/// What is kept for `account`.
+pub fn Keychain.get(this: Keychain, account: str) -> Option<Vec<u8>> needs { Security } fails { objc.CocoaError } {
+    let query = this.query(account)
+    defer query.release()
+    put_yes(query.get(), sec_return_data())
+    let result = try sec_item_copy_matching(query.get())
+    match result {
+        .Ok(.Some(o)) => {
+            defer o.release()
+            let .Some(data) = foundation.NsData.downcast(o.get()) else { return .None }
+            defer data.release()
+            .Some(data.get().to_vec())
+        }
+        .Ok(.None) => .None
+        .Err(e) => if e.code == NOT_FOUND { .None } else { fail e }
+    }
+}
+
+/// Forgets what is kept for `account`. False if there was nothing.
+pub fn Keychain.remove(this: Keychain, account: str) -> bool needs { Security } fails { objc.CocoaError } {
+    let query = this.query(account)
+    defer query.release()
+    found(try sec_item_delete(query.get()))?
+}
+
+/// The accounts that something is kept for, in no particular order.
+pub fn Keychain.accounts(this: Keychain) -> Vec<str> needs { Security } fails { objc.CocoaError } {
+    let query = this.query("")
+    defer query.release()
+    put_yes(query.get(), sec_return_attributes())
+    if sec_match_limit_all() is .Some(all) {
+        put(query.get(), sec_match_limit(), all.get())
+        all.release()
+    }
+    let result = try sec_item_copy_matching(query.get())
+    match result {
+        .Ok(.Some(o)) => {
+            defer o.release()
+            let .Some(items) = foundation.NsArray.downcast(o.get()) else { return [] }
+            defer items.release()
+            let .Some(key) = sec_attr_account() else { return [] }
+            defer key.release()
+            let out: Vec<str> = []
+            for i in 0..items.get().count() {
+                let item = items.get().object_at_index(i)
+                defer item.release()
+                let .Some(attributes) = foundation.NsDictionary.downcast(item.get()) else { continue }
+                defer attributes.release()
+                if attributes.get().str_at(key.get().to_str()) is .Some(account) { out.push(account) }
+            }
+            out
+        }
+        .Ok(.None) => []
+        .Err(e) => if e.code == NOT_FOUND { [] } else { fail e }
+    }
+}
+
+/// `errSecItemNotFound`
+const NOT_FOUND: i64 = -25300
+
+/// Whether there was such an item.
+fn found(r: Result<(), objc.CocoaError>) -> bool fails { objc.CocoaError } {
+    match r {
+        .Ok(_) => true
+        .Err(e) => if e.code == NOT_FOUND { false } else { fail e.clone() }
+    }
+}
+
+/// What tells the item from others. All accounts for an empty one.
+fn Keychain.query(this: Keychain, account: str) -> objc.Owned<foundation.NsMutableDictionary> needs { Security } {
+    let out = foundation.NsMutableDictionary.new()
+    if sec_class_generic_password() is .Some(kind) {
+        put(out.get(), sec_class(), kind.get())
+        kind.release()
+    }
+    let service = foundation.NsString.from_str(this.service)
+    put(out.get(), sec_attr_service(), service.get())
+    service.release()
+    if !account.is_empty() {
+        let text = foundation.NsString.from_str(account)
+        put(out.get(), sec_attr_account(), text.get())
+        text.release()
+    }
+    if this.is_protected { put_yes(out.get(), sec_use_data_protection_keychain()) }
+    if this.is_quiet && sec_use_authentication_ui_fail() is .Some(never) {
+        put(out.get(), sec_use_authentication_ui(), never.get())
+        never.release()
+    }
+    out
+}
+
+fn Keychain.put_access(this: Keychain, into: foundation.NsMutableDictionary) needs { Security } {
+    let .Some(access) = this.access else { return }
+    let word = match access {
+        .Unlocked => sec_attr_accessible_when_unlocked()
+        .UnlockedHere => sec_attr_accessible_when_unlocked_this_device_only()
+        .SinceUnlocked => sec_attr_accessible_after_first_unlock()
+        .SinceUnlockedHere => sec_attr_accessible_after_first_unlock_this_device_only()
+    }
+    let .Some(w) = word else { return }
+    put(into, sec_attr_accessible(), w.get())
+    w.release()
+}
+
+fn put<V: objc.Object>(into: foundation.NsMutableDictionary, move key: Option<objc.Owned<foundation.NsString>>, value: V) needs { Security } {
+    let .Some(k) = key else { return }
+    into.set_object_for_key(value, k.get())
+    k.release()
+}
+
+fn put_yes(into: foundation.NsMutableDictionary, move key: Option<objc.Owned<foundation.NsString>>) needs { Security } {
+    let yes = foundation.NsNumber.with_bool(true)
+    put(into, move key, yes.get())
+    yes.release()
+}

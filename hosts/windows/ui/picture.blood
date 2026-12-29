@@ -1,0 +1,307 @@
+/// Pictures: read by the threads of `ui_pictures`, as on every system, and drawn like everything else that is more than a `Border` shows.
+/// What moves and what only Windows can read goes through its codecs.
+namespace ui_winui
+
+/// On the thread that read it.
+@c_fn("blood_winui_picture_there") fn picture_there() needs { windowing.Bell } { wake() }
+
+pub extern service PictureSys {
+    @c_symbol("blood_winui_picture_there")
+    priv fn there() -> std.ffi.CFn<fn() -> ()>
+}
+
+/// What the first bytes of a picture say: how large it is once it is upright, how it lies in the file, in the numbers of cameras, and
+/// whether it moves. Any PNG might.
+@derive(Copy)
+struct Cover { width: f64, height: f64, way: u64 = 1, moves: FramesOf = .One }
+
+/// Of what Windows reads, up to so many pixels are read at once, and others in the background, no finer than they are shown.
+const SMALL: f64 = 262144.0
+
+fn codecs() -> win32.Owned<imaging.IWICImagingFactory> needs { Kit } fails { win32.Error } {
+    com.co_create_instance<imaging.IWICImagingFactory>(imaging.CLSID_WICImagingFactory, .None, std.Flags.of(com.Clsctx.InProcServer))?
+}
+
+/// What reads a source. With `apart` it has a copy of its own, so that a file can still be replaced and bytes may go.
+fn reader_of(source: ui_core.ImageSource, apart: bool) -> win32.Owned<imaging.IWICBitmapDecoder> needs { Kit } fails { win32.Error } {
+    let maker = codecs()?
+    defer maker.release()
+    match source {
+        .FilePath(path) if !path.is_empty() => {
+            if !apart { return maker.get().create_decoder_from_filename(path, .None, std.Flags.of(win32.GenericAccessRights.Read), .Demand)? }
+            let from = maker.get().create_stream()?
+            defer from.release()
+            from.get().initialize_from_filename(path, win32.bits(std.Flags.of(win32.GenericAccessRights.Read)))?
+            let copy = in_memory(all_of(from.get().as_stream().as_sequential_stream())?)?
+            defer copy.release()
+            maker.get().create_decoder_from_stream(copy.get(), .None, .Demand)?
+        }
+        .RawBytes(bytes) if !bytes.is_empty() => {
+            let copy = in_memory(bytes)?
+            defer copy.release()
+            maker.get().create_decoder_from_stream(copy.get(), .None, .Demand)?
+        }
+        _ => fail win32.Error { code: win32.E_INVALIDARG }
+    }
+}
+
+fn in_memory(bytes: [u8]) -> win32.Owned<com.IStream> needs { Kit } fails { win32.Error } {
+    let s = com.create_stream_on_h_global(win32.Hglobal.NONE, true)?
+    let put = try { let _ = s.get().as_sequential_stream().write(bytes)?; let _ = s.get().seek(0, .Set)? }
+    if put is .Err(e) { s.release(); fail e }
+    s
+}
+
+fn all_of(from: com.ISequentialStream) -> Vec<u8> needs { Kit } fails { win32.Error } {
+    let out: Vec<u8> = []
+    let some: Vec<u8> = [0 for _ in 0..65536]
+    loop {
+        let (_, n) = from.read(mut some)?
+        if n == 0 { break }
+        for b in some[0..n.to_u64()] { out.push(b) }
+    }
+    out
+}
+
+/// A number among what a file says about itself.
+fn number_in(r: imaging.IWICMetadataQueryReader, name: str) -> Option<u64> needs { Kit, std.Unsafe } {
+    let v = com.PropVariant.zero()
+    if try { r.metadata_by_name(name, mut v)? } is .Err(_) { return .None }
+    let n: Option<u64> = match v.part.part.vt { 17 => .Some(v.part.part.part.val.to_u64()), 18 => .Some(v.part.part.part.ui_val.to_u64()), 19 => .Some(v.part.part.part.ul_val.to_u64()), _ => .None }
+    let _ = try { com.prop_variant_clear(mut v)? }
+    n
+}
+
+fn cover_of(r: imaging.IWICBitmapDecoder) -> Cover needs { Kit, std.Unsafe } fails { win32.Error } {
+    let frame = r.frame(0)?
+    defer frame.release()
+    let (width, height) = frame.get().as_wic_bitmap_source().size()?
+    // Of several pictures in another kind of file, the first.
+    let kind = r.container_format()?
+    if kind == imaging.GUID_ContainerFormatWebp && r.frame_count()? > 1 { return Cover { width: width.to_f64(), height: height.to_f64(), moves: .Webp } }
+    if kind == imaging.GUID_ContainerFormatGif && r.frame_count()? > 1 {
+        let about = r.metadata_query_reader()?
+        defer about.release()
+        return Cover { width: (number_in(about.get(), "/logscrdesc/Width") ?? width.to_u64()).to_f64(), height: (number_in(about.get(), "/logscrdesc/Height") ?? height.to_u64()).to_f64(), moves: .Gif }
+    }
+    let way = match try { frame.get().metadata_query_reader()? } {
+        .Ok(about) => { let n = number_in(about.get(), "System.Photo.Orientation") ?? 1; about.release(); n }
+        // Not every kind of file says anything.
+        .Err(_) => 1
+    }
+    let moves = if kind == imaging.GUID_ContainerFormatPng { FramesOf.Png } else { FramesOf.One }
+    if lies_on_side(way) { Cover { width: height.to_f64(), height: width.to_f64(), way, moves } } else { Cover { width: width.to_f64(), height: height.to_f64(), way, moves } }
+}
+
+fn lies_on_side(way: u64) -> bool { way >= 5 && way <= 8 }
+
+/// Mirrored first, from side to side with 8 or upside down with 16, and then turned to the right by quarters, 1 to 3.
+fn uprighting(way: u64) -> i32 { match way { 2 => 8, 3 => 2, 4 => 16, 5 => 11, 6 => 1, 7 => 9, 8 => 3, _ => 0 } }
+
+/// All of a small picture, upright and in the colors of the screen, and how many pixels that are.
+fn Tools.read(t: Tools, r: imaging.IWICBitmapDecoder, way: u64) -> (win32.Ref, Room) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let maker = codecs()?
+    defer maker.release()
+    let frame = r.frame(0)?
+    defer frame.release()
+    let as_seen = match in_srgb(maker.get(), frame.get()) { .Some(c) => c, .None => win32.needed(win32.cast<imaging.IWICBitmapSource, imaging.IWICBitmapFrameDecode>(frame.get()))? }
+    defer as_seen.release()
+    let plain = imaging.convert_bitmap_source(imaging.GUID_WICPixelFormat32bppPBGRA, as_seen.get())?
+    defer plain.release()
+    if uprighting(way) == 0 { return t.keep(plain.get())? }
+    let turner = maker.get().create_bitmap_flip_rotator()?
+    defer turner.release()
+    turner.get().initialize(plain.get(), imaging.WicBitmapTransformOptions.from_raw(uprighting(way)))?
+    t.keep(turner.get().as_wic_bitmap_source())?
+}
+
+/// For the card.
+fn Tools.keep(t: Tools, from: imaging.IWICBitmapSource) -> (win32.Ref, Room) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let (width, height) = from.size()?
+    (as_a<direct2d.ID2D1DeviceContext>(t.aside).create_bitmap_from_wic_bitmap(from, .None)?.into_ref(), Room { width: width.to_f64(), height: height.to_f64() })
+}
+
+/// None if it says nothing of its colors, or that they are those of sRGB.
+fn in_srgb(maker: imaging.IWICImagingFactory, frame: imaging.IWICBitmapFrameDecode) -> Option<win32.Owned<imaging.IWICBitmapSource>> needs { Kit, std.Unsafe } {
+    try {
+        let its = maker.create_color_context()?
+        defer its.release()
+        let all: [u64; 1] = [its.get().handle().address()]
+        if frame.color_contexts(mut all)? == 0 { return .None }
+        if its.get().get_type()? is .ExifColorSpace && its.get().exif_color_space()? == 1 { return .None }
+        let ours = maker.create_color_context()?
+        defer ours.release()
+        ours.get().initialize_from_exif_color_space(1)?
+        let change = maker.create_color_transformer()?
+        defer change.release()
+        change.get().initialize(frame, its.get(), ours.get(), imaging.GUID_WICPixelFormat32bppBGRA)?
+        win32.cast<imaging.IWICBitmapSource, imaging.IWICColorTransform>(change.get())
+    } catch { win32.Error { .. } => .None }
+}
+
+fn Host.set_image(mut h: Host, node: u32, source: ui_core.ImageSource) needs { Kit, std.Unsafe } fails { win32.Error } {
+    h.forget_image(node)
+    if h.tools is .None { h.tools = .Some(open_tools(h.items[0].raw)?) }
+    // What cannot be read is not shown, and the box stays.
+    match try { h.open_image(node, source)? } {
+        .Ok(_) => { let i = h.items[node.to_u64()]; if !i.ours && i.picture != win32.Ref.NONE || h.reels.any({ r => r.node == node }) { h.came(node, .Shown(i.natural.width, i.natural.height)) } }
+        .Err(_) => if !source.is_nothing() { h.came(node, .Failed) }
+    }
+    h.paint(node)?
+}
+
+/// The app hears of it with the next turn of the loop.
+fn Host.came(mut h: Host, node: u32, what: ui_host.Arrival) needs { Kit } {
+    if h.arrivals.is_empty() { wake() }
+    h.arrivals.tell(node, what)
+}
+
+/// Of a large one only its size is known after this: `want_pixels` asks for the rest once it has a place.
+fn Host.open_image(mut h: Host, node: u32, source: ui_core.ImageSource) needs { Kit, std.Unsafe } fails { win32.Error } {
+    // The frames of those that move Windows gives.
+    if h.loader.may_move(source) == .Some(false) && h.loader.seat(node, source) is .Ours(width, height) {
+        let at = node.to_u64()
+        h.items[at].ours = true
+        h.items[at].natural = Room { width, height }
+        h.items[at].way = 1
+        h.sources.insert(node, source.clone())
+        if h.take_ours(node, Room {}) { return }
+        h.leave_loader(node)
+    }
+    h.open_foreign(node, source)?
+}
+
+/// Shows what there is of one of ours, and asks for as many pixels as are `shown` if those are too few. False if it cannot be read.
+fn Host.take_ours(mut h: Host, node: u32, shown: Room) -> bool needs { Kit, std.Unsafe } {
+    let at = node.to_u64()
+    for _ in 0..2 {
+        match h.loader.want(node, shown.width, shown.height) {
+            .Here(made, wide, high) => {
+                let i = h.items[at]
+                if i.picture == made { return true }
+                if i.picture == win32.Ref.NONE { h.came(node, .Shown(i.natural.width, i.natural.height)) }
+                let_go(i.picture)
+                // The node has a hold of its own, and so has everybody who shows it.
+                h.items[at].picture = win32.keep(as_a<direct2d.ID2D1Bitmap>(made)).into_ref()
+                h.items[at].dots = Room { width: wide.to_f64(), height: high.to_f64() }
+                return true
+            }
+            .Make(key, p) => { let _ = h.make_picture(key, p) }
+            .Wait => return true
+            .Broken => return false
+        }
+    }
+    false
+}
+
+/// For the card. Those who show it are what comes back.
+fn Host.make_picture(mut h: Host, key: u64, p: pixels.Pixels) -> Vec<u32> needs { Kit, std.Unsafe } {
+    let .Some(t) = h.tools else { return h.loader.give_up(key) }
+    match try { bitmap_on(as_a<direct2d.ID2D1DeviceContext>(t.aside), p.dots, p.wide, p.high)? } {
+        .Ok(made) => h.loader.keep(key, made.into_ref(), p.wide, p.high)
+        .Err(_) => h.loader.give_up(key)
+    }
+}
+
+/// What the threads have read since the last call.
+fn Host.land_pictures(mut h: Host) needs { Kit, std.Unsafe } {
+    let some = false
+    while h.loader.landed() is .Some(a) {
+        some = true
+        for n in if a.dots is .Some(p) { h.make_picture(a.key, p) } else { h.loader.give_up(a.key) } { h.outdate(n) }
+    }
+    if !some { return }
+    h.draw_stale()
+    h.let_pictures_go()
+    // Those in sight come first, wherever it has been scrolled to since they were asked for.
+    let all = h.loader.waiting()
+    if all.len() < 2 { return }
+    for (node, job) in all { ui_pictures.nearer(job, h.away(node)) }
+}
+
+fn Host.let_pictures_go(mut h: Host) needs { Kit } { for r in h.loader.take_gone() { let_go(r) } }
+
+fn Host.leave_loader(mut h: Host, node: u32) needs { Kit } {
+    h.items[node.to_u64()].ours = false
+    h.loader.leave(node)
+    h.let_pictures_go()
+}
+
+/// One of ours that turned out to be damaged, or of a kind we do not know: Windows may still read it.
+fn Host.leave_to_windows(mut h: Host, node: u32) needs { Kit, std.Unsafe } {
+    let source = std.Map.lookup(h.sources, node) ?? ui_core.ImageSource.FilePath("")
+    h.forget_image(node)
+    match try { h.open_foreign(node, source)? } {
+        .Ok(_) => { let i = h.items[node.to_u64()]; if i.picture != win32.Ref.NONE { h.came(node, .Shown(i.natural.width, i.natural.height)) } }
+        .Err(_) => h.came(node, .Failed)
+    }
+}
+
+/// With the codecs of Windows.
+fn Host.open_foreign(mut h: Host, node: u32, source: ui_core.ImageSource) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let .Some(t) = h.tools else { return }
+    let at = node.to_u64()
+    let r = reader_of(source, false)?
+    defer r.release()
+    let c = cover_of(r.get())?
+    let (strip, again): (Vec<Still>, Option<u64>) = if c.moves == .Png { strip_of(source)? } else { ([], .None) }
+    if c.moves == .Gif || c.moves == .Webp || !strip.is_empty() { h.begin_reel(node, source, c, strip, again)? } else if c.width * c.height <= SMALL {
+        let (picture, dots) = t.read(r.get(), c.way)?
+        h.items[at].picture = picture
+        h.items[at].dots = dots
+    }
+    h.items[at].natural = Room { width: c.width, height: c.height }
+    h.items[at].way = c.way
+    h.sources.insert(node, source.clone())
+}
+
+fn Host.forget_image(mut h: Host, node: u32) needs { Kit } {
+    h.arrivals.forget(node)
+    let at = node.to_u64()
+    let_go(h.items[at].picture)
+    h.items[at].picture = win32.Ref.NONE
+    h.items[at].natural = Room {}
+    h.items[at].dots = Room {}
+    h.end_fetch(node)
+    h.end_reel(node)
+    h.leave_loader(node)
+    let _ = h.sources.remove(node)
+}
+
+/// Where something of this size goes in `room`.
+fn placed(room: Area, w: f64, t: f64, fit: fabric.ObjectFit) -> Area {
+    let (inside, over) = ((room.width / w).min(room.height / t), (room.width / w).max(room.height / t))
+    let (kx, ky): (f64, f64) = match fit { .Fill => (room.width / w, room.height / t), .Contain => (inside, inside), .Cover => (over, over), .None => (1.0, 1.0), .ScaleDown => (inside.min(1.0), inside.min(1.0)) }
+    Area { x: room.x + (room.width - w * kx) / 2.0, y: room.y + (room.height - t * ky) / 2.0, width: w * kx, height: t * ky }
+}
+
+/// Inside border and padding, and cut off there.
+fn Hand.paint_picture(h: Hand, picture: win32.Ref, natural: Room, dots: Room, v: fabric.NodeVisuals, box: Area, insets: taffy.Edges, fine: f64) needs { Kit, std.Unsafe } fails { win32.Error } {
+    let room = box.within(insets)
+    if picture == win32.Ref.NONE || room.width <= 0.0 || room.height <= 0.0 || natural.width <= 0.0 || natural.height <= 0.0 { return }
+    let there = placed(room, natural.width, natural.height, v.fit)
+    let corners = Corners.of(v, box.width, box.height).within(insets)
+    let whole = corners.is_sharp() && there.width <= room.width + 0.01 && there.height <= room.height + 0.01
+    if !whole {
+        let mask = h.outline(false, { s => trace_box(s, room, corners) })?
+        h.enter(mask)
+        let_go(mask)
+    }
+    // Smaller than it is it would glitter, if not every pixel had its part.
+    let smaller = there.width * fine < dots.width || there.height * fine < dots.height
+    as_a<direct2d.ID2D1DeviceContext>(h.to).draw_bitmap(as_a<direct2d.ID2D1Bitmap>(picture), .Some(rect_of(there)), 1.0f32, if smaller { .HighQualityCubic } else { .Linear }, .None, .None)
+    if !whole { h.leave() }
+}
+
+/// A square of 50 in a room of 100 by 50.
+fn fitted_square(fit: fabric.ObjectFit) -> (f64, f64, f64, f64) {
+    let a = placed(Area { x: 10.0, y: 0.0, width: 100.0, height: 50.0 }, 50.0, 50.0, fit)
+    (a.x, a.y, a.width, a.height)
+}
+
+test "how a picture fits" {
+    assert fitted_square(.Fill) == (10.0, 0.0, 100.0, 50.0)
+    assert fitted_square(.Contain) == (35.0, 0.0, 50.0, 50.0)
+    assert fitted_square(.Cover) == (10.0, -25.0, 100.0, 100.0)
+    assert fitted_square(.ScaleDown) == (35.0, 0.0, 50.0, 50.0)
+}

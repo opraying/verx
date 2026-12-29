@@ -1,0 +1,283 @@
+/// A schema for the structured output of OpenAI, which has every key required, no other keys, and no
+/// lists by place or tables. So a key that may be missing is `null`, a tuple becomes an object and a
+/// table a list of pairs. `codec` turns an answer back into the JSON the schema itself reads.
+namespace fx.schema
+
+pub struct StrictSchema { pub codec: Doc, pub schema: std.json.Value }
+
+priv const TUPLE_NOTE: str = "Tuple encoded as an object with numeric string keys ('0', '1', ...). If present, '__rest__' contains remaining elements"
+priv const TABLE_NOTE: str = "Object encoded as array of [key, value] pairs. Apply object constraints to the decoded object"
+
+pub fn Doc.to_openai(d: Doc) -> StrictSchema fails { DocError } {
+    let s = Strict { out: Doc {}, made: Map.new() }
+    let root = s.make(d, d.root)
+    let codec = s.finish(root)
+    let made = codec.to_json_schema(JsonSchemaOptions { excess: .Error, generate_descriptions: true })?
+    let top = made.schema.clone()
+    for _ in 0..made.definitions.len() + 1 {
+        if Sheet.of(top).text("$$ref") == "" { break }
+        for i in 0..Sheet.of(made.definitions).len() {
+            let all = Sheet.of(made.definitions)
+            if Sheet.of(top).text("$$ref") == "#/$$defs/${escape_token(all.keys[i])}" { top = all.values[i].clone(); break }
+        }
+    }
+    let out = Sheet.of(js_turn(top, .Strict)?)
+    if out.text("type") != "object" || out.has("anyOf") { fail doc_error("OpenAiStructuredOutput: Root JSON Schema must have type \"object\" and must not use \"anyOf\"") }
+    if made.definitions.len() > 0 {
+        let defs = Sheet.of(made.definitions)
+        for i in 0..defs.len() { let one = defs.values[i].clone(); defs.values[i] = js_turn(one, .Strict)? }
+        out.put("$$defs", defs.value())
+    }
+    StrictSchema { codec, schema: out.value() }
+}
+pub fn openai_schema<T: Schema>() -> std.json.Value fails { DocError } { of<T>().to_openai()?.schema.clone() }
+
+priv struct Strict { out: Doc, made: Map<u64, u64> }
+priv fn Strict.finish(move s: Strict, root: u64) -> Doc { let d = move s.out; d.root = root; d }
+
+/// The rules are only told, not tried: the schema itself tries them on what comes out.
+priv fn strict_told(c: Check) -> Check { Check { id: c.id.clone(), args: c.args.clone(), expected: c.expected.clone(), run: holds, opaque: c.opaque } }
+
+priv fn Strict.make(mut s: Strict, d: Doc, at: u64) -> u64 {
+    if s.made.get_view(at) is .Some(i) { return i.to_owned() }
+    let id = s.out.add(.Pending)
+    s.made.insert(at, id)
+    let n = d.nodes[at].note.clone()
+    if d.nodes[at].link is .Some(l) {
+        let to = s.make(d, l.from)
+        s.out.nodes[id].kind = .Ref { to }
+        s.out.nodes[id].note = Note { identifier: n.identifier.clone(), title: n.title.clone(), description: n.description.clone(), secret: n.secret }
+        return id
+    }
+    match d.nodes[at].kind {
+        .Array { items, optional, rest, after } => if items.len() + after.len() > 0 {
+            let fields: Vec<Field> = []
+            for i in 0..items.len() {
+                let made = s.make(d, items[i])
+                fields.push(Field { name: "${i}", node: if i + optional >= items.len() { s.nullable(made) } else { made } })
+            }
+            if rest is .Some(r) { let kinds: Vec<u64> = [s.make(d, r)]; for i in after { kinds.push(s.make(d, i)) }; let item = if kinds.len() == 1 { kinds[0] } else { s.out.union(move kinds) }; let list = s.out.list(item); fields.push(Field { name: "__rest__", node: list }) }
+            let from = s.out.object(move fields)
+            s.out.nodes[from].note.description = strict_words(TUPLE_NOTE, d.nodes[at])
+            let args = Sheet.with("items", std.json.Value.from_u64(items.len()))
+            args.put("optional", std.json.Value.from_u64(optional))
+            s.hang(id, n, from, true, Step { id: "tupleFromObject", args: args.value(), decode: tuple_in, encode: tuple_out })
+            return id
+        } else {
+            let r: Option<u64> = if rest is .Some(x) { .Some(s.make(d, x)) } else { .None }
+            s.out.nodes[id].kind = .Array { items: [], optional: 0, rest: r }
+        }
+        .Object { fields, rest, keyed } => {
+            let closed = keyed.len() == 0 && match rest { .None => true, .Some(r) => fields.len() == 0 && d.nodes[r].kind is .Never }
+            if !closed { return s.table(d, at, id) }
+            let gaps: Vec<std.json.Value> = []
+            let all: Vec<Field> = []
+            for f in fields {
+                let may_miss = f.optional || f.fallback is .Some(_)
+                let made = s.make(d, f.node)
+                if may_miss { gaps.push(js_text(f.name)); made = s.nullable(made) }
+                all.push(Field { name: f.name.clone(), node: made, description: f.description.clone() })
+            }
+            if gaps.len() > 0 {
+                let from = s.out.object(move all)
+                s.out.nodes[from].note = Note { title: n.title.clone(), description: n.description.clone() }
+                for c in d.nodes[at].checks { s.out.nodes[from].checks.push(strict_told(c)) }
+                s.hang(id, n, from, false, Step { id: "omitNull", args: Sheet.with("keys", js_list(gaps)).value(), decode: null_out, encode: null_in })
+                return id
+            }
+            s.out.nodes[id].kind = .Object { fields: all, rest: .None }
+        }
+        .Union { members, .. } => { let all: Vec<u64> = []; for m in members { all.push(s.make(d, m)) }; s.out.nodes[id].kind = .Union { members: all, one: false } }
+        .Ref { to } => { let r = s.make(d, to); s.out.nodes[id].kind = .Ref { to: r } }
+        .Literal { value } => s.out.nodes[id].kind = .Literal { value: value.clone() }
+        .Pending => ()
+        .Any => s.out.nodes[id].kind = .Any
+        .Never => s.out.nodes[id].kind = .Never
+        .Null => s.out.nodes[id].kind = .Null
+        .Bool => s.out.nodes[id].kind = .Bool
+        .Number => s.out.nodes[id].kind = .Number
+        .Text => s.out.nodes[id].kind = .Text
+    }
+    s.out.nodes[id].note = move n
+    for c in d.nodes[at].checks { s.out.nodes[id].checks.push(strict_told(c)) }
+    id
+}
+/// `id` is what `step` makes of `from`: a list or an object, so that a union can tell it from `null`.
+priv fn Strict.hang(mut s: Strict, id: u64, n: Note, from: u64, list: bool, move step: Step) {
+    let any = s.out.add(.Any)
+    s.out.nodes[id].kind = if list { .Array { items: [], optional: 0, rest: .Some(any) } } else { .Object { fields: [], rest: .Some(any) } }
+    s.out.nodes[id].note = Note { identifier: n.identifier.clone(), secret: n.secret }
+    s.out.nodes[id].link = .Some(NodeLink { from, steps: [move step] })
+}
+priv fn Strict.table(mut s: Strict, d: Doc, at: u64, id: u64) -> u64 {
+    let names: Vec<u64> = []
+    let values: Vec<u64> = []
+    if d.nodes[at].kind is .Object { fields, rest, keyed } {
+        for f in fields { names.push(s.out.literal(f.name)); let v = s.make(d, f.node); if !values.contains(v) { values.push(v) } }
+        // a number is written as text here, the schema itself picks the keys
+        for p in keyed { names.push(if d.nodes[last_node(d, p.key)].kind is .Text { s.make(d, p.key) } else { s.out.add(.Text) }); let v = s.make(d, p.value); if !values.contains(v) { values.push(v) } }
+        if rest is .Some(r) { names.push(s.out.add(.Text)); let v = s.make(d, r); if !values.contains(v) { values.push(v) } }
+    }
+    let key = if names.len() == 1 { names[0] } else { s.out.union(move names) }
+    let value = if values.len() == 1 { values[0] } else { s.out.union(move values) }
+    let pair = s.out.object([Field { name: "0", node: key }, Field { name: "1", node: value }])
+    s.out.nodes[pair].note.description = TUPLE_NOTE
+    let from = s.out.list(pair)
+    s.out.nodes[from].note.description = strict_words(TABLE_NOTE, d.nodes[at])
+    // At least n keys need at least n pairs. The other way around does not hold: a key may come twice.
+    for c in d.nodes[at].checks {
+        let .Some(f) = fragment(c.id, c.args, "object") else { continue }
+        if f.sheet.get("minProperties") is .Some(n) { s.out.nodes[from].checks.push(Check { id: "isMinLength", args: n.clone(), expected: "", run: holds }) }
+    }
+    s.hang(id, d.nodes[at].note, from, false, Step { id: "recordFromEntries", decode: table_in, encode: table_out })
+    id
+}
+priv fn Strict.nullable(mut s: Strict, at: u64) -> u64 {
+    if s.out.nodes[at].kind is .Union { members, .. } { for m in members { if s.out.nodes[m].kind is .Null { return at } } }
+    let null = s.out.add(.Null)
+    s.out.union([at, null])
+}
+/// The new form in words, then what was said about the old one.
+priv fn strict_words(first: str, n: Node) -> str {
+    let said: Vec<str> = []
+    if n.note.description != "" { said.push(n.note.description.clone()) } else if n.note.expected != "" { said.push(n.note.expected.clone()) }
+    for c in n.checks { let words = if c.note.description != "" { c.note.description } else { c.expected }; if words != "" && !said.contains(words) { said.push(words.clone()) } }
+    let out = first.clone()
+    for i in 0..said.len() { out.push(if i == 0 { "; " } else { " and " }); out.push(said[i]) }
+    out
+}
+
+// the way back
+
+priv fn tuple_in(v: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> {
+    let n = Sheet.of(args).number("items") ?? 0.0
+    let gaps = Sheet.of(args).number("optional") ?? 0.0
+    let out: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i.to_f64() < n {
+        let .Some(x) = v.get_view("${i}") else { break }
+        if x.is_null() && i.to_f64() >= n - gaps { break }
+        out.push(x.to_owned())
+        i = i + 1
+    }
+    for x in Sheet.of(v).list("__rest__") { out.push(x.clone()) }
+    .Ok(js_list(out))
+}
+priv fn tuple_out(v: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> {
+    let n = Sheet.of(args).number("items") ?? 0.0
+    let out = Sheet.new()
+    let rest: Vec<std.json.Value> = []
+    let i: u64 = 0
+    while i.to_f64() < n || i < v.len() {
+        let x: std.json.Value = if v.at_view(i) is .Some(y) { y.to_owned() } else { .Null }
+        if i.to_f64() < n { out.put("${i}", move x) } else { rest.push(move x) }
+        i = i + 1
+    }
+    out.put("__rest__", js_list(rest))
+    .Ok(out.value())
+}
+priv fn null_out(v: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> {
+    let out = Sheet.of(v)
+    for k in Sheet.of(args).list("keys") { let name = k.as_str() ?? ""; if out.get(name) == .Some(std.json.Value.Null) { out.cut(name) } }
+    .Ok(out.value())
+}
+priv fn null_in(v: std.json.Value, args: std.json.Value) -> Result<std.json.Value, str> {
+    let out = Sheet.of(v)
+    for k in Sheet.of(args).list("keys") { let name = k.as_str() ?? ""; if !out.has(name) { out.put(name, .Null) } }
+    .Ok(out.value())
+}
+priv fn table_in(v: std.json.Value, _args: std.json.Value) -> Result<std.json.Value, str> {
+    let out = Sheet.new()
+    for i in 0..v.len() {
+        let .Some(pair) = v.at_view(i) else { continue }
+        let .Some(x) = pair.get_view("1") else { continue }
+        out.put(Sheet.of(pair).text("0"), x.to_owned())
+    }
+    .Ok(out.value())
+}
+priv fn table_out(v: std.json.Value, _args: std.json.Value) -> Result<std.json.Value, str> {
+    let out: Vec<std.json.Value> = []
+    let all = Sheet.of(v)
+    for i in 0..all.len() { let pair = Sheet.with("0", js_text(all.keys[i])); pair.put("1", all.values[i].clone()); out.push(pair.value()) }
+    .Ok(js_list(out))
+}
+
+// only the keywords OpenAI takes
+
+priv const KEPT: [str; 18] = ["$$ref", "type", "title", "description", "enum", "anyOf", "properties", "required", "additionalProperties", "items", "pattern", "multipleOf", "minimum", "exclusiveMinimum", "maximum", "exclusiveMaximum", "minItems", "maxItems"]
+priv const FORMATS: [str; 9] = ["date-time", "time", "date", "duration", "email", "hostname", "ipv4", "ipv6", "uuid"]
+priv fn js_among(all: [str], x: str) -> bool { for a in all { if a == x { return true } }; false }
+
+priv fn js_suits(key: str, on: str) -> bool {
+    if on == "" { return true }
+    match key {
+        "pattern" | "format" => on == "string"
+        "multipleOf" | "minimum" | "exclusiveMinimum" | "maximum" | "exclusiveMaximum" => on == "number" || on == "integer"
+        "items" | "minItems" | "maxItems" => on == "array"
+        "properties" | "required" | "additionalProperties" => on == "object"
+        _ => true
+    }
+}
+priv fn say_also(mut s: Sheet, more: str) {
+    let now = s.text("description")
+    if now == "" { s.put("description", js_text(more)); return }
+    for part in now.split(" and ") { if part == more { return } }
+    s.put("description", js_text("${now} and ${more}"))
+}
+
+priv fn strict_step(move given: Sheet) -> std.json.Value {
+    let s = js_flat(move given)
+    let on = s.text("type")
+    let out = Sheet.new()
+    let strange = ""
+    for i in 0..s.len() {
+        let k = s.keys[i].clone()
+        if k == "format" {
+            let f = s.text("format")
+            if js_among(FORMATS, f) && js_suits(k, on) { out.put(k, js_text(f)) } else { strange = f }
+        } else if js_among(KEPT, k) && js_suits(k, on) {
+            if k != "additionalProperties" || s.values[i].as_bool() == .Some(false) { out.put(k, s.values[i].clone()) }
+        }
+    }
+    if strange != "" { say_also(mut out, "a value with a format of ${strange}") }
+    if on == "object" && !out.has("properties") && out.has("additionalProperties") { out.put("properties", Sheet.new().value()) }
+    out.value()
+}
+
+/// `allOf` written into the schema around it, as far as that says the same.
+priv fn js_flat(move s: Sheet) -> Sheet {
+    if !s.has("allOf") { return s }
+    let out = Sheet.new()
+    let patterns: Vec<str> = []
+    let base: Vec<str> = []
+    for i in 0..s.len() {
+        if s.keys[i] == "allOf" { continue }
+        base.push(s.keys[i].clone())
+        if s.keys[i] == "pattern" { patterns.push(s.text("pattern")) } else { out.put(s.keys[i], s.values[i].clone()) }
+    }
+    let unclear: Vec<str> = []
+    for m in s.list("allOf") {
+        let part = Sheet.of(m)
+        for i in 0..part.len() {
+            let k = part.keys[i].clone()
+            let v = part.values[i].clone()
+            match k {
+                "description" => say_also(mut out, v.as_str() ?? "")
+                "pattern" => { let p = v.as_str() ?? ""; if !patterns.contains(p) { patterns.push(p) } }
+                "minimum" | "exclusiveMinimum" | "maximum" | "exclusiveMaximum" | "minItems" | "maxItems" => out = js_both(move out, Sheet.with(k, move v), true)
+                "$$ref" | "title" | "enum" | "anyOf" | "format" | "multipleOf" => {
+                    if base.contains(k) || unclear.contains(k) { continue }
+                    if out.get(k) is .Some(old) && old != v { out.cut(k); unclear.push(k) } else { out.put(k, move v) }
+                }
+                _ => ()
+            }
+        }
+    }
+    if patterns.len() == 1 { out.put("pattern", js_text(patterns[0])) }
+    if patterns.len() > 1 {
+        let all = "^"
+        for p in patterns { all.push("(?=[\\s\\S]*?(?:${p}))") }
+        out.put("pattern", js_text(all))
+    }
+    out
+}

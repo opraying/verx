@@ -1,0 +1,558 @@
+/// Columnar time-series store with an 8-ary min/max pyramid and O(width) M4 tracing.
+/// Ported from `opraying/charts/ChartsCore/store.mbt`.
+///
+/// Frame cost follows plot width rather than sample count: millions of samples
+/// trace directly from pyramid blocks while preserving single-sample spikes
+/// (first, min, max, last per pixel column in temporal order) and NaN gaps.
+namespace ui_charts
+
+const PYR_FAN_BITS: u64 = 3u64
+const PYR_FAN: u64 = 8u64
+const PYR_MAX_LEVELS: u64 = 10u64
+
+fn pyr_block_size(level: u64) -> u64 {
+    1u64 << (PYR_FAN_BITS * (level + 1u64))
+}
+
+fn copy_f64_range(src: [f64], lo: u64, hi: u64) -> Vec<f64> {
+    let start = std.num.min(lo, src.len())
+    let end = std.num.min(hi, src.len())
+    let len = if end > start { end - start } else { 0u64 }
+    let out: Vec<f64> = Vec.with_capacity(len)
+    for i in start..end { out.push(src[i]) }
+    out
+}
+
+/// Columnar store: one non-decreasing `xs` column (epoch ms) plus one `ys` column per series.
+/// Non-finite (`NaN`) values mark gaps. `ver` bumps on every mutation; `gen` bumps on full replace/clear.
+pub struct TimeSeriesStore {
+    xs: Vec<f64>,
+    ys: Vec<Vec<f64>>,
+    mins: Vec<Vec<Vec<f64>>>,
+    maxs: Vec<Vec<Vec<f64>>>,
+    mini: Vec<Vec<Vec<i64>>>,
+    maxi: Vec<Vec<Vec<i64>>>,
+    levels: u64,
+    max_points: u64,
+    ver: i64,
+    gen: i64,
+    head: u64,
+}
+
+pub fn TimeSeriesStore.new(series: u64 = 1, max_points: u64 = 0) -> TimeSeriesStore {
+    let sc = if series < 1 { 1u64 } else { series }
+    let ys: Vec<Vec<f64>> = Vec.with_capacity(sc)
+    for _s in 0..sc { ys.push([]) }
+    TimeSeriesStore {
+        xs: [],
+        ys,
+        mins: [],
+        maxs: [],
+        mini: [],
+        maxi: [],
+        levels: 0u64,
+        max_points,
+        ver: 0i64,
+        gen: 0i64,
+        head: 0u64,
+    }
+}
+
+pub fn TimeSeriesStore.series_count(s: TimeSeriesStore) -> u64 { s.ys.len() }
+
+pub fn TimeSeriesStore.len(s: TimeSeriesStore) -> u64 {
+    if s.xs.len() > s.head { s.xs.len() - s.head } else { 0u64 }
+}
+
+pub fn TimeSeriesStore.version(s: TimeSeriesStore) -> i64 { s.ver }
+
+pub fn TimeSeriesStore.generation(s: TimeSeriesStore) -> i64 { s.gen }
+
+pub fn TimeSeriesStore.x(s: TimeSeriesStore, i: u64) -> f64 { s.xs[s.head + i] }
+
+pub fn TimeSeriesStore.y(s: TimeSeriesStore, series: u64, i: u64) -> f64 { s.ys[series][s.head + i] }
+
+pub fn TimeSeriesStore.time_extent(s: TimeSeriesStore) -> (f64, f64) {
+    let n = s.len()
+    if n == 0 { return (0.0, 1000.0) }
+    let a = s.xs[s.head]
+    let b = s.xs[s.xs.len() - 1]
+    if b - a < 1.0 { (a, a + 1000.0) } else { (a, b) }
+}
+
+fn TimeSeriesStore.rebuild_pyramid(mut s: TimeSeriesStore) {
+    let n = s.xs.len()
+    let sc = s.ys.len()
+    let levels: u64 = 0u64
+    let covered: u64 = PYR_FAN
+    while covered < n && levels < PYR_MAX_LEVELS {
+        levels += 1u64
+        covered *= PYR_FAN
+    }
+    if n > 0 && levels == 0 && PYR_MAX_LEVELS > 0 { levels = 1u64 }
+    s.levels = levels
+    s.mins = Vec.with_capacity(sc)
+    s.maxs = Vec.with_capacity(sc)
+    s.mini = Vec.with_capacity(sc)
+    s.maxi = Vec.with_capacity(sc)
+    for si in 0..sc {
+        let smins: Vec<Vec<f64>> = Vec.with_capacity(levels)
+        let smaxs: Vec<Vec<f64>> = Vec.with_capacity(levels)
+        let smini: Vec<Vec<i64>> = Vec.with_capacity(levels)
+        let smaxi: Vec<Vec<i64>> = Vec.with_capacity(levels)
+        let col = s.ys[si].view_of()
+        for lv in 0..levels {
+            let bs = pyr_block_size(lv)
+            let nb = (n + bs - 1u64) / bs
+            let bmins: Vec<f64> = Vec.with_capacity(nb)
+            let bmaxs: Vec<f64> = Vec.with_capacity(nb)
+            let bmini: Vec<i64> = Vec.with_capacity(nb)
+            let bmaxi: Vec<i64> = Vec.with_capacity(nb)
+            if lv == 0 {
+                for b in 0..nb {
+                    let mn = std.f64.INFINITY
+                    let mx = -std.f64.INFINITY
+                    let mni: i64 = -1i64
+                    let mxi: i64 = -1i64
+                    let lo = b * bs
+                    let hi = std.num.min(lo + bs, n)
+                    for i in lo..hi {
+                        let v = col[i]
+                        if is_real(v) {
+                            if v < mn { mn = v; mni = i.to_i64() }
+                            if v > mx { mx = v; mxi = i.to_i64() }
+                        }
+                    }
+                    bmins.push(mn)
+                    bmaxs.push(mx)
+                    bmini.push(mni)
+                    bmaxi.push(mxi)
+                }
+            } else {
+                let prev_mins = smins[lv - 1u64].view_of()
+                let prev_maxs = smaxs[lv - 1u64].view_of()
+                let prev_mini = smini[lv - 1u64].view_of()
+                let prev_maxi = smaxi[lv - 1u64].view_of()
+                let prev_len = prev_mins.len()
+                for b in 0..nb {
+                    let mn = std.f64.INFINITY
+                    let mx = -std.f64.INFINITY
+                    let mni: i64 = -1i64
+                    let mxi: i64 = -1i64
+                    let pb0 = b * PYR_FAN
+                    for k in 0..PYR_FAN {
+                        let pb = pb0 + k
+                        if pb >= prev_len { break }
+                        let pmn = prev_mins[pb]
+                        let pmx = prev_maxs[pb]
+                        if is_real(pmn) && pmn < mn { mn = pmn; mni = prev_mini[pb] }
+                        if is_real(pmx) && pmx > mx { mx = pmx; mxi = prev_maxi[pb] }
+                    }
+                    bmins.push(mn)
+                    bmaxs.push(mx)
+                    bmini.push(mni)
+                    bmaxi.push(mxi)
+                }
+            }
+            smins.push(move bmins)
+            smaxs.push(move bmaxs)
+            smini.push(move bmini)
+            smaxi.push(move bmaxi)
+        }
+        s.mins.push(move smins)
+        s.maxs.push(move smaxs)
+        s.mini.push(move smini)
+        s.maxi.push(move smaxi)
+    }
+}
+
+fn TimeSeriesStore.ensure_levels(mut s: TimeSeriesStore) {
+    let n = s.xs.len()
+    let needed: u64 = 0u64
+    let covered: u64 = PYR_FAN
+    while covered < n && needed < PYR_MAX_LEVELS {
+        needed += 1u64
+        covered *= PYR_FAN
+    }
+    if n > 0 && needed == 0 && PYR_MAX_LEVELS > 0 { needed = 1u64 }
+    if needed <= s.levels { return }
+    s.rebuild_pyramid()
+}
+
+fn TimeSeriesStore.pyr_extend(mut s: TimeSeriesStore, si: u64, idx: u64) {
+    let n = s.xs.len()
+    if s.levels == 0 || si >= s.mins.len() { return }
+    for lv in 0..s.levels {
+        let bs = pyr_block_size(lv)
+        let blk = idx >> (PYR_FAN_BITS * (lv + 1u64))
+        while s.mins[si][lv].len() <= blk {
+            s.mins[si][lv].push(std.f64.INFINITY)
+            s.maxs[si][lv].push(-std.f64.INFINITY)
+            s.mini[si][lv].push(-1i64)
+            s.maxi[si][lv].push(-1i64)
+        }
+        let mn = std.f64.INFINITY
+        let mx = -std.f64.INFINITY
+        let mni: i64 = -1i64
+        let mxi: i64 = -1i64
+        if lv == 0 {
+            let lo = blk * bs
+            let hi = std.num.min(lo + bs, n)
+            for i in lo..hi {
+                let v = s.ys[si][i]
+                if is_real(v) {
+                    if v < mn { mn = v; mni = i.to_i64() }
+                    if v > mx { mx = v; mxi = i.to_i64() }
+                }
+            }
+        } else {
+            let prev_len = s.mins[si][lv - 1u64].len()
+            let pb0 = blk * PYR_FAN
+            for k in 0..PYR_FAN {
+                let pb = pb0 + k
+                if pb >= prev_len { break }
+                let pmn = s.mins[si][lv - 1u64][pb]
+                let pmx = s.maxs[si][lv - 1u64][pb]
+                if is_real(pmn) && pmn < mn { mn = pmn; mni = s.mini[si][lv - 1u64][pb] }
+                if is_real(pmx) && pmx > mx { mx = pmx; mxi = s.maxi[si][lv - 1u64][pb] }
+            }
+        }
+        s.mins[si][lv][blk] = mn
+        s.maxs[si][lv][blk] = mx
+        s.mini[si][lv][blk] = mni
+        s.maxi[si][lv][blk] = mxi
+    }
+}
+
+fn TimeSeriesStore.trim(mut s: TimeSeriesStore) {
+    if s.max_points == 0 { return }
+    let live = s.len()
+    if live > s.max_points {
+        s.head += live - s.max_points
+    }
+    if s.head >= s.max_points && s.head > 0 {
+        let h = s.head
+        let n = s.xs.len()
+        s.xs = copy_f64_range(s.xs.view_of(), h, n)
+        for si in 0..s.ys.len() {
+            s.ys[si] = copy_f64_range(s.ys[si].view_of(), h, s.ys[si].len())
+        }
+        s.head = 0u64
+        s.rebuild_pyramid()
+    }
+}
+
+/// Replace all data, taking ownership of `xs` and `ys` without copying when no trim is needed.
+pub fn TimeSeriesStore.set_data(mut s: TimeSeriesStore, move xs: Vec<f64>, move ys: Vec<Vec<f64>>) {
+    let sc = s.ys.len()
+    let raw_n = xs.len()
+    let nan = 0.0f64 / 0.0f64
+    if s.max_points > 0 && raw_n > s.max_points {
+        let skip = raw_n - s.max_points
+        s.xs = copy_f64_range(xs.view_of(), skip, raw_n)
+        for si in 0..sc {
+            let col: Vec<f64> = Vec.with_capacity(s.max_points)
+            if si < ys.len() {
+                let src = ys[si].view_of()
+                let src_end = std.num.min(src.len(), raw_n)
+                for i in skip..src_end { col.push(src[i]) }
+            }
+            while col.len() < s.max_points { col.push(nan) }
+            s.ys[si] = move col
+        }
+    } else {
+        s.xs = move xs
+        let next_ys: Vec<Vec<f64>> = Vec.with_capacity(sc)
+        for si in 0..sc {
+            let col: Vec<f64> = if si < ys.len() { ys[si].clone() } else { Vec.with_capacity(raw_n) }
+            if col.len() > raw_n { col.truncate(raw_n) }
+            while col.len() < raw_n { col.push(nan) }
+            next_ys.push(move col)
+        }
+        s.ys = move next_ys
+    }
+    s.head = 0u64
+    s.rebuild_pyramid()
+    s.ver += 1i64
+    s.gen += 1i64
+}
+
+/// Replace a single-series store with zero-copy ownership of `xs` and `ys`.
+pub fn TimeSeriesStore.set_single(mut s: TimeSeriesStore, move xs: Vec<f64>, move y0: Vec<f64>) {
+    let sc = s.ys.len()
+    let raw_n = xs.len()
+    let nan = 0.0f64 / 0.0f64
+    if s.max_points > 0 && raw_n > s.max_points {
+        let skip = raw_n - s.max_points
+        s.xs = copy_f64_range(xs.view_of(), skip, raw_n)
+        s.ys[0] = copy_f64_range(y0.view_of(), skip, std.num.min(y0.len(), raw_n))
+        while s.ys[0].len() < s.max_points { s.ys[0].push(nan) }
+    } else {
+        s.xs = move xs
+        if y0.len() > raw_n { y0.truncate(raw_n) }
+        while y0.len() < raw_n { y0.push(nan) }
+        s.ys[0] = move y0
+    }
+    for si in 1..sc {
+        let col: Vec<f64> = Vec.with_capacity(s.xs.len())
+        while col.len() < s.xs.len() { col.push(nan) }
+        s.ys[si] = move col
+    }
+    s.head = 0u64
+    s.rebuild_pyramid()
+    s.ver += 1i64
+    s.gen += 1i64
+}
+
+/// Append one sample. Times are clamped to remain non-decreasing.
+pub fn TimeSeriesStore.append(mut s: TimeSeriesStore, t: f64, values: [f64]) {
+    let n = s.xs.len()
+    let tt = if n > 0 && t < s.xs[n - 1] { s.xs[n - 1] } else { t }
+    s.xs.push(tt)
+    let nan = 0.0f64 / 0.0f64
+    for si in 0..s.ys.len() {
+        let v = if si < values.len() { values[si] } else { nan }
+        s.ys[si].push(v)
+    }
+    let old_levels = s.levels
+    s.ensure_levels()
+    if s.levels == old_levels {
+        let idx = s.xs.len() - 1u64
+        for si in 0..s.ys.len() { s.pyr_extend(si, idx) }
+    }
+    s.trim()
+    s.ver += 1i64
+}
+
+pub fn TimeSeriesStore.clear(mut s: TimeSeriesStore) {
+    s.xs = []
+    s.head = 0u64
+    for si in 0..s.ys.len() { s.ys[si] = [] }
+    s.rebuild_pyramid()
+    s.ver += 1i64
+    s.gen += 1i64
+}
+
+fn TimeSeriesStore.lb_phys(s: TimeSeriesStore, t: f64) -> u64 {
+    let lo = s.head
+    let hi = s.xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if s.xs[mid] < t { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+fn TimeSeriesStore.ub_phys(s: TimeSeriesStore, t: f64) -> u64 {
+    let lo = s.head
+    let hi = s.xs.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if s.xs[mid] <= t { lo = mid + 1u64 } else { hi = mid }
+    }
+    lo
+}
+
+pub fn TimeSeriesStore.lower_bound(s: TimeSeriesStore, t: f64) -> u64 {
+    s.lb_phys(t) - s.head
+}
+
+pub fn TimeSeriesStore.upper_bound(s: TimeSeriesStore, t: f64) -> u64 {
+    s.ub_phys(t) - s.head
+}
+
+pub fn TimeSeriesStore.nearest(s: TimeSeriesStore, t: f64) -> Option<u64> {
+    let n = s.xs.len()
+    if n <= s.head { return .None }
+    let i = s.lb_phys(t)
+    let p = if i <= s.head {
+        s.head
+    } else if i >= n {
+        n - 1u64
+    } else if t - s.xs[i - 1u64] <= s.xs[i] - t {
+        i - 1u64
+    } else {
+        i
+    }
+    .Some(p - s.head)
+}
+
+fn TimeSeriesStore.minmax_phys(s: TimeSeriesStore, si: u64, a_in: u64, b_in: u64) -> (f64, f64, i64, i64) {
+    let n = s.xs.len()
+    let a = std.num.max(a_in, s.head)
+    let b = std.num.max(std.num.min(b_in, n), a)
+    let mn = std.f64.INFINITY
+    let mx = -std.f64.INFINITY
+    let mni: i64 = -1i64
+    let mxi: i64 = -1i64
+    if a >= b || si >= s.ys.len() { return (mn, mx, mni, mxi) }
+    let col = s.ys[si].view_of()
+    let levels = if si < s.mins.len() { s.levels } else { 0u64 }
+    let i = a
+    while i < b {
+        let lv: i64 = -1i64
+        if levels > 0 && (i & (PYR_FAN - 1u64)) == 0u64 {
+            for l in 0..levels {
+                let bs = pyr_block_size(l)
+                if (i & (bs - 1u64)) != 0u64 || i + bs > b { break }
+                lv = l.to_i64()
+            }
+        }
+        if lv < 0 {
+            let v = col[i]
+            if is_real(v) {
+                if v < mn { mn = v; mni = i.to_i64() }
+                if v > mx { mx = v; mxi = i.to_i64() }
+            }
+            i += 1u64
+        } else {
+            let lvu = lv.to_u64()
+            let bs = pyr_block_size(lvu)
+            let blk = i >> (PYR_FAN_BITS * (lvu + 1u64))
+            if blk < s.mins[si][lvu].len() {
+                let pmn = s.mins[si][lvu][blk]
+                if is_real(pmn) && pmn < mn { mn = pmn; mni = s.mini[si][lvu][blk] }
+                let pmx = s.maxs[si][lvu][blk]
+                if is_real(pmx) && pmx > mx { mx = pmx; mxi = s.maxi[si][lvu][blk] }
+            }
+            i += bs
+        }
+    }
+    (mn, mx, mni, mxi)
+}
+
+pub fn TimeSeriesStore.range_minmax(s: TimeSeriesStore, si: u64, a: u64, b: u64) -> (f64, f64, i64, i64) {
+    let (mn, mx, mni, mxi) = s.minmax_phys(si, a + s.head, b + s.head)
+    let h = s.head.to_i64()
+    (mn, mx, if mni >= 0 { mni - h } else { -1i64 }, if mxi >= 0 { mxi - h } else { -1i64 })
+}
+
+/// Visible y-extent of series `si` over `[x0, x1]`, pyramid-assisted in O(log_8 N).
+pub fn TimeSeriesStore.extent_range(s: TimeSeriesStore, si: u64, x0: f64, x1: f64) -> (f64, f64) {
+    let n = s.xs.len()
+    if n <= s.head || si >= s.ys.len() { return (0.0, 1.0) }
+    let i0 = s.lb_phys(x0)
+    let i1 = s.ub_phys(x1)
+    if i0 == i1 {
+        if i0 > s.head { i0 -= 1u64 }
+        if i1 < n { i1 += 1u64 }
+        if i0 == i1 && i1 < n { i1 += 1u64 }
+    }
+    let (mn, mx, _, _) = s.minmax_phys(si, i0, i1)
+    if !is_real(mn) { (0.0, 1.0) } else { (mn, mx) }
+}
+
+/// O(width_px + edges) M4 trace into normalized plot fractions (`fx` in `[0,1]` over `[x0,x1]`,
+/// `fy` in `[0,1]` over `[y0,y1]`). Preserves single-sample spikes and NaN gaps.
+pub fn TimeSeriesStore.trace(
+    s: TimeSeriesStore,
+    si: u64,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    width_px: u64,
+    span_gaps: bool = false,
+) -> (Vec<f64>, Vec<f64>) {
+    let n = s.xs.len()
+    if n <= s.head || si >= s.ys.len() || width_px == 0 { return ([], []) }
+    let span_x = x1 - x0
+    let span_y = y1 - y0
+    if span_x <= 0.0 || span_y <= 0.0 { return ([], []) }
+    let i0 = s.lb_phys(x0)
+    if i0 > s.head { i0 -= 1u64 }
+    let i1 = s.ub_phys(x1)
+    if i1 < n { i1 += 1u64 }
+    i0 = std.num.max(i0, s.head)
+    i1 = std.num.min(i1, n)
+    if i0 >= i1 { return ([], []) }
+    let est_cap = std.num.min(i1 - i0, width_px * 4u64 + 4u64)
+    let out_x: Vec<f64> = Vec.with_capacity(est_cap)
+    let out_y: Vec<f64> = Vec.with_capacity(est_cap)
+    let nan = 0.0f64 / 0.0f64
+    let col = s.ys[si].view_of()
+    let xs = s.xs.view_of()
+    if i1 - i0 <= width_px * 2u64 {
+        for i in i0..i1 {
+            let v = col[i]
+            if is_real(v) {
+                out_x.push((xs[i] - x0) / span_x)
+                out_y.push((v - y0) / span_y)
+            } else if !span_gaps {
+                out_x.push((xs[i] - x0) / span_x)
+                out_y.push(nan)
+            }
+        }
+        return (out_x, out_y)
+    }
+    let wpx_d = width_px.to_f64()
+    let lo = i0
+    let last_emitted: i64 = -1i64
+    let prev_gap = false
+    for c in 0..width_px {
+        let col_x0 = x0 + span_x * c.to_f64() / wpx_d
+        let col_x1 = x0 + span_x * (c + 1u64).to_f64() / wpx_d
+        let hi = if c + 1u64 == width_px {
+            i1
+        } else if lo >= i1 || !(xs[lo] < col_x1) {
+            lo
+        } else {
+            let step = std.num.max((i1 - lo) / (width_px - c), 1u64)
+            let l = lo
+            let r = if step >= i1 - lo { i1 } else { lo + step }
+            while r < i1 && xs[r] < col_x1 {
+                l = r
+                let rem = i1 - l
+                if step >= rem - step {
+                    r = i1
+                } else {
+                    step *= 2u64
+                    r = l + step
+                }
+            }
+            while l < r {
+                let mid = l + (r - l) / 2u64
+                if xs[mid] < col_x1 { l = mid + 1u64 } else { r = mid }
+            }
+            l
+        }
+        let seg_lo = if c == 0 { lo } else if lo > i0 { lo - 1u64 } else { i0 }
+        if hi > seg_lo {
+            let (_, _, mni, mxi) = s.minmax_phys(si, seg_lo, hi)
+            if mni < 0 {
+                if !span_gaps && !prev_gap && !out_x.is_empty() {
+                    out_x.push((col_x0 - x0) / span_x)
+                    out_y.push(nan)
+                    prev_gap = true
+                }
+            } else {
+                prev_gap = false
+                let cand: [i64; 4] = [seg_lo.to_i64(), mni, mxi, (hi - 1u64).to_i64()]
+                for a in 1..4u64 {
+                    let b = a
+                    while b > 0 && cand[b - 1u64] > cand[b] {
+                        let tmp = cand[b - 1u64]
+                        cand[b - 1u64] = cand[b]
+                        cand[b] = tmp
+                        b -= 1u64
+                    }
+                }
+                for k in 0..4u64 {
+                    let idx = cand[k]
+                    if idx >= seg_lo.to_i64() && idx < hi.to_i64() && idx != last_emitted {
+                        let iu = idx.to_u64()
+                        let v = col[iu]
+                        if is_real(v) {
+                            out_x.push((xs[iu] - x0) / span_x)
+                            out_y.push((v - y0) / span_y)
+                            last_emitted = idx
+                        }
+                    }
+                }
+            }
+        }
+        lo = std.num.max(hi, lo)
+        if hi >= i1 && c + 1u64 < width_px { break }
+    }
+    (out_x, out_y)
+}

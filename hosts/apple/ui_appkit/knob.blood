@@ -1,0 +1,127 @@
+/// Dragging the knob of a scroll bar. AppKit follows the pointer in a loop of its own, inside `sendEvent:`, and gives nothing
+/// back before the button is up: what goes by the scroll, and rows that come into sight, would wait for that. So AppKit says
+/// what was pressed, and the loop of `run` does the scrolling. Text areas and popovers have the same bars.
+namespace ui_appkit
+
+/// A knob held by the pointer: `from` is where that was along the bar, and `value` where the bar was, from 0 to 1. `room` is
+/// how far the knob can go. There is a reference to `bar`: what it scrolls may leave meanwhile.
+@derive(Copy)
+struct Knob { bar: objc.Ref, from: f64, value: f64, room: f64 }
+
+/// The scroll bar of a view of ours that a press there is for.
+fn bar_at(event: appkit.NsEvent) -> Option<objc.Ref> needs { Kit, Views } {
+    let window = kept_some(event.window())?
+    let content = kept_some(window.content_view())?
+    let at = event.location_in_window()
+    let around = kept_some(content.superview())
+    let spot = match around { .Some(v) => v.convert_point_from_view(at, .None), .None => at }
+    let found = kept_some(content.hit_test(spot))?
+    let bar = kept_some(appkit.NsScroller.downcast(found))?.handle()
+    let up = kept_some(bar.to<appkit.NsView>().superview())
+    while up is .Some(v) {
+        if Views.node_of(v.handle()) is .Some(_) { return .Some(bar) }
+        up = kept_some(v.superview())
+    }
+    .None
+}
+
+/// The scroll view that `bar` belongs to, if it still does.
+fn scrolled_by(bar: objc.Ref) -> Option<appkit.NsScrollView> needs { appkit.AppKit } {
+    kept_some(appkit.NsScrollView.downcast(kept_some(bar.to<appkit.NsView>().superview())?))
+}
+
+fn is_upright(bar: objc.Ref) -> bool needs { appkit.AppKit } {
+    let size = bar.to<appkit.NsView>().bounds().size
+    size.height >= size.width
+}
+
+/// Where the pointer is along `bar`.
+fn along_bar(bar: objc.Ref, event: appkit.NsEvent) -> f64 needs { appkit.AppKit } {
+    let p = bar.to<appkit.NsView>().convert_point_from_view(event.location_in_window(), .None)
+    if is_upright(bar) { p.y } else { p.x }
+}
+
+/// Where a part of `bar` begins, and how long it is.
+fn part_of(bar: objc.Ref, part: appkit.NsScrollerPart) -> (f64, f64) needs { appkit.AppKit } {
+    let r = bar.to<appkit.NsScroller>().rect_for_part(part)
+    if is_upright(bar) { (r.origin.y, r.size.height) } else { (r.origin.x, r.size.width) }
+}
+
+/// Where the knob is at the start, how long it is, and how far it can go. It leaves a little free at both ends of the slot,
+/// which AppKit tells in no other way than by where it is at 0.
+fn track_of(bar: objc.Ref) -> (f64, f64, f64) needs { appkit.AppKit } {
+    let c = bar.to<appkit.NsControl>()
+    let now = c.double_value()
+    c.set_double_value(0.0)
+    let ((first, all), (start, long)) = (part_of(bar, .KnobSlot), part_of(bar, .Knob))
+    c.set_double_value(now)
+    (start, long, (all - long - (start - first) * 2.0).max(1.0))
+}
+
+fn room_of(bar: objc.Ref) -> f64 needs { appkit.AppKit } { track_of(bar).2 }
+
+/// Scroll what `bar` is for this far. False if there is nothing left to scroll.
+fn scroll_bar_to(bar: objc.Ref, far: f64) -> bool needs { Kit } {
+    let .Some(s) = scrolled_by(bar) else { return false }
+    let clip = kept(s.content_view())
+    let seen = clip.as_ns_view().bounds().origin
+    clip.scroll_to_point(if is_upright(bar) { objc.CgPoint.new(seen.x, far) } else { objc.CgPoint.new(far, seen.y) })
+    s.as_ns_view().reflect_scrolled_clip_view(clip)
+    // The pointer may be beside the bar, which would fade.
+    s.flash_scrollers()
+    true
+}
+
+/// Scroll to where the knob is with the pointer at `now`. False if there is nothing left to scroll.
+fn Knob.pull(k: Knob, now: f64) -> bool needs { Kit } {
+    let .Some((_, range, _)) = extent_of(k.bar) else { return false }
+    scroll_bar_to(k.bar, (k.value + (now - k.from) / k.room).max(0.0).min(1.0) * range)
+}
+
+/// Whether a press beside the knob brings it there, as the system settings say; Option is for the other way.
+fn jumps(event: appkit.NsEvent) -> bool needs { Kit } {
+    let name = foundation.NsString.from_str("AppleScrollerPagingBehavior")
+    let on_now = kept(foundation.NsUserDefaults.standard_user_defaults()).bool_for_key(name.get())
+    name.release()
+    on_now != event.modifier_flags().contains(.Option)
+}
+
+fn Stage.drop_knob(mut at: Stage) needs { objc.Objects } {
+    if at.knob is .Some(k) { objc.Objects.release(k.bar) }
+    at.knob = .None
+}
+
+/// Before the app and AppKit get the event. True if it is for a scroll bar, and used up: what is under the bar is not pressed.
+fn slides<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Stage, event: appkit.NsEvent) -> bool needs { Kit, ui_host.Platform, Views } {
+    let kind = event.type_()
+    if at.point_paging(event, clock().to_f64()) { return true }
+    if at.knob is .Some(k) {
+        if kind == .LeftMouseDragged || kind == .LeftMouseUp {
+            if !k.pull(along_bar(k.bar, event)) || kind == .LeftMouseUp { at.drop_knob() }
+            return true
+        }
+        if kind == .LeftMouseDown || kind == .MouseMoved { at.drop_knob() }
+    }
+    if kind != .LeftMouseDown || event.modifier_flags().contains(.Control) { return false }
+    let .Some(bar) = bar_at(event) else { return false }
+    app.note(event.timestamp() * 1000.0, held_with(event, event.click_count()))
+    let (surface, x, y) = spot_of(event, app.scene.env().window_height)
+    let _ = app.press_away(surface, x, y)
+    let now = along_bar(bar, event)
+    let held = Knob { bar, from: now, value: bar.to<appkit.NsControl>().double_value(), room: room_of(bar) }
+    let (start, long) = part_of(bar, .Knob)
+    if now < start || now >= start + long {
+        if !jumps(event) {
+            at.start_paging(bar, now, scrolls_smoothly() && !app.scene.env().reduce_motion, clock().to_f64())
+            return true
+        }
+        // The middle of the knob comes to the pointer.
+        held.from = start + long / 2.0
+        let _ = held.pull(now)
+    }
+    // A page still on its way would pull at it.
+    at.drop_paging()
+    let _ = objc.Objects.retain(bar)
+    at.knob = .Some(held)
+    true
+}

@@ -1,0 +1,352 @@
+/// Observability of a shop: metrics with one cursor and one zoom, logs, traces, a profile, and what can be read out of the traces.
+namespace ui_gallery
+
+/// What the user has made of the page. What there is to see follows from `now` alone; see `o11y_feeds`.
+@derive(bind.Pack)
+struct O11yState {
+    tab: str = "metrics"
+    /// The second it is, and whether it goes on.
+    now: u64 = 300
+    live: bool = true
+    /// What part of the time the three linked charts show, and where the cursor is in it: the chart it came from is `pointed`, 0 for none.
+    view: ui_o11y.Viewport1D
+    cursor: Option<f64> = .None
+    pointed: u64 = 0
+    walk: str = "1k"
+    walk_view: ui_o11y.Viewport1D
+    walk_cursor: Option<f64> = .None
+    /// The lines that are off, and the one whose name the pointer is on, each as "chart line".
+    hidden: Vec<str> = []
+    focus: str = ""
+    latency: str = "lines"
+    levels: Vec<str> = ["debug", "info", "warn", "error"]
+    query: str = ""
+    /// "all", "minute", or "picked" with the two times.
+    range: str = "all"
+    from: f64 = 0.0
+    to: f64 = 0.0
+    page: u64 = 0
+    /// The line that is unfolded.
+    line: str = ""
+    only_failed: bool = false
+    /// The trace that is open; without one the last that had failed when the page came.
+    trace: Option<u64> = .None
+    export: bool = false
+    /// The span that is read, "" for the deepest that failed.
+    span: str = ""
+    folded: Vec<str> = []
+    /// A trace was opened from somewhere else: the focus goes to it.
+    landed: bool = false
+    function: str = ""
+    service: str = ""
+}
+
+fn O11yState.start() -> O11yState { O11yState { view: ui_o11y.Viewport1D.full(0.01), walk_view: ui_o11y.Viewport1D.full(0.001) } }
+
+/// A second goes by. Who looks at a part of the time goes on looking at that part, and who looks at the end stays at the end.
+fn O11yState.tick(mut s: O11yState) {
+    s.now += 1
+    if !s.view.is_full() && s.view.hi < 0.999 {
+        let back = 1.0 / (O11Y_SPAN.to_f64() * s.view.span())
+        s.view.pan_by(-back)
+    }
+}
+
+fn O11yState.seq(s: O11yState) -> u64 { s.trace ?? o11y_newest_failed(O11Y_SPAN) }
+
+fn O11yState.open(mut s: O11yState, seq: u64) {
+    s.trace = .Some(seq)
+    s.export = false
+    s.span = ""
+    s.folded = []
+}
+
+/// The same from another tab.
+fn O11yState.jump(mut s: O11yState, seq: u64) {
+    s.open(seq)
+    s.only_failed = false
+    s.tab = "traces"
+    s.landed = true
+}
+
+fn O11yState.all_time(mut s: O11yState) {
+    s.range = "all"
+    s.page = 0
+}
+
+/// What the user did in one of the linked charts goes for all of them.
+fn O11yState.hear(mut s: O11yState, chart: u64, move events: Vec<ui_o11y.LinkedEvent>) {
+    for ev in events {
+        match ev {
+            .Cursor(.Some(_)) => s.pointed = chart
+            .Cursor(.None) => if s.pointed == chart { s.pointed = 0 }
+            _ => ()
+        }
+        o11y_moved(mut s.view, mut s.cursor, move ev)
+    }
+}
+
+fn o11y_moved(mut v: ui_o11y.Viewport1D, mut cursor: Option<f64>, move ev: ui_o11y.LinkedEvent) {
+    match move ev {
+        .Cursor(c) => cursor = c
+        .GestureStart => v.keep()
+        .Zoom(a, b) => { v.keep(); v.set_clamped(a, b) }
+        .Pan(by) => v.pan_by(by)
+        .ZoomAt(at, factor) => v.zoom_at(at, factor)
+        .Undo => { let _ = v.undo() }
+        .Reset => v.reset()
+        .Brush(_) => ()
+    }
+}
+
+/// The lines of a chart as it takes them, without those that are off.
+fn O11yState.lines(s: O11yState, chart: str, all: [(str, u32)]) -> Vec<ui_o11y.SeriesSpec> {
+    [ui_o11y.SeriesSpec { name: l.0.clone(), color: l.1, hidden: s.hidden.contains("$chart ${l.0}") } for l in all]
+}
+
+/// The line whose name the pointer is on.
+fn O11yState.lit(s: O11yState, chart: str, lines: [ui_o11y.SeriesSpec]) -> Option<u64> {
+    for i in 0..lines.len { if s.focus == "$chart ${lines[i].name}" { return .Some(i) } }
+    .None
+}
+
+// -- The page ---------------------------------------------------------------------------
+
+const O11Y_TABS: [(str, str, str); 5] = [("metrics", "Metrics", "activity"), ("logs", "Logs", "file-text"), ("traces", "Traces", "layers"), ("profiles", "Profiles", "cpu"), ("analysis", "Analysis", "chart-pie")]
+
+fn o11y_page(m: Model, mut u: ui.Ui) {
+    // Red is for what has failed: no line and no service has a color like it.
+    let colors = ui_o11y.calm(ui_charts.Colors.of(m.design, m.dark))
+    demo_page(m, mut u, "Observability", "A shop and what it says of itself: five minutes of metrics, logs, traces and a profile, one second after the other. The numbers are made up, and they agree with each other.") { mut u =>
+        u.with_state(O11yState.start()) { mut u, mut s =>
+            // Only while the page is there and nobody has stopped it.
+            u.item("clock") { mut u => if s.live && u.every(1000) { s.tick() } }
+            u.col("w-full min-w-0 gap-4") { mut u =>
+                u.label("Checkout service")
+                u.role("region")
+                let wide = std.f64.floor(u.size().0)
+                o11y_bar(mut u, mut s)
+                let tab = s.tab.clone()
+                let choices: Vec<ui_kit.Choice> = [ui_kit.Choice { id: t.0.clone(), label: t.1.clone(), icon: t.2.clone() } for t in O11Y_TABS]
+                if ui_kit.tabs(mut u, choices, tab) is .Some(next) {
+                    s.tab = next
+                    s.landed = false
+                }
+                let name = "Metrics"
+                for t in O11Y_TABS { if t.0 == tab { name = t.1.clone() } }
+                u.item(tab) { mut u =>
+                    ui_kit.tab_panel(mut u, name, "w-full min-w-0 gap-4") { mut u =>
+                        // Until the width is known there is nothing to lay out.
+                        if wide > 0.0 {
+                            match tab {
+                                "logs" => o11y_logs_tab(mut u, mut s, colors, wide)
+                                "traces" => o11y_traces_tab(mut u, mut s, colors, wide)
+                                "profiles" => o11y_profiles_tab(mut u, mut s, colors, wide)
+                                "analysis" => o11y_analysis_tab(mut u, mut s, colors, wide)
+                                _ => o11y_metrics_tab(mut u, mut s, colors, wide)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What this is about, how it goes, and the buttons for all of it.
+fn o11y_bar(mut u: ui.Ui, mut s: O11yState) {
+    u.row("w-full flex-wrap items-center justify-between gap-x-4 gap-y-2") { mut u =>
+        u.row("flex-wrap items-center gap-2") { mut u =>
+            u.heading(2, "Checkout service", "text-[15px] font-semibold text-label")
+            ui_kit.badge_soft(mut u, if s.live { "Live" } else { "Paused" }, if s.live { .Success } else { .Warning })
+            u.text("production, ${ui_o11y.clock_hms(o11y_time(s.now))}", "text-[12px] tabular-nums text-muted-foreground")
+        }
+        u.row("items-center gap-2") { mut u =>
+            if s.tab == "metrics" {
+                let full = s.view.is_full() && s.walk_view.is_full()
+                if ui_kit.button(mut u, ui_kit.Button { label: "Reset zoom", kind: .Ghost, size: .Sm, leading: "zoom-out", disabled: full }) {
+                    s.view.reset()
+                    s.walk_view.reset()
+                }
+            }
+            u.item("live") { mut u =>
+                if ui_kit.button(mut u, ui_kit.Button { label: if s.live { "Pause" } else { "Resume" }, kind: .Outline, size: .Sm, leading: if s.live { "pause" } else { "play" } }) { s.live = !s.live }
+            }
+        }
+    }
+}
+
+// -- What the tabs share ------------------------------------------------------------------
+
+const O11Y_NOTE: str = "text-[12px] text-muted-foreground leading-snug"
+/// A button that is a row of a list.
+const O11Y_ROW: str = "w-full min-w-0 items-center gap-3 px-2 py-1.5 rounded-(--radius-control) hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring transition-[colors/hover]"
+
+/// How wide each of two cards is: beside each other where both have room, or else one below the other.
+fn o11y_half(wide: f64) -> f64 { if wide >= 760.0 { std.f64.floor((wide - 16.0) / 2.0) } else { wide } }
+
+/// How wide what is in a card can be.
+fn o11y_inner(width: f64) -> f64 { width - 34.0 }
+
+fn o11y_box(mut u: ui.Ui, width: f64, body: |mut ui.Ui| -> ()) {
+    u.col("w-[${width}px] max-w-full min-w-0 shrink-0 gap-3 p-4 rounded-(--radius-card) bg-card border border-line shadow-(--shadow-control)", body)
+}
+
+/// What a card is about, and at the end of the row what can be done with it.
+fn o11y_head(mut u: ui.Ui, title: str, note: str, tools: |mut ui.Ui| -> ()) {
+    u.row("w-full flex-wrap items-center justify-between gap-x-3 gap-y-2") { mut u =>
+        u.col("min-w-0 max-w-full gap-0.5") { mut u =>
+            u.heading(3, title, "text-[13px] font-semibold text-label")
+            if !note.is_empty() { u.paragraph(note, "$O11Y_NOTE tabular-nums") }
+        }
+        u.row("flex-wrap items-center gap-2", tools)
+    }
+}
+
+/// The names of the lines: a press puts a line out or brings it back, and the others grow pale while the pointer is on one.
+fn o11y_legend(mut u: ui.Ui, mut s: O11yState, chart: str, lines: [ui_o11y.SeriesSpec]) {
+    u.row("flex-wrap items-center gap-1") { mut u =>
+        u.role("group")
+        u.label("Lines of $chart")
+        u.walks("both")
+        for l in lines {
+            let key = "$chart ${l.name}"
+            let ground = if l.hidden { "border border-line" } else { "bg-[${ui_o11y.css(l.color)}]" }
+            let word = if l.hidden { "line-through text-muted-foreground" } else { "text-foreground" }
+            u.item(l.name) { mut u =>
+                let hit = u.pressable("items-center gap-1.5 px-1.5 py-1 rounded-(--radius-control) hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring transition-[colors/hover]") { mut u =>
+                    u.col("w-3 h-1.5 shrink-0 $ground") { _u => () }
+                    u.text(l.name, "text-[11px] $word")
+                }
+                u.pressed_in(!l.hidden)
+                if u.hover() is .Some(on) {
+                    if on && !l.hidden { s.focus = key.clone() } else if s.focus == key { s.focus = "" }
+                }
+                if hit {
+                    s.hidden = ui_kit.toggled(s.hidden, key)
+                    s.focus = ""
+                }
+            }
+        }
+    }
+}
+
+/// What the cursor is on, or else what one can do.
+fn o11y_caption(mut u: ui.Ui, s: O11yState, hint: str) {
+    let says = hint.clone()
+    if s.cursor is .Some(at) {
+        let (from, to) = s.view.project(o11y_time(s.now - O11Y_SPAN), o11y_time(s.now - 1))
+        says = "${ui_o11y.clock_hms(from + at * (to - from))}, the same moment in all three"
+    }
+    u.text(says, "w-full truncate tabular-nums $O11Y_NOTE")
+}
+
+// -- Metrics --------------------------------------------------------------------------------
+
+/// The releases and the incidents in sight.
+fn o11y_events(now: u64, colors: ui_charts.Colors) -> Vec<ui_o11y.Annotation> {
+    let out: Vec<ui_o11y.Annotation> = []
+    for round in (now - O11Y_SPAN) / O11Y_SPAN..now / O11Y_SPAN + 1 {
+        out.push(ui_o11y.Annotation { time: o11y_time(round * O11Y_SPAN + O11Y_DEPLOY), label: o11y_release(round), color: colors.selection })
+        out.push(ui_o11y.Annotation { time: o11y_time(round * O11Y_SPAN + O11Y_ALERT), label: "incident ${o11y_incident(round)}", color: colors.down })
+    }
+    out
+}
+
+/// How high the charts of the metrics are.
+const O11Y_HIGH: f64 = 190.0
+
+fn o11y_metrics_tab(mut u: ui.Ui, mut s: O11yState, colors: ui_charts.Colors, wide: f64) {
+    let now = s.now
+    let c = u.kept("metrics $now") { => o11y_columns(now) }
+    o11y_figures(mut u, c, wide)
+    let half = o11y_half(wide)
+    let size = (o11y_inner(half), O11Y_HIGH)
+    let events = o11y_events(now, colors)
+    u.row("w-full flex-wrap items-start gap-4") { mut u =>
+        o11y_box(mut u, half) { mut u =>
+            let lines = s.lines("requests", [("requests", colors.nth(0)), ("errors", colors.down)])
+            o11y_head(mut u, "Requests", "each second") { mut u => o11y_legend(mut u, mut s, "requests", lines) }
+            let store = o11y_store(now, c.traffic)
+            let did = ui_o11y.linked_store_chart(mut u, "Requests each second", store, lines, colors, size, s.view.lo, s.view.hi, s.cursor, s.lit("requests", lines), .Plain, [], events, true, .Some(0.0), .None, s.pointed == 1)
+            if !did.is_empty() { s.hear(1, move did) }
+            o11y_caption(mut u, s, "Drag to move, with Shift to zoom in, twice to see all")
+        }
+        o11y_box(mut u, half) { mut u =>
+            let over = o11y_mean(c.latency[2], 0) > O11Y_SLO
+            o11y_head(mut u, "Latency", if over { "p99 is over its limit of 250 ms" } else { "p99 is under its limit of 250 ms" }) { mut u =>
+                if ui_kit.segments_named(mut u, "Latency as", [("lines", "Percentiles"), ("heat", "Heatmap")], s.latency) is .Some(as_what) { s.latency = as_what }
+            }
+            if s.latency == "heat" { o11y_latency_heat(mut u, mut s, colors, size) } else { o11y_latency_lines(mut u, mut s, c, colors, size, events) }
+        }
+        o11y_box(mut u, half) { mut u =>
+            let lines = s.lines("processors", [("web-1", colors.nth(0)), ("web-2", colors.nth(1)), ("web-3", colors.nth(2)), ("web-4", colors.nth(3))])
+            o11y_head(mut u, "Processors", "how busy each host is") { mut u => o11y_legend(mut u, mut s, "processors", lines) }
+            let store = o11y_store(now, c.hosts)
+            let did = ui_o11y.linked_store_chart(mut u, "Processors by host", store, lines, colors, size, s.view.lo, s.view.hi, s.cursor, s.lit("processors", lines), .Percent, [], [], false, .Some(0.0), .Some(100.0), s.pointed == 3)
+            if !did.is_empty() { s.hear(3, move did) }
+            o11y_caption(mut u, s, "Rest on a name to see its line alone")
+        }
+        o11y_box(mut u, half) { mut u => o11y_walk_card(mut u, mut s, colors, size) }
+    }
+}
+
+/// Four figures of the last five seconds, and how they were a minute before.
+fn o11y_figures(mut u: ui.Ui, c: O11yColumns, wide: f64) {
+    let each: u64 = if wide >= 756.0 { 4 } else if wide >= 372.0 { 2 } else { 1 }
+    let room = std.f64.floor((wide - (each - 1).to_f64() * 12.0) / each.to_f64())
+    let fit = "basis-[${room}px] min-w-[${room}px] max-w-[${room}px]"
+    let rate = o11y_mean(c.traffic[0], 0)
+    let share: Vec<f64> = [c.traffic[1][i] / c.traffic[0][i] * 100.0 for i in 0..c.traffic[0].len()]
+    let busy: Vec<f64> = [(c.hosts[0][i] + c.hosts[1][i] + c.hosts[2][i] + c.hosts[3][i]) / 4.0 for i in 0..c.hosts[0].len()]
+    let against = "vs a minute ago"
+    ui_kit.stat_cards(mut u, "Key figures", [
+        ui_kit.StatCard { label: "Requests", value: rate.round().to_i64(), suffix: " / s", change: o11y_change(c.traffic[0]), against: against.clone(), trend: o11y_tail(c.traffic[0], 40), class: fit.clone() },
+        ui_kit.StatCard { label: "Error rate", text: "${measures.fixed(o11y_mean(share, 0), 2)} %", change: o11y_change(share), more_is_good: false, against: against.clone(), trend: o11y_tail(share, 40), class: fit.clone() },
+        ui_kit.StatCard { label: "p99 latency", value: o11y_mean(c.latency[2], 0).round().to_i64(), suffix: " ms", change: o11y_change(c.latency[2]), more_is_good: false, against: against.clone(), trend: o11y_tail(c.latency[2], 40), class: fit.clone() },
+        ui_kit.StatCard { label: "Processors, mean of 4 hosts", value: o11y_mean(busy, 0).round().to_i64(), suffix: " %", change: o11y_change(busy), more_is_good: false, against: against.clone(), trend: o11y_tail(busy, 40), class: fit.clone() },
+    ])
+}
+
+fn o11y_latency_lines(mut u: ui.Ui, mut s: O11yState, c: O11yColumns, colors: ui_charts.Colors, size: (f64, f64), events: [ui_o11y.Annotation]) {
+    let lines = s.lines("latency", [("p50", colors.nth(1)), ("p95", colors.nth(0)), ("p99", colors.nth(2))])
+    let store = o11y_store(s.now, c.latency)
+    let limit = [ui_o11y.Threshold { value: O11Y_SLO, label: "limit 250 ms", color: colors.down }]
+    let did = ui_o11y.linked_store_chart(mut u, "Latency percentiles", store, lines, colors, size, s.view.lo, s.view.hi, s.cursor, s.lit("latency", lines), .Millis, limit, events, false, .Some(0.0), .None, s.pointed == 2)
+    if !did.is_empty() { s.hear(2, move did) }
+    o11y_legend(mut u, mut s, "latency", lines)
+}
+
+fn o11y_latency_heat(mut u: ui.Ui, mut s: O11yState, colors: ui_charts.Colors, size: (f64, f64)) {
+    let now = s.now
+    let heat = u.kept("heat $now") { => o11y_heat(now) }
+    let bounds: Option<(f64, f64)> = .Some((o11y_time(now - O11Y_SPAN), o11y_time(now - 1)))
+    let did = ui_o11y.heatmap_chart(mut u, "Latency heatmap", heat.store(), colors, size, .Millis, [0.5, 0.95, 0.99], s.view.lo, s.view.hi, bounds)
+    if did.trace_id is .Some(id) {
+        if o11y_seq_of(id) is .Some(seq) { s.jump(seq) }
+    } else if !did.events.is_empty() {
+        s.hear(2, move did.events)
+    }
+    u.text("Columns of 5 seconds. Press a dot to open its trace", "w-full truncate $O11Y_NOTE")
+}
+
+/// How many samples the walk has, by the word on the button.
+fn o11y_walk_length(walk: str) -> u64 { match walk { "20k" => 20000u64, "5k" => 5000u64, _ => 1000u64 } }
+
+fn o11y_walk_card(mut u: ui.Ui, mut s: O11yState, colors: ui_charts.Colors, size: (f64, f64)) {
+    let count = o11y_walk_length(s.walk)
+    o11y_head(mut u, "Random walk", "${dash_grouped(count.to_i64())} samples, with a zoom of its own") { mut u =>
+        if ui_kit.segments_named(mut u, "Samples", [("1k", "1k"), ("5k", "5k"), ("20k", "20k")], s.walk) is .Some(next) {
+            s.walk = next
+            s.walk_view.reset()
+            s.walk_cursor = .None
+        }
+    }
+    let walk = u.kept("walk $count") { => o11y_walk(count) }
+    let line = [ui_o11y.SeriesSpec { name: "walk", color: colors.nth(4) }]
+    u.item(s.walk.clone()) { mut u =>
+        let did = ui_o11y.linked_store_chart(mut u, "Random walk", o11y_walk_store(walk), line, colors, size, s.walk_view.lo, s.walk_view.hi, s.walk_cursor, .None, .Plain, [], [], false, .None, .None, true)
+        for ev in did { o11y_moved(mut s.walk_view, mut s.walk_cursor, move ev) }
+    }
+    u.text("Arrow keys move and zoom, 0 shows all", "w-full truncate $O11Y_NOTE")
+}

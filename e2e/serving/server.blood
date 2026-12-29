@@ -1,0 +1,79 @@
+namespace serving_trial
+
+@derive(config.Config)
+struct Settings {
+    @config.Config(key: "TRIAL_DB")
+    db: str
+    /// Nothing is done with it: it is there to be looked for in what the server says.
+    @config.Config(key: "TRIAL_KEY")
+    key: std.Redacted<str>
+    @config.Config(key: "TRIAL_PORT")
+    port: u16 = 0
+}
+
+@derive(std.Json)
+struct Draft { text: str, ms: u64 }
+
+struct Unwell {}
+impl http.Status for Unwell { fn status(_e: Self) -> u16 { 503 } }
+
+@derive(http.Api)
+shareable service Notes {
+    @http.get(path: "/notes", body_plan: .Worker)
+    fn list() -> Vec<str> fails { Unwell }
+    /// Takes `ms` milliseconds in the middle of writing.
+    @http.post(path: "/notes", status: 201, body_plan: .Worker)
+    @http.body(draft)
+    fn add(draft: Draft) -> str fails { Unwell }
+}
+
+fn texts() -> Vec<str> needs { sql.Db } fails { sql.Error } { [n.text.clone() for n in sql"select text from notes order by id".query_as<Note>()?] }
+@derive(sql.Row)
+struct Note { text: str }
+
+layer Kept: Notes needs { database.Database, std.sys.Clock, std.sys.Stdio } {
+    fn list() -> Vec<str> fails { Unwell } { provide { database.Sql } { texts() catch { _ => fail Unwell {} } } }
+    fn add(draft: Draft) -> str fails { Unwell } { provide { database.Sql } { written(draft) catch { _ => fail Unwell {} } }; draft.text.clone() }
+}
+fn written(d: Draft) needs { sql.Db, std.sys.Clock, std.sys.Stdio } fails { sql.Error } {
+    sql.tx_write({ tx =>
+        let _ = tx.exec(sql"insert into notes (text) values (${d.text})")?
+        std.sys.Stdio.eprintln("begun")
+        std.sys.Clock.sleep(std.time.millis(d.ms.to_i64()))
+    })?
+}
+
+layer Hands: http.WorkerHandler needs { Notes } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome { provide { Notes.Http.App } { .Reply(http.App.handle(mut req)) } }
+}
+
+/// What the server was before, what it is now, and one that somebody wrote in haste.
+fn steps(which: str) -> Vec<sql.Migration> {
+    let all = [sql.Migration { version: 1, name: "notes", up: "create table notes (id integer primary key, text text not null)" }]
+    if which != "old" { all.push(sql.Migration { version: 2, name: "day", up: "alter table notes add column day text" }) }
+    if which == "broken" { all.push(sql.Migration { version: 3, name: "tags", up: "create table tags (id integer primary key); alter table nowhere add column tag text" }) }
+    all
+}
+
+fn settings_of() -> Option<Settings> needs { std.sys.Env, std.sys.Stdio } {
+    match try config.Loader.new().with_env_keys(["TRIAL_DB", "TRIAL_KEY", "TRIAL_PORT"]).decode<Settings>() { .Ok(s) => .Some(s), .Err(e) => { std.sys.Stdio.eprintln("$e"); .None } }
+}
+
+/// All but the old one have another thread before they listen, as a server that shows its traces.
+fn begun(which: str, port: u16) needs { database.Database, http.Exchange, http.WorkerHandler, serving.Ready, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { serving_data.Refused } {
+    if which == "old" { return serving_data.attend(steps(which), http.ServerConfig { port })? }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { error => fail serving_data.Refused.Net { error } }
+    defer { signals.close() ?? () }
+    scope {
+        let other = fork { () }
+        other.join_ok()
+        serving_data.attend_on(signals, steps(which), http.ServerConfig { port })?
+    }
+}
+
+fn serve(settings: Settings, which: str) -> u8 needs { database.Database, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    provide { Kept, Notes.Http.App, http.Exchange.FromApp, serving.Access, Hands, serving_data.Asks } {
+        begun(which, settings.port) catch { e => { std.sys.Stdio.eprintln("$e"); return 1 } }
+    }
+    0
+}

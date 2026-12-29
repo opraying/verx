@@ -1,0 +1,166 @@
+/// What every `http.Client` of a system has to do, against a server on this computer that says what each part tells it to.
+///
+/// ```blood
+/// test "it does what every client does" { provide { std.sys.Host, std.tasks.PoolTasks, …, Forgetting } { http_trial.suite()? } }
+/// ```
+///
+/// It keeps nothing between two requests: for a layer with a cache, take the one without.
+namespace http_trial
+
+pub bundle Around = { http.Client, std.sys.Net, std.sys.Clock, std.tasks.Tasks }
+
+/// All parts, one after the other.
+pub fn suite() needs { Around } fails { std.sys.IoError, http.ClientError, http.InvalidHeader } {
+    whole()?
+    errors()?
+    limits()?
+    in_parts()?
+    elsewhere()?
+    stopped()?
+    bodies()?
+}
+
+/// A request goes out as it was made, and the answer comes back whole.
+pub fn whole() needs { Around } fails { std.sys.IoError, http.ClientError, http.InvalidHeader } {
+    let heard = with_server([["${OK}X-Kind: a\r\nSet-Cookie: a=1; Expires=Wed, 21 Oct 2099 07:28:00 GMT\r\nSet-Cookie: b=2\r\nContent-Length: 11\r\n\r\n", "hello", "~40", " there"]]) { at =>
+        let req = http.ClientRequest.patch("$at/things?q=1").with_header("X-Mine", "yes")?.with_bearer("abc")?.with_json_body("{\"n\":1}")
+        let a = http.Client.execute(req)?
+        assert a.status == 200 && (std.bytes.to_str(a.body.view_of()) ?? "?") == "hello there" && a.headers.get("x-kind") == .Some("a")
+        assert a.headers.get_all("Set-Cookie") == ["a=1; Expires=Wed, 21 Oct 2099 07:28:00 GMT", "b=2"]
+    }?
+    assert heard[0].starts_with("PATCH /things?q=1 HTTP/1.1") && heard[0].ends_with("{\"n\":1}")
+    for h in ["X-Mine: yes", "Authorization: Bearer abc", "Content-Type: application/json"] { assert heard[0].contains(h) }
+}
+
+/// An error of the server is an answer, and one of the network is not.
+pub fn errors() needs { Around } fails { std.sys.IoError, http.ClientError, http.InvalidHeader } {
+    let _ = with_server([["HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 4\r\n\r\ngone"]]) { at =>
+        let a = http.Client.get(at)?
+        assert a.status == 404 && a.body.len() == 4
+    }?
+    // Nobody listens on it any more.
+    let port = { let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?; defer { std.sys.Net.close(move l) ?? () }; std.sys.Net.local_port(l)? }
+    assert (try http.Client.get("http://127.0.0.1:$port/")) is .Err(.Request { kind: .Connect { .. }, .. })
+    assert (try http.Client.get("no address")) is .Err(.Request { kind: .InvalidUrl { .. }, .. })
+    for own in ["file:///etc/hosts", "file:///C:/Windows/win.ini"] { assert (try http.Client.get(own)) is .Err(.Request { kind: .InvalidUrl { .. }, .. }) }
+}
+
+/// It ends when it takes too long, in its head and in its body, or gets too large.
+pub fn limits() needs { Around } fails { std.sys.IoError, http.ClientError, http.InvalidHeader } {
+    let slow = http.ClientTimeout { connect_ms: 100, headers_ms: 100, total_ms: 0, idle_ms: 150 }
+    let _ = with_server([["~600"], ["${OK}Content-Type: application/json\r\nContent-Length: 9\r\n\r\nhalf", "~600"], ["${OK}Content-Length: 9\r\n\r\n123456789"], ["${OK}Content-Type: application/json\r\nContent-Length: 9\r\n\r\nhalf"]]) { at =>
+        assert (try http.Client.execute(http.ClientRequest.get(at).with_timeout(slow))) is .Err(.Request { kind: .Timeout { phase: .Header }, .. })
+        // The server is still busy with the one before.
+        assert (try http.Client.execute(http.ClientRequest.get(at).with_timeout(http.ClientTimeout { idle_ms: 150 }))) is .Err(.Request { kind: .Timeout { phase: .Idle }, .. })
+        assert (try http.Client.execute(http.ClientRequest.get(at).with_max_response_bytes(5))) is .Err(.Response { kind: .BodyTooLarge { .. }, .. })
+        // It broke off. Those of the systems say that it could not be read, the one of Blood that it is no whole answer.
+        let half = try http.Client.get(at)
+        assert half is .Err(.Request { kind: .BodyRead { .. }, .. }) || half is .Err(.Response { kind: .Malformed { .. }, .. })
+    }?
+}
+
+/// What it is made of comes while the server still writes.
+pub fn in_parts() needs { Around } fails { std.sys.IoError, http.ClientError, http.InvalidHeader } {
+    let _ = with_server([["${OK}Content-Type: text/event-stream\r\n\r\n", "data: 1\n\n", "~300", "data: 2\n\n"]]) { at =>
+        let (_, _, body) = http.OpenedResponse.into_parts(http.Client.open(http.ClientRequest.get(at))?)
+        defer http.Client.close_body_quiet(move body)
+        let parts: Vec<str> = []
+        loop {
+            let c = http.Client.read_body(mut body, 1000)?
+            if c.done { break }
+            parts.push(std.bytes.to_str(c.data.view_of()) ?? "?")
+        }
+        assert parts == ["data: 1\n\n", "data: 2\n\n"]
+    }?
+}
+
+/// The layers of http go around it: a page that has moved is asked for where it is.
+pub fn elsewhere() needs { Around } fails { std.sys.IoError, http.ClientError, http.InvalidHeader } {
+    provide { http.Client.Redirects(http.RedirectConfig {}) } {
+        let heard = with_server([["HTTP/1.1 302 Found\r\nConnection: close\r\nLocation: /there\r\nContent-Length: 0\r\n\r\n"], ["${OK}Content-Length: 2\r\n\r\nok"]]) { at =>
+            assert http.Client.get("$at/here")?.body.len() == 2
+        }?
+        assert heard[1].starts_with("GET /there ")
+    }
+}
+
+/// Who is told to stop does not wait for the server.
+pub fn stopped() needs { Around } fails { std.sys.IoError, http.ClientError, http.InvalidHeader } {
+    let _ = with_server([["~700"]]) { at =>
+        let began = std.sys.Clock.now()
+        scope {
+            let asks = fork { let _ = try http.Client.get(at) }
+            std.sys.Clock.sleep(std.time.millis(100))
+            std.tasks.Task.cancel(move asks)
+        }
+        assert std.sys.Clock.now() - began < 500_000_000
+    }?
+}
+
+/// An answer without a body, a request with none, and one that is left half read.
+pub fn bodies() needs { Around } fails { std.sys.IoError, http.ClientError, http.InvalidHeader } {
+    let heard = with_server([["${OK}Content-Length: 9\r\n\r\n"], ["${OK}Content-Length: 0\r\n\r\n"], ["${OK}Content-Type: a/b\r\nContent-Length: 9\r\n\r\nabc", "~300"], ["${OK}Content-Length: 2\r\n\r\nok"]]) { at =>
+        let a = http.Client.head(at)?
+        assert a.body.is_empty() && a.headers.get("Content-Length") == .Some("9")
+        assert http.Client.post(at, .Empty)?.status == 200
+        let (_, _, body) = http.OpenedResponse.into_parts(http.Client.open(http.ClientRequest.get(at))?)
+        {
+            defer http.Client.close_body_quiet(move body)
+            assert http.Client.read_body(mut body, 2)?.data.len() == 2
+            assert http.Client.read_body(mut body, 2)?.data.len() == 1
+        }
+        assert http.Client.get(at)?.body.len() == 2
+    }?
+    assert heard[0].starts_with("HEAD / ") && heard[1].starts_with("POST / ") && heard[1].contains("Content-Length: 0")
+}
+
+/// Answers one connection after the other with the pieces given for it, and returns what it was asked. "~200" waits so many milliseconds.
+fn served(l: std.os.Fd, plays: Vec<Vec<str>>) -> Vec<str> needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let heard: Vec<str> = []
+    for pieces in plays {
+        let c = std.sys.Net.accept(l)?
+        defer { std.sys.Net.close(move c) ?? () }
+        let got = std.bytes.Bytes.new()
+        while !is_all(got.view_of()) { if std.sys.Net.recv_upto(c, mut got, 65536)? == 0 { break } }
+        heard.push(got.to_str() ?? "?")
+        for p in pieces {
+            if p.starts_with("~") { std.sys.Clock.sleep(std.time.millis(std.num.parse_i64(p[1..p.len()]) ?? 0)); continue }
+            // Who is not listened to any more has gone.
+            std.sys.Net.send(c, p) ?? ()
+        }
+    }
+    heard
+}
+
+/// Whether a request has come as a whole.
+pub fn is_all(raw: [u8]) -> bool {
+    let text = std.bytes.to_str(raw) ?? ""
+    if !text.contains("\r\n\r\n") { return false }
+    let at = std.text.find(text, "\r\n\r\n") ?? 0
+    let low = std.text.lower(text[0..at])
+    if !low.contains("content-length: ") { return true }
+    let n = std.text.find(low, "content-length: ") ?? 0
+    let rest = low[n + 16..low.len()]
+    let end = std.text.find(rest, "\r\n") ?? rest.len()
+    raw.len >= at + 4 + (std.num.parse_u64(rest[0..end]) ?? 0)
+}
+
+/// How an answer begins after which the server hangs up.
+pub const OK: str = "HTTP/1.1 200 OK\r\nConnection: close\r\n"
+
+/// Runs `ask` with the address of a server that plays these, and gives what that was asked.
+@inline
+pub fn with_server(plays: Vec<Vec<str>>, ask: |str| -> () fails E) -> Vec<str> needs { std.sys.Net, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError, E } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 8 })?
+    defer { std.sys.Net.close(move l) ?? () }
+    let at = "http://127.0.0.1:${std.sys.Net.local_port(l)?}"
+    scope {
+        let server = fork { served(l, plays)? }
+        {
+            errdefer std.tasks.Task.cancel(move server)
+            ask(at)?
+        }
+        let heard = server.join()
+        heard?
+    }
+}

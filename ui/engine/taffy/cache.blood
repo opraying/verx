@@ -1,0 +1,186 @@
+/// Bit-packed 9-slot `u64` `LayoutCache` (1 `PerformLayout` + 8 `ComputeSize` slots)
+/// with packed 3-bit mode words and second-chance clock eviction.
+/// Ported from `opraying/taffy/Taffy/layout_cache.mbt` (Taffy 0.16.0 parity).
+namespace taffy
+
+priv const CACHE_F32_MAX_BITS: u32 = 0x7F7F_FFFFu32
+priv const CACHE_F32_POS_INF: u32 = 0x7F80_0000u32
+priv const CACHE_F32_NEG_INF: u32 = 0xFF80_0000u32
+priv const CACHE_SIGN_BIT_1: u64 = 0x8000_0000_0000_0000u64
+priv const CACHE_SIGN_BIT_2: u64 = 0x0000_0000_8000_0000u64
+priv const CACHE_BOTH_SIGN_BITS: u64 = 0x8000_0000_8000_0000u64
+priv const CACHE_NON_SIGN_MASK: u64 = 0x7FFF_FFFF_7FFF_FFFFu64
+
+priv fn f64_to_nonneg_f32_bits(v: f64) -> u32 {
+    if (std.f64.is_nan(v)) {
+        return 0u32
+    }
+    let clamped = if (v < 0.0) { 0.0 } else { v }
+    let bits = clamped.to_f32().to_bits() & 0x7FFF_FFFFu32
+    if (bits >= CACHE_F32_POS_INF) { CACHE_F32_MAX_BITS } else { bits }
+}
+
+priv fn opt_f64_cache_key(v: Option<f64>) -> u32 {
+    match v {
+        .Some(x) => f64_to_nonneg_f32_bits(x)
+        .None => CACHE_F32_POS_INF
+    }
+}
+
+priv fn avail_space_cache_key(a: AvailableSpace) -> u32 {
+    match a {
+        .Definite(v) => f64_to_nonneg_f32_bits(v) | 0x8000_0000u32
+        .MinContent => CACHE_F32_NEG_INF
+        .MaxContent => CACHE_F32_POS_INF
+    }
+}
+
+priv fn mixed_axis_key(kd: Option<f64>, a: AvailableSpace) -> u32 {
+    match kd {
+        .Some(v) => f64_to_nonneg_f32_bits(v)
+        .None => avail_space_cache_key(a)
+    }
+}
+
+priv fn axis_bits(axis: RequestedAxis) -> u64 {
+    match axis {
+        .Horizontal => CACHE_SIGN_BIT_1
+        .Vertical => CACHE_SIGN_BIT_2
+        .Both => CACHE_BOTH_SIGN_BITS
+    }
+}
+
+/// Bit-packed `(kd_available_space, parent_size_with_axis)` `u64` cache keys.
+pub fn cache_key_bits(input: LayoutInput) -> (u64, u64) {
+    let kd_hi = mixed_axis_key(input.known_width, input.available.width).to_u64()
+    let kd_lo = mixed_axis_key(input.known_height, input.available.height).to_u64()
+    let p_hi = opt_f64_cache_key(input.parent_width).to_u64()
+    let p_lo = opt_f64_cache_key(input.parent_height).to_u64()
+    ((kd_hi << 32) | kd_lo, (p_hi << 32) | p_lo | axis_bits(input.axis))
+}
+
+priv fn axis_code(a: RequestedAxis) -> i32 {
+    match a {
+        .Horizontal => 1
+        .Vertical => 2
+        .Both => 3
+    }
+}
+
+priv fn axis_compatible_bits(entry_parent_key: u64, query_axis: RequestedAxis) -> bool {
+    let bits = entry_parent_key & CACHE_BOTH_SIGN_BITS
+    let ea = if (bits == CACHE_BOTH_SIGN_BITS) {
+        3
+    } else if (bits == CACHE_SIGN_BIT_1) {
+        1
+    } else {
+        2
+    }
+    cache_axis_compatible(ea, axis_code(query_axis))
+}
+
+/// What was asked of a node.
+@derive(Eq, Copy)
+priv struct CacheKey {
+    kd_key: u64,
+    parent_key: u64,
+    mode: i32,
+}
+
+priv fn CacheKey.of(input: LayoutInput) -> CacheKey {
+    let (kd_key, parent_key) = cache_key_bits(input)
+    let mode = cache_pack_mode(CacheModeBits { inherent: input.sizing_mode == .InherentSize, collapse_top: input.collapsible_top, collapse_bottom: input.collapsible_bottom })
+    CacheKey { kd_key, parent_key, mode }
+}
+
+/// The same question, whichever axes were asked for.
+priv fn CacheKey.matches(k: CacheKey, other: CacheKey) -> bool {
+    k.kd_key == other.kd_key && ((k.parent_key ^ other.parent_key) & CACHE_NON_SIGN_MASK) == 0u64 && k.mode == other.mode
+}
+
+/// 9-slot cache (1 `PerformLayout` slot + 8 `ComputeSize` measure slots) with clock eviction.
+pub struct LayoutCache {
+    final_key: Option<CacheKey>,
+    final_out: LayoutOutput,
+    /// It was laid out without asking where the baseline is, and so cannot answer that.
+    final_lacks_baseline: bool,
+    /// Answers to size questions, and the questions apart from them: a search reads nothing else.
+    keys: Vec<CacheKey>,
+    outs: Vec<LayoutOutput>,
+    lack_baseline: Vec<bool>,
+    used_mask: u32,
+    clock_cursor: i32,
+    pub hits: u64,
+    pub misses: u64,
+}
+
+pub fn LayoutCache.new() -> LayoutCache {
+    LayoutCache { final_key: .None, final_out: LayoutOutput.zero(), final_lacks_baseline: false, keys: [], outs: [], lack_baseline: [], used_mask: 0u32, clock_cursor: 0, hits: 0, misses: 0 }
+}
+
+pub fn LayoutCache.clear(mut c: LayoutCache) {
+    c.final_key = .None
+    c.final_lacks_baseline = false
+    c.keys.clear()
+    c.outs.clear()
+    c.lack_baseline.clear()
+    c.used_mask = 0u32
+    c.clock_cursor = 0
+}
+
+pub fn LayoutCache.get(mut c: LayoutCache, input: LayoutInput) -> Option<LayoutOutput> {
+    let key = CacheKey.of(input)
+    // A finished layout also answers questions about its size, on both axes.
+    if c.final_key is .Some(done) && done.matches(key) && !(input.wants_baseline && c.final_lacks_baseline) {
+        c.hits += 1
+        return .Some(c.final_out)
+    }
+    if input.run_mode == .ComputeSize {
+        for i in 0..c.keys.len() {
+            if c.keys[i].matches(key) && axis_compatible_bits(c.keys[i].parent_key, input.axis) && !(input.wants_baseline && c.lack_baseline[i]) {
+                c.used_mask = c.used_mask | (1u32 << i.to_u32())
+                c.hits += 1
+                return .Some(c.outs[i])
+            }
+        }
+    }
+    c.misses += 1
+    .None
+}
+
+/// `lacks_baseline`: the baseline in `out` is not to be relied on.
+pub fn LayoutCache.store(mut c: LayoutCache, input: LayoutInput, out: LayoutOutput, lacks_baseline: bool = false) {
+    let key = CacheKey.of(input)
+    if input.run_mode == .PerformLayout {
+        c.final_key = .Some(key)
+        c.final_out = out
+        c.final_lacks_baseline = lacks_baseline
+        return
+    }
+    if input.run_mode != .ComputeSize { return }
+    let at = for i in 0..c.keys.len() { if c.keys[i].matches(key) { break i } } else {
+        if c.keys.len() < MEASURED_SLOTS {
+            c.keys.push(key)
+            c.outs.push(out)
+            c.lack_baseline.push(lacks_baseline)
+            c.keys.len() - 1
+        } else {
+            c.evicted()
+        }
+    }
+    c.keys[at] = key
+    c.outs[at] = out
+    c.lack_baseline[at] = lacks_baseline
+    c.used_mask = c.used_mask | (1u32 << at.to_u32())
+}
+
+/// The slot to give up: the next one not used since the clock last came by.
+priv fn LayoutCache.evicted(mut c: LayoutCache) -> u64 {
+    while (c.used_mask & (1u32 << c.clock_cursor.to_u32())) != 0u32 {
+        c.used_mask = c.used_mask & ~(1u32 << c.clock_cursor.to_u32())
+        c.clock_cursor = cache_clock_advance(c.clock_cursor)
+    }
+    let at = c.clock_cursor.to_u64()
+    c.clock_cursor = cache_clock_advance(c.clock_cursor)
+    at
+}

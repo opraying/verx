@@ -1,0 +1,226 @@
+/// Dragging the edge of a window. AppKit follows the pointer in a loop of its own, inside `sendEvent:`, and gives nothing
+/// back before the button is up. MBT lays out from the notifications of that loop; here no callback runs app code. So
+/// AppKit decides that a drag resizes the window, its loop is ended at once, and the loop of `run` does the resizing.
+/// Timers and answers from the background go on meanwhile.
+namespace ui_appkit
+
+const KEEPER_CLASS: str = "BloodUiWindowKeeper"
+const FURTHER_KEEPER_CLASS: str = "BloodUiFurtherKeeper"
+
+/// The tag of the window's delegate. The pointer went down on an edge:
+const ARMED: u64 = 1
+/// and AppKit has begun to resize.
+const STOPPED: u64 = 2
+/// The user wants to close the window. This one is on top of the others.
+const UNWANTED: u64 = 4
+/// It is on its way to fill the screen, or back. That takes a moment, in which AppKit does not listen.
+const TURNING: u64 = 8
+/// The app knows the screens as they are. macOS takes it back when they change or the window goes to another.
+const LOOKED: u64 = 16
+/// What a press does not change.
+const LASTING: u64 = UNWANTED | TURNING | LOOKED
+
+/// How near to an edge AppKit takes hold of it, and near to a corner of both edges. Measured on macOS 27.2.
+const EDGE: f64 = 4.0
+const TOP_EDGE: f64 = 3.0
+const CORNER: f64 = 18.0
+const TOP_CORNER: f64 = 14.0
+
+/// A point of the screen or a way across it. Up is positive.
+@derive(Copy, Eq)
+struct Spot { x: f64, y: f64 }
+
+/// The side that moves: -1 is left or bottom, 1 right or top, 0 neither.
+@derive(Copy, Eq)
+struct Sides { x: i32 = 0, y: i32 = 0 }
+
+fn Sides.none(s: Sides) -> bool { s.x == 0 && s.y == 0 }
+
+/// A window held by its edge.
+@derive(Copy)
+struct Grip { frame: objc.CgRect, from: Spot, sides: Sides, held: bool = false }
+
+/// The window the pointer went down on, and its delegate. There is no reference to either.
+@derive(Copy)
+struct Holding { window: objc.Ref, keeper: objc.Ref }
+
+/// AppKit begins to resize: give its loop the end of the drag.
+fn stop_tracking(this: objc.Ref) needs { appkit.AppKit } {
+    if (this.tag() & (ARMED | STOPPED)) != ARMED { return }
+    let app = kept(appkit.NsApplication.shared_application())
+    let .Some(now) = kept_some(app.current_event()) else { return }
+    let up = appkit.NsEvent.mouse_event_with_type(.LeftMouseUp, now.location_in_window(), std.Flags.default(), now.timestamp(), now.window_number(), .None, 0, 1, 0.0f32)
+    let .Some(e) = move up else { return }
+    app.post_event(e.get(), true)
+    e.release()
+    this.set_tag((this.tag() & LASTING) | STOPPED)
+}
+
+fn turning(this: objc.Ref, on_now: bool) needs { Kit } {
+    this.set_tag(if on_now { this.tag() | TURNING } else { this.tag() & (ARMED | STOPPED | UNWANTED | LOOKED) })
+    wake()
+}
+
+fn keeper_class() -> objc.ObjcClass needs { Kit, std.Unsafe } {
+    if class_named(c"BloodUiWindowKeeper") is .Some(cls) { return cls }
+    let base = foundation.SysO.ns_object_class()
+    let c = objc.Subclass.new(KEEPER_CLASS, base)
+    appkit.NsWindowDelegate.on_window_will_start_live_resize(mut c, appkit.Bodies.of_object(|this, _note| stop_tracking(this)))
+    // Others give it a size too, without an event: the Window menu, which puts it at one half of the screen, and helpers for that.
+    appkit.NsWindowDelegate.on_window_did_resize(mut c, appkit.Bodies.of_object(|_, _note| wake()))
+    appkit.NsWindowDelegate.on_window_did_change_backing_properties(mut c, appkit.Bodies.of_object(|_, _note| wake()))
+    // The other screen may be as sharp and yet show more frames.
+    appkit.NsWindowDelegate.on_window_did_change_screen(mut c, appkit.Bodies.of_object(|this, _note| screens_changed(this)))
+    appkit.NsWindowDelegate.on_window_will_enter_full_screen(mut c, appkit.Bodies.of_object(|this, _note| turning(this, true)))
+    appkit.NsWindowDelegate.on_window_will_exit_full_screen(mut c, appkit.Bodies.of_object(|this, _note| turning(this, true)))
+    appkit.NsWindowDelegate.on_window_did_enter_full_screen(mut c, appkit.Bodies.of_object(|this, _note| turning(this, false)))
+    appkit.NsWindowDelegate.on_window_did_exit_full_screen(mut c, appkit.Bodies.of_object(|this, _note| turning(this, false)))
+    // As when another one is on its way at the time.
+    appkit.NsWindowDelegate.on_window_did_fail_to_enter_full_screen(mut c, appkit.Bodies.of_object(|this, _window| turning(this, false)))
+    appkit.NsWindowDelegate.on_window_did_fail_to_exit_full_screen(mut c, appkit.Bodies.of_object(|this, _window| turning(this, false)))
+    asks_loop(mut c)
+    lends_words(mut c)
+    finished(move c, base)
+}
+
+/// The loop closes it, or asks the app. Not in `keeper_class`: Blood gives up on a function that has more methods for a class.
+fn asks_loop(mut c: objc.Subclass) needs { Kit, std.Unsafe } { appkit.NsWindowDelegate.on_window_should_close(mut c, appkit.Bodies.of_object_to_bool(|this, _window| unwanted(this))) }
+
+fn unwanted(this: objc.Ref) -> bool needs { Kit } {
+    this.set_tag(this.tag() | UNWANTED)
+    wake()
+    false
+}
+
+/// That of a further window.
+fn further_keeper_class() -> objc.ObjcClass needs { Kit, std.Unsafe } {
+    if class_named(c"BloodUiFurtherKeeper") is .Some(cls) { return cls }
+    let base = keeper_class()
+    let c = objc.Subclass.new(FURTHER_KEEPER_CLASS, base)
+    finished(move c, base)
+}
+
+/// The delegate of `window`. The caller owns it.
+fn keeper_of(window: objc.Ref) -> objc.Ref needs { Kit, std.Unsafe } { keep(window, keeper_class()) }
+fn further_keeper_of(window: objc.Ref) -> objc.Ref needs { Kit, std.Unsafe } { keep(window, further_keeper_class()) }
+
+fn keep(window: objc.Ref, class: objc.ObjcClass) -> objc.Ref needs { Kit, std.Unsafe } {
+    let keeper = foundation.SysO.ns_object_new(objc.Objects.alloc(class))
+    window.to<appkit.NsWindow>().set_delegate(.Some(keeper.to<foundation.NsObject>()))
+    watch_screens(keeper)
+    keeper
+}
+
+/// -1 this near to the start of a side, 1 this near to its end.
+fn end_at(at: f64, long: f64, low: f64, high: f64) -> i32 { if at < low { -1 } else if at > long - high { 1 } else { 0 } }
+
+/// The sides AppKit takes hold of at this point, counted from the bottom left corner of a window of this size.
+fn sides_at(x: f64, y: f64, width: f64, height: f64) -> Sides {
+    let (near_x, near_y) = (end_at(x, width, EDGE, EDGE), end_at(y, height, EDGE, TOP_EDGE))
+    if near_x == 0 && near_y == 0 { return Sides {} }
+    Sides { x: end_at(x, width, CORNER, CORNER), y: end_at(y, height, CORNER, TOP_CORNER) }
+}
+
+/// Where a side of the window starts that was `was` long and is `now`.
+fn place(start: f64, was: f64, now: f64, side: i32, even: bool) -> f64 {
+    if even { start + (was - now) / 2.0 } else if side < 0 { start + was - now } else { start }
+}
+
+/// The frame after the pointer went `by`. `even` moves the opposite side as well, as with Option; `shape` keeps the ratio
+/// of the sides, as with Shift. A window with a `ratio` of its own keeps that, below a title bar as high as `title`. The sides that are not held
+/// stay where they are.
+fn Grip.stretched(g: Grip, by: Spot, least: objc.CgSize, most: objc.CgSize, even: bool, shape: bool, ratio: f64 = 0.0, title: f64 = 0.0) -> objc.CgRect {
+    let f = g.frame
+    let (w, h) = (f.size.width, f.size.height)
+    let twice = if even { 2.0 } else { 1.0 }
+    let (width, height) = (w + by.x * g.sides.x.to_f64() * twice, h + by.y * g.sides.y.to_f64() * twice)
+    if ratio > 0.0 {
+        let lead: ui_host.PulledBy = if g.sides.y == 0 { .Width } else if g.sides.x == 0 { .Height } else { .Either }
+        let to = ui_host.in_proportion(width, height - title, ratio, (least.width, least.height - title), (most.width, most.height - title), lead)
+        width = to.0
+        height = to.1 + title
+    } else if shape && w > 0.0 && h > 0.0 {
+        let grown = if g.sides.y == 0 { width / w } else if g.sides.x == 0 { height / h } else { (width / w).max(height / h) }
+        let lowest = (least.width / w).max(least.height / h)
+        let highest = (most.width / w).min(most.height / h)
+        let ratio = grown.min(highest).max(lowest)
+        width = w * ratio
+        height = h * ratio
+    }
+    if ratio <= 0.0 {
+        width = width.min(most.width).max(least.width)
+        height = height.min(most.height).max(least.height)
+    }
+    // The top stays unless it is held.
+    objc.CgRect.new(place(f.origin.x, w, width, g.sides.x, even), place(f.origin.y, h, height, if g.sides.y == 0 { -1 } else { g.sides.y }, even), width, height)
+}
+
+fn with_title(w: appkit.NsWindow, s: objc.CgSize) -> objc.CgSize needs { appkit.AppKit } {
+    w.frame_rect_for_content_rect(objc.CgRect.new(0.0, 0.0, s.width, s.height)).size
+}
+
+/// The smallest and the largest frame the window may have.
+fn limits(w: appkit.NsWindow) -> (objc.CgSize, objc.CgSize) needs { appkit.AppKit } {
+    let (a, b) = (w.min_size(), with_title(w, w.content_min_size()))
+    let (c, d) = (w.max_size(), with_title(w, w.content_max_size()))
+    (objc.CgSize.new(a.width.max(b.width), a.height.max(b.height)), objc.CgSize.new(c.width.min(d.width), c.height.min(d.height)))
+}
+
+/// Give the window the size for the pointer at `now`.
+fn Grip.pull(g: Grip, window: objc.Ref, now: Spot, even: bool, shape: bool) needs { appkit.AppKit } {
+    let w = window.to<appkit.NsWindow>()
+    let (least, most) = limits(w)
+    // The title bar does not go under the menu bar.
+    let y = now.y
+    if g.sides.y > 0 && kept_some(w.screen()) is .Some(s) {
+        let seen = s.visible_frame()
+        let room = seen.origin.y + seen.size.height - g.frame.origin.y - g.frame.size.height
+        y = y.min(g.from.y + room.max(0.0))
+    }
+    w.set_frame(g.stretched(Spot { x: now.x - g.from.x, y: y - g.from.y }, least, most, even, shape, ratio_of(w), title_of(w)), false)
+}
+
+/// Before AppKit gets the event: where the pointer went down. True if the event belongs to a window that is being
+/// resized, and is used up.
+fn Stage.holds(mut at: Stage, event: appkit.NsEvent) -> bool needs { Kit, Views } {
+    let .Some(own) = at.keeper else { return false }
+    let kind = event.type_()
+    // The app may have closed it meanwhile.
+    if at.holding is .Some(h) && h.window != at.window && Views.keeper_at(h.window) != .Some(h.keeper) { at.holding = .None; at.grip = .None }
+    if at.grip is .Some(g) && g.held && at.holding is .Some(h) {
+        if kind == .LeftMouseDragged || kind == .LeftMouseUp {
+            let (p, keys) = (appkit.NsEvent.mouse_location(), event.modifier_flags())
+            g.pull(h.window, Spot { x: p.x, y: p.y }, keys.contains(.Option), keys.contains(.Shift))
+            if kind == .LeftMouseUp { at.grip = .None }
+            return true
+        }
+        if kind == .LeftMouseDown || kind == .MouseMoved { at.grip = .None }
+    }
+    if kind == .LeftMouseUp {
+        if at.holding is .Some(h) { h.keeper.set_tag(h.keeper.tag() & LASTING) }
+        at.grip = .None
+        at.holding = .None
+    }
+    if kind == .LeftMouseDown && kept_some(event.window()) is .Some(w) {
+        let keeper = if w.handle() == at.window { own } else { Views.keeper_at(w.handle()) ?? return false }
+        at.holding = .Some(Holding { window: w.handle(), keeper })
+        let (p, frame) = (event.location_in_window(), w.frame())
+        let sides = sides_at(p.x, p.y, frame.size.width, frame.size.height)
+        let held = w.convert_point_to_screen(p)
+        at.grip = if sides.none() { .None } else { .Some(Grip { frame, from: Spot { x: held.x, y: held.y }, sides }) }
+        keeper.set_tag((keeper.tag() & LASTING) | (if sides.none() { 0 } else { ARMED }))
+    }
+    false
+}
+
+/// After AppKit had the event: whether it began to resize the window, which is ours from now on.
+fn Stage.takes_over(mut at: Stage) -> bool needs { appkit.AppKit, Views } {
+    let .Some(h) = at.holding else { return false }
+    // It may be gone with what the event led to.
+    if h.window != at.window && Views.keeper_at(h.window) != .Some(h.keeper) { return false }
+    if (h.keeper.tag() & (ARMED | STOPPED)) != STOPPED { return false }
+    h.keeper.set_tag(h.keeper.tag() & LASTING)
+    let .Some(g) = at.grip else { return false }
+    at.grip = .Some(Grip { frame: g.frame, from: g.from, sides: g.sides, held: true })
+    true
+}

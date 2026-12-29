@@ -1,0 +1,286 @@
+/// Draws what the systems have nothing for: images of CSS laid on a box, and what `mask-image` and `clip-path` leave of one. A
+/// platform puts the drawing over the box and all in it, and keeps as much of them as the drawing is opaque.
+namespace ui_host
+
+@derive(Eq, Copy)
+pub struct Bay { pub x: f64 = 0.0, pub y: f64 = 0.0, pub width: f64 = 0.0, pub height: f64 = 0.0 }
+
+fn Bay.shared(a: Bay, b: Bay) -> Bay {
+    let (x, y) = (a.x.max(b.x), a.y.max(b.y))
+    Bay { x, y, width: ((a.x + a.width).min(b.x + b.width) - x).max(0.0), height: ((a.y + a.height).min(b.y + b.height) - y).max(0.0) }
+}
+
+fn Bay.within(a: Bay, e: taffy.Edges) -> Bay { Bay { x: a.x + e.left, y: a.y + e.top, width: (a.width - e.left - e.right).max(0.0), height: (a.height - e.top - e.bottom).max(0.0) } }
+fn Bay.on_pixels(a: Bay, fine: f64) -> Bay {
+    let (x, y) = (std.f64.round(a.x * fine) / fine, std.f64.round(a.y * fine) / fine)
+    Bay { x, y, width: std.f64.round((a.x + a.width) * fine) / fine - x, height: std.f64.round((a.y + a.height) * fine) / fine - y }
+}
+fn Bay.is_flat(a: Bay) -> bool { a.width <= 0.0 || a.height <= 0.0 }
+fn Bay.shape(a: Bay) -> Shape { .Rect { x: a.x, y: a.y, width: a.width, height: a.height } }
+
+/// A box and what is inside of its border and of its padding.
+@derive(Eq, Copy)
+pub struct Coats { border: Bay, padding: Bay, content: Bay, fine: f64 }
+
+/// `border` are the widths of the border, `insets` those with the padding, and `fine` how many pixels a point has.
+pub fn Coats.of(width: f64, height: f64, border: taffy.Edges, insets: taffy.Edges, fine: f64) -> Coats {
+    let all = Bay { width, height }
+    // Of a container only the border is known.
+    let inner = taffy.Edges { top: insets.top.max(border.top), right: insets.right.max(border.right), bottom: insets.bottom.max(border.bottom), left: insets.left.max(border.left) }
+    Coats { border: all, padding: all.within(border), content: all.within(inner), fine }
+}
+
+/// How far inside of the border an edge is.
+fn Coats.inside(c: Coats, edge: fabric.Edge) -> taffy.Edges {
+    let a = c.up_to(edge)
+    taffy.Edges { top: a.y - c.border.y, right: c.border.x + c.border.width - a.x - a.width, bottom: c.border.y + c.border.height - a.y - a.height, left: a.x - c.border.x }
+}
+
+fn Coats.up_to(c: Coats, edge: fabric.Edge) -> Bay { match edge { .Border => c.border, .Padding => c.padding, .Content => c.content } }
+
+// ── Images ───────────────────────────────────────────────────────────────────
+
+/// More copies than this are drawn as one picture.
+const MOST_TILES: f64 = 400.0
+
+/// Where the copies of an image are along one axis, and how long they are.
+@derive(Copy)
+struct Row { first: f64, step: f64, long: f64, count: f64 }
+
+fn row_of(how: fabric.Lays, asked: f64, place: f64, from: f64, room: f64, seen_from: f64, seen: f64) -> Row {
+    let long = asked
+    if how == .Rounded && long > 0.0 && room > 0.0 { long = room / std.f64.round(room / long).max(1.0) }
+    if how == .Once || long <= 0.0 { return Row { first: from + place, step: 0.0, long, count: if long > 0.0 { 1.0 } else { 0.0 } } }
+    let (first, step): (f64, f64) = (from + if how == .Rounded { 0.0 } else { place }, long)
+    if how == .Spaced {
+        let fits = std.f64.floor(room / long + 1.0e-6)
+        if fits < 2.0 { return Row { first, step: 0.0, long, count: 1.0 } }
+        first = from
+        step = (room - long) / (fits - 1.0)
+    }
+    // Back to the first of which anything is seen.
+    first -= std.f64.ceil((first - seen_from) / step - 1.0e-6) * step
+    if first + long <= seen_from { first += step }
+    Row { first, step, long, count: std.f64.ceil((seen_from + seen - first) / step - 1.0e-6).max(0.0) }
+}
+
+struct Tiles { across: Row, down: Row, clip: Bay, fine: f64 }
+
+fn tiles_of(l: fabric.Laid, coats: Coats) -> Tiles {
+    let (area, clip) = (coats.up_to(l.origin), coats.up_to(l.clip))
+    let width = match l.width { .Some(r) => r.at(area.width, area.height), .None => area.width }
+    let height = match l.height { .Some(r) => r.at(area.width, area.height), .None => area.height }
+    let (x, y) = (l.x.at(area.width - width, area.height - height), l.y.at(area.width - width, area.height - height))
+    Tiles { across: row_of(l.across, width, x, area.x, area.width, clip.x, clip.width), down: row_of(l.down, height, y, area.y, area.height, clip.y, clip.height), clip, fine: coats.fine }
+}
+
+fn Tiles.count(t: Tiles) -> f64 { t.across.count * t.down.count }
+
+/// Every copy, and as much of it as is painted: that ends on whole pixels, or light would come through between two.
+fn Tiles.each(t: Tiles) -> Vec<(Bay, Bay)> {
+    let out: Vec<(Bay, Bay)> = []
+    for j in 0..t.down.count.to_u64() { for i in 0..t.across.count.to_u64() {
+        let one = Bay { x: t.across.first + t.across.step * i.to_f64(), y: t.down.first + t.down.step * j.to_f64(), width: t.across.long, height: t.down.long }
+        let seen = (if t.count() > 1.0 && t.fine > 0.0 { one.on_pixels(t.fine) } else { one }).shared(t.clip)
+        if !seen.is_flat() { out.push((one, seen)) }
+    } }
+    out
+}
+
+/// Put an image on a box, as often as it says.
+fn Drawing.lay(mut d: Drawing, l: fabric.Laid, coats: Coats) {
+    let t = tiles_of(l, coats)
+    if t.count() > MOST_TILES { d.lay_picture(l.image, t); return }
+    for (one, seen) in t.each() { d.paint_image(l.image, one, seen) }
+}
+
+/// One image as large as `on`, of which `seen` is painted.
+fn Drawing.paint_image(mut d: Drawing, image: fabric.BackgroundLayer, on: Bay, seen: Bay) {
+    let all = image.full_stops(on.width, on.height)
+    if all.is_empty() { return }
+    if all.all({ s => s.0 == all[0].0 }) { d.fill(seen.shape(), .Color(all[0].0)); return }
+    let stops = [Stop { at: s.1, color: s.0 } for s in fabric.css_gradient_stops(all)]
+    if image.degrees_in(on.width, on.height) is .Some(degrees) {
+        let (from, to) = fabric.gradient_line(degrees, on.width, on.height)
+        d.fill(seen.shape(), .Linear { x0: on.x + from.0, y0: on.y + from.1, x1: on.x + to.0, y1: on.y + to.1, stops })
+        return
+    }
+    if image.kind is .Conic(from, x, y) {
+        d.fill(seen.shape(), .Conic { x: on.x + x * on.width, y: on.y + y * on.height, from: (from - 90.0) * std.f64.PI / 180.0, stops })
+        return
+    }
+    let (x, y, rx, ry) = image.radial_geometry(on.width, on.height)
+    if rx <= 0.0 || ry <= 0.0 { d.fill(seen.shape(), .Color(all[all.len() - 1].0)); return }
+    if (rx - ry).abs() < 0.001 { d.fill(seen.shape(), .Radial { x: on.x + x, y: on.y + y, radius: rx, stops }); return }
+    let flat = ry / rx
+    d.group { mut d =>
+        d.shift(on.x + x, on.y + y)
+        d.scale(1.0, flat)
+        d.fill(.Rect { x: seen.x - on.x - x, y: (seen.y - on.y - y) / flat, width: seen.width, height: seen.height / flat }, .Radial { x: 0.0, y: 0.0, radius: rx, stops: stops.clone() })
+    }
+}
+
+/// How fine the pictures here are.
+const FINE: f64 = 2.0
+
+/// Many small copies as one picture.
+fn Drawing.lay_picture(mut d: Drawing, image: fabric.BackgroundLayer, t: Tiles) {
+    let (columns, rows) = (std.f64.ceil(t.clip.width * FINE).to_u64(), std.f64.ceil(t.clip.height * FINE).to_u64())
+    let (wide, high) = (std.f64.ceil(t.across.long * FINE).to_u64(), std.f64.ceil(t.down.long * FINE).to_u64())
+    if columns * rows == 0 || wide * high == 0 { return }
+    let one = fabric.BackgroundPaint { layers: [image.clone()], size: .None, blend: "normal", fixed: false }.rasterize(wide, high, FINE)
+    let all: Vec<u8> = [0u8 for _ in 0..columns * rows * 4]
+    for row in 0..rows {
+        let y = (row.to_f64() + 0.5) / FINE + t.clip.y - t.down.first
+        let into_y = if t.down.step > 0.0 { y - std.f64.floor(y / t.down.step) * t.down.step } else { y }
+        if into_y < 0.0 || into_y >= t.down.long { continue }
+        let from_row = std.num.min((into_y * FINE).to_u64(), high - 1)
+        for column in 0..columns {
+            let x = (column.to_f64() + 0.5) / FINE + t.clip.x - t.across.first
+            let into_x = if t.across.step > 0.0 { x - std.f64.floor(x / t.across.step) * t.across.step } else { x }
+            if into_x < 0.0 || into_x >= t.across.long { continue }
+            let (from, to) = ((from_row * wide + std.num.min((into_x * FINE).to_u64(), wide - 1)) * 4, (row * columns + column) * 4)
+            for k in 0u64..4 { all[to + k] = one[from + k] }
+        }
+    }
+    d.pixels(t.clip.x, t.clip.y, columns.to_f64() / FINE, rows.to_f64() / FINE, columns, rows, all)
+}
+
+// ── Corners ──────────────────────────────────────────────────────────────────
+
+/// The corners of a box. Where they do not fit all get smaller, as in CSS.
+fn fitting(a: Bay, corners: [(f64, f64); 4]) -> [(f64, f64); 4] {
+    let c = corners
+    let k: f64 = 1.0
+    for (sum, side) in [(c[0].0 + c[1].0, a.width), (c[1].1 + c[2].1, a.height), (c[2].0 + c[3].0, a.width), (c[3].1 + c[0].1, a.height)] { if sum > side && sum > 0.0 { k = k.min(side / sum) } }
+    for i in 0u64..4 { c[i] = if c[i].0 <= 0.0 || c[i].1 <= 0.0 { (0.0, 0.0) } else { (c[i].0 * k, c[i].1 * k) } }
+    c
+}
+
+/// A box with corners that may be longer across than down, drawn clockwise.
+fn round_box(a: Bay, corners: [(f64, f64); 4]) -> Shape {
+    let c = fitting(a, corners)
+    let (right, bottom, quarter) = (a.x + a.width, a.y + a.height, std.f64.PI / 2.0)
+    let out: Vec<Verb> = [.Move(a.x + c[0].0, a.y)]
+    let middles = [(a.x + c[0].0, a.y + c[0].1), (right - c[1].0, a.y + c[1].1), (right - c[2].0, bottom - c[2].1), (a.x + c[3].0, bottom - c[3].1)]
+    for i in [1u64, 2, 3, 0] {
+        // The top left one begins at the left.
+        let from = quarter * (i.to_f64() + 2.0)
+        sweep(mut out, middles[i].0, middles[i].1, c[i].0, c[i].1, 0.0, from, from + quarter, false)
+    }
+    out.push(.Close)
+    .Path(out)
+}
+
+fn bends_at(b: fabric.Bends, width: f64, height: f64) -> [(f64, f64); 4] {
+    let out: [(f64, f64); 4] = [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+    for i in 0u64..4 { out[i] = (b.each[i].0.at(width, height), b.each[i].1.at(width, height)) }
+    out
+}
+
+// ── Clip paths ───────────────────────────────────────────────────────────────
+
+/// The outline of a `clip-path` in a box of this size, and whether what it goes around twice is outside.
+pub fn cut_shape(c: fabric.Cut, w: f64, h: f64) -> (Shape, bool) {
+    match c {
+        .Inset { top, right, bottom, left, corners } => {
+            let (t, r, b, l) = (top.at(w, h), right.at(w, h), bottom.at(w, h), left.at(w, h))
+            let a = Bay { x: l, y: t, width: w - l - r, height: h - t - b }
+            // Sides that pass each other leave nothing.
+            if a.width < 0.0 || a.height < 0.0 { return (.Rect { x: l, y: t, width: 0.0, height: 0.0 }, false) }
+            let bends = bends_at(corners, w, h)
+            (if bends.all({ b => b.0 <= 0.0 || b.1 <= 0.0 }) { a.shape() } else { round_box(a, bends) }, false)
+        }
+        .Circle { radius, x, y } => {
+            let (cx, cy) = (x.at(w, h), y.at(w, h))
+            let r = match radius {
+                .Of(r) => r.points + r.of_width * std.f64.sqrt((w * w + h * h) / 2.0)
+                .Closest => cx.abs().min((w - cx).abs()).min(cy.abs()).min((h - cy).abs())
+                .Farthest => cx.abs().max((w - cx).abs()).max(cy.abs()).max((h - cy).abs())
+            }
+            (.Circle { x: cx, y: cy, radius: r.max(0.0) }, false)
+        }
+        .Ellipse { across, down, x, y } => {
+            let (cx, cy) = (x.at(w, h), y.at(w, h))
+            (Shape.ellipse(cx, cy, radius_in(across, cx, w, w, h), radius_in(down, cy, h, w, h), 0.0, 0.0, std.f64.PI * 2.0), false)
+        }
+        .Polygon { even_odd, points } => {
+            let out: Vec<Verb> = []
+            for i in 0..points.len() {
+                let (px, py) = (points[i].0.at(w, h), points[i].1.at(w, h))
+                out.push(if i == 0 { .Move(px, py) } else { .Line(px, py) })
+            }
+            out.push(.Close)
+            (.Path(out), even_odd)
+        }
+        .Path { even_odd, d } => (Shape.svg(d) ?? .Path([]), even_odd)
+    }
+}
+
+fn radius_in(r: fabric.CutRadius, at: f64, side: f64, w: f64, h: f64) -> f64 {
+    match r { .Of(r) => r.at(w, h).max(0.0), .Closest => at.abs().min((side - at).abs()), .Farthest => at.abs().max((side - at).abs()) }
+}
+
+// ── Veils ────────────────────────────────────────────────────────────────────
+
+const BLACK: Paint = .Color(255u32)
+/// How far outside of the box a clip path may leave something.
+const OUTER_MOST: f64 = 400.0
+
+/// What to put over a box: as large as `area` in the box, and drawn from its corner on.
+pub struct Cover { pub area: Bay, pub drawing: Drawing }
+
+/// The lower it is, the less stays. One of a clip path alone may reach out of the box, and the shadows are then seen there.
+pub fn cover_of(v: fabric.Veil, coats: Coats) -> Cover {
+    let box = coats.border
+    let d = Drawing {}
+    let area = box
+    let cut: Option<(Shape, bool)> = match v.cut { .Some(c) => .Some(cut_shape(c, box.width, box.height)), .None => .None }
+    if v.mask.is_empty() && cut is .Some((shape, _)) {
+        let (x0, y0, x1, y1) = shape.bounds() ?? (0.0, 0.0, 0.0, 0.0)
+        let most = Bay { x: -OUTER_MOST, y: -OUTER_MOST, width: box.width + OUTER_MOST * 2.0, height: box.height + OUTER_MOST * 2.0 }
+        let (left, top) = (std.f64.floor(x0), std.f64.floor(y0))
+        area = Bay { x: left, y: top, width: std.f64.ceil(x1) - left, height: std.f64.ceil(y1) - top }.shared(most)
+        d.shift(-area.x, -area.y)
+    }
+    let n = v.mask.len()
+    for i in 0..n {
+        let m = v.mask[n - 1 - i]
+        if i == 0 || m.joins == .Add { d.lay(m.laid, coats); continue }
+        match m.joins {
+            .Add => {}
+            .Exclude => d.group { mut d => d.mix(.Xor); d.lay(m.laid, coats) }
+            .Intersect => d.keep(m.laid, coats)
+            .Subtract => {
+                // Without what is below: that turned around, and of it what this one has.
+                d.group { mut d => d.mix(.Xor); d.fill(box.shape(), BLACK) }
+                d.keep(m.laid, coats)
+            }
+        }
+    }
+    if cut is .Some((shape, even_odd)) {
+        if n > 0 { d.mix(.DestinationIn) }
+        if even_odd { d.fill_even_odd(shape, BLACK) } else { d.fill(shape, BLACK) }
+    }
+    Cover { area, drawing: move d }
+}
+
+/// Keep as much of what is there as the image has: take away what it lacks, copy by copy, and all between them.
+fn Drawing.keep(mut d: Drawing, l: fabric.Laid, coats: Coats) {
+    let turned = l.clone()
+    for i in 0..turned.image.stops.len() { turned.image.stops[i].color = 255u32 - (turned.image.stops[i].color & 255u32) }
+    let t = tiles_of(l, coats)
+    let holes: Vec<Verb> = coats.border.shape().verbs()
+    let (all, seen) = (coats.border.width * coats.border.height, 0.0f64)
+    let spaced = l.across == .Spaced || l.down == .Spaced
+    if t.count() > MOST_TILES && !spaced { for v in t.clip.shape().verbs() { holes.push(v) }; seen = t.clip.width * t.clip.height }
+    else { for (_, part) in t.each() {
+        for v in part.shape().verbs() { holes.push(v) }
+        seen += part.width * part.height
+    } }
+    d.group { mut d =>
+        d.mix(.DestinationOut)
+        d.lay(turned, coats)
+        if seen < all - 0.01 { d.fill_even_odd(.Path(holes.clone()), BLACK) }
+    }
+}

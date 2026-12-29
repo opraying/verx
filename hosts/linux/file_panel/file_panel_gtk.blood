@@ -1,0 +1,121 @@
+/// The panels for files. GTK has the desktop show its own by its portal, so on KDE it is KDE's, and shows one of GTK where there
+/// is none.
+///
+/// ```blood
+/// provide { ui_gtk.NoPages, ui_gtk.GTK, std.sys.SystemFs, file_panel_gtk.GTK, file_panel.Files.ByPath } { app() }
+/// ```
+///
+/// It is `GtkFileChooserNative` and not the newer `GtkFileDialog`, which is the same inside and not there before GTK 4.10.
+namespace file_panel_gtk
+
+/// `GTK_RESPONSE_ACCEPT`
+const CHOSEN: i64 = -3
+
+pub layer GTK: file_panel.FilePanels needs { ui_gtk.Kit, ui_gtk.Views, std.sys.Fs } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {});
+    defer closed(desk);
+    fn choose(w: file_panel.Wanted) -> u64 fails { trouble.Trouble } { desk.with { mut d => d.put(chooser(w), .None) } }
+    fn save(name: str, bytes: [u8]) -> u64 fails { trouble.Trouble } { let b = bytes.to_vec(); desk.with { mut d => d.put(saver(name), .Some(b)) } }
+    fn place(name: str) -> u64 fails { trouble.Trouble } { desk.with { mut d => d.put(saver(name), .None) } }
+    fn has_paths() -> bool { true }
+    fn answer(panel: u64) -> file_panel.Answer { desk.with { mut d => d.answer(panel) } }
+    fn end(panel: u64) { desk.with { mut d => if panel == d.last { d.clear() } } }
+}
+
+struct Desk {
+    panel: Option<glib.Ref> = .None
+    last: u64 = 0
+    /// What `save` is to write.
+    bytes: Option<Vec<u8>> = .None
+    /// What was answered already.
+    said: Option<file_panel.Answer> = .None
+}
+
+fn closed(desk: std.sync.Mutex<Desk>) needs { ui_gtk.Kit, ui_gtk.Views } { desk.with { mut d => d.clear() } }
+
+/// Whoever closes a panel for the user leaves it as they would.
+fn Desk.clear(mut d: Desk) needs { ui_gtk.Kit, ui_gtk.Views } {
+    if d.panel is .Some(p) {
+        glib.Handle.wrap<gtk.NativeDialog>(p).destroy()
+        let old: glib.Owned<gtk.FileChooserNative> = glib.adopted(p)
+        old.release()
+    }
+    d.panel = .None
+    d.bytes = .None
+    d.said = .None
+    // What it said last is not about the next one.
+    let _ = ui_gtk.Views.said(file_panel.ANSWERED)
+}
+
+/// Shows it, in place of the one before.
+fn Desk.put(mut d: Desk, panel: glib.Ref, bytes: Option<Vec<u8>>) -> u64 needs { ui_gtk.Kit, ui_gtk.Views } {
+    d.clear()
+    d.panel = .Some(panel)
+    d.bytes = bytes.clone()
+    d.last += 1
+    let it = glib.Handle.wrap<gtk.NativeDialog>(panel)
+    let _ = it.connect_response(ui_gtk.rings(file_panel.ANSWERED))
+    it.show()
+    d.last
+}
+
+fn Desk.answer(mut d: Desk, panel: u64) -> file_panel.Answer needs { ui_gtk.Kit, ui_gtk.Views, std.sys.Fs } {
+    if panel == 0 || panel != d.last { return .Over }
+    if d.said is .Some(a) { return a.clone() }
+    let .Some(raw) = d.panel else { return .Over }
+    let said = ui_gtk.Views.said(file_panel.ANSWERED)
+    if said.is_empty() { return .Waiting }
+    let paths: Vec<str> = if said[said.len() - 1].number == CHOSEN { paths_of(glib.Handle.wrap<gtk.FileChooserNative>(raw)) } else { [] }
+    let a: file_panel.Answer = if paths.is_empty() { .Not(trouble.cancelled()) } else if d.bytes is .Some(b) { file_panel.written(paths[0], b) } else { .Files([file_panel.File.at(p) for p in paths]) }
+    d.bytes = .None
+    d.said = .Some(a.clone())
+    a
+}
+
+/// Those that are on this machine.
+fn paths_of(c: gtk.FileChooserNative) -> Vec<str> needs { ui_gtk.Kit } {
+    let all = c.as_gtk_file_chooser().files()
+    defer all.release()
+    let out: Vec<str> = []
+    for i in 0u32..all.get().n_items() {
+        let .Some(o) = all.get().item(i) else { continue }
+        if gio.File.downcast(o.get()) is .Some(f) { if f.get().path() is .Some(p) { out.push(p) }; f.release() }
+        o.release()
+    }
+    out
+}
+
+fn panel(action: gtk.FileChooserAction, button: str) -> glib.Owned<gtk.FileChooserNative> needs { ui_gtk.Kit, ui_gtk.Views } {
+    let label: Option<str> = if button.is_empty() { .None } else { .Some(button.clone()) }
+    let p = match ui_gtk.front_window() {
+        .Some(w) => gtk.FileChooserNative.new(.None, .Some(w), action, label, .None)
+        .None => gtk.FileChooserNative.new(.None, .None, action, label, .None)
+    }
+    p.get().as_gtk_native_dialog().set_modal(true)
+    p
+}
+
+fn saver(name: str) -> glib.Ref needs { ui_gtk.Kit, ui_gtk.Views } {
+    let p = panel(.Save, "")
+    p.get().as_gtk_file_chooser().set_current_name(name)
+    p.into_ref()
+}
+
+fn chooser(w: file_panel.Wanted) -> glib.Ref needs { ui_gtk.Kit, ui_gtk.Views } {
+    let p = panel(if w.folder { .SelectFolder } else { .Open }, w.button)
+    let c = p.get().as_gtk_file_chooser()
+    c.set_select_multiple(w.many)
+    if !w.endings.is_empty() && !w.folder {
+        let f = gtk.FileFilter.new()
+        for e in w.endings { f.get().add_suffix(e) }
+        f.get().set_name(.Some(std.text.join(["*.$e" for e in w.endings], ", ")))
+        c.add_filter(f.get())
+        f.release()
+    }
+    if !w.from.is_empty() {
+        let f = gio.File.new_for_path(w.from)
+        let _ = try c.set_current_folder(.Some(f.get()))
+        f.release()
+    }
+    p.into_ref()
+}

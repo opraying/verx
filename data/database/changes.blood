@@ -1,0 +1,114 @@
+/// What was changed in a database, for whoever shows it. The database tells it by itself, after each commit that worked.
+///
+/// ```blood
+/// provide { database_sqlite.Engine, database.Changes.Board, database_sqlite.TellingFile(path, database_sqlite.Options {}) } { app() }
+/// ```
+///
+/// A model keeps a `Live`, which says which of its queries are to run again.
+namespace database
+
+/// What changed in one table. `all`: any of its rows, or it isn't known which. Else those with these numbers, SQLite's `rowid`,
+/// which is the `integer primary key` if there is one. They are there, new, or gone.
+@derive(Eq, Show)
+pub struct Touched { pub table: str, pub all: bool = false, pub rows: Vec<i64> = [] }
+
+/// `everything`: look at all of it again. `upto` is the number to ask with the next time.
+@derive(Eq, Show)
+pub struct Changed { pub upto: u64 = 0, pub everything: bool = false, pub tables: Vec<Touched> = [] }
+pub fn Changed.is_empty(c: Changed) -> bool { !c.everything && c.tables.is_empty() }
+
+pub shareable service Changes {
+    /// For the database, once it is committed: `upto` says nothing here.
+    fn tell(c: Changed)
+    /// What changed after the number `since`; 0 is the beginning. Many changes of one row are one.
+    fn since(since: u64) -> Changed
+    /// The same, but if that is nothing it stands still until there is something. For a job: it ends with nothing when that is stopped.
+    fn wait(since: u64) -> Changed
+    /// For a test: a query looked at these tables, and which did since this was asked last. See `Live.forgot`.
+    fn looked(tables: [str])
+    fn looked_at() -> Vec<str>
+}
+
+/// So many single rows are remembered for each table. Who asks for what is older hears that all of it changed.
+pub const MOST: u64 = 1024
+
+/// Each number is that of the last change of its kind. `all` is also the last one of the rows that were forgotten.
+struct Seen { table: str, any: u64 = 0, all: u64 = 0, rows: Map<i64, u64> }
+struct Waiter { id: u64, bell: std.sync.Sink<()> }
+struct Ledger { now: u64 = 0, everything: u64 = 0, tables: Vec<Seen> = [], looked: Vec<str> = [], next: u64 = 0, waiters: Vec<Waiter> = [] }
+
+fn Ledger.note(mut l: Ledger, c: Changed) {
+    if c.is_empty() { return }
+    l.now += 1
+    let now = l.now
+    if c.everything { l.everything = now; l.tables = [] }
+    for t in c.tables {
+        let at = l.place(t.table)
+        l.tables[at].note(t, now)
+    }
+    // Full: it was rung already.
+    for w in l.waiters { let _ = w.bell.try_send(()) }
+}
+fn Ledger.place(mut l: Ledger, table: str) -> u64 {
+    for i in 0..l.tables.len() { if l.tables[i].table == table { return i } }
+    l.tables.push(Seen { table: table.clone(), rows: Map.new() })
+    l.tables.len() - 1
+}
+fn Seen.note(mut s: Seen, t: Touched, now: u64) {
+    s.any = now
+    if t.all { s.all = now; s.rows = Map.new(); return }
+    for r in t.rows { s.rows.insert(r, now) }
+    if s.rows.len() <= MOST { return }
+    // The older half goes.
+    let ages: Vec<u64> = s.rows.values_view().to_vec()
+    ages.sort()
+    let last = ages[ages.len() / 2]
+    let left: Map<i64, u64> = Map.new()
+    for (r, n) in s.rows.entries() { if n > last { left.insert(r, n) } }
+    s.rows = left
+    s.all = std.num.max(s.all, last)
+}
+fn Ledger.after(l: Ledger, since: u64) -> Changed {
+    if l.everything > since { return Changed { upto: l.now, everything: true } }
+    let tables: Vec<Touched> = []
+    for s in l.tables {
+        if s.any <= since { continue }
+        if s.all > since { tables.push(Touched { table: s.table.clone(), all: true }); continue }
+        let rows: Vec<i64> = [r for (r, n) in s.rows.entries() if n > since]
+        rows.sort()
+        tables.push(Touched { table: s.table.clone(), rows })
+    }
+    Changed { upto: l.now, tables }
+}
+
+/// Remembers which tables and rows changed last, and wakes who waits. One for each database.
+pub layer Changes.Board: Changes {
+    let ledger: std.sync.Mutex<Ledger> = std.sync.Mutex.new(Ledger {});
+    defer end(move ledger);
+    fn tell(c: Changed) { ledger.with { mut l => l.note(c) } }
+    fn since(since: u64) -> Changed { ledger.with { mut l => l.after(since) } }
+    fn wait(since: u64) -> Changed { wait_for(ledger, since) }
+    fn looked(tables: [str]) { ledger.with { mut l => for t in tables { if !l.looked.contains(t) { l.looked.push(t.clone()) } } } }
+    fn looked_at() -> Vec<str> { ledger.with { mut l => std.mem.replace(mut l.looked, []) } }
+}
+
+priv fn end(move ledger: std.sync.Mutex<Ledger>) {
+    let Ledger { waiters, .. } = std.sync.Mutex.into_inner(move ledger)
+    for w in move waiters { gone(move w) }
+}
+priv fn gone(move w: Waiter) { let Waiter { bell, .. } = move w; std.sync.Sink.release(move bell) }
+
+priv fn wait_for(ledger: std.sync.Mutex<Ledger>, since: u64) -> Changed {
+    let bell: std.sync.Channel<()> = std.sync.Channel.new(1)
+    // Before the first look, so nothing falls between the two.
+    let id = ledger.with { mut l => l.next += 1; l.waiters.push(Waiter { id: l.next, bell: bell.sink() }); l.next }
+    let out = loop {
+        let got = ledger.with { mut l => l.after(since) }
+        if !got.is_empty() { break got }
+        // The job was stopped.
+        if (try bell.recv()) is .Err(_) { break Changed { upto: since } }
+    }
+    ledger.with { mut l => for w in move std.mem.replace(mut l.waiters, []) { if w.id == id { gone(move w) } else { l.waiters.push(move w) } } }
+    std.sync.Channel.release(move bell)
+    out
+}

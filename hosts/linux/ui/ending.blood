@@ -1,0 +1,99 @@
+/// Somebody else ends the app: the user signs out, the machine goes down, or a program says so. The app hears `.Away` once more, what it
+/// then has to save is waited for, and what it wrote down with `Ui.resumes` is there at the next start.
+///
+/// GNOME says it over the bus, before it takes the display away; everybody else sends a signal of Unix. Plasma closes the windows first,
+/// which looks as if the user did.
+namespace ui_gtk
+
+extern service EndSys {
+    priv fn source(number: i32) -> glib.Ref = "g_unix_signal_source_new"
+    priv fn hear(source: glib.Ref, closure: glib.Ref) = "g_source_set_closure"
+}
+
+const HANGUP: i32 = 1
+const TERMINATE: i32 = 15
+
+const MANAGER: str = "org.gnome.SessionManager"
+const CLIENT: str = "org.gnome.SessionManager.ClientPrivate"
+
+/// As much as Android takes, so that an app hears of it here already.
+const KEPT_MOST: u64 = 200_000
+
+/// Hear the signals of Unix, each once: a second one ends the program at once. The results are for `stop_waiting`.
+fn wait_for_end() -> Vec<(i32, u32)> needs { Kit } {
+    let ids: Vec<(i32, u32)> = []
+    for number in [TERMINATE, HANGUP] {
+        let raw = EndSys.source(number)
+        EndSys.hear(raw, BusSys.ear(token(number.to_u32(), ENDS), 0))
+        let source = glib.adopted<glib.Source>(raw)
+        ids.push((number, source.get().attach(.None)))
+        source.release()
+    }
+    ids
+}
+
+fn stop_waiting(ids: [(i32, u32)]) needs { Kit } { for (_, id) in ids { let _ = glib.Source.remove(id) } }
+
+/// Be one of those that GNOME tells.
+fn GtkHost.join_session(mut h: GtkHost, id: str) needs { Kit } {
+    if here().desk != .Gnome { return }
+    let .Some(bus) = h.bus() else { return }
+    let .Some(v) = value_of("(ss)", "(${quoted(id)}, ${quoted(glib.getenv("DESKTOP_AUTOSTART_ID") ?? "")})") else { return }
+    bus.call(.Some(MANAGER), "/org/gnome/SessionManager", MANAGER, "RegisterClient", .Some(v.get()), .None, std.Flags.of(gio.DBusCallFlags.NoAutoStart), -1, .None, abroad(0u32, SESSION_KNOWN))
+    v.release()
+}
+
+fn GtkHost.session_known(mut h: GtkHost, signal: glib.Signal) needs { Kit } {
+    let .Some(r) = gio.result_of(signal) else { return }
+    defer r.release()
+    let .Some(bus) = h.bus() else { return }
+    // None where the desktop has no such manager, as when only its shell runs.
+    let path = try { let v = bus.call_finish(r.get())?; let t = text_in(v.get(), 0); v.release(); t } catch { glib.GError { .. } => return }
+    gio.DBusProxy.new_for_bus(.Session, std.Flags.of(gio.DBusProxyFlags.DoNotLoadProperties), .None, MANAGER, path, CLIENT, .None, abroad(0u32, SESSION_THERE))
+}
+
+fn GtkHost.session_there(mut h: GtkHost, signal: glib.Signal) needs { Kit } {
+    let .Some(r) = gio.result_of(signal) else { return }
+    defer r.release()
+    let p = try { gio.DBusProxy.for_bus_finish(r.get())?.into_ref() } catch { glib.GError { .. } => return }
+    if h.abroad.manager is .Some(old) { drop_ref<gio.DBusProxy>(old) }
+    h.abroad.manager = .Some(p)
+    let _ = glib.Handle.wrap<gio.DBusProxy>(p).connect_g_signal(abroad(0u32, SESSION_SAID))
+}
+
+fn GtkHost.session_said(mut h: GtkHost, signal: glib.Signal) needs { Kit } {
+    let (_, name, said) = gio.DBusProxy.g_signal_from(signal)
+    let _ = glib.release_some(move said)
+    let .Some(p) = h.abroad.manager else { return }
+    // It asks first, and may think better of it. Once we are gone it knows that we are done.
+    if name == .Some("QueryEndSession") {
+        let .Some(v) = value_of("(bs)", "(true, '')") else { return }
+        if h.bus() is .Some(bus) { bus.call(.Some(MANAGER), glib.Handle.wrap<gio.DBusProxy>(p).object_path(), CLIENT, "EndSessionResponse", .Some(v.get()), .None, std.Flags.empty(), -1, .None, abroad(0u32, PANEL_ANSWERED)) }
+        v.release()
+    }
+    if name == .Some("EndSession") || name == .Some("Stop") { h.abroad.ends = true }
+}
+
+fn kept_file(shell: ui_host.Shell) -> str needs { Kit } { "${glib.user_state_dir()}/${app_name(shell)}/resumes" }
+
+/// What the app wants back at the next start, or nothing.
+fn keep(mut scene: ui_host.Scene, shell: ui_host.Shell) needs { Kit } {
+    let .Some(text) = scene.to_resume() else { return }
+    if text.len() > KEPT_MOST { scene.report("what is to be kept for the next start is too long: ${text.len()} bytes, of $KEPT_MOST"); return }
+    make_state_folder(shell)
+    let f = gio.File.new_for_path(kept_file(shell))
+    // Without it the app starts where it always does.
+    try { let _ = f.get().replace_contents(std.bytes.of_str(text).view_of(), .None, false, std.Flags.of(gio.FileCreateFlags.Private), .None)? } catch { glib.GError { .. } => {} }
+    f.release()
+}
+
+/// Only the next start gets it: it may be the reason why that fails.
+fn take_kept(shell: ui_host.Shell) -> Option<str> needs { Kit } {
+    let f = gio.File.new_for_path(kept_file(shell))
+    defer f.release()
+    try {
+        let (text, _) = f.get().load_contents(.None)?
+        let _ = f.get().delete(.None)?
+        .Some(std.text.from_utf8_lossy(text))
+    } catch { glib.GError { .. } => .None }
+}

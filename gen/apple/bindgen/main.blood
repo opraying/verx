@@ -1,0 +1,126 @@
+/// `bindgen OUT Foundation=macos:ir.tsv,ios:ir.tsv AppKit=macos:ir.tsv …`, each framework after those it uses, with the
+/// headers of every system that has it.
+namespace apple_bindgen
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: bindgen OUT Framework=platform:ir.tsv,... ...")
+        return 2
+    }
+    try { run(args)?; 0 } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("bindgen: cannot read or write $path"); 1 }
+        std.Malformed { .. } => { std.sys.Stdio.eprintln("bindgen: an input is not UTF-8"); 1 }
+        BadLine { number, text } => { std.sys.Stdio.eprintln("bindgen: line $number: $text"); 1 }
+    }
+}
+
+fn run(args: [str]) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, BadLine } {
+    let frameworks: Vec<Framework> = []
+    for i in 1..args.len() {
+        let sides = args[i].split("=")
+        let parts: Vec<(str, Framework)> = []
+        for part in sides[1].split(",") {
+            let at = part.split(":")
+            parts.push((at[0].clone(), Framework.parse(sides[0], std.sys.Fs.read_text(at[1])?)?))
+        }
+        frameworks.push(without_old(Framework.merge(sides[0], move parts)))
+    }
+    // One set of systems after the other. A package may only use those that are on all of its own systems: UIKit has an
+    // `NSTextStorage` of its own, not the one of AppKit.
+    let done: Vec<str> = []
+    for f in frameworks {
+        let systems = std.text.join(f.platforms, ",")
+        if done.contains(systems) { continue }
+        let within: Vec<Framework> = []
+        for g in frameworks { if g.is_on_all(f.platforms) { within.push(g.clone()) } }
+        let m = Model.build(move within)
+        m.twins = twins_in(m, frameworks)
+        m.find_parents(frameworks)
+        write_those_on(systems, move m, args[0])?
+        done.push(systems)
+    }
+}
+
+/// For classes whose parents are in packages that `m` cannot see: the nearest ancestor that it can.
+fn Model.find_parents(mut m: Model, frameworks: [Framework]) {
+    let all: Map<str, Class> = Map.new()
+    for f in frameworks {
+        for c in f.classes { if Class.extends(c) is .None && !all.contains(c.name) { all.insert(c.name.clone(), c.clone()) } }
+    }
+    let names: Vec<str> = []
+    for n in m.classes.keys_view() { names.push(n.clone()) }
+    for n in names {
+        let k = m.classes.lookup(n) ?? continue
+        let .Some(first) = k.parent else { continue }
+        if m.classes.contains(first) { continue }
+        let c = all.lookup(n) ?? continue
+        let todo: Vec<str> = [first.clone()]
+        for p in c.other_parents { todo.push(p.clone()) }
+        let on_parents: Vec<str> = []
+        let nearest: Option<str> = .None
+        let at: u64 = 0
+        while at < todo.len() {
+            let p = todo[at].clone()
+            at += 1
+            if m.classes.contains(p) {
+                if nearest is .None { nearest = .Some(p) }
+                continue
+            }
+            let above = all.lookup(p) ?? continue
+            for x in above.methods { if x.on_class { on_parents.push(key(x)) } }
+            if above.parent is .Some(q) && !todo.contains(q) { todo.push(q.clone()) }
+        }
+        m.on_parents.insert(n.clone(), on_parents)
+        if nearest is .Some(p) { m.classes.insert(n.clone(), Known { package: k.package.clone(), parent: .Some(p.clone()), is_protocol: k.is_protocol, is_c: k.is_c }) }
+    }
+}
+
+/// `WebView` and the `DOM…` classes are half of WebKit's headers, for macOS only and deprecated since 10.14; `WKWebView`
+/// is what replaced them. `CSSM…` is most of Security's, for macOS only and deprecated since 10.7.
+fn is_old(framework: str, name: str) -> bool {
+    match framework {
+        "WebKit" => name.starts_with("DOM") || name.starts_with("Web") || name == "NSObject(WebKit)"
+        "Security" => name.starts_with("CSSM") || name.starts_with("cssm")
+        _ => false
+    }
+}
+
+fn without_old(move f: Framework) -> Framework {
+    if f.name != "WebKit" && f.name != "Security" { return f }
+    let out = f.clone()
+    out.classes = [c.clone() for c in f.classes if !is_old(f.name, c.name)]
+    out.functions = [g.clone() for g in f.functions if !is_old(f.name, if g.name.starts_with("@sym:") { g.name[5..g.name.len()].clone() } else { g.name.clone() })]
+    out.constants = [k.clone() for k in f.constants if !is_old(f.name, k.name)]
+    out
+}
+
+/// The classes of `m` that an earlier framework outside of it declares as well.
+fn twins_in(m: Model, frameworks: [Framework]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let before: Vec<str> = []
+    for f in frameworks {
+        let package = package_of(f.name)
+        if m.order.contains(package) { before.push(package); continue }
+        for c in f.classes {
+            if m.classes.lookup(c.name) is .Some(k) && !before.contains(k.package) { let _ = out.insert(c.name.clone()) }
+        }
+    }
+    out
+}
+
+fn Framework.is_on_all(f: Framework, platforms: [str]) -> bool {
+    for p in platforms { if !f.platforms.contains(p) { return false } }
+    true
+}
+
+fn write_those_on(systems: str, move m: Model, to: str) needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    for i in 0..m.order.len() {
+        let dir = std.path.join(to, m.order[i])
+        std.sys.Fs.make_dir_all(std.path.join(dir, "sdk"))?
+        // Those for more systems are done, but a struct belongs to the first package that uses it.
+        let out = m.write(i, emit.by_hand_in(dir, ".m")?)
+        if std.text.join(m.frameworks[i].platforms, ",") != systems { continue }
+        out.put(dir, m.order[i])?
+    }
+}

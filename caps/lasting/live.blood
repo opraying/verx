@@ -1,0 +1,217 @@
+/// `Sockets` with the network of Blood itself, for systems that have no WebSockets of their own: Linux and Windows. Its certificates are those of the system.
+///
+/// ```blood
+/// provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup } { provide { lasting.Sockets.Live } { app() } }
+/// ```
+///
+/// Of several protocols it offers the first. Who says something while another thread hears does not wait: what was said goes out with the next look
+/// of that one, a fiftieth of a second later at most.
+namespace lasting
+
+/// So long one looks before others get their turn.
+const SLICE_MS: u64 = 20
+/// To send what was said.
+const SENDS_MS: u64 = 5000
+/// For the good-bye of the other side.
+const BYE_MS: u64 = 1000
+
+enum Out { Word(Word), Ping }
+
+struct Seat {
+    gen: u32 = 0
+    is_taken: bool = false
+    /// Somebody says good-bye: nobody else takes the connection any more.
+    leaves: bool = false
+    /// None while somebody has it in hand.
+    conn: Option<http.WsConn> = .None
+    out: Vec<Out> = []
+    words: Vec<Word> = []
+    pongs: u64 = 0
+    gone: Option<Gone> = .None
+}
+
+struct Room { seats: Vec<Seat> = [] }
+
+pub layer Sockets.Live: Sockets needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let room: std.sync.Mutex<Room> = std.sync.Mutex.new(Room {});
+    defer all_end(move room);
+    fn open(c: Call) -> Line fails { Gone } { opened(room, c)? }
+    fn hear(l: Line, within_ms: u64) -> Option<Word> fails { Gone } { heard(room, l, within_ms)? }
+    fn say(l: Line, w: Word) fails { Gone } { put(room, l, .Word(w.clone()))?; let _ = turn(room, l, 0) }
+    fn ping(l: Line, within_ms: u64) fails { Gone } { pinged(room, l, within_ms)? }
+    fn close(l: Line, code: u16, why: str) { left(room, l, code, why) }
+}
+
+fn all_end(move room: std.sync.Mutex<Room>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Room { seats } = std.sync.Mutex.into_inner(move room)
+    for s in move seats { let Seat { conn, .. } = move s; if move conn is .Some(c) { c.abort() } }
+}
+
+fn Room.find(r: Room, l: Line) -> Option<u64> {
+    let i = l.slot.to_u64()
+    if i < r.seats.len() && r.seats[i].gen == l.gen && r.seats[i].is_taken { .Some(i) } else { .None }
+}
+
+fn closed_already() -> Gone { .Broke { why: "It has been closed" } }
+
+fn opened(room: std.sync.Mutex<Room>, c: Call) -> Line needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Gone } {
+    let config = http.WsDialConfig {
+        allow_insecure: true, allow_private_ips: true, connect_timeout_ms: c.within_ms
+        client: http.WsClientConfig { max_frame_bytes: c.largest, max_message_bytes: c.largest }
+    }
+    let one: Option<str> = if c.protocols.is_empty() { .None } else { .Some(c.protocols[0].clone()) }
+    let hand: Option<http.WsConn> = .Some(try { http.WsConn.connect(c.url, c.headers.view_of(), one, config)? } catch { e => fail unmet(e) })
+    let l = room.with { mut r =>
+        let free = r.seats.len()
+        for i in 0..r.seats.len() { if !r.seats[i].is_taken { free = i; break } }
+        if free == r.seats.len() { r.seats.push(Seat {}) }
+        let gen = r.seats[free].gen + 1
+        // The one that was here has given its connection back, so none comes out.
+        std.mem.swap(mut hand, mut r.seats[free].conn)
+        r.seats[free].gen = gen
+        r.seats[free].is_taken = true
+        r.seats[free].leaves = false
+        r.seats[free].out = []
+        r.seats[free].words = []
+        r.seats[free].pongs = 0
+        r.seats[free].gone = .None
+        Line { slot: free.to_u32(), gen }
+    }
+    if move hand is .Some(old) { old.abort() }
+    l
+}
+
+/// Why it did not work, as an app hears it.
+fn unmet(e: http.WsConnError) -> Gone {
+    match e {
+        .Protocol(.BadUrl { url }) => .Refused { status: 0, why: "$url is no address of a WebSocket" }
+        .Protocol(.BadHeader { .. }) => .Refused { status: 0, why: "This cannot be sent as a header" }
+        .Protocol(p) => meant(p)
+        .Transport(.Timeout {}) => .Broke { why: "Nobody answered in time" }
+        .Transport(.Cancelled {}) => .Broke { why: "It was called off" }
+        .Transport(.Short {}) => .Broke { why: "The connection broke off" }
+        .Transport(t) => .Broke { why: "$t" }
+    }
+}
+
+/// What is wrong with what the other side said.
+pub fn meant(e: http.WsError) -> Gone {
+    match e {
+        .BadUpgrade { status, why } => if status == 101 { .Broke { why: why.clone() } } else { .Refused { status, why: "It answered with $status" } }
+        .TooLarge { .. } => .Closed { code: 1009, why: "The word is too long" }
+        .InvalidUtf8 => .Closed { code: 1007, why: "This is no text" }
+        .BadAcceptKey | .HeaderTooLarge { .. } => .Broke { why: "This is no answer of a WebSocket" }
+        _ => .Closed { code: 1002, why: "This is not how a WebSocket speaks" }
+    }
+}
+
+fn put(room: std.sync.Mutex<Room>, l: Line, o: Out) fails { Gone } {
+    let gone: Option<Gone> = room.with { mut r =>
+        let .Some(i) = r.find(l) else { return .Some(closed_already()) }
+        if r.seats[i].gone is .None { r.seats[i].out.push(match o { .Word(w) => .Word(w.clone()), .Ping => .Ping }) }
+        r.seats[i].gone.clone()
+    }
+    if gone is .Some(g) { fail g }
+}
+
+/// Sends what was said and, with some time, sees what came. False if somebody else has the connection in hand: that one does it.
+fn turn(room: std.sync.Mutex<Room>, l: Line, looks_ms: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let (hand, out): (Option<http.WsConn>, Vec<Out>) = (.None, [])
+    room.with { mut r => if r.find(l) is .Some(i) && !r.seats[i].leaves { std.mem.swap(mut hand, mut r.seats[i].conn) } }
+    let .Some(c) = move hand else { return false }
+    let (words, pongs, gone): (Vec<Word>, u64, Option<Gone>) = ([], 0, .None)
+    // Again until nothing is left: who says something meanwhile has seen that it is in hand.
+    loop {
+        room.with { mut r => if r.find(l) is .Some(i) { std.mem.swap(mut out, mut r.seats[i].out) } }
+        if out.is_empty() { break }
+        for o in out { if gone is .None { gone = said_to(mut c, o) } }
+        out = []
+    }
+    if gone is .None && looks_ms > 0 {
+        match try c.next_event(std.sys.Clock.now() + looks_ms * 1_000_000) {
+            .Ok(.Some(.Message(.Text(t)))) => words.push(.Text(t.clone()))
+            .Ok(.Some(.Message(.Binary(b)))) => words.push(.Bytes(b.clone()))
+            .Ok(.Some(.Pong(_))) => pongs = 1
+            .Ok(.Some(.Closed(.Clean(.Status { code, reason })))) => gone = .Some(.Closed { code, why: reason.clone() })
+            .Ok(.Some(.Closed(.Clean(.NoStatus)))) => gone = .Some(.Closed { code: 1005, why: "" })
+            .Ok(.Some(.Closed(.Abnormal))) | .Ok(.None) => gone = .Some(.Broke { why: "The connection broke off" })
+            .Ok(.Some(_)) => {}
+            .Err(.Transport(.Timeout {})) => {}
+            .Err(e) => gone = .Some(unmet(e))
+        }
+    }
+    hand = .Some(move c)
+    room.with { mut r => if r.find(l) is .Some(i) {
+        std.mem.swap(mut hand, mut r.seats[i].conn)
+        for w in words { r.seats[i].words.push(w.clone()) }
+        r.seats[i].pongs += pongs
+        if r.seats[i].gone is .None { r.seats[i].gone = gone.clone() }
+    } }
+    if move hand is .Some(old) { old.abort() }
+    true
+}
+
+fn said_to(mut c: http.WsConn, o: Out) -> Option<Gone> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let until = std.sys.Clock.now() + SENDS_MS * 1_000_000
+    let done = match o {
+        .Word(.Text(t)) => try c.send_text(t, until)
+        .Word(.Bytes(b)) => try c.send_binary(b.view_of(), until)
+        .Ping => try c.send_ping(b"", until)
+    }
+    match done { .Ok(_) => .None, .Err(.Protocol(.InvalidState)) => .Some(.Broke { why: "The connection broke off" }), .Err(e) => .Some(unmet(e)) }
+}
+
+/// A turn, or a short rest if another one has it.
+fn turn_or_rest(room: std.sync.Mutex<Room>, l: Line, until: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let left = (until - std.num.min(std.sys.Clock.now(), until)) / 1_000_000 + 1
+    if !turn(room, l, std.num.min(left, SLICE_MS)) { std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+fn heard(room: std.sync.Mutex<Room>, l: Line, within_ms: u64) -> Option<Word> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Gone } {
+    let until = std.sys.Clock.now() + within_ms * 1_000_000
+    loop {
+        let (word, gone): (Option<Word>, Option<Gone>) = room.with { mut r =>
+            let .Some(i) = r.find(l) else { return (.None, .Some(closed_already())) }
+            if r.seats[i].words.is_empty() { return (.None, r.seats[i].gone.clone()) }
+            (.Some(r.seats[i].words.remove(0) ?? .Text("")), .None)
+        }
+        if word is .Some(it) { return .Some(it) }
+        if gone is .Some(g) { fail g }
+        if std.sys.Clock.now() >= until { return .None }
+        turn_or_rest(room, l, until)
+    }
+}
+
+fn pongs_of(room: std.sync.Mutex<Room>, l: Line) -> (u64, Option<Gone>) {
+    room.with { mut r => if r.find(l) is .Some(i) { (r.seats[i].pongs, r.seats[i].gone.clone()) } else { (0u64, .Some(closed_already())) } }
+}
+
+fn pinged(room: std.sync.Mutex<Room>, l: Line, within_ms: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Gone } {
+    let (before, _) = pongs_of(room, l)
+    put(room, l, .Ping)?
+    let until = std.sys.Clock.now() + within_ms * 1_000_000
+    loop {
+        let (pongs, gone) = pongs_of(room, l)
+        if pongs > before { return }
+        if gone is .Some(g) { fail g }
+        if std.sys.Clock.now() >= until { fail .Broke { why: "The other side does not answer any more" } }
+        turn_or_rest(room, l, until)
+    }
+}
+
+/// Says good-bye once nobody has the connection in hand any more, and lets go of it.
+fn left(room: std.sync.Mutex<Room>, l: Line, code: u16, why: str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    // What was said before goes first.
+    let _ = turn(room, l, 0)
+    let is_mine = room.with { mut r => if r.find(l) is .Some(i) && !r.seats[i].leaves { r.seats[i].leaves = true; true } else { false } }
+    if !is_mine { return }
+    let hand: Option<http.WsConn> = .None
+    loop {
+        let has = room.with { mut r => if r.find(l) is .Some(i) && r.seats[i].conn is .Some(_) { std.mem.swap(mut hand, mut r.seats[i].conn); r.seats[i].is_taken = false; true } else { false } }
+        if has { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    let .Some(c) = move hand else { return }
+    let bye = match try http.WsClose.try_new(code, why) { .Ok(b) => b, .Err(_) => http.WsClose.normal() }
+    c.close(bye, BYE_MS)
+}

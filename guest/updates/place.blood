@@ -1,0 +1,209 @@
+/// Where the versions lie: two places that are used in turn, `a` and `b`, each with the guest and its release, and one small file, `state`, that says which is good and which is on trial.
+///
+/// `state` is written whole or not at all, and after what it speaks of. So the power may go at any moment: there is the good version, or the one in the app.
+namespace guest_updates
+
+/// How often in a row a version is started without getting well.
+pub const TRIES: u64 = 2
+
+/// The app that asks. All of it is compiled in.
+pub struct App {
+    pub id: str
+    pub version: str
+    /// The public key that signs when the app is built, the last one in `updates.keys`.
+    pub key: str
+    /// The number of the guest that is in the app itself. It is always there, and nothing older is ever taken.
+    pub number: u64
+}
+
+fn App.read(a: App, text: str) -> guest_release.Read fails { guest_release.Refused } { guest_release.read(a.id, a.version, a.key, text)? }
+
+/// A folder that belongs to this alone, where the system does not clear up: not the one for caches.
+pub struct Place { folder: str, app: App }
+
+pub fn Place.new(folder: str, move app: App) -> Place { Place { folder: folder.clone(), app: move app } }
+
+@derive(Eq, Show)
+struct Spot { name: str, number: u64 }
+
+@derive(Eq, Show)
+struct State {
+    /// The highest number there ever was here, also of one that failed. It only grows.
+    highest: u64 = 0
+    /// The key that signed last, and the one that the app had then: what is signed with a key before it is refused.
+    key: str = ""
+    from: str = ""
+    good: Option<Spot> = .None
+    /// How often the good one was started since it was well last.
+    falls: u64 = 0
+    /// The good one before it, until its place is needed.
+    before: Option<Spot> = .None
+    trial: Option<Spot> = .None
+    tries: u64 = 0
+}
+/// Back to the one before; without one, to the one in the app.
+fn State.fall_back(mut s: State) { s.good = s.before.clone(); s.before = .None; s.falls = 0 }
+
+fn spot_text(s: Option<Spot>) -> str { match s { .Some(s) => "{\"place\":${quoted(s.name)},\"number\":${s.number}}", .None => "null" } }
+fn State.text(s: State) -> str { "{\"format\":1,\"highest\":${s.highest},\"key\":${quoted(s.key)},\"from\":${quoted(s.from)},\"good\":${spot_text(s.good)},\"falls\":${s.falls},\"before\":${spot_text(s.before)},\"trial\":${spot_text(s.trial)},\"tries\":${s.tries}}\n" }
+
+fn quoted(s: str) -> str { std.json.encode(s) }
+fn text_at(v: std.json.Value, key: str) -> Option<str> { match v.get_view(key) { .Some(.Str { value }) => .Some(value.clone()), _ => .None } }
+fn number_at(v: std.json.Value, key: str) -> Option<u64> { match v.get_view(key) { .Some(n) => n.as_u64(), .None => .None } }
+fn spot_at(v: std.json.Value, key: str) -> Option<Spot> {
+    match v.get_view(key) {
+        .Some(s) => {
+            let name = text_at(s, "place")?
+            if name != "a" && name != "b" { return .None }
+            .Some(Spot { name, number: number_at(s, "number")? })
+        }
+        .None => .None
+    }
+}
+fn State.of(text: str) -> Option<State> {
+    let v = std.json.Value.parse(text) catch { _ => return .None }
+    if number_at(v, "format") != .Some(1) { return .None }
+    .Some(State { highest: number_at(v, "highest")?, key: text_at(v, "key")?, from: text_at(v, "from")?, good: spot_at(v, "good"), falls: number_at(v, "falls")?, before: spot_at(v, "before"), trial: spot_at(v, "trial"), tries: number_at(v, "tries")? })
+}
+
+fn disk(e: std.sys.IoError) -> guest_release.Refused { guest_release.Refused.Disk("$e") }
+
+/// It is on the disk, and not only on its way there, when this comes back.
+fn Place.put(p: Place, name: str, bytes: [u8], how: std.os.SyncMode = .Stable) needs { std.sys.Fs } fails { guest_release.Refused } {
+    std.sys.Fs.write_durable("${p.folder}/$name", bytes, how) catch { e => fail disk(e) }
+}
+fn Place.keep(p: Place, s: State) needs { std.sys.Fs } fails { guest_release.Refused } { p.put("state", std.bytes.of_str(s.text()))? }
+
+fn Place.written(p: Place) -> Option<State> needs { std.sys.Fs } { State.of(std.sys.Fs.read_text("${p.folder}/state") catch { _ => return .None }) }
+
+/// Without a `state` that can be read none of the versions is started, but their numbers still count.
+fn Place.state(p: Place) -> State needs { std.sys.Fs } {
+    if p.written() is .Some(s) { return s }
+    let s = State {}
+    for name in ["a", "b"] {
+        let r = p.release(name) ?? continue
+        if r.release.number > s.highest { s.highest = r.release.number; s.key = r.keys[r.keys.len() - 1].clone(); s.from = p.app.key.clone() }
+    }
+    s
+}
+
+fn Place.release(p: Place, name: str) -> Option<guest_release.Read> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${p.folder}/$name.release") catch { _ => return .None }
+    (try p.app.read(text)).ok()
+}
+
+enum Found { There(Start), Wrong, Away }
+
+/// What lies in a place, if it is what `state` says and still what was signed: looked at anew each time. `Away`: the disk does not give it now, which says nothing against it.
+fn Place.whole(p: Place, s: Spot) -> Found needs { std.sys.Fs } {
+    // The app was renewed since, and brought a later one.
+    if s.number <= p.app.number { return .Wrong }
+    let text = std.sys.Fs.read_text("${p.folder}/${s.name}.release") catch { std.sys.IoError { kind, .. } => return if kind is .NotFound { .Wrong } else { .Away }, std.Malformed { .. } => return .Wrong }
+    let file = std.sys.Fs.read("${p.folder}/${s.name}.wasm") catch { std.sys.IoError { kind, .. } => return if kind is .NotFound { .Wrong } else { .Away } }
+    let r = p.app.read(text) catch { _ => return .Wrong }
+    if r.release.number != s.number || !updates.is_whole(file, r.release.sha256, r.release.size) { return .Wrong }
+    .There(Start { file, number: s.number, version: r.release.version.clone(), on_trial: false })
+}
+
+/// A version to start.
+pub struct Start { pub file: Vec<u8>, pub number: u64, pub version: str, pub on_trial: bool }
+
+fn Place.lock(p: Place) -> std.sys.Fs.Lock needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.lock_path("${p.folder}/state")? }
+
+/// The version to start now; none: the one in the app. It is counted before it is given out, for whoever crashes writes nothing any more. One on trial is not given out when that cannot be written, or it
+/// would be tried without end. The good one is; after `TRIES` starts in a row that did not get well it is given up for the one before.
+pub fn Place.start(p: Place) -> Option<Start> needs { std.sys.Fs } {
+    let _ = p.written()?
+    // Another window of the app may be here too.
+    let l = p.lock() catch { _ => return p.uncounted() }
+    defer std.sys.Fs.Lock.release(move l)
+    let s = p.written()?
+    if s.trial is .Some(t) && s.tries < TRIES && p.whole(t) is .There(out) {
+        s.tries += 1
+        if (try p.keep(s)) is .Ok(_) { out.on_trial = true; return .Some(out) }
+        s.tries -= 1
+    }
+    for _ in 0..2 {
+        let .Some(g) = s.good.clone() else { break }
+        if s.falls < TRIES {
+            match p.whole(g) {
+                // What this start costs: one write that only keeps its place among the others, and waits for no disk.
+                .There(out) => { s.falls += 1; p.keep_soon(s) ?? (); return .Some(out) }
+                .Away => return .None
+                .Wrong => {}
+            }
+        }
+        s.fall_back()
+        p.keep(s) ?? ()
+    }
+    .None
+}
+fn Place.uncounted(p: Place) -> Option<Start> needs { std.sys.Fs } { if p.whole(p.written()?.good?) is .There(out) { .Some(out) } else { .None } }
+fn Place.keep_soon(p: Place, s: State) needs { std.sys.Fs } fails { guest_release.Refused } { p.put("state", std.bytes.of_str(s.text()), .Ordered)? }
+
+/// The version with this number is well: from now on it is the good one. Says nothing about another one that came meanwhile.
+pub fn Place.well(p: Place, number: u64) needs { std.sys.Fs } fails { guest_release.Refused } {
+    p.change(number, { mut s => { s.before = s.good.clone(); s.good = s.trial.clone(); s.trial = .None; s.tries = 0; s.falls = 0 } }, { mut s => s.falls = 0 })?
+}
+
+/// The start of this version does not count: its user closed it, before it could show that it is well.
+pub fn Place.excuse(p: Place, number: u64) needs { std.sys.Fs } fails { guest_release.Refused } {
+    p.change(number, { mut s => s.tries = std.u64.saturating_sub(s.tries, 1) }, { mut s => s.falls = std.u64.saturating_sub(s.falls, 1) })?
+}
+
+/// The version with this number is not started again, without a second try: this app cannot open it.
+pub fn Place.give_up(p: Place, number: u64) needs { std.sys.Fs } fails { guest_release.Refused } {
+    p.change(number, { mut s => { s.trial = .None; s.tries = 0 } }, { mut s => s.fall_back() })?
+}
+
+/// One of the two, if the version with this number is on trial, or is the good one.
+fn Place.change(p: Place, number: u64, trial: |mut State| -> (), good: |mut State| -> ()) needs { std.sys.Fs } fails { guest_release.Refused } {
+    let l = p.lock() catch { e => fail disk(e) }
+    defer std.sys.Fs.Lock.release(move l)
+    let s = p.written() ?? return
+    let was = s.clone()
+    if s.trial is .Some(t) && t.number == number { trial(mut s) } else if s.good is .Some(g) && g.number == number { good(mut s) }
+    if s != was { p.keep(s)? }
+}
+
+/// Whether a release is to be taken, before its file is fetched. None: there is nothing newer.
+pub fn Place.offered(p: Place, text: str) -> Option<guest_release.Release> needs { std.sys.Fs } fails { guest_release.Refused } {
+    let r = p.app.read(text)?
+    try { p.fits(p.state(), r)?; .Some(r.release.clone()) } catch { guest_release.Refused.Old => .None, e => fail e }
+}
+
+fn Place.fits(p: Place, s: State, r: guest_release.Read) fails { guest_release.Refused } {
+    // A key that was replaced may be in the wrong hands. The app itself may have brought a later key since.
+    if s.from == p.app.key && !s.key.is_empty() && !r.keys.contains(s.key) { fail guest_release.Refused.Unsigned }
+    if r.release.number <= s.highest || r.release.number <= p.app.number { fail guest_release.Refused.Old }
+}
+
+/// Puts a version where the good one is not. It is tried at the next start. `install` also looks whether it runs here.
+fn Place.lay(p: Place, text: str, file: [u8]) needs { std.sys.Fs } fails { guest_release.Refused } {
+    let r = p.app.read(text)?
+    if !updates.is_whole(file, r.release.sha256, r.release.size) { fail guest_release.Refused.Damaged }
+    std.sys.Fs.make_dir_all(p.folder) catch { e => fail disk(e) }
+    let l = p.lock() catch { e => fail disk(e) }
+    defer std.sys.Fs.Lock.release(move l)
+    let s = p.state()
+    p.fits(s, r)?
+    p.clear()
+    let to = if s.good is .Some(g) && g.name == "a" { "b" } else { "a" }
+    // First nobody speaks of that place any more, and there is a `state`: without one, what is laid down next would count as had.
+    if s.trial is .Some(_) || p.written() is .None { s.trial = .None; s.tries = 0; p.keep(s)? }
+    // The one before the good one was there. If this is cut short, its number or its sum does not fit any more, and it is not started.
+    s.before = .None
+    p.put("$to.wasm", file)?
+    p.put("$to.release", std.bytes.of_str(text))?
+    s.highest = r.release.number
+    s.key = r.keys[r.keys.len() - 1].clone()
+    s.from = p.app.key.clone()
+    s.trial = .Some(Spot { name: to, number: r.release.number })
+    p.keep(s)?
+}
+
+/// What was being written when the power went.
+fn Place.clear(p: Place) needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(p.folder) catch { _ => return }
+    for e in all { if e.name.starts_with(".") && e.name.contains(".blood-tmp-") { std.sys.Fs.remove("${p.folder}/${e.name}") ?? () } }
+}

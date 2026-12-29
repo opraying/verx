@@ -1,0 +1,310 @@
+namespace fx.stream
+
+/// Runs the stream as a user interface would at `ms`, and gives the time in ms at which to come back.
+priv fn frame<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X>(mut s: Stream<S, P, A, B, X>, ms: u64, mut out: Vec<B>) -> Option<u64> {
+    let t = at(ms * 1000000)
+    let _ = s.ready_at(mut t, mut out, 1000)
+    if t.wakes() is .Some(w) { .Some(w / 1000000) } else { .None }
+}
+priv fn inbox() -> Stream<fx.queue.Queue<i64, Bad>, Start<i64, Bad>, i64, i64, Bad> { fx.queue.stream<i64, Bad>(fx.queue.unbounded<i64, Bad>()) }
+priv fn ms_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+test "debounce gives an item after quiet, and the last one at the end" {
+    let s = inbox().debounce(std.time.seconds(1))
+    let out: Vec<i64> = []
+    assert frame(mut s, 0, mut out) is .None
+    let _ = s.put(1i64)
+    assert frame(mut s, 0, mut out) == .Some(1000)
+    let _ = s.put(3i64)
+    let _ = s.put(4i64)
+    assert frame(mut s, 500, mut out) == .Some(1500)
+    assert out.len() == 0
+    assert frame(mut s, 1500, mut out) is .None
+    assert out == [4]
+    let _ = s.put(5i64)
+    assert frame(mut s, 2000, mut out) == .Some(3000)
+    let _ = s.put(6i64)
+    let _ = s.put(7i64)
+    let _ = frame(mut s, 2500, mut out)
+    // An item that is seen only after the time was up does not take the place of the one that was due.
+    let _ = s.put(8i64)
+    let _ = frame(mut s, 3600, mut out)
+    assert out == [4, 7]
+    s.put_end()
+    let _ = frame(mut s, 3700, mut out)
+    assert out == [4, 7, 8]
+    s.close()
+}
+test "debounce passes a failure on at once, and an empty stream" {
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let failed = broken<i64, Bad>(Bad { n: 1 }).debounce(std.time.seconds(9)).try_live_collect()?
+        assert failed is .Err(Bad { n: 1 })
+        let none: Vec<i64> = []
+        let got = items(move none).debounce(std.time.seconds(5)).live_collect()?
+        assert got.len() == 0
+        let last = items(nums(3)).debounce(std.time.seconds(1)).live_collect()?
+        assert last == [3]
+        assert ms_now() == 0
+    }
+}
+
+priv fn itself(x: i64) -> u64 { x.to_u64() }
+priv fn free(x: i64) -> u64 { 0 }
+test "throttle spreads items out" {
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let seen: Vec<(i64, u64)> = []
+        items(nums(3)).throttle(1, std.time.seconds(1)).live_each({ move n => seen.push((n, ms_now())) })?
+        assert seen == [(1, 0), (2, 1000), (3, 2000)]
+    }
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        // Two at once, then with even gaps.
+        let (seen, from): (Vec<u64>, u64) = ([], ms_now())
+        items(nums(5)).throttle(2, std.time.seconds(1)).live_each({ move _n => seen.push(ms_now() - from) })?
+        assert seen == [0, 0, 500, 1000, 1500]
+    }
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let (seen, from): (Vec<u64>, u64) = ([], ms_now())
+        items(nums(4)).throttle_by(free, 1, std.time.seconds(1000)).live_each({ move _n => seen.push(ms_now() - from) })?
+        items(nums(2)).throttle(1, std.time.nanos(0)).live_each({ move _n => seen.push(ms_now() - from) })?
+        assert seen == [0, 0, 0, 0, 0, 0]
+    }
+}
+test "throttle_by weighs items, and a pause saves up no more than the burst" {
+    let s = inbox().throttle_by(itself, 1, std.time.seconds(1))
+    let out: Vec<i64> = []
+    let _ = s.put(1i64)
+    let _ = frame(mut s, 0, mut out)
+    let _ = s.put(2i64)
+    assert out == [1] && frame(mut s, 0, mut out) == .Some(2000)
+    let _ = frame(mut s, 2000, mut out)
+    let _ = s.put(3i64)
+    assert out == [1, 2] && frame(mut s, 6000, mut out) == .Some(8000)
+    s.close()
+    let b = inbox().throttle(1, std.time.seconds(1), 2)
+    let some: Vec<i64> = []
+    let _ = frame(mut b, 0, mut some)
+    for n in [1i64, 2, 3, 4] { let _ = b.put(n) }
+    // It starts with 1, not with the burst.
+    let _ = frame(mut b, 0, mut some)
+    assert some == [1]
+    let _ = frame(mut b, 3000, mut some)
+    let _ = frame(mut b, 90000, mut some)
+    for n in [5i64, 6, 7, 8] { let _ = b.put(n) }
+    let _ = frame(mut b, 90000, mut some)
+    assert some == [1, 2, 3, 4, 5, 6, 7]
+    b.close()
+}
+test "throttle_drop leaves out what is too much" {
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let got = tick(std.time.millis(100)).take(10).throttle_drop(1, std.time.millis(200)).live_collect()?
+        assert got == [0, 2, 4, 6, 8]
+        let none = items(nums(4)).throttle_drop(0, std.time.seconds(1)).live_collect()?
+        assert none.len() == 0
+        let all = items(nums(4)).throttle_by(free, 0, std.time.seconds(1), 0, true).live_collect()?
+        assert all == [1, 2, 3, 4]
+    }
+    // A source that never runs out does not hold the clock still.
+    provide { std.sys.Clock.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        std.sys.Clock.Test.set_step(std.time.millis(1))
+        let some = unfold<i64, i64>(0, { move n => .Some((n + 1, n)) }).throttle_drop(1, std.time.millis(5)).take(3).live_collect()?
+        assert some.len() == 3
+    }
+}
+
+test "group_within starts the time at the first item" {
+    let s = inbox().group_within(10, std.time.millis(100))
+    let out: Vec<Vec<i64>> = []
+    assert frame(mut s, 1000, mut out) is .None
+    let _ = s.put(1i64)
+    assert frame(mut s, 1030, mut out) == .Some(1130)
+    let _ = s.put(2i64)
+    let _ = frame(mut s, 1080, mut out)
+    let _ = frame(mut s, 1130, mut out)
+    assert out == [[1, 2]]
+    let _ = s.put(3i64)
+    assert frame(mut s, 2080, mut out) == .Some(2180)
+    let _ = frame(mut s, 2180, mut out)
+    assert out == [[1, 2], [3]]
+    s.close()
+}
+test "group_within fills up, and gives the rest at the end" {
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let got = items(nums(5)).group_within(3, std.time.seconds(1)).live_collect()?
+        assert got == [[1, 2, 3], [4, 5]] && ms_now() == 0
+        let ones = items(nums(2)).group_within(0, std.time.seconds(1)).live_collect()?
+        assert ones == [[1], [2]]
+    }
+}
+
+test "timeout ends, or goes on with another stream" {
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let one = tick(std.time.seconds(5)).timeout(std.time.seconds(1)).live_collect()?
+        assert one == [0] && ms_now() == 1000
+    }
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let from = ms_now()
+        let all = tick(std.time.seconds(1)).take(3).timeout(std.time.seconds(2)).live_collect()?
+        assert all == [0, 1, 2] && ms_now() - from == 2000
+        let other: Vec<u64> = [7, 8]
+        let two = tick(std.time.seconds(5)).timeout_or(std.time.seconds(1), items(move other)).live_collect()?
+        assert two == [0, 7, 8]
+        let late = tick(std.time.seconds(9)).drop(1).may_fail(failure<Bad>()).timeout_or(std.time.seconds(0), broken<u64, Bad>(Bad { n: 5 })).try_live_collect()?
+        assert late is .Err(Bad { n: 5 })
+    }
+}
+
+test "tick starts at once and leaves out missed turns" {
+    let s = tick(std.time.millis(10))
+    let out: Vec<u64> = []
+    assert frame(mut s, 0, mut out) == .Some(10)
+    assert frame(mut s, 5, mut out) == .Some(10)
+    let _ = frame(mut s, 10, mut out)
+    assert out == [0, 1]
+    assert frame(mut s, 45, mut out) == .Some(50)
+    assert out == [0, 1, 2]
+    s.close()
+}
+
+
+test "switch_map stays with the last" {
+    assert items(nums(3)).switch_map({ move n => items<i64>([n, n]) }).collect() == [3, 3]
+}
+test "halt_when ends with the first item of the other" {
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let got = tick(std.time.millis(100)).halt_when(tick(std.time.millis(250)).drop(1)).live_collect()?
+        assert got == [0, 1, 2] && ms_now() == 250
+        let on = tick(std.time.millis(100)).take(2).halt_when(empty<i64, std.tasks.NoError>()).live_collect()?
+        assert on == [0, 1]
+        let bad = tick(std.time.millis(100)).may_fail(failure<Bad>()).halt_when(broken<i64, Bad>(Bad { n: 2 })).try_live_collect()?
+        assert bad is .Err(Bad { n: 2 })
+    }
+}
+test "zip_latest pairs the newest of each" {
+    assert items(nums(3)).zip_latest(items<i64>([10i64, 20])).collect() == [(1, 10), (2, 10), (2, 20), (3, 20)]
+    let none: Vec<i64> = []
+    assert items(nums(3)).zip_latest(items(move none)).collect().len() == 0
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let got = tick(std.time.millis(30)).take(3).zip_latest(tick(std.time.millis(50)).take(2)).live_collect()?
+        assert got == [(0, 0), (1, 0), (1, 1), (2, 1)]
+    }
+}
+
+test "live ends wait for a channel and for the time" {
+    let ch: std.sync.Channel<i64> = std.sync.Channel.new(0)
+    let got: Vec<i64> = []
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let sender = fork {
+                for n in 0..3 { let _ = ch.send(n.to_i64()); }
+                std.sys.Clock.sleep(std.time.millis(60))
+                for n in 3..6 { let _ = ch.send(n.to_i64()); }
+                std.sys.Clock.sleep(std.time.millis(60))
+                ch.close()
+            }
+            let end = receive<i64>(ch).debounce(std.time.millis(20)).live_each({ move n => got.push(n) })
+            std.tasks.Task.join_ok(move sender)
+            assert end is .Ok(_)
+        }
+    }
+    ch.release()
+    assert got == [2, 5]
+}
+test "a merge waits for both channels" {
+    let a: std.sync.Channel<i64> = std.sync.Channel.new(0)
+    let b: std.sync.Channel<i64> = std.sync.Channel.new(0)
+    let got: Vec<i64> = []
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            let sender = fork {
+                for n in 0..20 { let _ = (if n % 2 == 0 { a.send(n.to_i64()) } else { b.send(n.to_i64()) }); std.sys.Clock.sleep(std.time.millis(1)) }
+                a.close()
+                b.close()
+            }
+            let end = receive<i64>(a).merge(receive<i64>(b)).live_each({ move n => got.push(n) })
+            std.tasks.Task.join_ok(move sender)
+            assert end is .Ok(_)
+        }
+    }
+    a.release()
+    b.release()
+    assert got.len() == 20
+}
+
+priv fn slow_double(move x: i64) -> i64 needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(if x % 3 == 0 { 9 } else { 3 })); x * 2 }
+test "par_each works ahead on other threads and keeps the order" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let got: Vec<i64> = []
+        items(nums(40)).par_each(8, |move x: i64| -> i64 { slow_double(x) }, |move y: i64| { got.push(y) })?
+        assert got == [i * 2 for i: i64 in 1..41]
+        let any: Vec<i64> = []
+        items(nums(40)).par_each(8, |move x: i64| -> i64 { slow_double(x) }, |move y: i64| { any.push(y) }, false)?
+        any.sort()
+        assert any == got
+        let some: Vec<i64> = []
+        let r = items(nums(9)).may_fail(failure<Bad>()).try_map(under_four).try_par_each(4, |move x: i64| -> i64 { x }, |move y: i64| { some.push(y) })?
+        assert r is .Err(Bad { n: 4 })
+        assert some == [10, 20, 30]
+        let none: Vec<i64> = []
+        items(nums(0)).par_each(4, |move x: i64| -> i64 { x }, |move y: i64| { none.push(y) })?
+        assert none.len() == 0
+    }
+}
+test "par_each gives a result before the next item comes" {
+    let ch: std.sync.Channel<i64> = std.sync.Channel.new(0)
+    let back: std.sync.Channel<i64> = std.sync.Channel.new(0)
+    let rounds: u64 = 0
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        scope {
+            // Sends an item only once it has the answer to the one before.
+            let asker = fork {
+                for n in 0..5 { let _ = ch.send(n.to_i64()); let _ = back.recv_timeout(5000000000) }
+                ch.close()
+            }
+            let end = try { receive<i64>(ch).par_each(4, |move x: i64| -> i64 { x + 1 }, |move y: i64| { rounds = rounds + 1; let _ = back.send(y) })?; true } catch { std.tasks.Cancelled { .. } => false }
+            std.tasks.Task.join_ok(move asker)
+            assert end
+        }
+    }
+    ch.release()
+    back.release()
+    assert rounds == 5
+}
+test "gather reads what several threads send" {
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let all = gather<i64, Vec<i64>>(4, 2, |_i: u64, ch: std.sync.Channel<i64>| { items(nums(25)).into_channel(ch) }, |ch: std.sync.Channel<i64>| -> Vec<i64> { receive<i64>(ch).collect() })
+        assert all.len() == 100
+        // A reader that stops early stops the senders.
+        let three = gather<i64, Vec<i64>>(2, 1, |_i: u64, ch: std.sync.Channel<i64>| { unfold<i64, i64>(0, { move n => .Some((n + 1, n)) }).into_channel(ch) }, |ch: std.sync.Channel<i64>| -> Vec<i64> { receive<i64>(ch).take(3).collect() })
+        assert three.len() == 3
+        let none = gather<i64, Vec<i64>>(0, 1, |_i: u64, _ch: std.sync.Channel<i64>| { }, |ch: std.sync.Channel<i64>| -> Vec<i64> { receive<i64>(ch).collect() })
+        assert none.len() == 0
+    }
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let all = gather<i64, u64>(3, 1, |_i: u64, ch: std.sync.Channel<i64>| { items(nums(5)).into_channel(ch) }, |ch: std.sync.Channel<i64>| -> u64 { receive<i64>(ch).collect().len() })
+        assert all == 15
+        let got: Vec<i64> = []
+        items(nums(3)).par_each(4, |move x: i64| -> i64 { x + 1 }, |move y: i64| { got.push(y) })?
+        assert got == [2, 3, 4]
+    }
+}
+
+// What a job of `ui_work` meets when the model no longer wants it.
+test "a live end hears that its scope is cancelled" {
+    let ch: std.sync.Channel<i64> = std.sync.Channel.new(0)
+    provide { std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let from = std.sys.Clock.now()
+        let (a, b, c, d) = scope {
+            let job = std.tasks.scope_token()
+            let slow = fork { tick(std.time.seconds(60)).live_each({ move _n => () }) is .Err(_) }
+            let idle = fork { try { let _ = receive<i64>(ch).live_collect()?; false } catch { std.tasks.Cancelled { .. } => true } }
+            let many = fork { try { receive<i64>(ch).par_each(3, |move x: i64| -> i64 { x }, |move _y: i64| { })?; false } catch { std.tasks.Cancelled { .. } => true } }
+            let busy = fork { unfold<i64, i64>(0, { move n => .Some((n + 1, n)) }).live_each({ move _n => () }) is .Err(_) }
+            std.sys.Clock.sleep(std.time.millis(30))
+            job.cancel()
+            (std.tasks.Task.join_ok(move slow), std.tasks.Task.join_ok(move idle), std.tasks.Task.join_ok(move many), std.tasks.Task.join_ok(move busy))
+        }
+        assert a && b && c && d
+        assert std.sys.Clock.now() - from < 5000000000
+    }
+    ch.release()
+}

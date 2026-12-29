@@ -1,0 +1,394 @@
+/// Every library that there are bindings for, once on a device. Each check writes a line, and `live: done` is the last. What needs an
+/// account or the store is asked as well: that it says no in its own words is an answer.
+namespace libraries
+
+const CREATED: u64 = 1
+const FOLDS: u64 = 2
+const WORKS: u64 = 3
+const CHANGED: u64 = 4
+const NO_PASSWORD: u64 = 5
+const PASSWORD: u64 = 6
+const UPDATE: u64 = 7
+const REVIEW: u64 = 8
+const OVER: u64 = 9
+const SCANNED: u64 = 10
+const PLAYS: u64 = 11
+const BROKEN: u64 = 12
+const SHOP: u64 = 13
+const SHOP_GONE: u64 = 14
+const PLACE: u64 = 15
+const CAMERAS: u64 = 16
+
+struct Seen {
+    left: Set<u64>,
+    worked: bool,
+    player: Option<jni.Ref>,
+    cameras: Option<jni.Ref>,
+    shop: Option<jni.Ref>,
+}
+
+@export("app_main")
+pub fn app_main() -> i32 {
+    provide { jni.Android, std.sys.Host } {
+        try {
+            run()?
+            0
+        } catch {
+            jni.Thrown { what } => {
+                check("nothing is thrown: $what", false)
+                1
+            }
+        }
+    }
+}
+
+fn check(what: str, held: bool) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(if held { "live: ok $what" } else { "live: FAILED $what" }) }
+
+fn run() needs { jni.Android, std.sys.Host } fails { jni.Thrown } {
+    android.app.Activity.hear(android.app.ActivityHears { on_create: CREATED })?
+    androidx.work.Worker.hear(androidx.work.WorkerHears { do_work: WORKS })?
+    let seen = Seen { left: Set.new(), worked: false, player: .None, cameras: .None, shop: .None }
+    for n in [FOLDS, CHANGED, NO_PASSWORD, UPDATE, REVIEW, SCANNED, PLAYS, SHOP, PLACE, CAMERAS] { let _ = seen.left.insert(n) }
+    jni.Loop.run { signal => try { hear(mut seen, signal)? } catch { jni.Thrown { what } => check("nothing is thrown: $what", false) } }
+}
+
+/// The first answer of each kind counts; after the last one all is done.
+fn once(mut seen: Seen, what: u64) -> bool needs { std.sys.Stdio } {
+    let is_new = seen.left.remove(what)
+    if is_new && seen.left.is_empty() { std.sys.Stdio.eprintln("live: done") }
+    is_new
+}
+
+fn hear(mut seen: Seen, signal: jni.Signal) needs { jni.Android, std.sys.Host } fails { jni.Thrown } {
+    match signal.token {
+        CREATED => {
+            let activity: android.app.Activity = jni.sender(signal)
+            windows(activity)
+            work(activity)?
+            pages(activity)
+            passwords(activity)
+            store(activity)
+            scan()
+            messages(activity)?
+            services(activity)
+            seen.player = if play(activity) is .Some(p) { .Some(p.into_ref()) } else { .None }
+            seen.shop = .Some(shop(activity).into_ref())
+            seen.cameras = .Some(cameras(activity).into_ref())
+            jni.Loop.after(40000, OVER)
+        }
+        FOLDS => {
+            let layout: androidx.window.layout.WindowLayoutInfo = jni.Handle.wrap(jni.Handle.handle(androidx.core.util.Consumer.accept_from(signal)))
+            let all = layout.display_features()
+            defer all.release()
+            check("a phone has nothing that folds", all.get().as_collection().size() == 0)
+            let _ = once(mut seen, FOLDS)
+        }
+        // Another thread waits for this one.
+        WORKS => {
+            let worker: androidx.work.Worker = jni.sender(signal)
+            let given = worker.as_listenable_worker().input_data()
+            defer given.release()
+            let made = androidx.work.DataBuilder.new()
+            defer made.release()
+            made.get().put_string("answer", .Some("${given.get().string("question") ?? ""}!"))
+            let data = made.get().build()
+            defer data.release()
+            let result = androidx.work.ListenableWorkerResult.success_with_output_data(data.get())
+            defer result.release()
+            seen.worked = true
+            signal.answer_object(jni.Handle.handle(result.get()))
+        }
+        CHANGED => {
+            // It says so again at each step.
+            let .Some(info) = jni.lent_some<androidx.work.WorkInfo>(signal, 0) else { return }
+            if info.state() != .Some(.Succeeded) { return }
+            let data = info.output_data()
+            defer data.release()
+            if !seen.left.contains(CHANGED) { return }
+            check("work was done, and says what came of it", seen.worked && data.get().string("answer") == .Some("a question!"))
+            let _ = once(mut seen, CHANGED)
+        }
+        NO_PASSWORD => {
+            let what = jni.describe(jni.Handle.handle(androidx.credentials.CredentialManagerCallback.on_error_from(signal)))
+            check("a phone without passwords says so: $what", what.contains("NoCredential") || what.contains("Provider") || what.contains("Unsupported"))
+            let _ = once(mut seen, NO_PASSWORD)
+        }
+        UPDATE | REVIEW => {
+            let task = com.google.android.gms.tasks.OnCompleteListener.on_complete_from(signal)
+            let why = match task.exception() {
+                .Some(e) => { let s = jni.describe(jni.Handle.handle(e.get())); e.release(); s }
+                .None => "it can be had"
+            }
+            check("the store answers about ${if signal.token == UPDATE { "a newer version" } else { "a review" }}: $why", task.is_successful() || why.starts_with("com.google.android.play."))
+            let _ = once(mut seen, signal.token)
+        }
+        SCANNED => {
+            let task = com.google.android.gms.tasks.OnCompleteListener.on_complete_from(signal)
+            check("a bar code is read: ${read(task)}", read(task) == "BLOOD")
+            let _ = once(mut seen, SCANNED)
+        }
+        PLAYS => {
+            if androidx.media3.common.PlayerListener.on_playback_state_changed_from(signal) != androidx.media3.common.Player.STATE_ENDED { return }
+            let .Some(kept) = seen.player.take() else { return }
+            let player: androidx.media3.exoplayer.ExoPlayer = jni.Handle.wrap(kept)
+            let long = player.as_player().duration()
+            player.as_player().release()
+            jni.release_ref(kept)
+            check("a sound was played to its end: $long ms", long == 250)
+            let _ = once(mut seen, PLAYS)
+        }
+        BROKEN => {
+            check("a sound can be played: ${jni.describe(jni.Handle.handle(androidx.media3.common.PlayerListener.on_player_error_from(signal)))}", false)
+            let _ = once(mut seen, PLAYS)
+        }
+        SHOP => {
+            let result = com.android.billingclient.api.BillingClientStateListener.on_billing_setup_finished_from(signal)
+            check("the shop is open, or says why not: ${result.response_code()} ${result.debug_message()}", result.response_code() == com.android.billingclient.api.BillingClientBillingResponseCode.BILLING_UNAVAILABLE || result.response_code() == 0)
+            if seen.shop.take() is .Some(kept) {
+                let shop: com.android.billingclient.api.BillingClient = jni.Handle.wrap(kept)
+                shop.end_connection()
+                jni.release_ref(kept)
+            }
+            let _ = once(mut seen, SHOP)
+        }
+        PLACE => {
+            let task = com.google.android.gms.tasks.OnCompleteListener.on_complete_from(signal)
+            let why = match task.exception() {
+                .Some(e) => { let s = jni.describe(jni.Handle.handle(e.get())); e.release(); s }
+                .None => "it is known"
+            }
+            check("where the phone is may not be asked without leave: $why", why.contains("SecurityException") || why.contains("ApiException"))
+            let _ = once(mut seen, PLACE)
+        }
+        CAMERAS => {
+            let .Some(kept) = seen.cameras.take() else { return }
+            defer jni.release_ref(kept)
+            let future: com.google.common.util.concurrent.ListenableFuture = jni.Handle.wrap(kept)
+            let .Some(got) = future.as_future().get()? else { return }
+            defer got.release()
+            let .Some(all) = jni.cast<androidx.camera.lifecycle.ProcessCameraProvider, jni.Object>(got.get()) else { return }
+            defer all.release()
+            let back = androidx.camera.core.CameraSelector.default_back_camera()
+            defer back.release()
+            check("the phone has a camera at its back", all.get().has_camera(back.get())?)
+            let _ = once(mut seen, CAMERAS)
+        }
+        OVER => {
+            for n in seen.left.items_view().to_vec() { check("an answer to $n came", false) }
+            if !seen.left.is_empty() { std.sys.Stdio.eprintln("live: done") }
+        }
+        _ => {}
+    }
+}
+
+fn windows(activity: android.app.Activity) needs { jni.Android, std.sys.Host } {
+    let ruler = androidx.window.layout.WindowMetricsCalculator.get_or_create()
+    defer ruler.release()
+    let size = ruler.get().compute_current_window_metrics(activity)
+    defer size.release()
+    check("a window has a size in points: ${size.get().width_dp()} by ${size.get().height_dp()}", size.get().width_dp() > 200.0)
+    let tracker = androidx.window.layout.WindowInfoTracker.get_or_create(activity)
+    defer tracker.release()
+    let adapter = androidx.window.java.layout.WindowInfoTrackerCallbackAdapter.new(tracker.get())
+    defer adapter.release()
+    let heard = androidx.core.util.Consumer.hearing(FOLDS)
+    defer heard.release()
+    let .Some(main) = activity.as_context().main_executor() else { return }
+    defer main.release()
+    adapter.get().add_window_layout_info_listener(activity, main.get(), heard.get())
+}
+
+fn work(activity: android.app.Activity) needs { jni.Android } fails { jni.Thrown } {
+    let class_ = jni.class("blood.sub.androidx.work.Worker")?
+    defer class_.release()
+    let how = androidx.work.OneTimeWorkRequestBuilder.new(class_.as_object())
+    defer how.release()
+    let data = androidx.work.DataBuilder.new()
+    defer data.release()
+    data.get().put_string("question", .Some("a question"))
+    let given = data.get().build()
+    defer given.release()
+    how.get().as_work_request_builder().set_input_data(given.get())
+    let request = how.get().as_work_request_builder().build()
+    defer request.release()
+    let manager = androidx.work.WorkManager.instance_with_context(activity)
+    defer manager.release()
+    let started = manager.get().enqueue(request.get())
+    started.release()
+    let id = request.get().id()
+    defer id.release()
+    let state = manager.get().work_info_by_id_live_data(id.get())
+    defer state.release()
+    let heard = androidx.lifecycle.Observer.hearing(CHANGED)
+    defer heard.release()
+    state.get().observe_forever(heard.get())
+}
+
+fn pages(activity: android.app.Activity) needs { jni.Android, std.sys.Host } {
+    let how = androidx.browser.customtabs.CustomTabsIntentBuilder.new()
+    defer how.release()
+    how.get().set_show_title(true)
+    let page = how.get().build()
+    defer page.release()
+    match page.get().intent() {
+        .Some(i) => {
+            check("a page of the browser knows how it is to look", i.get().has_extra("android.support.customtabs.extra.TITLE_VISIBILITY"))
+            i.release()
+        }
+        .None => check("a page of the browser has an intent", false)
+    }
+    check("the browser is asked for: ${androidx.browser.customtabs.CustomTabsClient.package_name(activity, .None) ?? "none"}", true)
+}
+
+fn passwords(activity: android.app.Activity) needs { jni.Android } {
+    let manager = androidx.credentials.CredentialManager.create(activity)
+    defer manager.release()
+    let option = androidx.credentials.GetPasswordOption.new()
+    defer option.release()
+    let how = androidx.credentials.GetCredentialRequestBuilder.new()
+    defer how.release()
+    how.get().add_credential_option(option.get())
+    let request = how.get().build()
+    defer request.release()
+    let heard = androidx.credentials.CredentialManagerCallback.hearing(androidx.credentials.CredentialManagerCallbackHears { on_result: PASSWORD, on_error: NO_PASSWORD })
+    defer heard.release()
+    let .Some(main) = activity.as_context().main_executor() else { return }
+    defer main.release()
+    manager.get().credential_async(activity, request.get(), .None, main.get(), heard.get())
+}
+
+fn store(activity: android.app.Activity) needs { jni.Android } {
+    let updates = com.google.android.play.core.appupdate.AppUpdateManagerFactory.create(activity)
+    defer updates.release()
+    let info = updates.get().app_update_info()
+    defer info.release()
+    info.get().on_complete(UPDATE)
+    let reviews = com.google.android.play.core.review.ReviewManagerFactory.create(activity)
+    defer reviews.release()
+    let flow = reviews.get().request_review_flow()
+    defer flow.release()
+    flow.get().on_complete(REVIEW)
+}
+
+/// What the bars say, in the one picture that was looked at.
+fn read(task: com.google.android.gms.tasks.Task) -> str needs { jni.Android } {
+    let .Some(result) = task.result() else { return "" }
+    defer result.release()
+    let .Some(all) = jni.cast<android.java.util.List, jni.Object>(result.get()) else { return "" }
+    defer all.release()
+    if all.get().as_collection().size() != 1 { return "" }
+    let .Some(first) = all.get().get(0) else { return "" }
+    defer first.release()
+    let .Some(code) = jni.cast<com.google.mlkit.vision.barcode.common.Barcode, jni.Object>(first.get()) else { return "" }
+    defer code.release()
+    code.get().raw_value() ?? ""
+}
+
+/// The word BLOOD in Code 39: nine bars and gaps to a letter, of which three are wide.
+fn scan() needs { jni.Android } {
+    let wide: i32 = 640
+    let picture = android.graphics.Bitmap.create_bitmap_with_width_height_config(wide, 240, .Argb8888)
+    defer picture.release()
+    let canvas = android.graphics.Canvas.new_with_bitmap(picture.get())
+    defer canvas.release()
+    canvas.get().draw_color(-1)
+    let ink = android.graphics.Paint.new()
+    defer ink.release()
+    ink.get().set_color(-16777216)
+    let x = 50.0f32
+    for letter in ["nwnnwnwnn", "nnwnnwnnw", "nnwnnnnww", "wnnnwnnwn", "wnnnwnnwn", "nnnnwwnnw", "nwnnwnwnn"] {
+        for i in 0..9u64 {
+            let w = if letter.byte(i) == 119 { 9.0f32 } else { 3.0f32 }
+            if i % 2 == 0 { canvas.get().draw_rect_with_left_top_right_bottom(x, 40.0, x + w, 200.0, ink.get()) }
+            x += w
+        }
+        x += 3.0
+    }
+    let image = com.google.mlkit.vision.common.InputImage.from_bitmap(picture.get(), 0)
+    defer image.release()
+    let scanner = com.google.mlkit.vision.barcode.BarcodeScanning.client()
+    defer scanner.release()
+    let task = scanner.get().process_with_input_image(image.get())
+    defer task.release()
+    task.get().on_complete(SCANNED)
+}
+
+/// A quarter of a second of nothing: a file of 44 bytes before the 2000 samples, which are all 128.
+fn play(activity: android.app.Activity) -> Option<jni.Owned<androidx.media3.exoplayer.ExoPlayer>> needs { jni.Android } {
+    let how = androidx.media3.exoplayer.ExoPlayerBuilder.new(activity)
+    defer how.release()
+    let .Some(player) = how.get().build() else { return .None }
+    let heard = androidx.media3.common.PlayerListener.hearing(androidx.media3.common.PlayerListenerHears { on_playback_state_changed: PLAYS, on_player_error: BROKEN })
+    defer heard.release()
+    let all = player.get().as_player()
+    all.add_listener(heard.get())
+    // Every three of the samples are the same four letters. Two are left over, and end it.
+    let sound = "data:audio/wav;base64,UklGRvQHAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YdAHAACA"
+    for _ in 0..666u64 { sound.push("gICA") }
+    sound.push("gA==")
+    let item = androidx.media3.common.MediaItem.from_uri(sound)
+    defer item.release()
+    all.set_media_item(item.get())
+    all.prepare()
+    all.play()
+    .Some(player)
+}
+
+fn shop(activity: android.app.Activity) -> jni.Owned<com.android.billingclient.api.BillingClient> needs { jni.Android } {
+    let how = com.android.billingclient.api.BillingClient.new_builder(activity)
+    defer how.release()
+    let bought = com.android.billingclient.api.PurchasesUpdatedListener.hearing(0)
+    defer bought.release()
+    how.get().set_listener(bought.get())
+    let waits = com.android.billingclient.api.PendingPurchasesParams.new_builder()
+    defer waits.release()
+    waits.get().enable_one_time_products()
+    let may = waits.get().build()
+    defer may.release()
+    how.get().enable_pending_purchases(may.get())
+    let client = how.get().build()
+    let heard = com.android.billingclient.api.BillingClientStateListener.hearing(com.android.billingclient.api.BillingClientStateListenerHears { on_billing_setup_finished: SHOP, on_billing_service_disconnected: SHOP_GONE })
+    defer heard.release()
+    client.get().start_connection(heard.get())
+    client
+}
+
+/// Firebase is told by the program which project it is of. No server is asked here.
+fn messages(activity: android.app.Activity) needs { jni.Android, std.sys.Host } fails { jni.Thrown } {
+    com.google.firebase.messaging.FirebaseMessagingService.hear(com.google.firebase.messaging.FirebaseMessagingServiceHears { on_new_token: 0 })?
+    let how = com.google.firebase.FirebaseOptionsBuilder.new()
+    defer how.release()
+    how.get().set_application_id("1:1:android:1")
+    how.get().set_api_key("none")
+    how.get().set_project_id(.Some("blood"))
+    let options = how.get().build()
+    defer options.release()
+    let app = com.google.firebase.FirebaseApp.initialize_app_with_options(activity, options.get())
+    defer app.release()
+    let held = app.get().options()
+    defer held.release()
+    check("messages come for the project ${held.get().project_id() ?? ""}", held.get().project_id() == .Some("blood"))
+}
+
+fn services(activity: android.app.Activity) needs { jni.Android, std.sys.Host } {
+    let all = com.google.android.gms.common.GoogleApiAvailability.instance()
+    defer all.release()
+    let state = all.get().as_google_api_availability_light().is_google_play_services_available(activity)
+    check("Google's services are there, or it is said what they lack: $state", state >= 0)
+    let where_ = com.google.android.gms.location.LocationServices.fused_location_provider_client(activity)
+    defer where_.release()
+    let task = where_.get().current_location(com.google.android.gms.location.Priority.PRIORITY_HIGH_ACCURACY, .None)
+    defer task.release()
+    task.get().on_complete(PLACE)
+}
+
+fn cameras(activity: android.app.Activity) -> jni.Owned<com.google.common.util.concurrent.ListenableFuture> needs { jni.Android } {
+    let future = androidx.camera.lifecycle.ProcessCameraProvider.instance(activity)
+    let done = android.java.lang.Runnable.hearing(CAMERAS)
+    defer done.release()
+    if activity.as_context().main_executor() is .Some(main) {
+        future.get().add_listener(done.get(), main.get())
+        main.release()
+    }
+    future
+}

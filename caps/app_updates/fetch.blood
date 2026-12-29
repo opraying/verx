@@ -1,0 +1,149 @@
+/// Asks the maker of the app for a newer version, over whatever `http.Client` the app has.
+namespace app_updates
+
+pub struct Source {
+    /// It is asked no more often than this, also over several starts, and also when it did not work. 0: now, as for a button.
+    pub every_ms: u64 = 21_600_000
+    /// What one time may cost: bytes of the file, bytes of the app in it, and time for all of it.
+    pub most_bytes: u64 = 1_073_741_824
+    pub most_unpacked: u64 = 4_294_967_296
+    pub most_ms: u64 = 3_600_000
+}
+
+@derive(Eq, Show)
+pub enum Fetched {
+    /// It was asked not long ago, or somebody is at it.
+    TooSoon
+    Nothing
+    /// It waits for `Place.renew`.
+    Ready(updates.Release)
+}
+
+/// Asks, if it is time, and lays down what is newer, checked, beside the app. For a thread that may wait. `part` hears how much is there, from 0 to 1.
+pub fn Place.fetch(p: Place, from: Source, part: |f64| -> ()) -> Fetched needs { http.Client, std.sys.Clock, std.sys.Fs, System } fails { updates.Refused } {
+    let h = p.can()?
+    if !h.url.starts_with("https://") { fail updates.Refused.Net("${h.url} does not begin with https://") }
+    std.sys.Fs.make_dir_all(p.folder) catch { e => fail disk(e) }
+    let one: Option<std.sys.Fs.Lock> = std.sys.Fs.try_lock_path("${p.folder}/fetch") catch { e => fail disk(e) }
+    let .Some(l) = move one else { return .TooSoon }
+    defer std.sys.Fs.Lock.release(move l)
+    if written(p.folder) is .Some(s) && (s.phase is .Trial | .Back) && there(s.path) { fail updates.Refused.OnTrial }
+    if !p.may_ask(from.every_ms)? { return .TooSoon }
+    let until = std.sys.Clock.now() + from.most_ms * 1_000_000
+    let said = std.bytes.to_str(text_from(h.url, until)?.view_of()) catch { _ => fail updates.Refused.Unreadable }
+    let r = updates.read(h.app.id, h.app.key, said)?
+    if p.offers(h, r)? is .Some(done) { return done }
+    let file = r.release.file_for(h.app)?
+    if file.size > from.most_bytes { fail updates.Refused.Net("the app has ${file.size} bytes, and no more than ${from.most_bytes} are fetched") }
+    match try p.bring(h, r, file, from, until, part) {
+        .Ok(_) => .Ready(r.release.clone())
+        .Err(e) => { clear(h.path); if e is .NotForUs(_) { p.never(r.release.number)? }; fail e }
+    }
+}
+
+/// Asks again and again, until its task is cancelled. `tell` hears what came of it.
+pub fn Place.follow(p: Place, from: Source, tell: |Result<Fetched, updates.Refused>| -> ()) needs { http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks, System } {
+    loop {
+        let r: Result<Fetched, updates.Refused> = try p.fetch(from, { _ => () })
+        if !(r is .Ok(.TooSoon)) { tell(r) }
+        // Looks more often than it asks, as the last time may have been at an earlier start.
+        if (try std.tasks.sleep(std.time.millis(std.num.clamp(from.every_ms / 8, 1_000, 3_600_000).to_i64()))) is .Err(_) { return }
+    }
+}
+
+/// None: it is to be fetched.
+fn Place.offers(p: Place, h: Home, r: updates.Read) -> Option<Fetched> needs { std.sys.Fs } fails { updates.Refused } {
+    let s = written(p.folder) ?? State {}
+    // A key that was replaced may be in the wrong hands. The app itself may have brought a later key since.
+    if s.from == h.app.key && !s.key.is_empty() && !r.keys.contains(s.key) { fail updates.Refused.Unsigned }
+    if !r.release.is_after(h.app) { return .Some(.Nothing) }
+    // First: it may have been about to be put in place already when the power went.
+    if s.phase is .Ready && s.path == h.path && there(other_of(h.path)) {
+        if r.release.number == s.number { return .Some(.Ready(r.release.clone())) }
+        if r.release.number < s.number { return .Some(.Nothing) }
+    }
+    if r.release.number <= s.highest { return .Some(.Nothing) }
+    .None
+}
+
+fn Place.bring(p: Place, h: Home, r: updates.Read, file: updates.File, from: Source, until: u64, part: |f64| -> ()) needs { http.Client, std.sys.Clock, std.sys.Fs, System } fails { updates.Refused } {
+    // First nobody speaks of what lies in the room any more.
+    p.set({ mut s => { s.phase = .Good; s.path = h.path.clone() } })?
+    let room = room_of(h.path)
+    if there(room) { std.sys.Fs.remove_tree(room) catch { e => fail disk(e) } }
+    std.sys.Fs.make_dir_all(room) catch { e => fail disk(e) }
+    System.hide(room)
+    download(file, "$room/download", until, part)?
+    unpack("$room/download", other_of(h.path), from.most_unpacked)?
+    fits(h, r.release.number, r.release.version)?
+    std.sys.Fs.remove("$room/download") ?? ()
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(room)) catch { e => fail disk(e) }
+    p.set({ mut s => {
+        s.phase = .Ready
+        s.number = r.release.number
+        s.version = r.release.version.clone()
+        s.key = r.keys[r.keys.len() - 1].clone()
+        s.from = h.app.key.clone()
+        s.failed = ""
+    } })?
+}
+
+fn Place.set(p: Place, f: |mut State| -> ()) needs { std.sys.Fs } fails { updates.Refused } {
+    let l = lock(p.folder)?
+    defer std.sys.Fs.Lock.release(move l)
+    let s = written(p.folder) ?? State {}
+    f(mut s)
+    keep(p.folder, s)?
+}
+/// It is what was signed, and does not run here: it is not fetched again and again.
+fn Place.never(p: Place, number: u64) needs { std.sys.Fs } fails { updates.Refused } { p.set({ mut s => s.highest = std.num.max(s.highest, number) })? }
+
+/// Whether it is time, and if so notes it, before anything is asked: whatever happens then, this was the one time.
+fn Place.may_ask(p: Place, every_ms: u64) -> bool needs { std.sys.Clock, std.sys.Fs } fails { updates.Refused } {
+    let now = std.sys.Clock.wall().ns / 1_000_000
+    let last: Option<i64> = try std.num.parse_i64((std.sys.Fs.read_text("${p.folder}/asked") ?? "").trim())
+    // A clock that was set back does not make it wait for years.
+    if last is .Some(t) && t <= now && (now - t).to_u64() < every_ms { return false }
+    std.sys.Fs.write_atomic("${p.folder}/asked", std.bytes.of_str("$now")) catch { e => fail disk(e) }
+    true
+}
+
+fn net(e: http.ClientError) -> updates.Refused { updates.Refused.Net("$e") }
+
+/// Gives all of an answer to `take`, piece by piece, in time and no larger than `most`.
+fn ask(url: str, most: u64, until: u64, take: |[u8]| -> Result<(), updates.Refused>) needs { http.Client, std.sys.Clock } fails { updates.Refused } {
+    let now = std.sys.Clock.now()
+    if now >= until { fail updates.Refused.Net("it takes too long") }
+    let ms = (until - now) / 1_000_000 + 1
+    let t = http.ClientTimeout {}
+    let limits = http.ClientTimeout { connect_ms: std.num.min(t.connect_ms, ms), headers_ms: std.num.min(t.headers_ms, ms), total_ms: ms, idle_ms: std.num.min(t.idle_ms, ms) }
+    // As it is, not packed: the size and the sum are those of the file.
+    let req = http.ClientRequest.get(url).with_timeout(limits).with_max_response_bytes(most).with_header("Accept-Encoding", "identity") catch { _ => fail updates.Refused.Net("bad header") }
+    let (status, _, body) = http.OpenedResponse.into_parts(http.Client.open(req) catch { e => fail net(e) })
+    defer http.Client.close_body_quiet(move body)
+    if status != 200 { fail updates.Refused.Net("$url answers with $status") }
+    let got: u64 = 0
+    loop {
+        let c = http.Client.read_body(mut body, 65_536) catch { e => fail net(e) }
+        got += c.data.len()
+        if got > most { fail updates.Refused.Net("$url gives more than $most bytes") }
+        take(c.data.view_of())?
+        if c.done { break }
+        if std.sys.Clock.now() >= until { fail updates.Refused.Net("it takes too long") }
+    }
+}
+
+fn text_from(url: str, until: u64) -> Vec<u8> needs { http.Client, std.sys.Clock } fails { updates.Refused } {
+    let out: Vec<u8> = []
+    ask(url, updates.MOST_TEXT, until, { piece => { out.push_bytes(piece); .Ok(()) } })?
+    out
+}
+
+/// To the disk as it comes, and held against the sum on the way.
+fn download(file: updates.File, to: str, until: u64, part: |f64| -> ()) needs { http.Client, std.sys.Clock, std.sys.Fs } fails { updates.Refused } {
+    let fd = std.sys.Fs.open(to, std.sys.OpenHow.CreateNew) catch { e => fail disk(e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let sum = file.sum()
+    ask(file.url, file.size, until, { piece => try { sum.take(piece)?; std.sys.Fs.write_all(fd, piece) catch { e => fail disk(e) }; part(sum.part()) } })?
+    sum.finish()?
+}

@@ -1,0 +1,177 @@
+/// The microphone into a file.
+namespace sounds_win
+
+const READY: u32 = 1
+const FILE: u32 = 2
+const RUNS: u32 = 3
+const FAILED: u32 = 4
+const BELLS: u32 = 8
+
+pub layer Recorder: sounds.Microphone needs { ui_winui.Kit, ui_winui.Views, std.Unsafe } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {});
+    defer closed(desk);
+    fn start(path: str) { desk.with { mut d => d.start(path) } }
+    fn pause() { desk.with { mut d => d.pause() } }
+    fn go_on() { desk.with { mut d => d.resume() } }
+    fn stop() -> f64 { desk.with { mut d => { d.hear(); d.stop() } } }
+    fn end() {
+        let path = desk.with { mut d => { d.hear(); let had = d.file is .Some(_); let _ = d.stop(); if had { d.path.clone() } else { "" } } }
+        if !path.is_empty() { let _ = try kernel.delete_file(std.text.replace(path, "/", "\\")) }
+    }
+    fn now() -> sounds.Take { desk.with { mut d => { d.hear(); d.now() } } }
+}
+
+fn closed(desk: std.sync.Mutex<Desk>) needs { ui_winui.Kit } { desk.with { mut d => { let _ = d.stop() } } }
+
+@derive(Copy, Eq)
+enum Step { Idle, Asking, Runs, Rests }
+
+/// It owns a reference to each. `before` are the milliseconds until the last pause, and `since` when it went on.
+struct Desk { step: Step = .Idle, turn: u32 = 0, path: str = "", wrong: Option<trouble.Trouble> = .None, recorder: Option<win32.Ref> = .None, waits: Option<win32.Ref> = .None, file: Option<win32.Ref> = .None, meter: Option<win32.Ref> = .None, before: u64 = 0, since: u64 = 0 }
+
+fn as_capture(r: win32.Ref) -> windows_media.MediaCapture { win32.Interface.wrap<windows_media.MediaCapture>(r) }
+fn Desk.bell(d: Desk, kind: u32) -> u64 needs { ui_winui.Kit } { ui_winui.rings(sounds.ALLOWED, (d.turn & 0x0FFF_FFFF) * BELLS + kind) }
+
+fn Desk.drop_all(mut d: Desk) needs { ui_winui.Kit } {
+    d.turn += 1
+    for r in [d.waits, d.meter] { if r is .Some(o) { let_go(o) } }
+    if d.recorder is .Some(c) { let _ = try winrt.AsIClosable.as_closable(as_capture(c)).close(); let_go(c) }
+    // Last, for then the file is whole.
+    if d.file is .Some(f) { let _ = try winrt.AsIClosable.as_closable(win32.Interface.wrap<windows_core.IRandomAccessStream>(f)).close(); let_go(f) }
+    d.waits = .None
+    d.meter = .None
+    d.recorder = .None
+    d.file = .None
+    d.step = .Idle
+    d.before = 0
+}
+
+fn Desk.refuse(mut d: Desk, code: i32, usual: str) needs { ui_winui.Kit } {
+    d.drop_all()
+    d.wrong = .Some(match code.to_i64() & 0xFFFF_FFFF {
+        0x80070005 => trouble.refused("Programs may not use the microphone on this computer")
+        0xC00DABE0 | 0x80070490 | 0xC00D36D5 => trouble.missing("There is no microphone")
+        _ => trouble.failed(usual)
+    })
+    ring(sounds.ALLOWED)
+}
+
+fn Desk.start(mut d: Desk, path: str) needs { ui_winui.Kit } {
+    let _ = d.stop()
+    d.wrong = .None
+    d.path = path.clone()
+    d.step = .Asking
+    if (try d.begin()) is .Err(e) { d.refuse(e.code, e.message()) }
+}
+
+fn Desk.begin(mut d: Desk) needs { ui_winui.Kit } fails { win32.Error } {
+    let c = windows_media.MediaCapture.new()?
+    d.recorder = .Some(c.share().into_ref())
+    defer c.release()
+    let how = windows_media.MediaCaptureInitializationSettings.new()?
+    defer how.release()
+    how.get().set_streaming_capture_mode(.Audio)?
+    let _ = c.get().on_failed(d.bell(FAILED))?
+    let o = c.get().initialize_with_settings_async(how.get())?
+    d.waits = .Some(o.share().into_ref())
+    defer o.release()
+    o.get().tell(d.bell(READY))?
+}
+
+fn Desk.hear(mut d: Desk) needs { ui_winui.Kit, ui_winui.Views, std.Unsafe } {
+    for s in ui_winui.Views.said(sounds.ALLOWED) {
+        if s.number / BELLS == d.turn & 0x0FFF_FFFF { if (try d.heard(s.number % BELLS)) is .Err(e) { d.refuse(e.code, e.message()) } }
+        if s.with is .Some(r) { let_go(r) }
+    }
+}
+
+fn Desk.heard(mut d: Desk, kind: u32) needs { ui_winui.Kit, std.Unsafe } fails { win32.Error } {
+    if kind == FAILED { d.refuse(0, "The microphone was taken away"); return }
+    let (.Some(o), .Some(c)) = (d.waits, d.recorder) else { return }
+    d.waits = .None
+    defer let_go(o)
+    match kind {
+        READY => {
+            win32.Interface.wrap<winrt.IAsyncAction>(o).results()?
+            let f = windows_core.FileRandomAccessStream.open_with_options_async(std.text.replace(d.path, "/", "\\"), .ReadWrite, std.Flags.empty(), .CreateAlways)?
+            d.waits = .Some(f.share().into_ref())
+            defer f.release()
+            f.get().tell(d.bell(FILE))?
+        }
+        FILE => {
+            let f = win32.Interface.wrap<windows_core.RandomAccessStreamOperation>(o).results()?
+            d.file = .Some(f.share().into_ref())
+            defer f.release()
+            let form = windows_media.MediaEncodingProfile.create_m4a(.Medium)?
+            defer form.release()
+            let begins = as_capture(c).start_record_to_stream_async(form.get(), f.get())?
+            d.waits = .Some(begins.share().into_ref())
+            defer begins.release()
+            begins.get().tell(d.bell(RUNS))?
+        }
+        RUNS => {
+            win32.Interface.wrap<winrt.IAsyncAction>(o).results()?
+            d.meter = try { .Some(meter_of()?) } catch { win32.Error { .. } => .None }
+            d.step = .Runs
+            d.since = kernel.get_tick_count64()
+        }
+        _ => {}
+    }
+}
+
+/// What Windows says of how loud the microphone is.
+fn meter_of() -> win32.Ref needs { ui_winui.Kit, std.Unsafe } fails { win32.Error } {
+    let all = com.co_create_instance<core_audio.IMMDeviceEnumerator>(core_audio.CLSID_MMDeviceEnumerator, .None, std.Flags.of(com.Clsctx.InProcServer))?
+    defer all.release()
+    let one = all.get().default_audio_endpoint(.ECapture, .EConsole)?
+    defer one.release()
+    one.get().activate<core_audio.IAudioMeterInformation>(std.Flags.of(com.Clsctx.InProcServer), .None)?.into_ref()
+}
+
+fn Desk.ms(d: Desk) -> u64 needs { ui_winui.Kit } { d.before + if d.step == .Runs { kernel.get_tick_count64() - d.since } else { 0 } }
+
+fn Desk.now(d: Desk) -> sounds.Take needs { ui_winui.Kit } {
+    if d.wrong is .Some(why) { return .Not(why.clone()) }
+    let at = d.ms().to_f64() / 1000.0
+    match d.step {
+        .Idle => .Idle
+        .Asking => .Asking
+        .Rests => .Paused(at)
+        .Runs => {
+            let peak = match d.meter { .Some(m) => try { win32.Interface.wrap<core_audio.IAudioMeterInformation>(m).peak_value()?.to_f64() } catch { win32.Error { .. } => 0.0 }, .None => 0.0 }
+            .Recording(at, if peak <= 0.0 { 0.0 } else { sounds.loudness(20.0 * std.f64.log10(peak)) })
+        }
+    }
+}
+
+fn Desk.pause(mut d: Desk) needs { ui_winui.Kit } {
+    let .Some(c) = d.recorder else { return }
+    if d.step != .Runs { return }
+    d.before = d.ms()
+    d.step = .Rests
+    if (try as_capture(c).pause_record_async(.RetainHardwareResources)) is .Ok(o) { o.release() }
+}
+
+fn Desk.resume(mut d: Desk) needs { ui_winui.Kit } {
+    let .Some(c) = d.recorder else { return }
+    if d.step != .Rests { return }
+    d.step = .Runs
+    d.since = kernel.get_tick_count64()
+    if (try as_capture(c).resume_record_async()) is .Ok(o) { o.release() }
+}
+
+/// Waits until the file is whole, which takes a moment.
+fn Desk.stop(mut d: Desk) -> f64 needs { ui_winui.Kit } {
+    let at = d.ms().to_f64() / 1000.0
+    let ran = d.step == .Runs || d.step == .Rests
+    if ran && d.recorder is .Some(c) {
+        let _ = try {
+            let o = as_capture(c).stop_record_async()?
+            defer o.release()
+            let _ = o.get().wait(5000)?
+        }
+    }
+    d.wrong = .None
+    d.drop_all()
+    if ran { at } else { 0.0 }
+}

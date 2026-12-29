@@ -1,0 +1,234 @@
+/// What a queue knows of its jobs, and how each change is written down first. Nothing here knows the type of the values.
+namespace fx.jobs
+
+@derive(Eq, Copy, Show, fx.schema.Schema)
+priv enum Stage { Waiting, Running, Done, Failed }
+/// What stands in the store.
+@derive(fx.schema.Schema)
+priv struct Record {
+    stage: Stage
+    /// When it is due, or when it came to this stage; nanoseconds since 1970.
+    at: i64
+    tries: u64 = 0
+    /// Its place in the order.
+    turn: u64
+    /// The id is still known when it is done.
+    keep: bool = false
+    why: str = ""
+    value: std.json.Value = .Null
+}
+/// The same without the value, which stays in the store until the job is done.
+priv struct Known { stage: Stage, at: i64, tries: u64, turn: u64, keep: bool, why: str }
+/// `bell` rings once, when something may have become due; then there is another. `rung` counts them.
+priv struct Book { jobs: Map<str, Known>, next: u64, bell: std.sync.Shared<std.sync.WaitFlag>, rung: u64 }
+priv enum Claim { Ready { job: Job, value: std.json.Value }, Later { ns: Option<i64>, rung: u64 } }
+priv enum Outcome { Good, Bad { why: str }, Unfit { why: str }, Stopped }
+
+priv fn new_bell() -> std.sync.Shared<std.sync.WaitFlag> { std.sync.Shared.new<std.sync.WaitFlag>(std.sync.WaitFlag.new()) }
+priv fn closed(move b: Book) { let Book { bell, .. } = move b; bell.release() }
+priv fn Book.ring(mut b: Book) {
+    b.bell.with(|w: std.sync.WaitFlag| { w.notify_all() })
+    std.mem.replace<std.sync.Shared<std.sync.WaitFlag>>(mut b.bell, new_bell()).release()
+    b.rung += 1
+}
+priv fn later(at: i64, by: std.time.Duration) -> i64 { std.i64.saturating_add(at, std.num.max<i64>(by.ns, 0)) }
+
+priv fn record_of(room: str, id: str) -> Option<Record> needs { fx.store.Store } fails { fx.store.StoreError } {
+    let .Some(text) = fx.store.Store.get("${room}${id}")? else { return .None }
+    try { .Some(fx.schema.from_json<Record>(text)?) } catch { fx.schema.SchemaError { .. } => .None }
+}
+priv fn save(room: str, id: str, k: Known, value: std.json.Value) needs { fx.store.Store } fails { fx.store.StoreError } {
+    let r = Record { stage: k.stage, at: k.at, tries: k.tries, turn: k.turn, keep: k.keep, why: k.why.clone(), value: value.clone() }
+    let text = try { fx.schema.to_json<Record>(r)? } catch { e => fail fx.store.StoreError { doing: .Write, key: "${room}${id}", why: .Other { text: e.text() } } }
+    fx.store.Store.set("${room}${id}", text)?
+}
+priv fn read_book(room: str, config: Config) -> Book needs { fx.store.Store } fails { fx.store.StoreError } {
+    let jobs: Map<str, Known> = Map.new()
+    let next: u64 = 0
+    for key in fx.store.Store.keys(room)? {
+        let id = key[room.len()..].clone()
+        // Nothing is thrown away: what can't be read is listed with those given up.
+        let r = record_of(room, id)? ?? Record { stage: .Failed, at: 0, turn: 0, why: "this is no job that can be read" }
+        next = std.num.max<u64>(next, r.turn + 1)
+        let k = Known { stage: r.stage, at: r.at, tries: r.tries, turn: r.turn, keep: r.keep, why: r.why }
+        if k.stage == .Running {
+            k.why = "the program stopped during the work"
+            if k.tries >= config.most_tries { k.stage = .Failed } else { k.stage = .Waiting; k.at = later(k.at, pause(config, k.tries)) }
+        }
+        jobs.insert(id, k)
+    }
+    Book { jobs, next, bell: new_bell(), rung: 0 }
+}
+
+// Each of these has the book to itself while it writes, so what one tells is on the disk before another can see it.
+
+priv fn added(book: fx.lock.Lock<Book>, room: str, value: std.json.Value, how: New) -> str needs { fx.store.Store, std.sys.Clock } fails { fx.store.StoreError } {
+    let held = book.take()
+    defer book.put(move held)
+    let now = std.sys.Clock.wall().ns
+    let id = if how.id != "" { how.id.clone() } else { "${now}-${held.value.next}" }
+    if held.value.jobs.contains(id) { return id }
+    let k = Known { stage: .Waiting, at: later(now, how.after), tries: 0, turn: held.value.next, keep: how.id != "" && !how.reuse_id, why: "" }
+    save(room, id, k, value)?
+    held.value.next += 1
+    held.value.jobs.insert(id.clone(), k)
+    held.value.ring()
+    id
+}
+/// `known` is None if there was one of that id.
+pub struct Prepared { pub id: str, priv known: Option<Known> }
+/// Without the book, which another thread may hold while it waits for the transaction this is part of.
+priv fn prepared(room: str, value: std.json.Value, how: New) -> Prepared needs { fx.store.Store, std.sys.Clock } fails { fx.store.StoreError } {
+    let now = std.sys.Clock.wall().ns
+    let id = if how.id != "" { how.id.clone() } else { "${now}-p" }
+    if how.id != "" {
+        if fx.store.Store.has("${room}${id}")? { return Prepared { id, known: .None } }
+    } else {
+        let n: u64 = 0
+        while fx.store.Store.has("${room}${id}")? { n += 1; id = "${now}-p${n}" }
+    }
+    // Its place is the time: only the book knows the last one, and after `start` that goes on from here.
+    let k = Known { stage: .Waiting, at: later(now, how.after), tries: 0, turn: std.num.max<i64>(now, 0).to_u64(), keep: how.id != "" && !how.reuse_id, why: "" }
+    save(room, id, k, value)?
+    Prepared { id, known: .Some(k) }
+}
+priv fn started(book: fx.lock.Lock<Book>, p: Prepared) {
+    let .Some(k) = p.known else { return }
+    let held = book.take()
+    defer book.put(move held)
+    if held.value.jobs.contains(p.id) { return }
+    held.value.next = std.num.max<u64>(held.value.next, k.turn + 1)
+    held.value.jobs.insert(p.id.clone(), k.clone())
+    held.value.ring()
+}
+/// The one that is due and was put in first.
+priv fn Book.due(b: Book, now: i64) -> Result<str, Option<i64>> {
+    let best: Option<str> = .None
+    let turn: u64 = 0
+    let soon: Option<i64> = .None
+    for id in b.jobs.keys_view() {
+        let .Some(k) = b.jobs.get_view(id) else { continue }
+        if k.stage != .Waiting { continue }
+        if k.at > now { if soon is .None || soon is .Some(s) && k.at < s { soon = .Some(k.at) }; continue }
+        if best is .None || k.turn < turn { best = .Some(id.clone()); turn = k.turn }
+    }
+    match best { .Some(id) => .Ok(id), .None => .Err(match soon { .Some(at) => .Some(at - now), .None => .None }) }
+}
+priv fn claimed(book: fx.lock.Lock<Book>, room: str, config: Config) -> Claim needs { fx.store.Store, std.sys.Clock } fails { fx.store.StoreError } {
+    let held = book.take()
+    defer book.put(move held)
+    loop {
+        let now = std.sys.Clock.wall().ns
+        let id = match held.value.due(now) { .Ok(id) => id, .Err(ns) => return .Later { ns, rung: held.value.rung } }
+        let .Some(k) = held.value.jobs.get_cloned(id) else { continue }
+        let .Some(r) = record_of(room, id)? else {
+            // someone else took or broke it
+            k.stage = .Failed
+            k.why = "this is no job that can be read"
+            held.value.jobs.insert(id, k)
+            continue
+        }
+        k.stage = .Running
+        k.at = now
+        k.tries += 1
+        save(room, id, k, r.value)?
+        let tries = k.tries
+        held.value.jobs.insert(id.clone(), k)
+        return .Ready { job: Job { id, tries }, value: r.value }
+    }
+}
+/// What became of the work. The book knows it even if the store then fails, so that it isn't done again by this program.
+priv fn settled(book: fx.lock.Lock<Book>, room: str, config: Config, id: str, what: Outcome) needs { fx.store.Store, std.sys.Clock } fails { fx.store.StoreError } {
+    let held = book.take()
+    defer book.put(move held)
+    let .Some(k) = held.value.jobs.get_cloned(id) else { return }
+    k.at = std.sys.Clock.wall().ns
+    match what {
+        .Good => {
+            if !k.keep { let _ = held.value.jobs.remove(id); fx.store.Store.remove("${room}${id}")?; return }
+            k.stage = .Done
+            k.why = ""
+        }
+        .Unfit { why } => { k.stage = .Failed; k.why = why.clone() }
+        .Bad { why } => {
+            k.why = why.clone()
+            if k.tries >= config.most_tries { k.stage = .Failed } else { k.stage = .Waiting; k.at = later(k.at, pause(config, k.tries)) }
+        }
+        .Stopped => { k.stage = .Waiting; k.tries = k.tries - 1 }
+    }
+    held.value.jobs.insert(id.clone(), k.clone())
+    // Also for one that waits longer: whoever sleeps may have to sleep less than for ever.
+    if k.stage == .Waiting { held.value.ring() }
+    // The value isn't needed any more once it is done.
+    let value: std.json.Value = if k.stage == .Done { .Null } else if record_of(room, id)? is .Some(r) { r.value } else { return }
+    save(room, id, k, value)?
+}
+/// Until the bell rings or a job is due. The clock on the wall may be set, so it looks again now and then.
+priv fn wait_for(book: fx.lock.Lock<Book>, ns: Option<i64>, rung: u64) {
+    let held = book.take()
+    let missed = held.value.rung != rung
+    let bell = held.value.bell.share()
+    book.put(move held)
+    let most: i64 = 60000000000
+    let limit = std.num.max<i64>(std.num.min<i64>(ns ?? most, most), 1).to_u64()
+    if !missed { let _ = bell.with(|w: std.sync.WaitFlag| -> bool { w.wait_cancel(.Some(limit)) }) }
+    bell.release()
+}
+
+priv fn counted(book: fx.lock.Lock<Book>) -> Counts {
+    let held = book.take()
+    defer book.put(move held)
+    let c = Counts {}
+    for k in held.value.jobs.values_view() { match k.stage { .Waiting => { c.waiting += 1 }, .Running => { c.running += 1 }, .Done => { c.done += 1 }, .Failed => { c.failed += 1 } } }
+    c
+}
+priv fn given_up(book: fx.lock.Lock<Book>) -> Vec<GivenUp> {
+    let held = book.take()
+    defer book.put(move held)
+    let all: Vec<(u64, GivenUp)> = []
+    for id in held.value.jobs.keys_view() {
+        let .Some(k) = held.value.jobs.get_view(id) else { continue }
+        if k.stage != .Failed { continue }
+        all.push((k.turn, GivenUp { id: id.clone(), tries: k.tries, why: k.why.clone(), at: std.time.Timestamp { ns: k.at } }))
+        let i = all.len() - 1
+        while i > 0 && all[i - 1].0 > all[i].0 { all.swap(i - 1, i); i -= 1 }
+    }
+    [x.1.clone() for x in all]
+}
+priv fn put_back(book: fx.lock.Lock<Book>, room: str, id: str) -> bool needs { fx.store.Store, std.sys.Clock } fails { fx.store.StoreError } {
+    let held = book.take()
+    defer book.put(move held)
+    let .Some(k) = held.value.jobs.get_cloned(id) else { return false }
+    if k.stage != .Failed { return false }
+    let .Some(r) = record_of(room, id)? else { return false }
+    k.stage = .Waiting
+    k.at = std.sys.Clock.wall().ns
+    k.tries = 0
+    k.why = ""
+    save(room, id, k, r.value)?
+    held.value.jobs.insert(id.clone(), k)
+    held.value.ring()
+    true
+}
+priv fn removed(book: fx.lock.Lock<Book>, room: str, id: str) -> bool needs { fx.store.Store } fails { fx.store.StoreError } {
+    let held = book.take()
+    defer book.put(move held)
+    let .Some(k) = held.value.jobs.get_cloned(id) else { return false }
+    if k.stage == .Running { return false }
+    fx.store.Store.remove("${room}${id}")?
+    let _ = held.value.jobs.remove(id)
+    true
+}
+priv fn tidied(book: fx.lock.Lock<Book>, room: str, done_for: std.time.Duration, failed_for: Option<std.time.Duration>) -> u64 needs { fx.store.Store, std.sys.Clock } fails { fx.store.StoreError } {
+    let held = book.take()
+    defer book.put(move held)
+    let now = std.sys.Clock.wall().ns
+    let old: Vec<str> = []
+    for id in held.value.jobs.keys_view() {
+        let .Some(k) = held.value.jobs.get_view(id) else { continue }
+        let gone = match k.stage { .Done => later(k.at, done_for) <= now, .Failed => failed_for is .Some(d) && later(k.at, d) <= now, _ => false }
+        if gone { old.push(id.clone()) }
+    }
+    for id in old { fx.store.Store.remove("${room}${id}")?; let _ = held.value.jobs.remove(id) }
+    old.len()
+}

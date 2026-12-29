@@ -1,0 +1,584 @@
+namespace ui_server
+
+/// What the server did about a job of a page.
+pub enum Did<Msg> {
+    Said(Msg)
+    /// Done, and there is nothing to say.
+    Nothing
+    /// It is for the browser, which does it itself: what is kept there, for example.
+    Elsewhere
+}
+
+pub struct Options {
+    pub port: u16 = 4180
+    /// Listen to all machines and not to this one only.
+    pub to_all: bool = false
+    /// Where `scripts/web.py build` put the files of the app.
+    pub folder: str
+    /// What the pages are written in, where they are not in several languages.
+    pub lang: str = "en"
+    /// The languages of the pages, as `["en", "ja", "zh-Hans"]`. Those in the first are at the addresses of the app, those in the others below `/ja` and `/zh-Hans`, and `Visitor.lang` says which it is. A site in one language names it here too,
+    /// if it shows dates or numbers: only then does the browser write them as `Visitor.locale` has them. See docs/WEB_SERVER.md.
+    pub languages: Vec<str> = []
+    /// So long the page waits for its first answers, and is not sent without them: what comes at once needs no second look.
+    pub hold: std.time.Duration = std.time.millis(30)
+    /// So long a part for somebody else's page waits for its answers: nothing can follow later, and the app asks for the rest itself.
+    pub hold_part: std.time.Duration = std.time.millis(300)
+    /// So long after it was asked for a page is over. The browser does what is not done by then.
+    pub patience: std.time.Duration = std.time.seconds(10)
+    /// So many threads make pages, and each does so many jobs at the same time.
+    pub desks: u64 = 4
+    pub jobs: u64 = 32
+    /// Only the scripts of the page itself run in it. A document that the app shows with `u.web_page` is under the same rule: its own scripts do not run then.
+    pub strict: bool = true
+    /// The other sites that may show the app in their pages, as `https://example.com`, or `*` for all: they may read its files and ask its services, without the cookies of the user and with no headers of their own but `Authorization`.
+    pub others: Vec<str> = []
+    /// The other sites that may show whole pages of the app in a frame, as `https://example.com`. Nobody else may: a page in a frame can be laid under something that somebody means to press.
+    /// Not needed for a part in somebody else's page, which is no frame: see docs/WEB_EMBED.md.
+    pub framed_by: Vec<str> = []
+    /// The pictures of the app. `serve` reads those that lie in `folder` if there are none here.
+    pub assets: Option<ui_host.Assets> = .None
+    /// Where browsers find this server, as `https://app.example`. Empty: then pages have no `canonical`, no address and no picture for whoever shares them, which `serve` says once, for what somebody calls this server when he asks is no
+    /// ground for what is written into a page. The pictures of a part in somebody else's page are looked for as whoever asks calls it, which is wrong if that is another server that knows it by a name of its own.
+    pub address: str = ""
+    /// The beginnings of addresses, as `/api/`, that `robots.txt` asks search engines not to look at: see `ui_html.robots`.
+    pub keep_out: Vec<str> = []
+}
+
+/// What does the jobs of the pages. It runs on many threads at a time, and what it waits for ends when whoever asked goes away: `ui_work.Line.serve` says what hears that.
+/// `t.done({ w => … })` gives it the job as the app wrote it.
+pub shareable service Works { fn work(t: Task) -> Answer }
+
+/// What only the app knows of its addresses, for `/sitemap.xml` and for those that changed. An app that says nothing has neither.
+pub shareable service Addresses default NoAddresses {
+    /// Whether there is a site map. It asks for no data: `robots.txt` has to know this too.
+    fn listed() -> bool
+    /// The pages that search engines are to know, from the data of the app: those that everybody may see. It is asked each time, on a thread that may wait. If it fails, that is no empty list, which would have them forget
+    /// the pages, but "ask again later".
+    fn pages() -> Vec<ui_html.Listed> fails { ui_html.Unlisted }
+    /// Whether `to` is for good where `from` was: `routes.moved<Screen>(from, to)`. Then the answer is 308, and else 307, which counts for this time only.
+    fn moved(from: str, to: str) -> bool
+    /// The languages of the site that the content at `path` is there in, or `[]` for all. It is asked for the head of every page and for the site map, on a thread that may wait, though whoever asks waits with it.
+    fn languages(path: str) -> Vec<str>
+}
+pub layer NoAddresses: Addresses {
+    fn listed() -> bool { false }
+    fn pages() -> Vec<ui_html.Listed> fails { ui_html.Unlisted } { [] }
+    fn moved(_from: str, _to: str) -> bool { false }
+    fn languages(_path: str) -> Vec<str> { [] }
+}
+
+/// What a desk hears.
+enum Event { Came(Ask), Gone(u64), Look }
+struct Ask { id: u64, url: str, who: ui_site.Visitor, nonce: str, zstd: bool, part: bool, pictures: str, seen: std.sync.Shared<std.sync.WaitFlag>, languages: ui_html.Languages = ui_html.Languages {} }
+
+/// `Leads` for good, or for this time.
+enum Head { Page(u16), Leads(str, bool), Unreadable }
+/// What is on its way to one browser.
+struct Post { head: Option<Head> = .None, text: Vec<u8> = [], at: u64 = 0, over: bool = false }
+
+/// Between the thread that has the connections and the desks.
+struct Hall { posts: std.sync.Shared<std.sync.Mutex<std.Map<u64, Post>>>, doors: Vec<std.sync.Channel<Event>> }
+
+fn Hall.new(desks: u64) -> Hall { Hall { posts: std.sync.Shared.new_mutex<std.Map<u64, Post>>(std.Map.new()), doors: [std.sync.Channel.unbounded() for _ in 0..desks] } }
+fn Hall.close(move h: Hall) {
+    let Hall { posts, doors } = move h
+    for d in move doors { std.sync.Channel.close_drain(move d) { move e => Event.release(move e) } }
+    std.sync.Shared.release_mutex(move posts)
+}
+fn Event.release(move e: Event) { if move e is .Came(a) { a.release() } }
+fn Ask.release(move a: Ask) { let Ask { seen, .. } = move a; std.sync.Shared.release(move seen) }
+
+fn Hall.tell(h: Hall, id: u64, move e: Event) {
+    match move h.doors[id % h.doors.len()].send(move e) { .Ok(()) => (), .Err(e) => match move e { .Full { item } => Event.release(move item), .Closed { item } => Event.release(move item) } }
+}
+/// Whether somebody is still there for it.
+fn Hall.put(h: Hall, id: u64, more: [u8], move head: Option<Head>, over: bool) -> bool {
+    std.sync.Shared.with_mutex(h.posts) { mut all =>
+        match move all.remove(id) {
+            .Some(p) => {
+                p.text.push_bytes(more)
+                if head is .Some(_) { p.head = move head }
+                p.over = p.over || over
+                let _ = all.put(id, move p)
+                true
+            }
+            .None => false
+        }
+    }
+}
+
+// -- The desks -------------------------------------------------------------------------
+
+/// A job of a page.
+pub struct Task { visit: u64, key: str, work: Vec<u8>, pub who: ui_site.Visitor }
+enum Came { Msg(Vec<u8>), Nothing, Elsewhere }
+pub struct Answer { visit: u64, key: str, came: Came }
+
+/// A page somebody waits for or looks at.
+struct Open<M, Cmd, Work> {
+    id: u64
+    going: ui_site.Going<M, Cmd, Work>
+    /// It was asked for where it was in an older version, and is at this address now.
+    leads: Option<str>
+    who: ui_site.Visitor
+    nonce: str
+    /// It is to stand in somebody else's page, and is sent at once with its end.
+    part: bool
+    /// What packs the page, for a browser that can read that.
+    packs: Option<std.compress.zstd.Encoder>
+    seen: Option<std.sync.Shared<std.sync.WaitFlag>>
+    /// Until when it is held back, and until when anything is sent.
+    held: u64
+    until: u64
+    /// When its clock was 0, and when it last looked at that for its timers.
+    began: u64
+    looked: u64
+    done: Vec<str> = []
+    /// The browser knows that these are done here.
+    named: Vec<str> = []
+    /// What came before anything was sent.
+    had: Vec<ui_html.Said> = []
+}
+
+/// Those that begin later are for the browser: they are timers, or wait for whoever types.
+fn Open.waits<M, Cmd, Work>(v: Open<M, Cmd, Work>) -> Vec<str> { [j.key.clone() for j in v.going.jobs if j.after <= 0 && !v.done.any({ d => d == j.key })] }
+
+/// When a timer in the view is over, while anything is waited for. Not for every one of those that go off again and again.
+fn Open.rings<M, Cmd, Work>(v: Open<M, Cmd, Work>) -> Option<u64> { match v.going.due { .Some(at) => if v.waits().is_empty() { .None } else { .Some(std.num.max(v.began + at, v.looked + 50)) }, .None => .None } }
+
+/// Sends these words now, and the end of all if it is over.
+fn Open.send<M, Cmd, Work>(mut v: Open<M, Cmd, Work>, hall: Hall, words: str, move head: Option<Head>, over: bool) -> bool {
+    let plain = std.bytes.of_str(words)
+    if move std.mem.take(mut v.packs) is .Some(e) {
+        let out: Vec<u8> = []
+        e.push(plain.view_of(), mut out)
+        if over { let _ = try e.finish_reuse(mut out) } else { e.flush(mut out); v.packs = .Some(move e) }
+        return hall.put(v.id, out, move head, over)
+    }
+    hall.put(v.id, plain, move head, over)
+}
+
+fn Open.is_sent<M, Cmd, Work>(v: Open<M, Cmd, Work>) -> bool { v.seen is .None }
+
+fn millis_of(d: std.time.Duration) -> u64 { std.num.max(d.ns, 0).to_u64() / 1_000_000 }
+
+/// Makes the pages of one door until it is closed. All of an app that is not a job happens on this thread.
+fn attend<M: ui.Component<Msg, Cmd, Work> + std.Storable, Msg: crossing.Wire, Cmd: std.Storable, Work: crossing.Wire + std.Storable>(hall: Hall, door: std.sync.Channel<Event>, line: ui_work.Line<Task, Answer>, o: Options, server: http.ServerHandle, begin: |ui_site.Visitor| -> M from {}) needs { Addresses, std.sys.Clock } {
+    let desk = line.desk()
+    let all: Vec<Open<M, Cmd, Work>> = Vec.new_linear()
+    loop {
+        let now = std.sys.Clock.now() / 1_000_000
+        let next = now + 60_000
+        for v in all { let at = if v.is_sent() { v.until } else { v.held }; if at < next { next = at }; if v.rings() is .Some(at) && at < next { next = at } }
+        match move door.recv_timeout(std.num.max(next, now + 1).wrapping_sub(now) * 1_000_000) {
+            .Ok(.Came(ask)) => if move came<M, Msg, Cmd, Work>(hall, o, move ask, begin) is .Some(v) { all.push_linear(move v) }
+            .Ok(.Gone(id)) => all = still(move all, { v => v.id != id })
+            .Ok(.Look) => {}
+            .Err(e) => if e is .Closed { break }
+        }
+        let told = false
+        while move desk.answer() is .Some(a) { for i in 0..all.len() { if all[i].id == a.visit { if heard<M, Msg, Cmd, Work>(hall, mut all[i], a) { told = true } } } }
+        let late = std.sys.Clock.now() / 1_000_000
+        for i in 0..all.len() { if all[i].rings() is .Some(at) && at <= late { if rang<M, Msg, Cmd, Work>(hall, mut all[i], late) { told = true } } }
+        for i in 0..all.len() { if settle<M, Cmd, Work>(hall, o, mut all[i], late) { told = true } }
+        all = still(move all, { v => !(v.is_sent() && (v.waits().is_empty() || v.until <= late)) })
+        if told { server.wake() }
+        let jobs: Vec<ui_work.Job<Task>> = []
+        for v in all { for j in v.going.jobs { if j.after <= 0 { jobs.push(ui_work.Job { key: "${v.id} ${j.key}", cmd: Task { visit: v.id, key: j.key.clone(), work: j.work.clone(), who: v.who.clone() } }) } } }
+        desk.want(move jobs)
+    }
+    for v in move all { v.end() }
+    let _ = desk.leave(ui_work.Patience { once: std.time.millis(0) })
+}
+
+fn Open.end<M, Cmd, Work>(move v: Open<M, Cmd, Work>) { let Open { seen, .. } = move v; if move seen is .Some(flag) { std.sync.Shared.release(move flag) } }
+fn still<M, Cmd, Work>(move all: Vec<Open<M, Cmd, Work>>, stays: |Open<M, Cmd, Work>| -> bool) -> Vec<Open<M, Cmd, Work>> {
+    let out: Vec<Open<M, Cmd, Work>> = Vec.new_linear()
+    for v in move all { if stays(v) { out.push_linear(move v) } else { v.end() } }
+    out
+}
+
+/// The first look at a page. None if there is nothing more to do about it.
+fn came<M: ui.Component<Msg, Cmd, Work> + std.Storable, Msg: crossing.Wire, Cmd: std.Storable, Work: crossing.Wire + std.Storable>(hall: Hall, o: Options, move ask: Ask, begin: |ui_site.Visitor| -> M from {}) -> Option<Open<M, Cmd, Work>> needs { Addresses, std.sys.Clock } {
+    let Ask { id, url, who, nonce, zstd, part, pictures, seen, languages } = move ask
+    let went: Option<ui_site.Going<M, Cmd, Work>> = ui_site.Going.begin<M, Msg, Cmd, Work>(begin(who), url, who, { _c => .None }, ui_html.Pictures { from: pictures.clone(), all: o.assets.clone() }, o.address, languages)
+    let head: Option<Head> = match went {
+        .None => .Some(.Unreadable)
+        // An address the app writes in another way, or has no page for. Only to one that stays as it is: a browser would go in circles.
+        .Some(g) => if g.url != url && (match ui_site.Going.begin<M, Msg, Cmd, Work>(begin(who), g.url, who, { _c => .None }) { .Some(to) => to.url == g.url, .None => false }) { .Some(.Leads(g.url.clone(), Addresses.moved(url, g.url))) } else { .None }
+    }
+    // For good only if there still is something: the page is looked at first, as any other.
+    let leads: Option<str> = if head is .Some(.Leads(to, true)) { .Some(to.clone()) } else { .None }
+    if head is .Some(_) && leads is .None {
+        let _ = hall.put(id, [], move head, true)
+        seen.with() { f => f.notify_all() }
+        std.sync.Shared.release(move seen)
+        return .None
+    }
+    let .Some(going) = move went else { std.sync.Shared.release(move seen); return .None }
+    let now = std.sys.Clock.now() / 1_000_000
+    .Some(Open { id, going, leads, who, nonce, part, packs: if zstd { .Some(std.compress.zstd.Encoder.new()) } else { .None }, seen: .Some(move seen), held: now + millis_of(if part { o.hold_part } else { o.hold }), until: now + millis_of(o.patience), began: now, looked: now })
+}
+
+/// Whether something was sent.
+fn heard<M: ui.Component<Msg, Cmd, Work> + std.Storable, Msg: crossing.Wire, Cmd: std.Storable, Work: crossing.Wire + std.Storable>(hall: Hall, mut v: Open<M, Cmd, Work>, a: Answer) -> bool needs { std.sys.Clock } {
+    if !v.going.jobs.any({ j => j.key == a.key }) || v.done.any({ d => d == a.key }) { return false }
+    v.done.push(a.key.clone())
+    let said = match a.came { .Msg(bytes) => v.going.heard<M, Msg, Cmd, Work>(std.sys.Clock.now() / 1_000_000 - v.began, a.key, bytes, { _c => .None }), .Nothing => ui_html.Said { key: a.key.clone() }, .Elsewhere => ui_html.Said { key: a.key.clone(), here: true } }
+    // One that is no longer declared may come again, and is another job then.
+    v.done = [d.clone() for d in v.done if v.going.jobs.any({ j => j.key == d })]
+    v.say(hall, move said)
+}
+/// A timer: what takes long gets something in its place, for example.
+fn rang<M: ui.Component<Msg, Cmd, Work> + std.Storable, Msg: crossing.Wire, Cmd: std.Storable, Work: crossing.Wire + std.Storable>(hall: Hall, mut v: Open<M, Cmd, Work>, now: u64) -> bool {
+    v.looked = now
+    let said = v.going.tick<M, Msg, Cmd, Work>(now - v.began, { _c => .None })
+    v.say(hall, move said)
+}
+fn Open.say<M, Cmd, Work>(mut v: Open<M, Cmd, Work>, hall: Hall, move said: ui_html.Said) -> bool {
+    // The page itself is as this left it by the time it is sent.
+    if !v.is_sent() { said.change = ui_html.Change {}; said.title = .None; said.nowhere = .None; said.text = .None; said.canonical = .None; v.had.push(move said); return false }
+    said.more = [k.clone() for k in v.waits() if !v.named.any({ n => n == k })]
+    for k in said.more { v.named.push(k.clone()) }
+    v.send(hall, ui_html.said(said, v.nonce), .None, false)
+}
+
+/// Sends the page once it is complete or was held back long enough, and its end. Whether something was sent.
+fn settle<M, Cmd, Work>(hall: Hall, o: Options, mut v: Open<M, Cmd, Work>, now: u64) -> bool {
+    let waits = v.waits()
+    let over = waits.is_empty() || now >= v.until
+    if v.is_sent() { return over && v.send(hall, "${ui_html.over(v.nonce)}${ui_html.END}", .None, true) }
+    if !over && now < v.held { return false }
+    if v.leads is .Some(to) && !v.going.card.nowhere {
+        v.until = now
+        let _ = hall.put(v.id, [], .Some(.Leads(to.clone(), true)), true)
+        v.lead()
+        return false
+    }
+    if v.part {
+        // What it still waits for the browser does.
+        v.until = now
+        let _ = v.send(hall, ui_html.part(v.going.shown, v.had), .Some(.Page(if v.going.card.nowhere { 404u16 } else { 200u16 })), true)
+        v.lead()
+        return false
+    }
+    // One that is complete needs nothing of what waits.
+    let jobs: Option<(Vec<str>, u64)> = if over && v.had.is_empty() && waits.is_empty() { .None } else { .Some((waits.clone(), std.num.max(o.patience.ns, 0).to_u64() / 1_000_000 + 1000)) }
+    let end = if jobs is .None { ui_html.END.clone() } else if over { "${ui_html.over(v.nonce)}${ui_html.END}" } else { "" }
+    let text = "${ui_html.opened(v.going.shown, v.going.title, "/", v.who.lang, v.going.card, v.nonce, jobs, v.had)}$end"
+    v.named = move waits
+    v.had = []
+    let _ = v.send(hall, text, .Some(.Page(if v.going.card.nowhere { 404u16 } else { 200u16 })), over)
+    v.lead()
+    false
+}
+/// Whoever waits for its beginning can send that now.
+fn Open.lead<M, Cmd, Work>(mut v: Open<M, Cmd, Work>) { if move std.mem.replace(mut v.seen, .None) is .Some(flag) { flag.with() { f => f.notify_all() }; std.sync.Shared.release(move flag) } }
+
+/// Does it with `work`, which knows `who` asked if it needs to.
+pub fn Task.done<Msg: crossing.Wire, Work: crossing.Wire>(t: Task, work: |Work| -> Did<Msg>) -> Answer {
+    let r = crossing.Reader.of(t.work.clone())
+    let came: Came = match (try crossing.take<Work>(mut r)) {
+        .Err(_) => .Elsewhere
+        .Ok(w) => match work(w) { .Said(m) => { let out = crossing.Writer {}; crossing.put(m, mut out); .Msg(crossing.done(move out)) }, .Nothing => .Nothing, .Elsewhere => .Elsewhere }
+    }
+    Answer { visit: t.visit, key: t.key.clone(), came }
+}
+
+fn labour(door: std.sync.Channel<Event>, line: ui_work.Line<Task, Answer>, most: u64) needs { Works, std.tasks.Tasks } { line.serve(most, { t => .Some(Works.work(t)) }, { => look(door) }) }
+fn look(door: std.sync.Channel<Event>) { match move door.send(.Look) { .Ok(()) => (), .Err(e) => match move e { .Full { item } => Event.release(move item), .Closed { item } => Event.release(move item) } } }
+
+// -- The connections -------------------------------------------------------------------
+
+// Beside those of `serving`.
+const PAGE: u32 = 4_000_010_000u32
+const ROOT: u32 = 4_000_010_001u32
+/// At most so much of a page at once, so that a slow browser does not fill the queue of its connection.
+const PIECE: u64 = 32_768
+
+/// The routes of the app's own services come first, and any other address is a file or a page.
+layer Doors(hall: Hall, others: Vec<str>): http.Exchange needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+        b.add_with_plan(.Get, "/", ROOT, http.BodyPlan.Worker {})?
+        b.add_with_plan(.Get, "/*page", PAGE, http.BodyPlan.Worker {})?
+    }
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        // Another site asks first whether it may send what a form could not. That comes here though no service has such a route.
+        if !others.is_empty() && move req.cors_preflight(others_may(others)) is .Some(r) { return .Reply(r) }
+        let r = http.App.handle(mut req)
+        if !others.is_empty() { req.apply_cors(mut r, others_may(others)) }
+        .Reply(r)
+    }
+    fn pull(meta: http.RequestMeta, _flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        std.sync.Shared.with_mutex(hall.posts) { mut all =>
+            let .Some(p) = move all.remove(meta.request_id) else { return .Abort }
+            let to = std.num.min(p.at + PIECE, p.text.len())
+            out.push_bytes(p.text[p.at..to])
+            p.at = to
+            let step: http.PullStep = if to < p.text.len() { .More } else if p.over { .Done } else { .Wait }
+            if step is .Wait { p.text = []; p.at = 0 }
+            let _ = all.put(meta.request_id, move p)
+            step
+        }
+    }
+    /// Not for a part: the server that puts it into a page of its own may send on all the heads it came with, and these would then say who may frame that page and what it tells of itself.
+    fn on_send(_meta: http.RequestMeta, mut head: http.ResponseHead) { if !(head.content_type() ?? "").starts_with(PART) { serving.add_heads(mut head) } }
+    /// Also when whoever asked went away: its jobs end then.
+    fn on_close(meta: http.RequestMeta, _why: http.StreamCloseReason) {
+        let was = std.sync.Shared.with_mutex(hall.posts) { mut all => all.remove(meta.request_id) is .Some(_) }
+        if was { hall.tell(meta.request_id, .Gone(meta.request_id)) }
+    }
+}
+
+fn others_may(others: [str]) -> http.CorsConfig { http.CorsConfig { allow_origins: others.to_vec(), allow_headers: "content-type, authorization", max_age_secs: .Some(600) } }
+
+/// What a page may do. `strict-dynamic`: a script of ours may load others, as the work of an app, which is Wasm.
+fn policy(nonce: str, framed_by: [str]) -> str {
+    let frames = "frame-ancestors ${if framed_by.is_empty() { "'none'" } else { std.text.join(framed_by.to_vec(), " ") }}"
+    if nonce.is_empty() { frames } else { "script-src 'nonce-$nonce' 'strict-dynamic' 'wasm-unsafe-eval'; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; $frames" }
+}
+
+/// `robots.txt`, `sitemap.xml` and its parts. A service of the app with one of these routes comes before.
+fn for_engines(o: Options, path: str) -> http.Response needs { Addresses, std.sys.Stdio } {
+    if path == "/robots.txt" { return match try ui_html.robots(o.address, o.keep_out, Addresses.listed()) { .Ok(t) => words("text/plain", t), .Err(_) => http.Response.status(404u16) } }
+    if ui_html.site_of(o.address).is_empty() || !Addresses.listed() { return http.Response.status(404u16) }
+    let all = Addresses.pages() catch { e => { std.sys.Stdio.eprintln("ui_server: $path: ${e.why}"); return http.Response.status(503u16).with_header("Retry-After", "600") } }
+    if !o.languages.is_empty() { for i in 0..all.len() { if all[i].languages.is_empty() { all[i].languages = Addresses.languages(all[i].url.split("?")[0]) } } }
+    let part = ui_html.site_map_at(path) ?? 0
+    let got: Result<Option<str>, ui_html.Unlisted> = try { if part == 0 { Option.Some(ui_html.site_map(o.address, all, o.languages)?) } else { ui_html.site_map_part(o.address, all, part, o.languages)? } }
+    match got {
+        .Ok(.Some(t)) => words("application/xml", t)
+        .Ok(.None) => http.Response.status(404u16)
+        .Err(e) => { std.sys.Stdio.eprintln("ui_server: $path: ${e.why}"); http.Response.status(500u16) }
+    }
+}
+fn words(kind: str, text: str) -> http.Response { http.Response.bytes(200u16, std.bytes.of_str(text)).with_content_type("$kind; charset=utf-8").with_header("Cache-Control", "no-cache") }
+
+/// Makes the pages and reads the files. What the app does by hands of its own (`http.WorkerHandler`) stays with those.
+layer Pages(hall: Hall, o: Options): http.WorkerHandler needs { http.WorkerHandler, Addresses, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id != PAGE && meta.route_id != ROOT {
+            return match http.WorkerHandler.handle(meta, mut req, body) {
+                .Reply(r) => { let r = r; if !o.others.is_empty() { req.apply_cors(mut r, others_may(o.others)) }; .Reply(r) }
+                other => other
+            }
+        }
+        let path = std.bytes.to_str(req.path()) ?? "/"
+        // A folder may have a file with the name of a part, if nobody lists the pages.
+        if path == "/robots.txt" || path == "/sitemap.xml" || ui_html.site_map_at(path) is .Some(_) && Addresses.listed() { return .Reply(for_engines(o, path)) }
+        if is_file(path) {
+            let r = file(o.folder, path, req, stays(o, path, std.bytes.to_str(req.query()) ?? ""))
+            if !o.others.is_empty() { req.apply_cors(mut r, others_may(o.others)) }
+            return .Reply(r)
+        }
+        let size = part_size(req.header("Accept") ?? "")
+        let part = size is .Some(_)
+        // A script that asks for what is not there is not to read a page instead. Whoever sends no such header gets one.
+        if !part && (req.header("Sec-Fetch-Dest") ?? "document") is "empty" { return .Reply(http.Response.status(404u16)) }
+        let query = std.bytes.to_str(req.query()) ?? ""
+        let reads = req.header("Accept-Language") ?? ""
+        let site = ui_html.Languages { all: o.languages.clone() }
+        let to = way(site, o.lang, Asked { path, query: query.clone(), cookie: req.header("Cookie") ?? "", reads: reads.clone(), from: came_from(req.header("Sec-Fetch-Site"), req.header("Referer") ?? "", req.header("Host") ?? ""), part })
+        let keeps: Option<str> = if to.keeps is .Some(l) { .Some(chosen_said(l, o.address.starts_with("https://"))) } else { .None }
+        if to.leads is .Some((status, at)) {
+            let r = http.Response.status(status).with_header("Location", at).with_header("Cache-Control", "no-store").with_header("Vary", SPOKEN)
+            return .Reply(if keeps is .Some(k) { r.with_header("Set-Cookie", k) } else { r })
+        }
+        let path = to.path.clone()
+        let url = if query.is_empty() { path.clone() } else { "$path?$query" }
+        let before = site.before(to.lang)
+        // A part goes by the addresses of the page around it.
+        let languages = if part || o.languages.is_empty() { ui_html.Languages {} } else { ui_html.Languages { now: to.lang.clone(), here: Addresses.languages(path), locale: locale_of(to.lang, reads), ..site.clone() } }
+        let id = meta.request_id
+        // Whose scripts run in somebody else's page is for that page to say.
+        let nonce = if o.strict && !part { std.enc.base64_str((std.sys.Random.bytes(16) catch { _ => return .Reply(http.Response.status(500u16)) }).view_of(), .Standard) } else { "" }
+        let zstd = accepts(req, "zstd")
+        std.sync.Shared.with_mutex(hall.posts) { mut all => let _ = all.put(id, Post {}) }
+        let seen = std.sync.Shared.new(std.sync.WaitFlag.new())
+        let who = visitor(req, to.lang, if o.languages.is_empty() { "" } else { locale_of(to.lang, reads) })
+        if size is .Some((w, h)) { who.width = w; who.height = h }
+        hall.tell(id, .Came(Ask { id, url, who, nonce: nonce.clone(), zstd, part, pictures: if part { pictures_at(o, req.header("Host") ?? "") } else { "/assets/" }, seen: seen.share(), languages }))
+        let came = seen.with() { f => f.wait_timeout(std.num.max(o.patience.ns, 0).to_u64() + 1_000_000_000) }
+        std.sync.Shared.release(move seen)
+        let first = std.sync.Shared.with_mutex(hall.posts) { mut all =>
+            let .Some(p) = move all.remove(id) else { return (Option<Head>.None, false, Vec<u8>.new()) }
+            let whole = p.over
+            let text: Vec<u8> = if whole { std.mem.take(mut p.text) } else { [] }
+            let head = p.head.clone()
+            if !whole { let _ = all.put(id, move p) }
+            (head, whole, text)
+        }
+        let (head, whole, text) = move first
+        match head {
+            // A browser keeps the first kind for ever unless it is told how long, and nobody could take a mistake back.
+            .Some(.Leads(to, for_good)) => .Reply(http.Response.status(if for_good { 308u16 } else { 307u16 }).with_header("Location", "$before$to").with_header("Cache-Control", if for_good { "max-age=86400" } else { "no-store" }))
+            .Some(.Page(status)) => if whole { 
+                    let r = http.Response.bytes(status, move text)
+                    for (name, value) in page_heads(nonce, zstd, part, o.framed_by, !o.languages.is_empty(), keeps) { r = r.with_header(name, value) }
+                    if part { r = r.with_content_type("$PART; charset=utf-8"); if !o.others.is_empty() { req.apply_cors(mut r, others_may(o.others)) } }
+                    .Reply(r)
+                } else { .Pull { head: page_head(status, nonce, zstd, o.framed_by, !o.languages.is_empty(), keeps) } }
+            .Some(.Unreadable) => .Reply(http.Response.status(500u16))
+            .None => { if came { .Abort } else { .Reply(http.Response.status(503u16)) } }
+        }
+    }
+}
+
+/// What an answer goes by where there are several languages, besides how it is packed.
+const SPOKEN: str = "Accept-Language, Cookie"
+fn page_heads(nonce: str, zstd: bool, part: bool, framed_by: [str], spoken: bool = false, keeps: Option<str> = .None) -> Vec<(str, str)> {
+    // A proxy is not to wait for the end of it.
+    let out = [("Content-Type", "text/html; charset=utf-8"), ("Cache-Control", "no-store"), ("Vary", if spoken { "Accept-Encoding, Accept, $SPOKEN" } else { "Accept-Encoding, Accept" }), ("X-Accel-Buffering", "no")]
+    if zstd { out.push(("Content-Encoding", "zstd")) }
+    if keeps is .Some(k) && !part { out.push(("Set-Cookie", k.clone())) }
+    // What a part may do, the page says that it is put into.
+    if !part { out.push(("Content-Security-Policy", policy(nonce, framed_by))) }
+    out
+}
+fn page_head(status: u16, nonce: str, zstd: bool, framed_by: [str], spoken: bool, keeps: Option<str>) -> http.ResponseHead {
+    let h = http.ResponseHead.new(status)
+    try { for (name, value) in page_heads(nonce, zstd, false, framed_by, spoken, keeps) { h = if name == "Content-Type" { h.with_content_type(value)? } else { h.with_header(name, value)? } }; h } catch { _ => http.ResponseHead.ok() }
+}
+/// Whether the browser reads what is packed in this way.
+fn accepts(req: http.Request, coding: str) -> bool { (req.header("Accept-Encoding") ?? "").split(",").any({ w => w.trim() == coding }) }
+
+/// What asks for a page as a part of another one, in `Accept`, with the size it will have: "application/vnd.blood.part; width=500; height=420". Without a size it is as an element without one.
+const PART: str = "application/vnd.blood.part"
+fn part_size(accept: str) -> Option<(f64, f64)> {
+    for one in accept.split(",") {
+        let words: Vec<str> = [w.trim().clone() for w in one.split(";")]
+        if words[0] != PART { continue }
+        let (width, height) = (600.0f64, 480.0f64)
+        for w in words {
+            if w.starts_with("width=") { width = side(w["width=".len()..w.len()]) ?? width }
+            if w.starts_with("height=") { height = side(w["height=".len()..w.len()]) ?? height }
+        }
+        return .Some((width, height))
+    }
+    .None
+}
+fn side(text: str) -> Option<f64> { let n = std.num.parse_i64(text) ?? 0; if n > 0 && n <= 10_000 { .Some(n.to_f64()) } else { .None } }
+
+/// As `scripts/web.py serve` has it: no page has a point in the last part of its address.
+fn is_file(path: str) -> bool { let last = ""; for p in path.split("/") { last = p.clone() }; last.contains(".") }
+
+/// Whether what is asked for is a picture with the mark of what is in it now. One with another mark is of a page from before or after this server, and nobody is to keep it under that.
+fn stays(o: Options, path: str, query: str) -> bool {
+    if !path.starts_with("/assets/") || !query.starts_with("v=") { return false }
+    let .Some(assets) = o.assets else { return false }
+    let name = ""
+    std.enc.push_percent_decode_lossy(mut name, path[8..path.len()])
+    assets.mark_of(name) == .Some(query[2..query.len()].clone())
+}
+
+/// Where the pictures are for a page of another site. `host` is what the browser says, and goes into html: nothing if it is no name of a machine.
+fn pictures_at(o: Options, host: str) -> str {
+    if !o.address.is_empty() { return "${if o.address.ends_with("/") { o.address[0..o.address.len() - 1].clone() } else { o.address.clone() }}/assets/" }
+    if host.is_empty() { return "" }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        if !((c >= 48u8 && c <= 58u8) || (c >= 65u8 && c <= 91u8) || c == 93u8 || (c >= 97u8 && c <= 122u8) || c == 45u8 || c == 46u8) { return "" }
+    }
+    // The page is asked for in the same way as this server, or the browser would refuse it.
+    "//$host/assets/"
+}
+
+fn file(folder: str, path: str, req: http.Request, stays: bool) -> http.Response needs { std.sys.Fs } {
+    let options = http.FileOptions { cache_control: .Some(if stays { "public, max-age=31536000, immutable" } else { "no-cache" }), max_buffered_bytes: MOST }
+    // `scripts/web.py build` puts them beside it.
+    if req.header("Range") is .None {
+        for (coding, end) in [("br", "br"), ("gzip", "gz")] {
+            if !accepts(req, coding) { continue }
+            let small = http.serve_file(std.path.OsPath.from_str(folder), "$path.$end", req, options)
+            if small.status == 200u16 || small.status == 304u16 { return small.with_content_type(type_of(path)).with_header("Content-Encoding", coding).with_header("Vary", "Accept-Encoding") }
+        }
+    }
+    http.serve_file(std.path.OsPath.from_str(folder), path, req, options).with_header("Vary", "Accept-Encoding")
+}
+const MOST: u64 = 67_108_864
+fn type_of(path: str) -> str { if path.ends_with(".wasm") { "application/wasm" } else if path.ends_with(".js") { "text/javascript; charset=utf-8" } else if path.ends_with(".css") { "text/css; charset=utf-8" } else { "application/octet-stream" } }
+
+/// The size of the window nobody tells: a telephone says that it is one.
+fn visitor(req: http.Request, lang: str, locale: str) -> ui_site.Visitor {
+    let phone = (req.header("Sec-CH-UA-Mobile") ?? "") == "?1" || (req.header("User-Agent") ?? "").contains("Mobile")
+    let who = ui_site.Visitor { lang: lang.clone(), locale: locale.clone(), cookie: req.header("Cookie") ?? "" }
+    if phone { who.width = 390.0; who.by_touch = true }
+    who
+}
+
+/// Why it does not serve, or stopped before it was told to.
+@derive(Eq, Show)
+pub struct Wrong { pub why: str }
+
+/// Those that `scripts/web.py build` put beside the app. An app without any has no list of them.
+fn assets_in(folder: str) -> Option<ui_host.Assets> needs { std.sys.Fs } fails { Wrong } {
+    let list = std.sys.Fs.read_text("$folder/assets/assets.json") catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        std.sys.IoError { path, kind } => fail Wrong { why: "$path: $kind" }
+        _ => fail Wrong { why: "$folder/assets/assets.json is no text" }
+    }
+    .Some(ui_host.Assets.read("/assets", list) catch { ui_host.BadAssets { why } => fail Wrong { why: "$folder/assets/assets.json: $why" } })
+}
+
+/// Until SIGINT or SIGTERM: what is under way then has five seconds to end. `begin` is the app before anything happened, for one who asks.
+pub fn serve<M: ui.Component<Msg, Cmd, Work> + std.Storable, Msg: crossing.Wire, Cmd: std.Storable, Work: crossing.Wire + std.Storable>(o: Options, begin: |ui_site.Visitor| -> M from {}) needs { Works, Addresses, http.App, http.WorkerHandler, serving.Ready, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { Wrong } {
+    if ui_html.site_of(o.address).is_empty() { std.sys.Stdio.eprintln("ui_server: ${if o.address.is_empty() { "there is no" } else { "\"${o.address}\" is no" }} `address` of this site, so its pages have no canonical address and nothing to share them with") }
+    else if !ui_html.is_root(o.address) { std.sys.Stdio.eprintln("ui_server: \"${o.address}\" is not the root of its domain, so there is no robots.txt here, where nobody would read it: the one at the root has to name ${ui_html.site_of(o.address)}/sitemap.xml. Links, files and ways to other pages are written as if it were the root: give it a domain of its own") }
+    // Rather now than when the first search engine comes.
+    if ui_html.is_root(o.address) { if (try ui_html.robots(o.address, o.keep_out, false)) is .Err(e) { fail Wrong { why: "robots.txt: ${e.why}" } } }
+    let o = if o.assets is .Some(_) { o.clone() } else { Options { assets: assets_in(o.folder)?, ..o.clone() } }
+    if wrong_languages(o.languages) is .Some(why) { fail Wrong { why: "languages: $why" } }
+    if o.languages.len() > 1 { for l in o.languages {
+        // An app that takes any address there takes this one too, and nobody can tell whether it means it.
+        if has_page<M, Msg, Cmd, Work>("/$l", begin) {
+            if !has_page<M, Msg, Cmd, Work>("/${l}-no-such-page", begin) { fail Wrong { why: "languages: the app has a page at \"/$l\", where the pages in that language are" } }
+            std.sys.Stdio.eprintln("ui_server: the app takes any address of one word, so nobody will see what it has at \"/$l\": there are the pages in that language")
+        }
+    } }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { std.sys.IoError { kind, .. } => fail Wrong { why: "signals: $kind" } }
+    defer signals.close() ?? ()
+    let (server, handle) = http.BoundServer.bind(http.ServerConfig { addr: if o.to_all { http.ANY_ADDR } else { http.LOOPBACK }, port: o.port }) catch { std.sys.IoError { kind, .. } => fail Wrong { why: "port ${o.port}: $kind" } }
+    defer handle.release()
+    let hall = Hall.new(o.desks)
+    let lines: Vec<ui_work.Line<Task, Answer>> = [ui_work.Line.new() for _ in 0..o.desks]
+    let ended: Result<(), str> = open<M, Msg, Cmd, Work>(0, hall, lines, o, move server, handle, signals, begin)
+    for l in move lines { l.close() }
+    hall.close()
+    if ended is .Err(why) { fail Wrong { why } }
+}
+
+/// Whether the app has a page at this address, as far as it says at once.
+fn has_page<M: ui.Component<Msg, Cmd, Work> + std.Storable, Msg: crossing.Wire, Cmd: std.Storable, Work: crossing.Wire + std.Storable>(url: str, begin: |ui_site.Visitor| -> M from {}) -> bool {
+    let who = ui_site.Visitor {}
+    match move ui_site.Going.begin<M, Msg, Cmd, Work>(begin(who), url, who, { _c => .None }) { .Some(g) => g.url == url && !g.card.nowhere, .None => false }
+}
+
+/// The desks from `i` on, each inside the one before: a `fork` in a loop cannot have `begin`, see docs/blood_issues/001.
+fn open<M: ui.Component<Msg, Cmd, Work> + std.Storable, Msg: crossing.Wire, Cmd: std.Storable, Work: crossing.Wire + std.Storable>(i: u64, hall: Hall, lines: Vec<ui_work.Line<Task, Answer>>, o: Options, move server: http.BoundServer, handle: http.ServerHandle, signals: std.sys.SignalWatcher, begin: |ui_site.Visitor| -> M from {}) -> Result<(), str> needs { Works, Addresses, http.App, http.WorkerHandler, serving.Ready, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    scope {
+        let desk = fork { attend<M, Msg, Cmd, Work>(hall, hall.doors[i], lines[i], o, handle, begin) }
+        let hands = fork { labour(hall.doors[i], lines[i], o.jobs) }
+        let ran = if i + 1 < o.desks { open<M, Msg, Cmd, Work>(i + 1, hall, lines, o, move server, handle, signals, begin) } else {
+            let ran = connected(hall, o, move server, signals)
+            for d in hall.doors { d.close() }
+            ran
+        }
+        desk.join_ok()
+        hands.join_ok()
+        ran
+    }
+}
+
+/// The connections, on this thread, and the hands that wait for the desks. `serving` has the log, `/healthz`, `/readyz`, and the end at once for who asks twice.
+fn connected(hall: Hall, o: Options, move server: http.BoundServer, signals: std.sys.SignalWatcher) -> Result<(), str> needs { Addresses, http.App, http.WorkerHandler, serving.Ready, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    provide { Doors(hall, o.others.clone()), serving.Access, Pages(hall, o) } { try { serving.serve_on_signals(move server, signals, serving.Options { hands: 32, at_once: 512, most: MOST })?; .Ok(()) } catch {
+        std.sys.IoError { path, kind } => .Err(if path.is_empty() { "the network: ${kind.message()}" } else { "$path: ${kind.message()}" })
+        http.RouteConflict.Duplicate { path, .. } => .Err("two services have the route $path")
+        http.RouteConflict.AmbiguousParam { first_path, second_path, .. } => .Err("the routes $first_path and $second_path differ in the name of a part only")
+        http.RouteConflict.AmbiguousAffix { first_path, second_path, .. } => .Err("the routes $first_path and $second_path are hard to tell apart")
+        http.RouteConflict.InvalidPattern { path, reason, .. } => .Err("the route $path: $reason")
+        http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => .Err("there are too many routes, or two with one number")
+    } }
+}

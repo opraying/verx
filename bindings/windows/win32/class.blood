@@ -1,0 +1,200 @@
+/// Objects of one's own that Windows calls: classes whose methods are functions in Blood.
+///
+///     let c = win32.Class.new()
+///     shell.IFileDialogEvents.when_file_ok(mut c, { this, dialog => try check(dialog) })
+///     let events = c.finish()?.make<shell.IFileDialogEvents>()?
+///     defer events.release()
+///     let cookie = dialog.get().advise(events.get())?
+///
+/// With its first `when_…` the class has the interface, and what that is made from. `implement` is for one that nothing is
+/// answered of. A method without an answer says `E_NOTIMPL`; where it cannot say so, `finish` tells that it is missing.
+///
+/// Windows calls such a method whenever it likes and wants the answer at once, also while the closure of the loop is at work.
+/// It therefore takes nothing from around it but constants: what it needs to know is kept with the object, by `set_state`.
+/// One that does take something stops the program with `callback_off_thread` when it is first called.
+///
+/// A method that may fail gives a `Result`. `try` makes one of a call, or of several in braces.
+namespace win32
+
+/// A class not yet in use. What goes wrong while it is put together comes out of `finish`.
+pub linear struct Class { priv plan: u64, priv wrong: Option<(Mistake, str)>, priv asked: Vec<Asked> }
+
+struct Asked { of: Guid, at: u32, name: str }
+
+@derive(Copy, Eq, Show)
+pub enum Mistake {
+    AnsweredTwice,
+    /// A method has to be answered that cannot say that it is not.
+    Unanswered,
+    /// It has no interface.
+    Empty,
+}
+
+@derive(Eq, Show) pub struct ClassError { pub why: Mistake, pub what: str }
+
+/// A finished class. Classes last as long as the process, and one may be kept with an object of another: see `set_state`.
+@derive(Copy, bind.Pack) pub struct Made { priv plan: u64 }
+
+pub shareable extern service Classes {
+    priv fn new_raw() -> u64 = "blood_win32_class_new"
+    priv fn implement_raw(plan: u64, iid: Guid, above: Guid, count: u32) -> i32 = "blood_win32_class_implement"
+    priv fn has(plan: u64, iid: Guid, at: u32) -> i32 = "blood_win32_class_has"
+    priv fn when_gone_raw(plan: u64, f: |Ref| -> ()) = "blood_win32_class_when_gone"
+    priv fn any_thread_raw(plan: u64) = "blood_win32_class_any_thread"
+    priv fn hand_on_raw(plan: u64, iid: Guid, by: Ref) = "blood_win32_class_hand_on"
+    priv fn finish_raw(plan: u64) -> i32 = "blood_win32_class_finish"
+    priv fn make_raw(plan: u64, iid: Guid, mut to: Option<Ref>) -> i32 = "blood_win32_class_make"
+    priv fn set_state_raw(this: Ref, bytes: [u8]) -> i32 = "blood_win32_class_set_state"
+    priv fn state_raw(this: Ref, mut to: [u8]) -> i64 = "blood_win32_class_state"
+    priv fn place(@ptr of: [u64]) -> u64 = "blood_win32_class_place"
+    /// How many objects of such classes there are, to find those that nobody ended.
+    fn alive() -> u32 = "blood_win32_class_alive"
+}
+
+pub fn Class.new() -> Class needs { Classes } { Class { plan: Classes.new_raw(), wrong: .None, asked: [] } }
+
+/// For the generated `when_…` functions.
+pub fn Class.plan(c: Class) -> u64 { c.plan }
+
+/// For the generated `implement` functions: `count` methods, with those of what it is made `from`. False if the class has it.
+pub fn Class.add(mut c: Class, iid: Guid, from: Guid, count: u32) -> bool needs { Classes } { Classes.implement_raw(c.plan, iid, from, count) != 0 }
+
+/// For the same: a method that has to be answered.
+pub fn Class.asks(mut c: Class, of: Guid, at: u32, name: str) { c.asked.push(Asked { of, at, name: name.clone() }) }
+
+/// Keeps the first thing that is wrong.
+pub fn Class.note(mut c: Class, ok: i32, what: str) { if ok == 0 && c.wrong is .None { c.wrong = .Some((.AnsweredTwice, what.clone())) } }
+
+/// Its objects may be called from any thread. The answers have to be fit for that.
+pub fn Class.any_thread(mut c: Class) needs { Classes } { Classes.any_thread_raw(c.plan) }
+
+/// `by` answers for the interface `T` of all its objects.
+pub fn Class.hand_on<T: Interface>(mut c: Class, move by: Owned<T>) needs { Classes } { Classes.hand_on_raw(c.plan, T.iid(), by.into_ref()) }
+
+/// Runs when the last reference to an object ends, once for each. Its state is still there.
+@inline
+pub fn Class.when_gone(mut c: Class, f: |IUnknown| -> ()) needs { Classes } { Classes.when_gone_raw(c.plan, { this => f(Interface.wrap(this)) }) }
+
+pub fn Class.finish(move c: Class) -> Made needs { Classes } fails { ClassError } {
+    let Class { plan, wrong, asked } = c
+    if wrong is .Some(w) { fail ClassError { why: w.0, what: w.1.clone() } }
+    if Classes.finish_raw(plan) == 0 { fail ClassError { why: .Empty, what: "" } }
+    for a in asked { if Classes.has(plan, a.of, a.at) == 0 { fail ClassError { why: .Unanswered, what: a.name.clone() } } }
+    Made { plan }
+}
+
+/// A new object, by an interface that the class has.
+pub fn Made.make<T: Interface>(m: Made) -> Owned<T> needs { Classes } fails { Error } {
+    let out: Option<Ref> = .None
+    check(Classes.make_raw(m.plan, T.iid(), mut out))?
+    made<T>(out)?
+}
+
+/// Keeps something of yours with an object of your own class, until it goes away or gets another: any struct or enum with
+/// `@derive(bind.Pack)`, texts and lists in it too. It is a copy. False for an object of another's.
+pub fn set_state<S: bind.Pack, T: Interface>(this: T, state: S) -> bool needs { Classes } {
+    let out: Vec<u8> = []
+    state.pack(mut out.items)
+    Classes.set_state_raw(Interface.handle(this), out) != 0
+}
+
+/// What `set_state` was given last. None if that was nothing, or no `S`.
+pub fn state<S: bind.Pack, T: Interface>(this: T) -> Option<S> needs { Classes } {
+    let all: Vec<u8> = []
+    loop {
+        let size = Classes.state_raw(Interface.handle(this), mut all)
+        if size < 0 { return .None }
+        if size.to_u64() == all.len() { return unpacked<S>(all) }
+        all = [0 for _ in 0..size.to_u64()]
+    }
+}
+
+fn unpacked<S: bind.Pack>(all: [u8]) -> Option<S> {
+    try {
+        let r = bind.reader(all)?
+        let out: S = bind.Pack.unpack(all, mut r)?
+        bind.finished(all, r)?
+        Option.Some(out)
+    } catch {
+        std.Malformed { .. } => .None
+        bind.TooLarge { .. } => .None
+    }
+}
+
+// For the generated `when_…` functions
+
+/// Puts what a method answers where C wants it, which may be nowhere.
+pub fn put<T: std.Copy>(at: u64, move value: T) needs { std.Unsafe } { if at != 0 { std.ffi.MutPtr.from_raw<T>(at).write(move value) } }
+
+/// An object with its reference, which is C's from then on.
+pub fn put_object<T: Interface>(at: u64, move o: Owned<T>) needs { Runtime, Unknown, std.Unsafe } {
+    if at == 0 { o.release() } else { put(at, o.into_ref()) }
+}
+
+pub fn put_some<T: Interface>(at: u64, move o: Option<Owned<T>>) needs { Runtime, Unknown, std.Unsafe } {
+    match move o {
+        .Some(it) => put_object(at, it)
+        .None => put(at, 0u64)
+    }
+}
+
+/// An object by the interface that was asked for, or the number of the error that it has none such.
+pub fn put_as<T: Interface>(at: u64, iid: Guid, move o: Owned<T>) -> i32 needs { Runtime, Unknown, std.Unsafe } {
+    let r = Interface.handle<T>(o.get())
+    let out: Option<Ref> = .None
+    let code = Unknown.query(method(r, 0), r, iid, mut out)
+    o.release()
+    put(at, out ?? Ref.NONE)
+    code
+}
+
+/// A text that C frees.
+pub fn put_text(at: u64, text: str) needs { Runtime, std.Unsafe } {
+    if at == 0 { return }
+    let units = wide(text)
+    let room = Runtime.reserve(units.len() * 2)
+    let _ = Runtime.write_units(room, units, units.len() * 2)
+    put(at, room)
+}
+
+pub fn put_bstr(at: u64, text: str) needs { Runtime, std.Unsafe } { if at != 0 { put(at, bstr(text)) } }
+
+/// As many as there is room for.
+pub fn put_all<T: std.Copy>(at: u64, room: u64, values: [T]) needs { std.Unsafe } {
+    if at == 0 { return }
+    for i in 0..std.num.min(room, values.len()) { std.ffi.MutPtr.from_raw<T>(at).write_at(i, values[i].clone()) }
+}
+
+/// A text for a room of C's that takes so many units, with a zero at its end in any case.
+pub fn put_text_in(at: u64, room: u64, text: str) needs { std.Unsafe } {
+    if at == 0 || room == 0 { return }
+    let units = std.utf16.utf8_to_utf16(text)
+    let n = std.num.min(units.len(), room - 1)
+    put_all<u16>(at, n, units)
+    std.ffi.MutPtr.from_raw<u16>(at).write_at(n, 0)
+}
+
+/// So many of them from an address, which may be none.
+pub fn row<T: std.Copy>(address: u64, count: u64) -> Vec<T> needs { std.Unsafe } {
+    if address == 0 { return [] }
+    [std.ffi.Ptr.from_raw<T>(address).read_at(i) for i in 0..count]
+}
+
+/// What is at an address, or `none` if that is no address.
+pub fn seen<T: std.Copy>(address: u64, move none: T) -> T needs { std.Unsafe } { if address == 0 { none } else { at<T>(address) } }
+
+/// A struct that came in the room of a number.
+pub fn from_bits<T: std.Copy>(bits: u64) -> T needs { Classes, std.Unsafe } {
+    let room: [u64; 1] = [bits]
+    at<T>(Classes.place(room))
+}
+
+/// A text of Automation that is only lent.
+pub fn bstr_at(at: u64) -> str needs { Runtime } { if at == 0 { "" } else { units_at(at, Runtime.bstr_units(at).to_u64()) } }
+
+pub fn wrap_some<T: Interface>(r: Option<Ref>) -> Option<T> {
+    match r {
+        .Some(x) => .Some(Interface.wrap<T>(x))
+        .None => .None
+    }
+}

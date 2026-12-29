@@ -1,0 +1,389 @@
+/// Canvases: drawn by `ui_paint_ca` into BGRA8 sRGB `IOSurface`s in turn (zero-copy `CALayer.contents`),
+/// with fallback to a persistent `CGBitmapContext` when `IOSurface` is unavailable.
+/// Ported from `appkit_canvas.mbt` of mbt-ui-host.
+namespace ui_appkit
+
+pub extern service IoSurfaceSys {
+    fn align_property(property: objc.Ref, value: u64) -> u64 = "IOSurfaceAlignProperty"
+    fn create(properties: objc.Ref) -> Option<objc.Ref> = "IOSurfaceCreate"
+    fn lock(surface: objc.Ref, options: u32, seed: Option<std.ffi.Ptr<u32>>) -> i32 = "IOSurfaceLock"
+    fn unlock(surface: objc.Ref, options: u32, seed: Option<std.ffi.Ptr<u32>>) -> i32 = "IOSurfaceUnlock"
+    fn base_address(surface: objc.Ref) -> Option<std.ffi.Ptr<u8>> = "IOSurfaceGetBaseAddress"
+    fn bytes_per_row(surface: objc.Ref) -> u64 = "IOSurfaceGetBytesPerRow"
+    fn set_value(surface: objc.Ref, key: objc.Ref, value: objc.Ref) = "IOSurfaceSetValue"
+    fn is_in_use(surface: objc.Ref) -> u8 = "IOSurfaceIsInUse"
+    fn bitmap_create(data: Option<std.ffi.Ptr<u8>>, width: u64, height: u64, bpc: u64, bpr: u64, space: Option<objc.Ref>, info: u32) -> Option<objc.Ref> = "CGBitmapContextCreate"
+    fn ctx_flush(ctx: objc.Ref) = "CGContextFlush"
+    fn memset(dst: std.ffi.Ptr<u8>, byte: i32, len: u64) -> std.ffi.Ptr<u8> = "memset"
+}
+
+/// `kCGImageAlphaPremultipliedFirst (2) | kCGBitmapByteOrder32Little (8192)` — BGRA8 on little-endian Apple.
+const BGRA8_PREMUL: u32 = 8194u32
+
+/// What a canvas shows, the layer it is in, the `IOSurface` shown and those to draw on next (the one shown last at the end), fallback bitmap context,
+/// and the size, scale and color it was drawn for.
+struct Easel {
+    drawing: ui_host.Drawing = ui_host.Drawing {},
+    layer: Option<objc.Ref> = .None,
+    drawn: Option<(f64, f64, f64, u32)> = .None,
+    surf_front: Option<objc.Ref> = .None,
+    surf_rest: Vec<objc.Ref> = [],
+    surf_w: u64 = 0,
+    surf_h: u64 = 0,
+    ctx: Option<objc.Ref> = .None,
+    ctx_w: u64 = 0,
+    ctx_h: u64 = 0,
+    layer_ready: bool = false,
+    layer_x: f64 = 0.0,
+    layer_y: f64 = 0.0,
+    layer_w: f64 = 0.0,
+    layer_h: f64 = 0.0,
+    layer_scale: f64 = 0.0,
+}
+
+fn AppKitHost.drop_canvas(mut h: AppKitHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    if at >= h.sheets.len() { return }
+    if h.sheets[at].surf_front is .Some(s) {
+        objc.Objects.release(s)
+        h.sheets[at].surf_front = .None
+    }
+    for s in std.mem.take(mut h.sheets[at].surf_rest) { objc.Objects.release(s) }
+    h.sheets[at].surf_w = 0
+    h.sheets[at].surf_h = 0
+    if h.sheets[at].ctx is .Some(c) {
+        objc.Objects.release(c)
+        h.sheets[at].ctx = .None
+        h.sheets[at].ctx_w = 0
+        h.sheets[at].ctx_h = 0
+    }
+}
+
+fn put_iosurface_num(dict: foundation.NsMutableDictionary, key: objc.Ref, val: i64) needs { Kit } {
+    let n = foundation.NsNumber.with_integer(val)
+    dict.set_object_for_key(n.handle().to<foundation.NsObject>(), key.to<foundation.NsString>())
+    n.release()
+}
+
+/// Allocate a 32-bpp `'BGRA'` `IOSurface` tagged with `kCGColorSpaceSRGB`.
+fn create_bgra8_srgb_iosurface(w_px: u64, h_px: u64) -> Option<objc.Ref> needs { Kit } {
+    if w_px == 0 || h_px == 0 { return .None }
+    let .Some(k_w) = objc.Objects.constant(c"kIOSurfaceWidth") else { return .None }
+    let .Some(k_h) = objc.Objects.constant(c"kIOSurfaceHeight") else { return .None }
+    let .Some(k_bpe) = objc.Objects.constant(c"kIOSurfaceBytesPerElement") else { return .None }
+    let .Some(k_bpr) = objc.Objects.constant(c"kIOSurfaceBytesPerRow") else { return .None }
+    let .Some(k_sz) = objc.Objects.constant(c"kIOSurfaceAllocSize") else { return .None }
+    let .Some(k_fmt) = objc.Objects.constant(c"kIOSurfacePixelFormat") else { return .None }
+    let .Some(k_cs) = objc.Objects.constant(c"kIOSurfaceColorSpace") else { return .None }
+    let min_bpr = w_px * 4
+    let aligned = IoSurfaceSys.align_property(k_bpr, min_bpr)
+    let bpr = if aligned < min_bpr { min_bpr } else { aligned }
+    let alloc_size = bpr * h_px
+    let dict = foundation.NsMutableDictionary.new()
+    put_iosurface_num(dict.get(), k_w, w_px.to_i64())
+    put_iosurface_num(dict.get(), k_h, h_px.to_i64())
+    put_iosurface_num(dict.get(), k_bpe, 4i64)
+    put_iosurface_num(dict.get(), k_bpr, bpr.to_i64())
+    put_iosurface_num(dict.get(), k_sz, alloc_size.to_i64())
+    put_iosurface_num(dict.get(), k_fmt, 0x42475241i64)
+    let created = IoSurfaceSys.create(dict.handle())
+    dict.release()
+    if created is .Some(surf) {
+        if objc.Objects.constant(c"kCGColorSpaceSRGB") is .Some(srgb) {
+            IoSurfaceSys.set_value(surf, k_cs, srgb)
+        }
+        .Some(surf)
+    } else {
+        .None
+    }
+}
+
+/// As many surfaces as a canvas has at most.
+const SURFACES: u64 = 4
+
+/// A surface to draw on that is not on the screen, as in `ui_uikit`. The one shown before may still be there: to wipe it would be a
+/// flash. The one shown just before may be on its way there without the system saying so, and is only taken when there may be no more.
+fn AppKitHost.spare_surface(mut h: AppKitHost, at: u64, w_px: u64, h_px: u64) -> Option<objc.Ref> needs { Kit } {
+    let count = h.sheets[at].surf_rest.len()
+    for i in 0..count {
+        if i + 1 == count && count + 1 < SURFACES { break }
+        let s = h.sheets[at].surf_rest[i]
+        if IoSurfaceSys.is_in_use(s) == 0u8 { h.sheets[at].surf_rest.retain({ r => r != s }); return .Some(s) }
+    }
+    if count + 1 < SURFACES { return create_bgra8_srgb_iosurface(w_px, h_px) }
+    let oldest = h.sheets[at].surf_rest[0]
+    h.sheets[at].surf_rest.retain({ r => r != oldest })
+    .Some(oldest)
+}
+
+fn AppKitHost.paint_canvas_ctx(
+    mut h: AppKitHost,
+    cg_ctx: coregraphics.CgContext,
+    drawing: ui_host.Drawing,
+    width: f64,
+    height: f64,
+    scale: f64,
+    s: fabric.NodeVisuals,
+    clear: bool,
+) needs { Kit } {
+    let has_text = drawing.marks.any({ m => m is .Text(_) })
+    if has_text {
+        let native = appkit.NsGraphicsContext.graphics_context_with_cg_context(cg_ctx, true)
+        let before = appkit.NsGraphicsContext.current_context()
+        appkit.NsGraphicsContext.set_current_context(.Some(native.get()))
+        ui_paint_ca.paint_on_opts(cg_ctx, drawing, width, height, scale, s.text_color, clear) { _c, t => h.letter_in_current(t, s) }
+        if before is .Some(b) { appkit.NsGraphicsContext.set_current_context(.Some(b.get())) } else { appkit.NsGraphicsContext.set_current_context(.None) }
+        if move before is .Some(b) { b.release() }
+        native.release()
+    } else {
+        ui_paint_ca.paint_on_opts(cg_ctx, drawing, width, height, scale, s.text_color, clear) { _c, _t => () }
+    }
+}
+
+fn AppKitHost.render_to_iosurface(
+    mut h: AppKitHost,
+    surf: objc.Ref,
+    w_px: u64,
+    h_px: u64,
+    drawing: ui_host.Drawing,
+    width: f64,
+    height: f64,
+    scale: f64,
+    s: fabric.NodeVisuals,
+) -> bool needs { Kit } {
+    if IoSurfaceSys.lock(surf, 0u32, .None) != 0 { return false }
+    let .Some(base) = IoSurfaceSys.base_address(surf) else {
+        let _ = IoSurfaceSys.unlock(surf, 0u32, .None)
+        return false
+    }
+    let bpr = IoSurfaceSys.bytes_per_row(surf)
+    if bpr < w_px * 4 {
+        let _ = IoSurfaceSys.unlock(surf, 0u32, .None)
+        return false
+    }
+    let _ = IoSurfaceSys.memset(base, 0i32, bpr * h_px)
+    let space = h.srgb_space()
+    let .Some(cg_ctx_ref) = IoSurfaceSys.bitmap_create(.Some(base), w_px, h_px, 8, bpr, space, BGRA8_PREMUL) else {
+        let _ = IoSurfaceSys.unlock(surf, 0u32, .None)
+        return false
+    }
+    h.paint_canvas_ctx(cg_ctx_ref.to<coregraphics.CgContext>(), drawing, width, height, scale, s, false)
+    IoSurfaceSys.ctx_flush(cg_ctx_ref)
+    objc.Objects.release(cg_ctx_ref)
+    let _ = IoSurfaceSys.unlock(surf, 0u32, .None)
+    true
+}
+
+fn AppKitHost.present_canvas(
+    mut h: AppKitHost,
+    node: u32,
+    layer: objc.Ref,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    scale: f64,
+    contents: Option<objc.Ref>,
+) needs { Kit } {
+    let at = node.to_u64()
+    let need_geom = !h.sheets[at].layer_ready
+        || h.sheets[at].layer_x != x
+        || h.sheets[at].layer_y != y
+        || h.sheets[at].layer_w != width
+        || h.sheets[at].layer_h != height
+        || h.sheets[at].layer_scale != scale
+    ui_paint_ca.at_once() { =>
+        let l = layer.to<quartzcore.CaLayer>()
+        if need_geom {
+            l.set_frame(objc.CgRect.new(x, y, width, height))
+            l.set_contents_scale(scale)
+        }
+        if contents is .Some(c) {
+            l.set_contents(.Some(c.to<foundation.NsObject>()))
+        } else {
+            l.set_contents(.None)
+        }
+    }
+    if need_geom {
+        h.sheets[at].layer_ready = true
+        h.sheets[at].layer_x = x
+        h.sheets[at].layer_y = y
+        h.sheets[at].layer_w = width
+        h.sheets[at].layer_h = height
+        h.sheets[at].layer_scale = scale
+    }
+}
+
+fn AppKitHost.set_drawing(mut h: AppKitHost, node: u32, drawing: ui_host.Drawing) needs { Kit } {
+    h.sheets[node.to_u64()].drawing = drawing.clone()
+    h.sheets[node.to_u64()].drawn = .None
+    h.show_drawing(node)
+}
+
+/// Draw it, if it does not look like that already. Uses zero-copy BGRA8 sRGB `IOSurface`s in turn,
+/// with automatic fallback to a persistent `CGBitmapContext` if `IOSurface` allocation fails.
+fn AppKitHost.show_drawing(mut h: AppKitHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let v = h.views[at]
+    if v.role != .Canvas { return }
+    let s = match h.looks[at] { .Some(l) => l.clone(), .None => fabric.NodeVisuals.default() }
+    let e = v.insets
+    let (width, height) = ((v.frame.width - e.left - e.right).max(0.0), (v.frame.height - e.top - e.bottom).max(0.0))
+    let scale = scale_of(v.raw)
+    let wanted = (width, height, scale, s.text_color)
+    if h.sheets[at].drawn is .Some(was) {
+        if was == wanted { return }
+        // Only the text color is another one, as when it gets dark.
+        if (was.0, was.1, was.2) == (width, height, scale) && !h.sheets[at].drawing.uses_ink() { h.sheets[at].drawn = .Some(wanted); return }
+    }
+    h.sheets[at].drawn = .Some(wanted)
+    let layer = h.sheets[at].layer ?? ui_paint_ca.adopt(layer_of(v.raw), move quartzcore.CaLayer.new(), 0.0)
+    h.sheets[at].layer = .Some(layer)
+    let w_px = std.f64.ceil(width * scale).min(8192.0).to_u64()
+    let h_px = std.f64.ceil(height * scale).min(8192.0).to_u64()
+    if h.sheets[at].drawing.marks.is_empty() || w_px < 1 || h_px < 1 {
+        h.present_canvas(node, layer, e.left, e.top, width, height, scale, .None)
+        return
+    }
+    if (h.sheets[at].surf_w != w_px || h.sheets[at].surf_h != h_px) && h.sheets[at].surf_front is .Some(_) {
+        h.drop_canvas(node)
+    }
+    let drawing = std.mem.replace(mut h.sheets[at].drawing, ui_host.Drawing {})
+    let presented_iosurf = match h.sheets[at].surf_front {
+        .None => match create_bgra8_srgb_iosurface(w_px, h_px) {
+            .Some(fresh) => {
+                if h.render_to_iosurface(fresh, w_px, h_px, drawing, width, height, scale, s) {
+                    h.sheets[at].surf_front = .Some(fresh)
+                    h.sheets[at].surf_w = w_px
+                    h.sheets[at].surf_h = h_px
+                    h.present_canvas(node, layer, e.left, e.top, width, height, scale, .Some(fresh))
+                    true
+                } else {
+                    objc.Objects.release(fresh)
+                    false
+                }
+            }
+            .None => false
+        }
+        .Some(front) => {
+            match h.spare_surface(at, w_px, h_px) {
+                .Some(back) => {
+                    if h.render_to_iosurface(back, w_px, h_px, drawing, width, height, scale, s) {
+                        h.sheets[at].surf_front = .Some(back)
+                        h.sheets[at].surf_rest.push(front)
+                        h.present_canvas(node, layer, e.left, e.top, width, height, scale, .Some(back))
+                        true
+                    } else {
+                        objc.Objects.release(back)
+                        false
+                    }
+                }
+                .None => false
+            }
+        }
+    }
+    if presented_iosurf {
+        h.sheets[at].drawing = move drawing
+        return
+    }
+    // Fallback path: persistent CGBitmapContext -> CGImage.
+    if h.sheets[at].ctx_w != w_px || h.sheets[at].ctx_h != h_px || h.sheets[at].ctx is .None {
+        h.drop_canvas(node)
+        let .Some(made) = coregraphics.CgContext.bitmap(w_px, h_px) else {
+            h.sheets[at].drawing = move drawing
+            return
+        }
+        h.sheets[at].ctx = .Some(made.into_ref())
+        h.sheets[at].ctx_w = w_px
+        h.sheets[at].ctx_h = h_px
+    }
+    let .Some(ctx_ref) = h.sheets[at].ctx else {
+        h.sheets[at].drawing = move drawing
+        return
+    }
+    let cg_ctx = ctx_ref.to<coregraphics.CgContext>()
+    h.paint_canvas_ctx(cg_ctx, drawing, width, height, scale, s, true)
+    h.sheets[at].drawing = move drawing
+    let image = coregraphics.cg_bitmap_context_create_image(.Some(cg_ctx))
+    match image {
+        .Some(i) => {
+            h.present_canvas(node, layer, e.left, e.top, width, height, scale, .Some(i.handle()))
+            i.release()
+        }
+        .None => h.present_canvas(node, layer, e.left, e.top, width, height, scale, .None)
+    }
+}
+
+/// Write `t` into the already-active `NSGraphicsContext`, reusing cached `NSFont`, `NSColor`,
+/// and attribute key `NSString`s without allocating an `NSMutableParagraphStyle`.
+fn AppKitHost.letter_in_current(mut h: AppKitHost, t: ui_host.Lettering, around: fabric.NodeVisuals) needs { Kit } {
+    let s = letter_style(t, around)
+    let font = h.font(s)
+    let attrs = foundation.NsMutableDictionary.new()
+    let a = attrs.get()
+    a.set_object_for_key(font.handle().to<foundation.NsObject>(), h.k_font.to<foundation.NsString>())
+    a.set_object_for_key(h.ns_color(s.text_color).handle().to<foundation.NsObject>(), h.k_color.to<foundation.NsString>())
+    set_line_of(a, t)
+    let shown = foundation.NsString.from_str(s.look.shown(t.text))
+    let text = foundation.NsAttributedString.with_string_attributes(shown.get(), .Some(a.as_ns_dictionary()))
+    shown.release()
+    attrs.release()
+    font.release()
+    let width = appkit.ns_attributed_string_size(text.get()).width
+    let left = match t.anchor { .Start => t.x, .Middle => t.x - width / 2.0, .End => t.x - width }
+    // Without options the place is that of the foot of the letters. At a corner AppKit would round their height first.
+    appkit.ns_attributed_string_draw_with_rect(text.get(), objc.CgRect.new(left, t.y, 0.0, 0.0), std.Flags.default())
+    text.release()
+}
+
+/// Only the edges of the letters, if that is asked for.
+fn set_line_of(a: foundation.NsMutableDictionary, t: ui_host.Lettering) needs { Kit } {
+    let .Some(wide) = t.line else { return }
+    let .Some(name) = appkit.ns_stroke_width_attribute_name() else { return }
+    // In parts of a hundred of the size of the letters.
+    let part = foundation.NsNumber.with_double(wide * 100.0 / t.size.max(0.01))
+    a.set_object_for_key(part.handle().to<foundation.NsObject>(), name.get())
+    part.release()
+    name.release()
+}
+
+/// Write `t` into `c` without a host cache (used by standalone tests).
+fn letter(c: coregraphics.CgContext, t: ui_host.Lettering, around: fabric.NodeVisuals, family: str) needs { Kit } {
+    let s = letter_style(t, around)
+    let font = font_of(s, family)
+    let native = appkit.NsGraphicsContext.graphics_context_with_cg_context(c, true)
+    let before = appkit.NsGraphicsContext.current_context()
+    appkit.NsGraphicsContext.set_current_context(.Some(native.get()))
+    draw_letter_in_current(t, s, font)
+    if before is .Some(b) { appkit.NsGraphicsContext.set_current_context(.Some(b.get())) } else { appkit.NsGraphicsContext.set_current_context(.None) }
+    if move before is .Some(b) { b.release() }
+    native.release()
+}
+
+fn letter_style(t: ui_host.Lettering, around: fabric.NodeVisuals) -> fabric.NodeVisuals {
+    let s = around.clone()
+    s.font_size = .Some(t.size)
+    s.font_weight = .Some(t.weight)
+    if t.italic { s.look.italic = true }
+    s.line_height = .None
+    s.text_align = .None
+    s.max_lines = .Some(1)
+    s.text_shadows.clear()
+    s.text_color = ui_paint_ca.plain_color(t.paint, around.text_color) ?? around.text_color
+    s
+}
+
+fn draw_letter_in_current(t: ui_host.Lettering, s: fabric.NodeVisuals, move font: objc.Owned<appkit.NsFont>) needs { Kit } {
+    let made = attributes_of(s, font.get(), paragraph(s, false), rise_of(s, font.get()), 0u32)
+    set_line_of(made.get(), t)
+    let shown = foundation.NsString.from_str(s.look.shown(t.text))
+    let text = foundation.NsAttributedString.with_string_attributes(shown.get(), .Some(made.get().as_ns_dictionary()))
+    shown.release()
+    made.release()
+    let width = appkit.ns_attributed_string_size(text.get()).width
+    let left = match t.anchor { .Start => t.x, .Middle => t.x - width / 2.0, .End => t.x - width }
+    // Without options the place is that of the foot of the letters. At a corner AppKit would round their height first.
+    appkit.ns_attributed_string_draw_with_rect(text.get(), objc.CgRect.new(left, t.y, 0.0, 0.0), std.Flags.default())
+    text.release()
+    font.release()
+}

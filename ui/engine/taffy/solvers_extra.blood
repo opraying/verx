@@ -1,0 +1,483 @@
+/// Extended CSS layout solvers ported from `opraying/taffy`:
+/// - Flexbox Level 2 `flex-wrap: balance` line-breaking DP (`flexbox_balance.mbt`)
+/// - CSS `position: sticky` travel-range & `StickyBook` (`sticky.mbt`)
+/// - Block Formatting Context `CollapsibleMarginSet` & multi-float `FloatBands` (`block_float.mbt`)
+/// - CSS Table Auto/Fixed layout solver with `colspan`/`rowspan`, `border-collapse`, `visibility: collapse` (`table_compute.mbt`)
+namespace taffy
+
+// ── 1. CSS Flexbox Level 2 `flex-wrap: balance` DP ───────────────────────────
+
+priv const BAL_INF: f64 = 1.0e308
+
+priv fn bal_is_inf(v: f64) -> bool { v >= 1.0e300 }
+
+priv fn bal_to_size(v: f64) -> f64 {
+    if (v < 0.0) { 0.0 } else if (v > 3.4e38) { 3.4e38 } else { v }
+}
+
+priv fn bal_line_size(prefix: Vec<f64>, g: f64, s: u64, e: u64) -> f64 {
+    let prev = if (s == 0) { 0.0 } else { prefix[s - 1] }
+    prefix[e] - prev - g
+}
+
+priv fn bal_line_cost(prefix: Vec<f64>, g: f64, limit: f64, s: u64, e: u64) -> f64 {
+    let sz = bal_line_size(prefix, g, s, e)
+    if (e > s && sz > limit) { BAL_INF } else { sz * sz }
+}
+
+/// Compute balanced item counts per line minimizing sum of squared line sizes,
+/// with zero-sized item gluing and earliest-line tie-breaking.
+pub fn flex_balanced_line_item_counts(
+    item_sizes: [f64],
+    line_limit: f64,
+    gap: f64,
+    min_line_count: i32,
+) -> Vec<i32> {
+    let n = item_sizes.len()
+    let empty: Vec<i32> = Vec.new()
+    if (n == 0) { return empty }
+    let g = bal_to_size(gap)
+    let limit = line_limit + 1.0e-6
+    let prefix: Vec<f64> = Vec.with_capacity(n)
+    let is_zero: Vec<bool> = Vec.with_capacity(n)
+    let acc = 0.0
+    for i in 0..n {
+        let sz = bal_to_size(item_sizes[i])
+        acc = acc + sz + g
+        prefix.push(acc)
+        is_zero.push(sz == 0.0)
+    }
+    // Suffix greedy minimum line counts
+    let suffix_greedy: Vec<i32> = Vec.with_capacity(n + 1)
+    let k: u64 = 0
+    while (k <= n) { suffix_greedy.push(0); k = k + 1 }
+    let line_end = n
+    let st = n.to_i64() - 1i64
+    while (st >= 0i64) {
+        let stu = st.to_u64()
+        while (line_end > stu + 1 && bal_line_size(prefix, g, stu, line_end - 1) > limit) {
+            line_end = line_end - 1
+        }
+        suffix_greedy[stu] = 1 + suffix_greedy[line_end]
+        st = st - 1i64
+    }
+    let ni = n.to_i32()
+    let min_lc = if (min_line_count < 1) { 1 } else if (min_line_count > ni) { ni } else { min_line_count }
+    let line_count = if (suffix_greedy[0] > min_lc) { suffix_greedy[0] } else { min_lc }
+    if (line_count == ni) {
+        let ones: Vec<i32> = Vec.with_capacity(n)
+        let j: u64 = 0
+        while (j < n) { ones.push(1); j = j + 1 }
+        return ones
+    }
+    if (line_count == 1) {
+        let single: Vec<i32> = Vec.new()
+        single.push(ni)
+        return single
+    }
+    let fit_ends: Vec<u64> = Vec.with_capacity(n)
+    let fe: u64 = 0
+    for s in 0..n {
+        if (fe < s) { fe = s }
+        while (fe + 1 < n && bal_line_size(prefix, g, s, fe + 1) <= limit) {
+            fe = fe + 1
+        }
+        fit_ends.push(fe)
+    }
+    let prev: Vec<f64> = Vec.with_capacity(n)
+    for s in 0..n {
+        prev.push(bal_line_cost(prefix, g, limit, s, n - 1))
+    }
+    let lcu = line_count.to_u64()
+    let opts: Vec<u64> = Vec.with_capacity((lcu - 1) * n)
+    let oi: u64 = 0
+    while (oi < (lcu - 1) * n) { opts.push(0); oi = oi + 1 }
+    let lines: u64 = 2
+    while (lines <= lcu) {
+        let max_end = n - lines
+        let cur: Vec<f64> = Vec.with_capacity(n)
+        let ci: u64 = 0
+        while (ci < n) { cur.push(BAL_INF); ci = ci + 1 }
+        let row_off = (lines - 2) * n
+        let s: u64 = 0
+        while (s <= max_end) {
+            if (suffix_greedy[s] <= lines.to_i32()) {
+                let best_cost = BAL_INF
+                let best_end = s
+                let zero_allowed = if (fit_ends[s] < max_end) { fit_ends[s] } else { max_end }
+                let e = s
+                while (e <= max_end) {
+                    if (is_zero[e + 1] && e != zero_allowed) {
+                        e = e + 1
+                        continue
+                    }
+                    let lc = bal_line_cost(prefix, g, limit, s, e)
+                    if (bal_is_inf(lc) && e > s) { break }
+                    let tail = prev[e + 1]
+                    if (!bal_is_inf(tail)) {
+                        let total = lc + tail
+                        if (total <= best_cost) {
+                            best_cost = total
+                            best_end = e
+                        }
+                    }
+                    e = e + 1
+                }
+                cur[s] = best_cost
+                opts[row_off + s] = best_end
+            }
+            s = s + 1
+        }
+        prev = move cur
+        lines = lines + 1
+    }
+    let counts: Vec<i32> = Vec.new()
+    let pos: u64 = 0
+    let rem = lcu
+    while (rem > 1) {
+        let e = opts[(rem - 2) * n + pos]
+        counts.push((e - pos + 1).to_i32())
+        pos = e + 1
+        rem = rem - 1
+    }
+    counts.push((n - pos).to_i32())
+    counts
+}
+
+// ── 2. CSS `position: sticky` travel-range & StickyBook ──────────────────────
+
+@derive(Eq, Copy)
+pub enum StickyEdge {
+    StickyLength(f64),
+    StickyPercent(f64),
+    StickyAuto,
+}
+
+@derive(Eq, Copy)
+pub struct ViewStickyRange {
+    pub cell: i32,
+    pub start: f64,
+    pub end: f64,
+    pub offset: Option<i32>,
+}
+
+@derive(Eq)
+pub struct StickyRangeInput {
+    pub cell: i32,
+    pub viewport_main: f64,
+    pub lead: StickyEdge,
+    pub trail: StickyEdge,
+    pub at: f64,
+    pub size_main: f64,
+    pub bound: f64,
+    pub anim_offset: Option<i32>,
+}
+
+pub fn sticky_resolve_inset(lead: StickyEdge, viewport: f64, has_anim: bool) -> Option<f64> {
+    match lead {
+        .StickyLength(v) => .Some(v),
+        .StickyPercent(p) => .Some(p * viewport),
+        .StickyAuto => if (has_anim) { .Some(0.0) } else { .None },
+    }
+}
+
+pub fn sticky_compute_range(input: StickyRangeInput) -> Option<ViewStickyRange> {
+    match sticky_resolve_inset(input.lead, input.viewport_main, input.anim_offset.is_some()) {
+        .None => .None,
+        .Some(inset) => {
+            let start = input.at - inset
+            let travel = std.f64.max(input.bound - input.at - input.size_main, 0.0)
+            .Some(ViewStickyRange { cell: input.cell, start, end: start + travel, offset: input.anim_offset })
+        },
+    }
+}
+
+pub fn sticky_offset_in(origins: [f64]) -> Option<f64> {
+    let at = 0.0
+    for o in origins {
+        if (std.f64.is_nan(o)) { return .None }
+        at = at + o
+    }
+    .Some(at)
+}
+
+pub struct StickyBook {
+    pub nodes: Vec<i32>,
+    pub changed: bool,
+}
+
+pub fn StickyBook.new() -> StickyBook {
+    StickyBook { nodes: Vec.new(), changed: false }
+}
+
+pub fn StickyBook.set_sticky(mut sb: StickyBook, key: i32, sticky: bool) {
+    let idx: i64 = -1i64
+    for i in 0..sb.nodes.len() {
+        if (sb.nodes[i] == key) { idx = i.to_i64(); break }
+    }
+    let was = idx >= 0i64
+    if (sticky && !was) {
+        sb.nodes.push(key)
+        sb.changed = true
+    } else if (was && !sticky) {
+        let _ = sb.nodes.remove(idx.to_u64()) catch { std.NotFound { .. } => 0 }
+        sb.changed = true
+    }
+}
+
+// ── 3. CollapsibleMarginSet & CSS2 §9.5.1 multi-float FloatBands ─────────────
+
+@derive(Eq, Copy)
+pub struct CollapsibleMarginSet {
+    pub positive: f64,
+    pub negative: f64,
+}
+
+pub fn CollapsibleMarginSet.zero() -> CollapsibleMarginSet {
+    CollapsibleMarginSet { positive: 0.0, negative: 0.0 }
+}
+
+pub fn CollapsibleMarginSet.collapse_margin(s: CollapsibleMarginSet, m: f64) -> CollapsibleMarginSet {
+    if (m >= 0.0) {
+        CollapsibleMarginSet { positive: std.f64.max(s.positive, m), negative: s.negative }
+    } else {
+        CollapsibleMarginSet { positive: s.positive, negative: std.f64.min(s.negative, m) }
+    }
+}
+
+pub fn CollapsibleMarginSet.collapse_set(a: CollapsibleMarginSet, b: CollapsibleMarginSet) -> CollapsibleMarginSet {
+    CollapsibleMarginSet {
+        positive: std.f64.max(a.positive, b.positive),
+        negative: std.f64.min(a.negative, b.negative),
+    }
+}
+
+pub fn CollapsibleMarginSet.resolve(s: CollapsibleMarginSet) -> f64 { s.positive + s.negative }
+
+@derive(Eq, Copy)
+pub enum CssFloat { FloatNone, FloatLeft, FloatRight }
+
+@derive(Eq, Copy)
+pub enum ClearSide { ClearNone, ClearLeft, ClearRight, ClearBoth }
+
+@derive(Eq, Copy)
+pub struct PlacedFloat {
+    pub side: CssFloat,
+    pub top: f64,
+    pub bottom: f64,
+    pub left: f64,
+    pub right: f64,
+}
+
+pub struct FloatBands {
+    pub content_left: f64,
+    pub content_right: f64,
+    pub floats: Vec<PlacedFloat>,
+    pub ceiling: Option<f64>,
+}
+
+pub fn FloatBands.new(content_left: f64, content_width: f64) -> FloatBands {
+    FloatBands { content_left, content_right: content_left + content_width, floats: Vec.new(), ceiling: .None }
+}
+
+pub fn FloatBands.avoid_edges_range(fb: FloatBands, y0: f64, y1: f64) -> (Option<f64>, Option<f64>) {
+    let left_e: Option<f64> = .None
+    let right_e: Option<f64> = .None
+    for f in fb.floats {
+        let overlaps = if (y1 > y0) { f.top < y1 && f.bottom > y0 } else { f.top <= y0 && f.bottom > y0 }
+        if (!overlaps) { continue }
+        match f.side {
+            .FloatLeft => {
+                left_e = match left_e { .Some(cur) => .Some(std.f64.max(cur, f.right)), .None => .Some(f.right) }
+            },
+            .FloatRight => {
+                right_e = match right_e { .Some(cur) => .Some(std.f64.min(cur, f.left)), .None => .Some(f.left) }
+            },
+            .FloatNone => (),
+        }
+    }
+    (left_e, right_e)
+}
+
+pub fn FloatBands.cleared_y(fb: FloatBands, clear: ClearSide, min_y: f64) -> f64 {
+    let y = match fb.ceiling { .Some(c) => std.f64.max(min_y, c), .None => min_y }
+    match clear {
+        .ClearNone => y,
+        .ClearLeft => {
+            for f in fb.floats { if (f.side == .FloatLeft && f.bottom > y) { y = f.bottom } }
+            y
+        },
+        .ClearRight => {
+            for f in fb.floats { if (f.side == .FloatRight && f.bottom > y) { y = f.bottom } }
+            y
+        },
+        .ClearBoth => {
+            for f in fb.floats { if (f.bottom > y) { y = f.bottom } }
+            y
+        },
+    }
+}
+
+/// Place a float box `(side, w, h)` at `min_y` or below, as high as it fits beside the others (CSS 2 §9.5.1).
+/// One that is too wide still goes next to no float at all.
+pub fn FloatBands.place_float(mut fb: FloatBands, side: CssFloat, w: f64, h: f64, min_y: f64) -> PlacedFloat {
+    let eps = 0.001
+    let height = h.max(0.0)
+    let y = match fb.ceiling { .Some(c) => c.max(min_y), .None => min_y }
+    let left = 0.0
+    loop {
+        let (le, re) = fb.avoid_edges_range(y, y + height)
+        let lo = fb.content_left.max(le ?? fb.content_left)
+        let hi = fb.content_right.min(re ?? fb.content_right)
+        left = if side == .FloatRight { hi - w } else { lo }
+        let fits = if side == .FloatRight {
+            (le is .None || left >= lo - eps) && (re is .None || left >= fb.content_left - eps)
+        } else {
+            (re is .None || lo + w <= hi + eps) && (le is .None || lo + w <= fb.content_right + eps)
+        }
+        if fits { break }
+        // Below the first of the floats in the way that ends.
+        let next: Option<f64> = .None
+        for f in fb.floats {
+            let beside = if height > 0.0 { f.top < y + height && f.bottom > y } else { f.top <= y && f.bottom > y }
+            if beside { next = .Some(f.bottom.min(next ?? f.bottom)) }
+        }
+        let .Some(below) = next else { break }
+        y = below
+    }
+    let placed = PlacedFloat { side, top: y, bottom: y + height, left, right: left + w }
+    fb.floats.push(placed)
+    fb.ceiling = .Some(y)
+    placed
+}
+
+/// A float that was placed elsewhere in the same formatting context, by its margin box.
+pub fn FloatBands.add_placed(mut fb: FloatBands, side: CssFloat, at: Rect) {
+    fb.floats.push(PlacedFloat { side, top: at.y, bottom: at.bottom(), left: at.x, right: at.right() })
+    fb.ceiling = .Some(at.y.max(fb.ceiling ?? at.y))
+}
+
+/// The lowest edge of the floats `clear` asks to be below; none when there are none.
+pub fn FloatBands.clear_bottom(fb: FloatBands, clear: ClearSide) -> Option<f64> {
+    let lowest: Option<f64> = .None
+    for f in fb.floats {
+        let counts = match clear {
+            .ClearNone => false
+            .ClearLeft => f.side == .FloatLeft
+            .ClearRight => f.side == .FloatRight
+            .ClearBoth => true
+        }
+        if counts { lowest = .Some(f.bottom.max(lowest ?? f.bottom)) }
+    }
+    lowest
+}
+
+// ── 4. CSS Table Auto/Fixed layout solver ────────────────────────────────────
+
+@derive(Eq, Copy)
+pub enum TableLayoutMode { Auto, Fixed }
+
+@derive(Eq, Copy)
+pub enum BorderCollapseMode { Separate, Collapse }
+
+@derive(Eq, Copy)
+pub struct TableCellSpec {
+    pub row: u64,
+    pub col: u64,
+    pub colspan: u64,
+    pub rowspan: u64,
+    pub pref_w: f64,
+    pub pref_h: f64,
+    pub collapsed: bool,
+}
+
+pub struct TableLayoutResult {
+    pub col_widths: Vec<f64>,
+    pub row_heights: Vec<f64>,
+    pub total_width: f64,
+    pub total_height: f64,
+    pub cell_rects: Vec<Rect>,
+}
+
+/// Solve CSS Table layout (Auto / Fixed, colspan / rowspan, border-spacing vs collapse,
+/// and `visibility: collapse` zeroing used track sizes while preserving ghost sizing).
+pub fn solve_table_layout(
+    rows: u64,
+    cols: u64,
+    cells: [TableCellSpec],
+    mode: TableLayoutMode,
+    collapse: BorderCollapseMode,
+    border_spacing: f64,
+) -> TableLayoutResult {
+    let col_widths: Vec<f64> = Vec.with_capacity(cols)
+    let ci: u64 = 0
+    while (ci < cols) { col_widths.push(0.0); ci = ci + 1 }
+    let row_heights: Vec<f64> = Vec.with_capacity(rows)
+    let ri: u64 = 0
+    while (ri < rows) { row_heights.push(0.0); ri = ri + 1 }
+    let gap = if (collapse == .Collapse) { 0.0 } else { std.f64.max(border_spacing, 0.0) }
+    // Pass 1: non-spanning cells set track maxima
+    for cell in cells {
+        let use_col = mode == .Auto || cell.row == 0
+        if (use_col && cell.colspan == 1 && cell.col < cols && cell.pref_w > col_widths[cell.col]) {
+            col_widths[cell.col] = cell.pref_w
+        }
+        if (cell.rowspan == 1 && cell.row < rows && cell.pref_h > row_heights[cell.row]) {
+            row_heights[cell.row] = cell.pref_h
+        }
+    }
+    // Pass 2: spanning cells distribute leftover space equally across covered tracks
+    for cell in cells {
+        let use_col = mode == .Auto || cell.row == 0
+        if (use_col && cell.colspan > 1 && cell.col < cols) {
+            let span = if (cell.col + cell.colspan > cols) { cols - cell.col } else { cell.colspan }
+            let cur = 0.0
+            let k: u64 = 0
+            while (k < span) { cur = cur + col_widths[cell.col + k]; k = k + 1 }
+            if (cell.pref_w > cur) {
+                let extra = (cell.pref_w - cur) / span.to_f64()
+                let m: u64 = 0
+                while (m < span) { col_widths[cell.col + m] = col_widths[cell.col + m] + extra; m = m + 1 }
+            }
+        }
+        if (cell.rowspan > 1 && cell.row < rows) {
+            let span = if (cell.row + cell.rowspan > rows) { rows - cell.row } else { cell.rowspan }
+            let cur = 0.0
+            let k: u64 = 0
+            while (k < span) { cur = cur + row_heights[cell.row + k]; k = k + 1 }
+            if (cell.pref_h > cur) {
+                let extra = (cell.pref_h - cur) / span.to_f64()
+                let m: u64 = 0
+                while (m < span) { row_heights[cell.row + m] = row_heights[cell.row + m] + extra; m = m + 1 }
+            }
+        }
+    }
+    // Compute track origin arrays
+    let col_x: Vec<f64> = Vec.with_capacity(cols + 1)
+    let x = gap
+    for c in 0..cols {
+        col_x.push(x)
+        x = x + col_widths[c] + gap
+    }
+    col_x.push(x)
+    let row_y: Vec<f64> = Vec.with_capacity(rows + 1)
+    let y = gap
+    for r in 0..rows {
+        row_y.push(y)
+        y = y + row_heights[r] + gap
+    }
+    row_y.push(y)
+    let rects: Vec<Rect> = Vec.with_capacity(cells.len())
+    for cell in cells {
+        if (cell.collapsed || cell.row >= rows || cell.col >= cols) {
+            rects.push(Rect.zero())
+        } else {
+            let cend = if (cell.col + cell.colspan > cols) { cols } else { cell.col + cell.colspan }
+            let rend = if (cell.row + cell.rowspan > rows) { rows } else { cell.row + cell.rowspan }
+            let w = col_x[cend] - col_x[cell.col] - gap
+            let h = row_y[rend] - row_y[cell.row] - gap
+            rects.push(Rect.new(col_x[cell.col], row_y[cell.row], std.f64.max(w, 0.0), std.f64.max(h, 0.0)))
+        }
+    }
+    TableLayoutResult { col_widths, row_heights, total_width: x, total_height: y, cell_rects: rects }
+}

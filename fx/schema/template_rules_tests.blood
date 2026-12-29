@@ -1,0 +1,106 @@
+/// Templates whose parts have rules. The cases are those of Effect's Schema.test.ts, SchemaAST.test.ts, TemplateLiteral.test.ts,
+/// toJsonSchemaDocument.test.ts and fromRepresentation.test.ts.
+namespace fx.schema
+
+priv fn joined(move parts: Vec<Doc>) -> Doc { Doc.template(move parts) catch { BadShape { message } => { assert message == ""; Doc.never() } } }
+priv fn abc() -> Doc { Doc.string([Check.pattern("^abc$$", "")]) }
+priv fn k_takes(text: str, inputs: Vec<str>) -> str { js_takes(text, inputs, ImportOptions { patterns: .Apply }) }
+/// The ways a part with a rule stands in a template: itself, with a name, in a named template, in a template inside, in a union.
+priv fn with_abc() -> Vec<Doc> {
+    [
+        joined([lit("item."), abc()]),
+        joined([lit("item."), abc().annotate(identifier: "Segment")]),
+        joined([lit("item."), abc()]).annotate(identifier: "Item"),
+        joined([lit("item."), joined([abc()])]),
+        joined([lit("item."), Doc.any_of([abc(), lit("def")])]),
+    ]
+}
+
+test "template with rules: text, numbers, names" {
+    let some = joined([.string([.min_length(1)]), .string()])
+    assert fits_text(some, "a") && !fits_text(some, "")
+    let a = joined([lit("a"), .string([.min_length(1)])])
+    assert fits_text(a, "ab") && told(a, "null", true) == "Expected string"
+    for bad in ["", "a"] { assert told(a, js_text(bad).encode(), true) == "Expected a string matching template literal parts" }
+    let d = joined([Doc.string([.min_length(1)]).annotate(identifier: "Prefix"), lit(":"), Doc.int().checked([.greater_than(int(0))])])
+    assert fits_text(d, "a:1") && !fits_text(d, ":1") && !fits_text(d, "a:0")
+}
+test "template with rules: stored, with names inside" {
+    let d = joined([lit("prefix-"), Doc.any_of([lit("a").annotate(identifier: "A"), lit("b").annotate(identifier: "B")]).annotate(identifier: "Part")])
+    let back = Doc.from_json(d.to_json()?, Known.library())?
+    assert fits_text(back, "prefix-a") && fits_text(back, "prefix-b") && !fits_text(back, "prefix-c")
+    for t in with_abc() {
+        let again = Doc.from_json(t.to_json()?, Known.library())?
+        assert fits_text(again, "item.abc") && !fits_text(again, "item.xyz") && again.to_json()? == t.to_json()?
+    }
+}
+test "template with rules: the JSON Schema is looser" {
+    for d in [joined([lit("item."), abc()]), joined([lit("item."), abc().annotate(identifier: "Segment")])] {
+        assert fits_text(d, "item.abc") && !fits_text(d, "item.xyz")
+        assert js_told(d).contains("{\"pattern\":\"^(?:item\\\\.)(?:[\\\\s\\\\S]*?)$$\",\"type\":\"string\"}")
+        assert k_takes(js_told(d), ["\"item.abc\"", "\"item.xyz\"", "\"other.abc\""]) == "110"
+    }
+}
+test "template with rules: exactly one of several can't be promised" {
+    let all = with_abc()
+    for d in move all {
+        let one = Doc.one_of([move d, lit("item.xyz")])
+        assert fits_text(one, "item.abc") && fits_text(one, "item.xyz")
+        let text = js_told(one)
+        assert text.contains("\"anyOf\"") && !text.contains("\"oneOf\"") && k_takes(text, ["\"item.abc\"", "\"item.xyz\"", "\"other.abc\""]) == "110"
+    }
+    for named in [false, true] {
+        let segment = Doc.one_of([.string(), lit("abc")])
+        if named { segment = segment.annotate(identifier: "Segment") }
+        let item = joined([lit("item."), segment])
+        assert !fits_text(item, "item.abc")
+        let one = Doc.one_of([item, lit("item.abc")])
+        assert fits_text(one, "item.abc") && fits_text(one, "item.xyz") && js_told(one).contains("\"anyOf\"") && !js_told(one).contains("\"oneOf\"")
+    }
+}
+test "template with rules: exactly one of several, where the pattern is the whole rule" {
+    let parts: Vec<Doc> = [Doc.string(), Doc.any_of([.string(), lit("abc")])]
+    for part in move parts {
+        let one = Doc.one_of([joined([lit("item."), move part]), lit("item.xyz")])
+        assert fits_text(one, "item.abc") && !fits_text(one, "item.xyz") && js_told(one).contains("\"oneOf\"")
+        assert k_takes(js_told(one), ["\"item.abc\"", "\"item.xyz\""]) == "10"
+    }
+    let whole = Doc.one_of([joined([lit("item."), .string()]).checked([Check.pattern("^item\\.abc$$", "")]), lit("item.abc")])
+    assert !fits_text(whole, "item.abc") && !fits_text(whole, "item.xyz") && js_told(whole).contains("\"oneOf\"")
+    let number = Doc.one_of([joined([lit("item."), .int()]), lit("item.1.5")])
+    assert fits_text(number, "item.1") && fits_text(number, "item.1.5") && k_takes(js_told(number), ["\"item.1\"", "\"item.1.5\"", "\"item.abc\""]) == "110"
+}
+test "template with rules: a part nothing fits" {
+    let parts: Vec<Doc> = [Doc.any_of([]), Doc.any_of([]).annotate(identifier: "Empty"), Doc.one_of([]), Doc.one_of([]).annotate(identifier: "Empty")]
+    for part in move parts {
+        let (one, two) = two_docs(move part)
+        let item = joined([lit("item."), one])
+        assert !fits_text(item, "item.")
+        let any = Doc.one_of([item, lit("item.")])
+        assert fits_text(any, "item.") && !fits_text(any, "item.abc") && js_told(any).contains("\"oneOf\"")
+        let keys = table(joined([lit("item."), two]), .number())
+        assert told(keys, "{\"item.\":\"ignored\"}", true) == "{}" && js_told(keys).contains("patternProperties")
+        assert k_takes(js_told(keys, JsonSchemaOptions { excess: .Error }), ["{}", "{\"item.\":1}"]) == "10"
+    }
+}
+test "template with rules: as the schema of keys" {
+    let all = with_abc()
+    for d in move all {
+        let (one, two) = two_docs(move d)
+        let keys = table(one, .number())
+        assert told(keys, "{\"item.abc\":1,\"item.xyz\":\"ignored\"}", true) == "{\"item.abc\":1}"
+        assert js_told(keys).contains("\"additionalProperties\":true") && !js_told(keys).contains("patternProperties")
+        let beside = and_table(.struct([.key("item.xyz", .string())]), two, .number())
+        assert told_strictly(beside, "{\"item.abc\":1,\"item.xyz\":\"text\"}") == "{\"item.xyz\":\"text\",\"item.abc\":1}"
+        let text = js_told(beside, JsonSchemaOptions { excess: .Error })
+        assert text.contains("propertyNames") && !text.contains("patternProperties")
+    }
+    let named = table(joined([lit("item."), Doc.string().annotate(identifier: "Segment")]), .number())
+    assert js_told(named, JsonSchemaOptions { excess: .Error }) == js_sorted("{\"type\":\"object\",\"patternProperties\":{\"^(?:item\\\\.)(?:[\\\\s\\\\S]*?)$$\":{\"type\":\"number\"}},\"additionalProperties\":false}")
+}
+test "template parser: exactly one of several, after they are read" {
+    let a = parser([.one_of([Doc.string().decode_to(lit("a")), Doc.string().decode_to(lit("b"))])])
+    assert told(a, "\"a\"", true) == "[\"a\"]" && told(a, "\"b\"", true) == "[\"b\"]" && told(a, "\"c\"", true).starts_with("Expected") && told(a, "[\"a\"]", false) == "\"a\""
+    let two = parser([.one_of([.string(), .number()])])
+    assert told(two, "\"1\"", true).starts_with("Expected") && told(two, "\"x\"", true) == "[\"x\"]" && told(two, "[\"1\"]", false) == "\"1\""
+}

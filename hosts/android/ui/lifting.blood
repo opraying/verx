@@ -1,0 +1,164 @@
+/// What flies from one place to another is seen over what is around it. Its view stays where it is, for the focus, a screen reader and
+/// a finger. There it is cut down to nothing, and the box that both places are in draws it once more after all that it has in it.
+/// Only the graphics card does that: a canvas in memory would have the views draw themselves in the middle of this.
+namespace ui_android
+
+/// `node` is drawn by `over` for as long as it flies, and what it comes from is not seen.
+@derive(Copy)
+struct Flight { node: u32, over: u32, from: Option<u32>, held: bool }
+
+fn AndroidHost.flies(h: AndroidHost, node: u32) -> bool { h.flights.any({ f => f.node == node }) }
+
+fn AndroidHost.take_off(mut h: AndroidHost, node: u32, over: u32, from: Option<u32>, held: bool) needs { Kit } {
+    h.land(node)
+    // It was still on its own way, which this one takes over.
+    if from is .Some(f) { h.land(f) }
+    if !h.nodes[node.to_u64()].live || !h.nodes[over.to_u64()].live || !h.is_on_way(node) { return }
+    h.flights.push(Flight { node, over, from, held })
+    h.cut(node)
+    if from is .Some(f) { h.cut(f) }
+    h.repaint(over)
+}
+
+fn AndroidHost.is_on_way(h: AndroidHost, node: u32) -> bool { h.sample(node, .Position) is .Some(_) || h.sample(node, .Size) is .Some(_) }
+
+/// Have `node` drawn where it is, or not while a flight says so.
+fn AndroidHost.cut(mut h: AndroidHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    if at >= h.nodes.len() || !h.nodes[at].live { return }
+    let v = view_of(h.nodes[at].raw)
+    if h.flights.any({ f => f.node == node || f.from == .Some(node) }) {
+        let none = android.graphics.Rect.new()
+        v.set_clip_bounds(none.get())
+        none.release()
+    } else {
+        // The binding takes no null here, which is what Android wants for no bounds at all.
+        let _ = jni.on(h.nodes[at].raw, c"android/view/View", c"setClipBounds", c"(Landroid/graphics/Rect;)V", [jni.Value.none()])
+    }
+    h.repaint(node)
+}
+
+/// It is drawn where it is again.
+fn AndroidHost.land(mut h: AndroidHost, node: u32) needs { Kit } {
+    let all = h.flights.clone()
+    h.flights.retain({ f => f.node != node })
+    for f in all {
+        if f.node != node { continue }
+        h.cut(node)
+        if f.from is .Some(from) { h.cut(from) }
+        if h.nodes[f.over.to_u64()].live { h.repaint(f.over) }
+    }
+}
+
+/// A view goes: what it draws for others, and what others draw for it.
+fn AndroidHost.end_flights(mut h: AndroidHost, node: u32) needs { Kit } { for f in h.flights.clone() { if f.node == node || f.over == node { h.land(f.node) } } }
+
+/// `node` is on its way out, and what is in it goes along with it.
+fn AndroidHost.land_in(mut h: AndroidHost, node: u32) needs { Kit } {
+    for f in h.flights.clone() {
+        let at = f.node
+        while at != node && at != ui_host.ROOT { at = h.nodes[at.to_u64()].parent }
+        if at == node { h.land(f.node) }
+    }
+}
+
+/// A frame later: those that are there land, and the others are drawn again.
+fn AndroidHost.fly_on(mut h: AndroidHost) needs { Kit } { for f in h.flights.clone() { if h.is_on_way(f.node) || h.is_awaited(f) { h.repaint(f.over) } else { h.land(f.node) } } }
+
+/// Whether something around it is still on its way, as a page that comes in more slowly: in there it would be moved and seen through
+/// with that. What goes round and round is not waited for.
+fn AndroidHost.is_awaited(h: AndroidHost, f: Flight) -> bool {
+    if !h.sampler.is_active() { return false }
+    let way = h.way_down(f.node, f.over)
+    way.any({ n => n != f.node && [ui_motion.Channel.Position, .Size, .Transform, .Opacity].any({ c => h.sampler.shown(n, c) is .Some(_) }) })
+}
+
+/// How much larger what is in `node` is seen than it was laid out: as much as the box, by the side that needs more.
+fn AndroidHost.grown_by(h: AndroidHost, node: u32) -> f64 {
+    let n = h.nodes[node.to_u64()]
+    if !(n.role is .Box | .Press) || n.frame.width <= 0.0 || n.frame.height <= 0.0 || !h.flies(node) { return 1.0 }
+    (n.width / n.frame.width).max(n.height / n.frame.height).max(0.0)
+}
+
+/// Go from the corner of the view `top` to that of `v`, which has only views without a node between them. False if it is not in there.
+fn walk_to(v: jni.Ref, top: jni.Ref, on: android.graphics.Canvas) -> bool needs { Kit } {
+    if jni.same(v, top) { return true }
+    let parent = view_of(v).parent()
+    let there = false
+    if parent is .Some(p) && jni.cast<android.view.ViewGroup, android.view.ViewParent>(p.get()) is .Some(g) {
+        let raw = jni.Handle.handle(g.get())
+        there = walk_to(raw, top, on)
+        if there {
+            let (one, around) = (view_of(v), view_of(raw))
+            on.translate((one.left() - around.scroll_x()).to_f32(), (one.top() - around.scroll_y()).to_f32())
+        }
+        g.release()
+    }
+    let _ = jni.release_some(move parent)
+    there
+}
+
+/// The nodes from the one below `over` down to `node`; none if it is not in there.
+fn AndroidHost.way_down(h: AndroidHost, node: u32, over: u32) -> Vec<u32> {
+    let up: Vec<u32> = []
+    let at = node
+    while at != over { if at == ui_host.ROOT { return [] }; up.push(at); at = h.nodes[at.to_u64()].parent }
+    [up[up.len() - 1 - i] for i in 0..up.len()]
+}
+
+/// Whether `node` is turned, moved or let through on its way to something else.
+fn AndroidHost.is_changing(h: AndroidHost, node: u32) -> bool { h.is_on_way(node) || h.sample(node, .Transform) is .Some(_) || h.sample(node, .Opacity) is .Some(_) }
+
+/// Turn the canvas as `node` is turned. What is only on the way there, as a page that comes, counts as if it was there: the flight
+/// goes to where the thing will be.
+fn AndroidHost.turn_as(h: AndroidHost, node: u32, itself: bool, on: android.graphics.Canvas) needs { Kit } {
+    let n = h.nodes[node.to_u64()]
+    if itself || !h.is_changing(node) {
+        let m = view_of(n.raw).matrix()
+        if m is .Some(m) && !m.get().is_identity() { on.concat(.Some(m.get())) }
+        let _ = jni.release_some(move m)
+        return
+    }
+    let .Some(look) = n.look else { return }
+    let pose = Pose.of(look.transform.at(n.frame.width, n.frame.height), 0.0, 0.0, h.density)
+    on.translate(pose.dx, pose.dy)
+    if pose.turn != 0.0 { on.rotate(pose.turn) }
+    if pose.wide != 1.0 || pose.high != 1.0 { on.scale(pose.wide, pose.high) }
+}
+
+/// How much what is around `node` lets through once it is there, and `node` itself where it does not see to that when it is drawn.
+fn AndroidHost.let_through(h: AndroidHost, way: [u32], node: u32) -> f64 {
+    let own = h.nodes[node.to_u64()]
+    let out = if own.layered { 1.0 } else { own.seen }
+    for one in way {
+        let n = h.nodes[one.to_u64()]
+        if one != node { out *= if !h.is_changing(one) { n.seen } else if n.look is .Some(s) { s.opacity } else { 1.0 } }
+    }
+    out
+}
+
+/// Draw what flies over `over`, whose corner is that of the canvas.
+fn AndroidHost.draw_flights(mut h: AndroidHost, over: u32, on: android.graphics.Canvas) needs { Kit } {
+    if h.flights.is_empty() || !on.is_hardware_accelerated() { return }
+    for f in h.flights.clone() {
+        if f.over != over || !h.nodes[f.node.to_u64()].live { continue }
+        let (node, raw, way) = (f.node, h.nodes[f.node.to_u64()].raw, h.way_down(f.node, over))
+        let kept = on.save()
+        let (around, there) = (over, !way.is_empty())
+        for one in way {
+            there = there && walk_to(h.nodes[one.to_u64()].raw, h.nodes[around.to_u64()].raw, on)
+            // Where a finger leads the page, the flight does not go along with that.
+            if there && (one == node || !f.held) { h.turn_as(one, one == node, on) }
+            around = one
+        }
+        if there {
+            if f.held { way = [node] }
+            let through = h.let_through(way, node)
+            if through < 1.0 { begin_faint_layer(on, h.room_of(node, h.look_of(node)), through) }
+            h.draw_under(node, on)
+            h.copy_children(raw, .None, on, place_of(raw))
+            h.draw_over(node, on)
+        }
+        on.restore_to_count(kept)
+    }
+}

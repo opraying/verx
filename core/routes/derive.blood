@@ -1,0 +1,186 @@
+/// `@derive(routes.Page)`.
+namespace routes
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+priv fn helper(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } { std.meta.declared_use(s, "routes.internal.".concat(name))? }
+priv fn call(mut b: std.meta.Builder, callee: std.meta.Def, tys: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>) -> std.meta.Expr from {} {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args: tys.clone(), has_member: false, member: "", args: args.clone() })
+}
+priv fn txt(mut b: std.meta.Builder, t: str) -> std.meta.CallArg from {} { let e = std.meta.str_lit(mut b, t); std.meta.read_arg(e) }
+priv fn flag(mut b: std.meta.Builder, on: bool) -> std.meta.CallArg from {} { let e = std.meta.bool_lit(mut b, on); std.meta.read_arg(e) }
+
+/// One variant, as its attributes say.
+priv struct Said { v: std.meta.Variant, at: str, names: Vec<str>, was: str }
+
+priv fn said(v: std.meta.Variant) -> Said fails { std.meta.Refused } {
+    let at = std.meta.attr_str(v.attrs, "at", "")?
+    if at == "" { fail refuse(v.name, "say where this page is: `@routes.Page(at: \"/…\")`") }
+    if !at.starts_with("/") { fail refuse(v.name, "an address begins with `/`") }
+    if at.contains("?") || at.contains("#") { fail refuse(v.name, "only the path is written; the fields that are not in it come after the `?` by themselves") }
+    if v.positional { fail refuse(v.name, "name the fields of this page") }
+    let names: Vec<str> = []
+    let parts = segments(at)
+    for i in 0..parts.len() {
+        let .Some(name) = name_in(parts[i]) else { continue }
+        if parts[i].starts_with("*") && i + 1 != parts.len() { fail refuse(v.name, "`${parts[i]}` takes all of the rest, so it is the last part") }
+        for n in names { if n == name { fail refuse(v.name, "`$name` is in the address twice") } }
+        let found = false
+        for f in v.fields {
+            if f.name != name { continue }
+            found = true
+            if !(f.default is std.meta.Default.Required) { fail refuse(v.name, "`$name` is in the address, so it cannot have a default") }
+        }
+        if !found { fail refuse(v.name, "the address has `$name`, and the page has no such field") }
+        names.push(name)
+    }
+    let was = std.meta.attr_str(v.attrs, "was", "")?
+    for old in was.split(" ") {
+        if old.is_empty() { continue }
+        if !old.starts_with("/") { fail refuse(v.name, "an address begins with `/`, and `$old` does not") }
+        let has = names_of(old)
+        for n in has { if !v.fields.any({ f => f.name == n }) { fail refuse(v.name, "`$old` has `$n`, and the page has no such field") } }
+        for n in names { if !has.contains(n) { fail refuse(v.name, "`$old` does not say what `$n` is") } }
+    }
+    Said { v: v.clone(), at, names, was }
+}
+
+/// The places of a page, the old ones too.
+priv fn Said.places(s: Said) -> Vec<str> { let out: Vec<str> = [s.at.clone()]; for old in s.was.split(" ") { if !old.is_empty() { out.push(old.clone()) } }; out }
+
+/// What a missing field stands for, as it would be in an address.
+priv fn default_text(field: str, d: std.meta.Default) -> Option<str> fails { std.meta.Refused } {
+    match d {
+        .Required => .None
+        .Literal { value } => match value {
+            .Bool { value } => .Some("$value"), .Str { value } => .Some(value.clone())
+            .I64 { value } => .Some("$value"), .U64 { value } => .Some("$value")
+            .Int { high: 0, low } => .Some("$low")
+            .Int { high: -1, low } => .Some("-${0u64.wrapping_sub(low)}")
+            _ => fail refuse(field, "a default here is a text, a whole number, `true` or `false`; for anything else make the field an `Option`")
+        }
+        .Computed => fail refuse(field, "a default here is written out; for anything else make the field an `Option`")
+    }
+}
+
+@budget(max_steps: 16000000)
+pub fn derive_page(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DefShape.Enum { linear: false, variants } = std.meta.def_info(s, s.target).shape else { fail refuse("", "the pages of an app are one enum") }
+    let head = std.meta.def_attrs(s, s.target)
+    let b = std.meta.builder(s)
+    let all: Vec<Said> = [said(v)? for v in variants]
+    for i in 0..all.len() { for j in 0..i { for one in all[i].places() { for other in all[j].places() { if shape_of(one) == shape_of(other) { fail refuse(all[i].v.name, "`$one` is where `${all[j].v.name}` is") } } } } }
+    let self_ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+    let link_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "routes.Link")?)
+    let rows_ty = { let row = std.meta.named_ty(mut b, std.meta.declared_use(s, "routes.Row")?); std.meta.push_ty(mut b, std.meta.TyNode.Named { def: std.meta.declared_use(s, "std.Vec")?, args: [row] }) }
+
+    let steps: Vec<std.meta.Step> = [std.meta.Step.Let { name: "r_all", ty: rows_ty, value: call(mut b, helper(s, "no_rows")?, [], []) }]
+    let writes: Vec<std.meta.MatchArm> = []
+    let reads: Vec<std.meta.MatchArm> = []
+    for p in all {
+        let a = p.v.attrs
+        let rows = std.meta.local(mut b, "r_all")
+        let args: Vec<std.meta.CallArg> = [std.meta.inout_arg(rows), txt(mut b, p.at), txt(mut b, p.v.name)]
+        for key in ["title", "icon"] { args.push(txt(mut b, std.meta.attr_str(a, key, "")?)) }
+        args.push(txt(mut b, std.meta.attr_variant(a, "way")? ?? "Push"))
+        args.push(txt(mut b, std.meta.attr_variant(a, "moves")? ?? "System"))
+        args.push(txt(mut b, p.was))
+        steps.push(std.meta.Step.Do { expr: call(mut b, helper(s, "row")?, [], args) })
+
+        let puts: Vec<std.meta.Step> = [std.meta.Step.Let { name: "r_link", ty: link_ty, value: call(mut b, helper(s, "link")?, [], [txt(mut b, p.at)]) }]
+        let inits: Vec<std.meta.FieldInit> = []
+        for f in p.v.fields {
+            let usual = default_text("${p.v.name}.${f.name}", f.default)?
+            let here = std.meta.local(mut b, "r_x_".concat(f.name))
+            let link = std.meta.local(mut b, "r_link")
+            let in_path = p.names.contains(f.name)
+            let given: Vec<std.meta.CallArg> = [std.meta.inout_arg(link), txt(mut b, f.name), std.meta.read_arg(here)]
+            if !in_path { given.push(flag(mut b, usual is .Some(_))); given.push(txt(mut b, usual ?? "")) }
+            puts.push(std.meta.Step.Do { expr: call(mut b, helper(s, if in_path { "put" } else { "put_all" })?, [f.ty], given) })
+            let from = std.meta.param(mut b, 0)
+            let got = match usual {
+                .Some(text) => call(mut b, helper(s, "either")?, [f.ty], [std.meta.read_arg(from), txt(mut b, f.name), txt(mut b, text)])
+                .None => call(mut b, helper(s, if in_path { "need" } else { "may" })?, [f.ty], [std.meta.read_arg(from), txt(mut b, f.name)])
+            }
+            let value = quote { $got? }
+            inits.push(std.meta.FieldInit { name: f.name.clone(), value })
+        }
+        let done = std.meta.local(mut b, "r_link")
+        let pat = std.meta.variant_bind_pat(mut b, s.target, p.v.name, "r_x_", p.v.fields)
+        let wrote = std.meta.seq(mut b, puts, done)
+        writes.push(std.meta.arm(mut b, pat, wrote))
+        let at = std.meta.str_pat(mut b, p.at)
+        let made = std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: s.target, type_args: [], variant: p.v.name.clone(), fields: inits })
+        reads.push(std.meta.arm(mut b, at, made))
+    }
+    let rows_end = std.meta.local(mut b, "r_all")
+    let rows_body = std.meta.seq(mut b, steps, rows_end)
+    let into = std.meta.param(mut b, 0)
+    let layouts_body = match std.meta.attr_fn(head, "layouts")? { .Some(f) => call(mut b, f, [], [std.meta.inout_arg(into)]), .None => std.meta.unit(mut b) }
+    let page = std.meta.param(mut b, 0)
+    let link_body = std.meta.match_expr(mut b, page, writes)
+    let none = call(mut b, helper(s, "none")?, [self_ty], [])
+    let no = quote { $none? }
+    let wild = std.meta.wild_pat(mut b)
+    reads.push(std.meta.arm(mut b, wild, no))
+    let from = std.meta.param(mut b, 0)
+    let at = std.meta.field_expr(mut b, from, "at")
+    let read_body = std.meta.match_expr(mut b, at, reads)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "rows", overflow: .Default, body: rows_body }
+        std.meta.ImplFn { name: "layouts", overflow: .Default, body: layouts_body }
+        std.meta.ImplFn { name: "link", overflow: .Default, body: link_body }
+        std.meta.ImplFn { name: "read", overflow: .Default, body: read_body }
+    ])
+}
+
+/// `MostRead` as `most-read`.
+priv fn small(name: str) -> str {
+    let out = ""
+    for c in name.chars() {
+        let big = c >= 'A' && c <= 'Z'
+        if big && !out.is_empty() { out.push("-") }
+        out.push(std.text.from_scalar(if big { c + 32 } else { c }))
+    }
+    out
+}
+
+/// `@derive(routes.Arg)`.
+pub fn derive_arg(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let std.meta.DefShape.Enum { linear: false, variants } = std.meta.def_info(s, s.target).shape else { fail refuse("", "only an enum can be written by its names; for another type write `impl routes.Arg`") }
+    if variants.is_empty() { fail refuse("", "it has no values") }
+    let b = std.meta.builder(s)
+    let self_ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+    let gives = helper(s, "some")?
+    let (writes, reads, usual): (Vec<std.meta.MatchArm>, Vec<std.meta.MatchArm>, Vec<std.meta.MatchArm>) = ([], [], [])
+    for i in 0..variants.len() {
+        let v = variants[i]
+        if !v.fields.is_empty() { fail refuse(v.name, "a value with fields is more than one word; write `impl routes.Arg` for this type") }
+        let own = std.meta.variant_bind_pat(mut b, s.target, v.name, "r_x_", v.fields)
+        let word = std.meta.str_lit(mut b, small(v.name))
+        writes.push(std.meta.arm(mut b, own, word))
+        let is_usual = call(mut b, helper(s, if i == 0 { "yes" } else { "no" })?, [], [])
+        let same = std.meta.variant_bind_pat(mut b, s.target, v.name, "r_x_", v.fields)
+        usual.push(std.meta.arm(mut b, same, is_usual))
+        let made = std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields: [] })
+        let some = quote { $(gives)(move $made) }
+        let at = std.meta.str_pat(mut b, small(v.name))
+        reads.push(std.meta.arm(mut b, at, some))
+    }
+    let wild = std.meta.wild_pat(mut b)
+    let none = call(mut b, helper(s, "nothing")?, [self_ty], [])
+    reads.push(std.meta.arm(mut b, wild, none))
+    let given = std.meta.param(mut b, 0)
+    let written = std.meta.match_expr(mut b, given, writes)
+    let text = std.meta.param(mut b, 0)
+    let read = std.meta.match_expr(mut b, text, reads)
+    let first = std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: s.target, type_args: [], variant: variants[0].name.clone(), fields: [] })
+    let missing = quote { $(gives)(move $first) }
+    let value = std.meta.param(mut b, 0)
+    let is_missing = std.meta.match_expr(mut b, value, usual)
+    std.meta.emit(b, [
+        std.meta.ImplFn { name: "written", overflow: .Default, body: written }
+        std.meta.ImplFn { name: "read", overflow: .Default, body: read }
+        std.meta.ImplFn { name: "missing", overflow: .Default, body: missing }
+        std.meta.ImplFn { name: "is_missing", overflow: .Default, body: is_missing }
+    ])
+}

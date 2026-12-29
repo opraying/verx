@@ -1,0 +1,63 @@
+/// The versions as guests: which one is opened, and whether it shows that it is well. How an app uses it is in `docs/UPDATES.md`.
+namespace guest_updates
+
+/// How long a new version has to live after its first page: longer than what an app does at its start.
+pub const ALIVE_MS: u64 = 20_000
+
+/// Opens the version to run: a new one, or the good one, or `own`, the one in the app. One that this app cannot open is given up at once, and the next one is taken.
+/// `kept`: as for `guest_host.Runner.open_kept`; what is of another version does no harm.
+pub fn open(p: Place, move own: Vec<u8>, kept: Option<Vec<u8>>, has: [crossing.Op], limits: guest_host.Limits) -> (guest_host.Runner, Trial) needs { guest_vm.Kernel, std.sys.Fs } fails { guest_host.Refused } {
+    // The new one and the good one.
+    for _ in 0..2 {
+        let .Some(s) = move p.start() else { break }
+        let Start { file, number, on_trial, .. } = move s
+        match try guest_host.Runner.open_kept(move file, kept.clone(), has, limits) {
+            .Ok(r) => return (r, Trial.new(number, false, on_trial))
+            .Err(_) => p.give_up(number) ?? ()
+        }
+    }
+    (guest_host.Runner.open_kept(move own, kept.clone(), has, limits)?, Trial.new(p.app.number, true, false))
+}
+
+/// Takes a version that was fetched: signed, whole, newer than all before, and one that this app can run. It is there at the next `open`; what runs now goes on.
+pub fn install(p: Place, release: str, file: Vec<u8>, has: [crossing.Op], limits: guest_host.Limits) needs { guest_vm.Kernel, std.sys.Fs } fails { guest_release.Refused } {
+    // Nothing of the file is looked at before it is known whose it is.
+    let r = p.app.read(release)?
+    if !updates.is_whole(file, r.release.sha256, r.release.size) { fail guest_release.Refused.Damaged }
+    let _ = guest_host.Runner.open(file.clone(), has, limits) catch { e => fail guest_release.Refused.NotForUs("$e") }
+    p.lay(release, file)?
+}
+
+/// How the version goes that runs. Every thread may tell it and ask it.
+pub struct Trial { pub number: u64, own: bool, pub is_new: bool, seen: std.sync.Atomic<bool>, over: std.sync.Atomic<bool>, well: std.sync.Atomic<bool>, left: std.sync.Atomic<bool> }
+
+fn Trial.new(number: u64, own: bool, is_new: bool) -> Trial {
+    Trial { number, own, is_new, seen: std.sync.Atomic.new(false), over: std.sync.Atomic.new(false), well: std.sync.Atomic.new(false), left: std.sync.Atomic.new(false) }
+}
+/// Whether it still has to show that it is well. When one ends that is on: `open` again gives it its second try, or the one before. The version in the app has nothing to show.
+pub fn Trial.is_on(t: Trial) -> bool { !t.own && !t.well.load(.Acquire) }
+/// It showed a page.
+pub fn Trial.shown(t: Trial) { t.seen.store(true, .Release) }
+/// It ended by itself: a crash, a page that never came. It will not be well any more.
+pub fn Trial.ended(t: Trial) { t.over.store(true, .Release) }
+pub fn Trial.has_ended(t: Trial) -> bool { t.over.load(.Acquire) }
+/// The user closes the app, or sends it to the background, where the system may end it without a word. If it had shown its page by then, this start does not count against it.
+pub fn Trial.leaves(t: Trial, p: Place) needs { std.sys.Fs } {
+    if !t.is_on() || !t.seen.load(.Acquire) || t.over.load(.Acquire) || t.left.swap(true, .AcqRel) { return }
+    p.excuse(t.number) ?? ()
+}
+
+/// It is counted in so many pieces: time in which the system had stopped the app is at most one of them.
+const PIECES: u64 = 20
+
+/// Waits until it has lived for `alive_ms` after its first page, and then says that it is well. Whether it did. Until its task is cancelled; at once for the version in the app.
+pub fn Trial.serve(t: Trial, p: Place, alive_ms: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    if t.own { return false }
+    let left = PIECES
+    while left > 0 {
+        if (try std.tasks.sleep(std.time.millis((alive_ms / PIECES + 1).to_i64()))) is .Err(_) || t.over.load(.Acquire) { return false }
+        if t.seen.load(.Acquire) { left -= 1 }
+    }
+    t.well.store(true, .Release)
+    (try p.well(t.number)) is .Ok(_)
+}

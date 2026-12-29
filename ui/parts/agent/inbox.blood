@@ -1,0 +1,316 @@
+/// All the tasks of the agents in one list: those that need the user, those that run and those that are over.
+namespace ui_agent
+
+/// Which tasks are in sight.
+@derive(Eq, Copy, bind.Pack)
+pub enum InboxFilter {
+    All
+    /// It asks for a yes, or it failed.
+    NeedsYou
+    /// It runs, is halted, or waits for its turn.
+    Running
+    /// It is done, or was stopped.
+    Finished
+    Archived
+}
+
+const INBOX_FILTERS: [InboxFilter; 5] = [.All, .NeedsYou, .Running, .Finished, .Archived]
+
+fn InboxFilter.id(f: InboxFilter) -> str { match f { .All => "all", .NeedsYou => "needs", .Running => "running", .Finished => "finished", .Archived => "archived" } }
+
+fn InboxFilter.says(f: InboxFilter, u: ui.Ui) -> str { match f { .All => u.say("All"), .NeedsYou => u.say("Needs you"), .Running => u.say("Running"), .Finished => u.say("Finished"), .Archived => u.say("Archived") } }
+
+fn InboxFilter.of(id: str) -> InboxFilter {
+    for f in INBOX_FILTERS { if f.id() == id { return f } }
+    .All
+}
+
+/// Whether a task is one of those. Each that is not archived is in `.All` and in exactly one of the next three.
+pub fn InboxFilter.lets(f: InboxFilter, x: FleetTask) -> bool {
+    if x.archived { return f == .Archived }
+    match f {
+        .All => true
+        .NeedsYou => x.state == .Asking || x.state == .Failed
+        .Running => x.state == .Running || x.state == .Waiting
+        .Finished => x.state == .Done || x.state == .Stopped
+        .Archived => false
+    }
+}
+
+/// How many tasks a filter lets through.
+pub fn inbox_count(all: [FleetTask], f: InboxFilter) -> u64 {
+    let n: u64 = 0
+    for x in all { if f.lets(x) { n += 1 } }
+    n
+}
+
+/// What the list is like.
+pub struct Inbox {
+    /// Read aloud for all of it.
+    pub label: str = "Tasks"
+    /// What is in sight at first, and the task that is unfolded then, by its id.
+    pub filter: InboxFilter = .All
+    pub open: str = ""
+    /// The app does not have them yet: grey shapes hold their place.
+    pub loading: bool = false
+    /// Tasks can only be looked at.
+    pub read_only: bool = false
+    /// So high, and it scrolls: for many tasks, of which only those in sight are there then. 0 for as high as they are.
+    pub height: f64 = 0.0
+    /// How many of its last steps an unfolded task shows.
+    pub steps: u64 = 4
+}
+
+/// What is in sight and unfolded, the task that was archived just now, whether the focus is on the button that brings it back, and
+/// what gets the focus because the button that was pressed is gone.
+@derive(bind.Pack)
+struct InboxKept { filter: InboxFilter = .All, open: Vec<str> = [], gone: str = "", kept: bool = false, hand: str = "" }
+
+/// How long an archived task can be brought back from its place, in milliseconds. In "Archived" it can be at any time.
+const INBOX_UNDO: u64 = 8000
+
+/// After a button that takes the task out of its state: the focus stays with the task, or goes to the next where this one leaves.
+fn InboxKept.goes_on(mut k: InboxKept, id: str, next: str, by_key: bool) {
+    k.hand = if k.filter == .All { "head $id" } else if !next.is_empty() { "head $next" } else if by_key { "all" } else { "" }
+}
+
+/// The tasks of all agents: how each stands, what it is called, who does it, when something happened last and what it has cost.
+/// Tabs with numbers narrow the list down. A press on a task unfolds its last steps, and what can be done: approve or reject what it
+/// asks, try it again, or archive it; an archived one leaves a button in its place for a while that brings it back. The list is one stop
+/// for Tab, and the arrows, Home and End lead through the tasks and their buttons; Escape folds one up again. It remembers the tab and
+/// what is unfolded; the tasks are the app's, and `fleet_after` makes of them what the user wanted.
+///
+/// ```blood
+/// if ui_agent.inbox(mut u, s.tasks, ui_agent.Inbox {}) is .Some(did) { s.tasks = ui_agent.fleet_after(s.tasks, did) }
+/// ```
+pub fn inbox(mut u: ui.Ui, all: [FleetTask], n: Inbox) -> Option<FleetDid> {
+    let got: Option<FleetDid> = .None
+    let first: Vec<str> = if n.open.is_empty() { [] } else { [n.open.clone()] }
+    u.with_state(InboxKept { filter: n.filter, open: first }) { mut u, mut k =>
+        u.col("w-full min-w-0 gap-2") { mut u =>
+            u.role("group")
+            u.label(u.say(n.label))
+            let needs = inbox_count(all, .NeedsYou)
+            u.announces(if n.loading || needs == 0 { "" } else if needs == 1 { u.say("1 task needs you") } else { u.say_with("{0} tasks need you", ["$needs"]) })
+            let pages: Vec<ui_kit.Tab> = []
+            for f in INBOX_FILTERS {
+                let many = inbox_count(all, f)
+                pages.push(ui_kit.Tab { id: f.id(), label: f.says(u), count: if many > 0 && !n.loading { "${many}" } else { "" } })
+            }
+            if ui_kit.tabs_of(mut u, pages, k.filter.id(), ui_kit.Tabs { look: .Line, label: u.say("Which tasks") }) is .Some(.Chose(id)) {
+                k.filter = InboxFilter.of(id)
+                k.gone = ""
+                k.hand = ""
+            }
+            ui_kit.tab_panel(mut u, k.filter.says(u), "w-full min-w-0") { mut u =>
+                let shown: Vec<FleetTask> = [x.clone() for x in all if k.filter.lets(x) || (x.archived && x.id == k.gone)]
+                if n.loading { inbox_shapes(mut u, u.say(n.label)) } else if shown.is_empty() { inbox_empty(mut u, mut k) } else {
+                    if inbox_rows(mut u, shown, n, mut k) is .Some(did) { got = .Some(did) }
+                }
+            }
+        }
+    }
+    got
+}
+
+/// The tasks, or only those in sight where the list has a height of its own.
+fn inbox_rows(mut u: ui.Ui, shown: [FleetTask], n: Inbox, mut k: InboxKept) -> Option<FleetDid> {
+    let got: Option<FleetDid> = .None
+    if n.height > 0.0 {
+        u.list(ui.ListOptions { estimated: 56.0 }, shown.len, "w-full h-[${n.height}px]", { i => shown[i].id.clone() }) { mut u, i =>
+            if inbox_row(mut u, shown, i, n, mut k) is .Some(did) { got = .Some(did) }
+        }
+    } else {
+        u.col("w-full min-w-0") { mut u =>
+            for i in 0..shown.len { u.item(shown[i].id) { mut u => if inbox_row(mut u, shown, i, n, mut k) is .Some(did) { got = .Some(did) } } }
+        }
+        // What is below goes along with what unfolds.
+        u.animate_layout("${k.filter.id()} ${std.text.join(k.open, " ")} ${k.gone}")
+    }
+    u.role("list")
+    u.label(u.say(n.label))
+    u.walks("both")
+    got
+}
+
+/// Nothing at all, or nothing under this tab, which then has a way back to all of them.
+fn inbox_empty(mut u: ui.Ui, mut k: InboxKept) {
+    let (title, detail, icon) = match k.filter {
+        .All => (u.say("No tasks yet"), u.say("What agents do for you in the background will be here"), "inbox")
+        .NeedsYou => (u.say("Nothing needs you"), u.say("Tasks that ask for a yes, or that failed, will be here"), "check-circle")
+        .Running => (u.say("Nothing is running"), u.say("Tasks that run or wait for their turn will be here"), "clock")
+        .Finished => (u.say("Nothing finished yet"), u.say("Tasks that are done or were stopped will be here"), "check-circle")
+        .Archived => (u.say("Nothing archived"), u.say("Tasks you put away will be here"), "archive")
+    }
+    let back = ui_kit.empty_state(mut u, ui_kit.Empty { title: title.clone(), detail: detail.clone(), icon: icon.clone(), action: if k.filter == .All { "" } else { u.say("Show all tasks") } })
+    // The row with the focus went, and there is no other.
+    if k.hand == "all" { u.autofocus_within(true) }
+    if back { k.filter = .All; k.hand = "" }
+}
+
+/// Grey shapes where the tasks will be.
+fn inbox_shapes(mut u: ui.Ui, label: str) {
+    u.col("w-full min-w-0 gap-4 py-3") { mut u =>
+        u.role("status")
+        u.label(u.say_with("Loading {0}", ["$label"]))
+        for i in 0u64..4 {
+            u.item("$i") { mut u =>
+                u.row("w-full min-w-0 items-center gap-3 px-3") { mut u =>
+                    ui_kit.skeleton_circle(mut u, 16.0)
+                    u.col("flex-1 min-w-0 gap-2") { mut u =>
+                        ui_kit.skeleton_line(mut u, "w-2/3")
+                        ui_kit.skeleton_line(mut u, "w-1/3")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One task: the line that is always there, and under it, unfolded, its steps and buttons.
+fn inbox_row(mut u: ui.Ui, shown: [FleetTask], i: u64, n: Inbox, mut k: InboxKept) -> Option<FleetDid> {
+    let got: Option<FleetDid> = .None
+    let x = shown[i]
+    let next = if i + 1 < shown.len { shown[i + 1].id.clone() } else if i > 0 { shown[i - 1].id.clone() } else { "" }
+    if x.archived && k.filter != .Archived { return inbox_gone(mut u, x, mut k) }
+    let open = k.open.contains(x.id)
+    let edge = if i + 1 == shown.len { "" } else { "border-b border-border-soft" }
+    u.col("w-full min-w-0 py-0.5 $edge") { mut u =>
+        u.role("listitem")
+        // From anywhere in it.
+        if open && u.key() == .Some("Escape") {
+            k.open = [o.clone() for o in k.open if o != x.id]
+            k.hand = "head ${x.id}"
+        }
+        let hit = u.pressable("@listrow.root min-w-0 px-2 gap-2.5 focus-visible:ring-inset") { mut u =>
+            fleet_sign(mut u, x.state, x.rests())
+            u.col("@listrow.text") { mut u =>
+                u.text(x.title, "@listrow.title")
+                u.text(if x.agent.is_empty() { x.line(u) } else { "${x.agent} · ${x.line(u)}" }, "@listrow.subtitle")
+            }
+            u.col("w-[76px] shrink-0 items-end gap-0.5") { mut u =>
+                u.text(cost(x.cost), "text-xs text-foreground tabular-nums whitespace-nowrap")
+                u.text(x.when, "min-h-4 max-w-full truncate text-xs text-muted-foreground tabular-nums")
+            }
+            branch_mark(mut u, open)
+        }
+        u.label(x.says(u))
+        u.expanded(open)
+        u.autofocus_by_keys(k.hand == "head ${x.id}")
+        if hit { k.open = ui_kit.toggled(k.open, x.id); k.hand = "" }
+        if open {
+            u.item("more") { mut u => if inbox_more(mut u, x, next, n, mut k) is .Some(did) { got = .Some(did) } }
+        }
+    }
+    got
+}
+
+/// In the place of a task that was archived just now: that it was, and the way back. It goes after a while, but not from under the focus.
+fn inbox_gone(mut u: ui.Ui, x: FleetTask, mut k: InboxKept) -> Option<FleetDid> {
+    let got: Option<FleetDid> = .None
+    u.row("w-full min-w-0 min-h-11 items-center gap-2.5 px-2 border-b border-border-soft") { mut u =>
+        u.role("listitem")
+        if u.focus_within() is .Some(on) { k.kept = on }
+        u.row("shrink-0 text-muted-foreground") { mut u => ui_kit.icon(mut u, "archive", 16.0) }
+        u.text(u.say_with("Archived: {0}", ["${x.title}"]), "flex-1 min-w-0 truncate @label.regular.muted.sm")
+        let back = ui_kit.button(mut u, ui_kit.Button { label: u.say("Undo"), kind: .Outline, size: .Sm, leading: "undo" })
+        u.label(u.say_with("Undo: bring {0} back", ["${x.title}"]))
+        u.autofocus_by_keys(k.hand == "undo ${x.id}")
+        if back {
+            got = .Some(.Restore(x.id.clone()))
+            k.gone = ""
+            k.kept = false
+            k.hand = "head ${x.id}"
+        }
+    }
+    if !k.kept { u.item("until ${x.id}") { mut u => if u.after(INBOX_UNDO) { k.gone = ""; k.hand = "" } } }
+    got
+}
+
+/// Under the line of a task: its last steps, what it asks or what went wrong, and what can be done with it.
+fn inbox_more(mut u: ui.Ui, x: FleetTask, next: str, n: Inbox, mut k: InboxKept) -> Option<FleetDid> {
+    let got: Option<FleetDid> = .None
+    let by_key = u.held().clicks == 0 && !u.landed()
+    // Under the words of the line above.
+    u.col("w-full min-w-0 gap-3 ps-[34px] pe-2 pt-1 pb-3 starting:opacity-0 transition-[opacity/settle]") { mut u =>
+        u.role("region")
+        u.label(u.say_with("About {0}", ["${x.title}"]))
+        inbox_steps(mut u, x, n.steps)
+        // The line above cuts it off; here it is in full.
+        if x.state == .Asking && !x.asks.is_empty() { ui_kit.callout(mut u, u.say("Needs your approval"), x.asks, .Warning) }
+        if x.state == .Failed && !x.step.is_empty() { ui_kit.callout(mut u, u.say("Failed"), x.step, .Danger) }
+        u.row("w-full min-w-0 flex-wrap items-center gap-1.5") { mut u =>
+            if !n.read_only && !x.archived {
+                if x.state == .Asking {
+                    u.item("yes") { mut u =>
+                        let yes = ui_kit.button(mut u, ui_kit.Button { label: u.say("Approve"), size: .Sm, leading: "check" })
+                        u.label(u.say_with("Approve: {0}", ["${x.title}"]))
+                        if yes { got = .Some(.Approve(x.id.clone())); k.goes_on(x.id, next, by_key) }
+                    }
+                    u.item("no") { mut u =>
+                        let no = ui_kit.button(mut u, ui_kit.Button { label: u.say("Reject"), kind: .Outline, size: .Sm, leading: "x" })
+                        u.label(u.say_with("Reject: {0}", ["${x.title}"]))
+                        if no { got = .Some(.Reject(x.id.clone())); k.goes_on(x.id, next, by_key) }
+                    }
+                }
+                if x.state == .Failed || x.state == .Stopped {
+                    u.item("again") { mut u =>
+                        let again = ui_kit.button(mut u, ui_kit.Button { label: u.say("Retry"), kind: .Outline, size: .Sm, leading: "refresh-cw" })
+                        u.label(u.say_with("Retry {0}", ["${x.title}"]))
+                        if again { got = .Some(.Retry(x.id.clone())); k.goes_on(x.id, next, by_key) }
+                    }
+                }
+                if x.state.is_over() {
+                    u.item("archive") { mut u =>
+                        let away = ui_kit.button(mut u, ui_kit.Button { label: u.say("Archive"), kind: .Outline, size: .Sm, leading: "archive" })
+                        u.label(u.say_with("Archive {0}", ["${x.title}"]))
+                        if away {
+                            got = .Some(.Archive(x.id.clone()))
+                            k.gone = x.id.clone()
+                            k.hand = "undo ${x.id}"
+                            k.open = [o.clone() for o in k.open if o != x.id]
+                        }
+                    }
+                }
+            }
+            if x.archived && !n.read_only {
+                u.item("back") { mut u =>
+                    let back = ui_kit.button(mut u, ui_kit.Button { label: u.say("Restore"), kind: .Outline, size: .Sm, leading: "undo" })
+                    u.label(u.say_with("Restore {0}", ["${x.title}"]))
+                    if back { got = .Some(.Restore(x.id.clone())); k.goes_on(x.id, next, by_key) }
+                }
+            }
+            u.item("open") { mut u =>
+                let opens = ui_kit.button(mut u, ui_kit.Button { label: u.say("Open"), kind: .Ghost, size: .Sm })
+                u.label(u.say_with("Open {0}", ["${x.title}"]))
+                if opens { got = .Some(.Open(x.id.clone())) }
+            }
+        }
+    }
+    got
+}
+
+/// The last steps, the newest at the end, and how many there were before them.
+fn inbox_steps(mut u: ui.Ui, x: FleetTask, most: u64) {
+    let count = x.steps.len()
+    let from = if count > most { count - most } else { 0 }
+    if count == 0 { u.text(u.say("No steps yet"), "@label.regular.muted.xs"); return }
+    u.col("w-full min-w-0 gap-1.5") { mut u =>
+        u.role("group")
+        u.label(u.say("Last steps"))
+        if from > 0 { u.text(if from == 1 { u.say("1 earlier step") } else { u.say_with("{0} earlier steps", ["$from"]) }, "@label.regular.muted.xs tabular-nums") }
+        for i in from..count {
+            let a = x.steps[i]
+            u.item(a.id) { mut u =>
+                u.row("w-full min-w-0 items-start gap-2") { mut u =>
+                    fleet_sign(mut u, a.state, x.rests() && a.state == .Running, 14.0)
+                    u.col("flex-1 min-w-0 gap-0.5") { mut u =>
+                        u.paragraph(a.title, "w-full text-start @label.regular.label.xs")
+                        if !a.detail.is_empty() { u.paragraph(a.detail, "w-full text-start @label.regular.muted.xs") }
+                    }
+                    if a.ms > 0 { u.text(took(u, a.ms), "w-[68px] shrink-0 text-end text-xs text-muted-foreground tabular-nums whitespace-nowrap") }
+                }
+            }
+        }
+    }
+}

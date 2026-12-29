@@ -1,0 +1,164 @@
+/// What the app plays, for Android: in the shade and on the locked screen, for headphones, watches and cars.
+///
+/// ```blood
+/// provide { ui_android.Android, playing_android.System } { app() }
+/// ```
+///
+/// From the first `show` of something that moves until `end` the app goes on when nobody sees it, or the music would stop.
+namespace playing_android
+
+const GOES_ON: str = "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"
+const CHANNEL: str = "playing"
+/// Nothing else of the app has this number; `notices_android` has names beside its own.
+const NOTE: i32 = 2
+/// `ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK`.
+const MEDIA: i32 = 2
+/// `android.R.drawable.ic_media_…`
+const NEXT: i32 = 17301538
+const PAUSE: i32 = 17301539
+const PLAY: i32 = 17301540
+const PREVIOUS: i32 = 17301541
+
+pub layer System: playing.Players needs { ui_android.Kit, ui_android.Views } {
+    let deck: std.sync.Mutex<Deck> = std.sync.Mutex.new(Deck {});
+    defer closed(deck);
+    fn listen(in_a_row: bool) { deck.with { mut d => d.listen(in_a_row) } }
+    fn show(track: playing.Track, at: f64, moving: bool) { deck.with { mut d => d.show(track, at, moving) } }
+    fn wishes() -> Vec<playing.Wish> { [w for s in ui_android.Views.said(playing.WISHED) if wish_of(s) is .Some(w)] }
+    fn end() { deck.with { mut d => d.end() } }
+}
+
+fn closed(deck: std.sync.Mutex<Deck>) needs { ui_android.Kit, ui_android.Views } { deck.with { mut d => d.end() } }
+
+@derive(Copy)
+struct Deck {
+    /// Owned.
+    session: Option<jni.Ref> = .None
+    in_a_row: bool = false
+    /// The app goes on for it.
+    lasts: bool = false
+}
+
+fn wish_of(s: ui_android.Said) -> Option<playing.Wish> needs { ui_android.Kit } {
+    let what = s.what.clone()
+    if s.intent is .Some(raw) {
+        what = jni.Handle.wrap<android.content.Intent>(raw).string_extra(ui_android.DO) ?? ""
+        jni.release_ref(raw)
+    }
+    match what {
+        "play" => .Some(.Play)
+        "pause" => .Some(.Pause)
+        "next" => .Some(.Next)
+        "previous" => .Some(.Previous)
+        "go" => .Some(.GoTo(s.number.to_f64() / 1000.0))
+        _ => .None
+    }
+}
+
+fn Deck.listen(mut d: Deck, in_a_row: bool) needs { ui_android.Kit, ui_android.Views } {
+    d.in_a_row = in_a_row
+    if d.session is .Some(_) { return }
+    let made = android.media.session.MediaSession.new(ui_android.here(), "blood")
+    // Android turns the one key of most headphones into the one of the two that is meant.
+    let hears = android.media.session.MediaSessionCallback.hearing(android.media.session.MediaSessionCallbackHears {
+        on_play: ui_android.rings_for(playing.WISHED, "play"), on_pause: ui_android.rings_for(playing.WISHED, "pause"), on_stop: ui_android.rings_for(playing.WISHED, "pause")
+        on_skip_to_next: ui_android.rings_for(playing.WISHED, "next"), on_skip_to_previous: ui_android.rings_for(playing.WISHED, "previous"), on_seek_to: ui_android.rings_for(playing.WISHED, "go")
+    })
+    made.get().set_callback(.Some(hears.get()))
+    hears.release()
+    d.session = .Some(made.into_ref())
+}
+
+fn Deck.show(mut d: Deck, track: playing.Track, at: f64, moving: bool) needs { ui_android.Kit, ui_android.Views } {
+    let .Some(raw) = d.session else { return }
+    let s = jni.Handle.wrap<android.media.session.MediaSession>(raw)
+    let about = android.media.MediaMetadataBuilder.new()
+    about.get().put_string(android.media.MediaMetadata.METADATA_KEY_TITLE, track.title)
+    if !track.artist.is_empty() { about.get().put_string(android.media.MediaMetadata.METADATA_KEY_ARTIST, track.artist) }
+    if !track.album.is_empty() { about.get().put_string(android.media.MediaMetadata.METADATA_KEY_ALBUM, track.album) }
+    if track.length > 0.0 { about.get().put_long(android.media.MediaMetadata.METADATA_KEY_DURATION, (track.length * 1000.0).to_i64()) }
+    let all = about.get().build()
+    if all is .Some(m) { s.set_metadata(.Some(m.get())) }
+    let _ = jni.release_some(move all)
+    about.release()
+    let now = android.media.session.PlaybackStateBuilder.new()
+    now.get().set_state(if moving { android.media.session.PlaybackState.STATE_PLAYING } else { android.media.session.PlaybackState.STATE_PAUSED }, (at * 1000.0).to_i64(), if moving { 1.0 } else { 0.0 })
+    now.get().set_actions(d.can(track))
+    let state = now.get().build()
+    if state is .Some(p) { s.set_playback_state(.Some(p.get())) }
+    let _ = jni.release_some(move state)
+    now.release()
+    s.set_active(true)
+    let note = d.note_of(s, track, moving)
+    // A foreground service is for what plays now. Once begun it stays, for it may not begin again behind another app.
+    if d.lasts || moving { d.lasts = ui_android.go_on(NOTE, MEDIA, GOES_ON, note.get()) }
+    if !d.lasts {
+        let m = ui_android.here().service<android.app.NotificationManager>()
+        if m is .Some(all) { all.get().notify(NOTE, note.get()) }
+        let _ = jni.release_some(move m)
+    }
+    note.release()
+}
+
+fn Deck.can(d: Deck, track: playing.Track) -> i64 {
+    let out = android.media.session.PlaybackState.ACTION_PLAY | android.media.session.PlaybackState.ACTION_PAUSE | android.media.session.PlaybackState.ACTION_PLAY_PAUSE | android.media.session.PlaybackState.ACTION_STOP
+    if d.in_a_row { out = out | android.media.session.PlaybackState.ACTION_SKIP_TO_NEXT | android.media.session.PlaybackState.ACTION_SKIP_TO_PREVIOUS }
+    if track.length > 0.0 { out = out | android.media.session.PlaybackState.ACTION_SEEK_TO }
+    out
+}
+
+/// Android 13 and later draw it from the session alone, before that the buttons are those of the notification.
+fn Deck.note_of(d: Deck, s: android.media.session.MediaSession, track: playing.Track, moving: bool) -> jni.Owned<android.app.Notification> needs { ui_android.Kit, ui_android.Views } {
+    let c = ui_android.here()
+    let m = c.service<android.app.NotificationManager>()
+    if m is .Some(all) {
+        // `IMPORTANCE_LOW`: without a sound.
+        let one = android.app.NotificationChannel.new(CHANNEL, ui_android.app_name(), 2)
+        all.get().create_notification_channel(one.get())
+        one.release()
+    }
+    let _ = jni.release_some(move m)
+    let it = android.app.NotificationBuilder.new_with_channel_id(c, CHANNEL)
+    defer it.release()
+    let o = it.get()
+    o.set_small_icon_with_int(ui_android.picture_named(ui_android.NOTICE_PICTURE) ?? PLAY)
+    o.set_content_title(track.title)
+    o.set_content_text(track.artist)
+    o.set_show_when(false)
+    o.set_ongoing(moving)
+    // `VISIBILITY_PUBLIC`: on the locked screen too.
+    o.set_visibility(1)
+    let click = ui_android.come_back()
+    if click is .Some(p) { o.set_content_intent(p.get()); s.set_session_activity(.Some(p.get())) }
+    let _ = jni.release_some(move click)
+    let buttons: Vec<(i32, str)> = []
+    if d.in_a_row { buttons.push((PREVIOUS, "previous")) }
+    buttons.push(if moving { (PAUSE, "pause") } else { (PLAY, "play") })
+    if d.in_a_row { buttons.push((NEXT, "next")) }
+    for (picture, what) in buttons {
+        let press = ui_android.later(playing.WISHED, "", what, false)
+        o.add_action_with_icon_title_intent(picture, what, press.get())
+        press.release()
+    }
+    let style = android.app.NotificationMediaStyle.new()
+    let token = s.session_token()
+    style.get().set_media_session(token.get())
+    token.release()
+    o.set_style(style.get())
+    style.release()
+    o.build()
+}
+
+fn Deck.end(mut d: Deck) needs { ui_android.Kit, ui_android.Views } {
+    let .Some(raw) = d.session else { return }
+    if d.lasts { ui_android.go_no_further() }
+    let m = ui_android.here().service<android.app.NotificationManager>()
+    if m is .Some(all) { all.get().cancel(NOTE) }
+    let _ = jni.release_some(move m)
+    let s = jni.Handle.wrap<android.media.session.MediaSession>(raw)
+    s.set_active(false)
+    s.release()
+    jni.release_ref(raw)
+    d.session = .None
+    d.lasts = false
+}

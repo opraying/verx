@@ -1,0 +1,173 @@
+namespace foundation
+
+bundle LiveArrays = { objc.Runtime, objc.DarwinAutoreleasePool, Foundation }
+
+test "text is made from characters and bytes, and written into room" {
+    provide { LiveArrays } {
+        let hi = NsString.with_characters([72u16, 105, 233])
+        defer hi.release()
+        assert hi.get().to_str() == "Hi\u{e9}"
+
+        let made = NsString.with_bytes(b"h\xc3\xa9", .Utf8)
+        assert made is .Some(_)
+        if move made is .Some(s) {
+            assert s.get().length() == 2
+            s.release()
+        }
+        // `c3` is only the first half of a letter.
+        assert !objc.release_some(move NsString.with_bytes(b"h\xc3", .Utf8))
+
+        let room = std.Vec.zeroed_u8(8)
+        assert hi.get().get_c_string_encoding(mut room, .Utf8)
+        assert room == b"Hi\xc3\xa9\x00\x00\x00\x00"
+        let little = std.Vec.zeroed_u8(3)
+        assert !hi.get().get_c_string_encoding(mut little, .Utf8)
+    }
+}
+
+test "part of a text is written, and what is left is told" {
+    provide { LiveArrays } {
+        let text = NsString.from_str("abcdef")
+        defer text.release()
+        let room = std.Vec.zeroed_u8(4)
+        let used = 0u64
+        let left = NsRange { location: 0, length: 0 }
+        assert text.get().get_bytes_used_length_encoding_options_range_remaining_range(
+            mut room, mut used, .Utf8, std.Flags.empty(), NsRange { location: 0, length: 6 }, mut left)
+        assert room == b"abcd"
+        assert used == 4u64
+        assert left == NsRange { location: 4, length: 2 }
+    }
+}
+
+test "indexes come as numbers" {
+    provide { LiveArrays } {
+        let path = NsIndexPath.index_path_with_indexes([3u64, 1, 4])
+        defer path.release()
+        assert path.get().length() == 3
+        assert path.get().to_vec() == [3u64, 1, 4]
+        let none = NsIndexPath.new()
+        defer none.release()
+        assert none.get().to_vec().is_empty()
+
+        let set = NsMutableIndexSet.new()
+        defer set.release()
+        set.get().add_index(9)
+        set.get().add_indexes_in_range(NsRange { location: 2, length: 3 })
+        assert set.get().as_ns_index_set().to_vec() == [2u64, 3, 4, 9]
+    }
+}
+
+test "a pointer array holds objects and gaps" {
+    provide { LiveArrays } {
+        objc.with_autorelease_pool() {
+            let list = NsPointerArray.strong_objects_pointer_array()
+            defer list.release()
+            let a = NsString.from_str("a")
+            defer a.release()
+            let b = NsString.from_str("b")
+            defer b.release()
+            list.get().add_object(.Some(a.get().as_ns_object()))
+            list.get().add_object(.None)
+            list.get().insert_object(.Some(b.get().as_ns_object()), 0)
+            assert list.get().count() == 3
+            assert is_at(list.get(), 0, b.handle()) && is_at(list.get(), 1, a.handle())
+            assert !objc.release_some(move list.get().object_at(2))
+            list.get().replace_object(2, .Some(a.get().as_ns_object()))
+            assert is_at(list.get(), 2, a.handle())
+        }
+    }
+}
+
+fn is_at(list: NsPointerArray, at: u64, wanted: objc.Ref) -> bool needs { Foundation } {
+    let .Some(found) = list.object_at(at) else { return false }
+    let same = found.handle() == wanted
+    found.release()
+    same
+}
+
+test "a weak pointer array forgets what is gone" {
+    provide { LiveArrays } {
+        let list = NsPointerArray.weak_objects_pointer_array()
+        defer list.release()
+        objc.with_autorelease_pool() {
+            let o = NsMutableArray.new()
+            list.get().add_object(.Some(o.get().as_ns_object()))
+            assert is_at(list.get(), 0, o.handle())
+            o.release()
+        }
+        assert list.get().count() == 1
+        assert !objc.release_some(move list.get().object_at(0))
+    }
+}
+
+test "bytes go into an archive and come back" {
+    provide { LiveArrays } {
+        objc.with_autorelease_pool() {
+            let key = NsString.from_str("raw")
+            defer key.release()
+            let to = NsKeyedArchiver.requiring_secure_coding(true)
+            defer to.release()
+            to.get().as_ns_coder().encode_bytes_for_key(b"\x00\x01\xff", key.get())
+            to.get().finish_encoding()
+            let data = to.get().encoded_data()
+            defer data.release()
+            let from = NsKeyedUnarchiver.for_reading_from_data(data.get())?
+            defer from.release()
+            assert from.get().as_ns_coder().decode_bytes(key.get()) == .Some(b"\x00\x01\xff".to_vec())
+            let other = NsString.from_str("other")
+            defer other.release()
+            assert from.get().as_ns_coder().decode_bytes(other.get()) is .None
+        }
+    }
+}
+
+test "changes of a property are told until the watch ends" {
+    provide { LiveArrays } {
+        objc.with_autorelease_pool() {
+            let progress = NsProgress.progress_with_total_unit_count(10)
+            defer progress.release()
+            let seen = NsMutableArray.new()
+            defer seen.release()
+            let to = seen.handle()
+            let options = std.Flags.of(NsKeyValueObservingOptions.New).with(.Old)
+            let watch = progress.get().as_ns_object().observe("completedUnitCount", options, Blocks.of_object(|change| {
+                add_some(to, change_old(change))
+                add_some(to, change_new(change))
+            }))
+            progress.get().set_completed_unit_count(3)
+            // It goes on while it is kept among others.
+            let kept: Vec<objc.Ref> = [watch.into_ref()]
+            progress.get().set_completed_unit_count(7)
+            Observation.from_ref(kept[0]).end()
+            progress.get().set_completed_unit_count(9)
+            let values: Vec<i64> = []
+            seen.get().as_ns_array().each<NsNumber> { n => values.push(n.long_long_value()) }
+            assert values == [0, 3, 3, 7]
+        }
+    }
+}
+fn add_some(to: objc.Ref, move value: Option<objc.Owned<NsObject>>) needs { Foundation } {
+    let .Some(v) = move value else { return }
+    to.to<NsMutableArray>().add_object(v.get())
+    v.release()
+}
+
+test "a dictionary is made of an array of keys and one of objects" {
+    provide { LiveCollections } {
+        let one = NsString.from_str("one")
+        defer one.release()
+        let two = NsString.from_str("two")
+        defer two.release()
+        let words = NsArray.with_objects([one.get().as_ns_object(), two.get().as_ns_object()])
+        defer words.release()
+        assert words.get().to_strs() == ["one", "two"]
+        let d = NsDictionary.with_objects_for_keys(
+            [two.get().as_ns_object(), words.get().as_ns_object()],
+            [one.get().as_ns_object(), two.get().as_ns_object()],
+        )
+        defer d.release()
+        assert d.get().count() == 2u64
+        assert d.get().str_at("one") == .Some("two")
+    }
+}

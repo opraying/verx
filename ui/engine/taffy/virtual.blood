@@ -1,0 +1,440 @@
+/// O(log N) Fenwick tree for virtualized variable-height lists and viewport-clamped
+/// overlay placement geometry.
+/// Ported from `opraying/taffy/TaffyVirtual`.
+namespace taffy
+
+// ============================================================================
+// Fenwick (Binary Indexed Tree)
+// ============================================================================
+
+/// 1-indexed Binary Indexed Tree over variable row extents (`O(log N)` prefix/add/find).
+pub struct Fenwick {
+    tree: Vec<f64>,
+    len: i32,
+}
+
+pub fn Fenwick.empty() -> Fenwick {
+    Fenwick { tree: [0.0], len: 0 }
+}
+
+/// Build a Fenwick tree from initial row extents in O(N).
+pub fn Fenwick.from_sizes(sizes: [f64]) -> Fenwick {
+    let n = sizes.len()
+    let tree: Vec<f64> = Vec.with_capacity(n + 1)
+    for _ in 0..(n + 1) {
+        tree.push(0.0)
+    }
+    for i in 0..n {
+        let j = i + 1
+        tree[j] = tree[j] + sizes[i]
+        let ji = j.to_i32()
+        let parent = (ji + (ji & (0 - ji))).to_u64()
+        if (parent <= n) {
+            tree[parent] = tree[parent] + tree[j]
+        }
+    }
+    Fenwick { tree, len: n.to_i32() }
+}
+
+pub fn Fenwick.len(f: Fenwick) -> i32 { f.len }
+
+/// Sum of elements in `[0, i)` (0-based exclusive end).
+pub fn Fenwick.prefix(f: Fenwick, i: i32) -> f64 {
+    if (f.len <= 0 || f.tree.len() <= f.len.to_u64()) {
+        return 0.0
+    }
+    let idx = fenwick_clamp_index(i, f.len)
+    let sum = 0.0
+    while (idx > 0) {
+        sum = sum + f.tree[idx.to_u64()]
+        idx = idx - (idx & (0 - idx))
+    }
+    sum
+}
+
+pub fn Fenwick.total(f: Fenwick) -> f64 {
+    f.prefix(f.len)
+}
+
+/// Add `delta` to 0-based element `i` in O(log N).
+pub fn Fenwick.add(mut f: Fenwick, i: i32, delta: f64) {
+    let n = f.len
+    if (i < 0 || i >= n || f.tree.len() <= n.to_u64()) {
+        return
+    }
+    let j = i + 1
+    while (j <= n) {
+        let ju = j.to_u64()
+        f.tree[ju] = f.tree[ju] + delta
+        j = j + (j & (0 - j))
+    }
+}
+
+/// First 0-based index `i` such that `prefix(i + 1) > value` in O(log N).
+/// Returns `len` when `value` is at or past `total()`.
+pub fn Fenwick.find(f: Fenwick, value: f64) -> i32 {
+    let n = f.len
+    if (n <= 0 || f.tree.len() <= n.to_u64()) {
+        return 0
+    }
+    let idx: i32 = 0
+    let bit: i32 = 1
+    while (bit <= n) {
+        bit = bit << 1
+    }
+    bit = bit >> 1
+    let remain = value
+    while (bit > 0) {
+        let next = idx + bit
+        if (next <= n) {
+            let v = f.tree[next.to_u64()]
+            if (v <= remain) {
+                remain = remain - v
+                idx = next
+            }
+        }
+        bit = bit >> 1
+    }
+    idx
+}
+
+/// Compute visible item window `[first, last]` (inclusive) with overscan in O(log N).
+pub fn virtual_list_window(
+    f: Fenwick,
+    scroll_offset: f64,
+    viewport_extent: f64,
+    overscan_px: f64,
+) -> Option<IntRange> {
+    if (f.len <= 0) {
+        return .None
+    }
+    let start_y = std.f64.max(scroll_offset - overscan_px, 0.0)
+    let end_y = std.f64.max(scroll_offset + viewport_extent + overscan_px, start_y)
+    let first = f.find(start_y)
+    if (first >= f.len) {
+        return .None
+    }
+    let last_raw = f.find(end_y)
+    let last = if (last_raw >= f.len) { f.len - 1 } else { last_raw }
+    .Some(IntRange { first, last })
+}
+
+// ============================================================================
+// Viewport-clamped overlay placement (`overlay_place.mbt`, `overlay_book.mbt`)
+// ============================================================================
+
+pub const OVERLAY_HINT_DELAY_MS: i32 = 500
+pub const OVERLAY_TOOLTIP_GAP: f64 = 4.0
+pub const OVERLAY_WATCH_PRESS: i32 = 1
+pub const OVERLAY_WATCH_HINT: i32 = 2
+pub const OVERLAY_ESCAPE_BINDING: u32 = 4_294_967_295u32
+
+@derive(Eq, Hash, Copy)
+pub enum OverlayAlign {
+    Start,
+    Center,
+    End,
+}
+
+@derive(Eq, Hash, Copy)
+pub enum TextDir {
+    Ltr,
+    Rtl,
+}
+
+/// What an overlay is placed beside; views by whatever number the caller knows them.
+@derive(Eq, Copy)
+pub enum OverlayAnchor {
+    /// Nothing: the caller places it.
+    None,
+    Node(i32),
+    Point(f64, f64),
+    Bounds(Rect),
+    /// A view inside the overlay's trigger.
+    Content(i32),
+    /// Beside the first view, at the edges of the second, as a submenu is beside its menu.
+    Beside(i32, i32),
+}
+
+@derive(Eq)
+pub struct OverlayConfig {
+    pub placement: OverlaySide = .Bottom,
+    pub align: OverlayAlign = .Center,
+    pub offset: f64 = 0.0,
+    pub margin: f64 = 0.0,
+    pub anchor: OverlayAnchor = .None,
+    /// Shows when the pointer has rested on its anchor for this long.
+    pub hint_ms: Option<i32> = .None,
+    /// Shows or hides a hint whatever the pointer does.
+    pub open: Option<bool> = .None,
+    /// A view inside the overlay to put over the anchor's middle, as the chosen row of a select.
+    pub cover: Option<i32> = .None,
+}
+
+pub fn OverlayConfig.default() -> OverlayConfig {
+    OverlayConfig {}
+}
+
+/// Above its anchor, 4 points off, after the usual delay.
+pub fn OverlayConfig.tooltip() -> OverlayConfig {
+    OverlayConfig { placement: .Top, offset: OVERLAY_TOOLTIP_GAP, margin: OVERLAY_TOOLTIP_GAP, hint_ms: .Some(OVERLAY_HINT_DELAY_MS) }
+}
+
+@derive(Eq, Copy)
+pub struct OverlayPlaced {
+    pub origin_x: f64,
+    pub origin_y: f64,
+    pub placement: OverlaySide,
+    pub available_w: f64,
+    pub available_h: f64,
+}
+
+/// Shrink `bounds` by `[top, right, bottom, left]` insets (never negative size).
+pub fn overlay_inset(bounds: Rect, top: f64, right: f64, bottom: f64, left: f64) -> Rect {
+    Rect.new(
+        bounds.x + left,
+        bounds.y + top,
+        std.f64.max(bounds.w - left - right, 0.0),
+        std.f64.max(bounds.h - top - bottom, 0.0),
+    )
+}
+
+priv fn overlay_room(anchor: Rect, area: Rect, gap: f64, side: OverlaySide) -> f64 {
+    match side {
+        .Top => anchor.y - gap - area.y
+        .Bottom => area.bottom() - anchor.bottom() - gap
+        .Left => anchor.x - gap - area.x
+        .Right => area.right() - anchor.right() - gap
+    }
+}
+
+priv fn overlay_needs(w: f64, h: f64, side: OverlaySide) -> f64 {
+    if (side.is_horizontal()) { w } else { h }
+}
+
+priv fn overlay_keep(v: f64, lo: f64, hi: f64, len: f64) -> f64 {
+    std.f64.max(std.f64.min(v, hi - len), lo)
+}
+
+/// Place an overlay of `extent_w x extent_h` beside `anchor` inside `area`,
+/// flipping to the opposite side when space is insufficient and clamping into `area`.
+pub fn overlay_place(
+    anchor: Rect,
+    extent_w: f64,
+    extent_h: f64,
+    area: Rect,
+    config: OverlayConfig,
+    dir: TextDir,
+) -> OverlayPlaced {
+    let gap = config.offset
+    let asked = config.placement
+    let other = asked.opposite()
+    let room_asked = overlay_room(anchor, area, gap, asked)
+    let room_other = overlay_room(anchor, area, gap, other)
+    let fits_asked = room_asked >= overlay_needs(extent_w, extent_h, asked)
+    let fits_other = room_other >= overlay_needs(extent_w, extent_h, other)
+    let side = if (!fits_asked && (fits_other || room_other > room_asked)) { other } else { asked }
+
+    let flip_cross = !side.is_horizontal() && dir == .Rtl
+    let start_align = if (flip_cross) { OverlayAlign.End } else { OverlayAlign.Start }
+    let end_align = if (flip_cross) { OverlayAlign.Start } else { OverlayAlign.End }
+
+    let (x0, y0) = match side {
+        .Top => {
+            let cx = if (config.align == start_align) {
+                anchor.x
+            } else if (config.align == end_align) {
+                anchor.right() - extent_w
+            } else {
+                (anchor.x + anchor.right() - extent_w) / 2.0
+            }
+            (cx, anchor.y - gap - extent_h)
+        }
+        .Bottom => {
+            let cx = if (config.align == start_align) {
+                anchor.x
+            } else if (config.align == end_align) {
+                anchor.right() - extent_w
+            } else {
+                (anchor.x + anchor.right() - extent_w) / 2.0
+            }
+            (cx, anchor.bottom() + gap)
+        }
+        .Left => {
+            let cy = if (config.align == start_align) {
+                anchor.y
+            } else if (config.align == end_align) {
+                anchor.bottom() - extent_h
+            } else {
+                (anchor.y + anchor.bottom() - extent_h) / 2.0
+            }
+            (anchor.x - gap - extent_w, cy)
+        }
+        .Right => {
+            let cy = if (config.align == start_align) {
+                anchor.y
+            } else if (config.align == end_align) {
+                anchor.bottom() - extent_h
+            } else {
+                (anchor.y + anchor.bottom() - extent_h) / 2.0
+            }
+            (anchor.right() + gap, cy)
+        }
+    }
+
+    let ox = overlay_keep(x0, area.x, area.right(), extent_w)
+    let oy = overlay_keep(y0, area.y, area.bottom(), extent_h)
+    let room_side = std.f64.max(overlay_room(anchor, area, gap, side), 0.0)
+    let (aw, ah) = if (side.is_horizontal()) {
+        (room_side, std.f64.max(area.h, 0.0))
+    } else {
+        (std.f64.max(area.w, 0.0), room_side)
+    }
+    OverlayPlaced { origin_x: ox, origin_y: oy, placement: side, available_w: aw, available_h: ah }
+}
+
+/// Choose side at natural size, then clamp overlay extent to available room on that side.
+pub fn overlay_place_fitted(
+    anchor: Rect,
+    natural_w: f64,
+    natural_h: f64,
+    area: Rect,
+    config: OverlayConfig,
+    dir: TextDir,
+) -> OverlayPlaced {
+    let chosen = overlay_place(anchor, natural_w, natural_h, area, config, dir)
+    let (shown_w, shown_h) = if (chosen.placement.is_horizontal()) {
+        (std.f64.min(natural_w, chosen.available_w), natural_h)
+    } else {
+        (natural_w, std.f64.min(natural_h, chosen.available_h))
+    }
+    overlay_place(anchor, shown_w, shown_h, area, OverlayConfig { placement: chosen.placement, ..config }, dir)
+}
+
+/// Cover-mode origin: aligns cover middle with anchor middle, clamped into `area`.
+pub fn overlay_cover_origin(
+    anchor: Rect,
+    overlay_w: f64,
+    overlay_h: f64,
+    cover_y: f64,
+    cover_h: f64,
+    area: Rect,
+) -> Point {
+    let x = overlay_keep(anchor.x, area.x, area.right(), overlay_w)
+    let y = overlay_keep(anchor.y + (anchor.h - cover_h) / 2.0 - cover_y, area.y, area.bottom(), overlay_h)
+    Point { x, y }
+}
+
+/// Beside-anchor bounds for menu/popover alignment.
+pub fn overlay_beside_bounds(node: Rect, edges: Rect, horizontal: bool) -> Rect {
+    if (horizontal) {
+        Rect.new(edges.x, node.y, edges.w, node.h)
+    } else {
+        Rect.new(node.x, edges.y, node.w, edges.h)
+    }
+}
+
+pub fn overlay_depth(ancestor_overlays: i32) -> i32 {
+    ancestor_overlays
+}
+
+/// A tooltip the core made for `element`.
+@derive(Eq, Copy)
+pub struct OverlayTooltip {
+    pub element: i32,
+    pub overlay: i32,
+    pub content: Option<i32>,
+}
+
+/// The overlays there are, by number, and how far their hints are.
+pub struct OverlayBook {
+    pub keys: Vec<i32>,
+    pub cancel: bool,
+    /// Hints whose delay runs.
+    waiting: Vec<i32>,
+    hinted: Vec<i32>,
+    tooltips: Vec<OverlayTooltip>,
+    placed: Vec<(i32, OverlayPlaced)>,
+}
+
+pub fn OverlayBook.new() -> OverlayBook {
+    OverlayBook { keys: [], cancel: false, waiting: [], hinted: [], tooltips: [], placed: [] }
+}
+
+pub fn OverlayBook.made(mut b: OverlayBook, key: i32) {
+    if !b.keys.contains(key) { b.keys.push(key) }
+}
+
+/// The overlay is gone, and all that was known of it.
+pub fn OverlayBook.released(mut b: OverlayBook, key: i32) {
+    b.keys.retain(|k: i32| -> bool { k != key })
+    let _ = b.hint_leave(key)
+    b.tooltips.retain(|t: OverlayTooltip| -> bool { t.overlay != key })
+    b.placed.retain(|p: (i32, OverlayPlaced)| -> bool { p.0 != key })
+}
+
+/// The pointer came to rest on the anchor of a hint. `true`: start its delay.
+pub fn OverlayBook.hint_wait(mut b: OverlayBook, key: i32) -> bool {
+    if b.waiting.contains(key) || b.hinted.contains(key) { return false }
+    b.waiting.push(key)
+    true
+}
+
+/// The delay is over. `true`: show the hint; `false` when the pointer has left meanwhile.
+pub fn OverlayBook.hint_due(mut b: OverlayBook, key: i32) -> bool {
+    if !b.waiting.contains(key) { return false }
+    b.waiting.retain(|k: i32| -> bool { k != key })
+    b.hinted.push(key)
+    true
+}
+
+/// The pointer left. `true`: it was waiting or shown, so stop its delay or hide it.
+pub fn OverlayBook.hint_leave(mut b: OverlayBook, key: i32) -> bool {
+    let known = b.waiting.contains(key) || b.hinted.contains(key)
+    b.waiting.retain(|k: i32| -> bool { k != key })
+    b.hinted.retain(|k: i32| -> bool { k != key })
+    known
+}
+
+/// Whether the overlay is to be seen: always, unless it is a hint.
+pub fn OverlayBook.is_open(b: OverlayBook, key: i32, config: OverlayConfig) -> bool {
+    config.open ?? (config.hint_ms.is_none() || b.hinted.contains(key))
+}
+
+/// Remember where an overlay went. `true` when it moved or changed sides, which is worth telling the app.
+pub fn OverlayBook.place(mut b: OverlayBook, key: i32, at: OverlayPlaced) -> bool {
+    for i in 0..b.placed.len() {
+        let (k, was) = b.placed[i]
+        if k != key { continue }
+        b.placed[i] = (key, at)
+        return was.origin_x != at.origin_x || was.origin_y != at.origin_y || was.placement != at.placement
+    }
+    b.placed.push((key, at))
+    true
+}
+
+pub fn OverlayBook.tooltip_of(b: OverlayBook, element: i32) -> Option<OverlayTooltip> {
+    for t in b.tooltips { if t.element == element { return .Some(t) } }
+    .None
+}
+
+/// An element has one tooltip at most.
+pub fn OverlayBook.set_tooltip(mut b: OverlayBook, tooltip: OverlayTooltip) {
+    b.clear_tooltip(tooltip.element)
+    b.tooltips.push(tooltip)
+}
+
+pub fn OverlayBook.clear_tooltip(mut b: OverlayBook, element: i32) {
+    b.tooltips.retain(|t: OverlayTooltip| -> bool { t.element != element })
+}
+
+/// Tooltips whose content is itself one of the overlays `hints`, which then does the job alone.
+pub fn OverlayBook.adoptable_tooltips(b: OverlayBook, hints: [i32]) -> Vec<OverlayTooltip> {
+    let out: Vec<OverlayTooltip> = []
+    for t in b.tooltips {
+        if t.content is .Some(c) && c != t.overlay {
+            for h in hints { if h == c { out.push(t); break } }
+        }
+    }
+    out
+}

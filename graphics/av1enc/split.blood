@@ -1,0 +1,344 @@
+namespace av1enc
+
+// How a superblock is split into blocks, and the superblock as it is written.
+
+/// A square and the way it is split: into four smaller squares, or into blocks.
+@derive(Copy)
+struct Node {
+    /// The value of the partition symbol.
+    part: u64 = 0
+    /// Nodes for a split square, picks otherwise.
+    parts: [u32; 4] = [0; 4]
+    count: u64 = 0
+    of_nodes: bool = false
+    cost: f32 = 0.0
+}
+
+/// The block that a square of `8 << k` samples is when it is not split.
+fn whole(k: u64) -> u64 { av1dec.PART_QUARTER[k + 1] }
+
+/// Where the partition of a square is written, and as one of how many.
+@inline
+fn part_at(k: u64, up: Side, left: Side) -> (u64, u64) {
+    let above = up.there && av1dec.BW_LOG[up.size] <= k
+    let before = left.there && av1dec.BH_LOG[left.size] <= k
+    let ctx = (if before { 2u64 } else { 0u64 }) + (if above { 1u64 } else { 0u64 })
+    if k == 0 { (av1dec.CD_PART8 + ctx * 4, 4) } else { (av1dec.CD_PART + ((k - 1) * 4 + ctx) * 10, 10) }
+}
+
+/// Finds the best way to split the square of `8 << k` samples at `r`, `c`, and leaves everything as it is after it.
+@overflow(wrap)
+fn Maker.split(mut m: Maker, f: av1dec.Frame, r: u64, c: u64, k: u64) -> Node {
+    let n = 2u64 << k
+    let half = n / 2
+    let rows = r + half < m.t.rows
+    let cols = c + half < m.t.cols
+    let (at, _) = part_at(k, m.up[c], m.left[r & 15])
+    let before = m.before(r, c, n, n)
+    let up: [Side; 16] = [Side {}; 16]
+    let left: [Side; 16] = [Side {}; 16]
+    for i in 0..n {
+        up[i] = m.up[c + i]
+        left[i] = m.left[(r & 15) + i]
+    }
+    let best = Node { cost: std.f32.MAX }
+    let last = true
+    let planes = m.from.len()
+    // Of a thousand squares, these limits decide only a few otherwise than a full comparison would.
+    let busy = if rows && cols { m.busy(r, c, n) } else { 0.0 }
+    let as_one = k < 2 || busy < (if k == 3 { 0.4 } else { 5.0 })
+    let into_four = k > 1 || busy >= (if k == 1 { 0.2 } else { 4.0 })
+    let again: [bool; 4] = [rows && cols && as_one, !(rows && cols) || into_four, cols && (m.how.halves || !rows), rows && (m.how.halves || !cols)]
+    for way in 0u64..4 {
+        if !again[way] { continue }
+        if way == 1 && best.part == 0 && best.count == 1 && m.enough(best, k) { break }
+        if way > 1 && rows && cols && best.part == 0 && best.count == 1 { break }
+        if best.count > 0 {
+            for p in 0..planes { m.back(before, p, r, c, n, n) }
+            for i in 0..n {
+                m.up[c + i] = up[i]
+                m.left[(r & 15) + i] = left[i]
+            }
+        }
+        let one = m.way(f, r, c, k, way, if rows && cols { .Some(at) } else { .None }, best.cost)
+        if one.cost < best.cost {
+            best = one
+            last = true
+            if way < 3 { for p in 0..planes { m.keep(k, p, r, c, n, n) } }
+        }
+        else { last = false }
+    }
+    if !last {
+        for p in 0..planes {
+            m.again(k, p, r, c, n, n)
+            m.t.ready[p] = before.ready[p]
+            m.done(p, c >> m.t.halves(p).0, r >> m.t.halves(p).1, if p == 0 { k + 1 } else { k })
+        }
+        m.repeat(best)
+    }
+    best
+}
+
+/// How much the samples of a square of `n` units change from one to the next, against the step.
+@overflow(wrap)
+fn Maker.busy(m: Maker, r: u64, c: u64, n: u64) -> f32 {
+    let across = m.t.stride / 2
+    let sum: f32 = 0.0
+    for y in r / 2..(r + n) / 2 { for v in m.slopes[y * across + c / 2..y * across + (c + n) / 2] { sum += v[0] + v[1] } }
+    sum * 4.0 / ((n * n).to_f32() * m.steps[0].ac * m.steps[0].ac)
+}
+
+// Whether a square is so well done as one block that smaller ones need no try.
+fn Maker.enough(m: Maker, n: Node, k: u64) -> bool {
+    let p = m.picks[n.parts[0]]
+    p.skip || p.cost < BIT * (6.0 + 2.0 * k.to_f32())
+}
+
+/// Carries out one way to split a square: none, into squares, into an upper and a lower half, into a left and a right one.
+/// Gives up when it costs more than `limit`.
+@overflow(wrap)
+fn Maker.way(mut m: Maker, f: av1dec.Frame, r: u64, c: u64, k: u64, way: u64, at: Option<u64>, limit: f32) -> Node {
+    let half = 1u64 << k
+    let part = [0u64, 3, 1, 2][way]
+    let n = Node { part, of_nodes: way == 1 && k > 0, cost: if at is .Some(i) { m.prices.of[i + part] } else { 0.0 } }
+    let steps = if way == 0 { 1u64 } else if way == 1 { 4 } else { 2 }
+    for i in 0..steps {
+        let y = r + (if (way == 1 && i > 1) || (way == 2 && i == 1) { half } else { 0 })
+        let x = c + (if (way == 1 && i & 1 == 1) || (way == 3 && i == 1) { half } else { 0 })
+        if y >= m.t.rows || x >= m.t.cols { continue }
+        if way == 1 && k > 0 {
+            let one = m.split(f, y, x, k - 1)
+            m.nodes.push(one)
+            n.parts[n.count] = (m.nodes.len() - 1).to_u32()
+            n.cost += one.cost
+        }
+        else {
+            let size = if way == 0 { whole(k) } else if way == 1 { av1dec.BLOCK_4X4 } else if way == 2 { av1dec.PART_HALF_H[k] } else { av1dec.PART_HALF_V[k] }
+            let one = m.block(f, y, x, size)
+            n.parts[n.count] = one.to_u32()
+            n.cost += m.picks[one].cost
+        }
+        n.count += 1
+        if n.cost > limit { break }
+    }
+    n
+}
+
+// Notes the blocks of a node once more, after others were tried in their place.
+fn Maker.repeat(mut m: Maker, n: Node) {
+    for i in 0..n.count {
+        let at = n.parts[i].to_u64()
+        if n.of_nodes {
+            let one = m.nodes[at]
+            m.repeat(one)
+        }
+        else {
+            let p = m.picks[at]
+            m.note(p, [0; 4])
+            m.sides(p)
+        }
+    }
+}
+
+// ---- writing ----
+
+@overflow(wrap)
+fn Maker.write(mut m: Maker, f: av1dec.Frame, r: u64, c: u64, k: u64, n: Node) {
+    let half = 1u64 << k
+    let rows = r + half < m.t.rows
+    let cols = c + half < m.t.cols
+    let (at, many) = part_at(k, m.up_out[c], m.left_out[r & 15])
+    if rows && cols { m.out.symbol(mut m.t.sy.probs, at, many, n.part) }
+    else if rows || cols { m.out.odds(odds_of_split(m.t, at, k, cols), n.part == 3) }
+    let i: u64 = 0
+    if n.of_nodes {
+        for y in [r, r + half] {
+            for x in [c, c + half] {
+                if y >= m.t.rows || x >= m.t.cols { continue }
+                let one = m.nodes[n.parts[i]]
+                m.write(f, y, x, k - 1, one)
+                i += 1
+            }
+        }
+        return
+    }
+    for j in 0..n.count { m.write_block(f, n.parts[j].to_u64()) }
+}
+
+// The odds that a square which crosses the end of the picture is split.
+@overflow(wrap)
+fn odds_of_split(t: av1dec.Tile, at: u64, k: u64, cols: bool) -> u64 {
+    let v = t.chance(at, 3)
+    if cols {
+        v += t.chance(at, 2)
+        if k > 0 { v += t.chance(at, 4) + t.chance(at, 6) + t.chance(at, 7) + t.chance(at, 9) }
+    }
+    else {
+        v += t.chance(at, 1)
+        if k > 0 { v += t.chance(at, 4) + t.chance(at, 5) + t.chance(at, 6) + t.chance(at, 8) }
+    }
+    v
+}
+
+@overflow(wrap)
+fn Maker.write_block(mut m: Maker, f: av1dec.Frame, i: u64) {
+    let p = m.picks[i]
+    let (r, c) = (p.r.to_u64(), p.c.to_u64())
+    m.enter(r, c, p.size)
+    m.t.b.mode = p.mode
+    let up = m.up_out[c]
+    let left = m.left_out[r & 15]
+    m.out.flag(mut m.t.sy.probs, av1dec.CD_SKIP + 2 * av1dec.count(up.skip, left.skip), p.skip)
+    if !p.skip { m.t.cdef[r / 16 * m.t.cdef_stride + c / 16] = 0 }
+    if m.tell {
+        m.tell = false
+        if !p.skip || p.size != av1dec.BLOCK_64X64 { m.write_step() }
+    }
+    m.out.symbol(mut m.t.sy.probs, mode_at(up, left), 13, p.mode)
+    let angles = p.size >= av1dec.BLOCK_8X8
+    if angles && slanted(p.mode) { m.out.symbol(mut m.t.sy.probs, av1dec.CD_ANGLE + (p.mode - 1) * 7, 7, (p.angle[0] + 3).to_u64()) }
+    let b = m.t.b
+    if b.chroma {
+        if b.w4 <= 8 && b.h4 <= 8 { m.out.symbol(mut m.t.sy.probs, av1dec.CD_UV_CFL + p.mode * 14, 14, p.uv) }
+        else { m.out.symbol(mut m.t.sy.probs, av1dec.CD_UV + p.mode * 13, 13, p.uv) }
+        if p.uv == av1dec.CFL_PRED {
+            let (sign, sizes) = cfl_symbols(p.cfl)
+            m.out.symbol(mut m.t.sy.probs, av1dec.CD_CFL_SIGN, 8, sign)
+            for i in 0..2 { if p.cfl[i] != 0 { m.out.symbol(mut m.t.sy.probs, sizes[i].0, 16, sizes[i].1) } }
+        }
+        if angles && slanted(p.uv) { m.out.symbol(mut m.t.sy.probs, av1dec.CD_ANGLE + (p.uv - 1) * 7, 7, (p.angle[1] + 3).to_u64()) }
+    }
+    if p.size > av1dec.BLOCK_4X4 {
+        let (at, n) = depth_at(p.size, up, left)
+        m.out.symbol(mut m.t.sy.probs, at, n, p.depth)
+    }
+    let s = Side { there: true, skip: p.skip, mode: p.mode.to_u8(), size: p.size.to_u8(), tx: p.tx.to_u8() }
+    std.slice.fill(mut m.up_out.slice_mut(c, c + b.w4), s)
+    for y in 0..b.h4 { m.left_out[(r & 15) + y] = s }
+    m.note(p, [0; 4])
+    m.write_luma(f, p)
+    if b.chroma {
+        let tx = av1dec.chroma_tx(p.size, m.t.half)
+        let kind = if std.num.max(av1dec.TXW[tx], av1dec.TXH[tx]) > 4 { 0u64 } else { av1dec.MODE_TYPE[p.uv].to_u64() }
+        for q in 1..3 { m.write_unit(f, q, c >> m.t.half.0, r >> m.t.half.1, tx, kind, p.skip, p.chroma + q - 1) }
+    }
+}
+
+@overflow(wrap)
+fn Maker.write_luma(mut m: Maker, f: av1dec.Frame, p: Pick) {
+    let b = m.t.b
+    let at = p.luma
+    let y = b.r
+    while y < b.r + b.h4 {
+        let x = b.c
+        while x < b.c + b.w4 {
+            if x < m.t.cols && y < m.t.rows {
+                m.write_unit(f, 0, x, y, p.tx, m.units[at].kind.to_u64(), p.skip, at)
+                at += 1
+            }
+            x += 1u64 << (av1dec.TXW[p.tx] - 2)
+        }
+        y += 1u64 << (av1dec.TXH[p.tx] - 2)
+    }
+}
+
+/// Writes the coefficients of the transform block at unit `x4`, `y4` of plane `p`.
+@overflow(wrap)
+fn Maker.write_unit(mut m: Maker, f: av1dec.Frame, p: u64, x4: u64, y4: u64, tx: u64, kind: u64, skip: bool, unit: u64) {
+    let _ = f
+    let (sx, sy) = m.t.halves(p)
+    let w4 = 1u64 << (av1dec.TXW[tx] - 2)
+    let h4 = 1u64 << (av1dec.TXH[tx] - 2)
+    let left_at = y4 & (31 >> sy)
+    let wide = std.num.min(w4, ((m.t.cols + sx) >> sx) - x4)
+    let high = std.num.min(h4, ((m.t.rows + sy) >> sy) - y4)
+    if p < 2 {
+        let stride = m.t.stride >> sx
+        for y in 0..h4 { std.slice.fill(mut m.t.tx[p].slice_mut((y4 + y) * stride + x4, (y4 + y) * stride + x4 + w4), tx.to_u8()) }
+    }
+    let mark: u8 = 0
+    if !skip {
+        let near = av1dec.near_coefs(m.coef_up_out[p][x4..x4 + wide], m.coef_left_out[p][left_at..left_at + high])
+        let shelf = shelf_of(tx, p, kind, near.sign)
+        let u = m.units[unit]
+        m.out.flag(mut m.t.sy.probs, av1dec.CC_SKIP + (shelf.size * 13 + m.t.zero_context(p, tx, near)) * 2, u.eob == 0)
+        if u.eob > 0 {
+            if p == 0 && m.kind_symbol(tx, kind) is .Some((at, v, n)) { m.out.symbol(mut m.t.sy.probs, at, n, v) }
+            let first = u.first.to_u64()
+            mark = m.out.levels(mut m.t.sy.probs, mut m.room, m.hits[first..first + u.count.to_u64()], tx, shelf)
+        }
+    }
+    std.slice.fill(mut m.coef_up_out[p].slice_mut(x4, x4 + wide), mark)
+    std.slice.fill(mut m.coef_left_out[p].slice_mut(left_at, left_at + high), mark)
+}
+
+// ---- superblocks ----
+
+/// How much an error counts more where the picture is smooth, as a power of the share of change there.
+const SMOOTH_POWER: f32 = 0.4
+/// How far the steps follow: with 1 as far as the errors count.
+const STEP_POWER: f32 = 1.0
+
+/// Sets what errors cost in the superblock at `r`, `c`.
+@overflow(wrap)
+fn Maker.weigh(mut m: Maker, r: u64, c: u64) {
+    let across = m.t.stride / 2
+    let sum: f32 = 0.0
+    for y in r / 2..r / 2 + 8 { for v in m.slopes[y * across + c / 2..y * across + c / 2 + 8] { sum += v[0] + v[1] } }
+    // Per sample, with a little that every picture has.
+    let own = sum / 4096.0 + 20.0
+    let share = std.num.clamp(std.f32.pow(m.usual / own, SMOOTH_POWER), 0.5, 2.0)
+    let q = coarser(m.base, std.f32.pow(share, -0.5 * STEP_POWER))
+    q = av1dec.clip(m.t.q + ((q - m.t.q) / 4) * 4, 1, 255)
+    m.q = q
+    for p in 0..3 {
+        m.steps[p] = Steps { dc: av1dec.DC_Q8[q.to_u64()].to_f32(), ac: av1dec.AC_Q8[q.to_u64()].to_f32(), weight: m.weight * share }
+    }
+    m.tell = true
+}
+
+/// The index of the step that is `by` times that of the index `q`.
+fn coarser(q: i32, by: f32) -> i32 {
+    let step = av1dec.AC_Q8[q.to_u64()].to_f32() * by
+    let i = q
+    while i < 255 && av1dec.AC_Q8[i.to_u64()].to_f32() < step { i += 1 }
+    while i > 1 && av1dec.AC_Q8[i.to_u64()].to_f32() > step { i -= 1 }
+    i
+}
+
+/// Writes how the step differs from that of the superblock before, in fours.
+fn Maker.write_step(mut m: Maker) {
+    let d = (m.q - m.t.q) / 4
+    m.t.q = m.q
+    let v = av1dec.abs(d).to_u64()
+    m.out.symbol(mut m.t.sy.probs, av1dec.CD_DELTA_Q, 4, std.num.min(v, 3))
+    if v > 2 {
+        let n = 63 - (v - 1).leading_zeros()
+        m.out.bits(n - 1, 3)
+        m.out.bits(v - 1, n)
+    }
+    if v > 0 { m.out.bits(if d < 0 { 1 } else { 0 }, 1) }
+}
+
+/// Codes the whole tile.
+fn Maker.run(mut m: Maker, f: av1dec.Frame) {
+    for y in 0..(m.t.rows + 15) / 16 {
+        for p in 0..m.from.len() {
+            std.slice.fill(mut m.t.coef_left[p], 0)
+            std.slice.fill(mut m.coef_left_out[p], 0)
+        }
+        m.left = [Side {}; 16]
+        m.left_out = [Side {}; 16]
+        for x in 0..(m.t.cols + 15) / 16 {
+            m.t.mark_ready(y * 16, x * 16, 16)
+            m.prices.learn(m.t.sy.probs)
+            m.weigh(y * 16, x * 16)
+            m.hits.clear()
+            m.units.clear()
+            m.picks.clear()
+            m.nodes.clear()
+            let n = m.split(f, y * 16, x * 16, 3)
+            m.write(f, y * 16, x * 16, 3, n)
+        }
+    }
+}

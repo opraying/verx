@@ -1,0 +1,147 @@
+/// The layer between a platform and a GPU.
+namespace ui_webgpu
+
+/// What one view shows.
+struct Hung {
+    node: u32
+    owner: u64
+    commands: Vec<webgpu.Command>
+    going: bool
+    opaque: bool
+    ground: Option<webgpu.Ground> = .None
+    /// When the first frame of the display came, and how long ago that is.
+    began: Option<f64> = .None
+    seconds: f64 = 0.0
+    /// The system had no room for it: once more with the next frame.
+    late: bool = false
+    /// Something was wrong. It stays as it is until the app says something else.
+    broken: bool = false
+    /// Why its surface cannot be drawn on. That is so until it has another.
+    refused: str = ""
+}
+
+struct Hall { hung: Vec<Hung> = [], told: Vec<(u64, Option<str>)> = [], era: u64 = 0, room: u64 = 0 }
+
+/// A platform whose views of the GPU are drawn. It goes behind that platform and the GPU in a `provide`.
+pub layer Painted: ui_host.Platform needs { ui_host.Platform, webgpu.Gpu } {
+    let hall: std.sync.Mutex<Hall> = std.sync.Mutex.new(Hall {})
+
+    fn apply(ops: [ui_host.HostOp]) {
+        // The surface goes after what is drawn on it.
+        hall.with(|mut h: Hall| -> () { for op in ops { if op is .Destroy(node) { h.take_down(node) } } })
+        ui_host.Platform.apply(ops)
+        hall.with(|mut h: Hall| -> () { for i in 0..h.hung.len() { if h.hung[i].fit() { h.draw(i) } } })
+    }
+    fn measure(node: u32, input: taffy.LayoutInput) -> taffy.LayoutOutput { ui_host.Platform.measure(node, input) }
+    // What has an answer of its own in `ui_host.Platform` is to be passed on by name, or nobody notices that it is not.
+    fn part_lines(node: u32, parts: [u64]) -> Vec<(u64, ui_host.Frame)> { ui_host.Platform.part_lines(node, parts) }
+    fn has_own(name: str, shape: u64) -> ui_host.Maker { ui_host.Platform.has_own(name, shape) }
+    fn holds_boxes() -> bool { ui_host.Platform.holds_boxes() }
+    fn snaps(node: u32, on: bool) { ui_host.Platform.snaps(node, on) }
+    fn keeps_scroll(node: u32, how: tailwind.OverscrollSpec) { ui_host.Platform.keeps_scroll(node, how) }
+    fn render(drawing: ui_host.Drawing, width: f64, height: f64, scale: f64) -> Option<pixels.Pixels> { ui_host.Platform.render(drawing, width, height, scale) }
+    fn size_line(line: ui_host.Lettering) -> ui_host.LineSize { ui_host.Platform.size_line(line) }
+    fn gpu_show(node: u32, move pixels: webgpu.Pixels) { ui_host.Platform.gpu_show(node, move pixels) }
+    fn gpu_ground(node: u32) -> Option<webgpu.Ground> { ui_host.Platform.gpu_ground(node) }
+    fn gpu_in_sight(node: u32) -> bool { ui_host.Platform.gpu_in_sight(node) }
+
+    fn gpu() -> Option<ui_host.GpuHere> {
+        if webgpu.Gpu.adapter() is .None { return .None }
+        hall.with(|mut h: Hall| -> Option<ui_host.GpuHere> {
+            let _ = h.is_lost()
+            if h.room == 0 { h.room = webgpu.Gpu.room() }
+            if h.room == 0 { .None } else { .Some(ui_host.GpuHere { era: h.era, room: h.room }) }
+        })
+    }
+    fn gpu_paint(node: u32, move frame: webgpu.Frame) { hall.with(|mut h: Hall| -> () { h.paint(node, frame) }) }
+    fn gpu_told() -> Vec<(u64, Option<str>)> { hall.with(|mut h: Hall| -> Vec<(u64, Option<str>)> { std.mem.take(mut h.told) }) }
+    fn gpu_plays() -> bool {
+        hall.with(|mut h: Hall| -> bool {
+            for one in h.hung { if one.waits() && ui_host.Platform.gpu_in_sight(one.node) { return true } }
+            false
+        })
+    }
+    fn gpu_play(seconds: f64) -> bool { hall.with(|mut h: Hall| -> bool { h.play(seconds) }) }
+}
+
+fn Hung.waits(h: Hung) -> bool { (h.going || h.late) && !h.broken && h.refused.is_empty() && h.ground is .Some(_) }
+
+/// Follow the size of the view. Whether it is to be drawn again.
+fn Hung.fit(mut h: Hung) -> bool needs { ui_host.Platform, webgpu.Gpu } {
+    let now = ui_host.Platform.gpu_ground(h.node)
+    if now is .None || now == h.ground { return false }
+    let .Some(ground) = now else { return false }
+    h.ground = now
+    h.refused = match webgpu.Gpu.place(h.owner, ground, h.opaque) { .Some(why) => why.text.clone(), .None => "" }
+    true
+}
+
+fn Hall.take_down(mut h: Hall, node: u32) needs { webgpu.Gpu } {
+    for one in h.hung { if one.node == node { webgpu.Gpu.forget(one.owner) } }
+    h.hung.retain({ one => one.node != node })
+}
+
+fn Hall.paint(mut h: Hall, node: u32, frame: webgpu.Frame) needs { ui_host.Platform, webgpu.Gpu } {
+    let _ = h.is_lost()
+    // Another view of the same owner: the one before is on its way out, or gone.
+    for one in h.hung { if (one.node == node) != (one.owner == frame.owner) { webgpu.Gpu.forget(one.owner) } }
+    h.hung.retain({ one => (one.node == node) == (one.owner == frame.owner) })
+    let at = h.hung.len()
+    for i in 0..h.hung.len() { if h.hung[i].node == node { at = i } }
+    if at == h.hung.len() { h.hung.push(Hung { node, owner: frame.owner, commands: [], going: false, opaque: frame.opaque }) }
+    if h.hung[at].opaque != frame.opaque { h.hung[at].opaque = frame.opaque; h.hung[at].ground = .None }
+    h.hung[at].commands = frame.commands.clone()
+    // The time stands still while nothing goes on.
+    if !h.hung[at].going { h.hung[at].began = .None }
+    h.hung[at].going = frame.going
+    h.hung[at].broken = false
+    let _ = h.hung[at].fit()
+    let wrong = webgpu.Gpu.run(frame.setup.clone())
+    if !wrong.is_empty() {
+        h.hung[at].broken = true
+        h.told.push((frame.owner, .Some(wrong[0].text.clone())))
+        return
+    }
+    if h.hung[at].ground is .None { h.told.push((frame.owner, .None)); return }
+    h.draw(at)
+    if !h.hung[at].broken && h.hung[at].refused.is_empty() { h.told.push((frame.owner, .None)) }
+}
+
+fn Hall.draw(mut h: Hall, at: u64) needs { ui_host.Platform, webgpu.Gpu } {
+    if !h.hung[at].refused.is_empty() { h.told.push((h.hung[at].owner, .Some(h.hung[at].refused.clone()))); return }
+    if h.hung[at].broken || h.hung[at].ground is .None { return }
+    // It is drawn when it comes into sight.
+    if !ui_host.Platform.gpu_in_sight(h.hung[at].node) { h.hung[at].late = true; return }
+    match webgpu.Gpu.draw(h.hung[at].owner, h.hung[at].commands, h.hung[at].seconds) {
+        .Shown => {
+            h.hung[at].late = false
+            if h.hung[at].ground is .Some(g) && g.surface == .Memory && webgpu.Gpu.pixels(h.hung[at].owner) is .Some(p) { ui_host.Platform.gpu_show(h.hung[at].node, p) }
+        }
+        .Later => h.hung[at].late = true
+        .Wrong(why) => { h.hung[at].broken = true; h.told.push((h.hung[at].owner, .Some(why.clone()))) }
+    }
+}
+
+/// Whether everything is gone since the last time, so that the app has to make it again.
+fn Hall.is_lost(mut h: Hall) -> bool needs { webgpu.Gpu } {
+    let era = webgpu.Gpu.era()
+    if era == h.era { return false }
+    h.era = era
+    for one in mut h.hung { one.broken = true; one.ground = .None }
+    !h.hung.is_empty()
+}
+
+fn Hall.play(mut h: Hall, seconds: f64) -> bool needs { ui_host.Platform, webgpu.Gpu } {
+    let was = h.told.len()
+    for i in 0..h.hung.len() {
+        // Some systems have a surface only later, or another one after a while.
+        if !h.hung[i].broken && h.hung[i].fit() { h.hung[i].late = true; if !h.hung[i].refused.is_empty() { h.draw(i) } }
+        if !h.hung[i].waits() || !ui_host.Platform.gpu_in_sight(h.hung[i].node) { continue }
+        if h.hung[i].going {
+            if h.hung[i].began is .None { h.hung[i].began = .Some(seconds - h.hung[i].seconds) }
+            h.hung[i].seconds = seconds - (h.hung[i].began ?? seconds)
+        }
+        h.draw(i)
+    }
+    h.is_lost() || h.told.len() != was
+}

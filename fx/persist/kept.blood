@@ -1,0 +1,177 @@
+namespace fx.persist
+
+/// The name a value is kept under. It has to stay the same from one version of the program to the next.
+pub trait Key { fn key(x: Self) -> str }
+impl Key for str { fn key(x: Self) -> str { "${x}" } }
+impl Key for i64 { fn key(x: Self) -> str { "${x}" } }
+impl Key for u64 { fn key(x: Self) -> str { "${x}" } }
+
+/// A cache in memory with `Persistence` behind it. Threads that ask for the same key at the same time share one load.
+///
+/// Each thread has its own handle, from `share`, and gives it back with `release`. `X` is how a load can fail; for one
+/// that can't, it is `std.tasks.NoError`. Two programs with the same files both load what neither has.
+pub struct Kept<K, V, X> {
+    priv memory: fx.loader.Loader<K, Timed<V>, Failure<X>>
+    priv room: str
+    priv ttl: Option<std.time.Duration>
+    priv failed_ttl: Option<std.time.Duration>
+}
+/// `once`: for those who wait for it now, and not to be kept.
+priv struct Timed<V> { value: V, until: Option<std.time.Timestamp>, once: bool }
+
+pub struct Config {
+    /// How long a value is kept. None is for ever, and zero not at all.
+    pub ttl: Option<std.time.Duration> = .None
+    /// The same for a failure: until then `try_get` fails with it and doesn't load again.
+    pub failed_ttl: Option<std.time.Duration> = .Some(std.time.Duration { ns: 0 })
+    /// How long a value stays in memory too, at most. Until then this program doesn't see what others wrote to the store.
+    pub memory_ttl: std.time.Duration = std.time.Duration { ns: 10000000000 }
+    pub memory_items: u64 = 1024
+}
+/// Why there is no value.
+@derive(Eq)
+pub enum Failure<X> {
+    /// The load failed, now or before.
+    Load { error: X },
+    Store { error: fx.store.StoreError },
+    /// The value breaks the rules of its own schema, so it can't be written.
+    Schema { error: fx.schema.SchemaError },
+}
+impl<X: std.Show> std.Show for Failure<X> {
+    fn show(x: Self, mut s: str) { match x { .Load { error } => error.show(mut s), .Store { error } => error.show(mut s), .Schema { error } => error.show(mut s) } }
+}
+
+/// Values with another `room` are apart from these, in memory and in the store.
+pub fn new<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(room: str, config: Config = Config {}) -> Kept<K, V, X> fails { cache.Error } {
+    let c = cache.Config { max_entries: config.memory_items, ttl_ns: std.num.max<i64>(config.memory_ttl.ns, 1).to_u64() }
+    Kept { memory: fx.loader.new<K, Timed<V>, Failure<X>>(c)?, room: "${room}", ttl: config.ttl, failed_ttl: config.failed_ttl }
+}
+pub fn Kept.share<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>) -> Kept<K, V, X> { Kept { memory: c.memory.share(), room: "${c.room}", ttl: c.ttl, failed_ttl: c.failed_ttl } }
+pub fn Kept.release<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(move c: Kept<K, V, X>) { let Kept { memory, .. } = move c; memory.release() }
+
+/// The value for `k`: from memory, else from the store, else from `load`, which is then written to the store.
+///
+/// What the store has but no longer fits the schema is loaded again and replaced. Fails when the scope around it is
+/// cancelled, as `fx.loader.Loader.try_get` does.
+pub fn Kept.try_get<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>, k: K, load: |K| -> Result<V, X>) -> Result<V, Failure<X>> needs { Persistence, std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    c.try_get_for(k, load, |r: Result<V, X>| -> Option<std.time.Duration> { c.usual(r is .Ok(_)) })?
+}
+priv fn Kept.usual<K, V, X>(c: Kept<K, V, X>, good: bool) -> Option<std.time.Duration> { if good { c.ttl } else { c.failed_ttl } }
+/// Like `try_get`, when it depends on the result, or the key, how long it is kept: `how_long` says it, as `Config.ttl` does.
+pub fn Kept.try_get_for<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>, k: K, load: |K| -> Result<V, X>, how_long: |Result<V, X>| -> Option<std.time.Duration>) -> Result<V, Failure<X>> needs { Persistence, std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    c.tidy(k)
+    let r = c.memory.try_get(k, |x: K| -> Result<Timed<V>, Failure<X>> { c.fetch(x, load, how_long) })?
+    if r is .Ok(t) && t.once { c.memory.forget(k) }
+    match r { .Ok(t) => .Ok(mine<V>(t.value)), .Err(e) => .Err(mine<Failure<X>>(e)) }
+}
+/// A copy of our own. A type parameter that is `Storable` holds no borrow, but the checker sees that only here.
+priv fn mine<T: std.Clone + std.Storable>(x: T) -> T { loop { let slot: Option<T> = .Some(x.clone()); if std.mem.replace<Option<T>>(mut slot, .None) is .Some(y) { break y } } }
+/// The values for `keys`, in their order. `load` runs once, with those that are neither in memory nor in the store, and
+/// gives what it found in any order. A key it has nothing for is None, and isn't kept.
+///
+/// When `load` fails, all of it fails, and that failure is not kept. One kept for a single key is not looked at: it is loaded again.
+pub fn Kept.try_get_all<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>, keys: [K], load: |[K]| -> Result<Vec<(K, V)>, X>) -> Result<Vec<Option<V>>, Failure<X>> needs { Persistence, std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    for k in keys { c.tidy(k) }
+    let r = c.memory.try_get_all(keys, |wanted: [K]| -> Result<Vec<(K, Timed<V>)>, Failure<X>> { c.fetch_all(wanted, load) })?
+    match r {
+        .Ok(all) => {
+            let out: Vec<Option<V>> = []
+            for i in 0..all.len() { match all[i] { .Some(t) => { if t.once { c.memory.forget(keys[i]) }; out.push(.Some(t.value.clone())) }, .None => out.push(.None) } }
+            .Ok(out)
+        }
+        .Err(e) => .Err(mine<Failure<X>>(e))
+    }
+}
+priv fn Kept.fetch_all<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>, keys: [K], load: |[K]| -> Result<Vec<(K, V)>, X>) -> Result<Vec<(K, Timed<V>)>, Failure<X>> needs { Persistence, std.sys.Clock } {
+    let out: Vec<(K, Timed<V>)> = []
+    let missing: Vec<K> = []
+    for k in keys {
+        match c.stored(k) {
+            .Ok(.Some((.Ok(v), until))) => out.push((mine<K>(k), Timed { value: mine<V>(v), until, once: false }))
+            .Ok(_) => missing.push(mine<K>(k))
+            .Err(e) => return .Err(.Store { error: e })
+        }
+    }
+    if missing.len() == 0 { return .Ok(out) }
+    let found = match load(missing) { .Ok(all) => all, .Err(e) => return .Err(.Load { error: mine<X>(e) }) }
+    for (k, v) in found {
+        match c.save(k, .Ok(v.clone()), c.ttl) {
+            .Ok(.Some(until)) => out.push((mine<K>(k), Timed { value: mine<V>(v), until, once: false }))
+            .Ok(.None) => out.push((mine<K>(k), Timed { value: mine<V>(v), until: .None, once: true }))
+            .Err(e) => return .Err(e.failure<X>())
+        }
+    }
+    .Ok(out)
+}
+/// Like `try_get`, when loading can't fail. The store still can.
+pub fn Kept.get<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, std.tasks.NoError>, k: K, load: |K| -> V) -> V needs { Persistence, std.sys.Clock, std.tasks.Tasks } fails { fx.store.StoreError, fx.schema.SchemaError, std.tasks.Cancelled } {
+    loop {
+        match c.try_get(k, |x: K| -> Result<V, std.tasks.NoError> { .Ok(load(x)) })? {
+            .Ok(v) => return v
+            .Err(.Store { error }) => fail error
+            .Err(.Schema { error }) => fail error
+            .Err(.Load { .. }) => ()
+        }
+    }
+}
+/// Memory only knows one time for all, so what has expired before that goes here.
+priv fn Kept.tidy<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>, k: K) needs { std.sys.Clock } {
+    if c.memory.peek(k) is .Some(t) && is_over(t.until, std.sys.Clock.wall()) { c.memory.forget(k) }
+}
+priv fn Kept.fetch<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>, k: K, load: |K| -> Result<V, X>, how_long: |Result<V, X>| -> Option<std.time.Duration>) -> Result<Timed<V>, Failure<X>> needs { Persistence, std.sys.Clock, std.tasks.Tasks } {
+    match c.stored(k) {
+        .Ok(.Some((.Ok(v), until))) => return .Ok(Timed { value: v, until, once: false })
+        .Ok(.Some((.Err(e), _))) => return .Err(.Load { error: e })
+        .Ok(.None) => ()
+        .Err(e) => return .Err(.Store { error: e })
+    }
+    let r = load(k)
+    // a load that gave up because it was no longer wanted says nothing about the key, so that isn't kept
+    if r is .Err(e) && fx.lock.cancelled() { return .Err(.Load { error: mine<X>(e) }) }
+    let saved = match c.save(k, r, how_long(r)) { .Ok(s) => s, .Err(e) => return .Err(e.failure<X>()) }
+    match r {
+        .Ok(v) => .Ok(match saved { .Some(until) => Timed { value: v, until, once: false }, .None => Timed { value: v, until: .None, once: true } })
+        .Err(e) => .Err(.Load { error: e })
+    }
+}
+/// What the store has for `k`, and until when.
+priv fn Kept.stored<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>, k: K) -> Result<Option<(Result<V, X>, Option<std.time.Timestamp>)>, fx.store.StoreError> needs { Persistence } {
+    let found = try { Persistence.read(c.room, k.key())? } catch { e => return .Err(e) }
+    let .Some(s) = found else { return .Ok(.None) }
+    try { .Ok(.Some((fx.schema.from_json<Result<V, X>>(s.text)?, s.until))) } catch { fx.schema.SchemaError { .. } => .Ok(.None) }
+}
+priv enum Unsaved { Store { error: fx.store.StoreError }, Schema { error: fx.schema.SchemaError } }
+priv fn Unsaved.failure<X>(u: Unsaved) -> Failure<X> { match u { .Store { error } => .Store { error: error.clone() }, .Schema { error } => .Schema { error: error.clone() } } }
+/// None if it is not to be kept, else until when.
+priv fn Kept.save<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>, k: K, r: Result<V, X>, long: Option<std.time.Duration>) -> Result<Option<Option<std.time.Timestamp>>, Unsaved> needs { Persistence, std.sys.Clock } {
+    let until: Option<std.time.Timestamp> = match long {
+        .Some(d) => { if d.ns <= 0 { return .Ok(.None) }; .Some(std.time.Timestamp { ns: std.i64.saturating_add(std.sys.Clock.wall().ns, d.ns) }) }
+        .None => .None
+    }
+    let text = try { fx.schema.to_json<Result<V, X>>(r)? } catch { e => return .Err(.Schema { error: e }) }
+    try { Persistence.write(c.room, k.key(), Saved { text, until })? } catch { e => return .Err(.Store { error: e }) }
+    .Ok(.Some(until))
+}
+
+/// The value for `k` if there is one, in memory or in the store. A failure that is kept is None here.
+pub fn Kept.peek<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>, k: K) -> Option<V> needs { Persistence, std.sys.Clock } fails { fx.store.StoreError } {
+    c.tidy(k)
+    if c.memory.peek(k) is .Some(t) { return .Some(t.value) }
+    match c.stored(k) { .Ok(.Some((.Ok(v), _))) => .Some(v), .Ok(_) => .None, .Err(e) => fail e }
+}
+/// Keeps a value that you have from elsewhere, for as long as if it had been loaded.
+pub fn Kept.set<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>, k: K, v: V) needs { Persistence, std.sys.Clock } fails { fx.store.StoreError, fx.schema.SchemaError } { c.set_for(k, v, c.ttl)? }
+/// The same for as long as `ttl` says: None is for ever, and zero only forgets what was there.
+pub fn Kept.set_for<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>, k: K, v: V, ttl: Option<std.time.Duration>) needs { Persistence, std.sys.Clock } fails { fx.store.StoreError, fx.schema.SchemaError } {
+    match c.save(k, .Ok(v.clone()), ttl) {
+        .Ok(.Some(until)) => c.memory.set(k, Timed { value: v.clone(), until, once: false })
+        .Ok(.None) => c.forget(k)?
+        .Err(.Store { error }) => fail error
+        .Err(.Schema { error }) => fail error
+    }
+}
+/// The next one who asks for `k` loads it again.
+pub fn Kept.forget<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>, k: K) needs { Persistence, std.sys.Clock } fails { fx.store.StoreError } { Persistence.remove(c.room, k.key())?; c.memory.forget(k) }
+pub fn Kept.forget_all<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>) needs { Persistence } fails { fx.store.StoreError } { Persistence.clear(c.room)?; c.memory.forget_all() }
+/// Removes what has expired from the store, and says how many that were. Once when the program starts is enough for most.
+pub fn Kept.purge<K: Key + std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: fx.schema.Schema + std.Clone + std.Portable + std.Storable, X: fx.schema.Schema + std.Clone + std.Portable + std.Storable>(c: Kept<K, V, X>) -> u64 needs { Persistence } fails { fx.store.StoreError } { Persistence.purge(c.room)? }

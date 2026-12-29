@@ -1,0 +1,64 @@
+namespace serving
+
+/// A request in the log. `route` is the pattern, "/notes/{id}", and empty if there is no such route: the address itself may hold what is nobody's business.
+/// `status` is 0 if nothing was answered, as when the caller went away first. `id` counts from the start of the process.
+@derive(std.Json, Eq, Show)
+pub struct Line { pub time: str, pub id: u64, pub method: str, pub route: str, pub status: u16, pub ms: u64 }
+
+struct Asked { id: u64, method: str, route: str, status: u16, from: u64 }
+
+/// Writes a line of JSON to the standard error for each request, when it is over: `provide { X.Http.App, http.Exchange.FromApp, serving.Access }`, last.
+///
+/// Not in it: `/healthz` and `/readyz` of `serve`, and what Blood refuses before it knows the route, or while the body is still coming (400, 408, 413, 431).
+pub layer Access: http.Exchange needs { http.Exchange, std.sys.Clock, std.sys.Stdio } {
+    let open: std.sync.Shared<std.sync.Mutex<std.Map<u32, Vec<Asked>>>> = std.sync.Shared.new_mutex<std.Map<u32, Vec<Asked>>>(std.Map.new<u32, Vec<Asked>>())
+
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        begin(open, meta, http.method_name(req.method()), if req.route_pattern() is .Some(p) { "$p" } else { "" }, std.sys.Clock.now())
+        http.Exchange.check_head(meta, req)
+    }
+    fn on_send(meta: http.RequestMeta, mut head: http.ResponseHead) {
+        http.Exchange.on_send(meta, mut head)
+        answered(open, meta, head.status)
+    }
+    fn on_close(meta: http.RequestMeta, why: http.StreamCloseReason) {
+        http.Exchange.on_close(meta, why)
+        if over(open, meta) is .Some(a) {
+            let wall = std.sys.Clock.wall()
+            let time = std.time.format_rfc3339(std.time.Timestamp { ns: wall.ns - wall.ns % 1_000_000 })
+            std.sys.Stdio.eprintln(std.json.encode(Line { time, id: a.id, method: a.method, route: a.route, status: a.status, ms: (std.sys.Clock.now() - a.from) / 1_000_000 }))
+        }
+    }
+    ..
+}
+
+/// By request, and found by the place of its connection. One connection has one request at a time: HTTP/1.1 answers those that come together one after the other, and Blood has no
+/// `Exchange` for HTTP/2. But the place is given to the next connection before all is said about the last request of the one before, so a place holds two. The older of
+/// three broke off in its body: nobody ever says that such a one is over.
+fn begin(open: std.sync.Shared<std.sync.Mutex<std.Map<u32, Vec<Asked>>>>, meta: http.RequestMeta, method: str, route: str, from: u64) {
+    let a = Asked { id: meta.request_id, method: method.clone(), route: route.clone(), status: 0, from }
+    std.sync.Shared.with_mutex(open) { mut all =>
+        let here: Vec<Asked> = []
+        if move all.remove(meta.conn_id.slot) is .Some(before) { let n = before.len(); let i = 0u64; for b in move before { i += 1; if i == n { here.push(b) } } }
+        here.push(move a)
+        let _ = all.put(meta.conn_id.slot, move here)
+    }
+}
+fn answered(open: std.sync.Shared<std.sync.Mutex<std.Map<u32, Vec<Asked>>>>, meta: http.RequestMeta, status: u16) {
+    std.sync.Shared.with_mutex(open) { mut all =>
+        if move all.remove(meta.conn_id.slot) is .Some(here) {
+            for i in 0..here.len() { if here[i].id == meta.request_id { here[i].status = status } }
+            let _ = all.put(meta.conn_id.slot, move here)
+        }
+    }
+}
+/// Takes it out.
+fn over(open: std.sync.Shared<std.sync.Mutex<std.Map<u32, Vec<Asked>>>>, meta: http.RequestMeta) -> Option<Asked> {
+    std.sync.Shared.with_mutex(open) { mut all =>
+        let it: Option<Asked> = .None
+        let rest: Vec<Asked> = []
+        if move all.remove(meta.conn_id.slot) is .Some(here) { for a in move here { if a.id == meta.request_id { it = .Some(a) } else { rest.push(a) } } }
+        if !rest.is_empty() { let _ = all.put(meta.conn_id.slot, move rest) }
+        it
+    }
+}

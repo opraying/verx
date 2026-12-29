@@ -1,0 +1,236 @@
+/// Changes: what a host hands to whoever plays its animations.
+///
+/// The view already holds its new values; a change says how to show it getting there.
+/// Each platform plays changes with what it has: Core Animation, Web Animations, or a
+/// `Sampler` that writes a value every frame.
+namespace ui_motion
+
+/// A property that can move. Lengths in points, angles inside `Transform`.
+@derive(Copy, Eq, Show)
+pub enum Channel {
+    Position, Size, Transform, Opacity,
+    Background, CornerRadius, BorderWidth, BorderColor,
+    /// Of letters and symbols. Not every platform fades it, see `Scene.fades_ink`.
+    TextColor,
+    /// A part of one shadow of the box, as CSS `box-shadow`, by the mark it has in the look of the view.
+    BoxShadow(u8, ShadowPart),
+    /// A part of one shadow that all of the view casts, as CSS `drop-shadow()`: the first is 0.
+    DropShadow(u8, ShadowPart),
+    /// The amount of one filter on the view with all that is in it, or on what is behind it. The first of its kind is 0.
+    Filter(Effect, u8), Backdrop(Effect, u8),
+}
+
+/// The softness is a standard deviation. Only a `BoxShadow` has a spread.
+@derive(Copy, Eq, Show)
+pub enum ShadowPart { Color, Softness, Offset, Spread }
+
+/// How far a played value may be from the exact one without being seen.
+pub fn Channel.tolerance(c: Channel) -> f64 {
+    match c {
+        .Position | .Size | .CornerRadius | .BorderWidth => 0.05
+        .Transform => 0.000_5
+        .Opacity | .Background | .BorderColor | .TextColor => 0.002
+        .BoxShadow(_, part) | .DropShadow(_, part) => if part == .Color { 0.002 } else { 0.05 }
+        .Filter(e, _) | .Backdrop(e, _) => e.tolerance()
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Sample {
+    Number(f64),
+    /// A position, a size or an offset.
+    Pair { x: f64, y: f64 },
+    /// Each part from 0 to 1, not premultiplied.
+    Color { r: f64, g: f64, b: f64, a: f64 },
+    /// `x' = (a x + c y + e) / w`, `y' = (b x + d y + f) / w` with `w = g x + h y + 1`, counted from the top left corner of the view,
+    /// y down. `g` and `h` are 0 but for what is turned in space.
+    Matrix { a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64 },
+}
+
+pub const Sample.IDENTITY: Sample = .Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0, g: 0.0, h: 0.0 }
+
+/// Moved that far.
+pub fn Sample.moving(x: f64, y: f64) -> Sample { .Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: x, f: y, g: 0.0, h: 0.0 } }
+
+/// Its numbers, filled up with zeros.
+fn Sample.numbers(s: Sample) -> [f64; 8] {
+    match s {
+        .Number(n) => [n, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        .Pair { x, y } => [x, y, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        .Color { r, g, b, a } => [r, g, b, a, 0.0, 0.0, 0.0, 0.0]
+        .Matrix { a, b, c, d, e, f, g, h } => [a, b, c, d, e, f, g, h]
+    }
+}
+
+/// A sample of the same kind with other numbers.
+fn Sample.with_numbers(s: Sample, n: [f64; 8]) -> Sample {
+    match s {
+        .Number(_) => .Number(n[0])
+        .Pair { .. } => .Pair { x: n[0], y: n[1] }
+        .Color { .. } => .Color { r: n[0], g: n[1], b: n[2], a: n[3] }
+        .Matrix { .. } => .Matrix { a: n[0], b: n[1], c: n[2], d: n[3], e: n[4], f: n[5], g: n[6], h: n[7] }
+    }
+}
+
+pub fn Sample.same_kind(a: Sample, b: Sample) -> bool {
+    match (a, b) {
+        (.Number(_), .Number(_)) | (.Pair { .. }, .Pair { .. }) => true
+        (.Color { .. }, .Color { .. }) | (.Matrix { .. }, .Matrix { .. }) => true
+        _ => false
+    }
+}
+
+/// `a + (b - a) * part`, number by number; `b` when they are of different kinds.
+pub fn Sample.mix(a: Sample, b: Sample, part: f64) -> Sample {
+    if !a.same_kind(b) { return b }
+    let x = a.numbers()
+    let y = b.numbers()
+    for i in 0..8u64 { x[i] += (y[i] - x[i]) * part }
+    b.with_numbers(x)
+}
+
+/// First `inner`, then this. Something that is no transform changes nothing.
+pub fn Sample.after(s: Sample, inner: Sample) -> Sample {
+    let .Matrix { a, b, c, d, e, f, g, h } = s else { return inner }
+    let .Matrix { a: p, b: q, c: r, d: t, e: u, f: v, g: m, h: n } = inner else { return s }
+    let w = g * u + h * v + 1.0
+    .Matrix {
+        a: (a * p + c * q + e * m) / w, b: (b * p + d * q + f * m) / w, c: (a * r + c * t + e * n) / w, d: (b * r + d * t + f * n) / w
+        e: (a * u + c * v + e) / w, f: (b * u + d * v + f) / w, g: (g * p + h * q + m) / w, h: (g * r + h * t + n) / w
+    }
+}
+
+/// Where the point `x`, `y` is seen.
+pub fn Sample.point(s: Sample, x: f64, y: f64) -> (f64, f64) {
+    let .Matrix { a, b, c, d, e, f, g, h } = s else { return (x, y) }
+    let w = g * x + h * y + 1.0
+    ((a * x + c * y + e) / w, (b * x + d * y + f) / w)
+}
+
+/// The point that is seen at `x`, `y`; none when it is squeezed flat, or behind who looks.
+pub fn Sample.behind(s: Sample, x: f64, y: f64) -> Option<(f64, f64)> {
+    let .Matrix { a, b, c, d, e, f, g, h } = s else { return .Some((x, y)) }
+    let (p, q, r, t) = (a - x * g, c - x * h, b - y * g, d - y * h)
+    let area = p * t - q * r
+    if area.abs() < 1.0e-12 { return .None }
+    let (dx, dy) = (x - e, y - f)
+    let at = ((t * dx - q * dy) / area, (p * dy - r * dx) / area)
+    if g * at.0 + h * at.1 + 1.0 <= 0.0 { .None } else { .Some(at) }
+}
+
+/// `mix`, and exactly `b` at the end.
+pub fn Sample.on_way(a: Sample, b: Sample, part: f64) -> Sample { if part == 1.0 { b } else { a.mix(b, part) } }
+
+/// `a + b * times`, for two of the same kind.
+fn Sample.add(a: Sample, b: Sample, times: f64) -> Sample {
+    let x = a.numbers()
+    let y = b.numbers()
+    for i in 0..8u64 { x[i] += y[i] * times }
+    a.with_numbers(x)
+}
+
+/// Every number that many times.
+pub fn Sample.times(s: Sample, n: f64) -> Sample { s.add(s, n - 1.0) }
+
+/// `a - b`: with itself, no speed at all.
+pub fn Sample.less(a: Sample, b: Sample) -> Sample { if a.same_kind(b) { a.add(b, -1.0) } else { a.add(a, -1.0) } }
+
+/// The largest difference between two numbers, offsets of a transform counted in points.
+pub fn Sample.distance(a: Sample, b: Sample) -> f64 {
+    let x = a.numbers()
+    let y = b.numbers()
+    let most: f64 = 0.0
+    for i in 0..8u64 {
+        let d = (y[i] - x[i]).abs()
+        most = most.max(if a is .Matrix { .. } && i >= 4 { if i < 6 { d * 0.01 } else { d * 100.0 } } else { d })
+    }
+    most
+}
+
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    /// Takes the channel over, from the value on screen if something is playing there.
+    Replace,
+    /// Plays the difference on top of the rest, so several moves add up without a jump.
+    /// Only for numbers and pairs; anything else replaces.
+    Add,
+}
+
+pub struct Change {
+    pub channel: Channel
+    pub from: Sample
+    pub to: Sample
+    pub curve: Curve
+    pub mode: Mode = .Replace
+    /// How much of each number a second it moves at as it begins, since it takes over from something on its way: a spring, and a
+    /// transform with any easing.
+    pub speed: Option<Sample> = .None
+    /// What it passes, for one that does not go straight, such as a turn: values at parts of the way, from 0 to 1.
+    pub way: Vec<Key> = []
+}
+
+/// Nothing to show: the value does not change, or changes at once.
+pub fn Change.is_idle(c: Change) -> bool { c.from == c.to && c.way.is_empty() && c.speed is .None || c.curve.duration() <= 0.0 }
+
+/// The value after `part` of the way, which may be more than 1. One that begins on the way of another comes over to its own.
+pub fn Change.along(c: Change, part: f64) -> Sample {
+    let count = c.way.len()
+    if count < 2 { return c.from.mix(c.to, part) }
+    let i: u64 = 0
+    while i + 2 < count && c.way[i + 1].at <= part { i += 1 }
+    let (a, b) = (c.way[i], c.way[i + 1])
+    let on = a.value.mix(b.value, if b.at > a.at { (part - a.at) / (b.at - a.at) } else { 1.0 })
+    if c.from == c.way[0].value { on } else { on.add(c.from, 1.0 - part).add(c.way[0].value, part - 1.0) }
+}
+
+/// It is at its end already and stays there.
+pub fn Change.resting(c: Change) -> Change { Change { channel: c.channel, from: c.to, to: c.to, curve: c.curve, mode: c.mode } }
+
+/// Seconds until it rests, the delay included.
+pub fn Change.lasts(c: Change) -> f64 {
+    if c.is_idle() { return 0.0 }
+    let own = c.curve.delay() + c.curve.duration()
+    let .Some(v) = c.speed else { return own }
+    let .Spring { spring, play_in: .None, delay } = c.curve else { return own }
+    own.max(delay + spring.release(0.0, v.distance(v.add(v, -1.0))).settling(c.channel.tolerance()))
+}
+
+/// What it shows `t` seconds after it began.
+pub fn Change.at(c: Change, t: f64) -> Sample {
+    if c.speed is .Some(v) && c.from.same_kind(c.to) {
+        if t >= c.lasts() { return c.to }
+        return c.along(c.curve.progress_moving(t).x).add(v, c.curve.kick(t).x)
+    }
+    c.along(c.curve.progress(t).x)
+}
+
+const A_PIECE: f64 = 0.001
+
+/// How much of each number a second it moves at then.
+pub fn Change.speed_at(c: Change, t: f64) -> Sample {
+    let still = c.to.add(c.to, -1.0)
+    if !c.from.same_kind(c.to) || t >= c.lasts() { return still }
+    let on = if c.speed is .Some(_) { c.curve.progress_moving(t) } else { c.curve.progress(t) }
+    let rate = on.v
+    // What does not go straight is as fast as the piece of its way that it is on.
+    let v = if c.way.is_empty() { still.add(c.to, rate).add(c.from, -rate) } else { still.add(c.along(on.x + A_PIECE), rate / A_PIECE).add(c.along(on.x), -rate / A_PIECE) }
+    if c.speed is .Some(first) { v.add(first, c.curve.kick(t).v) } else { v }
+}
+
+/// This change where something is on its way: from `now`, what is seen, and at the `speed` that has if it is a spring. Something eased keeps
+/// the speed only for a transform, where a sudden stop is seen; the rest begins as it is drawn, as in a browser. Colors have none.
+pub fn Change.taking_over(c: Change, now: Sample, speed: Sample) -> Change {
+    let keeps = match c.curve { .Spring { .. } => true, .Timing { ease, .. } => c.channel == .Transform && ease.stays() is .None, .Instant => false }
+    let goes_on = keeps && now.same_kind(c.to) && speed.same_kind(c.to) && !(now is .Color { .. }) && speed.distance(speed.add(speed, -1.0)) > c.channel.tolerance()
+    Change { channel: c.channel, from: now, to: c.to, curve: c.curve, mode: c.mode, way: c.way.clone(), speed: if goes_on { .Some(speed) } else { .None } }
+}
+
+pub fn Change.adds(c: Change) -> bool {
+    c.mode is .Add && c.from.same_kind(c.to) && c.from is .Number(_) | .Pair { .. }
+}
+
+/// From elsewhere to elsewhere, both `by` further: as far away as it is, on another place.
+pub fn Change.goes_by(mut c: Change, by: Sample) {
+    c.from = c.from.add(by, 1.0)
+    c.to = c.to.add(by, 1.0)
+}

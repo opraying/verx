@@ -1,0 +1,174 @@
+namespace live_notes
+
+/// Counts the queries, and holds them back while `gate` is shut.
+shareable service Meter { fn asked(s: str); fn count(of: str) -> u64; fn shut(is: bool); fn waits() -> u64 }
+struct Metered { all: Vec<str> = [], shut: bool = false, waits: u64 = 0 }
+layer Meter.Here: Meter needs { std.tasks.Tasks } {
+    let state: std.sync.Mutex<Metered> = std.sync.Mutex.new(Metered {})
+    fn asked(s: str) {
+        state.with { mut m => m.all.push(s.clone()); if m.shut { m.waits += 1 } }
+        while state.with({ mut m => m.shut }) { nap(1) }
+    }
+    fn count(of: str) -> u64 { state.with { mut m => let n: u64 = 0; for s in m.all { if s.contains(of) { n += 1 } }; n } }
+    fn shut(is: bool) { state.with { mut m => m.shut = is; m.waits = 0 } }
+    fn waits() -> u64 { state.with { mut m => m.waits } }
+}
+/// A query is held back after it has read, so that what is written meanwhile is not in it.
+layer Watched: database.Database needs { database.Database, Meter } {
+    fn dialect() -> sql.Dialect { database.Database.dialect() }
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let out = database.Database.run(tx, kind, s, params, stmt_id)?
+        if kind is .Query { Meter.asked(s) }
+        out
+    }
+    fn exec_script(s: str) fails { sql.Error } { database.Database.exec_script(s)? }
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } { database.Database.begin(mode)? }
+    fn commit(tx_id: u64) fails { sql.Error } { database.Database.commit(tx_id)? }
+    fn rollback(tx_id: u64) fails { sql.Error } { database.Database.rollback(tx_id)? }
+    fn about() -> database.About { database.Database.about() }
+    fn why() -> str { database.Database.why() }
+}
+
+fn nap(ms: i64) needs { std.tasks.Tasks } { try { std.tasks.sleep(std.time.millis(ms))? } catch { std.tasks.Cancelled { .. } => () } }
+
+const LIST: str = "order by id"
+const ONE: str = "where id ="
+const TAGS: str = "from tags"
+
+struct Rig { w: ui_host.Window<ui.Program<Model>, Msg, (), Work>, desk: ui_work.Desk<Work, Msg> }
+bundle Around = { database.Database, database.Changes, Meter, std.tasks.Tasks, ui_host.Platform, ui_host.FakeScreen }
+
+/// Goes on for `ms` milliseconds, as the loop of a platform would.
+fn Rig.go(mut r: Rig, ms: i64 = 150) needs { Around } { for _ in 0..ms / 3 { if r.w.needs_render() { r.w.render() }; r.w.hand_over(mut r.desk); r.w.collect(r.desk); nap(3) } }
+fn Rig.send(mut r: Rig, move m: Msg) needs { Around } { r.w.send(move m); r.go() }
+
+@derive(Eq, Show)
+struct Ran { list: u64, one: u64, tags: u64 }
+fn ran() -> Ran needs { Meter } { Ran { list: Meter.count(LIST), one: Meter.count(ONE), tags: Meter.count(TAGS) } }
+fn Ran.and(a: Ran, list: u64, one: u64, tags: u64) -> Ran { Ran { list: a.list + list, one: a.one + one, tags: a.tags + tags } }
+fn numbers(text: str) -> (u64, u64) { let p = [w.clone() for w in text.split(" ")]; (p[1].parse_u64() ?? 0, p[3].parse_u64() ?? 0) }
+/// How often the view ran, and how many rows ran the last time it did.
+fn drawn() -> (u64, u64) needs { ui_host.FakeScreen } {
+    for v in ui_host.FakeScreen.views() {
+        if v.live && v.text.starts_with("view ") { return numbers(v.text.clone()) }
+    }
+    (0, 0)
+}
+fn sees(what: str) -> bool needs { ui_host.FakeScreen } { ui_host.FakeScreen.views().any({ v => v.live && !v.leaving && v.text == what }) }
+
+fn exec(s: str) needs { database.Database } { provide { database.Sql } { let _ = try sql.exec(s, []) } }
+/// On a thread of its own.
+fn elsewhere(move all: Vec<str>) needs { database.Database, std.tasks.Tasks } { scope { let t = fork { for s in all { exec(s) } }; t.join_ok() } }
+
+/// `body` with the app running on twenty notes.
+@inline fn with_app(body: |mut Rig| -> ()) needs { Around } {
+    let line: ui_work.Line<Work, Msg> = ui_work.Line.new()
+    scope {
+        let crew = fork { line.serve(6, { c => work(c) }, { => () }) }
+        let r = Rig { w: ui.window(model(), 320.0, 2000.0, 2.0), desk: line.desk() }
+        r.go()
+        body(mut r)
+        Meter.shut(false)
+        let Rig { desk, .. } = move r
+        assert desk.leave(ui_work.Patience {}) == .All
+        crew.join_ok()
+    }
+    line.close()
+}
+
+test "a row that changes runs only what looks at it again" {
+    provide { std.tasks.PoolTasks, ui_host.Platform.Fake, Meter.Here, database_sqlite.Engine, database.Changes.Board, database_sqlite.TellingMemory(database_sqlite.Options {}), Watched } {
+        exec_all()?
+        with_app { mut r =>
+            r.send(.Open(5))
+            assert ran() == Ran { list: 1, one: 1, tags: 1 }
+            assert sees("Open: n5")
+            assert sees("0 tags")
+            // Another row than the open one, from another thread.
+            let (was, views) = (ran(), drawn().0)
+            elsewhere(["update notes set text = 'seven' where id = 7"])
+            r.go()
+            assert ran() == was.and(1, 0, 0)
+            assert sees("seven") && !sees("n7")
+            // One row of twenty, and at most one that `unless_same` tries each time. The view for the news, and for the answer.
+            assert drawn().0 <= views + 3 && drawn().1 >= 1 && drawn().1 <= 2
+            // The open one.
+            let was = ran()
+            exec("update notes set text = 'five' where id = 5")
+            r.go()
+            assert ran() == was.and(1, 1, 0)
+            assert sees("five") && sees("Open: five")
+            // Another table.
+            let was = ran()
+            exec("insert into tags (name) values ('x')")
+            r.go()
+            assert ran() == was.and(0, 0, 1)
+            assert sees("1 tags") && drawn().1 <= 1
+            // It is gone.
+            exec("delete from notes where id = 5")
+            r.go()
+            assert ran() == was.and(1, 1, 1)
+            assert !sees("five") && !sees("Open: five")
+            // Closed, it is not asked for any more.
+            r.send(.Close)
+            exec("insert into notes (id, text) values (5, 'back')")
+            r.go()
+            assert ran() == was.and(2, 1, 1)
+            assert sees("back")
+        }
+    }
+}
+fn exec_all() needs { database.Database } fails { sql.Error } {
+    database.Database.exec_script(TABLES)?
+    for i in 1..21 { exec("insert into notes (text) values ('n$i')") }
+}
+
+test "what is taken back runs nothing" {
+    provide { std.tasks.PoolTasks, ui_host.Platform.Fake, Meter.Here, database_sqlite.Engine, database.Changes.Board, database_sqlite.TellingMemory(database_sqlite.Options {}), Watched } {
+        exec_all()?
+        with_app { mut r =>
+            let (was, views) = (ran(), drawn().0)
+            exec("insert into notes (id, text) values (100, 'x'), (1, 'y')")
+            provide { database.Sql } { let _ = try sql.tx { mut t => let _ = t.exec(sql"update notes set text = 'z'")?; fail sql.Error.Usage } }
+            r.go()
+            assert ran() == was && drawn().0 == views
+        }
+    }
+}
+
+test "a hundred writes while a query runs are one more run, which shows the last" {
+    provide { std.tasks.PoolTasks, ui_host.Platform.Fake, Meter.Here, database_sqlite.Engine, database.Changes.Board, database_sqlite.TellingMemory(database_sqlite.Options {}), Watched } {
+        exec_all()?
+        with_app { mut r =>
+            let was = ran()
+            Meter.shut(true)
+            exec("update notes set text = 'first' where id = 3")
+            for _ in 0..500 { if Meter.waits() == 1 { break }; r.go(6) }
+            assert Meter.waits() == 1 && ran() == was.and(1, 0, 0)
+            for i in 1..101 { elsewhere(["update notes set text = 'w$i' where id = 3"]); if i % 10 == 0 { r.go(6) } }
+            r.go()
+            // It still runs, and nothing began beside it.
+            assert Meter.waits() == 1 && ran() == was.and(1, 0, 0) && sees("n3")
+            Meter.shut(false)
+            r.go(300)
+            assert ran() == was.and(2, 0, 0)
+            assert sees("w100") && !sees("first")
+        }
+    }
+}
+
+test "each query names all that it looks at" {
+    provide { database_sqlite.Engine, database.Changes.Board, database_sqlite.TellingMemory(database_sqlite.Options { tells_reads: true }) } {
+        database.Database.exec_script(TABLES)?
+        let m = model()
+        m.live.show("note 5", [.Row("notes", 5)])
+        for (name, w) in [("list", Work.List), ("tags", Work.Count), ("note 5", Work.One(5))] {
+            let _ = work(w)
+            let looked = database.Changes.looked_at()
+            assert !looked.is_empty() && m.live.forgot(name, looked).is_empty()
+        }
+        // As it would be found: the count under the name of the list.
+        let _ = work(.Count)
+        assert m.live.forgot("list", database.Changes.looked_at()) == ["tags"]
+    }
+}

@@ -1,0 +1,133 @@
+/// The points at which a program can be stopped: named, before and after each write of the store, and within one.
+namespace fx_crash
+
+/// `step` says which write is meant, and `reach` that it has come to `point` of it. The name of a point is both: `claim a 1.before`.
+pub shareable service Points {
+    fn step(name: str)
+    fn reach(point: str) fails { Hit }
+}
+/// The point failed, as a full disk would.
+@derive(Eq, Show)
+pub struct Hit {}
+/// What the program tells of itself, a line at a time.
+pub shareable service Told { fn say(line: str) }
+
+/// Tells each point, and at the one called `stop` it waits to be killed.
+pub layer Points.Waiting(move stop: str): Points needs { Told, std.sys.Clock } {
+    let now: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("");
+    fn step(name: str) { std.sync.Shared.with_mutex<str, ()>(now, |mut s: str| { s = name.clone() }) }
+    fn reach(point: str) fails { Hit } {
+        let name = "${std.sync.Shared.with_mutex<str, str>(now, |mut s: str| { s.clone() })}.${point}"
+        Told.say("at ${name}")
+        while name == stop { std.sys.Clock.sleep(std.time.seconds(1)) }
+    }
+}
+priv fn dice_of(seed: u64) -> std.sync.Shared<std.sync.Mutex<std.rand.Rng>> { std.sync.Shared.new_mutex<std.rand.Rng>(std.rand.seeded(seed)) }
+/// Fails at one point in `one_in`, and which ones the seed decides.
+pub layer Points.Failing(seed: u64, one_in: u64): Points {
+    let dice: std.sync.Shared<std.sync.Mutex<std.rand.Rng>> = dice_of(seed);
+    fn step(_name: str) {}
+    fn reach(_point: str) fails { Hit } { if std.sync.Shared.with_mutex<std.rand.Rng, u64>(dice, |mut r: std.rand.Rng| { r.below(one_in) }) == 0 { fail Hit {} } }
+}
+
+/// The store around it, with a point before and after each write and each removal.
+pub layer Marked(): fx.store.Store needs { fx.store.Store, Points } {
+    fn read(key: str) -> Option<Vec<u8>> fails { fx.store.StoreError } { fx.store.Store.read(key)? }
+    fn keys(prefix: str) -> Vec<str> fails { fx.store.StoreError } { fx.store.Store.keys(prefix)? }
+    fn write(key: str, bytes: [u8]) fails { fx.store.StoreError } {
+        Points.step(step_of(key, bytes, fx.store.Store.has(key)?))
+        at("before", .Write, key)?
+        fx.store.Store.write(key, bytes)?
+        at("after", .Write, key)?
+    }
+    fn remove(key: str) fails { fx.store.StoreError } {
+        Points.step("forget ${id_of(key)}")
+        at("before", .Remove, key)?
+        fx.store.Store.remove(key)?
+        at("after", .Remove, key)?
+    }
+}
+priv fn at(point: str, doing: fx.store.Doing, key: str) needs { Points } fails { fx.store.StoreError } {
+    try { Points.reach(point)? } catch { Hit {} => fail fx.store.StoreError { doing, key: key.clone(), why: .Other { text: point.clone() } } }
+}
+/// The last part of the key. Ids that the queue made itself begin with the time, and are all called `auto`.
+pub fn id_of(key: str) -> str {
+    let parts = key.split("/")
+    let id = parts[parts.len() - 1].clone()
+    if id != "" && id.byte(0) >= 48u8 && id.byte(0) <= 57u8 { "auto" } else { id }
+}
+/// What this write is for the queue, read from the job as it will stand on the disk.
+priv fn step_of(key: str, bytes: [u8], there: bool) -> str {
+    let id = id_of(key)
+    if !key.starts_with("jobs/") { return if key.starts_with("result/") { "result ${id}" } else { "set ${id}" } }
+    let v = std.json.Value.parse(std.text.from_utf8_lossy(bytes)) catch { _ => return "unknown ${id}" }
+    let stage = (v.get_view("stage") ?? std.json.Value.Null).as_str() ?? ""
+    let tries = (v.get_view("tries") ?? std.json.Value.Null).as_i64() ?? 0
+    match stage {
+        "Waiting" => if tries > 0 { "again ${id} ${tries}" } else if there { "retry ${id}" } else if id == "later" { "prepare ${id}" } else { "add ${id}" }
+        "Running" => "claim ${id} ${tries}"
+        "Done" => "done ${id}"
+        "Failed" => "give-up ${id}"
+        _ => "unknown ${id}"
+    }
+}
+
+/// The disk around it, with points within the writing of a file: `opened` (there is an empty file beside), `torn` (half of it is written), `filled`,
+/// `flushed` and `renamed` (it has taken the place of the old one, but the directory isn't flushed).
+pub layer MarkedDisk(): std.sys.Fs needs { std.sys.Fs, Points } {
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } {
+        let fd = std.sys.Fs.open_mode_os(path, how, mode)?
+        let hit = try within("opened")
+        if hit is .Err(e) { std.sys.Fs.close(move fd)?; fail e }
+        fd
+    }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        let half = bytes.len / 2
+        std.sys.Fs.write_all(fd, bytes[0..half])?
+        within("torn")?
+        std.sys.Fs.write_all(fd, bytes[half..bytes.len])?
+        within("filled")?
+    }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { std.sys.Fs.sync(fd, how)?; within("flushed")? }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.rename_os(from, to)?; within("renamed")? }
+
+    fn read(path: str) -> Vec<u8> fails { std.sys.IoError } { std.sys.Fs.read(path)? }
+    fn read_into(path: str, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into(path, mut into)? }
+    fn read_text(path: str) -> str fails { std.sys.IoError, std.Malformed } { std.sys.Fs.read_text(path)? }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write(path, bytes)? }
+    fn list(dir: str) -> Vec<std.sys.DirEntry> fails { std.sys.IoError } { std.sys.Fs.list(dir)? }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat(path)? }
+    fn stat_fd(fd: std.os.Fd) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_fd(fd)? }
+    fn remove(path: str) fails { std.sys.IoError } { std.sys.Fs.remove(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { std.sys.Fs.rename(from, to)? }
+    fn create_dir_mode(path: str, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode(path, mode)? }
+    fn read_link(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.read_link(path)? }
+    fn resolve(path: str) -> str fails { std.sys.IoError } { std.sys.Fs.resolve(path)? }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { std.sys.Fs.exists(path)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { std.sys.Fs.make_dir_all(path)? }
+    fn remove_tree(path: str) fails { std.sys.IoError } { std.sys.Fs.remove_tree(path)? }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.sys.Fs.open(path, how)? }
+    fn read_some(fd: std.os.Fd, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_some(fd, mut into)? }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { std.sys.Fs.lock(fd, how)? }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { std.sys.Fs.size(fd)? }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { std.sys.Fs.read_at(fd, at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { std.sys.Fs.write_at(fd, at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { std.sys.Fs.truncate(fd, len)? }
+    fn temp_seed(leaf: str) -> (i32, u64) { std.sys.Fs.temp_seed(leaf) }
+    fn copy_file_with(from: str, to: str, opts: std.sys.CopyOptions) -> u64 fails { std.sys.IoError } { std.sys.Fs.copy_file_with(from, to, opts)? }
+    fn native_fd(_fd: std.os.Fd) -> Option<std.sys.NativeFileFd> { .None }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { std.sys.Fs.close(move fd)? }
+    fn read_into_os(path: std.path.OsPath, mut into: std.bytes.Bytes) fails { std.sys.IoError } { std.sys.Fs.read_into_os(path, mut into)? }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } { std.sys.Fs.write_os(path, bytes)? }
+    fn stat_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_os(path)? }
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } { std.sys.Fs.stat_follow_os(path)? }
+    fn exists_os(path: std.path.OsPath) -> bool fails { std.sys.IoError } { std.sys.Fs.exists_os(path)? }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.remove_os(path)? }
+    fn link_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.link_os(from, to)? }
+    fn create_dir_mode_os(path: std.path.OsPath, mode: u32) fails { std.sys.IoError } { std.sys.Fs.create_dir_mode_os(path, mode)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { std.sys.Fs.sync_dir_os(dir)? }
+    fn mmap_ro_os(path: std.path.OsPath) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_os(path)? }
+    fn mmap_ro_fd(fd: std.os.Fd) -> std.ReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_ro_fd(fd)? }
+    fn mmap_shm_ro_fd(fd: std.os.Fd) -> std.SharedReadMap fails { std.sys.IoError } { std.sys.Fs.mmap_shm_ro_fd(fd)? }
+}
+priv fn within(point: str) needs { Points } fails { std.sys.IoError } { try { Points.reach(point)? } catch { Hit {} => fail std.sys.io(.Other { code: std.os.EIO }, "") } }

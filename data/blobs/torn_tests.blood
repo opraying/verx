@@ -1,0 +1,135 @@
+namespace blobs
+
+/// A disk whose program is stopped at the `stop`th thing that it does to it, 0 for never. From then on nothing reaches it, not even what tidies up after a failure: whoever would do that is not
+/// there any more.
+struct Disk {
+    stop: u64
+    did: u64 = 0
+    /// Written, and not on the disk for sure; and put in place, without the folder being so.
+    unflushed: bool = false
+    unlisted: bool = false
+    /// Something was put in place while it was still `unflushed`: after the power fails there would be an empty file under the name.
+    early: bool = false
+}
+fn disk_with(stop: u64) -> std.sync.Shared<std.sync.Mutex<Disk>> { std.sync.Shared.new_mutex<Disk>(Disk { stop }) }
+fn seen_of(d: std.sync.Shared<std.sync.Mutex<Disk>>) -> Disk { std.sync.Shared.with_mutex(d) { mut k => k.clone() } }
+fn step(d: std.sync.Shared<std.sync.Mutex<Disk>>) fails { std.sys.IoError } {
+    let is_over = std.sync.Shared.with_mutex(d) { mut k => { k.did += 1; k.stop > 0 && k.did >= k.stop } }
+    if is_over { fail std.sys.io(.Other { code: 5 }, "") }
+}
+fn wrote(d: std.sync.Shared<std.sync.Mutex<Disk>>) { std.sync.Shared.with_mutex(d) { mut k => k.unflushed = true } }
+fn placed(d: std.sync.Shared<std.sync.Mutex<Disk>>) { std.sync.Shared.with_mutex(d) { mut k => { k.early = k.early || k.unflushed; k.unlisted = true } } }
+
+/// What changes something counts, in whichever way it is written. What is written is half there when it is stopped in between. Locks and closing go on, as the system does those for one that is gone.
+layer Stopping(d: std.sync.Shared<std.sync.Mutex<Disk>>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { step(d)?; std.sys.Fs.open(path, how)? }
+    fn open_mode_os(path: std.path.OsPath, how: std.sys.OpenHow, mode: u32) -> std.os.Fd fails { std.sys.IoError } { step(d)?; std.sys.Fs.open_mode_os(path, how, mode)? }
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        step(d)?
+        wrote(d)
+        let half = bytes.len / 2
+        std.sys.Fs.write_all(fd, bytes[0..half])?
+        step(d)?
+        std.sys.Fs.write_all(fd, bytes[half..bytes.len])?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { step(d)?; wrote(d); std.sys.Fs.write_at(fd, at, bytes)? }
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } {
+        step(d)?
+        wrote(d)
+        std.sys.Fs.write(path, bytes[0..bytes.len() / 2].to_vec())?
+        step(d)?
+        std.sys.Fs.write(path, bytes)?
+    }
+    fn write_os(path: std.path.OsPath, bytes: Vec<u8>) fails { std.sys.IoError } {
+        step(d)?
+        wrote(d)
+        std.sys.Fs.write_os(path, bytes[0..bytes.len() / 2].to_vec())?
+        step(d)?
+        std.sys.Fs.write_os(path, bytes)?
+    }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { step(d)?; wrote(d); std.sys.Fs.truncate(fd, len)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { step(d)?; std.sys.Fs.sync(fd, how)?; std.sync.Shared.with_mutex(d) { mut k => k.unflushed = false } }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { step(d)?; std.sys.Fs.rename(from, to)?; placed(d) }
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } { step(d)?; std.sys.Fs.rename_os(from, to)?; placed(d) }
+    fn remove(path: str) fails { std.sys.IoError } { step(d)?; std.sys.Fs.remove(path)?; std.sync.Shared.with_mutex(d) { mut k => k.unlisted = true } }
+    fn remove_os(path: std.path.OsPath) fails { std.sys.IoError } { step(d)?; std.sys.Fs.remove_os(path)?; std.sync.Shared.with_mutex(d) { mut k => k.unlisted = true } }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { step(d)?; std.sys.Fs.sync_dir_os(dir)?; std.sync.Shared.with_mutex(d) { mut k => k.unlisted = false } }
+    ..
+}
+
+/// As long as a real one, so that half of it is not only what is said of it.
+fn old_one() -> Vec<u8> { std.bytes.of_str("old".repeat(3000)) }
+fn new_one() -> Vec<u8> { std.bytes.of_str("newer".repeat(4000)) }
+enum Doing { Write, Remove }
+/// Opens the folder and does it. Whether it was told that it is done.
+fn does(d: std.sync.Shared<std.sync.Mutex<Disk>>, what: Doing) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    provide { Stopping(d) } { try { provide { Blobs.Folder("/b") } { match what {
+        .Write => (try Blobs.write("a", "a/b", .Always, new_one())) is .Ok(_)
+        .Remove => (try Blobs.remove("a")) is .Ok(())
+    } } } catch { _ => false } }
+}
+/// What is under a name the next time that the folder is opened. It has to open, and what it has is whole.
+fn next_time(key: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } fails { Unusable, Error } {
+    provide { Blobs.Folder("/b") } { if Blobs.read(key, 0, MOST)? is .Some(p) { assert Blobs.head(key)? == .Some(p.info.clone()); .Some(p.bytes.clone()) } else { .None } }
+}
+
+test "folder: stopped at any point of a write, the next one finds the old one or the new one, whole" {
+    for had in [true, false] {
+        let (stop, befores, afters) = (0u64, 0u64, 0u64)
+        loop {
+            stop += 1
+            let is_done = provide { std.sys.MemFs, std.sys.Clock.Test } {
+                provide { Blobs.Folder("/b") } {
+                    if had { let _ = Blobs.write("a", "a/b", .Always, old_one())? }
+                    let _ = Blobs.write("other", "a/b", .Always, "other")?
+                }
+                let d = disk_with(stop)
+                defer std.sync.Shared.release_mutex(move d)
+                let said = does(d, .Write)
+                let before: Option<Vec<u8>> = if had { .Some(old_one()) } else { .None }
+                let now = next_time("a")?
+                assert now == .Some(new_one()) || (!said && now == before)
+                if now == before { befores += 1 } else { afters += 1 }
+                assert next_time("other")? == .Some(std.bytes.of_str("other"))
+                // Nothing half written lies there any more.
+                assert files()?.all({ f => is_name(f) })
+                seen_of(d).did < stop
+            }
+            if is_done { break }
+        }
+        // It was stopped before it was in place and after it, and in the middle of the bytes.
+        assert befores >= 4 && afters >= 2
+    }
+}
+
+test "folder: stopped at any point of taking one away, it is there or it is not" {
+    let (stop, befores, afters) = (0u64, 0u64, 0u64)
+    loop {
+        stop += 1
+        let is_done = provide { std.sys.MemFs, std.sys.Clock.Test } {
+            provide { Blobs.Folder("/b") } { let _ = Blobs.write("a", "a/b", .Always, old_one())? }
+            let d = disk_with(stop)
+            defer std.sync.Shared.release_mutex(move d)
+            let said = does(d, .Remove)
+            let now = next_time("a")?
+            assert now is .None || (!said && now == .Some(old_one()))
+            if now is .None { afters += 1 } else { befores += 1 }
+            seen_of(d).did < stop
+        }
+        if is_done { break }
+    }
+    assert befores >= 1 && afters >= 2
+}
+
+test "folder: it is on the disk before it is in place, and in place for good before anybody is told" {
+    for what in [Doing.Write, .Remove] {
+        provide { std.sys.MemFs, std.sys.Clock.Test } {
+            provide { Blobs.Folder("/b") } { let _ = Blobs.write("a", "a/b", .Always, old_one())? }
+            let d = disk_with(0)
+            defer std.sync.Shared.release_mutex(move d)
+            assert does(d, what)
+            let k = seen_of(d)
+            assert k.did > 0 && !k.unflushed && !k.early && !k.unlisted
+        }
+    }
+}

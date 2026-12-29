@@ -1,0 +1,342 @@
+/// The WebSockets of the system behind `lasting.Sockets`.
+///
+/// ```blood
+/// provide { std.tasks.PoolTasks, lasting_apple.Wires } { app() }
+/// ```
+///
+/// An app from a bundle reaches `ws://` only at `localhost`, unless its `Info.plist` allows more. An iPhone ends the connections of an app
+/// that is out of sight after a while: `lasting.keep` calls again when it is back.
+namespace lasting_apple
+
+/// What the tag of an ear holds.
+const OPEN: u64 = 1
+const DONE: u64 = 2
+/// The system has been asked for the next word.
+const ASKED: u64 = 4
+const PONG: u64 = 8
+
+/// So long a wait goes on before it looks whether anybody still wants the answer.
+const SLICE_MS: u64 = 50
+
+/// A connection: its task, and what hears for it. The ear keeps a condition, which guards the rest, the words that nobody has taken, and
+/// after them what went wrong.
+@derive(Copy)
+struct Wire { task: objc.Ref, ear: objc.Ref }
+
+struct Place { gen: u32 = 0, wire: Option<Wire> = .None }
+
+/// The session begins with the first call.
+struct Desk { session: Option<(objc.Ref, objc.Made)> = .None, places: Vec<Place> = [] }
+
+pub layer Wires: lasting.Sockets needs { foundation.Foundation, objc.AutoreleasePool, std.tasks.Tasks } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {})
+    defer all_end(desk)
+    fn open(c: lasting.Call) -> lasting.Line fails { lasting.Gone } { opened(desk, c)? }
+    fn hear(l: lasting.Line, within_ms: u64) -> Option<lasting.Word> fails { lasting.Gone } { objc.with_autorelease_pool() { let w = held(desk, l)?; defer w.drop(); w.next(within_ms)? } }
+    fn say(l: lasting.Line, w: lasting.Word) fails { lasting.Gone } { objc.with_autorelease_pool() { let at = held(desk, l)?; defer at.drop(); at.say(w)? } }
+    fn ping(l: lasting.Line, within_ms: u64) fails { lasting.Gone } { objc.with_autorelease_pool() { let w = held(desk, l)?; defer w.drop(); w.ping(within_ms)? } }
+    fn close(l: lasting.Line, code: u16, why: str) {
+        objc.with_autorelease_pool() {
+            let was: Option<Wire> = desk.with { mut d =>
+                let i = l.slot.to_u64()
+                if i >= d.places.len() || d.places[i].gen != l.gen { return .None }
+                let w = d.places[i].wire
+                d.places[i].wire = .None
+                w
+            }
+            if was is .Some(w) { w.end(code, why); w.drop() }
+        }
+    }
+}
+
+fn all_end(desk: std.sync.Mutex<Desk>) needs { foundation.Foundation } {
+    desk.with { mut d =>
+        for p in d.places { if p.wire is .Some(w) { w.end(1001, ""); w.drop() } }
+        d.places.clear()
+        if d.session is .Some(s) {
+            let session: objc.Owned<foundation.NsUrlSession> = objc.adopted(s.0)
+            session.get().finish_tasks_and_invalidate()
+            session.release()
+        }
+        d.session = .None
+    }
+}
+
+/// The connection of a line, which stays there until `drop` even if another thread closes it.
+fn held(desk: std.sync.Mutex<Desk>, l: lasting.Line) -> Wire needs { foundation.Foundation } fails { lasting.Gone } {
+    let w: Option<Wire> = desk.with { d =>
+        let i = l.slot.to_u64()
+        if i >= d.places.len() || d.places[i].gen != l.gen { return .None }
+        let .Some(w) = d.places[i].wire else { return .None }
+        .Some(w.keep())
+    }
+    w ?? fail .Broke { why: "It has been closed" }
+}
+
+fn again(o: objc.Ref) -> objc.Ref needs { foundation.Foundation } { let it: objc.Owned<foundation.NsObject> = objc.retained(o); it.into_ref() }
+fn let_go(o: objc.Ref) needs { foundation.Foundation } { let it: objc.Owned<foundation.NsObject> = objc.adopted(o); it.release() }
+
+fn Wire.keep(w: Wire) -> Wire needs { foundation.Foundation } { Wire { task: again(w.task), ear: again(w.ear) } }
+fn Wire.drop(w: Wire) needs { foundation.Foundation } { let_go(w.task); let_go(w.ear) }
+
+// -- Calling -------------------------------------------------------------------------
+
+fn is_told_to_stop() -> bool needs { std.tasks.Tasks } { scope { std.tasks.scope_token().is_cancelled() } }
+
+fn opened(desk: std.sync.Mutex<Desk>, c: lasting.Call) -> lasting.Line needs { foundation.Foundation, objc.AutoreleasePool, std.tasks.Tasks } fails { lasting.Gone } {
+    objc.with_autorelease_pool() {
+        let .Some(q) = written(c) else { fail .Refused { status: 0, why: "${c.url} is no address of a WebSocket" } }
+        let w = desk.with { mut d => d.begin(q.get(), c.largest) }
+        q.release()
+        errdefer { w.end(1001, ""); w.drop() }
+        let left = c.within_ms
+        loop {
+            let tag = w.waits(OPEN | DONE, SLICE_MS)
+            if tag & OPEN != 0 { break }
+            if tag & DONE != 0 { fail w.gone() }
+            if is_told_to_stop() { fail .Broke { why: "It was called off" } }
+            if left <= SLICE_MS { fail .Broke { why: "Nobody answered in time" } }
+            left -= SLICE_MS
+        }
+        desk.with { mut d =>
+            let free = d.places.len()
+            for i in 0..d.places.len() { if d.places[i].wire is .None { free = i; break } }
+            if free == d.places.len() { d.places.push(Place {}) }
+            let gen = d.places[free].gen + 1
+            d.places[free] = Place { gen, wire: .Some(w) }
+            lasting.Line { slot: free.to_u32(), gen }
+        }
+    }
+}
+
+fn written(c: lasting.Call) -> Option<objc.Owned<foundation.NsMutableUrlRequest>> needs { foundation.Foundation } {
+    let text = foundation.NsString.from_str(c.url)
+    defer text.release()
+    let url = foundation.NsUrl.url_with_string(text.get()) ?? return .None
+    defer url.release()
+    let scheme = std.text.lower(read(url.get().scheme()))
+    if read(url.get().host()).is_empty() || !(scheme == "wss" || scheme == "ws") { return .None }
+    let q = foundation.NsMutableUrlRequest.request_with_url(url.get())
+    // How long it may take is watched here.
+    q.get().set_timeout_interval(604800.0)
+    for (name, value) in c.headers { add(q.get(), name, value) }
+    let speaks = ""
+    for p in c.protocols { if !speaks.is_empty() { speaks.push(", ") }; speaks.push(p) }
+    if !speaks.is_empty() { add(q.get(), "Sec-WebSocket-Protocol", speaks) }
+    .Some(q)
+}
+
+fn add(q: foundation.NsMutableUrlRequest, name: str, value: str) needs { foundation.Foundation } {
+    let (n, v) = (foundation.NsString.from_str(name), foundation.NsString.from_str(value))
+    q.add_value(v.get(), n.get())
+    n.release()
+    v.release()
+}
+
+fn read(move s: Option<objc.Owned<foundation.NsString>>) -> str needs { foundation.Foundation } {
+    let it = s ?? return ""
+    let out = it.get().to_str()
+    it.release()
+    out
+}
+
+fn Desk.begin(mut d: Desk, q: foundation.NsMutableUrlRequest, largest: u64) -> Wire needs { foundation.Foundation } {
+    let (at, kind) = d.session ?? (session(), ears())
+    d.session = .Some((at, kind))
+    let ear = kind.make<foundation.NsObject>()
+    let (news, words, all) = (foundation.NsCondition.new(), foundation.NsMutableArray.new(), foundation.NsMutableArray.new())
+    all.get().add_object(news.get())
+    all.get().add_object(words.get())
+    ear.get().handle().set_kept(.Some(all.get().handle()))
+    news.release()
+    words.release()
+    all.release()
+    let task = at.to<foundation.NsUrlSession>().web_socket_task_with_request(q)
+    task.get().set_maximum_message_size(largest.to_i64())
+    let task = foundation.NsUrlSessionTask.upcast(task)
+    task.get().set_delegate(.Some(ear.get()))
+    task.get().resume()
+    Wire { task: task.into_ref(), ear: ear.into_ref() }
+}
+
+fn session() -> objc.Ref needs { foundation.Foundation } {
+    let c = foundation.NsUrlSessionConfiguration.ephemeral_session_configuration()
+    // Cookies are given as a header, if at all: they are the business of the app, as with `http_apple`.
+    c.get().set_http_cookie_storage(.None)
+    c.get().set_http_should_set_cookies(false)
+    let s = foundation.NsUrlSession.session_with_configuration(c.get())
+    c.release()
+    s.into_ref()
+}
+
+// -- Hearing -------------------------------------------------------------------------
+
+/// The class of what hears for one task. The system calls it on a thread of its own.
+fn ears() -> objc.Made needs { foundation.Foundation } {
+    // A name is taken for good, also by a layer that has ended.
+    let n: u64 = 0
+    loop {
+        n += 1
+        let c = objc.Subclass.new("BloodSocketEar$n", foundation.SysO.ns_object_class())
+        foundation.NsUrlSessionWebSocketDelegate.on_url_session(mut c, foundation.Bodies.of_object_object_optional { this, _, _, _ => hears(this, OPEN) { _, _ => } })
+        foundation.NsUrlSessionTaskDelegate.on_url_session_task_did_complete_with_error(mut c, foundation.Bodies.of_object_object_optional { this, _, _, failed => hears(this, DONE) { all, _ => if failed is .Some(e) { all.add_object(e.to<foundation.NsError>()) } } })
+        try { return c.finish()? } catch { objc.SubclassError { .. } => {} }
+    }
+}
+
+/// With the condition held: the condition, all that the ear keeps, and the words.
+fn locked<R>(ear: objc.Ref, body: |foundation.NsCondition, foundation.NsMutableArray, foundation.NsMutableArray| -> R) -> R needs { foundation.Foundation } {
+    // It has had them since it was made.
+    let all = (ear.kept() ?? ear).to<foundation.NsMutableArray>()
+    let (n, p) = (all.as_ns_array().object_at_index(0), all.as_ns_array().object_at_index(1))
+    let news = n.get().handle().to<foundation.NsCondition>()
+    news.lock()
+    let out = body(news, all, p.get().handle().to<foundation.NsMutableArray>())
+    news.unlock()
+    n.release()
+    p.release()
+    out
+}
+
+/// Something came: `what` is so from now on.
+fn hears(ear: objc.Ref, what: u64, body: |foundation.NsMutableArray, foundation.NsMutableArray| -> ()) needs { foundation.Foundation } {
+    locked(ear) { news, all, words =>
+        body(all, words)
+        ear.set_tag(ear.tag() | what)
+        news.broadcast()
+    }
+}
+
+/// Waits until one of these is so, or a word is there if `what` is 0, or the time is over. The tag as it is then.
+fn Wire.waits(w: Wire, what: u64, within_ms: u64) -> u64 needs { foundation.Foundation } {
+    let until = foundation.NsDate.date_with_time_interval_since_now(within_ms.to_f64() / 1000.0)
+    let tag = locked(w.ear) { news, _, words =>
+        loop {
+            let tag = w.ear.tag()
+            if tag & what != 0 || what == 0 && (tag & DONE != 0 || words.as_ns_array().count() > 0) { break tag }
+            if !news.wait_until_date(until.get()) { break w.ear.tag() }
+        }
+    }
+    until.release()
+    tag
+}
+
+/// Asks the system for the next word, unless it has been asked already. Words come one by one, so a slow reader holds the other side up.
+fn Wire.ask(w: Wire) needs { foundation.Foundation } {
+    let first = locked(w.ear) { _, _, _ => let tag = w.ear.tag(); w.ear.set_tag(tag | ASKED); tag & (ASKED | DONE) == 0 }
+    if !first { return }
+    let ear = again(w.ear)
+    w.task.to<foundation.NsUrlSessionWebSocketTask>().receive_message(foundation.Blocks.of_optional_optional { word, failed =>
+        locked(ear) { news, all, words =>
+            if word is .Some(m) { words.add_object(m.to<foundation.NsUrlSessionWebSocketMessage>()); ear.set_tag(ear.tag() & ~ASKED) } else {
+                if failed is .Some(e) { all.add_object(e.to<foundation.NsError>()) }
+                ear.set_tag(ear.tag() | DONE)
+            }
+            news.broadcast()
+        }
+        let_go(ear)
+    })
+}
+
+fn Wire.next(w: Wire, within_ms: u64) -> Option<lasting.Word> needs { foundation.Foundation } fails { lasting.Gone } {
+    w.ask()
+    let tag = w.waits(0, within_ms)
+    let first: Option<objc.Ref> = locked(w.ear) { _, _, words =>
+        if words.as_ns_array().count() == 0 { return .None }
+        let m = words.as_ns_array().object_at_index(0)
+        words.remove_object_at_index(0)
+        .Some(m.into_ref())
+    }
+    let .Some(m) = first else { if tag & DONE != 0 { fail w.gone() }; return .None }
+    let word = m.to<foundation.NsUrlSessionWebSocketMessage>()
+    let out: lasting.Word = if word.type_() is .String { .Text(read(word.string())) } else {
+        match word.data() { .Some(d) => { let v = d.get().to_vec(); d.release(); .Bytes(v) }, .None => .Bytes([]) }
+    }
+    let_go(m)
+    .Some(out)
+}
+
+fn Wire.say(w: Wire, what: lasting.Word) needs { foundation.Foundation } fails { lasting.Gone } {
+    let over = locked(w.ear) { _, _, _ => w.ear.tag() & DONE != 0 }
+    if over { fail w.gone() }
+    let m = match what {
+        .Text(s) => { let t = foundation.NsString.from_str(s); let m = foundation.NsUrlSessionWebSocketMessage.with_string(t.get()); t.release(); m }
+        .Bytes(b) => { let d = foundation.NsData.from_bytes(b.view_of()); let m = foundation.NsUrlSessionWebSocketMessage.with_data(d.get()); d.release(); m }
+    }
+    // What goes wrong ends the connection, and whoever hears it is told.
+    w.task.to<foundation.NsUrlSessionWebSocketTask>().send_message(m.get(), foundation.Blocks.of_optional { _ => })
+    m.release()
+}
+
+fn Wire.ping(w: Wire, within_ms: u64) needs { foundation.Foundation } fails { lasting.Gone } {
+    // The system reads what comes only while someone wants a word.
+    w.ask()
+    locked(w.ear) { _, _, _ => w.ear.set_tag(w.ear.tag() & ~PONG) }
+    let ear = again(w.ear)
+    w.task.to<foundation.NsUrlSessionWebSocketTask>().send_ping_with_pong_receive_handler(foundation.Blocks.of_optional { failed =>
+        if failed is .None { hears(ear, PONG) { _, _ => } }
+        let_go(ear)
+    })
+    let tag = w.waits(PONG | DONE, within_ms)
+    if tag & PONG != 0 { return }
+    if tag & DONE != 0 { fail w.gone() }
+    fail .Broke { why: "The other side does not answer any more" }
+}
+
+/// So long the other side may take to answer before it is left without a word.
+const GOODBYE_MS: u64 = 1000
+
+/// Up to macOS and iOS 26 the system says good-bye only if it is told to from within an answer to this connection, and otherwise hangs up
+/// without a word: so the other side is asked for one first.
+fn Wire.end(w: Wire, code: u16, why: str) needs { foundation.Foundation } {
+    let d = foundation.NsData.from_bytes(std.bytes.of_str(why))
+    let with: Option<objc.Ref> = if why.is_empty() { .None } else { .Some(d.get().handle()) }
+    let tag = locked(w.ear) { _, _, _ => w.ear.set_tag(w.ear.tag() & ~PONG); w.ear.tag() }
+    if tag & OPEN != 0 && tag & DONE == 0 {
+        w.ask()
+        let k = w.keep()
+        let reason: Option<objc.Ref> = if with is .Some(r) { .Some(again(r)) } else { .None }
+        w.task.to<foundation.NsUrlSessionWebSocketTask>().send_ping_with_pong_receive_handler(foundation.Blocks.of_optional { _ =>
+            k.hang_up(code, reason)
+            hears(k.ear, PONG) { _, _ => }
+            if reason is .Some(r) { let_go(r) }
+            k.drop()
+        })
+        let _ = w.waits(PONG | DONE, GOODBYE_MS)
+    }
+    // Does nothing where it has been done.
+    w.hang_up(code, with)
+    d.release()
+}
+
+fn Wire.hang_up(w: Wire, code: u16, why: Option<objc.Ref>) needs { foundation.Foundation } {
+    let how = foundation.NsUrlSessionWebSocketCloseCode.from_raw(code.to_i64())
+    match why {
+        .Some(r) => { let d = r.to<foundation.NsData>(); w.task.to<foundation.NsUrlSessionWebSocketTask>().cancel_with_close_code(how, .Some(d)) }
+        .None => w.task.to<foundation.NsUrlSessionWebSocketTask>().cancel_with_close_code(how, .None)
+    }
+}
+
+/// Why it is over.
+fn Wire.gone(w: Wire) -> lasting.Gone needs { foundation.Foundation } {
+    let code = w.task.to<foundation.NsUrlSessionWebSocketTask>().close_code().to_raw()
+    if code != 0 {
+        let why = match w.task.to<foundation.NsUrlSessionWebSocketTask>().close_reason() { .Some(d) => { let s = std.bytes.to_str(d.get().to_vec().view_of()) ?? ""; d.release(); s }, .None => "" }
+        return .Closed { code: code.to_u16(), why }
+    }
+    let status: u16 = 0
+    if w.task.to<foundation.NsUrlSessionTask>().response() is .Some(r) {
+        if foundation.NsHttpUrlResponse.downcast(r.get()) is .Some(h) { status = h.get().status_code().to_u16(); h.release() }
+        r.release()
+    }
+    if status != 0 && status != 101 { return .Refused { status, why: "The server answers $status" } }
+    let failed: Option<objc.Ref> = locked(w.ear) { _, all, _ => if all.as_ns_array().count() > 2 { .Some(all.as_ns_array().object_at_index(2).into_ref()) } else { .None } }
+    let .Some(e) = failed else { return .Broke { why: "The connection broke off" } }
+    let (n, why) = (e.to<foundation.NsError>().code(), read(.Some(e.to<foundation.NsError>().localized_description())))
+    let_go(e)
+    match n {
+        // No address, not allowed by the Info.plist, and certificates that do not hold.
+        -1000 | -1002 | -1022 | -1200 | -1201 | -1202 | -1203 | -1204 => .Refused { status: 0, why }
+        _ => .Broke { why }
+    }
+}

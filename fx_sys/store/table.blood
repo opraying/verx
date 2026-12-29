@@ -1,0 +1,71 @@
+/// A store in a table of the app's own database.
+namespace fx.store
+
+/// In the table `table` of the `database.Database` there is, which is made if need be. So settings, caches and jobs lie in the
+/// same file as the rest, and with `database.Within` they are part of the same transaction.
+///
+/// Only for SQLite so far. The table is this store's alone: `key`, a text, and `value`, bytes.
+pub layer Store.Table(table: str): Store needs { database.Database } fails { StoreError } {
+    let t: Asks = table_open(table)?;
+    fn read(key: str) -> Option<Vec<u8>> fails { StoreError } {
+        let rows = try { asked(t.read, 1, [.Text(key.clone())])? } catch { e => fail refused(.Read, key, e) }
+        if rows.items.is_empty() { return .None }
+        match rows.items[0].vals[0] { .Bytes(b) => .Some(b.clone()), .Text(s) => .Some(std.bytes.of_str(s)), _ => fail refused(.Read, key, .Decode) }
+    }
+    fn write(key: str, bytes: [u8]) fails { StoreError } {
+        if key == "" { fail StoreError { doing: .Write, key: "", why: .BadKey } }
+        try { done(.Auto, t.write, 2, [.Text(key.clone()), .Bytes(bytes.to_vec())])? } catch { e => fail refused(.Write, key, e) }
+    }
+    fn remove(key: str) fails { StoreError } { try { done(.Auto, t.remove, 3, [.Text(key.clone())])? } catch { e => fail refused(.Remove, key, e) } }
+    fn keys(prefix: str) -> Vec<str> fails { StoreError } {
+        let rows = try { asked(t.keys, 4, [.Text(prefix.clone())])? } catch { e => fail refused(.Keys, prefix, e) }
+        let out: Vec<str> = Vec.with_capacity(rows.items.len())
+        for r in rows.items { if r.vals[0] is .Text(k) { out.push(k.clone()) } }
+        out
+    }
+    fn has(key: str) -> bool fails { StoreError } { try { !asked(t.has, 5, [.Text(key.clone())])?.items.is_empty() } catch { e => fail refused(.Read, key, e) } }
+    /// All of it or nothing.
+    fn write_all(entries: [Entry]) fails { StoreError } {
+        for e in entries { if e.key == "" { fail StoreError { doing: .Write, key: "", why: .BadKey } } }
+        try { all_written(t.write, entries)? } catch { e => fail refused(.Write, "", e) }
+    }
+    fn clear(prefix: str) fails { StoreError } { try { done(.Auto, t.clear, 6, [.Text(prefix.clone())])? } catch { e => fail refused(.Remove, prefix, e) } }
+}
+/// The statements, with the name of the table in them.
+priv struct Asks { read: str, write: str, remove: str, keys: str, has: str, clear: str }
+
+priv fn table_open(table: str) -> Asks needs { database.Database } fails { StoreError } {
+    if table == "" || table.contains("\0") { fail StoreError { doing: .Open, key: table.clone(), why: .BadKey } }
+    if database.Database.dialect() != .Sqlite { fail StoreError { doing: .Open, key: table.clone(), why: .Other { text: "only for SQLite so far" } } }
+    let t = "\"${table.replace("\"", "\"\"")}\""
+    // The names lie in the order of their bytes. No text goes on with the byte ff, so all that begin with one lie before that.
+    let begins = "key >= ?1 and key < cast(?1 || x'ff' as text)"
+    try { done(.Auto, "create table if not exists $t (key text primary key not null, value blob not null)", 0, [])? } catch { e => fail refused(.Open, table, e) }
+    Asks {
+        read: "select value from $t where key = ?"
+        write: "insert into $t (key, value) values (?, ?) on conflict (key) do update set value = excluded.value"
+        remove: "delete from $t where key = ?"
+        keys: "select key from $t where $begins order by key"
+        has: "select 1 from $t where key = ?"
+        clear: "delete from $t where $begins"
+    }
+}
+priv fn asked(s: str, id: u64, vals: [sql.Val]) -> sql.Rows needs { database.Database } fails { sql.Error } {
+    match database.Database.run(.Auto, .Query, s, vals, id)? { .Rows { rows } => rows, .Exec { .. } => fail .Internal }
+}
+priv fn done(tx: sql.TxScope, s: str, id: u64, vals: [sql.Val]) needs { database.Database } fails { sql.Error } { let _ = database.Database.run(tx, .Exec, s, vals, id)? }
+priv fn all_written(s: str, entries: [Entry]) needs { database.Database } fails { sql.Error } {
+    let id = database.Database.begin(.Immediate)?
+    try {
+        for e in entries { done(.In(id), s, 2, [.Text(e.key.clone()), .Bytes(e.bytes.clone())])? }
+        database.Database.commit(id)?
+    } catch { e => {
+        // It may be over already, by the same failure.
+        match try database.Database.rollback(id) { .Ok(_) | .Err(_) => () }
+        fail e
+    } }
+}
+priv fn refused(doing: Doing, key: str, e: sql.Error) -> StoreError needs { database.Database } {
+    let words = database.Database.why()
+    StoreError { doing, key: key.clone(), why: .Other { text: if words == "" { "${e}" } else { "${e}: ${words}" } } }
+}

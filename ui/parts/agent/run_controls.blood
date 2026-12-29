@@ -1,0 +1,517 @@
+/// What the user writes to an agent with, and how its run is steered: to send, to stop, to go on, to put something in while it
+/// works, and to let the next thing wait until it is through.
+namespace ui_agent
+
+/// A file that goes along with what is written. The app gives its name.
+@derive(Eq, bind.Pack)
+pub struct RunFile { pub id: str, pub name: str }
+
+/// A message that waits for its turn, or that is on its way.
+@derive(Eq, bind.Pack)
+pub struct RunMessage {
+    pub id: str
+    pub text: str
+    pub files: Vec<RunFile> = []
+}
+
+/// What the user has written and what waits. It is the app's, so that nothing of it is lost when the field goes away: `run_after` makes
+/// of it what the user wanted, and `next` takes out the first that waits.
+@derive(Eq, bind.Pack)
+pub struct RunBox {
+    pub draft: str = ""
+    pub files: Vec<RunFile> = []
+    pub queue: Vec<RunMessage> = []
+    /// The message in the queue that is being changed, "" for none. It does not go before that is done.
+    pub changes: str = ""
+    /// How many were queued so far: the next one gets an id nobody had.
+    pub made: u64 = 0
+}
+
+/// What Return does while the agent works. With Command, or Control, it does the other one.
+@derive(Eq, Copy, bind.Pack)
+pub enum RunReturn { Steer, Queue }
+
+/// What the field is like, and how the run stands.
+pub struct RunControls {
+    /// Read aloud for the field.
+    pub label: str = "Message to the agent"
+    /// Seen in the empty field while nothing runs, and while the agent works.
+    pub placeholder: str = "Ask for something"
+    pub placeholder_live: str = "Add something while it works"
+    /// How the run stands: `Waiting` before the first one.
+    pub state: State = .Waiting
+    /// What it is at, or what went wrong.
+    pub note: str = ""
+    /// How long it has been at it. The app counts.
+    pub ms: u64 = 0
+    /// It was told to stop and has not yet.
+    pub stopping: bool = false
+    /// A run that was stopped or failed can go on from where it was, and be done again from its beginning.
+    pub goes_on: bool = true
+    pub retries: bool = true
+    /// The agent takes a word while it works. Without it all that is written then waits.
+    pub steers: bool = true
+    pub on_return: RunReturn = .Steer
+    /// Files can go along.
+    pub attaches: bool = true
+    /// The models and how much it may do by itself, as rows of a menu, and the ids of those that are chosen. None: nothing to choose.
+    pub models: Vec<ui_kit.MenuItem> = []
+    pub model: str = ""
+    pub levels: Vec<ui_kit.MenuItem> = []
+    pub level: str = ""
+    /// Why nothing can be sent now, such as "You are offline". One can still write, and queue while a run goes on.
+    pub blocked: str = ""
+    /// Why nothing can be written at all, such as "This session is closed".
+    pub closed: str = ""
+    /// So many lines high the field gets; more scroll.
+    pub most_lines: i64 = 8
+}
+
+/// What the user wants. `Send` begins a run, `Steer` is for the one that goes on, and `Queue` is for when that is over; their files are
+/// those of the `RunBox`. `Now` gives the agent at once what waits under that id.
+@derive(Eq)
+pub enum RunDid {
+    Draft(str), Send(str), Steer(str), Queue(str), Stop, GoOn, Retry
+    /// The app asks for a file; files were dropped, by their paths; the file of that id is not to go along.
+    Attach, Dropped(Vec<str>), Detach(str)
+    /// The one of that id is to be changed, or none any more with ""; it has another text; it is gone; it goes to that place.
+    Change(str), Changed(str, str), Unqueue(str), Move(str, u64), Now(str)
+    Model(str), Level(str)
+}
+
+/// The agent is at it, or waits for a yes: there is something to stop.
+fn State.is_live(s: State) -> bool { s == .Running || s == .Asking }
+
+/// The name of a file without the folders it is in.
+fn run_file_name(path: str) -> str {
+    let parts = std.text.split(path, "/")
+    if parts.is_empty() { path.clone() } else { parts[parts.len() - 1].clone() }
+}
+
+/// What was written, as one message: ask for it before `run_after`, which empties the field.
+pub fn RunBox.message(b: RunBox) -> RunMessage {
+    RunMessage { id: "message-${b.made + 1}", text: b.draft.trim().clone(), files: [f.clone() for f in b.files] }
+}
+
+/// The message of that id in the queue.
+pub fn RunBox.waiting(b: RunBox, id: str) -> Option<RunMessage> {
+    for q in b.queue { if q.id == id { return .Some(q.clone()) } }
+    .None
+}
+
+/// Takes the first message out of the queue: for when a run is over. None while the user changes that one.
+pub fn RunBox.next(mut b: RunBox) -> Option<RunMessage> {
+    if b.queue.is_empty() || b.queue[0].id == b.changes { return .None }
+    let first = b.queue[0].clone()
+    let rest: Vec<RunMessage> = [b.queue[i].clone() for i in 1..b.queue.len()]
+    b.queue = rest
+    .Some(first)
+}
+
+/// What is written and what waits, after what the user did. Sent, it is out of the field: an app that could not send it puts it back.
+/// Files that were dropped go along under their names. What it is to do with the run is the app's.
+pub fn run_after(b: RunBox, did: RunDid) -> RunBox {
+    let out = b.clone()
+    match did {
+        .Draft(text) => { out.draft = text.clone() }
+        .Send(_) | .Steer(_) => {
+            out.draft = ""
+            out.files = []
+            out.made += 1
+        }
+        .Queue(_) => {
+            out.queue.push(b.message())
+            out.draft = ""
+            out.files = []
+            out.made += 1
+        }
+        .Dropped(paths) => { for p in paths { if !out.files.any({ f => f.id == p }) { out.files.push(RunFile { id: p.clone(), name: run_file_name(p) }) } } }
+        .Detach(id) => out.files.retain({ f => f.id != id })
+        .Change(id) => { out.changes = id.clone() }
+        .Changed(id, text) => {
+            for q in mut out.queue { if q.id == id { q.text = text.clone() } }
+            out.changes = ""
+        }
+        .Unqueue(id) | .Now(id) => {
+            out.queue.retain({ q => q.id != id })
+            if out.changes == id { out.changes = "" }
+        }
+        .Move(id, to) => {
+            if b.waiting(id) is .Some(it) && to < b.queue.len() {
+                let rest: Vec<RunMessage> = [q.clone() for q in b.queue if q.id != id]
+                let all: Vec<RunMessage> = []
+                for i in 0..b.queue.len() {
+                    if i == to { all.push(it.clone()) }
+                    if i < rest.len() { all.push(rest[i].clone()) }
+                }
+                out.queue = all
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// What becomes of what is written.
+@derive(Eq, Copy)
+enum RunWay { Nowhere, Send, Steer, Queue }
+
+fn RunWay.did(w: RunWay, text: str) -> Option<RunDid> {
+    match w { .Nowhere => .None, .Send => .Some(.Send(text.clone())), .Steer => .Some(.Steer(text.clone())), .Queue => .Some(.Queue(text.clone())) }
+}
+
+/// What Return does, and with `other` what it does with Command. Where the agent cannot be reached or takes no word now, all of it waits.
+fn RunControls.way(r: RunControls, other: bool) -> RunWay {
+    if !r.closed.is_empty() { return .Nowhere }
+    if !r.state.is_live() { return if r.blocked.is_empty() { .Send } else { .Nowhere } }
+    if !r.can_steer() { return .Queue }
+    if (r.on_return == .Steer) != other { .Steer } else { .Queue }
+}
+
+fn RunControls.can_steer(r: RunControls) -> bool { r.steers && r.blocked.is_empty() && !r.stopping }
+
+/// What Return means now, in words under the field.
+fn RunControls.hint(r: RunControls, u: ui.Ui, other: str) -> str {
+    match r.way(false) {
+        .Nowhere => u.say("What you write stays here until it can be sent")
+        .Send => u.say("Return sends, Shift and Return makes a line")
+        .Steer => u.say_with("Return tells it now, {0} queues it, Shift and Return makes a line", ["$other"])
+        .Queue => if r.can_steer() { u.say_with("Return queues it, {0} tells it now, Shift and Return makes a line", ["$other"]) } else { u.say("Return queues it until the run is over, Shift and Return makes a line") }
+    }
+}
+
+/// How the run stands, in a few words.
+fn RunControls.words(r: RunControls, u: ui.Ui) -> str {
+    if r.stopping { return u.say("Stopping") }
+    if !r.note.is_empty() { return if r.state == .Stopped { u.say_with("Stopped: {0}", ["${r.note}"]) } else { r.note.clone() } }
+    match r.state { .Running => u.say("Working"), .Failed => u.say("Something went wrong"), _ => r.state.says(u) }
+}
+
+/// What a screen reader says by itself: why nothing goes, or that the run came to another state. Not what it is at, which changes all the time.
+fn RunControls.news(r: RunControls, u: ui.Ui) -> str {
+    if !r.closed.is_empty() { return r.closed.clone() }
+    if !r.blocked.is_empty() { return r.blocked.clone() }
+    match r.state {
+        .Waiting => ""
+        .Running => u.say("The agent is working")
+        .Failed => u.say_with("The agent failed: {0}", ["${r.words(u)}"])
+        .Asking => u.say("The agent needs your approval")
+        .Done => u.say("The agent is done")
+        .Stopped => u.say("The agent was stopped")
+    }
+}
+
+/// Which menu is open, and what gets the keyboard next because what had it is gone.
+@derive(bind.Pack)
+struct RunHeld { menu: str = "", hand: str = "" }
+
+// Two widths of the whole are in the classes below: under 420 there is room for the pictures of the buttons only, and from 520 on all the
+// buttons are on one line while an agent runs. Between them those of the run have a line of their own.
+
+/// The field an agent is written to, with all that steers its run. Return sends; with Shift it makes a line, and while an input
+/// method composes a word it belongs to that. While the agent works, Return gives it what is written at once, or lets it wait
+/// until the run is over, as `on_return` says; with Command, or Control, it does the other. The line under the field says which.
+/// What waits is above the field: it can be changed, moved with its handle or the arrows on that, given to the agent at once, or taken out.
+/// The words, the files and the queue are the app's, and `run_after` makes of them what the user wanted.
+///
+/// ```blood
+/// if ui_agent.run_controls(mut u, s.written, ui_agent.RunControls { state: s.state, ms: s.ms }) is .Some(did) {
+///     if did is .Send(_) { s.begin(s.written.message()) }
+///     s.written = ui_agent.run_after(s.written, did)
+/// }
+/// ```
+pub fn run_controls(mut u: ui.Ui, b: RunBox, r: RunControls) -> Option<RunDid> { run_controls_with(mut u, b, r) { _u => () } }
+
+/// The same with something of the app's beside the buttons, such as a `context_ring`.
+pub fn run_controls_with(mut u: ui.Ui, b: RunBox, r: RunControls, beside: |mut ui.Ui| -> ()) -> Option<RunDid> {
+    let got: Option<RunDid> = .None
+    let open = r.closed.is_empty()
+    u.with_state(RunHeld {}) { mut u, mut t =>
+        u.col("@container w-full min-w-0 gap-2") { mut u =>
+            u.role("group")
+            u.label(u.say("Run controls"))
+            u.announces(r.news(u))
+            // What was to get the keyboard has it now, or the user went elsewhere.
+            if u.focus_within() == .Some(true) && !t.hand.is_empty() { t.hand = "" }
+            if open && r.attaches && u.files_dropped() is .Some(dropped) { got = .Some(.Dropped(dropped.paths.clone())) }
+            // These come and go: each has a name of its own, so that the field under them stays the one it was.
+            if r.state != .Waiting { u.item("state") { mut u => if run_line(mut u, r, mut t) is .Some(did) { got = .Some(did) } } }
+            if !b.queue.is_empty() { u.item("queue") { mut u => if run_queue(mut u, b, r, mut t) is .Some(did) { got = .Some(did) } } }
+            let why = if open { r.blocked.clone() } else { r.closed.clone() }
+            if !why.is_empty() {
+                u.item("why") { mut u =>
+                    u.row("w-full min-w-0 items-start gap-2 text-muted-foreground") { mut u =>
+                        u.row("shrink-0 h-4 items-center") { mut u => ui_kit.icon(mut u, if open { "alert-circle" } else { "lock" }, 13.0) }
+                        u.paragraph(why, "flex-1 min-w-0 text-start text-xs text-foreground")
+                    }
+                }
+            }
+            if !b.files.is_empty() { u.item("files") { mut u => if run_files(mut u, b, open, mut t) is .Some(did) { got = .Some(did) } } }
+            if run_field(mut u, b, r, mut t, beside) is .Some(did) { got = .Some(did) }
+        }
+    }
+    got
+}
+
+/// How the run stands and how long it took, and what can be done with one that is over.
+fn run_line(mut u: ui.Ui, r: RunControls, mut t: RunHeld) -> Option<RunDid> {
+    let got: Option<RunDid> = .None
+    let off = !r.blocked.is_empty() || !r.closed.is_empty()
+    let ended = r.state == .Stopped || r.state == .Failed
+    u.row("w-full min-w-0 flex-wrap items-center gap-x-2 gap-y-1") { mut u =>
+        u.role("group")
+        u.label(u.say("Run"))
+        state_sign(mut u, r.state, 14.0)
+        // What went wrong is read to its end; what it is at is cut where the room is.
+        if r.state == .Failed { u.paragraph(r.words(u), "flex-1 min-w-[140px] text-start text-xs text-destructive") } else { u.text(r.words(u), "flex-1 min-w-[140px] truncate text-xs text-foreground") }
+        if r.ms > 0 { u.text(took(u, r.ms), "shrink-0 min-w-[64px] text-end tabular-nums text-xs text-muted-foreground") }
+        if ended && r.goes_on {
+            u.item("go on") { mut u =>
+                let hit = ui_kit.button(mut u, ui_kit.Button { label: u.say("Continue"), kind: .Outline, size: .Sm, leading: "play", disabled: off })
+                u.autofocus_by_keys(t.hand == "over")
+                if hit && !off { got = .Some(.GoOn); t.hand = "stop" }
+            }
+        }
+        if r.state.is_over() && r.retries {
+            u.item("retry") { mut u =>
+                let hit = ui_kit.button(mut u, ui_kit.Button { label: u.say("Try again"), kind: .Ghost, size: .Sm, leading: "refresh-cw", disabled: off })
+                u.autofocus_by_keys(t.hand == "over" && !(ended && r.goes_on))
+                if hit && !off { got = .Some(.Retry); t.hand = "stop" }
+            }
+        }
+    }
+    got
+}
+
+/// How a waiting message is called: its words in one line, or its files.
+fn RunMessage.line(q: RunMessage) -> str {
+    let text = std.text.replace(q.text.trim(), "\n", " ")
+    if !text.is_empty() { return text.clone() }
+    std.text.join([f.name.clone() for f in q.files], ", ")
+}
+
+/// What waits, in the order it goes. The arrows lead through its buttons, and on a handle those up and down move the message.
+fn run_queue(mut u: ui.Ui, b: RunBox, r: RunControls, mut t: RunHeld) -> Option<RunDid> {
+    let got: Option<RunDid> = .None
+    let n = b.queue.len()
+    let open = r.closed.is_empty()
+    let changing = open && b.waiting(b.changes) is .Some(_)
+    u.col("w-full min-w-0 gap-1.5") { mut u =>
+        u.role("list")
+        u.label(if n == 1 { u.say("Queue, 1 message") } else { u.say_with("Queue, {0} messages", ["$n"]) })
+        u.text(if r.state.is_live() { u.say_with("Next, when this run is over: {0}", ["$n"]) } else { u.say_with("Waiting: {0}", ["$n"]) }, "w-full truncate tabular-nums text-xs text-muted-foreground")
+        if changing || !open {
+            // Nothing is moved while one of them is a field.
+            for i in 0..n {
+                let q = b.queue[i]
+                u.item(q.id) { mut u =>
+                    if changing && q.id == b.changes { if run_change(mut u, q, i, mut t) is .Some(did) { got = .Some(did) } } else {
+                        u.row("w-full min-w-0 px-2 py-1 items-center") { mut u =>
+                            u.role("listitem")
+                            u.text(q.line(), "flex-1 min-w-0 truncate text-sm text-foreground")
+                        }
+                    }
+                }
+            }
+        } else {
+            u.item("rows") { mut u =>
+                u.col("w-full min-w-0") { mut u =>
+                    u.walks("both")
+                    let moved = ui_kit.sortable(mut u, n, ui_kit.Sortable { names: [q.line() for q in b.queue] }) { mut u, i, _held => if i < n { if run_queued(mut u, b, r, i, mut t) is .Some(did) { got = .Some(did) } } }
+                    if moved is .Some((from, to)) && from < n { got = .Some(.Move(b.queue[from].id.clone(), to)) }
+                }
+            }
+        }
+    }
+    got
+}
+
+/// The inside of the row of a message that waits: its words, which are the button to change it, and what else can be done.
+fn run_queued(mut u: ui.Ui, b: RunBox, r: RunControls, i: u64, mut t: RunHeld) -> Option<RunDid> {
+    let got: Option<RunDid> = .None
+    let q = b.queue[i]
+    let n = b.queue.len()
+    u.row("flex-1 min-w-0 items-center gap-0.5") { mut u =>
+        u.role("listitem")
+        u.label(u.say_with("{0} of {1}: {2}", ["${i + 1}", "$n", "${q.line()}"]))
+        let change = u.pressable("flex-1 min-w-0 h-7 px-1.5 items-center gap-1.5 rounded-(--radius-control) hover:bg-hover focus-visible:ring-2 focus-visible:ring-ring transition-[colors/hover]") { mut u =>
+            u.text(q.line(), "min-w-0 truncate text-sm text-foreground")
+            if !q.files.is_empty() && !q.text.trim().is_empty() {
+                u.row("shrink-0 items-center gap-0.5 text-muted-foreground") { mut u =>
+                    ui_kit.icon(mut u, "paperclip", 12.0)
+                    u.text("${q.files.len()}", "tabular-nums text-xs text-muted-foreground")
+                }
+            }
+        }
+        u.label(u.say_with("Change message {0}: {1}", ["${i + 1}", "${q.line()}"]))
+        u.autofocus_by_keys(t.hand == "change ${q.id}")
+        if change { got = .Some(.Change(q.id.clone())); t.hand = "" }
+        if r.state.is_live() && r.can_steer() {
+            u.item("now") { mut u =>
+                if ui_kit.button(mut u, ui_kit.Button { label: u.say_with("Tell it now: {0}", ["${q.line()}"]), kind: .Ghost, size: .Icon, leading: "zap", icon_size: 13.0, class: "w-7 h-7" }) { got = .Some(.Now(q.id.clone())); t.after(b, i) }
+            }
+        }
+        u.item("remove") { mut u =>
+            let away = ui_kit.button(mut u, ui_kit.Button { label: u.say_with("Remove message {0}: {1}", ["${i + 1}", "${q.line()}"]), kind: .Ghost, size: .Icon, leading: "x", icon_size: 13.0, class: "w-7 h-7" })
+            u.autofocus_by_keys(t.hand == "remove ${q.id}")
+            if away { got = .Some(.Unqueue(q.id.clone())); t.after(b, i) }
+        }
+    }
+    got
+}
+
+/// Message `i` goes: the keyboard is at the one that takes its place, or at the field after the last.
+fn RunHeld.after(mut t: RunHeld, b: RunBox, i: u64) {
+    let n = b.queue.len()
+    t.hand = if n < 2 { "write" } else if i + 1 < n { "remove ${b.queue[i + 1].id}" } else { "remove ${b.queue[i - 1].id}" }
+}
+
+/// A message that waits, as a field: Return keeps the change, Escape forgets it.
+fn run_change(mut u: ui.Ui, q: RunMessage, i: u64, mut t: RunHeld) -> Option<RunDid> {
+    let got: Option<RunDid> = .None
+    u.with_state(q.text.clone()) { mut u, mut text =>
+        u.col("w-full min-w-0 gap-1.5") { mut u =>
+            u.role("listitem")
+            u.label(u.say_with("Changing message {0}", ["${i + 1}"]))
+            let ends = u.key() == .Some("Escape")
+            let ready = !text.trim().is_empty() || !q.files.is_empty()
+            let keeps = false
+            if u.text_area(text, 1, "@field.multi h-auto w-full min-w-0") is .Some(now) { text = now }
+            u.grows(6)
+            u.label(u.say_with("Message {0} of the queue", ["${i + 1}"]))
+            u.autofocus(true)
+            let entered = u.text_key(["enter"]) is .Some(_)
+            if entered || (u.returned() && !u.held().shift) {
+                u.take()
+                keeps = ready
+            }
+            u.row("w-full items-center justify-end gap-2") { mut u =>
+                if ui_kit.button(mut u, ui_kit.Button { label: u.say("Cancel"), kind: .Ghost, size: .Sm }) { ends = true }
+                if ui_kit.button(mut u, ui_kit.Button { label: u.say("Save"), size: .Sm, disabled: !ready }) && ready { keeps = true }
+            }
+            if keeps { got = .Some(.Changed(q.id.clone(), text.trim().clone())) } else if ends { got = .Some(.Change("")) }
+            if keeps || ends { t.hand = "change ${q.id}" }
+        }
+    }
+    got
+}
+
+/// The files that go along: one stop for Tab, and the arrows lead from one to the next.
+fn run_files(mut u: ui.Ui, b: RunBox, open: bool, mut t: RunHeld) -> Option<RunDid> {
+    let got: Option<RunDid> = .None
+    let n = b.files.len()
+    u.row("w-full min-w-0 flex-wrap items-center gap-1") { mut u =>
+        u.role("list")
+        u.label(u.say("Attachments"))
+        u.walks("x")
+        for i in 0..n {
+            let f = b.files[i]
+            u.item(f.id) { mut u =>
+                u.row("@tokeninput.token gap-1") { mut u =>
+                    u.role("listitem")
+                    u.row("shrink-0 text-muted-foreground") { mut u => ui_kit.icon(mut u, "paperclip", 12.0) }
+                    u.text(f.name, "@tokeninput.token.label")
+                    let away = u.pressable("@tokeninput.remove text-muted-foreground") { mut u => ui_kit.icon(mut u, "x", 12.0) }
+                    u.label(u.say_with("Remove {0}", ["${f.name}"]))
+                    u.disabled(!open)
+                    u.autofocus_by_keys(t.hand == "file ${f.id}")
+                    if away && open {
+                        got = .Some(.Detach(f.id.clone()))
+                        t.hand = if n < 2 { "attach" } else if i + 1 < n { "file ${b.files[i + 1].id}" } else { "file ${b.files[i - 1].id}" }
+                    }
+                }
+            }
+        }
+    }
+    got
+}
+
+/// The field, which is as high as what is written in it, what can be chosen under it, and the buttons.
+fn run_field(mut u: ui.Ui, b: RunBox, r: RunControls, mut t: RunHeld, beside: |mut ui.Ui| -> ()) -> Option<RunDid> {
+    let got: Option<RunDid> = .None
+    let live = r.state.is_live()
+    let open = r.closed.is_empty()
+    let text = b.draft.trim().clone()
+    let ready = open && (!text.is_empty() || !b.files.is_empty())
+    let way: RunWay = .Nowhere
+    if u.text_area(b.draft, 1, "@field.multi h-auto w-full min-w-0") is .Some(now) { got = .Some(.Draft(now)) }
+    u.grows(r.most_lines)
+    u.placeholder(if live { u.say(r.placeholder_live) } else { u.say(r.placeholder) })
+    u.label(u.say(r.label))
+    u.disabled(!open)
+    u.typing(ui_host.Typing { enter: .Send })
+    u.autofocus_by_keys(t.hand == "write")
+    // An input method has Return for itself while it composes a word: neither of these hears of it then. With Shift it is not asked
+    // for, and the field makes a line of it.
+    let typed = u.text_key(["enter", "cmd+enter"])
+    let back = u.returned() && !u.held().shift
+    let other = typed == .Some("cmd+enter") || (back && (u.held().cmd || u.held().ctrl))
+    if typed is .Some(_) || back {
+        u.take()
+        way = r.way(other)
+    }
+    u.row("w-full min-w-0 ${if live { "@[420px]:flex-wrap @[520px]:flex-nowrap" } else { "" }} items-center gap-1") { mut u =>
+        u.row("min-w-0 flex-1 ${if live { "@[420px]:flex-initial @[420px]:max-w-full @[520px]:flex-1" } else { "" }} flex-wrap items-center gap-1") { mut u =>
+            if r.attaches {
+                u.item("attach") { mut u =>
+                    let hit = ui_kit.button(mut u, ui_kit.Button { label: u.say("Attach a file"), kind: .Ghost, size: .Icon, leading: "paperclip", class: "w-8 h-8", disabled: !open })
+                    u.autofocus_by_keys(t.hand == "attach")
+                    if hit && open { got = .Some(.Attach) }
+                }
+            }
+            if !r.models.is_empty() { u.item("model") { mut u => if run_pick(mut u, u.say("Model"), r.models, r.model, open, mut t) is .Some(id) { got = .Some(.Model(id)) } } }
+            if !r.levels.is_empty() { u.item("level") { mut u => if run_pick(mut u, u.say("What it may do"), r.levels, r.level, open, mut t) is .Some(id) { got = .Some(.Level(id)) } } }
+        }
+        u.row("${if live { "@[420px]:grow @[520px]:grow-0" } else { "" }} shrink-0 items-center justify-end gap-1.5") { mut u =>
+            beside(mut u)
+            if live {
+                u.item("stop") { mut u =>
+                    let hit = ui_kit.button(mut u, run_button(u.say("Stop"), "square", .Outline, false, r.stopping))
+                    u.autofocus_by_keys(t.hand == "stop")
+                    if hit && !r.stopping { got = .Some(.Stop); t.hand = "over" }
+                }
+                let first = r.way(false)
+                u.item("queue") { mut u => if ui_kit.button(mut u, run_button(u.say("Queue"), "clock", if first == .Queue { .Primary } else { .Outline }, !ready, false)) && ready { way = .Queue; t.hand = "write" } }
+                if r.steers {
+                    let can = ready && r.can_steer()
+                    u.item("steer") { mut u => if ui_kit.button(mut u, run_button(u.say("Tell it now"), "zap", if first == .Steer { .Primary } else { .Outline }, !can, false)) && can { way = .Steer; t.hand = "write" } }
+                }
+            } else {
+                let can = ready && r.way(false) == .Send
+                u.item("send") { mut u => if ui_kit.button(mut u, run_button(u.say("Send"), "send", .Primary, !can, false)) && can { way = .Send; t.hand = "write" } }
+            }
+        }
+    }
+    if open && !u.by_touch() { u.paragraph(r.hint(u, u.chord("cmd+enter")), "w-full text-start text-[11px] text-muted-foreground") }
+    if ready && way.did(text) is .Some(did) { got = .Some(did) }
+    got
+}
+
+/// One of the buttons at the end: a picture and a word, or the picture alone where it is tight.
+fn run_button(label: str, icon: str, kind: ui_kit.Kind, disabled: bool, busy: bool) -> ui_kit.Button {
+    ui_kit.Button { label: label.clone(), kind, size: .Sm, leading: icon.clone(), icon_size: 14.0, class: "@max-[420px]:w-8 @max-[420px]:h-8 @max-[420px]:px-0 @max-[420px]:justify-center", words: "hidden @[420px]:block", disabled, loading: busy }
+}
+
+/// One of the app's rows as a quiet button that opens all of them.
+fn run_pick(mut u: ui.Ui, what: str, items: [ui_kit.MenuItem], chosen: str, open: bool, mut t: RunHeld) -> Option<str> {
+    let got: Option<str> = .None
+    let named = what.clone()
+    let sign = ""
+    for i in items { if i.id == chosen { named = i.label.clone(); sign = i.icon.clone() } }
+    u.col("relative min-w-0 max-w-full") { mut u =>
+        let hit = u.pressable("@button.root.ghost.sm @button.motion min-w-0 max-w-[180px] h-8 px-2 gap-1") { mut u =>
+            if !sign.is_empty() { ui_kit.icon(mut u, sign, 13.0) }
+            u.text(named, "min-w-0 truncate @button.label.ghost.sm")
+            u.row("shrink-0 text-muted-foreground") { mut u => ui_kit.icon(mut u, "chevron-down", 12.0) }
+        }
+        u.label("$what: $named")
+        u.disabled(!open)
+        if hit && open { t.menu = if t.menu == what { "" } else { what.clone() } }
+        let rows: Vec<ui_kit.MenuItem> = [ui_kit.MenuItem { checked: i.id == chosen, ..i.clone() } for i in items]
+        if ui_kit.menu(mut u, open && t.menu == what, rows, ui_host.Placement { side: .Top }) is .Some(end) {
+            t.menu = ""
+            if end is .Item(id) { got = .Some(id) }
+        }
+    }
+    got
+}

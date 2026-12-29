@@ -1,0 +1,413 @@
+/// Pure-Blood fixed-point, cache, grid-line, boundary, and virtual-list math kernels.
+/// Ported verbatim from `opraying/taffy/TaffyKernel`.
+namespace taffy
+
+pub const BOUNDARY_BACKOFF_TICKS: i32 = 3
+pub const CACHE_MEASURE_SLOT_COUNT: i32 = 8
+pub const GRID_MAX_TRACKS: i32 = 10_000
+
+@derive(Eq, Hash, Copy)
+pub struct IntRange {
+    pub first: i32,
+    pub last: i32,
+}
+
+// ============================================================================
+// Relayout boundary math (`boundary_math.mbt`)
+// ============================================================================
+
+@derive(Eq, Hash, Copy)
+pub struct BoundaryCheck {
+    pub exact_equal: bool,
+    pub clips_both: bool,
+    pub same_size: bool,
+    pub baseline_relevant: bool,
+    pub same_baseline: bool,
+    pub same_margins: bool,
+    pub has_escaping_oof: bool,
+}
+
+/// Verified relayout-boundary standing predicate.
+@inline
+pub fn boundary_output_stands(b: BoundaryCheck) -> bool {
+    if (b.has_escaping_oof) {
+        false
+    } else if (b.exact_equal) {
+        true
+    } else {
+        b.clips_both && b.same_size && (!b.baseline_relevant || b.same_baseline) && b.same_margins
+    }
+}
+
+/// Consume one text relayout-boundary backoff tick.
+/// Returns `{ first: next_remaining, last: consumed_flag }`.
+@inline
+pub fn boundary_backoff_consume(remaining: i32) -> IntRange
+    requires remaining >= 0 && remaining <= BOUNDARY_BACKOFF_TICKS
+{
+    if (remaining > 0) {
+        IntRange { first: remaining - 1, last: 1 }
+    } else {
+        IntRange { first: 0, last: 0 }
+    }
+}
+
+@derive(Eq, Hash, Copy)
+pub struct DirtyWalkInput {
+    pub is_first: bool,
+    pub bypass_self: bool,
+    pub is_boundary: bool,
+    pub backoff_consumed: bool,
+}
+
+/// Whether upward dirty propagation may stop and queue this node as a relayout boundary.
+@inline
+pub fn dirty_walk_should_stop(d: DirtyWalkInput) -> bool {
+    !(d.is_first && d.bypass_self) && d.is_boundary && !d.backoff_consumed
+}
+
+// ============================================================================
+// Cache & scope math (`cache_scope_math.mbt`)
+// ============================================================================
+
+@derive(Eq, Hash, Copy)
+pub struct CacheModeBits {
+    pub inherent: bool,
+    pub collapse_top: bool,
+    pub collapse_bottom: bool,
+}
+
+/// Pack `(inherent, collapse_top, collapse_bottom)` into a 3-bit mode code in `[0, 8)`.
+@inline
+pub fn cache_pack_mode(m: CacheModeBits) -> i32 {
+    let b0 = if (m.inherent) { 1 } else { 0 }
+    let b1 = if (m.collapse_top) { 2 } else { 0 }
+    let b2 = if (m.collapse_bottom) { 4 } else { 0 }
+    b0 + b1 + b2
+}
+
+/// Axis compatibility: `1 = Horizontal`, `2 = Vertical`, `3 = Both`.
+@inline
+pub fn cache_axis_compatible(entry_axis: i32, query_axis: i32) -> bool
+    requires entry_axis >= 1 && entry_axis <= 3 && query_axis >= 1 && query_axis <= 3
+{
+    entry_axis == 3 || entry_axis == query_axis
+}
+
+/// Base offset into 14-element `overflow_keys` for overflow slot `1..7`.
+@inline
+pub fn cache_overflow_key_offset(slot: i32) -> i32
+    requires slot >= 1 && slot < 8
+{
+    (slot - 1) * 2
+}
+
+/// Base offset into 21-element `overflow_vals` for overflow slot `1..7`.
+@inline
+pub fn cache_overflow_val_offset(slot: i32) -> i32
+    requires slot >= 1 && slot < 8
+{
+    (slot - 1) * 3
+}
+
+/// Non-overlapping 3-bit lane shift in 24-bit `measure_modes` word for slot `0..7`.
+@inline
+pub fn cache_mode_shift(slot: i32) -> i32
+    requires slot >= 0 && slot < 8
+{
+    slot * 3
+}
+
+/// Advance second-chance clock eviction cursor modulo 8.
+@inline
+pub fn cache_clock_advance(cursor: i32) -> i32
+    requires cursor >= 0 && cursor < 8
+{
+    let next = cursor + 1
+    if (next >= CACHE_MEASURE_SLOT_COUNT) { 0 } else { next }
+}
+
+/// Binary search over ascending-sorted `[i32]`.
+pub fn sorted_binary_search(arr: [i32], target: i32) -> bool {
+    let lo: u64 = 0
+    let hi = arr.len()
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2
+        let x = arr[mid]
+        if (x == target) {
+            return true
+        } else if (x < target) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    false
+}
+
+// ============================================================================
+// Grid matrix, table key, sticky travel, flex boundary (`grid_matrix_math.mbt`)
+// ============================================================================
+
+@inline
+pub fn grid_track_total(negative_implicit: i32, explicit: i32, positive_implicit: i32) -> i32
+    requires negative_implicit >= 0 && explicit >= 0 && positive_implicit >= 0
+{
+    negative_implicit + explicit + positive_implicit
+}
+
+@inline
+pub fn grid_oz_to_matrix_index(oz: i32, negative_implicit: i32) -> i32
+    requires negative_implicit >= 0
+{
+    oz + negative_implicit
+}
+
+@inline
+pub fn matrix_flat_index(row: i32, col: i32, cols: i32) -> i32
+    requires cols >= 1 && row >= 0 && col >= 0 && col < cols
+{
+    row * cols + col
+}
+
+/// Clamp OriginZero `[s, e)` span into `[-10000, 10000]`.
+@inline
+pub fn grid_clamp_oz_span_range(s: i32, e: i32) -> IntRange
+    requires s < e
+{
+    let raw = e - s
+    let span = if (raw < 1) { 1 } else if (raw > 20_000) { 20_000 } else { raw }
+    let end_line = e
+    let start_line = s
+    if (end_line > GRID_MAX_TRACKS) {
+        end_line = GRID_MAX_TRACKS
+        start_line = end_line - span
+    }
+    if (start_line < -GRID_MAX_TRACKS) {
+        start_line = -GRID_MAX_TRACKS
+        end_line = start_line + span
+    }
+    IntRange { first: start_line, last: end_line }
+}
+
+/// Injective table occupancy slot key `row * 2^32 + col`.
+@inline
+pub fn table_slot_key(ri: i64, ci: i64) -> i64
+    requires ri >= 0 && ci >= 0 && ci < 4_294_967_296
+{
+    ri * 4_294_967_296 + ci
+}
+
+/// Remaining sticky travel `max(0, bound - at_pos - size)`.
+@inline
+pub fn sticky_travel_int(at_pos: i32, bound: i32, size: i32) -> i32 {
+    let travel = bound - at_pos - size
+    if (travel < 0) { 0 } else { travel }
+}
+
+// ============================================================================
+// Grid OriginZero lines & Out-of-Flow containing-block claims (`grid_oof_math.mbt`)
+// ============================================================================
+
+@inline
+pub fn grid_clamp_oz_line(v: i32) -> i32 {
+    if (v > GRID_MAX_TRACKS) {
+        GRID_MAX_TRACKS
+    } else if (v < -GRID_MAX_TRACKS) {
+        -GRID_MAX_TRACKS
+    } else {
+        v
+    }
+}
+
+@inline
+pub fn grid_normalize_span(count: i32) -> i32 {
+    if (count < 1) { 1 } else { count }
+}
+
+@inline
+pub fn grid_resolve_explicit_index(idx: i32, explicit_tracks: i32) -> i32
+    requires idx != 0 && explicit_tracks >= 0
+{
+    let raw = if (idx > 0) { idx - 1 } else { explicit_tracks + 1 + idx }
+    grid_clamp_oz_line(raw)
+}
+
+@inline
+pub fn grid_resolve_line_pair(s: i32, e: i32) -> IntRange {
+    if (s == e) {
+        IntRange { first: s, last: s + 1 }
+    } else if (s < e) {
+        IntRange { first: s, last: e }
+    } else {
+        IntRange { first: e, last: s }
+    }
+}
+
+@inline
+pub fn grid_resolve_line_span_forward(s: i32, sp: i32) -> IntRange {
+    IntRange { first: s, last: s + grid_normalize_span(sp) }
+}
+
+@inline
+pub fn grid_resolve_line_span_backward(sp: i32, e: i32) -> IntRange {
+    IntRange { first: e - grid_normalize_span(sp), last: e }
+}
+
+@derive(Eq, Hash, Copy)
+pub enum PositionCode {
+    Static,
+    Relative,
+    Sticky,
+    Absolute,
+    Fixed,
+}
+
+@derive(Eq, Hash, Copy)
+pub struct CbClaims {
+    pub absolute: bool,
+    pub fixed: bool,
+}
+
+@inline
+pub fn oof_cb_claims_accepts(claims: CbClaims, pos: PositionCode) -> bool {
+    match pos {
+        .Absolute => claims.absolute
+        .Fixed => claims.fixed
+        _ => false
+    }
+}
+
+// ============================================================================
+// Exact 1/64-device-pixel rounding math (`rounding_math.mbt`)
+// ============================================================================
+
+/// Exact mathematical `floor(q / 64)` for all signed `i32`.
+@inline
+pub fn floor_div64(q: i32) -> i32 {
+    if (q >= 0) { q / 64 } else { -((-q + 63) / 64) }
+}
+
+/// Exact mathematical `ceil(q / 64)` for all signed `i32`.
+@inline
+pub fn ceil_div64(q: i32) -> i32 {
+    -floor_div64(-q)
+}
+
+/// Exact 1/64-px half-up pixel snapping `floor((q + 32) / 64)`.
+@inline
+pub fn snap_pixel64(q: i32) -> i32 {
+    floor_div64(q + 32)
+}
+
+/// Exact cumulative snapped pixel span `snap_pixel64(to_q) - snap_pixel64(from_q)`.
+@inline
+pub fn span64(from_q: i32, to_q: i32) -> i32 {
+    snap_pixel64(to_q) - snap_pixel64(from_q)
+}
+
+/// Non-negative 1/64-px fractional residue `q mod 64` in `[0, 64)`.
+@inline
+pub fn frac64_int(q: i32) -> i32 {
+    q - floor_div64(q) * 64
+}
+
+/// Exact Yoga-style text pixel span `ceil((from_q + size_q) / 64) - floor(from_q / 64)`.
+@inline
+pub fn text_span64(from_q: i32, size_q: i32) -> i32
+    requires size_q >= 0
+{
+    ceil_div64(from_q + size_q) - floor_div64(from_q)
+}
+
+// ============================================================================
+// Virtual list & overlay side math (`virtual_math.mbt`)
+// ============================================================================
+
+@derive(Eq, Hash, Copy)
+pub enum OverlaySide {
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+pub fn OverlaySide.opposite(s: OverlaySide) -> OverlaySide {
+    match s {
+        .Top => .Bottom
+        .Bottom => .Top
+        .Left => .Right
+        .Right => .Left
+    }
+}
+
+pub fn OverlaySide.is_horizontal(s: OverlaySide) -> bool {
+    match s {
+        .Left | .Right => true
+        .Top | .Bottom => false
+    }
+}
+
+pub fn OverlaySide.name(s: OverlaySide) -> str {
+    match s {
+        .Top => "top"
+        .Bottom => "bottom"
+        .Left => "left"
+        .Right => "right"
+    }
+}
+
+@inline
+pub fn list_row_count(count: i32, cols: i32) -> i32
+    requires count >= 0 && cols >= 0
+{
+    if (count == 0 || cols == 0) { 0 } else { (count + cols - 1) / cols }
+}
+
+@inline
+pub fn list_row_of(index: i32, cols: i32) -> i32
+    requires index >= 0 && cols >= 1
+{
+    index / cols
+}
+
+@inline
+pub fn list_col_of(index: i32, cols: i32) -> i32
+    requires index >= 0 && cols >= 1
+{
+    index % cols
+}
+
+@inline
+pub fn fenwick_clamp_index(i: i32, len: i32) -> i32
+    requires len >= 0
+{
+    if (i < 0) { 0 } else if (i > len) { len } else { i }
+}
+
+@inline
+pub fn list_window_item_bounds(first_row: i32, last_row: i32, count: i32, cols: i32) -> IntRange
+    requires count > 0 && cols >= 1 && first_row >= 0 && first_row <= last_row
+{
+    let first = first_row * cols
+    let raw_last = (last_row + 1) * cols - 1
+    let last = if (raw_last < count - 1) { raw_last } else { count - 1 }
+    IntRange { first, last }
+}
+
+/// Lower-bound offset search over non-decreasing prefix-sum array `ps` (`ps.len() == n + 1`).
+pub fn fenwick_lower_bound_int(ps: [i32], n: u64, target: i32) -> u64
+    requires ps.len() > n && target >= 0
+{
+    let lo: u64 = 0
+    let hi = n
+    while (lo < hi) {
+        let mid = lo + (hi - lo) / 2
+        if (ps[mid + 1] <= target) {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}

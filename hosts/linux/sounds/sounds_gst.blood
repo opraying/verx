@@ -1,0 +1,99 @@
+/// Playing sounds, and the microphone, for Linux: with GStreamer, which plays what its plugins know, through PipeWire or PulseAudio.
+///
+/// ```blood
+/// provide { sounds_gst.SoundSys, ui_gtk.NoPages, ui_gtk.GTK, sounds_gst.Player, sounds_gst.Recorder } { app() }
+/// ```
+///
+/// On a Linux desktop several apps play at once, and the sound goes on where it can when the headphones are pulled out: nobody stops
+/// a `Music` but the app, or the media keys through `playing_mpris`. The microphone is open to every app; only a sandbox has rules for it.
+namespace sounds_gst
+
+pub extern service SoundSys {
+    priv fn open_one(place: std.ffi.CStr, music: i32, bell: u64) -> u64 = "blood_sound_open"
+    priv fn play_one(s: u64) = "blood_sound_play"
+    priv fn pause_one(s: u64) = "blood_sound_pause"
+    priv fn go_to_one(s: u64, seconds: f64) = "blood_sound_go_to"
+    priv fn level_one(s: u64, level: f64) = "blood_sound_level"
+    priv fn now_one(s: u64, @ptr mut out: [f64], @ptr mut why: [u8], room: u64) -> i32 = "blood_sound_now"
+    priv fn close_one(s: u64) = "blood_sound_close"
+    priv fn begin(path: std.ffi.CStr, bell: u64) -> u64 = "blood_tape_begin"
+    priv fn run(t: u64, on: i32) = "blood_tape_run"
+    priv fn tape_now(t: u64, @ptr mut out: [f64], @ptr mut why: [u8], room: u64) -> i32 = "blood_tape_now"
+    priv fn end_tape(t: u64) -> f64 = "blood_tape_end"
+}
+
+const ROOM: u64 = 300
+fn why_of(b: [u8]) -> str {
+    let end: u64 = 0
+    while end < b.len && b[end] != 0 { end += 1 }
+    std.text.from_utf8_lossy(b[0..end].to_vec())
+}
+/// The sentences of the C files say what is not there; everything else is GStreamer's.
+fn trouble_of(why: str) -> trouble.Trouble { if why.starts_with("There is no") || why.contains("installed") { trouble.missing(why) } else { trouble.failed(why) } }
+fn with_c(s: str, f: |std.ffi.CStr| -> u64) -> u64 { provide { std.mem.Arena } { try { f(std.ffi.CStr.from_str(s)?) } catch { std.Malformed { .. } => f(c"") } } }
+
+pub layer Player: sounds.Sounds needs { ui_gtk.Kit, ui_gtk.Views, SoundSys } {
+    // The number of each, and where it is in C.
+    let all: std.sync.Mutex<Vec<(u64, u64)>> = std.sync.Mutex.new([]);
+    let last: std.sync.Mutex<u64> = std.sync.Mutex.new(0);
+    defer closed(all);
+    fn open(place: str, use_: sounds.Use) -> sounds.Sound {
+        let id = last.with { mut n => { n += 1; n } }
+        let at = with_c(place) { p => SoundSys.open_one(p, if use_ == .Music { 1 } else { 0 }, ui_gtk.rings_from_c(sounds.CHANGED)) }
+        all.with { mut a => a.push((id, at)) }
+        sounds.Sound { id }
+    }
+    fn play(s: sounds.Sound) { if found(all, s) is .Some(p) { SoundSys.play_one(p) } }
+    fn pause(s: sounds.Sound) { if found(all, s) is .Some(p) { SoundSys.pause_one(p) } }
+    fn go_to(s: sounds.Sound, seconds: f64) { if found(all, s) is .Some(p) { SoundSys.go_to_one(p, seconds) } }
+    fn set_level(s: sounds.Sound, level: f64) { if found(all, s) is .Some(p) { SoundSys.level_one(p, level) } }
+    fn now(s: sounds.Sound) -> sounds.Now { if found(all, s) is .Some(p) { now_of(p) } else { sounds.Now { state: .Not(sounds.closed()) } } }
+    fn close(s: sounds.Sound) {
+        if found(all, s) is .Some(p) { SoundSys.close_one(p) }
+        all.with { mut a => a.retain { x => x.0 != s.id } }
+    }
+}
+
+fn found(all: std.sync.Mutex<Vec<(u64, u64)>>, s: sounds.Sound) -> Option<u64> { all.with { mut a => { for (id, at) in a { if id == s.id { return .Some(at) } }; .None } } }
+
+fn closed(all: std.sync.Mutex<Vec<(u64, u64)>>) needs { SoundSys } { all.with { mut a => { for (_, at) in a { SoundSys.close_one(at) }; a.clear() } } }
+
+fn now_of(at: u64) -> sounds.Now needs { SoundSys } {
+    let (out, why): (Vec<f64>, Vec<u8>) = ([0.0f64, 0.0], [0u8 for _ in 0..ROOM])
+    let state: sounds.State = match SoundSys.now_one(at, mut out, mut why, ROOM) { 0 => .Loading, 1 => .Paused, 2 => .Playing, 3 => .Ended, _ => .Not(trouble_of(why_of(why))) }
+    sounds.Now { state, at: out[0], length: out[1] }
+}
+
+pub layer Recorder: sounds.Microphone needs { ui_gtk.Kit, SoundSys } {
+    let tape: std.sync.Mutex<Tape> = std.sync.Mutex.new(Tape {});
+    defer ended(tape);
+    fn start(path: str) { tape.with { mut t => { let _ = t.end(); t.path = path.clone(); t.at = with_c(path) { p => SoundSys.begin(p, ui_gtk.rings_from_c(sounds.ALLOWED)) } } } }
+    fn pause() { tape.with { mut t => if t.at != 0 { t.rests = true; SoundSys.run(t.at, 0) } } }
+    fn go_on() { tape.with { mut t => if t.at != 0 { t.rests = false; SoundSys.run(t.at, 1) } } }
+    fn stop() -> f64 { tape.with { mut t => t.end() } }
+    fn end() {
+        let path = tape.with { mut t => { let p = if t.at == 0 { "" } else { t.path.clone() }; let _ = t.end(); p } }
+        if path.is_empty() { return }
+        let f = gio.File.new_for_path(path)
+        let _ = try f.get().delete(.None)
+        f.release()
+    }
+    fn now() -> sounds.Take { tape.with { mut t => t.now() } }
+}
+
+fn ended(tape: std.sync.Mutex<Tape>) needs { SoundSys } { tape.with { mut t => { let _ = t.end() } } }
+
+/// `at` is where it is in C; 0 if there is none.
+struct Tape { at: u64 = 0, path: str = "", rests: bool = false }
+
+fn Tape.end(mut t: Tape) -> f64 needs { SoundSys } {
+    let seconds = if t.at == 0 { 0.0 } else { SoundSys.end_tape(t.at) }
+    t = Tape {}
+    seconds
+}
+
+fn Tape.now(t: Tape) -> sounds.Take needs { SoundSys } {
+    if t.at == 0 { return .Idle }
+    let (out, why): (Vec<f64>, Vec<u8>) = ([0.0f64, 0.0], [0u8 for _ in 0..ROOM])
+    if SoundSys.tape_now(t.at, mut out, mut why, ROOM) == 0 { .Not(trouble_of(why_of(why))) } else if t.rests { .Paused(out[0]) } else { .Recording(out[0], sounds.loudness(out[1])) }
+}

@@ -1,0 +1,231 @@
+/// The panel and the portal of a desktop, played by the test itself on the bus that `scripts/linux_ui.py test` starts.
+namespace ui_gtk
+
+const ASKED: u64 = 62
+const TOLD: u64 = 63
+
+const DESKTOP_XML: str = """
+<node>
+  <interface name="org.kde.StatusNotifierWatcher"><method name="RegisterStatusNotifierItem"><arg name="service" type="s" direction="in"/></method></interface>
+  <interface name="org.freedesktop.portal.GlobalShortcuts">
+    <method name="CreateSession"><arg name="options" type="a{sv}" direction="in"/><arg name="handle" type="o" direction="out"/></method>
+    <method name="BindShortcuts"><arg name="session" type="o" direction="in"/><arg name="shortcuts" type="a(sa{sv})" direction="in"/><arg name="parent" type="s" direction="in"/><arg name="options" type="a{sv}" direction="in"/><arg name="handle" type="o" direction="out"/></method>
+    <signal name="Activated"><arg name="session" type="o"/><arg name="id" type="s"/><arg name="time" type="t"/><arg name="options" type="a{sv}"/></signal>
+  </interface>
+  <interface name="org.freedesktop.portal.Settings">
+    <method name="Read"><arg name="namespace" type="s" direction="in"/><arg name="key" type="s" direction="in"/><arg name="value" type="v" direction="out"/></method>
+    <signal name="SettingChanged"><arg name="namespace" type="s"/><arg name="key" type="s"/><arg name="value" type="v"/></signal>
+  </interface>
+  <interface name="org.freedesktop.portal.Session"><method name="Close"/></interface>
+</node>
+"""
+
+test "an app of a name is there once, and hears what it is to open" {
+    provide { std.Unsafe, Kit } {
+        adw.init()
+        let id = "org.example.Blood-${glib.monotonic_time() % 100000}"
+        provide { NoPages, GTK } {
+            assert Views.move_in(id, ["tea:green"]) && Views.take_news() == [ui_host.News.Opened("tea:green")]
+            // Said over the bus, as by another program.
+            let bus = gio.bus_get_sync(.Session, .None) catch { glib.GError { .. } => { assert false; return } }
+            let .Some(v) = value_of("(asa{sv})", "(['tea:black', 'file:///a b'], @a{sv} {})") else { bus.release(); assert false; return }
+            bus.get().call(.Some(id.clone()), app_path(id), APP, "Open", .Some(v.get()), .None, std.Flags.empty(), -1, .None, TOLD)
+            v.release()
+            glib.Loop.run_for(500u32) { signal => if signal.token % KINDS == ABROAD { Views.hear_abroad(signal) } }
+            assert Views.take_news() == [ui_host.News.Opened("tea:black"), ui_host.News.Opened("file:///a b")]
+            bus.release()
+        }
+    }
+    assert is_address("mailto:a") && is_address("web+tea:x") && !is_address("C:\\x") && !is_address("list") && !is_address("a b:c") && !is_address(":x")
+    assert app_path("org.example.My-App") == "/org/example/My_App"
+}
+
+/// What the desktop heard, and what it says to that.
+struct Desktop { heard: Vec<str> = [], answers: Vec<str> = [], refuses: str = "" }
+
+/// The portal of the machine makes room for ours.
+fn Desktop.open(bus: gio.DBusConnection, name: str, path: str, interface_name: str) needs { Kit } fails { glib.GError } {
+    let node = gio.DBusNodeInfo.for_xml(DESKTOP_XML)?
+    defer node.release()
+    let .Some(about) = node.get().lookup_interface(interface_name) else { return }
+    defer about.release()
+    let _ = bus.register_object(path, about.get(), .Some(glib.Handle.wrap<gobject.Closure>(BusSys.ear(ASKED, 0))), .None, .None)?
+    let .Some(v) = value_of("(su)", "('$name', 6)") else { return }
+    defer v.release()
+    // Another test may be the portal just now.
+    for _ in 0..100 {
+        let r = bus.call_sync(.Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", .Some(v.get()), .None, std.Flags.empty(), -1, .None)?
+        let got = r.get().print(false)
+        r.release()
+        if got == "(1,)" || got == "(4,)" { return }
+        glib.Loop.run_for(100u32) { _ => () }
+    }
+    assert false
+}
+
+fn emit(bus: gio.DBusConnection, path: str, from: str, name: str, kind: str, text: str) needs { Kit } {
+    let .Some(v) = value_of(kind, text) else { return }
+    let _ = try bus.emit_signal(.None, path, from, name, .Some(v.get()))
+    v.release()
+}
+
+fn Desktop.hear(mut d: Desktop, bus: gio.DBusConnection, signal: glib.Signal) needs { Kit } {
+    let .Some(call) = signal.object_at<gio.DBusMethodInvocation>(6) else { return }
+    defer call.release()
+    let given = call.get().parameters()
+    defer given.release()
+    let name = call.get().method_name()
+    d.heard.push("$name ${given.get().print(false)}")
+    if name == "Read" {
+        // The other tests ask on the same bus, and would take the color for everything else.
+        if text_in(given.get(), 1) != ACCENT { call.get().return_dbus_error("org.freedesktop.portal.Error.NotFound", "Requested setting not found"); return }
+        // As the older call has it, wrapped twice.
+        if value_of("(v)", "(<<(1.0, 0.5, 0.0)>>,)") is .Some(v) { call.get().return_value(.Some(v.get())); v.release() }
+        return
+    }
+    if name != "CreateSession" && name != "BindShortcuts" { call.get().return_value(.None); return }
+    let options = given.get().child_value(if name == "CreateSession" { 0 } else { 3 })
+    let path = "/org/freedesktop/portal/desktop/request/${std.text.replace(std.text.replace(bus.unique_name() ?? "", ":", ""), ".", "_")}/${found_text(options.get(), "handle_token")}"
+    options.release()
+    // The answer is there before the call returns.
+    emit(bus, path, "org.freedesktop.portal.Request", "Response", "(ua{sv})", if name == "CreateSession" { "(0, {'session_handle': <'/session/one'>})" } else {
+        let all = given.get().child_value(1)
+        let ids = [i.clone() for i in given_ids(all.get()) if i != d.refuses]
+        all.release()
+        "(0, {'shortcuts': <[${std.text.join(["('$i', @a{sv} {})" for i in ids], ", ")}]>})"
+    })
+    if value_of("(o)", "('$path',)") is .Some(v) { call.get().return_value(.Some(v.get())); v.release() }
+}
+
+fn given_ids(all: glib.Variant) -> Vec<str> needs { Kit } {
+    let ids: Vec<str> = []
+    for i in 0..all.n_children() { let one = all.child_value(i); ids.push(text_in(one.get(), 0)); one.release() }
+    ids
+}
+
+/// Let everybody talk until it is quiet for a moment.
+fn Desktop.live(mut d: Desktop, bus: gio.DBusConnection) needs { Kit, Views } {
+    glib.Loop.run_for(300u32) { signal =>
+        if signal.token == ASKED { d.hear(bus, signal) }
+        else if signal.token == TOLD {
+            if gio.result_of(signal) is .Some(r) {
+                d.answers.push(try { let v = bus.call_finish(r.get())?; let t = v.get().print(false); v.release(); t } catch { glib.GError { message, .. } => message.clone() })
+                r.release()
+            }
+        } else if signal.token % KINDS == ABROAD { Views.hear_abroad(signal) }
+    }
+}
+
+/// Ask the item something as the panel does.
+fn Desktop.ask(mut d: Desktop, bus: gio.DBusConnection, path: str, from: str, name: str, kind: str, text: str) -> str needs { Kit, Views } {
+    let v = value_of(kind, text)
+    if v is .Some(given) { bus.call(bus.unique_name(), path, from, name, .Some(given.get()), .None, std.Flags.empty(), -1, .None, TOLD) }
+    let _ = glib.release_some(move v)
+    d.answers.clear()
+    d.live(bus)
+    if d.answers.is_empty() { "no answer" } else { d.answers[0].clone() }
+}
+
+test "the panel is told of an item, reads its menu and chooses from it" {
+    provide { std.Unsafe, Kit } {
+        assert gtk.init_check()
+        adw.init()
+        provide { NoPages, GTK } {
+            let b = gio.bus_get_sync(.Session, .None)?
+            defer b.release()
+            let (bus, d) = (b.get(), Desktop {})
+            let items = [
+                ui_core.ItemPair { id: "${ui_host.MENU_ON}${ui_host.MENU_KEYS}cmd+o\nopen", label: "Open_it" }
+                ui_core.ItemPair { id: ui_host.MENU_LINE, label: "" }
+                ui_core.ItemPair { id: ui_host.MENU_OPENS, label: "More" }
+                ui_core.ItemPair { id: "${ui_host.MENU_OFF}no", label: "It's off" }
+                ui_core.ItemPair { id: ui_host.MENU_ENDS, label: "" }
+                ui_core.ItemPair { id: "quit", label: "Quit" }
+            ]
+            // The panel comes after the item.
+            ui_host.Platform.apply([.Tray { id: 7, tray: .Some(ui_host.Tray { title: "3", icon: "envelope", tip: "Mail" }), items: [i.clone() for i in items] }])
+            d.live(bus)
+            Desktop.open(bus, PANEL, "/StatusNotifierWatcher", PANEL)?
+            d.live(bus)
+            assert d.heard == ["RegisterStatusNotifierItem ('/org/blood/tray/i1',)"]
+            let (item, menu) = (item_path(1u32), menu_path(1u32))
+            assert d.ask(bus, item, PROPERTIES, "Get", "(ss)", "('$ITEM', 'XAyatanaLabel')") == "(<'3'>,)"
+            assert d.ask(bus, item, PROPERTIES, "Get", "(ss)", "('$ITEM', 'ToolTip')") == "(<('', @a(iiay) [], 'Mail', '')>,)"
+            assert d.ask(bus, item, PROPERTIES, "Get", "(ss)", "('$ITEM', 'Menu')") == "(<objectpath '$menu'>,)"
+            assert d.ask(bus, item, PROPERTIES, "Get", "(ss)", "('$ITEM', 'ItemIsMenu')") == "(<true>,)"
+            // Two sizes, four bytes for each point.
+            let drawn = d.ask(bus, item, PROPERTIES, "Get", "(ss)", "('$ITEM', 'IconPixmap')")
+            assert drawn.starts_with("(<[(24, 24, [byte 0x00, 0x23") && drawn.contains("(48, 48, [0x") && drawn.contains("0xff") && drawn.len() > 40000
+            assert d.ask(bus, item, PROPERTIES, "GetAll", "(s)", "('$ITEM',)").contains("'Category': <'ApplicationStatus'>")
+            assert d.ask(bus, menu, PROPERTIES, "Get", "(ss)", "('$MENU', 'Version')") == "(<uint32 3>,)"
+            assert d.ask(bus, item, PROPERTIES, "Get", "(ss)", "('$ITEM', 'Nothing')").contains("InvalidArgs")
+            let all = d.ask(bus, menu, MENU, "GetLayout", "(iias)", "(0, -1, [])")
+            assert all == "(1, (0, {'children-display': <'submenu'>}, [<(1, {'label': <'Open__it'>, 'toggle-type': <'checkmark'>, 'toggle-state': <1>, 'shortcut': <[['Control', 'o']]>}, @av [])>, <(2, {'type': <'separator'>}, @av [])>, <(3, {'label': <'More'>, 'children-display': <'submenu'>}, [<(4, {'label': <\"It's off\">, 'enabled': <false>}, @av [])>])>, <(5, {'label': <'Quit'>}, @av [])>]))"
+            assert d.ask(bus, menu, MENU, "GetLayout", "(iias)", "(3, 0, [])") == "(1, (3, {'label': <'More'>, 'children-display': <'submenu'>}, []))"
+            assert d.ask(bus, menu, MENU, "GetGroupProperties", "(aias)", "([5, 99], [])") == "([(5, {'label': <'Quit'>})],)"
+            assert d.ask(bus, menu, MENU, "Event", "(isvu)", "(5, 'clicked', <0>, 0)") == "()"
+            assert d.ask(bus, menu, MENU, "EventGroup", "(a(isvu))", "([(1, 'hovered', <0>, 0), (1, 'clicked', <0>, 0), (4, 'clicked', <0>, 0)],)") == "([],)"
+            assert Views.take_news() == [ui_host.News.Chosen(7, "quit"), .Chosen(7, "open")]
+            // Without a menu it acts by itself; the panel is told of an item that is new.
+            d.heard.clear()
+            ui_host.Platform.apply([.Tray { id: 7, tray: .Some(ui_host.Tray { title: "4", icon: "envelope" }), items: [] }])
+            d.live(bus)
+            assert d.heard == ["RegisterStatusNotifierItem ('/org/blood/tray/i2',)"]
+            assert d.ask(bus, item_path(2u32), ITEM, "Activate", "(ii)", "(5, 5)") == "()"
+            assert Views.take_news() == [ui_host.News.Chosen(7, "")]
+            ui_host.Platform.apply([.Tray { id: 7, tray: .None, items: [] }])
+            assert !d.ask(bus, item_path(2u32), ITEM, "Activate", "(ii)", "(5, 5)").starts_with("(")
+        }
+    }
+}
+
+test "a shortcut of the whole system is asked for, pressed, refused and given back" {
+    provide { std.Unsafe, Kit } {
+        assert gtk.init_check()
+        adw.init()
+        provide { NoPages, GTK } {
+            let b = gio.bus_get_sync(.Session, .None)?
+            defer b.release()
+            let (bus, d) = (b.get(), Desktop { refuses: "9" })
+            Desktop.open(bus, PORTAL, PORTAL_PATH, SHORTCUTS)?
+            Desktop.open(bus, PORTAL, "/session/one", "org.freedesktop.portal.Session")?
+            ui_host.Platform.apply([.Hotkey { id: 8, chord: ui_host.Chord.parse("cmd+shift+k") }, .Hotkey { id: 9, chord: ui_host.Chord.parse("alt+arrowup") }, .Hotkey { id: 10, chord: ui_host.Chord.parse("cmd+nokey") }])
+            assert Views.take_news() == [ui_host.News.Key(10, .Refused)]
+            d.live(bus)
+            assert d.heard.len() == 2 && d.heard[0].starts_with("CreateSession")
+            assert d.heard[1].contains("('8', {'description': <'Ctrl+Shift+K'>, 'preferred_trigger': <'CTRL+SHIFT+k'>}), ('9', {'description': <'Alt+Up'>, 'preferred_trigger': <'ALT+Up'>})")
+            assert Views.take_news() == [ui_host.News.Key(9, .Refused)]
+            for session in ["/session/one", "/session/other"] { emit(bus, PORTAL_PATH, SHORTCUTS, "Activated", "(osta{sv})", "('$session', '8', 5, {})") }
+            d.live(bus)
+            assert Views.take_news() == [ui_host.News.Key(8, .Pressed)]
+            d.heard.clear()
+            ui_host.Platform.apply([.Hotkey { id: 8, chord: .None }])
+            d.live(bus)
+            assert d.heard == ["Close ()"]
+        }
+    }
+}
+test "the accent is the user's, from the start and when it changes" {
+    provide { std.Unsafe, Kit } {
+        assert gtk.init_check()
+        adw.init()
+        let b = gio.bus_get_sync(.Session, .None)?
+        defer b.release()
+        let (bus, d) = (b.get(), Desktop {})
+        Desktop.open(bus, PORTAL, PORTAL_PATH, SETTINGS)?
+        provide { NoPages, GTK } {
+            d.live(bus)
+            // The other tests ask as well.
+            assert d.heard.contains("Read ('$LOOKS', '$ACCENT')")
+            assert Views.accent() == 0xFF8000FFu32
+            emit(bus, PORTAL_PATH, SETTINGS, "SettingChanged", "(ssv)", "('$LOOKS', 'color-scheme', <uint32 0>)")
+            emit(bus, PORTAL_PATH, SETTINGS, "SettingChanged", "(ssv)", "('$LOOKS', '$ACCENT', <(0.0, 1.0, 0.0)>)")
+            d.live(bus)
+            assert Views.accent() == 0x00FF00FFu32
+            // None is chosen any more.
+            emit(bus, PORTAL_PATH, SETTINGS, "SettingChanged", "(ssv)", "('$LOOKS', '$ACCENT', <(-1.0, -1.0, -1.0)>)")
+            d.live(bus)
+            assert Views.accent() == BLUE && Views.chosen() is .None
+        }
+    }
+}

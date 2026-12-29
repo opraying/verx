@@ -1,0 +1,284 @@
+namespace av1enc
+
+// The coefficients of a transform block: which levels are worth their bits, and how they are written.
+
+/// The levels of one transform block: `count` of them from `first` in the list of all that are not 0.
+@derive(Copy)
+struct Unit {
+    first: u32 = 0
+    count: u16 = 0
+    eob: u16 = 0
+    kind: u8 = 0
+}
+
+/// Steps of the first coefficient and of the others, and what the square of an error costs.
+@derive(Copy)
+struct Steps {
+    dc: f32
+    ac: f32
+    weight: f32
+}
+
+@derive(Copy)
+struct Chosen {
+    eob: u64 = 0
+    count: u64 = 0
+    /// What the levels cost, less what the squares of the coefficients would.
+    cost: f32 = 0.0
+}
+
+/// Where the prices of the levels of a transform block are.
+@derive(Copy)
+struct Shelf {
+    chroma: u64
+    size: u64
+    class: u64
+    area: u64
+    /// The context of the first sign.
+    sign: u64
+}
+
+/// The symbols of the transform types in the sets of seven and of five.
+const SYMBOL_7: [u8; 12] = [1, 5, 6, 4, 0, 0, 0, 0, 0, 0, 2, 3]
+const SYMBOL_5: [u8; 12] = [1, 3, 4, 2, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Room to choose levels in.
+struct Room {
+    coef: Vec<f32> = []
+    level: Vec<u8> = []
+    spots: Vec<Vec<av1dec.Spotted>> = []
+    /// The number in the scan of every place.
+    rank: Vec<Vec<u16>> = []
+    /// Number in the scan, level and sign of what is not 0, from the last one on.
+    hits: Vec<u32> = []
+}
+
+fn new_room() -> Room {
+    let r = Room { coef: Vec.filled<f32>(1024, 0.0), level: Vec.filled<u8>(37 * av1dec.LEVEL_STRIDE, 0), hits: Vec.filled<u32>(1024, 0) }
+    for _ in 0u64..19 * 3 {
+        r.spots.push([])
+        r.rank.push([])
+    }
+    r
+}
+
+fn Room.need(mut r: Room, tools: av1dec.Tools, tx: u64, class: u64) {
+    let k = tx * 3 + class
+    if !r.spots[k].is_empty() { return }
+    r.spots[k] = av1dec.spotted(tools.scans[k], tx, class)
+    let rank = Vec.filled<u16>(tools.scans[k].len(), 0)
+    for i in 0..rank.len() { rank[tools.scans[k][i]] = i.to_u16() }
+    r.rank[k] = rank
+}
+
+/// The number of coefficients up to the last that is not 0 when rounded.
+@overflow(wrap)
+fn last_of(coef: [f32], rank: [u16], q: Steps) -> u64 {
+    let n = rank.len()
+    let least = q.ac * 0.5
+    let limit = std.simd.f32x8.splat(least * least)
+    let end: u64 = if abs(coef[0]) >= q.dc * 0.5 { 1 } else { 0 }
+    let i: u64 = 0
+    while i < n {
+        let v = std.simd.f32x8.load_slice(coef, i)
+        let bits = (v * v >= limit).bitmask()
+        while bits != 0 {
+            let k = i + bits.trailing_zeros().to_u64()
+            bits = bits & (bits - 1)
+            if k > 0 { end = std.num.max(end, rank[k].to_u64() + 1) }
+        }
+        i += 8
+    }
+    end
+}
+
+@inline(always)
+fn abs(v: f32) -> f32 { if v < 0.0 { -v } else { v } }
+
+@inline(always)
+@overflow(wrap)
+fn golomb_price(v: u64) -> f32 { (2 * (63 - (v + 1).leading_zeros()) + 1).to_f32() * BIT }
+
+/// What it costs to have `eob` coefficients.
+@inline
+@overflow(wrap)
+fn Prices.end(p: Prices, eob: u64, s: Shelf) -> f32 {
+    let line = if s.class == av1dec.CLASS_2D { 0u64 } else { 1u64 }
+    let at = av1dec.EOB_CDF[s.area] + (s.chroma * 2 + line) * (s.area + 5)
+    if eob == 1 { return p.of[at] }
+    let v = 64 - (eob - 1).leading_zeros()
+    if v == 1 { return p.of[at + 1] }
+    let k = v - 2
+    p.of[at + v] + p.of[av1dec.CC_EOB_EXTRA + ((s.size * 2 + s.chroma) * 9 + k) * 2 + (((eob - 1) >> k) & 1)] + k.to_f32() * BIT
+}
+
+fn Room.choose(mut r: Room, p: Prices, tx: u64, s: Shelf, q: Steps) -> Chosen {
+    if s.class == av1dec.CLASS_2D { r.choose_of(p, tx, s, q, av1dec.CLASS_2D) }
+    else if s.class == av1dec.CLASS_H { r.choose_of(p, tx, s, q, av1dec.CLASS_H) }
+    else { r.choose_of(p, tx, s, q, av1dec.CLASS_V) }
+}
+
+// Goes from the last coefficient to the first, as they are coded. Each takes the level that is cheapest after those
+// before it; and wherever it is cheaper to have it be the last, all the ones before become 0.
+@inline(always)
+@overflow(wrap)
+fn Room.choose_of(mut r: Room, p: Prices, tx: u64, s: Shelf, q: Steps, class: u64) -> Chosen {
+    let k = tx * 3 + class
+    let i = last_of(r.coef, r.rank[k], q)
+    if i == 0 { return Chosen {} }
+    let area = r.rank[k].len()
+    let base = av1dec.CC_BASE + (s.size * 2 + s.chroma) * 168
+    let more = (std.num.min(s.size, 3) * 2 + s.chroma) * 21 * 16
+    let ends = av1dec.CC_BASE_EOB + (s.size * 2 + s.chroma) * 12
+    let spots = r.spots[k][0..i]
+    let line = av1dec.LEVEL_STRIDE
+    let d = if class == av1dec.CLASS_H { line } else { 1 }
+    let n: u64 = 0
+    let cost: f32 = 0.0
+    while i > 0 {
+        i -= 1
+        let spot = spots[i]
+        let c = r.coef[spot.rc]
+        let a = abs(c)
+        let first = spot.rc == 0
+        let step = if first { q.dc } else { q.ac }
+        let small = a < step * 0.5
+        if small && n == 0 { continue }
+        let at = spot.at.to_u64()
+        let v = r.level.slice_mut(at, at + 4 * av1dec.LEVEL_STRIDE + 1)
+        let three = v[1].to_u64() + v[line].to_u64() + (if class == av1dec.CLASS_2D { v[line + 1] } else { v[2 * d] }).to_u64()
+        let sum = three + (if class == av1dec.CLASS_2D { v[2].to_u64() + v[2 * line].to_u64() } else { v[3 * d].to_u64() + v[4 * d].to_u64() })
+        let ctx = if class == av1dec.CLASS_2D && i == 0 { 0 } else { std.num.min((sum + 64) >> 7, 4) + spot.low.to_u64() }
+        let own = p.of[base + ctx * 4..base + ctx * 4 + 4]
+        if small {
+            cost += own[0]
+            v[0] = 0
+            continue
+        }
+        let sign = if first { p.of[av1dec.CC_DC_SIGN + (s.chroma * 3 + s.sign) * 2 + (if c < 0.0 { 1u64 } else { 0u64 })] } else { BIT }
+        let high = std.num.min((a / step + 0.5).to_u64(), 32000)
+        let after = p.more[more + (std.num.min(((three & 63) + 1) >> 1, 6) + spot.high.to_u64()) * 16..]
+        let square = a * a
+        // The two levels around the coefficient, and 0 if it is near.
+        let best = own[0]
+        let level: u64 = 0
+        let tail = p.more[more + spot.high.to_u64() * 16..]
+        let place = if i == 0 { 0u64 } else if i <= area / 8 { 1 } else if i <= area / 4 { 2 } else { 3 }
+        let alone = p.of[ends + place * 3..ends + place * 3 + 3]
+        let best_end = std.f32.MAX
+        let level_end: u64 = 0
+        if high > 2 { best = std.f32.MAX }
+        for l in (if high > 1 { high - 1 } else { 1 })..high + 1 {
+            let miss = a - l.to_f32() * step
+            let fixed = (miss * miss - square) * q.weight + sign + (if l > 14 { golomb_price(l - 15) } else { 0.0 })
+            let top = std.num.min(l, 15)
+            let three = std.num.min(l, 3)
+            let here = fixed + own[three] + after[top]
+            if here < best {
+                best = here
+                level = l
+            }
+            let end = fixed + alone[three - 1] + tail[top]
+            if end < best_end {
+                best_end = end
+                level_end = l
+            }
+        }
+        best_end += p.end(i + 1, s)
+        if n == 0 || best_end < cost + best {
+            for j in 0..n { r.level[spots[(r.hits[j] >> 16).to_u64()].at] = 0 }
+            n = 0
+            cost = best_end
+            level = level_end
+        }
+        else { cost += best }
+        r.level[at] = if level > 2 { std.num.min(level, 15).to_u8() | 0xc0 } else { (level * 65).to_u8() }
+        if level > 0 {
+            r.hits[n & 1023] = (i.to_u32() << 16) | (level.to_u32() << 1) | (if c < 0.0 { 1u32 } else { 0u32 })
+            n += 1
+        }
+    }
+    for j in 0..n { r.level[spots[(r.hits[j] >> 16).to_u64()].at] = 0 }
+    if n == 0 { return Chosen {} }
+    Chosen { eob: (r.hits[0] >> 16).to_u64() + 1, count: n, cost }
+}
+
+/// The class of a transform type.
+@inline(always)
+fn class_of(kind: u64) -> u64 { if kind < av1dec.V_DCT { av1dec.CLASS_2D } else if kind & 1 == 0 { av1dec.CLASS_V } else { av1dec.CLASS_H } }
+
+/// Writes the levels of a transform block after its type. `hits` are those that are not 0. Returns the mark that they
+/// leave for the contexts of later blocks.
+@overflow(wrap)
+fn Coder.levels(mut c: Coder, mut probs: Vec<u16>, mut r: Room, hits: [u32], tx: u64, s: Shelf) -> u8 {
+    let spots = r.spots[tx * 3 + s.class]
+    let eob = (hits[0] >> 16).to_u64() + 1
+    let line = if s.class == av1dec.CLASS_2D { 0u64 } else { 1u64 }
+    let at = av1dec.EOB_CDF[s.area] + (s.chroma * 2 + line) * (s.area + 5)
+    let v = if eob == 1 { 0 } else { 64 - (eob - 1).leading_zeros() }
+    c.symbol(mut probs, at, s.area + 5, v)
+    if v > 1 {
+        let k = v - 2
+        c.flag(mut probs, av1dec.CC_EOB_EXTRA + ((s.size * 2 + s.chroma) * 9 + k) * 2, ((eob - 1) >> k) & 1 == 1)
+        c.bits(eob - 1, k)
+    }
+    let area = r.rank[tx * 3 + s.class].len()
+    let base = av1dec.CC_BASE + (s.size * 2 + s.chroma) * 168
+    let more = av1dec.CC_BR + (std.num.min(s.size, 3) * 2 + s.chroma) * 84
+    let stride = av1dec.LEVEL_STRIDE
+    let two = s.class == av1dec.CLASS_2D
+    let d = if s.class == av1dec.CLASS_H { stride } else { 1 }
+    let next: u64 = 0
+    let i = eob
+    while i > 0 {
+        i -= 1
+        let spot = spots[i]
+        let level: u64 = 0
+        if next < hits.len() && (hits[next] >> 16).to_u64() == i {
+            level = ((hits[next] & 0xffff) >> 1).to_u64()
+            next += 1
+        }
+        let at = spot.at.to_u64()
+        let v = r.level.slice_mut(at, at + 4 * av1dec.LEVEL_STRIDE + 1)
+        let three = v[1].to_u64() + v[stride].to_u64() + (if two { v[stride + 1] } else { v[2 * d] }).to_u64()
+        if i + 1 == eob {
+            let place = if i == 0 { 0u64 } else if i <= area / 8 { 1 } else if i <= area / 4 { 2 } else { 3 }
+            c.symbol(mut probs, av1dec.CC_BASE_EOB + ((s.size * 2 + s.chroma) * 4 + place) * 3, 3, std.num.min(level, 3) - 1)
+        }
+        else {
+            let sum = three + (if two { v[2].to_u64() + v[2 * stride].to_u64() } else { v[3 * d].to_u64() + v[4 * d].to_u64() })
+            let ctx = if two && i == 0 { 0 } else { std.num.min((sum + 64) >> 7, 4) + spot.low.to_u64() }
+            c.symbol(mut probs, base + ctx * 4, 4, std.num.min(level, 3))
+        }
+        if level > 2 {
+            let k = more + (std.num.min(((three & 63) + 1) >> 1, 6) + spot.high.to_u64()) * 4
+            let left = std.num.min(level, 15) - 3
+            for _ in 0..4 {
+                let part = std.num.min(left, 3)
+                c.symbol(mut probs, k, 4, part)
+                if part < 3 { break }
+                left -= 3
+            }
+            v[0] = std.num.min(level, 15).to_u8() | 0xc0
+        }
+        else { v[0] = (level * 65).to_u8() }
+    }
+    let mark: u8 = 0
+    let sum: u64 = 0
+    let j = hits.len()
+    while j > 0 {
+        j -= 1
+        let i = (hits[j] >> 16).to_u64()
+        let level = ((hits[j] & 0xffff) >> 1).to_u64()
+        let minus = hits[j] & 1 == 1
+        if i == 0 {
+            c.flag(mut probs, av1dec.CC_DC_SIGN + (s.chroma * 3 + s.sign) * 2, minus)
+            mark = if minus { 64 } else { 128 }
+        }
+        else { c.odds(16384, minus) }
+        if level > 14 { c.golomb(level - 15) }
+        sum += level
+        r.level[spots[i].at] = 0
+    }
+    mark | std.num.min(sum, 63).to_u8()
+}

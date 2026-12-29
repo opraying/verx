@@ -1,0 +1,202 @@
+/// The notifications of Windows.
+///
+/// ```blood
+/// provide { ui_winui.WinUi3, notices_toast.Toasts("Tea") } { app() }
+/// ```
+///
+/// Windows wants to know who sends one. A program that was not installed says so in the registry of the user, under the name of its
+/// file; what it is given here is what the user reads. A click on a message brings the window to the front. One that is still in the
+/// list of Windows when the program ends stays there: a click on it starts the program again, which hears of it as of any other. For
+/// that the registry also says where the program is. `forget_us` takes all this back.
+namespace notices_toast
+
+/// Before the name of the message in what a click says.
+const CLICK: str = "open "
+/// Before the length of that name, itself, and the name of a button.
+const BUTTON: str = "do "
+/// What is told of one, in the lower part of a number. The rest is the number of the message.
+const ACTIVATED: u32 = 0
+const DISMISSED: u32 = 1
+const FAILED: u32 = 2
+
+pub layer Toasts(name: str): notices.Notices needs { ui_winui.Kit, ui_winui.Views, std.Unsafe } {
+    let board: std.sync.Mutex<Board> = board_of(name);
+    defer closed(board);
+    fn post(n: notices.Notice) { board.with { mut b => b.post(n) } }
+    fn news() -> Vec<notices.News> { board.with { mut b => b.news() } }
+    fn remove(id: str) { board.with { mut b => b.remove(.Some(id.clone())) } }
+    fn remove_all() { board.with { mut b => b.remove(.None) } }
+}
+
+fn closed(board: std.sync.Mutex<Board>) needs { ui_winui.Kit } {
+    board.with { mut b =>
+        for s in b.shown { let_go(s.toast) }
+        b.shown.clear()
+        if b.desk is .Some(d) { let_go(d) }
+        b.desk = .None
+        if b.ear is .Some(e) { let _ = try com.co_revoke_class_object(e.1); let_go(e.0) }
+        b.ear = .None
+    }
+}
+
+fn let_go(r: win32.Ref) needs { ui_winui.Kit } { win32.adopted<win32.IUnknown>(r).release() }
+fn as_a<T: win32.Interface>(r: win32.Ref) -> T { win32.Interface.wrap<T>(r) }
+
+struct Shown { id: str, number: u32, toast: win32.Ref }
+
+struct Board {
+    name: str
+    desk: Option<win32.Ref> = .None
+    /// Whom Windows tells of clicks, and the number it has there. Without it the messages themselves tell, as long as the program runs.
+    ear: Option<(win32.Ref, u32)> = .None
+    shown: Vec<Shown> = []
+    last: u32 = 0
+    out: Vec<notices.News> = []
+}
+
+fn board_of(name: str) -> std.sync.Mutex<Board> needs { ui_winui.Kit, std.Unsafe } {
+    let b = Board { name: name.clone() }
+    // Windows may have started this program for a click, or have some from before.
+    if is_listed() { b.listen() }
+    std.sync.Mutex.new(move b)
+}
+
+/// Who sends, for Windows: the name of the file of the program.
+pub fn program() -> str needs { ui_winui.Kit } {
+    let room: Vec<u16> = [0u16 for _ in 0..520]
+    let n = kernel.get_module_file_name(win32.Hmodule.NONE, mut room)
+    let name = ""
+    for part in win32.text_in(room[..n.to_u64()]).split("\\") { name = part }
+    std.text.replace(name, ".exe", "")
+}
+
+fn introduce(who: str, name: str) needs { ui_winui.Kit } fails { win32.Error } {
+    write_down("Software\\Classes\\AppUserModelId\\$who", "DisplayName", name)?
+    write_down("Software\\Classes\\AppUserModelId\\$who", "CustomActivator", text_of(own_class()))?
+    write_down(place_of(own_class()), "", "\"${program_path()}\" -ToastActivated")?
+}
+
+fn Board.sender(mut b: Board) -> win32.Ref needs { ui_winui.Kit, std.Unsafe } fails { win32.Error } {
+    if b.desk is .Some(d) { return d }
+    let who = program()
+    introduce(who, b.name)?
+    b.listen()
+    let d = windows_core.ToastNotificationManager.create_toast_notifier_with_id(who)?.into_ref()
+    b.desk = .Some(d)
+    d
+}
+
+fn Board.post(mut b: Board, n: notices.Notice) needs { ui_winui.Kit, ui_winui.Views, std.Unsafe } {
+    b.out.push(try { b.show(n)? } catch { win32.Error { code } => .Not(n.id.clone(), ui_winui.trouble_of(win32.Error { code })) })
+    ui_winui.Views.ring(notices.NEWS)
+}
+
+fn Board.show(mut b: Board, n: notices.Notice) -> notices.News needs { ui_winui.Kit, std.Unsafe } fails { win32.Error } {
+    let desk = as_a<windows_core.ToastNotifier>(b.sender()?)
+    // Of a program that never sent one Windows does not know it yet.
+    let off = match try { desk.setting()? } {
+        .Ok(.DisabledForApplication) => "the user has turned off the messages of this app"
+        .Ok(.DisabledForUser) => "the user has turned off all messages"
+        .Ok(.DisabledByGroupPolicy) => "an administrator has turned off all messages"
+        _ => ""
+    }
+    if !off.is_empty() { return .Not(n.id.clone(), trouble.refused(off)) }
+    let page = windows_core.XmlDocument.new()?
+    defer page.release()
+    page.get().load_xml(page_of(n))?
+    let toast = windows_core.ToastNotification.new(page.get())?
+    let r = toast.into_ref()
+    let t = as_a<windows_core.ToastNotification>(r)
+    b.last += 1
+    let told = try {
+        // One with the same tag takes the place of the other.
+        t.set_tag(tag_of(n.id))?
+        if b.ear is .None { let _ = t.on_activated(ui_winui.rings(notices.NEWS, b.last * 4 + ACTIVATED))? }
+        let _ = t.on_dismissed(ui_winui.rings(notices.NEWS, b.last * 4 + DISMISSED))?
+        let _ = t.on_failed(ui_winui.rings(notices.NEWS, b.last * 4 + FAILED))?
+        desk.show(t)?
+    }
+    if told is .Err(e) { let_go(r); fail e }
+    b.forget(n.id)
+    b.shown.push(Shown { id: n.id.clone(), number: b.last, toast: r })
+    .Shown(n.id.clone())
+}
+
+fn Board.forget(mut b: Board, id: str) needs { ui_winui.Kit } {
+    for s in b.shown { if s.id == id { let_go(s.toast) } }
+    b.shown.retain { s => s.id != id }
+}
+
+/// A tag has 64 characters at most.
+fn tag_of(id: str) -> str {
+    if id.len() <= 64 { return id.clone() }
+    let h = 0xCBF2_9CE4_8422_2325u64
+    for c in std.bytes.of_str(id) { h = (h ^ c.to_u64()).wrapping_mul(0x100_0000_01B3u64) }
+    "${id.len()}-$h"
+}
+
+fn escaped(text: str) -> str {
+    let out = text.clone()
+    for (what, by) in [("&", "&amp;"), ("<", "&lt;"), (">", "&gt;"), ("\"", "&quot;")] { out = std.text.replace(out, what, by) }
+    // What XML has no place for at all.
+    let clean = ""
+    for c in std.text.chars(out) { if c >= 32 || c == 9 || c == 10 || c == 13 { std.text.push_char(mut clean, c) } }
+    clean
+}
+
+fn page_of(n: notices.Notice) -> str {
+    let actions = ""
+    // Windows shows five.
+    for i in 0..std.num.min(n.actions.len(), 5) { actions.push("<action content=\"${escaped(n.actions[i].1)}\" arguments=\"${escaped("$BUTTON${n.id.len()} ${n.id} ${n.actions[i].0}")}\"/>") }
+    let audio = if n.sound { "" } else { "<audio silent=\"true\"/>" }
+    "<toast launch=\"${escaped("$CLICK${n.id}")}\"><visual><binding template=\"ToastGeneric\"><text>${escaped(n.title)}</text><text>${escaped(n.body)}</text></binding></visual><actions>$actions</actions>$audio</toast>"
+}
+
+fn Board.news(mut b: Board) -> Vec<notices.News> needs { ui_winui.Kit, ui_winui.Views } {
+    for words in b.clicks() { b.clicked(words) }
+    for s in ui_winui.Views.said(notices.NEWS) {
+        let said = try { b.hear(s.number / 4, s.number % 4, s.with)? }
+        if s.with is .Some(r) { let_go(r) }
+        // What cannot be read says nothing.
+        let _ = said
+    }
+    std.mem.take(mut b.out)
+}
+
+fn Board.hear(mut b: Board, number: u32, what: u32, with: Option<win32.Ref>) needs { ui_winui.Kit, ui_winui.Views } fails { win32.Error } {
+    // One that was replaced or taken back has nothing to say any more.
+    let id = ""
+    let there = false
+    for s in b.shown { if s.number == number { id = s.id.clone(); there = true } }
+    let .Some(r) = with else { return }
+    if !there { return }
+    if what == ACTIVATED {
+        let args = as_a<win32.IUnknown>(r)
+        let .Some(a) = move win32.cast<windows_core.ToastActivatedEventArgs, win32.IUnknown>(args) else { return }
+        defer a.release()
+        b.clicked(a.get().arguments()?)
+    } else if what == DISMISSED {
+        // Otherwise its time is over, and it waits in the list, or the app took it back.
+        if as_a<windows_core.ToastDismissedEventArgs>(r).reason()? is .UserCanceled { b.out.push(.Dismissed(id.clone())); b.forget(id) }
+    } else {
+        b.out.push(.Not(id.clone(), ui_winui.trouble_of(win32.Error { code: as_a<windows_core.ToastFailedEventArgs>(r).error_code()?.value })))
+        b.forget(id)
+    }
+}
+
+/// One, or all, also those of an earlier run.
+fn Board.remove(mut b: Board, id: Option<str>) needs { ui_winui.Kit, std.Unsafe } {
+    try {
+        let _ = b.sender()?
+        let list = windows_core.ToastNotificationManager.history()?
+        defer list.release()
+        match id {
+            .Some(one) => list.get().remove_grouped_tag_with_id(tag_of(one), "", program())?
+            .None => list.get().clear_with_id(program())?
+        }
+    } catch { win32.Error { .. } => {} }
+    let gone: Vec<str> = [s.id.clone() for s in b.shown if id is .None || id == .Some(s.id.clone())]
+    // Off the screen as well.
+    if b.desk is .Some(d) { for s in b.shown { if gone.contains(s.id) { let _ = try as_a<windows_core.ToastNotifier>(d).hide(as_a<windows_core.ToastNotification>(s.toast)) } } }
+    for one in gone { b.forget(one) }
+}

@@ -1,0 +1,240 @@
+/// The steps, with the cases of Effect's own tests: SchemaGetter.test.ts, SchemaTransformation.test.ts
+/// and the transformations in Schema.test.ts.
+namespace fx.schema
+
+/// A string that is read through the step, then held to the rules.
+priv fn through(move from: Raw, move s: Step, move to: Kind, move rules: Vec<Check> = []) -> Doc {
+    let d = Doc {}
+    let n = d.add(move to)
+    let _ = d.check(n, move rules)
+    d.root = d.via(n, Link { from, steps: [move s] })
+    d
+}
+priv fn quoted(s: str) -> str { std.json.encode(s) }
+priv fn reads(d: Doc, s: str) -> str { told(d, quoted(s), true) }
+
+test "numbers from strings" {
+    let d = through(.Text, Step.number_from_string(), .Number)
+    for (s, n) in [("1", "1"), ("-0", "-0"), ("+1.50", "1.50"), (".5", "0.5"), ("007", "7"), ("1e3", "1e3"), ("123456789012345678901234567890", "123456789012345678901234567890")] { assert reads(d, s) == n }
+    for s in ["a", "NaN", "Infinity", "-Infinity", "", " 1", "1.", "1e400"] { assert reads(d, s) == "Expected a string representing a finite number" }
+    assert told(d, "1", false) == "\"1\"" && told(d, "-0", false) == "\"-0\"" && told(d, "1.0", false) == "\"1\"" && told(d, "\"a\"", false) == "Expected number"
+    let above = through(.Text, Step.number_from_string(), .Number, [Check.greater_than(json("2"))])
+    assert reads(above, "3") == "3" && reads(above, "1") == "Expected a value greater than 2" && told(above, "3", false) == "\"3\"" && told(above, "1", false) == "Expected a value greater than 2"
+}
+test "big integers from strings" {
+    let d = through(.Text, Step.bigint_from_string(), .Number)
+    assert reads(d, "0") == "0" && reads(d, "-00123456789012345678901") == "-123456789012345678901" && told(d, "0", false) == "\"0\""
+    for s in ["a", "abc", "1.5", "1e3", ""] { assert reads(d, s) == "Expected a string representing a bigint" }
+}
+test "booleans" {
+    let d = through(.Text, Step.boolean_from_string(), .Bool)
+    assert reads(d, "true") == "true" && reads(d, "false") == "false" && reads(d, "yes") == "Expected \"true\" | \"false\"" && told(d, "true", false) == "\"true\""
+    let bit = through(.Number, Step.boolean_from_bit(), .Bool)
+    assert told(bit, "1", true) == "true" && told(bit, "0", true) == "false" && told(bit, "2", true) == "Expected 0 | 1" && told(bit, "false", false) == "0"
+}
+
+test "trim" {
+    let d = through(.Text, Step.trim(), .Text, [Check.trimmed()])
+    for s in ["a", "a ", " a", " a ", "a\n", "\u{A0}a\u{FEFF}"] { assert reads(d, s) == "\"a\"" }
+    assert told(d, "\"a\"", false) == "\"a\"" && told(d, "\"a \"", false) == "Expected a string with no leading or trailing whitespace"
+}
+test "upper and lower case of the whole text or its first letter" {
+    let cases: Vec<(str, Step, str)> = [("aB", Step.to_lower_case(), "ab"), ("aB", Step.to_upper_case(), "AB"), ("aB", Step.capitalize(), "AB"), ("AB", Step.uncapitalize(), "aB"), ("\u{E9}a", Step.capitalize(), "\u{C9}a"), ("", Step.capitalize(), "")]
+    for (s, step, want) in move cases {
+        let d = through(.Text, step, .Text)
+        assert reads(d, s) == quoted(want) && told(d, quoted("aB"), false) == quoted("aB")
+    }
+}
+test "snake to camel, and back unless a part starts with a digit" {
+    let d = through(.Text, Step.snake_to_camel(), .Text)
+    assert reads(d, "my_field_name") == "\"myFieldName\"" && told(d, "\"myFieldName\"", false) == "\"my_field_name\""
+    assert reads(d, "foo_2_bar") == "\"foo2Bar\"" && told(d, "\"foo2Bar\"", false) == "\"foo2_bar\""
+    for (s, want) in [("", ""), ("_", "_"), ("__", ""), ("____", ""), ("___", "__"), ("_a_b", "_aB"), ("a_", "a")] { assert snake_to_camel(s) == want }
+}
+test "a prefix and a suffix" {
+    let d = Doc {}
+    let n = d.add(.Number)
+    d.root = d.via(n, Link.text().then(Step.strip_prefix("~")).then(Step.strip_suffix("s")).then(Step.number_from_string()))
+    assert reads(d, "~90s") == "90" && reads(d, "90s") == "Expected a string starting with \"~\"" && reads(d, "~90") == "Expected a string ending with \"s\"" && told(d, "90", false) == "\"~90s\""
+}
+test "only read; turned round" {
+    let d = through(.Text, Step.forbidden_encoding(), .Text)
+    assert reads(d, "a") == "\"a\"" && told(d, "\"a\"", false) == "Expected no value, as encoding is not supported"
+    let back = through(.Number, Step.flip(Step.number_from_string()), .Text)
+    assert told(back, "1", true) == "\"1\"" && told(back, "\"1\"", false) == "1" && Step.flip(Step.flip(Step.trim())).id == "trim"
+}
+
+test "JSON inside a string" {
+    let any = through(.Text, Step.from_json_string(), .Any)
+    assert reads(any, "{\"a\":1}") == "{\"a\":1}" && reads(any, "{\"a\"") == "Expected a valid JSON string" && told(any, "{\"a\":1}", false) == quoted("{\"a\":1}")
+    let d = Doc {}
+    let n = d.add(.Number)
+    let inner = d.object([Field { name: "b", node: n }])
+    let _ = d.via(inner, Link.text().then(Step.from_json_string()))
+    d.root = d.object([Field { name: "a", node: inner }])
+    assert told(d, "{\"a\":\"{\\\"b\\\":2}\"}", true) == "{\"a\":{\"b\":2}}" && told(d, "{\"a\":{\"b\":2}}", false) == "{\"a\":\"{\\\"b\\\":2}\"}"
+    assert told(d, "{\"a\":\"{\\\"a\\\":null}\"}", true) == "Missing key\n  at [\"a\"][\"b\"]"
+    assert told(through(.Text, Step.from_json_string(2), .Any), "{\"a\":1}", false) == quoted("{\n  \"a\": 1\n}")
+}
+
+test "Base64, hexadecimal and URI components" {
+    let b = through(.Text, Step.string_from_base64_string(), .Text)
+    assert reads(b, "Zm9v") == "\"foo\"" && reads(b, "Zg==") == "\"f\"" && reads(b, "Zm\n9v") == "\"foo\"" && told(b, "\"f\"", false) == "\"Zg==\""
+    for s in ["Zg", "a", "/w=="] { assert reads(b, s) == "Expected a valid Base64 string" }
+    let u = through(.Text, Step.string_from_base64url_string(), .Text)
+    assert reads(u, "Zg") == "\"f\"" && reads(u, "Zg==") == "\"f\"" && reads(u, "Z") == "Expected a valid Base64Url string" && told(u, "\"f\"", false) == "\"Zg\""
+    assert told(through(.Text, Step.string_from_base64url_string(true), .Text), "\"f\"", false) == "\"Zg==\""
+    let h = through(.Text, Step.string_from_hex_string(), .Text)
+    assert reads(h, "666f6f") == "\"foo\"" && reads(h, "666F6F") == "\"foo\"" && reads(h, "6") == "Expected a valid hexadecimal string" && reads(h, "zz") == "Expected a valid hexadecimal string" && told(h, "\"foo\"", false) == "\"666f6f\""
+    let c = through(.Text, Step.string_from_uri_component(), .Text)
+    let odd = "\u{448}\u{435} a+b&c/d?-_.!~*'()"
+    assert told(c, quoted(odd), false) == "\"%D1%88%D0%B5%20a%2Bb%26c%2Fd%3F-_.!~*'()\"" && reads(c, "%D1%88%D0%B5%20a%2Bb%26c%2Fd%3F-_.!~*'()") == quoted(odd)
+    assert reads(c, "a+b") == "\"a+b\"" && reads(c, "%") == "Expected a valid URI component" && reads(c, "%FF") == "Expected a valid URI component"
+}
+
+test "lists of parts" {
+    let d = through(.Text, Step.split(), .Any)
+    assert reads(d, "a,b,,c") == "[\"a\",\"b\",\"\",\"c\"]" && reads(d, "") == "[]" && told(d, "[\"a\",\"b\"]", false) == "\"a,b\"" && told(d, "[1]", false) == "Expected an array of strings"
+    assert reads(through(.Text, Step.split(" | "), .Any), "a | b") == "[\"a\",\"b\"]"
+}
+test "keys and values: trims and keeps empty values when requested" {
+    let input = " b = x ,empty=,blank= , =ignored,novalue"
+    let cases: Vec<(Step, str)> = [
+        (Step.split_key_value(), "{\" b \":\" x \",\"blank\":\" \",\" \":\"ignored\"}"),
+        (Step.split_key_value(trim: true), "{\"b\":\"x\"}"),
+        (Step.split_key_value(keep_empty_values: true), "{\" b \":\" x \",\"empty\":\"\",\"blank\":\" \",\" \":\"ignored\"}"),
+        (Step.split_key_value(trim: true, keep_empty_values: true), "{\"b\":\"x\",\"empty\":\"\",\"blank\":\"\"}"),
+    ]
+    for (s, want) in move cases { assert reads(through(.Text, s, .Any), input) == want }
+    let d = through(.Text, Step.split_key_value(separator: ";", key_value_separator: ":"), .Any)
+    assert reads(d, "a:1;b:2;a:3") == "{\"a\":\"3\",\"b\":\"2\"}" && told(d, "{\"a\":\"1\",\"b\":\"2\"}", false) == "\"a:1;b:2\""
+}
+
+test "other names for keys" {
+    let d = through(.Object, Step.encode_keys([("id", "user_id"), ("a", "b"), ("b", "a")]), .Any)
+    assert told(d, "{\"user_id\":1,\"b\":2,\"a\":3,\"x\":4}", true) == "{\"id\":1,\"a\":2,\"b\":3,\"x\":4}" && told(d, "{\"id\":1,\"a\":2,\"b\":3,\"x\":4}", false) == "{\"user_id\":1,\"b\":2,\"a\":3,\"x\":4}"
+    let c = through(.Object, Step.snake_to_camel_keys(), .Any)
+    assert told(c, "{\"user_name\":{\"first_name\":1}}", true) == "{\"userName\":{\"first_name\":1}}" && told(c, "{\"userName\":1}", false) == "{\"user_name\":1}"
+}
+test "defaults and keys left out" {
+    let d = through(.Object, Step.with_default("a", json("1")), .Any)
+    assert told(d, "{}", true) == "{\"a\":1}" && told(d, "{\"a\":2}", true) == "{\"a\":2}" && told(d, "{\"a\":1}", false) == "{\"a\":1}"
+    let tag = through(.Object, Step.with_default_omitted("_tag", json("\"A\"")), .Any)
+    assert told(tag, "{\"b\":1}", true) == "{\"b\":1,\"_tag\":\"A\"}" && told(tag, "{\"b\":1,\"_tag\":\"A\"}", false) == "{\"b\":1}"
+    assert told(through(.Object, Step.omit("a"), .Any), "{\"a\":1,\"b\":2}", true) == "{\"b\":2}"
+}
+
+/// The object of these entries, given as "path=value" lines.
+priv fn tree(lines: Vec<str>) -> str {
+    let entries: Vec<(str, std.json.Value)> = []
+    for l in lines { let at = std.text.rfind(l, "=") catch { std.NotFound {} => 0 }; entries.push((l[0..at].clone(), .Str { value: l[at + 1..l.len()].clone() })) }
+    tree_from(entries).encode()
+}
+test "paths: brackets that are no path" {
+    assert tree(["a[b=v"]) == "{\"a[b\":\"v\"}" && tree(["a[b][=v"]) == "{\"a\":{\"b[\":\"v\"}}" && tree(["a[b[c]]=v"]) == "{\"a\":{\"b[c]\":\"v\"}}"
+    for end in ["\n", "\r", "\u{2028}", "\u{2029}"] { let key = "a[b${end}c]"; assert tree(["${key}[d]=v"]) == "{${quoted(key)}:{\"d\":\"v\"}}" }
+    let many = std.text.repeat("[", 64000)
+    for key in [many.clone(), "${many}\n]"] { assert tree(["${key}=v"]) == "{${quoted(key)}:\"v\"}" }
+}
+test "paths: the same one again, or one of another kind" {
+    let list = json("[\"read\"]")
+    assert tree_from([("p", list.clone()), ("p", json("[\"write\"]")), ("p", json("[\"share\"]"))]).encode() == "{\"p\":[[\"read\"],[\"write\"],[\"share\"]]}"
+    assert tree(["a=x", "a[b]=y"]) == "{\"a\":{\"b\":\"y\"}}" && tree(["a=x", "a[0]=y"]) == "{\"a\":[\"y\"]}"
+    assert tree_from([("a", json("{\"value\":\"x\"}")), ("a[b]", json("{\"value\":\"y\"}"))]).encode() == "{\"a\":{\"b\":{\"value\":\"y\"}}}"
+    assert tree(["a[b]=x", "a[0]=y"]) == "{\"a\":[\"y\"]}" && tree(["a[0]=x", "a[b]=y"]) == "{\"a\":{\"b\":\"y\"}}"
+}
+test "paths: indices" {
+    assert tree(["leading[01]=a", "overflow[4294967295]=b"]) == "{\"leading\":{\"01\":\"a\"},\"overflow\":{\"4294967295\":\"b\"}}"
+    let holes = std.text.repeat("null,", 20)
+    assert tree(["a[0]=x", "a[21]=y"]) == "{\"a\":[\"x\",${holes}\"y\"]}" && tree(["a[21]=y", "a[0]=x"]) == "{\"a\":[\"x\",${holes}\"y\"]}"
+    assert tree(["a[0]=x", "a[22]=y"]) == "{\"a\":{\"0\":\"x\",\"22\":\"y\"}}"
+    assert tree(["items[1000][tags][0]=x"]) == "{\"items\":{\"1000\":{\"tags\":[\"x\"]}}}"
+    assert tree(["a[4294967294]=x", "a[]=y"]) == "{\"a\":{\"4294967294\":\"x\",\"4294967295\":\"y\"}}"
+}
+
+/// Entries in the form of a query, the object they make, and whether writing it gives the same entries.
+priv fn forms() -> Vec<(str, str, bool)> {
+    [
+        ("a=1&a=2", "{\"a\":[\"1\",\"2\"]}", true),
+        ("=value", "{\"\":\"value\"}", true),
+        ("a=1&b=two", "{\"a\":\"1\",\"b\":\"two\"}", true),
+        ("user[name]=John&user[email]=john@example.com", "{\"user\":{\"name\":\"John\",\"email\":\"john@example.com\"}}", true),
+        ("user.name=John&user.email=john@example.com", "{\"user\":{\"name\":\"John\",\"email\":\"john@example.com\"}}", false),
+        ("user.address[city]=Milan&user.address[zip]=20100", "{\"user\":{\"address\":{\"city\":\"Milan\",\"zip\":\"20100\"}}}", false),
+        ("items[0]=item1&items[1]=item2", "{\"items\":[\"item1\",\"item2\"]}", false),
+        ("items=item1&items=item2", "{\"items\":[\"item1\",\"item2\"]}", true),
+        ("items[0][id]=a&items[0][name]=Item A&items[1][id]=b&items[1][name]=Item B", "{\"items\":[{\"id\":\"a\",\"name\":\"Item A\"},{\"id\":\"b\",\"name\":\"Item B\"}]}", true),
+        ("tags[]=a&tags[]=b&tags[]=c", "{\"tags\":[\"a\",\"b\",\"c\"]}", false),
+        ("items[][id]=x&items[][id]=y", "{\"items\":[{\"id\":\"x\"},{\"id\":\"y\"}]}", false),
+        ("items[0]=a&items[]=b&items[]=c", "{\"items\":[\"a\",\"b\",\"c\"]}", false),
+        ("users[][name]=John&users[][name]=Alice", "{\"users\":[{\"name\":\"John\"},{\"name\":\"Alice\"}]}", false),
+        ("user[name]=John&user[address][city]=Milan&user[address][zip]=20100&orders[0][id]=o1&orders[0][total]=10&orders[1][id]=o2&orders[1][total]=20&tags[0]=a&tags[1]=b", "{\"user\":{\"name\":\"John\",\"address\":{\"city\":\"Milan\",\"zip\":\"20100\"}},\"orders\":[{\"id\":\"o1\",\"total\":\"10\"},{\"id\":\"o2\",\"total\":\"20\"}],\"tags\":[\"a\",\"b\"]}", false),
+        ("constructor[prototype][x]=yes&__proto__[y]=no", "{\"constructor\":{\"prototype\":{\"x\":\"yes\"}},\"__proto__\":{\"y\":\"no\"}}", true),
+    ]
+}
+test "form entries" {
+    let d = through(.Array, Step.from_form_data(), .Any)
+    for (query, object, back) in forms() {
+        let pairs = std.buf.new<std.json.Value>()
+        for p in query.split("&") {
+            let at = std.text.find(p, "=")?
+            let pair = std.buf.new<std.json.Value>()
+            pair.push(.Str { value: p[0..at].clone() })
+            pair.push(.Str { value: p[at + 1..p.len()].clone() })
+            pairs.push(.List { items: pair })
+        }
+        let entries = std.json.Value.List { items: pairs }.encode()
+        assert told(d, entries, true) == object
+        if back { assert told(d, object, false) == entries }
+    }
+    assert told(d, "[1]", true) == "Expected an array of entries"
+}
+test "query strings" {
+    let d = through(.Text, Step.from_url_search_params(), .Any)
+    for (query, object, back) in forms() {
+        assert reads(d, query) == object
+        if back { assert reads(d, json(told(d, object, false)).as_str() ?? "") == object }
+    }
+    assert reads(d, "?a=x+y%26z&b") == "{\"a\":\"x y&z\",\"b\":\"\"}" && reads(d, "") == "{}" && reads(d, "a=100%") == "{\"a\":\"100%\"}"
+    assert told(d, "{\"a\":\"x y&z\",\"b\":{\"c\":1,\"d\":null,\"e\":true}}", false) == "\"a=x+y%26z&b%5Bc%5D=1&b%5Be%5D=true\""
+    let shared = "{\"name\":\"Alice\"}"
+    assert entries_of(json("{\"a\":${shared},\"b\":${shared},\"c\":[${shared}],\"d\":[${shared}]}")) == [("a[name]", "Alice"), ("b[name]", "Alice"), ("c[0][name]", "Alice"), ("d[0][name]", "Alice")]
+}
+test "a form for a known object" {
+    let d = Doc {}
+    let some = d.add(.Text)
+    let _ = d.check(some, [Check.non_empty()])
+    let t = d.add(.Text)
+    let b = d.object([Field { name: "c", node: t }, Field { name: "d", node: t }])
+    let e = d.list(t)
+    let form = d.object([Field { name: "a", node: some }, Field { name: "b", node: b }, Field { name: "e", node: e }])
+    d.root = d.via(form, Link.text().then(Step.from_url_search_params()))
+    assert reads(d, "a=a&b[c]=bc&b[d]=bd&e=e0&e=e1") == "{\"a\":\"a\",\"b\":{\"c\":\"bc\",\"d\":\"bd\"},\"e\":[\"e0\",\"e1\"]}"
+    assert told(d, quoted("a="), true, .First) == "Expected a value with a length of at least 1\n  at [\"a\"]"
+}
+
+priv const TRIED: str = "[\"\",\" a \",\"a_b\",\"aB\",\"12\",\"true\",\"~x\",\"xs\",\"{}\",\"Zm9v\",\"666f\",\"a%20b\",\"a=1,b=2\",\"a=1&b[]=2\",1,0,1.5,true,[],[\"a\",\"b\"],[[\"a\",\"b\"]],{},{\"a\":\"1\"},{\"a_b\":\"1\"},{\"wire\":\"1\"},{\"own\":\"1\"},null]"
+test "a step is found again from its id and arguments" {
+    let all: Vec<Step> = [
+        Step.passthrough(), Step.forbidden_encoding(), Step.trim(), Step.to_lower_case(), Step.to_upper_case(), Step.capitalize(), Step.uncapitalize(), Step.snake_to_camel(),
+        Step.strip_prefix("~"), Step.strip_suffix("s"), Step.number_from_string(), Step.bigint_from_string(), Step.boolean_from_string(), Step.boolean_from_bit(),
+        Step.from_json_string(), Step.from_json_string(2), Step.string_from_base64_string(), Step.string_from_base64url_string(), Step.string_from_base64url_string(true), Step.string_from_hex_string(), Step.string_from_uri_component(),
+        Step.split(), Step.split(";"), Step.split_key_value(), Step.split_key_value(separator: "&", trim: true), Step.encode_keys([("own", "wire")]), Step.snake_to_camel_keys(),
+        Step.with_default("k", json("null")), Step.with_default_omitted("a", json("1")), Step.omit("a"), Step.from_form_data(), Step.from_url_search_params(), Step.flip(Step.split(";")),
+    ]
+    let tried = json(TRIED)
+    for s in all {
+        let .Some(k) = known_step(s.id, json(s.args.encode())) else { assert s.id == ""; continue }
+        assert k.id == s.id && k.args == s.args
+        for i in 0..tried.len() {
+            let .Some(v) = tried.at_view(i) else { continue }
+            assert went(k, v, true) == went(s, v, true) && went(k, v, false) == went(s, v, false)
+        }
+    }
+    for (id, a) in [("nothing", "null"), ("trim", "1"), ("split", "{\"separator\":\"\"}"), ("stripPrefix", "null"), ("omit", "{}"), ("withDefault", "{\"key\":\"a\"}"), ("encodeKeys", "{\"a\":1}"), ("flip:nothing", "null")] { assert known_step(id, json(a)) is .None }
+}
+priv fn went(s: Step, v: std.json.Value, inward: bool) -> str {
+    let f = if inward { s.decode } else { s.encode }
+    let made: Result<std.json.Value, str> = f(v, s.args).clone()
+    match made { .Ok(x) => x.encode(), .Err(e) => "Expected ${e}" }
+}

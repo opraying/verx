@@ -1,0 +1,186 @@
+/// Sounds on Apple's systems.
+///
+/// ```blood
+/// provide { audio_apple.Phone, sounds_apple.Player, sounds_apple.Recorder } { app() }
+/// ```
+///
+/// The recorder needs `NSMicrophoneUsageDescription` in the Info.plist.
+namespace sounds_apple
+
+/// Only what is needed of AVFoundation: with all of it and all of AppKit in one program the compiler gives up.
+pub bundle System = { objc.Runtime, objc.Subclasses, objc.NotWatchOs, objc.NotTvOs, avfaudio.AVFAudio, coremedia.Sys, avfoundation.Blocks, avfoundation.SysP, bell.Ringing }
+pub bundle Parts = { System, audio_apple.Room }
+
+pub layer Player: sounds.Sounds needs { Parts } {
+    let shelf: std.sync.Mutex<Shelf> = std.sync.Mutex.new(Shelf {});
+    defer closed(move shelf);
+    fn open(place: str, use_: sounds.Use) -> sounds.Sound { shelf.with { mut s => s.open(place, use_) } }
+    fn play(s: sounds.Sound) { shelf.with { mut all => all.play(s.id) } }
+    fn pause(s: sounds.Sound) { shelf.with { mut all => for d in all.discs { if d.id == s.id { d.player.get().pause() } } } }
+    fn go_to(s: sounds.Sound, seconds: f64) { shelf.with { mut all => all.go_to(s.id, seconds) } }
+    fn set_level(s: sounds.Sound, level: f64) { shelf.with { mut all => for d in all.discs { if d.id == s.id { d.player.get().set_volume(level.clamp(0.0, 1.0).to_f32()) } } } }
+    fn now(s: sounds.Sound) -> sounds.Now { shelf.with { mut all => all.now(s.id) } }
+    fn close(s: sounds.Sound) { shelf.with { mut all => all.close(s.id) } }
+}
+
+struct Shelf { discs: Vec<Disc> = [], given: u64 = 0 }
+
+linear struct Disc {
+    id: u64
+    use_: audio_apple.Use
+    player: objc.Owned<avfoundation.AvPlayer>
+    /// Rings when it can be played, stops, or goes on.
+    watches: Vec<foundation.Observation>
+    ender: Vec<objc.Owned<foundation.NsObject>>
+    /// The last way to another place, as long as it is not there. Until then AVPlayer says where it was.
+    seeks: Vec<objc.Reply>
+    aim: f64
+    /// Where to go once it can: AVPlayer refuses before.
+    wanted: Option<f64>
+    /// The sound of the device was asked for.
+    heard: bool
+    wrong: str
+}
+
+fn closed(move shelf: std.sync.Mutex<Shelf>) needs { Parts } {
+    let Shelf { discs, .. } = std.sync.Mutex.into_inner(move shelf)
+    std.Vec.drain_with(move discs) { move d => d.end() }
+}
+
+/// A path or an address.
+fn place_of(place: str) -> Option<objc.Owned<foundation.NsUrl>> needs { foundation.Foundation } {
+    if place.is_empty() { return .None }
+    let s = foundation.NsString.from_str(place)
+    defer s.release()
+    if place.contains("://") { return foundation.NsUrl.url_with_string(s.get()) }
+    .Some(foundation.NsUrl.file_url_with_path(s.get()))
+}
+
+fn watch(on: objc.Ref, key: str) -> foundation.Observation needs { Parts } {
+    let b = bell.Bell.named(sounds.CHANGED)
+    on.to<foundation.NsObject>().observe(key, std.Flags.of(foundation.NsKeyValueObservingOptions.New), foundation.Blocks.of_object(|_| b.ring()))
+}
+
+fn Shelf.open(mut s: Shelf, place: str, use_: sounds.Use) -> sounds.Sound needs { Parts } {
+    s.given += 1
+    let player = avfoundation.AvPlayer.new()
+    let d = Disc { id: s.given, use_: if use_ == .Music { .Music } else { .Signal }, player, watches: [], ender: [], seeks: [], aim: 0.0, wanted: .None, heard: false, wrong: "" }
+    if move place_of(place) is .Some(url) { d.load(url.get()); url.release() } else { d.wrong = "This is no place of a sound" }
+    s.discs.push(move d)
+    sounds.Sound { id: s.given }
+}
+
+fn Disc.load(mut d: Disc, url: foundation.NsUrl) needs { Parts } {
+    let item = avfoundation.AvPlayerItem.with_url(url)
+    d.watches.push(watch(item.get().handle(), "status"))
+    d.watches.push(watch(d.player.get().handle(), "timeControlStatus"))
+    let b = bell.Bell.named(sounds.CHANGED)
+    if move avfoundation.av_player_item_did_play_to_end_time_notification() is .Some(n) {
+        let center = foundation.NsNotificationCenter.default_center()
+        d.ender.push(center.get().add_observer_for_name(.Some(n.get()), .Some(item.get().handle().to<foundation.NsObject>()), .None, foundation.Blocks.of_object(|_| b.ring())))
+        center.release()
+        n.release()
+    }
+    d.player.get().replace_current_item_with_player_item(.Some(item.get()))
+    item.release()
+}
+
+fn Shelf.play(mut s: Shelf, id: u64) needs { Parts } {
+    for i in 0..s.discs.len() {
+        if s.discs[i].id != id { continue }
+        if s.discs[i].now().state is .Ended { s.discs[i].go(0.0) }
+        if !s.discs[i].heard { s.discs[i].heard = true; audio_apple.Room.take(s.discs[i].use_) }
+        s.discs[i].player.get().play()
+    }
+}
+
+fn Shelf.go_to(mut s: Shelf, id: u64, seconds: f64) needs { Parts } { for i in 0..s.discs.len() { if s.discs[i].id == id { s.discs[i].go(seconds) } } }
+
+fn Shelf.now(mut s: Shelf, id: u64) -> sounds.Now needs { Parts } {
+    for i in 0..s.discs.len() { if s.discs[i].id == id { return s.discs[i].now() } }
+    sounds.Now { state: .Not(sounds.closed()) }
+}
+
+fn Shelf.close(mut s: Shelf, id: u64) needs { Parts } {
+    let all = std.mem.take(mut s.discs)
+    std.Vec.drain_with(move all) { move d => if d.id == id { d.end() } else { s.discs.push(move d) } }
+}
+
+fn Disc.status(d: Disc) -> avfoundation.AvPlayerItemStatus needs { Parts } {
+    let item = move d.player.get().current_item() ?? return .Unknown
+    let out = item.get().status()
+    item.release()
+    out
+}
+
+/// 0 for what is no time, such as the length of a radio station.
+fn seconds_of(t: coremedia.CmTime) -> f64 needs { coremedia.Sys } {
+    let s = coremedia.cm_time_get_seconds(t)
+    if s > 0.0 && s < 1.0e9 { s } else { 0.0 }
+}
+
+fn Disc.length(d: Disc) -> f64 needs { Parts } {
+    let item = move d.player.get().current_item() ?? return 0.0
+    let out = seconds_of(item.get().duration())
+    item.release()
+    out
+}
+
+fn Disc.go(mut d: Disc, seconds: f64) needs { Parts } {
+    let to = seconds.max(0.0)
+    if d.status() != .ReadyToPlay { d.wanted = .Some(to); return }
+    let length = d.length()
+    d.aim = if length > 0.0 { to.min(length) } else { to }
+    std.Vec.drain_with(std.mem.take(mut d.seeks)) { move r => r.end() }
+    let r = objc.Reply.new()
+    let there = r.to()
+    let b = bell.Bell.named(sounds.CHANGED)
+    let zero = coremedia.CmTime.zero()
+    d.player.get().seek_to_time_tolerance_before_tolerance_after_completion_handler(coremedia.cm_time_make_with_seconds(d.aim, 44100), zero, zero, avfoundation.Blocks.of_bool(|_| { there.finish(); b.ring() }))
+    d.seeks.push(r)
+}
+
+fn Disc.arrives(mut d: Disc) needs { Parts } {
+    if d.seeks.is_empty() { return }
+    try { d.seeks[0].wait(std.time.millis(0))? } catch { objc.NoAnswer { .. } => return }
+    std.Vec.drain_with(std.mem.take(mut d.seeks)) { move r => r.end() }
+}
+
+fn Disc.now(mut d: Disc) -> sounds.Now needs { Parts } {
+    if !d.wrong.is_empty() { return sounds.Now { state: .Not(trouble.missing(d.wrong)) } }
+    match d.status() {
+        .Failed => return sounds.Now { state: .Not(trouble.failed(d.reason())) }
+        .ReadyToPlay => {}
+        _ => return sounds.Now { state: .Loading, at: d.wanted ?? 0.0 }
+    }
+    if d.wanted is .Some(to) { d.wanted = .None; d.go(to) }
+    d.arrives()
+    let length = d.length()
+    let at = if d.seeks.is_empty() { seconds_of(d.player.get().current_time()) } else { d.aim }
+    if length > 0.0 { at = at.min(length) }
+    let state: sounds.State = if d.player.get().time_control_status() != .Paused { .Playing } else if length > 0.0 && at >= length - 0.02 { .Ended } else { .Paused }
+    // Others may go on. After a pause they do not: it goes on soon.
+    if state is .Ended && d.heard { d.heard = false; audio_apple.Room.leave(d.use_) }
+    sounds.Now { state, at, length }
+}
+
+fn Disc.reason(d: Disc) -> str needs { Parts } {
+    let out = "This is no sound the system can play"
+    let item = move d.player.get().current_item() ?? return out
+    if move item.get().error() is .Some(e) { let s = e.get().localized_description(); out = s.get().to_str(); s.release(); e.release() }
+    item.release()
+    out
+}
+
+fn Disc.end(move d: Disc) needs { Parts } {
+    let Disc { use_, player, watches, ender, seeks, heard, .. } = d
+    player.get().pause()
+    std.Vec.drain_with(move watches) { move w => w.end() }
+    let center = foundation.NsNotificationCenter.default_center()
+    std.Vec.drain_with(move ender) { move e => { center.get().remove_observer(e.get()); e.release() } }
+    center.release()
+    std.Vec.drain_with(move seeks) { move r => r.end() }
+    player.get().replace_current_item_with_player_item(.None)
+    player.release()
+    if heard { audio_apple.Room.leave(use_) }
+}

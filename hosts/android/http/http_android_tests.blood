@@ -1,0 +1,78 @@
+/// Against a server on the device: `scripts/android.py test hosts/android/http`. What every client does is in `caps/http_trial`.
+namespace http_android
+
+test "it does what every client does" {
+    provide { jni.Runtime, std.sys.Host, std.tasks.PoolTasks, Forgetting } { http_trial.suite()? }
+}
+
+test "many that wait at once all end in time" {
+    provide { jni.Runtime, std.sys.Host, std.tasks.PoolTasks, Forgetting } {
+        // It lets them in and says nothing.
+        let _ = http_trial.with_server([]) { at =>
+            let short = http.ClientTimeout { headers_ms: 300 }
+            let began = std.sys.Clock.now()
+            // More than the pool has threads for: those beside them need some too.
+            scope {
+                let all = [fork { (try http.Client.execute(http.ClientRequest.get(at).with_timeout(short))) is .Err(.Request { kind: .Timeout { phase: .Header }, .. }) } for _ in 0..8]
+                for one in move all { assert one.join_ok() }
+            }
+            // Late, while the pool finds them threads. Without them it would be half a minute.
+            assert std.sys.Clock.now() - began < 4_000_000_000
+        }?
+    }
+}
+
+test "what may be kept is not asked for again" {
+    provide { jni.Runtime, std.sys.Host, std.tasks.PoolTasks, Keeping } {
+        // It answers once.
+        let _ = http_trial.with_server([["${http_trial.OK}Cache-Control: max-age=600\r\nContent-Length: 4\r\n\r\nkept"]]) { at =>
+            for _ in 0..2 { assert http.Client.get("$at/kept")?.body.len() == 4 }
+            // One that wants it fresh is told that nobody is there.
+            let short = http.ClientTimeout { headers_ms: 300 }
+            assert (try http.Client.execute(http.ClientRequest.get("$at/kept").with_header("Cache-Control", "no-cache")?.with_timeout(short))) is .Err(_)
+        }?
+    }
+}
+
+test "the shorter of two times holds, and 0 is none" {
+    assert time_for(.Header, 100, 0, 5, 50) == (.Some(100), .Header) && time_for(.Header, 100, 120, 5, 50) == (.Some(75), .Total)
+    assert time_for(.Idle, 0, 0, 5, 50) == (.None, .Idle) && time_for(.Idle, 0, 20, 5, 50) == (.Some(0), .Total)
+}
+
+test "only what http can ask has a host" {
+    assert host_of("https://example.org/a?b=1") == "example.org" && host_of("no address") == "" && host_of("file:///etc/hosts") == ""
+}
+
+test "what Java throws has a name in http" {
+    assert wrong("java.net.UnknownHostException: Unable to resolve host \"x\"", .Connect, "x") is .Dns { .. }
+    assert wrong("android.os.NetworkOnMainThreadException", .Connect, "x") is .Transport { .. }
+    assert wrong("java.net.SocketTimeoutException: failed to connect", .Connect, "x") == .Timeout { phase: .Connect }
+    assert wrong("java.io.IOException: Cleartext HTTP traffic to x not permitted", .Connect, "x") == .Insecure
+    assert wrong("javax.net.ssl.SSLHandshakeException: java.security.cert.CertPathValidatorException: Trust anchor for certification path not found.", .Connect, "x") is .Tls { kind: .UnknownCa, .. }
+    assert wrong("java.net.ProtocolException: unexpected end of stream", .Idle, "x") == .BodyRead { detail: "unexpected end of stream" }
+}
+
+test "the next request goes over the same connection" {
+    provide { jni.Runtime, std.sys.Host, std.tasks.PoolTasks, Forgetting } {
+        let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer { std.sys.Net.close(move l) ?? () }
+        let at = "http://127.0.0.1:${std.sys.Net.local_port(l)?}"
+        scope {
+            // It lets in one, once.
+            let server = fork { twice(l)? }
+            let short = http.ClientTimeout { headers_ms: 1000 }
+            for _ in 0..2 { assert (try http.Client.execute(http.ClientRequest.get(at).with_timeout(short))) is .Ok(_) }
+            server.join()?
+        }
+    }
+}
+
+fn twice(l: std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.accept(l)?
+    defer { std.sys.Net.close(move c) ?? () }
+    for _ in 0..2 {
+        let got = std.bytes.Bytes.new()
+        while !http_trial.is_all(got.view_of()) { if std.sys.Net.recv_upto(c, mut got, 65536)? == 0 { return } }
+        std.sys.Net.send(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")?
+    }
+}

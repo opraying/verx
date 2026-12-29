@@ -1,0 +1,878 @@
+/// Pages in the containers of UIKit: a `PAGE_STACK` is a `UINavigationController`, with another one for a page that stays at the side, and
+/// a `PAGE_TABS` a `UITabBarController`. The app says which pages there are. UIKit moves them, also under a finger, and tells how many
+/// are left; what the app makes of that is shown afterwards.
+namespace ui_uikit
+
+/// What changing pages took since `Views.page_times` last asked, in nanoseconds: writing the bars, handing UIKit the pages, and having it lay
+/// them out. `rounds` is how often the containers were gone through. The others are what made UIKit lay out at once: pages that were handed to
+/// it, a container of another size, a bar that is measured anew for its large title, and the question what the keyboard covers.
+struct PageTimes { dress: u64 = 0, put: u64 = 0, rounds: u64 = 0, handed: Lays = Lays {}, fitted: Lays = Lays {}, titles: Lays = Lays {}, covers: Lays = Lays {} }
+
+/// How often, and how long all of them took in nanoseconds.
+@derive(Copy)
+struct Lays { times: u64 = 0, took: u64 = 0 }
+fn Lays.add(mut l: Lays, took: u64) { l.times += 1; l.took += took }
+fn Lays.said(l: Lays) -> str { "${l.times} in ${l.took / 1000}" }
+
+fn PageTimes.changed(t: PageTimes) -> bool { t.handed.times + t.fitted.times + t.titles.times > 0 }
+
+/// Has UIKit lay it out now. How long that took.
+fn lay_out_now(v: uikit.UiView) -> u64 needs { Kit } {
+    let began = std.perf.now_ns()
+    v.layout_if_needed()
+    std.perf.now_ns() - began
+}
+
+struct Deck {
+    node: u32
+    tabs: bool
+    control: objc.Ref
+    /// For the page at the side.
+    side: Option<objc.Ref> = .None
+    /// In order.
+    leaves: Vec<u32> = []
+    now: u64 = 0
+    /// It was on the screen, so what comes now is seen to come.
+    shown: bool = false
+    /// How many pages the user left, once the app was told. UIKit says it when it begins and when it is done.
+    told: Option<u64> = .None
+    /// While the page in front has no bar: the two gestures of UIKit that lead back, with who says otherwise when they may.
+    lent: Vec<(objc.Ref, objc.Ref)> = []
+}
+
+/// A page. Its views are in that of `holder`. The items of its bar with what they stand for; it keeps them.
+struct Leaf {
+    node: u32
+    holder: objc.Ref
+    written: str = ""
+    look: ui_host.PageLook = ui_host.PageLook {}
+    items: Vec<(objc.Ref, str)> = []
+    fresh: bool = true
+    /// It went out of its container, and a picture of it is in its place until UIKit has moved it away.
+    left: bool = false
+    /// What searches in it, once its bar has a field for that.
+    seeks: Option<objc.Ref> = .None
+    /// What it comes out of, which it keeps, and whether a finger may lead it back there.
+    gate: Option<(objc.Ref, bool)> = .None
+    moves: ui_host.PageMoves = .System
+    /// How much the bar covered at most while the page was so wide. A large title gets smaller as the page scrolls, which must not move
+    /// what is in it.
+    tall: f64 = 0.0
+    wide: f64 = 0.0
+}
+
+/// The tag of the view of a page without a bar.
+const BARE: i64 = 1
+/// The tag of what a container shows when it has no page.
+const BLANK: i64 = 2
+
+fn UIKitHost.deck_at(h: UIKitHost, node: u32) -> Option<u64> {
+    for i in 0..h.decks.len() { if h.decks[i].node == node { return .Some(i) } }
+    .None
+}
+
+fn UIKitHost.leaf_at(h: UIKitHost, node: u32) -> Option<u64> {
+    for i in 0..h.leaves.len() { if h.leaves[i].node == node { return .Some(i) } }
+    .None
+}
+
+fn UIKitHost.open_deck(mut h: UIKitHost, node: u32, tabs: bool) needs { Kit } {
+    let to = h.target.to<foundation.NsObject>()
+    let control = if tabs {
+        let c = uikit.UiTabBarController.new()
+        c.get().set_delegate(.Some(to))
+        c.into_ref()
+    } else { new_stack(to) }
+    h.decks.push(Deck { node, tabs, control })
+}
+
+fn new_stack(to: foundation.NsObject) -> objc.Ref needs { Kit } {
+    let c = uikit.UiNavigationController.new()
+    c.get().set_delegate(.Some(to))
+    kept(c.get().navigation_bar()).set_prefers_large_titles(true)
+    c.into_ref()
+}
+
+fn UIKitHost.open_leaf(mut h: UIKitHost, node: u32) needs { Kit } {
+    let holder = uikit.UiViewController.new()
+    if holder_view(holder.handle()) is .Some(v) { v.add_subview(h.views[node.to_u64()].top.to<uikit.UiView>()) }
+    h.leaves.push(Leaf { node, holder: holder.into_ref() })
+}
+
+/// `node` comes into the container `parent`, if it is one and that a page.
+fn UIKitHost.deal(mut h: UIKitHost, parent: u32, node: u32, before: Option<u32>) -> bool {
+    let .Some(i) = h.deck_at(parent) else { return false }
+    if h.leaf_at(node) is .None { return false }
+    let all = [n for n in h.decks[i].leaves if n != node]
+    let out: Vec<u32> = []
+    for n in all { if before == .Some(n) { out.push(node) }; out.push(n) }
+    if !out.contains(node) { out.push(node) }
+    h.decks[i].leaves = out
+    if h.leaf_at(node) is .Some(k) { h.leaves[k].left = false }
+    true
+}
+
+/// It goes out of its container. What was in it is seen until it is gone.
+fn UIKitHost.discard(mut h: UIKitHost, node: u32) -> bool needs { Kit } {
+    let .Some(i) = h.leaf_at(node) else { return false }
+    for k in 0..h.decks.len() { h.decks[k].leaves.retain({ n => n != node }) }
+    // It is detached first and destroyed then, and a second picture would take some milliseconds more.
+    if std.mem.replace(mut h.leaves[i].left, true) { return true }
+    if holder_view(h.leaves[i].holder) is .Some(v) && kept_some(v.window()) is .Some(_) && kept_some(v.snapshot_view_after_screen_updates(false)) is .Some(last) { v.add_subview(last) }
+    true
+}
+
+/// The container or the page `node` is gone.
+fn UIKitHost.close_deck(mut h: UIKitHost, node: u32) needs { Kit } {
+    h.gates.retain({ g => g.0 != node })
+    if h.leaf_at(node) is .Some(i) {
+        let _ = h.discard(node)
+        for it in h.leaves[i].items { objc.Objects.release(it.0) }
+        if h.leaves[i].seeks is .Some(s) { let _ = s.to<uikit.UiSearchController>().set_search_results_updater(.None); objc.Objects.release(s) }
+        if h.leaves[i].gate is .Some((v, _)) { objc.Objects.release(v) }
+        objc.Objects.release(h.leaves[i].holder)
+        h.leaves.retain({ l => l.node != node })
+    }
+    if h.deck_at(node) is .Some(i) {
+        let d = h.decks[i]
+        let both: Vec<objc.Ref> = [d.control]
+        if d.side is .Some(s) { both.push(s) }
+        for c in both {
+            let v = c.to<uikit.UiViewController>()
+            if d.tabs { c.to<uikit.UiTabBarController>().set_delegate(.None) } else { c.to<uikit.UiNavigationController>().set_delegate(.None) }
+            v.will_move_to_parent_view_controller(.None)
+            if holder_view(c) is .Some(w) { w.remove_from_superview() }
+            v.remove_from_parent_view_controller()
+            objc.Objects.release(c)
+        }
+        h.decks.retain({ o => o.node != node })
+    }
+}
+
+/// What stands out in the bars has the text color of the container, and they go the way its lines do.
+fn UIKitHost.tint_deck(h: UIKitHost, node: u32) needs { Kit } {
+    let .Some(i) = h.deck_at(node) else { return }
+    let (c, rtl) = match h.looks[node.to_u64()] { .Some(s) => (color_of(s.text_color), s.look.rtl), .None => return }
+    let both: Vec<objc.Ref> = [h.decks[i].control]
+    if h.decks[i].side is .Some(side) { both.push(side) }
+    let way: uikit.UiSemanticContentAttribute = if rtl { .ForceRightToLeft } else { .ForceLeftToRight }
+    for by in both {
+        let .Some(v) = holder_view(by) else { continue }
+        v.set_tint_color(.Some(c.get()))
+        // Pages come from where a line ends, and the way back is where it begins. The bars do not go by the view they are in.
+        if v.semantic_content_attribute() == way { continue }
+        v.set_semantic_content_attribute(way)
+        // The arrow in the button back goes by this.
+        let traits = by.to<uikit.UiViewController>().trait_overrides()
+        traits.handle().to<uikit.UiMutableTraits>().set_layout_direction(if rtl { .RightToLeft } else { .LeftToRight })
+        traits.release()
+        if h.decks[i].tabs {
+            kept(by.to<uikit.UiTabBarController>().tab_bar()).handle().to<uikit.UiView>().set_semantic_content_attribute(way)
+            continue
+        }
+        let n = by.to<uikit.UiNavigationController>()
+        kept(n.navigation_bar()).handle().to<uikit.UiView>().set_semantic_content_attribute(way)
+        if kept_some(n.toolbar()) is .Some(foot) { foot.handle().to<uikit.UiView>().set_semantic_content_attribute(way) }
+    }
+    c.release()
+}
+
+/// The controller that has what `view` is in.
+fn controller_of(view: objc.Ref) -> Option<uikit.UiViewController> needs { Kit } {
+    let at: Option<uikit.UiResponder> = .Some(view.to<uikit.UiResponder>())
+    while at is .Some(r) {
+        if kept_some(uikit.UiViewController.downcast(r.handle().to<foundation.NsObject>())) is .Some(c) { return .Some(c) }
+        at = kept_some(r.next_responder())
+    }
+    .None
+}
+
+/// Put `control` on the screen in `box`, if it is not there.
+fn stand_in(control: objc.Ref, box: objc.Ref) -> bool needs { Kit } {
+    let c = control.to<uikit.UiViewController>()
+    if kept_some(c.parent_view_controller()) is .Some(_) { return false }
+    let (.Some(parent), .Some(v)) = (controller_of(box), holder_view(control)) else { return false }
+    parent.add_child_view_controller(c)
+    box.to<uikit.UiView>().add_subview(v)
+    c.did_move_to_parent_view_controller(.Some(parent))
+    true
+}
+
+/// Show the pages the app wants in the containers that are on the screen. Whether the bars may cover them differently now.
+fn UIKitHost.settle(mut h: UIKitHost) -> bool needs { Kit, std.Unsafe } {
+    let any = false
+    // One may be in a page of another, which has to be on the screen first.
+    for _ in 0..4 {
+        let more = false
+        h.page_times.rounds += 1
+        for i in 0..h.decks.len() {
+            let box = h.views[h.decks[i].node.to_u64()].body
+            if !in_window(box) { continue }
+            if stand_in(h.decks[i].control, box) { more = true }
+            if if h.decks[i].tabs { h.settle_tabs(i) } else { h.settle_stack(i) } { more = true }
+        }
+        if !more { break }
+        any = true
+    }
+    any
+}
+
+fn UIKitHost.settle_stack(mut h: UIKitHost, i: u64) -> bool needs { Kit, std.Unsafe } {
+    let box = h.views[h.decks[i].node.to_u64()].body
+    let aside: Vec<u32> = []
+    let pages: Vec<u32> = []
+    for n in h.decks[i].leaves {
+        let .Some(k) = h.leaf_at(n) else { continue }
+        h.dress_leaf(k)
+        if h.leaves[k].look.aside { aside.push(n) } else { pages.push(n) }
+    }
+    let changed = false
+    // First let go of what the other is to have. Taken away from it, a bar would go on telling the way back to it.
+    if h.has_any(h.decks[i].control, aside) && h.put_pages(h.decks[i].control, pages, false) { changed = true }
+    if !aside.is_empty() && h.decks[i].side is .None { h.decks[i].side = .Some(new_stack(h.target.to<foundation.NsObject>())); h.tint_deck(h.decks[i].node) }
+    if h.decks[i].side is .Some(side) {
+        if !aside.is_empty() && stand_in(side, box) { changed = true }
+        if holder_view(side) is .Some(v) { v.set_hidden(aside.is_empty()) }
+        if !h.has_any(h.decks[i].control, aside) && h.put_pages(side, aside, false) { changed = true }
+    }
+    if kept_some(h.decks[i].control.to<uikit.UiViewController>().transition_coordinator()) is .None { for n in pages { if h.leaf_at(n) is .Some(k) { h.lead_out(k) } } }
+    let size = box.to<uikit.UiView>().bounds().size
+    if h.put_pages(h.decks[i].control, pages, h.decks[i].shown) { changed = true }
+    // Where the app laid the pages out.
+    let main = if pages.is_empty() {
+        let used = if aside.is_empty() { 0.0 } else { h.views[aside[0].to_u64()].frame.width }
+        ui_host.Frame { x: if !aside.is_empty() && h.views[aside[0].to_u64()].frame.x <= 0.0 { used } else { 0.0 }, y: 0.0, width: size.width - used, height: size.height }
+    } else { h.views[pages[pages.len() - 1].to_u64()].frame }
+    if h.fit_deck(h.decks[i].control, main) { changed = true }
+    if h.decks[i].side is .Some(side) && !aside.is_empty() && h.fit_deck(side, h.views[aside[0].to_u64()].frame) { changed = true }
+    h.decks[i].shown = true
+    changed
+}
+
+/// The page comes out of the box that leads to it, while that is there, and goes back into it.
+fn UIKitHost.lead_out(mut h: UIKitHost, k: u64) needs { Kit } {
+    let moves = h.leaves[k].look.moves
+    if moves != h.leaves[k].moves {
+        h.leaves[k].moves = moves
+        let page = h.leaves[k].holder.to<uikit.UiViewController>()
+        // UIKit moves the page by itself when its button is pressed, also one that is to be there at once. This is the shortest it has.
+        let fade = uikit.UiViewControllerTransition.cross_dissolve_transition()
+        page.set_preferred_transition(if moves == .System { .None } else { .Some(fade.get()) })
+        fade.release()
+        let still = foundation.NsString.from_str(STILL)
+        page.set_restoration_identifier(if moves == .Still { .Some(still.get()) } else { .None })
+        still.release()
+    }
+    let from = h.leaves[k].look.from.clone()
+    let free = !(h.leaves[k].look.bar is .Some(b) && b.holds)
+    let gate: Option<(objc.Ref, bool)> = .None
+    if !from.is_empty() { for (node, to) in h.gates { if to == from && in_window(h.views[node.to_u64()].top) { gate = .Some((h.views[node.to_u64()].top, free)) } } }
+    // Under another page the box is in no window, and it is still the one.
+    if gate is .None && h.leaves[k].gate is .Some((old, was)) && !from.is_empty() && h.gates.any({ g => g.1 == from && h.views[g.0.to_u64()].top == old }) {
+        if was == free { return }
+        gate = .Some((old, free))
+    }
+    if gate == h.leaves[k].gate { return }
+    let page = h.leaves[k].holder.to<uikit.UiViewController>()
+    if gate is .Some((v, free)) {
+        let _ = objc.Objects.retain(v)
+        let options = uikit.UiZoomTransitionOptions.new()
+        if !free { options.get().set_interactive_dismiss_should_begin(.Some(uikit.Blocks.of_object_to_bool({ _ => false }))) }
+        let zoom = uikit.UiViewControllerTransition.zoom_with_options_source_view_provider(.Some(options.get()), uikit.Blocks.of_object_to_optional({ _ => .Some(v) }))
+        page.set_preferred_transition(.Some(zoom.get()))
+        zoom.release()
+        options.release()
+    } else { page.set_preferred_transition(.None) }
+    if h.leaves[k].gate is .Some((old, _)) { objc.Objects.release(old) }
+    h.leaves[k].gate = gate
+}
+
+fn fit_control(control: objc.Ref, at: ui_host.Frame) -> bool needs { Kit } {
+    let .Some(v) = holder_view(control) else { return false }
+    let now = v.frame()
+    if now.origin.x == at.x && now.origin.y == at.y && now.size.width == at.width && now.size.height == at.height { return false }
+    v.set_frame(objc.CgRect.new(at.x, at.y, at.width, at.height))
+    v.layout_if_needed()
+    true
+}
+
+fn UIKitHost.fit_deck(mut h: UIKitHost, control: objc.Ref, at: ui_host.Frame) -> bool needs { Kit } {
+    let began = std.perf.now_ns()
+    let moved = fit_control(control, at)
+    if moved { h.page_times.fitted.add(std.perf.now_ns() - began) }
+    moved
+}
+
+fn holders(list: foundation.NsArray) -> Vec<objc.Ref> needs { Kit } { [kept(list.object_at_index(k)).handle() for k in 0..list.count()] }
+
+fn UIKitHost.has_any(h: UIKitHost, nav: objc.Ref, nodes: [u32]) -> bool needs { Kit } {
+    let all = nav.to<uikit.UiNavigationController>().view_controllers()
+    let has = holders(all.get())
+    all.release()
+    nodes.any({ n => h.leaf_at(n) is .Some(k) && has.contains(h.leaves[k].holder) })
+}
+
+/// Written on a page that is there and gone at once: the controller stays for a moment when the app has let go of its node.
+const STILL: str = "still"
+fn is_still(holder: objc.Ref) -> bool needs { Kit } { kept_some(holder.to<uikit.UiViewController>().restoration_identifier()) is .Some(s) && s.to_str() == STILL }
+
+fn is_blank(holder: objc.Ref) -> bool needs { Kit } { holder_view(holder) is .Some(v) && v.tag() == BLANK }
+
+/// The pages of `nav` are to be `nodes`. Not while it moves some: it tells when it is done.
+fn UIKitHost.put_pages(mut h: UIKitHost, nav: objc.Ref, nodes: [u32], moving: bool) -> bool needs { Kit } {
+    let n = nav.to<uikit.UiNavigationController>()
+    let want: Vec<objc.Ref> = []
+    for node in nodes { if h.leaf_at(node) is .Some(k) { want.push(h.leaves[k].holder) } }
+    let last: Option<u64> = if nodes.is_empty() { .None } else { h.leaf_at(nodes[nodes.len() - 1]) }
+    let foot = last is .Some(k) && h.leaves[k].look.bar is .Some(b) && b.items.any({ t => t.place == .Bottom })
+    let all = n.view_controllers()
+    let has = holders(all.get())
+    all.release()
+    let same = if want.is_empty() { has.all(is_blank) } else { has == want }
+    if same {
+        // The page may have a bar now, or none. While it moves the delegate sees to that.
+        let bare = last is .Some(k) && h.leaves[k].look.bar is .None
+        if last is .Some(_) && n.is_navigation_bar_hidden() != bare && kept_some(nav.to<uikit.UiViewController>().transition_coordinator()) is .None { n.set_navigation_bar_hidden_animated(bare, moving); return true }
+        if n.is_toolbar_hidden() == foot { n.set_toolbar_hidden_animated(!foot, moving); return true }
+        return false
+    }
+    if kept_some(nav.to<uikit.UiViewController>().transition_coordinator()) is .Some(_) { return false }
+    let list = foundation.NsMutableArray.new()
+    for w in want { list.get().add_object(w.to<foundation.NsObject>()) }
+    if want.is_empty() {
+        // With none at all UIKit tells the delegate of a page that is nil.
+        let none = uikit.UiViewController.new()
+        if holder_view(none.handle()) is .Some(v) { v.set_tag(BLANK) }
+        list.get().add_object(none.handle().to<foundation.NsObject>())
+        none.release()
+    }
+    // Of a page that comes, or of the one that goes.
+    let by: Option<objc.Ref> = if want.is_empty() || has.is_empty() { .None } else if !has.contains(want[want.len() - 1]) { .Some(want[want.len() - 1]) } else { .Some(has[has.len() - 1]) }
+    let animated = moving && !want.is_empty() && !(by is .Some(p) && is_still(p)) && !uikit.ui_accessibility_is_reduce_motion_enabled()
+    let began = std.perf.now_ns()
+    n.set_view_controllers_animated(list.get().as_ns_array(), animated)
+    list.release()
+    if last is .Some(k) { n.set_navigation_bar_hidden_animated(h.leaves[k].look.bar is .None, animated) }
+    if n.is_toolbar_hidden() == foot { n.set_toolbar_hidden_animated(!foot, animated) }
+    h.page_times.put += std.perf.now_ns() - began
+    if holder_view(nav) is .Some(v) { h.page_times.handed.add(lay_out_now(v)) }
+    true
+}
+
+fn UIKitHost.settle_tabs(mut h: UIKitHost, i: u64) -> bool needs { Kit, std.Unsafe } {
+    let c = h.decks[i].control.to<uikit.UiTabBarController>()
+    let box = h.views[h.decks[i].node.to_u64()].body
+    let list = foundation.NsMutableArray.new()
+    let want: Vec<objc.Ref> = []
+    for n in h.decks[i].leaves {
+        let .Some(k) = h.leaf_at(n) else { continue }
+        h.dress_leaf(k)
+        want.push(h.leaves[k].holder)
+        list.get().add_object(h.leaves[k].holder.to<foundation.NsObject>())
+    }
+    let changed = false
+    let has: Vec<objc.Ref> = match move c.view_controllers() { .Some(a) => { let has = holders(a.get()); a.release(); has }, .None => [] }
+    if has != want { c.set_view_controllers_animated(.Some(list.get().as_ns_array()), false); changed = true }
+    list.release()
+    let now = h.decks[i].now
+    if now < want.len() && c.selected_index() != now { c.set_selected_index(now); changed = true }
+    let size = box.to<uikit.UiView>().bounds().size
+    if h.fit_deck(h.decks[i].control, ui_host.Frame { x: 0.0, y: 0.0, width: size.width, height: size.height }) { changed = true }
+    h.decks[i].shown = true
+    changed
+}
+
+/// What the app says of a page goes into its bar, or its tab.
+fn UIKitHost.dress_leaf(mut h: UIKitHost, k: u64) needs { Kit, std.Unsafe } {
+    if !h.leaves[k].fresh { return }
+    let began = std.perf.now_ns()
+    h.dress_fresh(k)
+    h.page_times.dress += std.perf.now_ns() - began
+}
+
+fn UIKitHost.dress_fresh(mut h: UIKitHost, k: u64) needs { Kit, std.Unsafe } {
+    h.leaves[k].fresh = false
+    let look = ui_host.PageLook.read(h.leaves[k].written)
+    let was = std.mem.replace(mut h.leaves[k].look, look.clone())
+    h.seek_in(k)
+    // While the user types nothing else in the bar is made anew: a menu may be open.
+    if look.bar is .Some(b) && b.search is .Some(s) && was.bar is .Some(o) && o.search is .Some(_) {
+        let same = searching(was, s)
+        if same == look { return }
+    }
+    let holder = h.leaves[k].holder.to<uikit.UiViewController>()
+    if holder_view(h.leaves[k].holder) is .Some(v) { v.set_tag(if look.bar is .None { BARE } else { 0 }) }
+    for it in std.mem.take(mut h.leaves[k].items) { objc.Objects.release(it.0) }
+    let .Some(bar) = look.bar else { return }
+    let title = foundation.NsString.from_str(bar.title)
+    defer title.release()
+    if !look.icon.is_empty() {
+        let image = h.icon_image(look.icon, 24.0)
+        let item = uikit.UiTabBarItem.with_title_image_tag(.Some(title.get()), match image { .Some(p) => .Some(p.to<uikit.UiImage>()), .None => .None }, 0)
+        if look.badge is .Some(b) {
+            let says = foundation.NsString.from_str(b)
+            item.get().set_badge_value(.Some(says.get()))
+            says.release()
+        }
+        holder.set_tab_bar_item(.Some(item.get()))
+        item.release()
+        if image is .Some(p) { objc.Objects.release(p) }
+        return
+    }
+    let item = kept(holder.navigation_item())
+    item.set_title(.Some(title.get()))
+    let below = foundation.NsString.from_str(bar.subtitle)
+    // Older systems have no place for it.
+    try { provide { objc.Os26.Checked } { item.set_subtitle(if bar.subtitle.is_empty() { .None } else { .Some(below.get()) }) } } catch { objc.TooOld { .. } => { let _ = below.get() } }
+    below.release()
+    item.set_large_title_display_mode(if bar.large { .Always } else { .Never })
+    if bar.holds && !h.is_lowest(h.leaves[k].node) {
+        let teller = h.teller(h.leaves[k].node)
+        let id = foundation.NsString.from_str(ui_host.BAR_BACK)
+        let none = foundation.NsString.from_str("")
+        let asks = uikit.UiAction.action_with_title(none.get(), .None, .Some(id.get()), uikit.Blocks.of_object({ a => chose(teller, a) }))
+        item.set_back_action(.Some(asks.get()))
+        asks.release()
+        none.release()
+        id.release()
+    } else { item.set_back_action(.None) }
+    let (left, right, foot, middle) = (foundation.NsMutableArray.new(), foundation.NsMutableArray.new(), foundation.NsMutableArray.new(), foundation.NsMutableArray.new())
+    // The bar of a phone has no room between the title and its end.
+    let roomy = kept(uikit.UiDevice.current_device()).user_interface_idiom() == .Pad
+    if look.closes {
+        let x = uikit.UiBarButtonItem.with_bar_button_system_item_target(.Close, .Some(h.target.to<foundation.NsObject>()), .Some(objc.Objects.selector(FIRE)))
+        left.get().add_object(x.handle().to<foundation.NsObject>())
+        h.leaves[k].items.push((x.into_ref(), ui_host.PAGE_CLOSES.clone()))
+    }
+    // From the right edge inwards.
+    let ends: Vec<objc.Ref> = []
+    for one in bar.items {
+        let alike: Vec<ui_host.BarItem> = if one.side_by_side { one.within.clone() } else { [one.clone()] }
+        for b in alike {
+            let made = h.bar_item(k, b)
+            match one.place {
+                .Leading => left.get().add_object(made.to<foundation.NsObject>())
+                .Bottom => {
+                    if foot.get().as_ns_array().count() > 0 { let gap = uikit.UiBarButtonItem.flexible_space_item(); foot.get().add_object(gap.handle().to<foundation.NsObject>()); gap.release() }
+                    foot.get().add_object(made.to<foundation.NsObject>())
+                }
+                .Center if roomy => middle.get().add_object(made.to<foundation.NsObject>())
+                _ => ends.push(made)
+            }
+        }
+    }
+    let e = ends.len()
+    while e > 0 { e -= 1; right.get().add_object(ends[e].to<foundation.NsObject>()) }
+    item.set_left_items_supplement_back_button(true)
+    item.set_left_bar_button_items(.Some(left.get().as_ns_array()))
+    item.set_right_bar_button_items(.Some(right.get().as_ns_array()))
+    holder.set_toolbar_items(.Some(foot.get().as_ns_array()))
+    if roomy {
+        // Only as an editor it has a middle; then the title is at its start.
+        let groups = foundation.NsMutableArray.new()
+        if middle.get().as_ns_array().count() > 0 {
+            let group = uikit.UiBarButtonItemGroup.fixed_group_with_representative_item(.None, middle.get().as_ns_array())
+            groups.get().add_object(group.handle().to<foundation.NsObject>())
+            group.release()
+        }
+        item.set_style(if groups.get().as_ns_array().count() > 0 { .Editor } else { .Navigator })
+        item.set_center_item_groups(groups.get().as_ns_array())
+        groups.release()
+    }
+    middle.release()
+    left.release()
+    right.release()
+    foot.release()
+}
+
+fn UIKitHost.bar_item(mut h: UIKitHost, k: u64, b: ui_host.BarItem) -> objc.Ref needs { Kit, std.Unsafe } {
+    let said = foundation.NsString.from_str(b.label)
+    defer said.release()
+    let (target, action) = (h.target.to<foundation.NsObject>(), objc.Objects.selector(FIRE))
+    let style: uikit.UiBarButtonItemStyle = if b.strong { .Prominent } else { .Plain }
+    let made = match h.icon_image(b.icon, 24.0) {
+        .Some(image) => {
+            let one = uikit.UiBarButtonItem.with_image_style(.Some(image.to<uikit.UiImage>()), style, .Some(target), .Some(action))
+            objc.Objects.release(image)
+            uikit.ns_object_set_accessibility_label(one.handle().to<foundation.NsObject>(), .Some(said.get()))
+            one
+        }
+        .None => uikit.UiBarButtonItem.with_title_style(.Some(said.get()), style, .Some(target), .Some(action))
+    }
+    made.handle().to<uikit.UiBarItem>().set_enabled(!b.disabled)
+    if b.on_now { made.get().set_selected(true) }
+    if !b.within.is_empty() {
+        // With something else to do it would only open for a finger that rests.
+        made.get().set_target(.None)
+        made.get().set_action(.None)
+        let menu = h.menu_of(h.leaves[k].node, b.within)
+        made.get().set_menu(.Some(menu.get()))
+        menu.release()
+    }
+    let r = made.into_ref()
+    h.leaves[k].items.push((r, b.id.clone()))
+    r
+}
+
+fn UIKitHost.menu_of(h: UIKitHost, node: u32, items: [ui_host.BarItem]) -> objc.Owned<uikit.UiMenu> needs { Kit, std.Unsafe } {
+    let all = foundation.NsMutableArray.new()
+    let teller = h.teller(node)
+    for b in items {
+        let title = foundation.NsString.from_str(b.label)
+        let image = h.icon_image(b.icon, 20.0)
+        let shown: Option<view uikit.UiImage> = match image { .Some(p) => .Some(p.to<uikit.UiImage>()), .None => .None }
+        if b.within.is_empty() {
+            let id = foundation.NsString.from_str(b.id)
+            let action = uikit.UiAction.action_with_title(title.get(), shown, .Some(id.get()), uikit.Blocks.of_object({ a => chose(teller, a) }))
+            id.release()
+            if b.disabled { action.get().set_attributes(std.Flags.of(uikit.UiMenuElementAttributes.Disabled)) }
+            if b.on_now { action.get().set_state(.On) }
+            all.get().add_object(action.get().as_ns_object())
+            action.release()
+        } else {
+            let inner = h.menu_of(node, b.within)
+            let children = inner.get().children()
+            let sub = uikit.UiMenu.menu_with_title(title.get(), children.get())
+            children.release()
+            inner.release()
+            all.get().add_object(sub.get().as_ns_object())
+            sub.release()
+        }
+        if image is .Some(p) { objc.Objects.release(p) }
+        title.release()
+    }
+    let menu = uikit.UiMenu.menu_with_children(all.get().as_ns_array())
+    all.release()
+    menu
+}
+
+/// A symbol of the system or an outline of the app, in the color of where it is shown. The reference is the caller's.
+fn UIKitHost.icon_image(h: UIKitHost, icon: str, side: f64) -> Option<objc.Ref> needs { Kit } {
+    let .Some(verbs) = ui_host.outline_read(icon) else { return match move symbol(icon) { .Some(s) => .Some(s.into_ref()), .None => .None } }
+    let d = ui_host.Drawing {}
+    d.view_box(24.0, 24.0)
+    d.stroke(.Path(verbs), ui_host.Pen { width: 1.75, cap: .Round, join: .Round })
+    let scale = h.scale()
+    let .Some(cg) = ui_paint_ca.picture_of(d, side, side, scale, 0x000000FFu32) { _, _ => } else { return .None }
+    let plain = uikit.UiImage.with_cg_image_scale(cg.get(), scale, .Up)
+    cg.release()
+    let made = plain.get().image_with_rendering_mode(.AlwaysTemplate)
+    plain.release()
+    .Some(made.into_ref())
+}
+
+/// What a button in the bar of a page, or a container, says, if `raw` in the queue is one.
+fn UIKitHost.hear_deck(mut h: UIKitHost, raw: objc.Ref) -> Option<(u32, ui_core.HostEvent)> needs { Kit } {
+    for l in h.leaves {
+        if l.seeks == .Some(raw) {
+            let words = words_of(raw)
+            // It tells also when it opens, and of what it was given.
+            if l.look.bar is .Some(b) && b.search is .Some(s) && s.text == words { return .None }
+            return .Some((l.node, .Custom(ui_host.PAGE_HIT.clone(), [.Str("${ui_host.PAGE_SEEKS}$words")])))
+        }
+    }
+    for l in h.leaves { for it in l.items { if it.0 == raw { return .Some((l.node, .Custom(ui_host.PAGE_HIT.clone(), [.Str(it.1.clone())]))) } } }
+    for i in 0..h.decks.len() {
+        let d = h.decks[i]
+        if d.control != raw { continue }
+        if d.tabs {
+            let now = raw.to<uikit.UiTabBarController>().selected_index()
+            // Once more the one that is seen: back to its first page, and there up to where that begins.
+            if now == d.now && now < d.leaves.len() && !h.has_more(d.leaves[now]) { h.rise(d.leaves[now]); return .None }
+            return .Some((d.node, .Custom(ui_host.PAGES_SHOWN.clone(), [.Num(now.to_f64())])))
+        }
+        let all = raw.to<uikit.UiNavigationController>().view_controllers()
+        let left = all.get().count()
+        all.release()
+        let beside: u64 = 0
+        for n in d.leaves { if h.leaf_at(n) is .Some(k) && h.leaves[k].look.aside { beside += 1 } }
+        let (node, was) = (d.node, d.told)
+        let now: Option<u64> = if left == 0 || left + beside >= d.leaves.len() { .None } else { .Some(left + beside) }
+        h.decks[i].told = now
+        let .Some(n) = now else { return .None }
+        return if was == now { .None } else { .Some((node, .Custom(ui_host.PAGES_SHOWN.clone(), [.Num(n.to_f64())]))) }
+    }
+    .None
+}
+
+/// Whether pages lie over the first one in the page `node`.
+fn UIKitHost.has_more(h: UIKitHost, node: u32) -> bool needs { Kit } {
+    let ground = h.views[node.to_u64()].top.to<uikit.UiView>()
+    for d in h.decks {
+        if d.tabs || !h.views[d.node.to_u64()].top.to<uikit.UiView>().is_descendant_of_view(ground) { continue }
+        let many: u64 = 0
+        for n in d.leaves { if h.leaf_at(n) is .Some(k) && !h.leaves[k].look.aside { many += 1 } }
+        if many > 1 { return true }
+    }
+    false
+}
+
+/// What scrolls in the page `node` goes to where it begins.
+fn UIKitHost.rise(h: UIKitHost, node: u32) needs { Kit } {
+    let .Some(s) = first_reel(h.views[node.to_u64()].top.to<uikit.UiView>(), 0) else { return }
+    let (now, top) = (s.content_offset(), -s.adjusted_content_inset().top)
+    if now.y > top { s.set_content_offset_animated(objc.CgPoint.new(now.x, top), !uikit.ui_accessibility_is_reduce_motion_enabled()) }
+}
+
+/// How far the bars cover each page that is on the screen, from the top and then clockwise.
+fn UIKitHost.page_edges(mut h: UIKitHost) -> Vec<(u32, taffy.Edges)> needs { Kit, std.Unsafe } {
+    let out: Vec<(u32, taffy.Edges)> = []
+    let covered: Vec<f64> = []
+    for i in 0..h.leaves.len() { covered.push(if holder_view(h.leaves[i].holder) is .Some(v) && kept_some(v.window()) is .Some(_) { h.covered(v) } else { 0.0 }) }
+    let i = 0u64
+    for l in mut h.leaves {
+        let keys = covered[i]
+        i += 1
+        let .Some(v) = holder_view(l.holder) else { continue }
+        if kept_some(v.window()) is .None { continue }
+        let safe = v.safe_area_insets()
+        let top = safe.top
+        if l.look.bar is .Some(b) && b.behind {
+            if follow(l.holder.to<uikit.UiViewController>(), v, if b.large { .Some(h.target) } else { .None }) is .Some(took) { h.page_times.titles.add(took) }
+            if b.large {
+                let wide = v.bounds().size.width
+                l.tall = if l.wide == wide { top.max(l.tall) } else { top }
+                l.wide = wide
+                top = l.tall
+            }
+        }
+        out.push((l.node, taffy.Edges { top, right: safe.right, bottom: safe.bottom.max(keys), left: safe.left }))
+    }
+    out
+}
+
+/// The bars go by how far this page is scrolled: by the first thing in it that scrolls, if that is all of the page.
+/// `target` hears when it comes to rest, for a large title. Returns how long UIKit laid out for it, if it had to.
+fn follow(page: uikit.UiViewController, ground: uikit.UiView, target: Option<objc.Ref>) -> Option<u64> needs { Kit } {
+    let reel: Option<uikit.UiScrollView> = match first_reel(ground, 0) {
+        .Some(s) => {
+            let v = s.handle().to<uikit.UiView>()
+            let (f, all) = (v.convert_rect_to_view(v.bounds(), .Some(ground)), ground.bounds().size)
+            if f.origin.y <= 0.5 && f.size.width >= all.width * 0.9 && f.size.height >= all.height * 0.9 { .Some(s) } else { .None }
+        }
+        .None => .None
+    }
+    let was = kept_some(page.content_scroll_view_for_edge(std.Flags.of(uikit.NsDirectionalRectEdge.Top)))
+    if address_of(reel) == address_of(was) { return .None }
+    let edges = std.Flags.of(uikit.NsDirectionalRectEdge.Top).with(.Bottom)
+    if reel is .Some(s) {
+        if target is .Some(t) && kept_some(s.delegate()) is .None { s.set_delegate(.Some(t.to<foundation.NsObject>())) }
+        page.set_content_scroll_view(.Some(s), edges)
+        // A bar that was there before it knew what scrolls is a small one until it is measured again.
+        if target is .Some(_) && s.content_offset().y <= 0.0 && kept_some(page.navigation_controller()) is .Some(n) {
+            kept(n.navigation_bar()).handle().to<uikit.UiView>().size_to_fit()
+            if holder_view(n.handle()) is .Some(all) { all.set_needs_layout(); return .Some(lay_out_now(all)) }
+        }
+    } else { page.set_content_scroll_view(.None, edges) }
+    .None
+}
+
+/// How much higher the bar is with a large title: UIKit's own number.
+const LARGER: f64 = 52.0
+
+/// The title is large or it is not: a page does not rest in between. UIKit decides that when the finger is gone, and the page goes along.
+fn rests(on: objc.Ref) needs { uikit.UIKit, std.Unsafe } {
+    let y = on.to<uikit.UiScrollView>().content_offset().y
+    if y <= 0.0 || y >= LARGER { return }
+    let _ = objc.Objects.retain(on)
+    foundation.NsTimer.scheduled_timer_with_time_interval_repeats(0.05, false, foundation.Blocks.of_object({ _ =>
+        goes_along(on.to<uikit.UiScrollView>())
+        objc.Objects.release(on)
+    })).release()
+}
+
+fn goes_along(s: uikit.UiScrollView) needs { uikit.UIKit } {
+    let at = s.content_offset()
+    if s.is_dragging() || at.y <= 0.0 || at.y >= LARGER { return }
+    let up = kept_some(s.handle().to<uikit.UiResponder>().next_responder())
+    while up is .Some(r) {
+        if kept_some(uikit.UiNavigationController.downcast(r.handle().to<foundation.NsObject>())) is .Some(n) {
+            let high = kept(n.navigation_bar()).handle().to<uikit.UiView>().bounds().size.height
+            let most = s.content_size().height - s.handle().to<uikit.UiView>().bounds().size.height
+            s.set_content_offset_animated(objc.CgPoint.new(at.x, if high > 44.0 + LARGER / 2.0 || most < LARGER { 0.0 } else { LARGER }), true)
+            return
+        }
+        up = kept_some(r.next_responder())
+    }
+}
+
+fn address_of(s: Option<uikit.UiScrollView>) -> u64 { match s { .Some(s) => s.handle().address(), .None => 0 } }
+
+fn first_reel(v: uikit.UiView, depth: u64) -> Option<uikit.UiScrollView> needs { Kit } {
+    if depth > 12 { return .None }
+    let all = kept(v.subviews())
+    for i in 0..all.count() {
+        let one = kept(all.object_at_index(i))
+        if kept_some(uikit.UiScrollView.downcast(one)) is .Some(s) { return .Some(s) }
+        if first_reel(one.handle().to<uikit.UiView>(), depth + 1) is .Some(s) { return .Some(s) }
+    }
+    .None
+}
+
+/// The part of the target of everything that hears of the containers, a class of its own as `gesture_class` is.
+fn deck_class() -> objc.ObjcClass needs { Kit, std.Unsafe } {
+    if objc.Runtime.get_class(c"BloodUiDecks") is .Some(cls) { return cls }
+    // Made before, in `UIKitHost.new`.
+    let base = objc.Runtime.get_class(c"BloodUiBoards") ?? foundation.SysO.ns_object_class()
+    let c = objc.Subclass.new("BloodUiDecks", base)
+    hears_decks(mut c)
+    finished(move c, base)
+}
+
+/// The target hears when a container begins to show another page by itself, and when it is done.
+fn hears_decks(mut c: objc.Subclass) needs { Kit, std.Unsafe } {
+    let _ = uikit.UiNavigationControllerDelegate.adopt(mut c)
+    let _ = uikit.UiTabBarControllerDelegate.adopt(mut c)
+    let _ = uikit.UiScrollViewDelegate.adopt(mut c)
+    let _ = uikit.UiSearchResultsUpdating.adopt(mut c)
+    uikit.UiSearchResultsUpdating.on_update_search_results_for_search_controller(mut c, uikit.Bodies.of_object(|this, seeks| enqueue(this, seeks)))
+    uikit.UiNavigationControllerDelegate.on_navigation_controller_will_show_view_controller(mut c, uikit.Bodies.of_object_object_bool(|this, nav, page, animated| {
+        let bare = holder_view(page) is .Some(v) && v.tag() == BARE
+        nav.to<uikit.UiNavigationController>().set_navigation_bar_hidden_animated(bare, animated)
+        // Under a finger it may still come back.
+        let led = kept_some(nav.to<uikit.UiViewController>().transition_coordinator()) is .Some(t) && t.handle().to<uikit.UiViewControllerTransitionCoordinatorContext>().is_interactive()
+        if !led { enqueue(this, nav) }
+    }))
+    uikit.UiNavigationControllerDelegate.on_navigation_controller_did_show_view_controller(mut c, uikit.Bodies.of_object_object_bool(|this, nav, _, _| enqueue(this, nav)))
+    uikit.UiScrollViewDelegate.on_scroll_view_did_end_dragging(mut c, uikit.Bodies.of_object_bool(|_, reel, runs_on| { if !runs_on { rests(reel) } }))
+    uikit.UiScrollViewDelegate.on_scroll_view_did_end_decelerating(mut c, uikit.Bodies.of_object(|_, reel| rests(reel)))
+    uikit.UiTabBarControllerDelegate.on_tab_bar_controller_did_select_view_controller(mut c, uikit.Bodies.of_object_object(|this, tabs, _| enqueue(this, tabs)))
+}
+
+/// The same page, and this is in its search field.
+fn searching(p: ui_host.PageLook, s: ui_host.Search) -> ui_host.PageLook {
+    let out = p.clone()
+    if out.bar is .Some(b) { out.bar = .Some(ui_host.Bar { search: .Some(s.clone()), ..b.clone() }) }
+    out
+}
+
+/// The field to search in this page. UIKit has its own place for it.
+fn UIKitHost.seek_in(mut h: UIKitHost, k: u64) needs { Kit, std.Unsafe } {
+    let holder = h.leaves[k].holder.to<uikit.UiViewController>()
+    let want: Option<ui_host.Search> = match h.leaves[k].look.bar { .Some(b) => match b.search { .Some(s) => .Some(s.clone()), .None => .None }, .None => .None }
+    let .Some(s) = want else {
+        let gone = std.mem.replace(mut h.leaves[k].seeks, .None)
+        if gone is .Some(c) {
+            kept(holder.navigation_item()).set_search_controller(.None)
+            c.to<uikit.UiSearchController>().set_search_results_updater(.None)
+            objc.Objects.release(c)
+        }
+        return
+    }
+    let c = match h.leaves[k].seeks {
+        .Some(c) => c
+        .None => {
+            let ref = uikit.UiSearchController.with_search_results_controller(.None).into_ref()
+            let made = ref.to<uikit.UiSearchController>()
+            made.set_obscures_background_during_presentation(false)
+            // It goes with the page, also when the user goes on to another one while it is open.
+            holder.set_defines_presentation_context(true)
+            kept(holder.navigation_item()).set_search_controller(.Some(made))
+            // UIKit hides it until the page is pulled down, which not every page can be.
+            kept(holder.navigation_item()).set_hides_search_bar_when_scrolling(false)
+            made.set_search_results_updater(.Some(h.target.to<foundation.NsObject>()))
+            h.leaves[k].seeks = .Some(ref)
+            ref
+        }
+    }
+    let field = kept(c.to<uikit.UiSearchController>().search_bar())
+    let hint = foundation.NsString.from_str(s.hint)
+    field.set_placeholder(if s.hint.is_empty() { .None } else { .Some(hint.get()) })
+    hint.release()
+    if words_of(c) != s.text {
+        let text = foundation.NsString.from_str(s.text)
+        field.set_text(.Some(text.get()))
+        text.release()
+    }
+}
+
+fn words_of(seeks: objc.Ref) -> str needs { Kit } {
+    let field = kept(seeks.to<uikit.UiSearchController>().search_bar())
+    let .Some(text) = field.text() else { return "" }
+    let out = text.get().to_str()
+    text.release()
+    out
+}
+
+/// Whether nothing is before the page where it is. UIKit would make a button for the way back all the same.
+fn UIKitHost.is_lowest(h: UIKitHost, node: u32) -> bool {
+    for d in h.decks {
+        for n in d.leaves { if h.leaf_at(n) is .Some(k) && !ui_host.PageLook.read(h.leaves[k].written).aside { if n == node { return true }; break } }
+    }
+    false
+}
+
+/// Whether the page on top is not to be left just so.
+fn UIKitHost.is_held(h: UIKitHost, d: Deck) -> bool {
+    let last = false
+    for n in d.leaves { if h.leaf_at(n) is .Some(k) && !h.leaves[k].look.aside { last = h.leaves[k].look.bar is .Some(b) && b.holds } }
+    last
+}
+
+/// UIKit lets no finger lead back where its bar is hidden. From such a page the target says when one may, and else UIKit again.
+fn UIKitHost.lend_back(mut h: UIKitHost, i: u64) needs { Kit } {
+    let n = h.decks[i].control.to<uikit.UiNavigationController>()
+    let bare = false
+    for l in h.decks[i].leaves { if h.leaf_at(l) is .Some(k) && !h.leaves[k].look.aside { bare = h.leaves[k].look.bar is .None } }
+    if bare == !h.decks[i].lent.is_empty() { return }
+    if !bare {
+        for (by, was) in std.mem.take(mut h.decks[i].lent) { by.to<uikit.UiGestureRecognizer>().set_delegate(.Some(was.to<foundation.NsObject>())) }
+        return
+    }
+    let all: Vec<objc.Ref> = []
+    if kept_some(n.interactive_pop_gesture_recognizer()) is .Some(g) { all.push(g.handle()) }
+    if content_pop(n) is .Some(g) { all.push(g) }
+    for by in all {
+        let g = by.to<uikit.UiGestureRecognizer>()
+        let .Some(was) = kept_some(g.delegate()) else { continue }
+        h.decks[i].lent.push((by, was.handle()))
+        g.set_delegate(.Some(h.target.to<foundation.NsObject>()))
+    }
+}
+
+/// The gesture that leads back from anywhere in a page, since iOS 26.
+fn content_pop(n: uikit.UiNavigationController) -> Option<objc.Ref> needs { uikit.UIKit, objc.NotTvOs } {
+    try { provide { objc.Os26.Checked } { match kept_some(n.interactive_content_pop_gesture_recognizer()) { .Some(g) => .Some(g.handle()), .None => .None } } } catch { objc.TooOld { .. } => .None }
+}
+
+/// A page that came out of a box is in a stack further in: its own fingers lead it back, and those of `d`, which know nothing of that, would
+/// take the page away it is in.
+fn UIKitHost.zooms_within(h: UIKitHost, d: Deck) -> bool needs { Kit } {
+    let around = h.views[d.node.to_u64()].top.to<uikit.UiView>()
+    for e in h.decks {
+        if e.tabs || e.node == d.node || e.leaves.is_empty() { continue }
+        let .Some(k) = h.leaf_at(e.leaves[e.leaves.len() - 1]) else { continue }
+        let on = h.views[e.node.to_u64()].top
+        if h.leaves[k].gate is .Some(_) && in_window(on) && on.to<uikit.UiView>().is_descendant_of_view(around) { return true }
+    }
+    false
+}
+
+fn UIKitHost.pop_page(h: UIKitHost) -> bool needs { Kit } {
+    // One in a page of another is made after it.
+    for i in 0..h.decks.len() {
+        let d = h.decks[h.decks.len() - 1 - i]
+        if d.tabs || !in_window(h.views[d.node.to_u64()].body) { continue }
+        if kept_some(d.control.to<uikit.UiNavigationController>().pop_view_controller_animated(true)) is .Some(_) { return true }
+    }
+    false
+}
+
+/// `own` is what goes back now of what the app draws. Where that is seen it does, before the page of a container it is in; the others go
+/// back as UIKit has it. Whether the app does.
+fn UIKitHost.lead_pages(mut h: UIKitHost, own: Option<u32>) -> bool needs { Kit } {
+    h.hold_sheets()
+    let first = false
+    let who: Option<uikit.UiView> = match own { .Some(node) => .Some(h.views[node.to_u64()].top.to<uikit.UiView>()), .None => .None }
+    // One in a page that is covered is in no window.
+    if who is .Some(v) && kept_some(v.window()) is .Some(_) { first = true }
+    for i in 0..h.decks.len() { if !h.decks[i].tabs { h.lend_back(i) } }
+    for d in h.decks {
+        if d.tabs { continue }
+        let waits = h.is_held(d) || h.zooms_within(d) || first && who is .Some(v) && v.is_descendant_of_view(h.views[d.node.to_u64()].top.to<uikit.UiView>())
+        let n = d.control.to<uikit.UiNavigationController>()
+        if kept_some(n.interactive_pop_gesture_recognizer()) is .Some(g) && g.is_enabled() == waits { g.set_enabled(!waits) }
+        try { provide { objc.Os26.Checked } { if kept_some(n.interactive_content_pop_gesture_recognizer()) is .Some(g) && g.is_enabled() == waits { g.set_enabled(!waits) } } } catch { objc.TooOld { .. } => continue }
+    }
+    first
+}

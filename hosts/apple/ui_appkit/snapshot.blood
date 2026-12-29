@@ -1,0 +1,131 @@
+/// Pictures of what the views show, without showing a window.
+namespace ui_appkit
+
+/// How many pixels a point of a snapshot has to a side, on every display.
+const SNAPSHOT_SCALE: f64 = 2.0
+
+/// Write what the views show to a PNG file in sRGB, at this window size and without showing a window. The graphics
+/// processor draws them, as on the screen; false where there is none or the file cannot be written.
+pub fn snapshot(path: str, width: f64, height: f64) -> bool needs { Kit, Views } {
+    let .Some((pixels, w, h)) = picture(width, height) else { return false }
+    write_png(path, pixels, w, h)
+}
+
+/// The pixels of all views from the bottom row up, and how many there are to a row and a column.
+fn picture(width: f64, height: f64) -> Option<(Vec<u8>, u64, u64)> needs { Kit, Views } {
+    // AppKit fills the layers of what is in a window.
+    let v = Views.root().to<appkit.NsView>()
+    let own = kept_some(v.window())
+    let stage = match own { .Some(w) => w.handle(), .None => open_window("", width, height) }
+    v.set_frame_size(objc.CgSize.new(width, height))
+    v.layout_subtree_if_needed()
+    Views.settle_pictures()
+    let all = layer_of(v.handle())
+    sharpen(all)
+    v.display_if_needed()
+    quartzcore.CaTransaction.flush()
+    // What the GPU drew is there from the next frame of the display on.
+    if Views.has_metal() { foundation.NsThread.sleep_for_time_interval(0.05) }
+    // A layer is drawn in one place only, and the window has these.
+    stage.to<appkit.NsWindow>().set_content_view(.None)
+    let (w, h) = (std.f64.ceil(width * SNAPSHOT_SCALE), std.f64.ceil(height * SNAPSHOT_SCALE))
+    let was = all.affine_transform()
+    all.set_affine_transform(coregraphics.CgAffineTransform { a: SNAPSHOT_SCALE, b: 0.0, c: 0.0, d: SNAPSHOT_SCALE, tx: 0.0, ty: 0.0 })
+    let pixels = photographed(all, w.to_u64(), h.to_u64())
+    all.set_affine_transform(was)
+    if own is .Some(o) { o.set_content_view(.Some(v)) } else {
+        stage.to<appkit.NsWindow>().close()
+        objc.Objects.release(stage)
+    }
+    match pixels { .Some(p) => .Some((p, w.to_u64(), h.to_u64())), .None => .None }
+}
+
+/// Have `layer` and everything in it drawn again for that many pixels.
+fn sharpen(layer: quartzcore.CaLayer) needs { appkit.AppKit } {
+    if layer.contents_scale() != SNAPSHOT_SCALE {
+        layer.set_contents_scale(SNAPSHOT_SCALE)
+        layer.set_needs_display()
+    }
+    layer.display_if_needed()
+    let .Some(list) = layer.sublayers() else { return }
+    for i in 0..list.get().count() { sharpen(kept(list.get().object_at_index(i)).handle().to<quartzcore.CaLayer>()) }
+    list.release()
+}
+
+/// The pixels of a layer and all in it, from the bottom row up, as the graphics processor draws them: filters, blurs and corners as on the screen.
+/// None where there is no such processor.
+fn photographed(layer: quartzcore.CaLayer, width: u64, height: u64) -> Option<Vec<u8>> needs { Kit } {
+    let .Some(device) = metal.mtl_create_system_default_device() else { return .None }
+    defer device.release()
+    let .Some(queue) = device.get().new_command_queue() else { return .None }
+    defer queue.release()
+    let d = metal.MtlTextureDescriptor.texture_2d_descriptor_with_pixel_format(.Rgba8Unorm, width, height, false)
+    d.get().set_usage(std.Flags.of(metal.MtlTextureUsage.RenderTarget).with(.ShaderRead))
+    let shared = device.get().has_unified_memory()
+    d.get().set_storage_mode(if shared { .Shared } else { .Managed })
+    let made = device.get().new_texture_with_descriptor(d.get())
+    d.release()
+    let .Some(target) = made else { return .None }
+    defer target.release()
+
+    let options = foundation.NsMutableDictionary.new()
+    defer options.release()
+    if move quartzcore.ca_renderer_metal_command_queue() is .Some(k) { options.get().set_object_for_key(queue.get(), k.get()); k.release() }
+    let .Some(named) = coregraphics.cg_color_space_srgb() else { return .None }
+    if move coregraphics.CgColorSpace.create_with_name(.Some(named.get())) is .Some(space) {
+        if move quartzcore.ca_renderer_color_space() is .Some(k) { options.get().set_object_for_key(space.get(), k.get()); k.release() }
+        space.release()
+    }
+    named.release()
+    let renderer = quartzcore.CaRenderer.renderer_with_mtl_texture(target.get(), .Some(options.get().as_ns_dictionary()))
+    defer renderer.release()
+    let (w, h) = (width.to_f64(), height.to_f64())
+    renderer.get().set_layer(.Some(layer))
+    renderer.get().set_bounds(objc.CgRect.new(0.0, 0.0, w, h))
+    quartzcore.CaTransaction.flush()
+    renderer.get().begin_frame_at_time(quartzcore.ca_current_media_time())
+    renderer.get().add_update_rect(objc.CgRect.new(0.0, 0.0, w, h))
+    renderer.get().render()
+    renderer.get().end_frame()
+    renderer.get().set_layer(.None)
+    // The renderer's own commands went into the queue before this one.
+    let .Some(last) = queue.get().command_buffer() else { return .None }
+    defer last.release()
+    if !shared && move last.get().blit_command_encoder() is .Some(blit) {
+        blit.get().synchronize_resource(target.get())
+        blit.get().end_encoding()
+        blit.release()
+    }
+    last.get().commit()
+    last.get().wait_until_completed()
+    let pixels: Vec<u8> = std.Vec.zeroed_u8(width * height * 4)
+    target.get().get_bytes(mut pixels, width * 4, metal.MtlRegion.make_2d(0, 0, width, height), 0)
+    .Some(pixels)
+}
+/// Write pixels that go from the bottom row up.
+fn write_png(path: str, pixels: [u8], width: u64, height: u64) -> bool needs { Kit } {
+    let .Some(fallen) = coregraphics.CgImage.from_rgba(width, height, pixels) else { return false }
+    defer fallen.release()
+    let .Some(paper) = coregraphics.CgContext.bitmap(width, height) else { return false }
+    defer paper.release()
+    paper.get().translate_ctm(0.0, height.to_f64())
+    paper.get().scale_ctm(1.0, -1.0)
+    paper.get().draw_image(objc.CgRect.new(0.0, 0.0, width.to_f64(), height.to_f64()), .Some(fallen.get()))
+    let .Some(image) = coregraphics.cg_bitmap_context_create_image(.Some(paper.get())) else { return false }
+    let rep = appkit.NsBitmapImageRep.with_cg_image(image.get())
+    image.release()
+    defer rep.release()
+    let none = foundation.NsDictionary.new()
+    let png = rep.get().representation_using_type(.Png, none.get())
+    none.release()
+    let .Some(data) = png else { return false }
+    let to = foundation.NsString.from_str(path)
+    let done = data.get().write_to_file_atomically(to.get(), true)
+    to.release()
+    data.release()
+    done
+}
+
+/// Hands what has changed to the system now, as the event loop does after each turn: for one who draws frames without it. Until then the
+/// system keeps the pictures that were shown before.
+pub fn commit() needs { Kit } { quartzcore.CaTransaction.flush() }

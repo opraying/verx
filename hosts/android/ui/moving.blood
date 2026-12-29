@@ -1,0 +1,303 @@
+/// What moves. Android's animators play one property of a view with curves of their own, which are not those of the app: so this
+/// works out each frame when `Choreographer` asks, with the values of `ui_motion`. Where a box is, how it is turned and how far it is
+/// seen through Android does with what it has drawn already; for the rest that one box is drawn again.
+namespace ui_android
+
+/// The value on the screen, if something plays on `channel`. As in CSS the last animation counts, and all of them before
+/// transitions.
+fn AndroidHost.sample(h: AndroidHost, node: u32, channel: ui_motion.Channel) -> Option<ui_motion.Sample> {
+    let n = h.nodes[node.to_u64()]
+    for i in 0..n.cycles.len() {
+        let k = n.cycles.len() - 1 - i
+        if n.cycles[k].at(channel, h.now - n.begun[k]) is .Some(v) { return .Some(v) }
+    }
+    if h.sampler.is_active() { h.sampler.shown(node, channel) } else { .None }
+}
+
+/// Where a view was put, in pixels.
+@derive(Copy, Eq)
+struct Spot { x: i32 = 0, y: i32 = 0, width: i32 = 0, height: i32 = 0 }
+
+/// How it is moved and turned there, counted from its own corner: what Android can tell where a finger is with, or a matrix.
+@derive(Copy, Eq)
+struct Pose { dx: f32 = 0.0, dy: f32 = 0.0, turn: f32 = 0.0, wide: f32 = 1.0, high: f32 = 1.0, slanted: Option<[f32; 9]> = .None }
+
+fn Pose.of(shape: ui_motion.Sample, dx: f64, dy: f64, density: f64) -> Pose {
+    if shape is .Matrix { g, h, .. } && (g != 0.0 || h != 0.0) && ui_motion.Sample.moving(dx, dy).after(shape) is .Matrix { a, b, c, d, e, f, g: far_x, h: far_y } {
+        return Pose { slanted: .Some([a.to_f32(), c.to_f32(), (e * density).to_f32(), b.to_f32(), d.to_f32(), (f * density).to_f32(), (far_x / density).to_f32(), (far_y / density).to_f32(), 1.0]) }
+    }
+    let .Matrix { a, b, c, d, e, f, .. } = shape else { return Pose { dx: (dx * density).to_f32(), dy: (dy * density).to_f32() } }
+    let (x, y) = (((dx + e) * density).to_f32(), ((dy + f) * density).to_f32())
+    if a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0 { return Pose { dx: x, dy: y } }
+    let wide = std.f64.sqrt(a * a + b * b)
+    if wide <= 0.0 { return Pose { dx: x, dy: y, wide: 0.0, high: 0.0 } }
+    if (a * c + b * d).abs() / wide > 1.0e-4 { return Pose { slanted: .Some([a.to_f32(), c.to_f32(), x, b.to_f32(), d.to_f32(), y, 0.0, 0.0, 1.0]) } }
+    Pose { dx: x, dy: y, turn: (std.f64.atan2(b, a) * 180.0 / std.f64.PI).to_f32(), wide: wide.to_f32(), high: ((a * d - b * c) / wide).to_f32() }
+}
+
+/// Put the box where it is now. Where it rests is its place in the layout; what moves it on the way there is not, or all around
+/// would be laid out with each frame.
+fn AndroidHost.settle(mut h: AndroidHost, node: u32) needs { Kit } {
+    if node == ui_host.ROOT { return }
+    let at = node.to_u64()
+    let f = h.nodes[at].frame
+    let (x, y, width, height) = (f.x, f.y, f.width, f.height)
+    if h.sample(node, .Position) is .Some(.Pair { x: px, y: py }) { x = px; y = py }
+    if h.sample(node, .Size) is .Some(.Pair { x: pw, y: ph }) { width = pw; height = ph }
+    let (opacity, turned): (f64, fabric.Transform) = match h.nodes[at].look { .Some(s) => (s.opacity, h.nodes[at].followed.on(s.transform)), .None => (1.0, h.nodes[at].followed.on(fabric.Transform {})) }
+    let shape = h.sample(node, .Transform) ?? turned.at(width, height)
+    if h.nodes[at].followed.opacity is .Some(o) { opacity = o } else if h.sample(node, .Opacity) is .Some(.Number(o)) { opacity = o }
+    let left_over = h.left()
+    if left_over > 0.0 { y += h.nodes[at].goes_down * left_over; height = (height + h.nodes[at].goes_flat * left_over).max(0.0) }
+    let v = view_of(h.nodes[at].raw)
+    let (left, top) = h.nodes[at].pinned ?? (f.x, f.y)
+    let spot = Spot { x: h.px(left), y: h.px(top), width: h.px(width), height: h.px(height) }
+    let was = h.nodes[at].spot
+    if spot != was { h.nodes[at].spot = spot; put(h.nodes[at].raw, spot.x, spot.y, spot.width, spot.height); h.stale = true }
+    if h.nodes[at].width != width || h.nodes[at].height != height {
+        h.nodes[at].width = width
+        h.nodes[at].height = height
+        h.fit_ripple(node)
+        h.show_pixels(node)
+        h.repaint(node)
+    }
+    h.place_control(node)
+    let pose = Pose.of(shape, x - f.x, y - f.y, h.density)
+    if h.nodes[at].less > 0.0 { pose = pose.less(h.nodes[at].less, spot.width.to_f64(), spot.height.to_f64(), spot.y + spot.height >= h.height - 1) }
+    if h.nodes[at].sways != .Not && h.sway is .Some(s) { pose = pose.swayed(s, h.nodes[at].sways == .Top, spot.width.to_f64(), spot.height.to_f64(), h.density) }
+    let before = h.nodes[at].pose
+    if pose != before {
+        h.nodes[at].pose = pose
+        v.set_translation_x(pose.dx)
+        v.set_translation_y(pose.dy)
+        if pose.turn != before.turn { v.set_rotation(pose.turn) }
+        if pose.wide != before.wide { v.set_scale_x(pose.wide) }
+        if pose.high != before.high { v.set_scale_y(pose.high) }
+        if pose.slanted != before.slanted { slant(v, pose.slanted) }
+    }
+    opacity = opacity.max(0.0).min(1.0)
+    let part = h.dissolved(node, opacity)
+    if part is .Some(_) { opacity = 1.0 }
+    if part != h.nodes[at].part || part is .Some(_) { h.nodes[at].part = part; h.apply_filters(node) }
+    if opacity != h.nodes[at].seen {
+        h.nodes[at].seen = opacity
+        // Android cuts what it lets through at the edges of the view, and a shadow would be gone. What it lets through mixes with nothing.
+        let whole = h.nodes[at].look is .Some(s) && (!s.blend.is_empty() || s.outline is .Some(_) || s.shadows.any({ one => !one.inset }))
+        v.set_alpha(if whole { 1.0f32 } else { opacity.to_f32() })
+        if whole != h.nodes[at].layered || whole { h.nodes[at].layered = whole; h.repaint(node) }
+    }
+}
+
+/// Views on Android 9 have no such matrix, and stand straight.
+fn slant(v: android.view.View, by: Option<[f32; 9]>) needs { Kit } {
+    try { provide { jni.Api29.Checked } {
+        match by {
+            .Some(values) => { let m = android.graphics.Matrix.new(); m.get().set_values(values); v.set_animation_matrix(.Some(m.get())); m.release() }
+            .None => v.set_animation_matrix(.None)
+        }
+    } } catch { jni.TooOld { .. } => {} }
+}
+
+fn AndroidHost.set_cycles(mut h: AndroidHost, node: u32, cycles: [ui_motion.Cycle]) needs { Kit } {
+    let at = node.to_u64()
+    let begun: Vec<f64> = []
+    let used: Vec<u64> = []
+    // One that went on before is where it was.
+    for c in cycles {
+        let when = h.now
+        for i in 0..h.nodes[at].cycles.len() {
+            if h.nodes[at].cycles[i].name != c.name || used.contains(i) { continue }
+            when = h.nodes[at].begun[i]
+            used.push(i)
+            break
+        }
+        begun.push(when)
+    }
+    h.nodes[at].cycles = [c.clone() for c in cycles]
+    h.nodes[at].begun = begun
+    h.settle(node)
+    h.repaint(node)
+}
+
+fn AndroidHost.is_playing(h: AndroidHost) -> bool { h.sampler.is_active() || h.is_swaying() || h.drawers.any({ d => d.slide is .Some(_) }) || h.nodes.any({ n => n.live && (!n.cycles.is_empty() || n.glides is .Some(_)) }) }
+
+fn is_place(c: ui_motion.Channel) -> bool { c == .Position || c == .Size || c == .Transform || c == .Opacity }
+
+fn AndroidHost.play(mut h: AndroidHost, now: f64) -> bool needs { Kit } {
+    // What waits for its first frame begins with this one.
+    let late = now - h.now
+    if late > 1.0 { for i in 0..h.nodes.len() { if h.nodes[i].live { for k in 0..h.nodes[i].begun.len() { if h.nodes[i].begun[k] == h.now { h.nodes[i].begun[k] = now } } } } }
+    h.now = now
+    let moved: Vec<u32> = []
+    for one in h.sampler.step(now) {
+        if one.node.to_u64() >= h.nodes.len() || !h.nodes[one.node.to_u64()].live { continue }
+        if !moved.contains(one.node) { moved.push(one.node) }
+        if !is_place(one.channel) { h.repaint(one.node) }
+    }
+    for i in 0..h.nodes.len() {
+        if !h.nodes[i].live || h.nodes[i].cycles.is_empty() { continue }
+        let node = i.to_u32()
+        if !moved.contains(node) { moved.push(node) }
+        if h.nodes[i].cycles.any({ c => c.plays.any({ p => !is_place(p.channel) }) }) { h.repaint(node) }
+    }
+    for node in moved { h.settle(node); h.apply_filters(node) }
+    h.fly_on()
+    h.sway_on()
+    h.slide_drawers()
+    h.glide_plates()
+    h.stir_glass()
+    h.is_playing()
+}
+
+fn packed_ink(s: Option<ui_motion.Sample>) -> Option<u32> { packed(s?) }
+
+fn packed(s: ui_motion.Sample) -> Option<u32> {
+    let .Color { r, g, b, a } = s else { return .None }
+    let out = 0u32
+    for part in [r, g, b, a] { out = out * 256u32 + std.f64.round(part.max(0.0).min(1.0) * 255.0).to_u32() }
+    .Some(out)
+}
+
+/// How `node` looks at this moment.
+fn AndroidHost.look_now(h: AndroidHost, node: u32) -> fabric.NodeVisuals {
+    let s = h.look_of(node)
+    let n = h.nodes[node.to_u64()]
+    if n.cycles.is_empty() && !h.sampler.is_active() { return s }
+    if h.sample(node, .Background) is .Some(v) { s.background = packed(v) ?? s.background }
+    if h.sample(node, .TextColor) is .Some(v) { s.text_color = packed(v) ?? s.text_color }
+    if h.sample(node, .BorderColor) is .Some(v) { s.border_color = packed(v) ?? s.border_color }
+    if h.sample(node, .BorderWidth) is .Some(.Number(v)) { s.border_width = v }
+    if h.sample(node, .CornerRadius) is .Some(.Number(v)) { s.corner_radius = v; s.corners = .None }
+    for i in 0..s.shadows.len() {
+        let mark = s.shadows[i].mark
+        if h.sample(node, .BoxShadow(mark, .Color)) is .Some(v) { s.shadows[i].color = packed(v) ?? s.shadows[i].color }
+        // It comes as a standard deviation.
+        if h.sample(node, .BoxShadow(mark, .Softness)) is .Some(.Number(v)) { s.shadows[i].blur = v * 2.0 }
+        if h.sample(node, .BoxShadow(mark, .Spread)) is .Some(.Number(v)) { s.shadows[i].spread = v }
+        if h.sample(node, .BoxShadow(mark, .Offset)) is .Some(.Pair { x, y }) { s.shadows[i].dx = x; s.shadows[i].dy = y }
+    }
+    let drops = 0u8
+    for i in 0..s.filter.len() {
+        if s.filter[i] is .DropShadow(d) {
+            let next = d.clone()
+            if h.sample(node, .DropShadow(drops, .Color)) is .Some(v) { next.color = packed(v) ?? next.color }
+            if h.sample(node, .DropShadow(drops, .Softness)) is .Some(.Number(v)) { next.blur = v }
+            if h.sample(node, .DropShadow(drops, .Offset)) is .Some(.Pair { x, y }) { next.dx = x; next.dy = y }
+            s.filter[i] = .DropShadow(next)
+            drops += 1u8
+        } else if s.filter[i].effect() is .Some((effect, _)) {
+            if h.sample(node, .Filter(effect, ui_host.nth_of(s.filter, i))) is .Some(.Number(v)) { s.filter[i] = with_amount(effect, v) }
+        }
+    }
+    s
+}
+
+fn with_amount(e: ui_motion.Effect, n: f64) -> tailwind.FilterOp {
+    match e {
+        .Blur => .Blur(n), .Brightness => .Brightness(n), .Contrast => .Contrast(n), .Grayscale => .Grayscale(n), .HueRotate => .HueRotate(n)
+        .Invert => .Invert(n), .Opacity => .Opacity(n), .Saturate => .Saturate(n), .Sepia => .Sepia(n)
+    }
+}
+
+/// What a box draws, or tells a screen reader, if the signal asks for that. The app has nothing to do with it, and is not shown again:
+/// a screen reader asks every view there is.
+fn AndroidHost.draw(mut h: AndroidHost, signal: jni.Signal) -> bool needs { Kit } {
+    let what = signal.token % KINDS
+    if what != UNDER && what != OVER && what != HEADED && what != DESCRIBED && what != ROW_DESCRIBED { return false }
+    let node = (signal.token / KINDS).to_u32()
+    if node.to_u64() >= h.nodes.len() || !h.nodes[node.to_u64()].live { return true }
+    if what == ROW_DESCRIBED { let (v, info) = android.view.ViewAccessibilityDelegate.on_initialize_accessibility_node_info_from(signal); on_is_left(v, info); return true }
+    if what == DESCRIBED { h.describe(node, android.view.View.on_initialize_accessibility_node_info_from(signal)); return true }
+    if what == HEADED { h.draw_arrow(node, android.view.View.on_draw_from(signal)); return true }
+    if what == UNDER { h.draw_under(node, android.view.View.on_draw_from(signal)) } else { h.draw_over(node, android.view.View.on_draw_foreground_from(signal)) }
+    true
+}
+
+fn AndroidHost.brush(h: AndroidHost, on: android.graphics.Canvas) -> Brush { Brush { on: jni.Handle.wrap(jni.Handle.handle(on)), ink: jni.Handle.wrap(h.ink), line: jni.Handle.wrap(h.line), other: jni.Handle.wrap(h.other) } }
+
+/// What is begun here ends in `draw_over`: the children are drawn between the two, on the same canvas.
+fn AndroidHost.draw_under(mut h: AndroidHost, node: u32, on: android.graphics.Canvas) needs { Kit } {
+    let at = node.to_u64()
+    let s = h.look_now(node)
+    let d = h.density
+    let box = h.nodes[at].box()
+    let b = h.brush(on)
+    h.nodes[at].saved = on.save()
+    let room = h.room_of(node, s)
+    if s.blend == TAKES_LIGHT { h.nodes[at].turned_in = .Some(room) }
+    b.mix(s.blend, room)
+    if h.nodes[at].layered && h.nodes[at].seen < 1.0 { begin_faint_layer(on, room, h.nodes[at].seen) }
+    // It ends with what was saved.
+    if s.veil is .Some(veil) { begin_layer(on, h.veiled(node, h.veil_of(node, veil, s).area).times(d), .None) }
+    if !s.filter.is_empty() && jni.api() < 31 { b.push_tints(s.filter, room) }
+    h.draw_behind(node, on, s)
+    let _ = on.save()
+    on.scale(d.to_f32(), d.to_f32())
+    if h.nodes[at].role == .Glass && !is_seen(s.background) { s.background = h.glass_tint(node) }
+    if s.trim is .Some(trim) { h.paint_trimmed(node, b, trim, s, box) } else { b.paint_box(s, box, match h.nodes[at].tile { .Some(t) => .Some((t, d)), .None => .None }) }
+    let role = h.nodes[at].role
+    match role {
+        .Icon => b.draw_symbol(h.nodes[at].text, box.within(h.nodes[at].insets), s.text_color)
+        .Picture => h.draw_picture(node, b, s)
+        .Canvas => h.draw_canvas(node, b, s)
+        .Segments => h.draw_segments(node, b, s)
+        .Stepper => h.draw_stepper(node, b, s)
+        .Well => h.draw_well(node, b)
+        _ => {}
+    }
+    on.restore()
+    // Another layer that ends with what was saved: the letters alone.
+    if s.tint is .Some(_) { begin_layer(on, box.times(d), .None) }
+    if (role == .Text && h.nodes[at].control == h.nodes[at].raw) || role == .Press { h.draw_words(node, on) }
+    h.nodes[at].inner = on.save()
+    if s.clips || role == .Scroll || role == .Field || role == .Area || role == .Web || role == .Film || role == .Gpu {
+        let e = if role == .Web || role == .Film || role == .Gpu { h.nodes[at].insets } else { border_of(s) }
+        b.clip(box.within(e).times(d), Corners.of(s, box.width, box.height).within(e).times(d))
+    }
+    let grown = h.grown_by(node)
+    if grown != 1.0 {
+        // What is larger than the box now, as that has another shape, ends there.
+        let f = h.nodes[at].frame
+        if !s.clips && (f.width * grown > box.width + 0.5 || f.height * grown > box.height + 0.5) { b.clip(box.times(d), Corners.of(s, box.width, box.height).times(d)) }
+        on.scale(grown.to_f32(), grown.to_f32())
+    }
+}
+
+/// The accent of a phone that has no color of its own.
+const BLUE: u32 = 0x1A73E8FFu32
+
+fn AndroidHost.draw_over(mut h: AndroidHost, node: u32, on: android.graphics.Canvas) needs { Kit } {
+    let at = node.to_u64()
+    if h.nodes[at].saved < 1 { return }
+    h.draw_flights(node, on)
+    on.restore_to_count(h.nodes[at].inner)
+    let s = h.look_of(node)
+    if s.tint is .Some(tint) { h.lay_tint(node, on, tint, s) }
+    if h.nodes[at].ringed { s.outline = .Some(tailwind.OutlineSpec { width: 2.0, offset: 1.0, color: s.accent ?? BLUE, style: .Solid }) }
+    if s.outline is .Some(_) {
+        on.scale(h.density.to_f32(), h.density.to_f32())
+        h.brush(on).paint_outline(s, h.nodes[at].box())
+        on.scale((1.0 / h.density).to_f32(), (1.0 / h.density).to_f32())
+    }
+    if s.veil is .Some(veil) { h.lay_veil(node, on, veil, s) }
+    on.restore_to_count(h.nodes[at].saved)
+    if h.nodes[at].turned_in is .Some(room) { h.nodes[at].turned_in = .None; h.brush(on).turn_colors(room) }
+    h.nodes[at].saved = 0
+}
+
+/// Whether a box has anything to draw. Android asks one that says so with each change around it.
+fn AndroidHost.wants_drawing(h: AndroidHost, node: u32) -> bool {
+    let n = h.nodes[node.to_u64()]
+    if h.flights.any({ f => f.node == node || f.over == node || f.from == .Some(node) }) { return true }
+    if n.role != .Box || !n.cycles.is_empty() || n.stirred || n.ringed || n.layered { return true }
+    let .Some(s) = n.look else { return false }
+    !s.backdrop_filter.is_empty() || is_seen(s.background) || s.gradient is .Some(_) || s.paint is .Some(_) || !s.shadows.is_empty() || s.border_width > 0.0 || s.border_sides is .Some(_) || s.outline is .Some(_) || s.clips || !s.blend.is_empty() || !s.filter.is_empty() || s.veil is .Some(_) || s.trim is .Some(_) || s.tint is .Some(_)
+}
+
+fn AndroidHost.repaint(mut h: AndroidHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let wants = h.wants_drawing(node)
+    let v = view_of(h.nodes[at].raw)
+    if wants != h.nodes[at].draws { h.nodes[at].draws = wants; v.set_will_not_draw(!wants) }
+    v.invalidate()
+}

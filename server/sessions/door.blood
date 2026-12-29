@@ -1,0 +1,71 @@
+namespace sessions
+
+@derive(Eq, Show)
+pub enum Refused {
+    /// 401
+    Nobody
+    /// 403: it takes having signed in just now.
+    SignInAgain
+    /// 403: it does not come from the pages of this site.
+    Elsewhere
+    /// 400: a cookie and an `Authorization` at once, which may be two people.
+    TwoKinds
+    /// 503
+    Broken { why: str }
+}
+impl http.Status for Refused { fn status(e: Self) -> u16 { match e { .Nobody => 401, .SignInAgain => 403, .Elsewhere => 403, .TwoKinds => 400, .Broken { .. } => 503 } } }
+pub fn Refused.response(r: Refused) -> http.Response { no_store(http.Response.status(http.status_of(r))) }
+
+/// Who asks, of one request.
+pub struct Came { pub session: Option<Session>, token: str }
+
+/// For handlers. `Nobody` for all that did not come through `come_in`.
+pub service Me {
+    fn session() -> Session fails { Refused }
+    fn just_signed_in() -> Session fails { Refused }
+    /// For `Sessions.start` and `Sessions.end`; "" if there is none.
+    fn token() -> std.Redacted<str>
+}
+pub layer Me.Nobody: Me {
+    fn session() -> Session fails { Refused } { fail .Nobody }
+    fn just_signed_in() -> Session fails { Refused } { fail .Nobody }
+    fn token() -> std.Redacted<str> { std.Redacted.new<str>("") }
+}
+pub layer Me.Of(came: Came): Me {
+    fn session() -> Session fails { Refused } { if came.session is .Some(s) { s.clone() } else { fail .Nobody } }
+    fn just_signed_in() -> Session fails { Refused } { if came.session is .Some(s) { if s.fresh { s.clone() } else { fail .SignInAgain } } else { fail .Nobody } }
+    fn token() -> std.Redacted<str> { std.Redacted.new<str>(came.token.clone()) }
+}
+
+/// Before anything else is done with a request. `site` comes from the settings, never from the request, where anybody can write anything.
+///
+/// A browser brings a cookie and an app `Authorization: Bearer`. A cookie comes along whoever made the page that asks, so what may change something has to say that it is from a page of
+/// `site`. What only reads is not asked for that, so a GET must never change anything.
+pub fn come_in(req: http.Request, site: Site) -> Came needs { Sessions } fails { Refused } {
+    let cookie = if req.header("cookie") is .Some(all) { http.Cookie.get(all, cookie_name(site)) } else { Option<str>.None }
+    if cookie is .Some(_) && req.header("authorization") is .Some(_) { fail .TwoKinds }
+    let reads = match req.method() { .Get => true, .Head => true, _ => false }
+    if !reads && !is_from(req, site, cookie is .Some(_)) { fail .Elsewhere }
+    let token = cookie ?? req.bearer() ?? ""
+    if token.is_empty() { return Came { session: .None, token } }
+    let session = Sessions.who(token) catch { e => fail .Broken { why: e.why } }
+    Came { session, token }
+}
+/// Browsers say where a page is from, in one of two ways or both, and no page can change it. An app says nothing, and has no cookie.
+fn is_from(req: http.Request, site: Site, by_cookie: bool) -> bool {
+    let (fetch, origin) = (req.header("sec-fetch-site"), req.header("origin"))
+    if fetch is .Some(f) && f != "same-origin" { return false }
+    if origin is .Some(o) && o != site.url { return false }
+    fetch is .Some(_) || origin is .Some(_) || !by_cookie
+}
+
+/// `__Host-`: the browser takes it only over https and from this very host, and gives it to no other. Without https, which is only on one's own machine, there is no such thing.
+fn cookie_name(site: Site) -> str { if site.is_safe() { "__Host-session" } else { "session" } }
+fn baked(site: Site, token: str, seconds: i64) -> str { http.Cookie.format(cookie_name(site), token, http.CookieOptions { secure: site.is_safe(), max_age: .Some(seconds.to_u64()) }) ?? "" }
+
+/// Nothing between the server and its user keeps it.
+pub fn no_store(move r: http.Response) -> http.Response { r.with_header("Cache-Control", "no-store") }
+
+/// For a page that has just signed in: the browser keeps the token and no script can read it. An app gets it in the body instead.
+pub fn with_cookie(move r: http.Response, site: Site, token: std.Redacted<str>, rules: Rules) -> http.Response { r.with_added_header("Set-Cookie", baked(site, token.expose().to_owned(), rules.longest)) }
+pub fn without_cookie(move r: http.Response, site: Site) -> http.Response { r.with_added_header("Set-Cookie", baked(site, "", 0)) }

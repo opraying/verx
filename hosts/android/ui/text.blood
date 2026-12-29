@@ -1,0 +1,442 @@
+/// Styled text: a `StaticLayout` for each node with words, drawn by its box in pixels, so that letters stand where the system would
+/// put them. The rules are those of the other systems: CSS puts half of the extra height of a line above its letters.
+namespace ui_android
+
+/// ANTI_ALIAS_FLAG, SUBPIXEL_TEXT_FLAG and LINEAR_TEXT_FLAG.
+const LETTERS: i32 = 193
+/// `Spanned.SPAN_EXCLUSIVE_EXCLUSIVE`.
+const HERE_ONLY: i32 = 33
+
+/// The names of a family, in order of preference, as Android knows them; "" for the font of the system.
+fn family_names(families: str) -> Vec<str> {
+    [match std.text.trim(one) { "sans" | "system-ui" | "sans-serif" => "", "serif" => "serif", "mono" | "monospace" | "ui-monospace" => "monospace", name => name.clone() } for one in std.text.split(families, ",")]
+}
+
+/// The typeface for a font of the app. They are kept, as there are few.
+fn AndroidHost.face(mut h: AndroidHost, font: u32, weight: i32, italic: bool) -> android.graphics.Typeface needs { Kit } {
+    let key = "$font $weight $italic"
+    if std.Map.lookup(h.faces, key) is .Some(r) { return jni.Handle.wrap(r) }
+    let usual = android.graphics.Typeface.default()
+    let base: Option<jni.Ref> = .None
+    let families = family_names(fabric.font_families(std.Map.lookup(h.fonts, font) ?? ""))
+    for name in families {
+        if name.is_empty() { break }
+        // For a name it does not know Android gives the usual one.
+        let made = android.graphics.Typeface.create(.Some(name.clone()), 0)
+        if jni.same(jni.Handle.handle(made.get()), jni.Handle.handle(usual.get())) { made.release() } else { base = .Some(made.into_ref()); break }
+    }
+    let made = android.graphics.Typeface.create_with_family_weight_italic(match base { .Some(r) => .Some(jni.Handle.wrap<android.graphics.Typeface>(r)), .None => .None }, std.num.clamp(weight, 1, 1000), italic)
+    if base is .Some(r) { jni.release_ref(r) }
+    usual.release()
+    let r = made.into_ref()
+    let _ = h.faces.insert(key, r)
+    jni.Handle.wrap(r)
+}
+
+/// The features `s` asks of its font, as CSS writes them.
+fn AndroidHost.features_css(h: AndroidHost, s: fabric.NodeVisuals) -> str {
+    let out = ["'${f.0}' ${f.1}" for f in fabric.font_features(std.Map.lookup(h.fonts, s.look.font.raw) ?? "")]
+    if s.look.tabular { out.push("'tnum' 1") }
+    std.text.join(out, ", ")
+}
+
+/// How much words are cut: `Layout.HYPHENATION_FREQUENCY_FULL` or `_NONE`.
+fn cuts_of(s: fabric.NodeVisuals) -> i32 { if s.look.hyphens == .Auto { 2 } else { 0 } }
+
+/// What to write with. `scale` is how many pixels a point has.
+fn AndroidHost.pen_of(mut h: AndroidHost, s: fabric.NodeVisuals, scale: f64) -> jni.Owned<android.text.TextPaint> needs { Kit } {
+    let made = android.text.TextPaint.new_with_flags(LETTERS)
+    let p = made.get().as_paint()
+    let size = s.font_size ?? fabric.DEFAULT_FONT_SIZE
+    p.set_text_size((size * scale).to_f32())
+    let _ = p.set_typeface(.Some(h.face(s.look.font.raw, s.font_weight ?? 400, s.look.italic)))
+    p.set_color(argb(s.text_color))
+    if s.letter_spacing is .Some(k) && k != 0.0 && size > 0.0 { p.set_letter_spacing((k / size).to_f32()) }
+    let features = h.features_css(s)
+    if !features.is_empty() { p.set_font_feature_settings(.Some(features)) }
+    if s.look.decoration is .Some(d) {
+        let (under, through) = lines_of(d)
+        if under { p.set_underline_text(true) }
+        if through { p.set_strike_thru_text(true) }
+    }
+    made
+}
+
+fn lines_of(d: fabric.Decoration) -> (bool, bool) { match d.line { .Underline => (true, false), .LineThrough => (false, true), .UnderlineLineThrough => (true, true), _ => (false, false) } }
+
+/// How far the letters of a font go up and down, in whole pixels.
+fn reach_of(p: android.graphics.Paint) -> (i32, i32) needs { Kit } {
+    match p.font_metrics_int() {
+        .Some(m) => { let out = (-m.get().ascent(), m.get().descent()); m.release(); out }
+        .None => (0, 0)
+    }
+}
+
+/// How high a line is when no class says so: ascent and descent of the font, whole as browsers have them.
+fn AndroidHost.normal_line(mut h: AndroidHost, s: fabric.NodeVisuals) -> f64 needs { Kit } {
+    let pen = h.pen_of(s, 1.0)
+    let p = pen.get().as_paint()
+    let out = std.f64.round(-p.ascent().to_f64()) + std.f64.round(p.descent().to_f64())
+    pen.release()
+    out
+}
+
+/// How many UTF-16 units come before each byte, as Java counts.
+fn units_before(text: str, byte: u64) -> i32 {
+    let n = 0
+    for i in 0..std.num.min(byte, text.len()) { let b = text.byte(i); if (b & 0xC0u8) != 0x80u8 { n += if b >= 0xF0u8 { 2 } else { 1 } } }
+    n
+}
+
+fn byte_of(text: str, units: i32) -> u64 {
+    let n = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if (b & 0xC0u8) == 0x80u8 { continue }
+        if n >= units { return i }
+        n += if b >= 0xF0u8 { 2 } else { 1 }
+    }
+    text.len()
+}
+
+fn stick(text: android.text.Spannable, what: jni.Ref, from: i32, to: i32, mut spans: Vec<jni.Ref>) needs { Kit } {
+    text.set_span(jni.Handle.wrap<jni.Object>(what), from, to, HERE_ONLY)
+    spans.push(what)
+}
+
+/// Say how the units from `from` to `to` look, where that is different from `base`. The caller lets go of what comes into `spans`.
+fn AndroidHost.dye_part(mut h: AndroidHost, text: android.text.Spannable, from: i32, to: i32, s: fabric.NodeVisuals, base: fabric.NodeVisuals, mut spans: Vec<jni.Ref>) needs { Kit } {
+    if to <= from { return }
+    if s.text_color != base.text_color { stick(text, android.text.style.ForegroundColorSpan.new(argb(s.text_color)).into_ref(), from, to, mut spans) }
+    if is_seen(s.background) { stick(text, android.text.style.BackgroundColorSpan.new(argb(s.background)).into_ref(), from, to, mut spans) }
+    let (size, usual) = (s.font_size ?? fabric.DEFAULT_FONT_SIZE, base.font_size ?? fabric.DEFAULT_FONT_SIZE)
+    if size != usual { stick(text, android.text.style.AbsoluteSizeSpan.new(std.f64.round(size * h.density).to_i32()).into_ref(), from, to, mut spans) }
+    if s.look.font.raw != base.look.font.raw || (s.font_weight ?? 400) != (base.font_weight ?? 400) || s.look.italic != base.look.italic {
+        stick(text, android.text.style.TypefaceSpan.new_with_typeface(h.face(s.look.font.raw, s.font_weight ?? 400, s.look.italic)).into_ref(), from, to, mut spans)
+    }
+    if s.look.decoration is .Some(d) && s.look.decoration != base.look.decoration {
+        let (under, through) = lines_of(d)
+        if under { stick(text, android.text.style.UnderlineSpan.new().into_ref(), from, to, mut spans) }
+        if through { stick(text, android.text.style.StrikethroughSpan.new().into_ref(), from, to, mut spans) }
+    }
+}
+
+/// Words that were made ready to be laid out. It owns both.
+struct Words {
+    text: jni.Ref
+    pen: jni.Ref
+    units: i32
+    /// How wide it is if nothing breaks it, how high a line is and what of that is more than the letters need, in pixels.
+    natural: f64
+    line: i32
+    extra: i32
+    ascent: i32
+    descent: i32
+    /// The parts have other sizes, so the lines need to be told how high they are.
+    uneven: bool
+    /// So many lines it has if nothing breaks it.
+    hard: i32
+    /// How high a line is before it is rounded to `line`, if the lines make up for that; 0 if each is as high as the others.
+    exact: f64 = 0.0
+    layout: Option<jni.Ref> = .None
+    /// How wide it was laid out, -1 for as wide as it is, and how many lines that made.
+    room: i32 = -2
+    lines: i32 = 0
+    /// How high it was in every room it was measured for. Layout asks for the same few again and again, and breaking lines takes long.
+    sizes: Vec<(i32, f64)> = []
+    /// The boxes in it, in the order of the text.
+    gaps: Vec<Gap> = []
+    /// Which of them were low when a label got the text.
+    told: Vec<bool> = []
+}
+
+fn Words.drop(move w: Words) needs { Kit } {
+    for t in w.gaps { for one in t.spans { jni.release_ref(one) } }
+    jni.release_ref(w.text)
+    jni.release_ref(w.pen)
+    if w.layout is .Some(l) { jni.release_ref(l) }
+}
+
+/// `text`, or its `runs`, as `s` has it.
+fn AndroidHost.composed(mut h: AndroidHost, text: str, runs: [ui_host.Run], s: fabric.NodeVisuals) -> Words needs { Kit } {
+    let pen = h.pen_of(s, h.density)
+    let (up, down) = reach_of(pen.get().as_paint())
+    let line = match s.line_height { .Some(l) => std.f64.round(l * h.density).to_i32(), .None => std.num.max(std.f64.round(h.normal_line(s) * h.density).to_i32(), 1) }
+    let pieces: Vec<str> = if runs.is_empty() { [s.look.shown(text)] } else { [if r.room is .Some(_) { ui_host.BOX.clone() } else { r.visuals.look.shown(r.text) } for r in runs] }
+    let shown = std.text.join(pieces, "")
+    let made = android.text.SpannableString.new(shown)
+    let units = units_before(shown, shown.len())
+    let hard = 1i32
+    for _ in shown.split("\n") { hard += 1 }
+    hard -= 1
+    let spans: Vec<jni.Ref> = []
+    let uneven = false
+    let at = 0i32
+    for i in 0..runs.len() {
+        let next = at + units_before(pieces[i], pieces[i].len())
+        // What is said of the letter for a box says `Gap.settle`.
+        if runs[i].room is .Some(_) { at = next; continue }
+        if (runs[i].visuals.font_size ?? fabric.DEFAULT_FONT_SIZE) != (s.font_size ?? fabric.DEFAULT_FONT_SIZE) { uneven = true }
+        h.dye_part(made.get().as_spannable(), at, next, runs[i].visuals, s, mut spans)
+        at = next
+    }
+    for one in spans { jni.release_ref(one) }
+    let gaps = gaps_in(runs, up, down, line - up - down, h.density)
+    // Else all lines are as high as each other, also that of a higher box.
+    if gaps.any({ t => t.tall }) { uneven = false }
+    if uneven {
+        try { provide { jni.Api29.Checked } {
+            let c = android.text.style.LineHeightSpanStandard.new(std.num.max(line, 1))
+            made.get().as_spannable().set_span(c.get(), 0, units, HERE_ONLY)
+            c.release()
+        } } catch { jni.TooOld { .. } => { uneven = false } }
+    }
+    // Android's lines are whole pixels high. In program text, where line 200 has to be beside its number, some are a pixel higher
+    // than the others, so that they are where the class says all in all.
+    let exact = match s.line_height { .Some(l) if hard > 2 && !uneven && gaps.is_empty() => l * h.density, _ => 0.0 }
+    if (exact - std.f64.round(exact)).abs() < 0.01 { exact = 0.0 }
+    if exact > 0.0 {
+        try { provide { jni.Api29.Checked } {
+            line = std.f64.floor(exact).to_i32()
+            let (from, i) = (0i32, 0i32)
+            for one in shown.split("\n") {
+                let to = from + units_before(one, one.len()) + 1
+                let high = std.f64.round((i + 1).to_f64() * exact) - std.f64.round(i.to_f64() * exact)
+                if high.to_i32() > line {
+                    // One more than the letters need; the rest of the line comes below, as for all of them.
+                    let c = android.text.style.LineHeightSpanStandard.new(up + down + 1)
+                    made.get().as_spannable().set_span(c.get(), from, std.num.min(to, units), HERE_ONLY)
+                    c.release()
+                }
+                from = to
+                i += 1
+            }
+        } } catch { jni.TooOld { .. } => { exact = 0.0 } }
+    }
+    for i in 0..gaps.len() { gaps[i].settle(made.get().as_spannable(), pen.get().as_paint(), up, down) }
+    let natural = android.text.Layout.desired_width_styled(made.get(), pen.get()).to_f64()
+    Words { text: made.into_ref(), pen: pen.into_ref(), units, natural, line, extra: if uneven { 0 } else { line - up - down }, ascent: up, descent: down, uneven, hard, exact, gaps }
+}
+
+/// How many lines there can be, 0 for any number. Program text does not wrap, but has the lines it has.
+fn Words.most(w: Words, s: fabric.NodeVisuals) -> i32 { if s.max_lines is .Some(n) && n > 0 { n } else if ui_host.one_line(s) { w.hard } else { 0 } }
+
+/// How high all lines are together, in pixels.
+fn Words.height(w: Words, rtl: bool) -> f64 needs { Kit } { if w.height_with(rtl) is .Some(high) { high } else if w.exact > 0.0 && w.lines == w.hard { std.f64.round(w.exact * w.hard.to_f64()) } else { (std.num.max(w.lines, 1) * w.line).to_f64() } }
+
+/// How high it is in so many pixels, -1 for as wide as it is.
+fn Words.high_in(mut w: Words, s: fabric.NodeVisuals, room: i32) -> f64 needs { Kit } {
+    for (known, high) in w.sizes { if known == room { return high } }
+    w.lay(s, room)
+    let high = w.height(s.look.rtl)
+    w.sizes.push((room, high))
+    high
+}
+
+/// Break the lines for this many pixels; -1 is as wide as it is.
+fn Words.lay(mut w: Words, s: fabric.NodeVisuals, room: i32) needs { Kit } {
+    if w.layout is .Some(_) && w.room == room { return }
+    let fits = room < 0 || room.to_f64() >= w.natural - 0.01
+    w.raise_all()
+    w.break_for(s, room, 0)
+    // It is measured as one line, and a line can need a little more than that: its last letter would go to another one.
+    let (more, last) = (2i32, 0i32)
+    while fits && more <= 8 && w.spills() { w.break_for(s, room, more); last = more; more *= 2 }
+    if w.gaps.any({ t => t.tall }) { w.lower_cut(s, room, last) }
+    w.room = room
+}
+
+/// Whether there is more of it than its lines show, or more lines than it has itself.
+fn Words.spills(w: Words) -> bool needs { Kit } {
+    let .Some(raw) = w.layout else { return false }
+    let l = jni.Handle.wrap<android.text.Layout>(raw)
+    w.lines > w.hard || (w.lines > 0 && w.lines == 1 && w.hard == 1 && l.line_end(0) < w.units)
+}
+
+fn Words.break_for(mut w: Words, s: fabric.NodeVisuals, room: i32, more: i32) needs { Kit } {
+    if w.layout is .Some(old) { jni.release_ref(old) }
+    let most = w.most(s)
+    let wide = (if room < 0 { std.f64.ceil(w.natural).to_i32() } else { room }) + more
+    let made = android.text.StaticLayoutBuilder.obtain_styled(jni.Handle.wrap<jni.Object>(w.text), 0, w.units, jni.Handle.wrap(w.pen), std.num.max(wide, 0))
+    let b = made.get()
+    b.set_include_pad(false)
+    if w.extra != 0 { b.set_line_spacing(w.extra.to_f32(), 1.0) }
+    b.set_alignment(side_of(s))
+    let way = if s.look.rtl { android.text.TextDirectionHeuristics.rtl() } else { android.text.TextDirectionHeuristics.ltr() }
+    b.set_text_direction(way.get())
+    way.release()
+    // Lines are as full as they can be, as in a browser, and no word is cut with a hyphen unless its class says so.
+    b.set_break_strategy(0)
+    b.set_hyphenation_frequency(cuts_of(s))
+    if s.text_align == .Some(.Justify) { b.set_justification_mode(1) }
+    if room >= 0 && (s.ellipsis || most > 1) { b.set_ellipsize(.Some(.End)); b.set_ellipsized_width(wide) }
+    if most > 0 { b.set_max_lines(most) }
+    let l = b.build()
+    made.release()
+    w.lines = l.get().as_layout().line_count()
+    w.layout = .Some(l.into_ref())
+}
+
+/// Left and right as Android has them: by the way one reads.
+fn side_of(s: fabric.NodeVisuals) -> android.text.LayoutAlignment {
+    match s.text_align ?? .Start {
+        .Left => if s.look.rtl { .AlignOpposite } else { .AlignNormal }
+        .Right => if s.look.rtl { .AlignNormal } else { .AlignOpposite }
+        .Center => .AlignCenter
+        .Start | .Justify => .AlignNormal
+        .End => .AlignOpposite
+    }
+}
+
+/// How the text of `node` looks: that of a button is in the middle.
+fn AndroidHost.letters_of(h: AndroidHost, node: u32) -> fabric.NodeVisuals {
+    let s = h.look_of(node)
+    if h.nodes[node.to_u64()].role == .Press && s.text_align is .None { s.text_align = .Some(.Center) }
+    s
+}
+
+/// Show the text of `node` the way its style says.
+fn AndroidHost.write(mut h: AndroidHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let role = h.nodes[at].role
+    if role == .Field || role == .Area { h.write_field(node); return }
+    if role.has_words() { h.dress(node); return }
+    if role != .Text && role != .Press { return }
+    h.nodes[at].forget_words()
+    if !(role == .Press && h.nodes[at].text.is_empty() && h.nodes[at].runs.is_empty()) {
+        let s = h.letters_of(node)
+        let (text, runs) = (h.nodes[at].text.clone(), h.nodes[at].runs.clone())
+        let w = h.composed(text, runs, s)
+        h.nodes[at].words = .Some(move w)
+        if role == .Text && (s.look.selectable || h.nodes[at].control != h.nodes[at].raw) { h.fill_label(node, s) }
+    }
+    h.repaint(node)
+}
+
+/// Text that can be selected is a view of Android's own, laid into the box with the words as they were measured. It stays one.
+fn AndroidHost.fill_label(mut h: AndroidHost, node: u32, s: fabric.NodeVisuals) needs { Kit } {
+    let at = node.to_u64()
+    if h.nodes[at].control == h.nodes[at].raw {
+        let made = android.widget.TextView.hearing(h.context_for(node), android.widget.TextViewHears { on_text_context_menu_item: token(node, COPIES) })
+        let t = made.get()
+        t.set_include_font_padding(false)
+        t.set_fallback_line_spacing(false)
+        t.set_break_strategy(0)
+        made.get().as_view().set_padding(0, 0, 0, 0)
+        let focus = android.view.ViewOnFocusChangeListener.hearing(token(node, ENTERED_PAGE))
+        made.get().as_view().set_on_focus_change_listener(.Some(focus.get()))
+        focus.release()
+        let raw = made.into_ref()
+        h.nodes[at].control = raw
+        group_of(h.nodes[at].raw).add_view(view_of(raw))
+        // It speaks for itself.
+        view_of(h.nodes[at].raw).set_important_for_accessibility(android.view.View.IMPORTANT_FOR_ACCESSIBILITY_NO)
+    }
+    let t = jni.Handle.wrap<android.widget.TextView>(h.nodes[at].control)
+    let .Some(w) = std.mem.replace(mut h.nodes[at].words, .None) else { return }
+    let pen = t.paint()
+    pen.get().set(jni.Handle.wrap<android.text.TextPaint>(w.pen))
+    pen.release()
+    t.set_hyphenation_frequency(cuts_of(s))
+    t.set_text_color_with_color(argb(s.text_color))
+    t.set_highlight_color(argb(faded(s.accent ?? BLUE, 0.3)))
+    t.set_line_spacing(w.extra.to_f32(), 1.0)
+    t.set_gravity(match side_of(s) { .AlignCenter => android.view.Gravity.CENTER_HORIZONTAL, .AlignNormal => if s.look.rtl { android.view.Gravity.RIGHT } else { android.view.Gravity.LEFT }, .AlignOpposite => if s.look.rtl { android.view.Gravity.LEFT } else { android.view.Gravity.RIGHT } })
+    // As what is drawn: by itself Android goes by the first letter, and a line would change when it can be selected.
+    t.as_view().set_text_direction(if s.look.rtl { android.view.View.TEXT_DIRECTION_RTL } else { android.view.View.TEXT_DIRECTION_LTR })
+    t.set_horizontally_scrolling(ui_host.one_line(s))
+    t.set_max_lines(if w.most(s) > 0 { w.most(s) } else { 1_000_000 })
+    if s.ellipsis || (s.max_lines ?? 0) > 1 { t.set_ellipsize(.End) }
+    t.set_text_styled(jni.Handle.wrap<jni.Object>(w.text))
+    w.told = w.lows()
+    t.set_text_is_selectable(s.look.selectable)
+    h.nodes[at].shift = std.f64.floor(w.extra.to_f64() / 2.0).to_i32()
+    h.nodes[at].words = .Some(move w)
+    h.place_control(node)
+}
+
+/// A tap beside ends every selection, as in a browser.
+fn AndroidHost.unselect(h: AndroidHost) needs { Kit } {
+    if h.focused is .Some(_) || view_of(h.stage).is_focused() { return }
+    let _ = view_of(h.stage).request_focus()
+}
+
+fn Node.forget_words(mut n: Node) needs { Kit } {
+    let old = std.mem.replace(mut n.words, .None)
+    match move old { .Some(w) => w.drop(), .None => {} }
+}
+
+fn AndroidHost.measure_words(mut h: AndroidHost, node: u32, input: taffy.LayoutInput) -> taffy.LayoutOutput needs { Kit } {
+    let at = node.to_u64()
+    let s = h.letters_of(node)
+    let d = h.density
+    let said = h.words_of(node)
+    let .Some(w) = std.mem.replace(mut h.nodes[at].words, .None) else { return taffy.LayoutOutput { width: input.known_width ?? 0.0, height: input.known_height ?? 0.0, content_width: 0.0, content_height: 0.0, first_baseline: .None } }
+    let wraps = !ui_host.one_line(s)
+    let full = std.f64.ceil(w.natural - 0.01)
+    let limit = match input.known_width {
+        .Some(k) => std.f64.round(k * d)
+        .None => match input.available.width {
+            .Definite(k) => std.f64.floor(k * d + 0.01)
+            .MaxContent => full
+            .MinContent if wraps && !w.gaps.is_empty() => {
+                let (all, widest) = (0.0f64, 0.0f64)
+                for t in w.gaps { all += t.wide.to_f64(); widest = widest.max(t.wide.to_f64()) }
+                std.f64.ceil(((full - all).max(0.0) * ui_host.longest_piece(said, s.look.word_break)).max(widest))
+            }
+            .MinContent => if wraps { std.f64.ceil(full * ui_host.longest_piece(said, s.look.word_break)) } else { full }
+        }
+    }
+    let narrow = wraps && limit < full
+    let high = w.high_in(s, if narrow { limit.to_i32() } else { -1 })
+    let width = if narrow { limit / d } else { full / d }
+    let height = high / d
+    let baseline = (w.extra.to_f64() / 2.0 + w.ascent.to_f64()) / d
+    if w.gaps.any({ t => t.tall }) && w.layout is .Some(raw) { baseline = (w.extra.to_f64() / 2.0 + jni.Handle.wrap<android.text.Layout>(raw).line_baseline(0).to_f64()) / d }
+    h.nodes[at].words = .Some(move w)
+    taffy.LayoutOutput { width: input.known_width ?? width, height: input.known_height ?? height, content_width: width, content_height: height, first_baseline: .Some(baseline) }
+}
+
+fn AndroidHost.words_of(h: AndroidHost, node: u32) -> str {
+    let n = h.nodes[node.to_u64()]
+    if n.runs.is_empty() { return n.text.clone() }
+    std.text.join([r.text.clone() for r in n.runs], "")
+}
+
+/// Draw the text inside the insets, on a canvas of pixels. In a button it is in the middle.
+fn AndroidHost.draw_words(mut h: AndroidHost, node: u32, on: android.graphics.Canvas) needs { Kit } {
+    let at = node.to_u64()
+    let s = h.letters_of(node)
+    let density = h.density
+    let .Some(w) = std.mem.replace(mut h.nodes[at].words, .None) else { return }
+    let (x, top) = h.settle_lines(node, s, mut w)
+    let y = top + std.f64.floor(w.extra.to_f64() / 2.0)
+    if w.layout is .Some(raw) {
+        let l: android.text.Layout = jni.Handle.wrap(raw)
+        let p = jni.Handle.wrap<android.text.TextPaint>(w.pen).as_paint()
+        p.set_color(argb(packed_ink(h.sample(node, .TextColor)) ?? s.text_color))
+        let _ = on.save()
+        on.translate(std.f64.round(x).to_f32(), std.f64.round(y).to_f32())
+        for i in 0..s.text_shadows.len() {
+            let t = s.text_shadows[s.text_shadows.len() - 1 - i]
+            p.set_shadow_layer(blur_of(t.blur * density / 2.0).to_f32(), (t.dx * density).to_f32(), (t.dy * density).to_f32(), argb(t.color))
+            l.draw(on)
+        }
+        if s.text_shadows.is_empty() { l.draw(on) }
+        on.restore()
+    }
+    h.nodes[at].words = .Some(move w)
+}
+
+/// Break the lines of `node` for the room it has. Answers where they begin in it, in pixels.
+fn AndroidHost.settle_lines(h: AndroidHost, node: u32, s: fabric.NodeVisuals, mut w: Words) -> (f64, f64) needs { Kit } {
+    let n = h.nodes[node.to_u64()]
+    let room = n.box().within(n.insets).times(h.density)
+    let wide = std.f64.round(room.width)
+    // What was measured is not broken again because of a rounding.
+    let full = std.f64.ceil(w.natural - 0.01)
+    if ui_host.one_line(s) && !s.ellipsis && wide < full { w.lay(s, -1) } else { w.lay(s, (if wide < full && full - wide <= 2.0 { full } else { wide }).to_i32()) }
+    let height = w.height(s.look.rtl)
+    let x = if w.room >= 0 { room.x } else { room.x + match side_of(s) { .AlignCenter => (room.width - full) / 2.0, .AlignNormal => if s.look.rtl { room.width - full } else { 0.0 }, .AlignOpposite => if s.look.rtl { 0.0 } else { room.width - full } } }
+    (x, if n.role == .Press { room.y + (room.height - height) / 2.0 } else { room.y })
+}

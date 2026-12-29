@@ -1,0 +1,222 @@
+namespace webkit
+
+bundle Live = { objc.Runtime, objc.DarwinAutoreleasePool, WebKit }
+
+fn there<T: objc.Object>(move o: Option<objc.Owned<T>>) -> objc.Owned<T> needs { objc.Objects } {
+    match o {
+        .Some(x) => x
+        .None => {
+            assert false
+            there(.None)
+        }
+    }
+}
+
+enum Page { Html(str), At(str) }
+
+/// A web view with that page in it, once its delegate, of a new class with that name, has heard that the page is there.
+/// Nothing of it stays on the disk.
+fn showing(class: str, configuration: WkWebViewConfiguration, page: Page) -> objc.Owned<WkWebView> needs { WebKit } fails { objc.SubclassError, objc.NoAnswer } {
+    let store = WkWebsiteDataStore.non_persistent_data_store()
+    configuration.set_website_data_store(store.get())
+    store.release()
+    let done = objc.Reply.new()
+    defer done.end()
+    let to = done.to()
+    let c = objc.Subclass.new(class, foundation.SysO.ns_object_class())
+    let _ = WkNavigationDelegate.adopt(mut c)
+    WkNavigationDelegate.on_web_view_did_finish_navigation(mut c, Bodies.of_object_optional { _, _, _ => to.finish() })
+    let delegate = c.finish()?.make<foundation.NsObject>()
+    defer delegate.release()
+    let web = WkWebView.with_frame_configuration(objc.CgRect.new(0.0, 0.0, 320.0, 200.0), configuration)
+    web.get().set_navigation_delegate(.Some(delegate.get()))
+    let text = foundation.NsString.from_str(match page { .Html(s) | .At(s) => s })
+    match page {
+        .Html(_) => { let _ = objc.release_some(web.get().load_html_string(text.get(), .None)) }
+        .At(_) => {
+            let url = there(foundation.NsUrl.url_with_string(text.get()))
+            let request = foundation.NsUrlRequest.request_with_url(url.get())
+            url.release()
+            let _ = objc.release_some(web.get().load_request(request.get()))
+            request.release()
+        }
+    }
+    text.release()
+    let r = try done.wait(std.time.seconds(60))
+    web.get().set_navigation_delegate(.None)
+    if r is .Err(e) {
+        web.release()
+        fail e
+    }
+    web
+}
+
+/// What a script comes to.
+fn worked_out(web: WkWebView, script: str) -> Option<objc.Owned<foundation.NsObject>> needs { WebKit } fails { objc.CocoaError, objc.NoAnswer } {
+    let s = foundation.NsString.from_str(script)
+    defer s.release()
+    web.evaluate_java_script_wait(s.get(), std.time.seconds(30))?
+}
+
+/// The domain and the code of the error that a script ends with.
+fn complaint_about(web: WkWebView, script: str) -> (str, i64) needs { WebKit } {
+    try {
+        let _ = objc.release_some(worked_out(web, script)?)
+        ("", 0)
+    } catch {
+        objc.CocoaError { domain, code, .. } => (domain, code)
+        objc.NoAnswer { .. } => ("no answer", 0)
+    }
+}
+
+test "a page loads, and scripts give text, numbers and errors" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let configuration = WkWebViewConfiguration.new()
+            defer configuration.release()
+            let web = showing("BloodPageScripted", configuration.get(), .Html("<title>你好</title><p id=a>one two</p>"))?
+            defer web.release()
+            assert !web.get().is_loading()
+            let text = there(worked_out(web.get(), "document.getElementById('a').textContent")?)
+            defer text.release()
+            assert text.handle().to<foundation.NsString>().to_str() == "one two"
+            let number = there(worked_out(web.get(), "6 * 7")?)
+            defer number.release()
+            assert number.handle().to<foundation.NsNumber>().double_value() == 42.0
+            let nothing = worked_out(web.get(), "null")?
+            if move nothing is .Some(n) { n.release() }
+            // This one comes a little later than the page.
+            let title = there(web.get().title())
+            defer title.release()
+            assert title.get().to_str() == "你好"
+            assert complaint_about(web.get(), "nobody()") == ("WKErrorDomain", WkErrorCode.JavaScriptExceptionOccurred.to_raw())
+        }
+    }
+}
+
+test "a page sends messages to the program" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let got = objc.Reply.new()
+            defer got.end()
+            let to = got.to()
+            let c = objc.Subclass.new("BloodHears", foundation.SysO.ns_object_class())
+            let _ = WkScriptMessageHandler.adopt(mut c)
+            WkScriptMessageHandler.on_user_content_controller(mut c, Bodies.of_object_object { _, _, m =>
+                let body = m.to<WkScriptMessage>().body()
+                to.put(0, .Some(body.handle()))
+                body.release()
+                to.finish()
+            })
+            let hears = c.finish()?.make<foundation.NsObject>()
+            defer hears.release()
+            let configuration = WkWebViewConfiguration.new()
+            defer configuration.release()
+            let scripts = configuration.get().user_content_controller()
+            defer scripts.release()
+            let name = foundation.NsString.from_str("blood")
+            defer name.release()
+            scripts.get().add_script_message_handler(hears.get(), name.get())
+            // Runs in the page before anything of its own.
+            let source = foundation.NsString.from_str("window.greeting = 'hello from ' + 'the page'")
+            defer source.release()
+            let script = WkUserScript.with_source(source.get(), .Start, true)
+            defer script.release()
+            scripts.get().add_user_script(script.get())
+            let web = showing("BloodPageSends", configuration.get(), .Html("<script>webkit.messageHandlers.blood.postMessage(greeting)</script>"))?
+            defer web.release()
+            got.wait(std.time.seconds(30))?
+            let said = there(got.take<foundation.NsString>(0))
+            defer said.release()
+            assert said.get().to_str() == "hello from the page"
+        }
+    }
+}
+
+test "the program answers for addresses of its own" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let c = objc.Subclass.new("BloodServes", foundation.SysO.ns_object_class())
+            assert WkUrlSchemeHandler.adopt(mut c)
+            WkUrlSchemeHandler.on_web_view_start_url_scheme_task(mut c, Bodies.of_object_object { _, _, t =>
+                let task = t.to<WkUrlSchemeTask>()
+                let request = task.request()
+                if request.get().url() is .Some(url) {
+                    let kind = foundation.NsString.from_str("text/plain")
+                    let text = foundation.NsString.from_str("served by Blood")
+                    let data = there(text.get().data_using_encoding(.Utf8))
+                    text.release()
+                    let response = foundation.NsUrlResponse.with_url(url.get(), .Some(kind.get()), 15, .None)
+                    task.did_receive_response(response.get())
+                    task.did_receive_data(data.get())
+                    task.did_finish()
+                    response.release()
+                    data.release()
+                    kind.release()
+                    url.release()
+                }
+                request.release()
+            })
+            WkUrlSchemeHandler.on_web_view_stop_url_scheme_task(mut c, Bodies.of_object_object { _, _, _ => })
+            let serves = c.finish()?.make<foundation.NsObject>()
+            defer serves.release()
+            let configuration = WkWebViewConfiguration.new()
+            defer configuration.release()
+            let scheme = foundation.NsString.from_str("blood")
+            defer scheme.release()
+            configuration.get().set_url_scheme_handler(.Some(serves.get()), scheme.get())
+            let web = showing("BloodPageServed", configuration.get(), .At("blood://here/page"))?
+            defer web.release()
+            let text = there(worked_out(web.get(), "document.body.innerText")?)
+            defer text.release()
+            assert text.handle().to<foundation.NsString>().to_str() == "served by Blood"
+        }
+    }
+}
+
+test "cookies go in and come out" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let store = WkWebsiteDataStore.non_persistent_data_store()
+            defer store.release()
+            let cookies = store.get().http_cookie_store()
+            defer cookies.release()
+            let what = foundation.NsDictionary.of_strs([("Name", "taste"), ("Value", "sweet"), ("Domain", "example.com"), ("Path", "/")])
+            defer what.release()
+            let cookie = there(foundation.NsHttpCookie.cookie_with_properties(what.get()))
+            defer cookie.release()
+            cookies.get().set_cookie_wait(cookie.get(), std.time.seconds(30))?
+            let all = there(cookies.get().get_all_cookies_wait(std.time.seconds(30))?)
+            defer all.release()
+            assert all.get().count() == 1
+            all.get().each<foundation.NsHttpCookie>() { c =>
+                let value = c.value()
+                assert value.get().to_str() == "sweet"
+                value.release()
+            }
+        }
+    }
+}
+
+test "a page is searched, and becomes a picture and a PDF" {
+    provide { Live } {
+        objc.with_autorelease_pool() {
+            let configuration = WkWebViewConfiguration.new()
+            defer configuration.release()
+            let web = showing("BloodPageSearched", configuration.get(), .Html("<body style='background: red'>needle in the hay"))?
+            defer web.release()
+            for (word, is_there) in [("needle", true), ("thread", false)] {
+                let w = foundation.NsString.from_str(word)
+                defer w.release()
+                let found = there(web.get().find_string_wait(w.get(), .None, std.time.seconds(30))?)
+                defer found.release()
+                assert found.get().match_found() == is_there
+            }
+            // An NSImage or a UIImage.
+            assert objc.release_some(web.get().take_snapshot_with_configuration_wait(.None, std.time.seconds(30))?)
+            let pdf = there(web.get().create_pdf_with_configuration_wait(.None, std.time.seconds(30))?)
+            defer pdf.release()
+            assert pdf.get().to_vec().slice(0, 4) == [37u8, 80, 68, 70]
+        }
+    }
+}

@@ -1,0 +1,45 @@
+namespace serving
+
+/// Whether the server can do its work now, such as asking its database for one row. Why not is for the app to log; whoever asks `/readyz` hears only that it is not.
+pub shareable service Ready { fn ready() -> bool }
+
+/// For a server that needs nothing besides itself.
+pub layer Always: Ready { fn ready() -> bool { true } }
+
+const LIVE: u32 = 4_000_000_001
+const READY: u32 = 4_000_000_002
+
+/// What `Ready` said last, and since when it has been asked again without an answer.
+struct Pulse { well: bool, since: Option<u64> }
+fn Pulse.new() -> std.sync.Shared<std.sync.Mutex<Pulse>> { std.sync.Shared.new_mutex<Pulse>(Pulse { well: false, since: .None }) }
+
+fn well(pulse: std.sync.Shared<std.sync.Mutex<Pulse>>, now: u64, limit: u64) -> bool {
+    std.sync.Shared.with_mutex(pulse) { p => p.well && !(p.since is .Some(s) && now > s + limit) }
+}
+
+/// Asks `Ready` again and again until `stop`. On a thread of its own, so one that hangs keeps no request waiting, nor does a full house keep `/readyz` from its answer.
+fn watch(pulse: std.sync.Shared<std.sync.Mutex<Pulse>>, stop: std.sync.Shared<std.sync.WaitFlag>, every: u64) needs { Ready, std.sys.Clock } {
+    loop {
+        let from = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(pulse) { mut p => p.since = .Some(from) }
+        let is_well = Ready.ready()
+        std.sync.Shared.with_mutex(pulse) { mut p => p.well = is_well; p.since = .None }
+        if (stop.with() { f => f.wait_timeout(every) }) { return }
+    }
+}
+
+/// `GET /healthz`: 200, the process is there. `GET /readyz`: 200, or 503. The `check_head` of the app is not asked about these two.
+layer Health(pulse: std.sync.Shared<std.sync.Mutex<Pulse>>, limit: u64): http.Exchange needs { http.Exchange, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        b.add_with_plan(.Get, "/healthz", LIVE, .Discard)?
+        b.add_with_plan(.Get, "/readyz", READY, .Discard)?
+    }
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict { if meta.route_id == LIVE || meta.route_id == READY { .Proceed } else { http.Exchange.check_head(meta, req) } }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if meta.route_id == LIVE { .Reply(said(true)) } else if meta.route_id == READY { .Reply(said(well(pulse, std.sys.Clock.now(), limit))) } else { http.Exchange.handle(meta, mut req, body) }
+    }
+    ..
+}
+
+fn said(well: bool) -> http.Response { (if well { http.Response.text(200, "ok") } else { http.Response.text(503, "not ready") }).with_header("Cache-Control", "no-store") }

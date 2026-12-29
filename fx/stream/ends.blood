@@ -1,0 +1,118 @@
+/// The ends that run a stream. The plain names are for a stream that cannot fail; one that can
+/// has the `try_` names, which give a `Result`. All of them close the source.
+namespace fx.stream
+
+@inline priv fn sure<T: std.Storable>(move r: Result<T, std.tasks.NoError>) -> T { match r { .Ok(v) => must<T>(.Some(v)), .Err(_) => unreachable<T>() } }
+
+/// Runs the stream into a sink; stops as soon as the sink has enough.
+pub fn Stream.try_run<S: ?Discard + Whole + Timeless + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X, K: Taker<B, R>, R>(move s: Stream<S, P, A, B, X>, move to: Sink<K, B, R>) -> Result<R, X> {
+    let s = move s
+    let Sink { by: k, a: _, r: _ } = move to
+    let inlet = Inlet<B> { held: .None, over: false }
+    let error: Option<X> = loop {
+        match s.pull() {
+            .Item { value } => { inlet.held = .Some(move value); if !k.take(mut inlet) { break .None } }
+            .Wait | .End => break .None
+            .Failed { error } => break .Some(error)
+        }
+    }
+    s.close()
+    match error { .Some(e) => .Err(e), .None => .Ok(Taker.done(move k)) }
+}
+pub fn Stream.run<S: ?Discard + Whole + Timeless + Source<A, std.tasks.NoError>, P: Pipe<A, B, std.tasks.NoError>, A: std.Storable, B: std.Storable, K: Taker<B, R>, R: std.Storable>(move s: Stream<S, P, A, B, std.tasks.NoError>, move to: Sink<K, B, R>) -> R { sure<R>(s.try_run(move to)) }
+
+/// All items as a list.
+pub fn Stream.try_collect<S: ?Discard + Whole + Timeless + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X>(move s: Stream<S, P, A, B, X>) -> Result<Vec<B>, X> { s.try_run(to_list<B>()) }
+pub fn Stream.collect<S: ?Discard + Whole + Timeless + Source<A, std.tasks.NoError>, P: Pipe<A, B, std.tasks.NoError>, A: std.Storable, B: std.Storable>(move s: Stream<S, P, A, B, std.tasks.NoError>) -> Vec<B> { sure<Vec<B>>(s.try_run(to_list<B>())) }
+
+/// Runs the stream for its own sake.
+pub fn Stream.try_drain<S: ?Discard + Whole + Timeless + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X>(move s: Stream<S, P, A, B, X>) -> Result<u64, X> { s.try_run(count<B>()) }
+pub fn Stream.count<S: ?Discard + Whole + Timeless + Source<A, std.tasks.NoError>, P: Pipe<A, B, std.tasks.NoError>, A: std.Storable, B: std.Storable>(move s: Stream<S, P, A, B, std.tasks.NoError>) -> u64 { sure<u64>(s.try_run(fx.stream.count<B>())) }
+
+/// Calls `f` with each item. `f` may use what is around it, read and write, and fail: then the stream stops.
+@inline pub fn Stream.try_each<S: ?Discard + Whole + Timeless + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X>(move s: Stream<S, P, A, B, X>, f: |move B| -> () fails E) -> Result<(), X> fails E {
+    let s = move s
+    defer s.close()
+    loop {
+        match s.pull() {
+            .Item { value } => f(move value)?
+            .Wait | .End => break .Ok(())
+            .Failed { error } => break .Err(error)
+        }
+    }
+}
+@inline pub fn Stream.each<S: ?Discard + Whole + Timeless + Source<A, std.tasks.NoError>, P: Pipe<A, B, std.tasks.NoError>, A: std.Storable, B: std.Storable>(move s: Stream<S, P, A, B, std.tasks.NoError>, f: |move B| -> () fails E) -> () fails E {
+    let s = move s
+    defer s.close()
+    while s.pull() is .Item { value } { f(move value)? }
+}
+
+/// Sends every item into a channel, waiting for room, until the stream ends or the channel closes.
+/// It leaves the channel open. Call it in a `fork` to let another thread read.
+pub fn Stream.try_into_channel<S: ?Discard + Whole + Timeless + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Portable + std.Storable, X>(move s: Stream<S, P, A, B, X>, ch: std.sync.Channel<B>) -> Result<(), X> {
+    let s = move s
+    let error: Option<X> = loop {
+        match s.pull() {
+            .Item { value } => if ch.send(move value) is .Err(_) { break .None }
+            .Wait | .End => break .None
+            .Failed { error } => break .Some(error)
+        }
+    }
+    s.close()
+    match error { .Some(e) => .Err(e), .None => .Ok(()) }
+}
+pub fn Stream.into_channel<S: ?Discard + Whole + Timeless + Source<A, std.tasks.NoError>, P: Pipe<A, B, std.tasks.NoError>, A: std.Storable, B: std.Portable + std.Storable>(move s: Stream<S, P, A, B, std.tasks.NoError>, ch: std.sync.Channel<B>) { sure<()>(s.try_into_channel(ch)) }
+
+/// What a stream says when it has given all it has now.
+pub enum Now<X> { Wait, End, Failed { error: X } }
+
+/// Moves the items that are there now to the end of `out`, at most `limit`, and does not wait for more.
+/// For a loop that must go on, such as that of a user interface: call it once a turn.
+pub fn Stream.ready<S: ?Discard + Timeless + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X>(mut s: Stream<S, P, A, B, X>, mut out: Vec<B>, limit: u64) -> Now<X> { let t = timeless(); s.take_ready(mut t, mut out, limit) }
+/// Like `ready`, for a stream that needs the time, such as one with `debounce`: `let t = at(now)`.
+/// After `Wait`, `t.wakes()` says when to call again at the latest.
+pub fn Stream.ready_at<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X>(mut s: Stream<S, P, A, B, X>, mut t: Time, mut out: Vec<B>, limit: u64) -> Now<X> { s.take_ready(mut t, mut out, limit) }
+priv fn Stream.take_ready<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X>(mut s: Stream<S, P, A, B, X>, mut t: Time, mut out: Vec<B>, limit: u64) -> Now<X> {
+    let left = limit
+    loop {
+        if left == 0 { t.wake = t.now; break .Wait }
+        match s.pull_at(mut t) {
+            .Item { value } => { out.push(move value); left = left - 1 }
+            .Wait => break .Wait
+            .End => break .End
+            .Failed { error } => break .Failed { error }
+        }
+    }
+}
+
+/// Puts an item in and moves what comes out to the end of `out`. False: the chain wants no more, so stop.
+/// A failure of the chain comes from `finish`.
+@inline pub fn Stream.feed<P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X: std.Storable>(mut s: Stream<Open<A, X>, P, A, B, X>, move x: A, mut out: Vec<B>) -> bool {
+    if s.error is .Some(_) { return false }
+    s.inlet.held = own<A>(.Some(x))
+    s.pour(mut out)
+}
+@inline priv fn Stream.pour<P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X: std.Storable>(mut s: Stream<Open<A, X>, P, A, B, X>, mut out: Vec<B>) -> bool {
+    loop {
+        match s.pipe.pull(mut s.inlet) {
+            .Item { value } => out.push(move value)
+            .Wait => break true
+            .End => break false
+            .Failed { error } => { s.error = own<X>(.Some(error)); break false }
+        }
+    }
+}
+/// Puts a list of items in, as `feed` does with one. What follows the item that ends the chain is dropped.
+pub fn Stream.feed_all<P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X: std.Storable>(mut s: Stream<Open<A, X>, P, A, B, X>, move xs: Vec<A>, mut out: Vec<B>) -> bool {
+    for x in move xs { if !s.feed(move x, mut out) { return false } }
+    true
+}
+/// Says that no more items come, and moves what the chain still held to the end of `out`.
+pub fn Stream.finish<P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X: std.Storable>(move s: Stream<Open<A, X>, P, A, B, X>, mut out: Vec<B>) -> Result<(), X> {
+    let s = move s
+    s.inlet.over = true
+    if s.error is .None { let _ = s.pour(mut out) }
+    let error = std.mem.replace<Option<X>>(mut s.error, .None)
+    s.close()
+    match error { .Some(e) => .Err(e), .None => .Ok(()) }
+}

@@ -1,0 +1,94 @@
+/// `guest_bench fuzz FILE ROUNDS FOLDER [LAST]`: changes a few bytes of the file at random, the same ones each time, opens what comes out and calls its functions in both
+/// loops. They have to agree on everything. The first files that were accepted are left in the folder, for another engine to say whether they are valid.
+namespace guest_bench
+
+@overflow(wrap)
+fn next(mut seed: u64) -> u64 {
+    seed ^= seed << 13
+    seed ^= seed >> 7
+    seed ^= seed << 17
+    seed * 0x2545_f491_4f6c_dd1d >> 8
+}
+
+fn changed(whole: Vec<u8>, mut seed: u64) -> Vec<u8> {
+    let d = whole.clone()
+    for _ in 0..1 + next(mut seed) % 3 {
+        // Not the first eight: those only say that it is WebAssembly.
+        let at = 8 + next(mut seed) % (d.len() - 8)
+        let from = 8 + next(mut seed) % (d.len() - 8)
+        match next(mut seed) % 6 {
+            0 => { d[at] = (next(mut seed) & 255).to_u8() }
+            1 => { d[at] = d[at] ^ (1u64 << (next(mut seed) & 7)).to_u8() }
+            2 => { d[at] = (d[at].to_u64() + 1 & 255).to_u8() }
+            3 => { d[at] = d[from] }
+            4 => { d[at] = (0x45 + next(mut seed) % 0x80).to_u8() }
+            _ => { for i in 0..next(mut seed) % 8 { if at + i < d.len() && from + i < d.len() { d[at + i] = d[from + i] } } }
+        }
+    }
+    d
+}
+
+fn argument(mut seed: u64) -> u64 {
+    match next(mut seed) % 6 {
+        0 => next(mut seed) & 15
+        1 => 65536 - (next(mut seed) & 31)
+        2 => 0xffff_ffff - (next(mut seed) & 3)
+        3 => 0x7ff8_0000_7fc0_0000
+        4 => 1u64 << (next(mut seed) & 63)
+        _ => next(mut seed) ^ next(mut seed) << 32
+    }
+}
+
+fn fuzz(path: str, rounds: u64, folder: str, only: u64) needs { std.sys.Stdio, std.sys.Fs, guest_vm.Kernel } {
+    let whole = std.sys.Fs.read(path) ?? []
+    // One that is refused as it is gives nothing but more that are.
+    let usable = whole.len() > 8 && try { let _ = guest_vm.Guest.open_with(whole.clone(), false)?; true } catch { _ => false }
+    let accepted: u64 = 0
+    let calls: u64 = 0
+    let ends: Vec<u64> = Vec.filled(2, 0u64)
+    for round in 0..if usable { rounds } else { 0u64 } {
+        if only != 0 && round + 1 != only { continue }
+        std.sys.Stdio.eprintln("round ${round + 1}")
+        let seed = (round + 1) * 0x9e37_79b9
+        // Round 1 is the file as it is.
+        let d = if round == 0 { whole.clone() } else { changed(whole, mut seed) }
+        let blood = try { guest_vm.Guest.open_with(d.clone(), false)? } catch { _ => {
+            let other = try { let _ = guest_vm.Guest.open_with(d.clone(), true)?; true } catch { _ => false }
+            if other { std.sys.Stdio.eprintln("DIFFERENT only the loop in C opens it") }
+            continue
+        } }
+        let c = try { guest_vm.Guest.open_with(d.clone(), true)? } catch { guest_vm.Unsupported { what, at } => { std.sys.Stdio.eprintln("DIFFERENT only the loop in Blood opens it: $what"); continue } }
+        accepted += 1
+        if accepted <= 6 { let _ = std.sys.Fs.write("$folder/$round.wasm", d) ?? () }
+        blood.tr.fusing = round & 1 == 1
+        c.tr.fusing = round & 1 == 1
+        // The allocator in C uses no fuel, that of the guest does: with it the fuel says nothing, and the two are not stopped at the same place.
+        let apart = false
+        let own = blood.m.heap != 0
+        let functions = blood.m.kind.len()
+        for turn in 0..if functions < 24 { functions } else { 24u64 } {
+            if apart { break }
+            let f = if functions <= 24 { turn } else { next(mut seed) % functions }
+            let args: Vec<u64> = []
+            // How many it takes is not told: the first number that is not refused.
+            for _ in 0u64..9 {
+                blood.fuel = 20000
+                c.fuel = 20000
+                let x = blood.call(f, args.view_of())
+                let y = c.call(f, args.view_of())
+                calls += 1
+                if x == .Done { ends[0] += 1 } else { ends[1] += 1 }
+                if own && (x == .Interrupted || y == .Interrupted) {
+                    apart = true
+                    break
+                }
+                if x != y || !own && blood.fuel != c.fuel || x == .Done && blood.result() != c.result() || blood.memory != c.memory {
+                    std.sys.Stdio.eprintln("DIFFERENT function $f ${args.len()} arguments: $x $y, ${blood.result()} ${c.result()}, fuel ${blood.fuel} ${c.fuel}")
+                }
+                if x != .BadIndirectCall { break }
+                args.push(argument(mut seed))
+            }
+        }
+    }
+    std.sys.Stdio.eprintln("rounds $rounds accepted $accepted calls $calls done ${ends[0]}")
+}

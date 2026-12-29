@@ -1,0 +1,167 @@
+/// Sounds on Windows: its player, and its recorder.
+///
+/// ```blood
+/// provide { ui_winui.WinUi3, sounds_win.Player, sounds_win.Recorder } { app() }
+/// ```
+///
+/// Windows plays the music of several programs at once. So with `.Music` others play on, and nothing stops when the headphones are pulled out.
+namespace sounds_win
+
+const OPENED: u32 = 0
+const ENDED: u32 = 1
+const BROKE: u32 = 2
+const KINDS: u32 = 4
+
+pub layer Player: sounds.Sounds needs { ui_winui.Kit, ui_winui.Views } {
+    let shelf: std.sync.Mutex<Shelf> = std.sync.Mutex.new(Shelf {});
+    defer silent(shelf);
+    fn open(place: str, use_: sounds.Use) -> sounds.Sound { shelf.with { mut s => s.open(place, use_) } }
+    fn play(s: sounds.Sound) { shelf.with { mut all => all.play(s.id) } }
+    fn pause(s: sounds.Sound) { shelf.with { mut all => all.pause(s.id) } }
+    fn go_to(s: sounds.Sound, seconds: f64) { shelf.with { mut all => all.go_to(s.id, seconds) } }
+    fn set_level(s: sounds.Sound, level: f64) { shelf.with { mut all => if all.player(s.id) is .Some(p) { let _ = try as_player(p).set_volume(level.clamp(0.0, 1.0)) } } }
+    fn now(s: sounds.Sound) -> sounds.Now { shelf.with { mut all => { all.go_on(); all.now(s.id) } } }
+    fn close(s: sounds.Sound) { shelf.with { mut all => all.close(s.id) } }
+}
+
+fn silent(shelf: std.sync.Mutex<Shelf>) needs { ui_winui.Kit } { shelf.with { mut s => while !s.all.is_empty() { s.close(s.all[0].id) } } }
+
+fn let_go(r: win32.Ref) needs { ui_winui.Kit } { win32.adopted<win32.IUnknown>(r).release() }
+fn as_player(r: win32.Ref) -> windows_media.MediaPlayer { win32.Interface.wrap<windows_media.MediaPlayer>(r) }
+
+/// `player` is owned.
+struct One { id: u64, player: Option<win32.Ref> = .None, opened: bool = false, wanted: bool = false, ended: bool = false, wrong: Option<trouble.Trouble> = .None }
+struct Shelf { all: Vec<One> = [], last: u64 = 0 }
+
+fn Shelf.at(s: Shelf, id: u64) -> Option<u64> { for i in 0..s.all.len() { if s.all[i].id == id { return .Some(i) } }; .None }
+fn Shelf.player(s: Shelf, id: u64) -> Option<win32.Ref> { match s.at(id) { .Some(i) => s.all[i].player, .None => .None } }
+
+fn Shelf.open(mut s: Shelf, place: str, use_: sounds.Use) -> sounds.Sound needs { ui_winui.Kit } {
+    s.last += 1
+    let one = One { id: s.last }
+    if (try one.begin(place, use_)) is .Err(e) { one.wrong = .Some(ui_winui.trouble_of(e)) }
+    if one.wrong is .Some(_) { ring(sounds.CHANGED) }
+    s.all.push(one)
+    sounds.Sound { id: s.last }
+}
+
+/// So that the app hears of what is known at once.
+fn ring(name: str) needs { ui_winui.Kit } { windowing.ring(ui_winui.rings(name, 0xFFFF_FFFF), 0) }
+
+fn One.begin(mut o: One, place: str, use_: sounds.Use) needs { ui_winui.Kit } fails { win32.Error } {
+    if place.is_empty() { o.wrong = .Some(trouble.missing("There is nothing")); return }
+    let address = address_of(place)
+    if address.starts_with("file:") && is_missing(place) { o.wrong = .Some(trouble.missing("There is no file at $place")); return }
+    let made = windows_media.MediaPlayer.new()?.into_ref()
+    o.player = .Some(made)
+    let p = as_player(made)
+    // The media keys belong to `playing`.
+    let keys = p.command_manager()?
+    defer keys.release()
+    keys.get().set_is_enabled(false)?
+    p.set_audio_category(if use_ == .Music { .Media } else { .SoundEffects })?
+    let bell = (o.id & 0x0FFF_FFFF).to_u32() * KINDS
+    let _ = p.on_media_opened(ui_winui.rings(sounds.CHANGED, bell + OPENED))?
+    let _ = p.on_media_ended(ui_winui.rings(sounds.CHANGED, bell + ENDED))?
+    let _ = p.on_media_failed(ui_winui.rings(sounds.CHANGED, bell + BROKE))?
+    let where_ = winrt.Uri.new(address)?
+    defer where_.release()
+    let from = windows_media.MediaSource.create_from_uri(where_.get())?
+    defer from.release()
+    p.set_source(.Some(windows_media.AsIMediaPlaybackSource.as_media_playback_source(from.get())))?
+}
+
+fn is_missing(path: str) -> bool needs { ui_winui.Kit } { !path.starts_with("file:") && kernel.get_file_attributes(path) == kernel.INVALID_FILE_ATTRIBUTES }
+
+/// A path as an address. What means something in one is written with its number.
+fn address_of(place: str) -> str {
+    if place.contains("://") { return place.clone() }
+    let rest = place.clone()
+    let before = if place.starts_with("\\\\") { "file:" } else { "file:///" }
+    for (from, to) in [("%", "%25"), ("\\", "/"), ("#", "%23"), ("?", "%3F"), (" ", "%20")] { rest = std.text.replace(rest, from, to) }
+    "$before$rest"
+}
+
+fn Shelf.play(mut s: Shelf, id: u64) needs { ui_winui.Kit } {
+    let .Some(i) = s.at(id) else { return }
+    let .Some(p) = s.all[i].player else { return }
+    if s.all[i].ended { let _ = try s.seek(p, 0.0) }
+    s.all[i].ended = false
+    s.all[i].wanted = true
+    let _ = try as_player(p).play()
+}
+
+fn Shelf.pause(mut s: Shelf, id: u64) needs { ui_winui.Kit } {
+    let .Some(i) = s.at(id) else { return }
+    let .Some(p) = s.all[i].player else { return }
+    s.all[i].wanted = false
+    let _ = try as_player(p).pause()
+}
+
+fn Shelf.go_to(mut s: Shelf, id: u64, seconds: f64) needs { ui_winui.Kit } {
+    let .Some(i) = s.at(id) else { return }
+    let .Some(p) = s.all[i].player else { return }
+    if s.all[i].ended { s.all[i].ended = false; s.all[i].wanted = false; let _ = try as_player(p).pause() }
+    let _ = try s.seek(p, seconds)
+}
+
+fn Shelf.seek(_s: Shelf, p: win32.Ref, seconds: f64) needs { ui_winui.Kit } fails { win32.Error } {
+    let session = as_player(p).playback_session()?
+    defer session.release()
+    session.get().set_position(winrt.TimeSpan { duration: (seconds.max(0.0) * 1.0e7).to_i64() })?
+}
+
+fn Shelf.go_on(mut s: Shelf) needs { ui_winui.Kit, ui_winui.Views } {
+    for bell in ui_winui.Views.said(sounds.CHANGED) {
+        for i in 0..s.all.len() {
+            if (s.all[i].id & 0x0FFF_FFFF).to_u32() != bell.number / KINDS || s.all[i].player is .None { continue }
+            match bell.number % KINDS {
+                OPENED => s.all[i].opened = true
+                // It may have been told to begin again meanwhile.
+                ENDED => if s.all[i].wanted { s.all[i].ended = true; s.all[i].wanted = false }
+                BROKE => s.all[i].wrong = .Some(trouble.failed(why_broken(bell.with)))
+                _ => {}
+            }
+        }
+        if bell.with is .Some(r) { let_go(r) }
+    }
+}
+
+fn why_broken(with: Option<win32.Ref>) -> str needs { ui_winui.Kit } {
+    let .Some(r) = with else { return "It cannot be played" }
+    try {
+        match win32.Interface.wrap<windows_media.MediaPlayerFailedEventArgs>(r).error()? {
+            .NetworkError => "It cannot be reached"
+            .SourceNotSupported => "Windows cannot play this kind of file"
+            .DecodingError => "The file is damaged"
+            _ => "It cannot be played"
+        }
+    } catch { win32.Error { .. } => "It cannot be played" }
+}
+
+fn Shelf.now(s: Shelf, id: u64) -> sounds.Now needs { ui_winui.Kit } {
+    let .Some(i) = s.at(id) else { return sounds.Now { state: .Not(sounds.closed()) } }
+    if s.all[i].wrong is .Some(why) { return sounds.Now { state: .Not(why.clone()) } }
+    let .Some(p) = s.all[i].player else { return sounds.Now { state: .Not(sounds.closed()) } }
+    let (at, length): (f64, f64) = try { times(p)? } catch { win32.Error { .. } => (0.0, 0.0) }
+    let state: sounds.State = if s.all[i].ended { .Ended } else if !s.all[i].opened { .Loading } else if s.all[i].wanted { .Playing } else { .Paused }
+    sounds.Now { state, at: if s.all[i].ended && length > 0.0 { length } else { at }, length }
+}
+
+fn times(p: win32.Ref) -> (f64, f64) needs { ui_winui.Kit } fails { win32.Error } {
+    let session = as_player(p).playback_session()?
+    defer session.release()
+    let long = session.get().natural_duration()?.duration
+    // A station of the radio says the greatest number there is.
+    (session.get().position()?.duration.to_f64() / 1.0e7, if long < 0 || long > 864000000000000 { 0.0 } else { long.to_f64() / 1.0e7 })
+}
+
+fn Shelf.close(mut s: Shelf, id: u64) needs { ui_winui.Kit } {
+    let .Some(i) = s.at(id) else { return }
+    if s.all[i].player is .Some(p) {
+        let _ = try as_player(p).pause()
+        let _ = try winrt.AsIClosable.as_closable(as_player(p)).close()
+        let_go(p)
+    }
+    s.all.retain { o => o.id != id }
+}

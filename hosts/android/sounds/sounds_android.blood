@@ -1,0 +1,232 @@
+/// Playing sounds, for Android.
+///
+/// ```blood
+/// provide { ui_android.Android, sounds_android.System, sounds_android.Recorder } { app() }
+/// ```
+///
+/// For "https://…" the program names `android.permission.INTERNET`. Behind another app Android ends what makes no sign of itself: with
+/// `playing_android` music goes on.
+namespace sounds_android
+
+pub layer System: sounds.Sounds needs { ui_android.Kit, ui_android.Views } {
+    let room: std.sync.Mutex<Room> = std.sync.Mutex.new(Room {});
+    defer closed(room);
+    fn open(place: str, use_: sounds.Use) -> sounds.Sound { room.with { mut r => r.open(place, use_ == .Music) } }
+    fn play(s: sounds.Sound) { room.with { mut r => r.hear(); if r.find(s) is .Some(i) { r.play(i) } } }
+    fn pause(s: sounds.Sound) { room.with { mut r => r.hear(); if r.find(s) is .Some(i) { r.stop(i); r.give_back() } } }
+    fn go_to(s: sounds.Sound, seconds: f64) { room.with { mut r => r.hear(); if r.find(s) is .Some(i) { r.go(i, seconds) } } }
+    fn set_level(s: sounds.Sound, level: f64) { room.with { mut r => if r.find(s) is .Some(i) { let n = std.f64.clamp(level, 0.0, 1.0).to_f32(); r.all[i].it().set_volume(n, n) } } }
+    fn now(s: sounds.Sound) -> sounds.Now { room.with { mut r => r.hear(); if r.find(s) is .Some(i) { r.all[i].now() } else { sounds.Now { state: .Not(sounds.closed()) } } } }
+    fn close(s: sounds.Sound) { room.with { mut r => r.hear(); if r.find(s) is .Some(i) { r.close(i); r.give_back() } } }
+}
+
+fn closed(room: std.sync.Mutex<Room>) needs { ui_android.Kit, ui_android.Views } { room.with { mut r => r.close_all() } }
+
+struct Voice {
+    id: u64
+    /// What its bells are named by. A closed one gives it to the next, for a name of a bell stays as long as the app.
+    place: u64
+    /// Owned.
+    player: jni.Ref
+    music: bool
+    ready: bool = false
+    /// It is to play, as soon as it can.
+    going: bool = false
+    ended: bool = false
+    /// Android stopped it for a while, for a call: it goes on afterwards.
+    held: bool = false
+    /// Where to go once it is ready.
+    wanted: Option<f64> = .None
+    broke: str = ""
+}
+
+struct Room {
+    last: u64 = 0
+    all: Vec<Voice> = []
+    /// Owned: what asked the other apps for silence, and hears when they ask for it.
+    focus: Option<jni.Ref> = .None
+    /// Owned: hears when the headphones are pulled out.
+    plug: Option<jni.Ref> = .None
+}
+
+/// `AudioManager.ACTION_AUDIO_BECOMING_NOISY`.
+const PULLED_OUT: str = "android.media.AUDIO_BECOMING_NOISY"
+
+fn Voice.it(v: Voice) -> android.media.MediaPlayer { jni.Handle.wrap(v.player) }
+fn Room.find(r: Room, s: sounds.Sound) -> Option<u64> { for i in 0..r.all.len() { if r.all[i].id == s.id { return .Some(i) } }; .None }
+
+fn Room.at(r: Room, place: u64) -> Option<u64> { for i in 0..r.all.len() { if r.all[i].place == place { return .Some(i) } }; .None }
+
+fn Room.open(mut r: Room, place: str, music: bool) -> sounds.Sound needs { ui_android.Kit, ui_android.Views } {
+    r.last += 1
+    r.hear()
+    let place_: u64 = 0
+    while r.all.any({ v => v.place == place_ }) { place_ += 1 }
+    let made = android.media.MediaPlayer.new()
+    let p = made.get()
+    let look = look_of(music)
+    if look is .Some(l) { p.set_audio_attributes(l.get()) }
+    let _ = jni.release_some(move look)
+    let ready = android.media.MediaPlayerOnPreparedListener.hearing(ui_android.rings_for(sounds.CHANGED, "ready ${place_}"))
+    p.set_on_prepared_listener(.Some(ready.get()))
+    ready.release()
+    let done = android.media.MediaPlayerOnCompletionListener.hearing(ui_android.rings_for(sounds.CHANGED, "ended ${place_}"))
+    p.set_on_completion_listener(.Some(done.get()))
+    done.release()
+    let bad = android.media.MediaPlayerOnErrorListener.hearing(ui_android.rings_for(sounds.CHANGED, "broke ${place_}"))
+    p.set_on_error_listener(.Some(bad.get()))
+    bad.release()
+    let v = Voice { id: r.last, place: place_, player: made.into_ref(), music }
+    v.broke = v.load(place)
+    r.all.push(v)
+    sounds.Sound { id: r.last }
+}
+
+/// "" or what is wrong.
+fn Voice.load(v: Voice, place: str) -> str needs { ui_android.Kit, ui_android.Views } {
+    if place.is_empty() { return "There is nothing to play" }
+    try {
+        if place.starts_with("content://") {
+            let uri = android.net.Uri.parse(place)
+            defer uri.release()
+            v.it().set_data_source_with_context_uri(ui_android.here(), uri.get())?
+        } else { v.it().set_data_source(place)? }
+        v.it().prepare_async()
+        ""
+    } catch { jni.Thrown { what } => ui_android.plain_words(what) }
+}
+
+fn look_of(music: bool) -> Option<jni.Owned<android.media.AudioAttributes>> needs { ui_android.Kit } {
+    let b = android.media.AudioAttributesBuilder.new()
+    defer b.release()
+    b.get().set_usage(if music { android.media.AudioAttributes.USAGE_MEDIA } else { android.media.AudioAttributes.USAGE_ASSISTANCE_SONIFICATION })
+    b.get().set_content_type(if music { android.media.AudioAttributes.CONTENT_TYPE_MUSIC } else { android.media.AudioAttributes.CONTENT_TYPE_SONIFICATION })
+    b.get().build()
+}
+
+/// What Android said since the last time.
+fn Room.hear(mut r: Room) needs { ui_android.Kit, ui_android.Views } {
+    for s in ui_android.Views.said(sounds.CHANGED) {
+        if s.what == "others" { r.others(s.number); continue }
+        if s.what == "pulled out" { r.hush(false); continue }
+        let parts = s.what.split(" ")
+        let place = try { std.text.parse_u64(parts[1])? } catch { _ => continue }
+        let .Some(i) = r.at(place) else { continue }
+        if parts[0] == "broke" { r.all[i].broke = "Android cannot play this"; r.all[i].going = false }
+        else if !r.all[i].broke.is_empty() { continue }
+        else if parts[0] == "ready" {
+            r.all[i].ready = true
+            if r.all[i].wanted is .Some(at) { r.go(i, at) }
+            if r.all[i].going { r.all[i].it().start() }
+        } else {
+            // It may have been sent back while this was on its way.
+            r.all[i].ended = r.all[i].going && !r.all[i].it().is_playing()
+            if r.all[i].ended { r.all[i].going = false }
+        }
+        r.give_back()
+    }
+}
+
+/// Another app wants to be heard, or does not any more.
+fn Room.others(mut r: Room, change: i64) needs { ui_android.Kit, ui_android.Views } {
+    if change == android.media.AudioManager.AUDIOFOCUS_LOSS.to_i64() { r.hush(false) }
+    else if change == android.media.AudioManager.AUDIOFOCUS_LOSS_TRANSIENT.to_i64() { r.hush(true) }
+    else if change == android.media.AudioManager.AUDIOFOCUS_GAIN.to_i64() { for i in 0..r.all.len() { if r.all[i].held { r.play(i) } } }
+    // The one that is only to be quieter for a while Android makes quieter itself.
+}
+
+fn Room.hush(mut r: Room, for_a_while: bool) needs { ui_android.Kit, ui_android.Views } {
+    for i in 0..r.all.len() { if r.all[i].music && (r.all[i].going || r.all[i].held) { r.stop(i); r.all[i].held = for_a_while } }
+    r.give_back()
+}
+
+fn Room.play(mut r: Room, i: u64) needs { ui_android.Kit, ui_android.Views } {
+    if !r.all[i].broke.is_empty() { return }
+    r.all[i].held = false
+    if r.all[i].music && !r.ask_for_silence() { return }
+    if r.all[i].ended { r.go(i, 0.0) }
+    r.all[i].going = true
+    if r.all[i].ready { r.all[i].it().start() }
+}
+
+fn Room.stop(mut r: Room, i: u64) needs { ui_android.Kit } {
+    r.all[i].held = false
+    if r.all[i].going && r.all[i].ready { r.all[i].it().pause() }
+    r.all[i].going = false
+}
+
+fn Room.go(mut r: Room, i: u64, to: f64) needs { ui_android.Kit } {
+    if !r.all[i].broke.is_empty() { return }
+    if !r.all[i].ready { r.all[i].wanted = .Some(to.max(0.0)); return }
+    r.all[i].wanted = .None
+    r.all[i].ended = false
+    let length = r.all[i].it().duration().to_f64() / 1000.0
+    // `SEEK_CLOSEST`.
+    r.all[i].it().seek_to_with_mode((std.f64.clamp(to, 0.0, length.max(0.0)) * 1000.0).to_i64(), 3)
+}
+
+fn Voice.now(v: Voice) -> sounds.Now needs { ui_android.Kit } {
+    if !v.broke.is_empty() { return sounds.Now { state: .Not(trouble.failed(v.broke)) } }
+    if !v.ready { return sounds.Now { state: .Loading, at: v.wanted ?? 0.0 } }
+    let length = v.it().duration().to_f64().max(0.0) / 1000.0
+    if v.ended { return sounds.Now { state: .Ended, at: length, length } }
+    sounds.Now { state: if v.going { .Playing } else { .Paused }, at: v.it().current_position().to_f64() / 1000.0, length }
+}
+
+fn Room.close(mut r: Room, i: u64) needs { ui_android.Kit } {
+    r.all[i].it().release()
+    jni.release_ref(r.all[i].player)
+    let _ = try r.all.remove(i)
+}
+
+fn Room.close_all(mut r: Room) needs { ui_android.Kit, ui_android.Views } {
+    while !r.all.is_empty() { r.close(0) }
+    r.give_back()
+}
+
+/// False if Android says no, which it does during a call.
+fn Room.ask_for_silence(mut r: Room) -> bool needs { ui_android.Kit, ui_android.Views } {
+    if r.focus is .Some(_) { return true }
+    let c = ui_android.here()
+    let m = c.service<android.media.AudioManager>()
+    let b = android.media.AudioFocusRequestBuilder.new_with_focus_gain(android.media.AudioManager.AUDIOFOCUS_GAIN)
+    let look = look_of(true)
+    if look is .Some(l) { b.get().set_audio_attributes(l.get()) }
+    let _ = jni.release_some(move look)
+    let ear = android.media.AudioManagerOnAudioFocusChangeListener.hearing(ui_android.rings_for(sounds.CHANGED, "others"))
+    b.get().set_on_audio_focus_change_listener(ear.get())
+    ear.release()
+    let wish = b.get().build()
+    b.release()
+    // `AUDIOFOCUS_REQUEST_FAILED` is 0.
+    let given = if m is .Some(a) && wish is .Some(w) { a.get().request_audio_focus(w.get()) != 0 } else { true }
+    r.focus = if given && wish is .Some(w) { .Some(jni.keep<jni.Object>(jni.Handle.handle(w.get())).into_ref()) } else { .None }
+    let _ = jni.release_some(move wish)
+    let _ = jni.release_some(move m)
+    if given {
+        let plug = android.content.BroadcastReceiver.hearing(android.content.BroadcastReceiverHears { on_receive: ui_android.rings_for(sounds.CHANGED, "pulled out") })
+        let what = android.content.IntentFilter.new_with_action(PULLED_OUT)
+        let _ = jni.release_some(c.register_receiver(.Some(plug.get()), what.get()))
+        what.release()
+        r.plug = .Some(plug.into_ref())
+    }
+    given
+}
+
+/// The other apps may go on when none of ours is to be listened to.
+fn Room.give_back(mut r: Room) needs { ui_android.Kit, ui_android.Views } {
+    if r.all.any({ v => v.music && (v.going || v.held) }) { return }
+    let c = ui_android.here()
+    if r.focus is .Some(f) {
+        let m = c.service<android.media.AudioManager>()
+        if m is .Some(a) { let _ = a.get().abandon_audio_focus_request(jni.Handle.wrap(f)) }
+        let _ = jni.release_some(move m)
+        jni.release_ref(f)
+        r.focus = .None
+    }
+    if r.plug is .Some(p) {
+        c.unregister_receiver(jni.Handle.wrap(p))
+        jni.release_ref(p)
+        r.plug = .None
+    }
+}

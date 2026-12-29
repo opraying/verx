@@ -1,0 +1,314 @@
+/// One film: plays it on a layer, and says how it is doing.
+namespace ui_film_av
+
+/// Only what is needed of AVFoundation: with all of it and all of AppKit and WebKit in one program the compiler gives up.
+pub bundle Cinema = {
+    objc.Runtime, objc.Objects, objc.Subclasses, objc.NotWatchOs, foundation.Foundation, coremedia.Sys,
+    avfoundation.Blocks, avfoundation.SysP,
+}
+
+/// What the target of a film hears on the main thread when something of it may be different, with what `Film.new` was given to send.
+pub const CHANGED: std.ffi.CStr = c"bloodFilmChanged:"
+
+/// How often it tells how far it is, in seconds.
+const BEAT: f64 = 0.1
+
+/// Main thread only.
+pub struct Film {
+    /// The `AVPlayerLayer`. The film keeps it.
+    pub layer: objc.Ref,
+    player: objc.Ref,
+    target: objc.Ref,
+    sender: objc.Ref,
+    watches: Vec<objc.Ref> = [],
+    /// Of the film that is in it now: what waits for its end.
+    ender: Option<objc.Ref> = .None,
+    /// Its tag is the number of the last seek that is over, and `seeks` of the last one that began. That goes to `aim`.
+    done: objc.Ref,
+    seeks: u64 = 0,
+    aim: f64 = 0.0,
+    /// Where to go once it is ready: `AVPlayer` refuses before.
+    wanted: Option<f64> = .None,
+    /// It was played.
+    begun: bool = false,
+    /// It is to play once the seek is over. Played while it still seeks, `AVPlayer` now and then goes on with a picture that stands
+    /// still, about once in thirty times; so it does in a program of nothing else.
+    waits: bool = false,
+    /// A file made for what came in a `data:` address.
+    made: str = "",
+    refused: str = "",
+    told: Option<ui_host.Played> = .None,
+}
+
+fn say(target: objc.Ref, sender: objc.Ref) needs { Cinema } {
+    target.to<foundation.NsObject>().perform_selector_on_main_thread(objc.Objects.selector(CHANGED), .Some(sender.to<foundation.NsObject>()), false)
+}
+
+fn counter_class() -> objc.ObjcClass needs { Cinema } {
+    if objc.Runtime.get_class(c"BloodFilmCounter") is .Some(cls) { return cls }
+    let base = foundation.SysO.ns_object_class()
+    let made = try objc.Subclass.new("BloodFilmCounter", base).finish()
+    match made {
+        .Ok(made) => made.class()
+        .Err(_) => { assert false; base }
+    }
+}
+
+fn watch(on: objc.Ref, key: str, target: objc.Ref, sender: objc.Ref) -> objc.Ref needs { Cinema } {
+    on.to<foundation.NsObject>().observe(key, std.Flags.of(foundation.NsKeyValueObservingOptions.New), foundation.Blocks.of_object(|_| say(target, sender))).into_ref()
+}
+
+/// Nothing yet. It tells `target` by `CHANGED` with `sender`.
+pub fn Film.new(target: objc.Ref, sender: objc.Ref) -> Film needs { Cinema } {
+    let player = avfoundation.AvPlayer.new()
+    let layer = avfoundation.AvPlayerLayer.player_layer_with_player(.Some(player.get()))
+    let p = player.into_ref()
+    Film { layer: layer.into_ref(), player: p, target, sender, watches: [watch(p, "timeControlStatus", target, sender)], done: foundation.SysO.ns_object_new(objc.Objects.alloc(counter_class())) }
+}
+
+/// Stops it and lets go of everything. Take the layer out of its parent first.
+pub fn Film.end(mut f: Film) needs { Cinema } {
+    f.unload()
+    for w in std.mem.take(mut f.watches) { foundation.Observation.from_ref(w).end() }
+    f.layer.to<avfoundation.AvPlayerLayer>().set_player(.None)
+    objc.Objects.release(f.layer)
+    objc.Objects.release(f.player)
+    objc.Objects.release(f.done)
+}
+
+fn Film.reel(f: Film) -> avfoundation.AvPlayer { f.player.to<avfoundation.AvPlayer>() }
+
+fn Film.unload(mut f: Film) needs { Cinema } {
+    f.reel().pause()
+    if f.ender is .Some(e) {
+        // The film is watched as long as something waits for its end.
+        if f.watches.len() > 1 { foundation.Observation.from_ref(f.watches[1]).end() }
+        f.watches = [f.watches[0]]
+        let center = foundation.NsNotificationCenter.default_center()
+        center.get().remove_observer(e.to<foundation.NsObject>())
+        center.release()
+        objc.Objects.release(e)
+    }
+    f.ender = .None
+    f.reel().replace_current_item_with_player_item(.None)
+    if !f.made.is_empty() {
+        let files = foundation.NsFileManager.default_manager()
+        let path = foundation.NsString.from_str(f.made)
+        let url = foundation.NsUrl.file_url_with_path(path.get())
+        try { files.get().remove_item_at_url(url.get())? } catch { objc.CocoaError { .. } => {} }
+        url.release()
+        path.release()
+        files.release()
+        f.made = ""
+    }
+}
+
+/// Show another one from its beginning, still.
+pub fn Film.load(mut f: Film, address: str) needs { Cinema } {
+    f.unload()
+    f.refused = ""
+    f.wanted = .None
+    f.begun = false
+    f.waits = false
+    f.seeks += 1
+    f.done.set_tag(f.seeks)
+    let .Some(url) = move f.place_of(address) else {
+        f.refused = "not a film: ${if address.starts_with("data:") { "what its data: address holds" } else { address.clone() }}"
+        say(f.target, f.sender)
+        return
+    }
+    let item = avfoundation.AvPlayerItem.with_url(url.get())
+    url.release()
+    f.watches.push(watch(item.handle(), "status", f.target, f.sender))
+    let center = foundation.NsNotificationCenter.default_center()
+    let queue = foundation.NsOperationQueue.main_queue()
+    let name = avfoundation.av_player_item_did_play_to_end_time_notification()
+    let (player, target, sender) = (f.player, f.target, f.sender)
+    if move name is .Some(n) {
+        let ender = center.get().add_observer_for_name(.Some(n.get()), .Some(item.handle().to<foundation.NsObject>()), .Some(queue.get()), foundation.Blocks.of_object(|_| {
+            let p = player.to<avfoundation.AvPlayer>()
+            // It goes on at the end only if it is to begin again.
+            if p.action_at_item_end() == .None { p.seek_to_time(coremedia.CmTime.zero()) }
+            say(target, sender)
+        }))
+        f.ender = .Some(ender.into_ref())
+        n.release()
+    }
+    queue.release()
+    center.release()
+    f.reel().replace_current_item_with_player_item(.Some(item.get()))
+    item.release()
+}
+
+const DATA: str = "data:video/"
+const IN_BASE64: str = ";base64,"
+
+/// Where a film is. `AVPlayer` reads no `data:` addresses, so what is in one becomes a file until `unload`.
+fn Film.place_of(mut f: Film, address: str) -> Option<objc.Owned<foundation.NsUrl>> needs { Cinema } {
+    if address.is_empty() { return .None }
+    if address.starts_with(DATA) {
+        let parts = try { let p = std.text.split_once(address, IN_BASE64)?; (p.before.clone(), p.after.clone()) } catch { std.NotFound { .. } => ("", "") }
+        if parts.0.len() <= DATA.len() { return .None }
+        let kind = parts.0[DATA.len()..parts.0.len()]
+        let written = foundation.NsString.from_str(parts.1)
+        let read = foundation.NsData.with_base64_encoded_string(written.get(), std.Flags.of(foundation.NsDataBase64DecodingOptions.IgnoreUnknownCharacters))
+        written.release()
+        let .Some(data) = move read else { return .None }
+        let id = foundation.NsUuid.new()
+        let number = id.get().uuid_string()
+        id.release()
+        let name = foundation.NsString.from_str("blood-film-${number.get().to_str()}.${if kind == "quicktime" { "mov" } else { kind }}")
+        number.release()
+        let files = foundation.NsFileManager.default_manager()
+        let folder = files.get().temporary_directory()
+        files.release()
+        let url = folder.get().url_by_appending_path_component(name.get())
+        folder.release()
+        name.release()
+        let .Some(u) = move url else { data.release(); return .None }
+        let there = data.get().write_to_url(u.get(), true)
+        data.release()
+        if !there { u.release(); return .None }
+        if move u.get().path() is .Some(p) { f.made = p.get().to_str(); p.release() }
+        return .Some(move u)
+    }
+    let s = foundation.NsString.from_str(std.text.trim(address))
+    defer s.release()
+    if address.starts_with("/") { return .Some(foundation.NsUrl.file_url_with_path(s.get())) }
+    let url = foundation.NsUrl.url_with_string(s.get())
+    let .Some(u) = move url else { return .None }
+    if objc.release_some(u.get().scheme()) { return .Some(move u) }
+    u.release()
+    .None
+}
+
+pub fn Film.set_muted(f: Film, on: bool) needs { Cinema } { f.reel().set_muted(on) }
+pub fn Film.set_looping(f: Film, on: bool) needs { Cinema } { f.reel().set_action_at_item_end(if on { .None } else { .Pause }) }
+
+pub fn Film.set_fit(f: Film, fit: fabric.ObjectFit) needs { Cinema } {
+    let gravity = match fit {
+        .Fill => avfoundation.av_layer_video_gravity_resize()
+        .Cover => avfoundation.av_layer_video_gravity_resize_aspect_fill()
+        // The layer knows no other; a film smaller than its box grows.
+        .Contain | .None | .ScaleDown => avfoundation.av_layer_video_gravity_resize_aspect()
+    }
+    if move gravity is .Some(g) {
+        f.layer.to<avfoundation.AvPlayerLayer>().set_video_gravity(g.get())
+        g.release()
+    }
+}
+
+pub fn Film.run(mut f: Film, step: ui_host.FilmStep) needs { Cinema } {
+    match step {
+        .Play => {
+            if f.now().state == .Ended { f.go(0.0) }
+            f.begun = true
+            f.waits = f.is_seeking()
+            if !f.waits { f.reel().play() }
+        }
+        .Pause => { f.waits = false; f.reel().pause() }
+        .Seek(to) => f.go(to)
+    }
+    say(f.target, f.sender)
+}
+
+/// Whether it is not yet where it was sent last.
+fn Film.is_seeking(f: Film) -> bool needs { Cinema } { f.wanted is .Some(_) || f.done.tag() < f.seeks }
+
+fn Film.go(mut f: Film, to: f64) needs { Cinema } {
+    let to = if to > 0.0 { to } else { 0.0 }
+    let .Some(status) = f.status() else { return }
+    if status != .ReadyToPlay { f.wanted = .Some(to); return }
+    let length = f.length()
+    f.aim = if length > 0.0 { to.min(length) } else { to }
+    f.seeks += 1
+    let (number, done, target, sender) = (f.seeks, f.done, f.target, f.sender)
+    let zero = coremedia.CmTime.zero()
+    f.reel().seek_to_time_tolerance_before_tolerance_after_completion_handler(coremedia.cm_time_make_with_seconds(f.aim, 600), zero, zero, avfoundation.Blocks.of_bool(|_| {
+        // One that another one overtook is over too.
+        if done.tag() < number { done.set_tag(number) }
+        say(target, sender)
+    }))
+}
+
+fn Film.status(f: Film) -> Option<avfoundation.AvPlayerItemStatus> needs { Cinema } {
+    let item = f.reel().current_item()
+    let .Some(i) = move item else { return .None }
+    let out = i.get().status()
+    i.release()
+    .Some(out)
+}
+
+/// Seconds, or 0 for what is no time.
+fn seconds(t: coremedia.CmTime) -> f64 needs { Cinema } {
+    let s = coremedia.cm_time_get_seconds(t)
+    if s > 0.0 && s < 1.0e9 { s } else { 0.0 }
+}
+
+fn Film.length(f: Film) -> f64 needs { Cinema } {
+    let item = f.reel().current_item()
+    let .Some(i) = move item else { return 0.0 }
+    let out = seconds(i.get().duration())
+    i.release()
+    out
+}
+
+/// How large its picture is; 0 before that is known.
+pub fn Film.size(f: Film) -> (f64, f64) needs { Cinema } {
+    let item = f.reel().current_item()
+    let .Some(i) = move item else { return (0.0, 0.0) }
+    let s = i.get().presentation_size()
+    i.release()
+    (s.width, s.height)
+}
+
+fn Film.now(f: Film) -> ui_host.Played needs { Cinema } {
+    if !f.refused.is_empty() { return ui_host.Played { state: .Failed, problem: f.refused.clone() } }
+    let .Some(status) = f.status() else { return ui_host.Played {} }
+    if status == .Failed { return ui_host.Played { state: .Failed, problem: f.reason() } }
+    if status != .ReadyToPlay { return ui_host.Played { at: f.wanted ?? 0.0 } }
+    let length = f.length()
+    // Until it is there, AVPlayer says where it was.
+    let at = f.wanted ?? if f.done.tag() < f.seeks { f.aim } else { seconds(f.reel().current_time()) }
+    if length > 0.0 { at = at.min(length) }
+    let paused = !f.waits && f.reel().time_control_status() == .Paused
+    // As in a browser: at the end is at the end, however it came there.
+    let state: ui_host.FilmState = if !paused { .Playing } else if length > 0.0 && at >= length - 0.001 { .Ended } else if f.begun { .Paused } else { .Ready }
+    ui_host.Played { state, at, length }
+}
+
+fn Film.reason(f: Film) -> str needs { Cinema } {
+    let item = f.reel().current_item()
+    let .Some(i) = move item else { return "" }
+    let out = "it cannot be played"
+    if move i.get().error() is .Some(e) {
+        let s = e.get().localized_description()
+        out = s.get().to_str()
+        s.release()
+        e.release()
+    }
+    i.release()
+    out
+}
+
+/// How it is doing, if the app is to hear of it: something is different, and not only the time a little.
+pub fn Film.news(mut f: Film) -> Option<ui_host.Played> needs { Cinema } {
+    if f.wanted is .Some(to) && f.status() == .Some(.ReadyToPlay) { f.wanted = .None; f.go(to) }
+    if f.waits && !f.is_seeking() { f.waits = false; f.reel().play() }
+    let now = f.now()
+    if f.told is .Some(t) && t.state == now.state && t.length == now.length && t.problem == now.problem {
+        let gone = now.at - t.at
+        if gone == 0.0 || (now.state == .Playing && gone > 0.0 && gone < BEAT) { return .None }
+    }
+    f.told = .Some(ui_host.Played { state: now.state, at: now.at, length: now.length, problem: now.problem.clone() })
+    .Some(now)
+}
+
+/// In how many seconds there will be news of its own accord.
+pub fn Film.next_due(f: Film) -> Option<f64> needs { Cinema } {
+    let .Some(t) = f.told else { return .None }
+    // It says itself when a seek is over.
+    if t.state != .Playing || f.is_seeking() { return .None }
+    let gone = seconds(f.reel().current_time()) - t.at
+    .Some(if gone < 0.0 { 0.0 } else { (BEAT - gone).max(0.01) })
+}

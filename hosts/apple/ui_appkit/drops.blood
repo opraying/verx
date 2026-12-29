@@ -1,0 +1,147 @@
+/// Files dragged here from another app, for `u.files_over` and `u.files_dropped`. AppKit asks the frontmost view that takes any
+/// whether it does, and wants the answer at once, while no app code may run. So one that takes files takes every file, and what
+/// happened goes into the queue.
+namespace ui_appkit
+
+const FILE_KIND: str = "public.file-url"
+const ADDRESS_KIND: str = "public.url"
+
+@derive(Copy, Eq)
+enum Held { Over, Left, Dropped }
+
+/// What is held over a window or was let go there: the point on the screen, and the paths once they were let go.
+pub struct Drop { what: Held, window: objc.Ref, x: f64, y: f64, paths: Vec<str> }
+
+/// Views of this class hear of drags, once `let_in` has asked for them.
+fn hears_drops(mut c: objc.Subclass) needs { appkit.AppKit, WakeSys } {
+    appkit.NsDraggingDestination.on_dragging_entered(mut c, appkit.Bodies.of_object_to_u64(|this, info| held(this, info)))
+    appkit.NsDraggingDestination.on_dragging_updated(mut c, appkit.Bodies.of_object_to_u64(|this, info| held(this, info)))
+    appkit.NsDraggingDestination.on_dragging_exited(mut c, appkit.Bodies.of_optional(|this, info| if info is .Some(i) { note_drag(this, i, "left", []) }))
+    appkit.NsDraggingDestination.on_perform_drag_operation(mut c, appkit.Bodies.of_object_to_bool(|this, info| {
+        let paths = paths_on(info)
+        if paths.is_empty() { note_drag(this, info, "left", []); return false }
+        note_drag(this, info, "dropped", paths)
+        true
+    }))
+    // Not ten times a second while nothing moves.
+    appkit.NsDraggingDestination.on_wants_periodic_dragging_updates(mut c, appkit.Bodies.to_bool(|_| false))
+}
+
+fn held(this: objc.Ref, info: objc.Ref) -> u64 needs { appkit.AppKit, WakeSys } {
+    note_drag(this, info, "over", [])
+    std.Flags.of(appkit.NsDragOperation.Copy).bits()
+}
+
+/// For `drop_in`: what happened, the view, the point of the screen, and the paths.
+fn note_drag(this: objc.Ref, info: objc.Ref, word: str, paths: [str]) needs { appkit.AppKit, WakeSys } {
+    let .Some(window) = kept_some(this.to<appkit.NsView>().window()) else { return }
+    let at = window.convert_point_to_screen(info.to<appkit.NsDraggingInfo>().dragging_location())
+    let list = foundation.NsMutableArray.new()
+    put_text(list.get(), word)
+    list.get().add_object(this.to<foundation.NsObject>())
+    for n in [at.x, at.y] {
+        let boxed = foundation.NsNumber.with_double(n)
+        list.get().add_object(boxed.get().as_ns_object())
+        boxed.release()
+    }
+    for p in paths { put_text(list.get(), p) }
+    // `let_in` gave it the queue of the host.
+    if this.kept() is .Some(q) { q.to<foundation.NsMutableArray>().add_object(list.get().as_ns_object()) }
+    wake()
+    list.release()
+}
+
+fn put_text(list: foundation.NsMutableArray, text: str) needs { appkit.AppKit } {
+    let s = foundation.NsString.from_str(text)
+    list.add_object(s.get().as_ns_object())
+    s.release()
+}
+
+/// The path of each file, and the address of what is none.
+fn paths_on(info: objc.Ref) -> Vec<str> needs { appkit.AppKit } {
+    let out: Vec<str> = []
+    let board = info.to<appkit.NsDraggingInfo>().dragging_pasteboard()
+    let items = board.get().pasteboard_items()
+    board.release()
+    let .Some(all) = move items else { return out }
+    for i in 0..all.get().count() {
+        let .Some(item) = kept_some(appkit.NsPasteboardItem.downcast(kept(all.get().object_at_index(i)))) else { continue }
+        let file = text_on(item, FILE_KIND)
+        let found = if file is .Some(f) { path_of(f) } else { text_on(item, ADDRESS_KIND) }
+        if found is .Some(p) { out.push(p) }
+    }
+    all.release()
+    out
+}
+
+fn text_on(item: appkit.NsPasteboardItem, kind: str) -> Option<str> needs { appkit.AppKit } {
+    let name = foundation.NsString.from_str(kind)
+    let got = item.string_for_type(name.get())
+    name.release()
+    read_text(move got)
+}
+
+fn read_text(move s: Option<objc.Owned<foundation.NsString>>) -> Option<str> needs { appkit.AppKit } {
+    let .Some(it) = move s else { return .None }
+    let text = it.get().to_str()
+    it.release()
+    .Some(text)
+}
+
+fn path_of(address: str) -> Option<str> needs { appkit.AppKit } {
+    let text = foundation.NsString.from_str(address)
+    let made = foundation.NsUrl.url_with_string(text.get())
+    text.release()
+    let .Some(url) = move made else { return .None }
+    // The Finder gives the number of a file, which has no name in it.
+    let named = url.get().file_path_url()
+    url.release()
+    let .Some(file) = move named else { return .None }
+    let path = file.get().path()
+    file.release()
+    read_text(move path)
+}
+
+/// Files may be let go on `node`, or not any more. Text areas and fields take what AppKit lets them.
+fn AppKitHost.let_in(mut h: AppKitHost, node: u32, opens: bool) needs { Kit } {
+    if h.doors.contains(node) == opens { return }
+    let v = h.views[node.to_u64()]
+    if v.role != .Box && v.role != .Press && v.role != .Scroll { return }
+    let view = v.raw.to<appkit.NsView>()
+    if opens {
+        v.raw.set_kept(.Some(h.queue))
+        let kinds = foundation.NsArray.of_strs([FILE_KIND, ADDRESS_KIND])
+        view.register_for_dragged_types(kinds.get())
+        kinds.release()
+        h.doors.push(node)
+        return
+    }
+    view.unregister_dragged_types()
+    v.raw.set_kept(.None)
+    h.doors.retain({ d => d != node })
+}
+
+/// What `note_drag` wrote down, if `raw` in the queue is that. Not of a view that has left meanwhile.
+fn AppKitHost.drop_in(h: AppKitHost, raw: objc.Ref) -> Option<Drop> needs { Kit } {
+    let list = kept_some(foundation.NsArray.downcast(raw.to<foundation.NsObject>()))?
+    if list.count() < 4 { return .None }
+    let word = kept_some(foundation.NsString.downcast(kept(list.object_at_index(0))))?
+    let what: Held = match word.to_str() { "over" => .Over, "left" => .Left, _ => .Dropped }
+    let window = kept_some(kept(list.object_at_index(1)).handle().to<appkit.NsView>().window())?
+    let n: Vec<f64> = [kept(list.object_at_index(i)).handle().to<foundation.NsNumber>().double_value() for i in 2..4]
+    let paths: Vec<str> = []
+    for i in 4..list.count() { paths.push(kept(list.object_at_index(i)).handle().to<foundation.NsString>().to_str()) }
+    .Some(Drop { what, window: window.handle(), x: n[0], y: n[1], paths })
+}
+
+/// The app hears of it.
+fn hear_drops<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>) needs { Views } {
+    for d in Views.take_drops() {
+        let (surface, x, y) = Views.popover_at(d.x, d.y) ?? Views.point_on(d.window, d.x, d.y, app.scene.env().window_height)
+        match d.what {
+            .Over => { let _ = app.files_over(surface, x, y) }
+            .Left => app.files_left()
+            .Dropped => { let _ = app.files_dropped(surface, x, y, d.paths) }
+        }
+    }
+}

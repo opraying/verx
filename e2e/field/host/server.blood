@@ -1,0 +1,80 @@
+/// A small server on this machine that does what servers do, the bad things too.
+namespace field_host
+
+/// How many answers without an end are being written.
+struct Service { endless: std.sync.Atomic<i64> }
+
+/// One of several that take turns; a connection for each request.
+fn serve(l: std.os.Fd, s: Service) needs { std.sys.Net, std.tasks.Tasks } {
+    loop {
+        let c = std.sys.Net.accept(l) catch { _ => return }
+        answer_one(c, s)
+        std.sys.Net.close(move c) ?? ()
+        if is_told_to_stop() { return }
+    }
+}
+
+fn answer_one(c: std.os.Fd, s: Service) needs { std.sys.Net, std.tasks.Tasks } {
+    let got = std.bytes.Bytes.new()
+    let (path, body) = loop {
+        if (std.sys.Net.recv_upto(c, mut got, 65536) ?? 0) == 0 { return }
+        if whole(got.view_of()) is .Some(r) { break r }
+    }
+    let ok = "HTTP/1.1 200 OK\r\nConnection: close\r\n"
+    if path.starts_with("/json/") {
+        let n = std.num.parse_u64(path[6..path.len()]) ?? 0
+        let out = "["
+        for i in 0..n { out = "$out${if i == 0 { "" } else { "," }}{\"id\":$i,\"name\":\"item 你好 $i\"}" }
+        out = "$out]"
+        say(c, "${ok}Content-Type: application/json\r\nContent-Length: ${out.len()}\r\n\r\n$out")
+    } else if path == "/echo" {
+        say(c, "${ok}Content-Type: application/octet-stream\r\nContent-Length: ${body.len()}\r\n\r\n")
+        std.sys.Net.send(c, body.view_of()) ?? ()
+    } else if path == "/stream" {
+        say(c, "${ok}Content-Type: text/event-stream\r\n\r\n")
+        for i in 0..5 { say(c, "data: $i\n\n"); nap(10) }
+    } else if path == "/endless" {
+        say(c, "${ok}Content-Type: text/event-stream\r\n\r\n")
+        let _ = s.endless.fetch_add(1, .AcqRel)
+        while !is_told_to_stop() { if (try std.sys.Net.send(c, "data: tick\n\n")) is .Err(_) { break }; nap(5) }
+        let _ = s.endless.fetch_sub(1, .AcqRel)
+    } else if path == "/cookies" { say(c, "${ok}Set-Cookie: a=1; Path=/\r\nSet-Cookie: b=2\r\nContent-Length: 2\r\n\r\nok") }
+    else if path == "/broken" { say(c, "${ok}Content-Type: application/json\r\nContent-Length: 1000\r\n\r\nhalf") }
+    else if path == "/slow" { nap(1500); say(c, "${ok}Content-Length: 4\r\n\r\nlate") }
+    else { say(c, "HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 4\r\n\r\ngone") }
+}
+fn nap(ms: i64) needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(ms)) }
+/// Who does not listen any more has gone.
+fn say(c: std.os.Fd, text: str) needs { std.sys.Net } { std.sys.Net.send(c, text) ?? () }
+
+/// The path and the body, once all of it is there.
+fn whole(raw: [u8]) -> Option<(str, Vec<u8>)> {
+    let end = 0u64
+    while end + 4 <= raw.len && !(raw[end] == 13 && raw[end + 1] == 10 && raw[end + 2] == 13 && raw[end + 3] == 10) { end += 1 }
+    if end + 4 > raw.len { return .None }
+    let head = std.bytes.to_str(raw[0..end]) ?? ""
+    let n = 0u64
+    for line in head.split("\r\n") { let low = std.text.lower(line); if low.starts_with("content-length: ") { n = std.num.parse_u64(low[16..low.len()]) ?? 0 } }
+    if raw.len < end + 4 + n { return .None }
+    let words: Vec<str> = [w.clone() for w in head.split(" ")]
+    .Some((words.get(1) ?? "", raw[end + 4..end + 4 + n].to_vec()))
+}
+
+/// Runs `ask` with the address of the server.
+@inline
+fn with_server<R>(s: Service, ask: |str| -> R from {}) -> R needs { std.sys.Net, std.tasks.Tasks } fails { std.sys.IoError } {
+    let l = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { backlog: 64 })?
+    defer { std.sys.Net.close(move l) ?? () }
+    let port = std.sys.Net.local_port(l)?
+    let at = "http://localhost:$port"
+    scope {
+        let crew: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..24 { crew.push(fork { serve(l, s) }) }
+        let out = ask(at)
+        let n = crew.len()
+        for c in move crew { std.tasks.Task.cancel(move c) }
+        // On Windows one that never had a connection does not hear that it is told to stop, see docs/blood_issues/030. This is what it waits for.
+        for _ in 0..n { match try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None) { .Ok(c) => { std.sys.Net.close(move c) ?? () }, .Err(_) => {} } }
+        out
+    }
+}

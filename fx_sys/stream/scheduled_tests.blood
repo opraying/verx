@@ -1,0 +1,78 @@
+namespace fx.stream
+
+/// Runs the stream as a user interface would at `ms`, and gives the time in ms at which to come back.
+priv fn frame<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X>(mut s: Stream<S, P, A, B, X>, ms: u64, mut out: Vec<B>) -> Option<u64> {
+    let t = at(ms * 1000000)
+    let _ = s.ready_at(mut t, mut out, 1000)
+    if t.wakes() is .Some(w) { .Some(w / 1000000) } else { .None }
+}
+priv fn ms_now() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1000000 }
+
+@derive(std.Eq, std.Show, Copy) priv struct Fault { n: i64 }
+priv fn nums(n: i64) -> Vec<i64> { [i for i: i64 in 1..n + 1] }
+
+/// Runs 0, 1 and 3 fail at once, 2 and 4 give an item first.
+priv fn script(n: u64) -> Vec<Result<i64, Fault>> { if n == 2 || n == 4 { [.Ok(n.to_i64()), .Err(Fault { n: 0 })] } else { [.Err(Fault { n: n.to_i64() })] } }
+priv fn flaky(move _base: i64, n: u64) -> Stream<Raise<Stream<Items<Result<i64, Fault>>, Start<Result<i64, Fault>, std.tasks.NoError>, Result<i64, Fault>, Result<i64, Fault>, std.tasks.NoError>, Fault>, Start<i64, Fault>, i64, i64, Fault> { items(script(n)).raise() }
+test "schedule holds each item, and ends with the schedule" {
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let seen: Vec<(i64, u64)> = []
+        paced(items(nums(8)), schedule.fixed(schedule.ms(100))).live_each({ move n => seen.push((n, ms_now())) })?
+        assert seen == [(1, 100), (2, 200), (3, 300), (4, 400), (5, 500), (6, 600), (7, 700), (8, 800)]
+        let some = paced(items(nums(9)), schedule.recurs(3)).live_collect()?
+        assert some == [1, 2, 3]
+    }
+}
+test "retry makes the stream anew, and starts the schedule anew after an item" {
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let seen: Vec<(i64, u64)> = []
+        let end = retry(schedule.exponential(schedule.secs(1)), 0i64, flaky).take(2).try_live_each({ move n => seen.push((n, ms_now())) })?
+        assert end is .Ok(_)
+        assert seen == [(2, 3000), (4, 6000)]
+        let bad = retry(schedule.recurs(1), 0i64, flaky).try_live_collect()?
+        assert bad is .Err(Fault { n: 1 })
+    }
+    // Without a pause it does not keep the end forever.
+    let s = retry(schedule.forever(), 0i64, { move base, _n => broken<i64, Fault>(Fault { n: base }) })
+    let out: Vec<i64> = []
+    assert frame(mut s, 7, mut out) == .Some(7)
+    s.close()
+}
+test "repeat makes the stream anew when it ends, and stops at a failure" {
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let five = repeat(schedule.recurs(4), 1i64, { move x, _n => items<i64>([x]) }).live_collect()?
+        assert five == [1, 1, 1, 1, 1] && ms_now() == 0
+        let two = repeat(schedule.spaced(schedule.ms(10)), 1i64, { move x, n => items<i64>([x + n.to_i64()]) }).take(2).live_collect()?
+        assert two == [1, 2] && ms_now() == 10
+        let failed = repeat(schedule.forever(), 0i64, flaky).try_live_collect()?
+        assert failed is .Err(Fault { n: 0 })
+    }
+}
+priv fn search(move word: i64) -> Stream<Paced<Stream<Items<i64>, Start<i64, std.tasks.NoError>, i64, i64, std.tasks.NoError>, i64>, Start<i64, std.tasks.NoError>, i64, i64, std.tasks.NoError> {
+    paced(items<i64>([word, word * 10]), schedule.spaced(schedule.ms(100)))
+}
+test "switch_map drops the stream of an older item" {
+    let q = fx.queue.unbounded<i64, std.tasks.NoError>()
+    let s = fx.queue.stream<i64, std.tasks.NoError>(move q).switch_map(search)
+    let out: Vec<i64> = []
+    let _ = s.put(1i64)
+    let _ = s.put(2i64)
+    assert frame(mut s, 0, mut out) == .Some(100)
+    assert frame(mut s, 100, mut out) == .Some(200)
+    assert out == [2]
+    let _ = s.put(3i64)
+    let _ = frame(mut s, 150, mut out)
+    let _ = frame(mut s, 250, mut out)
+    s.put_end()
+    let _ = frame(mut s, 350, mut out)
+    assert out == [2, 3, 30]
+    let t = at(400000000)
+    assert s.pull_at(mut t) is .End
+    s.close()
+}
+test "on_schedule waits before the first" {
+    provide { std.tasks.SimClock, std.tasks.Tasks = std.tasks.Tasks.Deterministic } {
+        let got = on_schedule(schedule.spaced(schedule.ms(100))).take(3).live_collect()?
+        assert got == [0, 1, 2] && ms_now() == 300
+    }
+}

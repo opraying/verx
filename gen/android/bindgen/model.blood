@@ -1,0 +1,292 @@
+/// Which classes there are bindings for, and what they have to do with each other.
+namespace android_bindgen
+
+/// A line of `classes.txt`.
+struct Choice {
+    name: str,
+    /// Programs may have classes of their own that extend it or stand for it.
+    hears: bool,
+    /// Android makes objects of these itself.
+    made: bool,
+    /// What such a class is called if there is a stub by hand, as `blood/runtime/BloodActivity`.
+    stub: str,
+    /// Methods that are heard besides those whose name begins with `on`.
+    more: Vec<str>,
+    /// Those of them where the parent's is not called first.
+    own: Vec<str>,
+    /// Those where another thread waits for the answer.
+    waited: Vec<str>,
+}
+
+fn Choice.plain(name: str) -> Choice { Choice { name: name.clone(), hears: false, made: false, stub: "", more: [], own: [], waited: [] } }
+
+struct Kind {
+    java: str,
+    /// `android.view`
+    space: str,
+    /// `ViewOnClickListener`
+    name: str,
+    class: Class,
+    choice: Choice,
+    parent: Option<u64>,
+    faces: Vec<u64>,
+    /// Whether another of them extends it.
+    has_heirs: bool,
+    level: i32,
+    /// Which package it is in, a number in `Model.homes`.
+    home: u64,
+}
+
+/// A package of bindings.
+struct Home {
+    name: str,
+    choices: Vec<Choice>,
+    /// The classes that come with it, for `a/b/*` in its list.
+    own: Vec<str>,
+    /// Where they are from, for the first lines of a file.
+    from: str,
+}
+
+struct Model {
+    /// Each may use those before it. The first is `android`.
+    homes: Vec<Home>,
+    /// The one that is written now: classes of later ones are unknown to it.
+    now: u64,
+    kinds: Vec<Kind>,
+    index: Map<str, u64>,
+    /// Those that there are no bindings for, but which matter: parents and what methods throw.
+    others: Map<str, Class>,
+    sources: Sources,
+    levels: Levels,
+    /// `android/view/View.getContext` with whether it may be none, where neither the class file nor its comment is right.
+    nulls: Map<str, bool>,
+    /// The stubs of the runtime, by the name of the class.
+    stubs: Map<str, str>,
+}
+
+/// How a type looks from Blood.
+enum Shape { Nothing, Number(str), Text, Chars, Case(u64), Known(u64), Numbers(str), Texts, Objects(str), Other(str), Not(str) }
+
+fn read_choices(text: str) -> Vec<Choice> {
+    let out: Vec<Choice> = []
+    for line in text.lines() {
+        if line.starts_with("#") || line.trim().is_empty() { continue }
+        let c = Choice.plain("")
+        for w in line.trim().split(" ") {
+            if w.is_empty() { continue }
+            if c.name.is_empty() {
+                c.name = w.clone()
+                c.hears = w.ends_with("Listener") || w.ends_with("Callback") || w.ends_with("Watcher")
+                continue
+            }
+            match w {
+                "hears" => c.hears = true
+                "made" => {
+                    c.hears = true
+                    c.made = true
+                }
+                _ => if w.starts_with("=") { c.stub = w[1..w.len()].clone() } else if w.starts_with("!") {
+                    c.own.push(w[1..w.len()].clone())
+                    c.more.push(w[1..w.len()].clone())
+                } else if w.starts_with("~") { c.waited.push(w[1..w.len()].clone()) } else { c.more.push(w.clone()) }
+            }
+        }
+        out.push(c)
+    }
+    out
+}
+
+/// `android/view/View$$OnClickListener` is in `android.view` and is `ViewOnClickListener`. What is Java's own is in `android.java`.
+fn space_of(java: str) -> str {
+    let end = std.text.rfind(java, "/") ?? 0
+    let s = java[0..end].clone().replace("/", ".")
+    // Java's own is the system's. A library has the name it has in Java.
+    for own in ["java.", "javax.", "org."] { if s.starts_with(own) { return "android.$s" } }
+    s
+}
+
+fn name_in(java: str) -> str {
+    let end = std.text.rfind(java, "/") ?? 0
+    java[end + 1..java.len()].clone().replace("$$", "")
+}
+
+fn load(jar: Jars, java: str) -> Option<Class> {
+    match jar.read("$java.class") {
+        .Some(b) => .Some(read_class(b))
+        .None => .None
+    }
+}
+
+fn Model.build(jar: Jars, move homes: Vec<Home>, move sources: Sources, move levels: Levels) -> Model {
+    let m = Model { homes, now: 0, kinds: [], index: Map.new(), others: Map.new(), sources, levels, nulls: Map.new(), stubs: Map.new() }
+    for h in 0..m.homes.len() {
+        let first = m.kinds.len()
+        let choices = m.homes[h].choices.clone()
+        for c in choices { if !c.name.ends_with("/*") && !c.name.starts_with("-") { m.add(jar, h, c.name.clone(), c.clone()) } }
+        for c in choices {
+            if !c.name.ends_with("/*") { continue }
+            let folder = c.name[0..c.name.len() - 1].clone()
+            let own = m.homes[h].own.clone()
+            for java in own {
+                if !java.starts_with(folder) || java[folder.len()..java.len()].contains("/") || is_left_out(choices, java) || m.index.contains(java) { continue }
+                if m.is_for_programs(jar, java) { m.add(jar, h, java.clone(), Choice { hears: c.hears || is_heard(java), ..Choice.plain(java) }) }
+            }
+        }
+        // Parents are needed for what they have.
+        let i = first
+        while i < m.kinds.len() {
+            let parent = m.kinds[i].class.parent.clone()
+            // Java's own only where the list has it.
+            // One that belongs to another library is not taken in here: whoever uses this one would get that one too.
+            let own = h == 0 || m.homes[h].own.contains(parent)
+            if own && !parent.starts_with("java/") && !m.index.contains(parent) && jar.read("$parent.class") is .Some(_) { m.add(jar, h, parent.clone(), Choice.plain(parent)) }
+            i += 1
+        }
+    }
+    for i in 0..m.kinds.len() {
+        let home = m.kinds[i].home
+        m.kinds[i].parent = m.known(m.kinds[i].class.parent, home)
+        let faces = m.kinds[i].class.interfaces.clone()
+        for f in faces { if m.known(f, home) is .Some(x) { m.kinds[i].faces.push(x) } }
+        m.keep_line(jar, m.kinds[i].class.parent.clone())
+        let thrown: Vec<str> = []
+        for x in m.kinds[i].class.methods { for t in x.throws { thrown.push(t.clone()) } }
+        for t in thrown { m.keep_line(jar, t) }
+    }
+    for i in 0..m.kinds.len() { for (a, _) in m.ancestors(i) { m.kinds[a].has_heirs = true } }
+    m
+}
+
+/// The class of that name, if a package can use it: its own ones and those of the packages before.
+fn Model.known(m: Model, java: str, home: u64) -> Option<u64> {
+    match m.index.lookup(java) {
+        .Some(i) => if m.kinds[i].home <= home { .Some(i) } else { .None }
+        .None => .None
+    }
+}
+
+fn is_heard(java: str) -> bool { java.ends_with("Listener") || java.ends_with("Callback") || java.ends_with("Watcher") || java.ends_with("Consumer") }
+
+/// `-a/b/C` leaves one out, `-a/b/C*` all that begin so.
+fn is_left_out(choices: [Choice], java: str) -> bool {
+    for c in choices {
+        if !c.name.starts_with("-") { continue }
+        let what = c.name[1..c.name.len()].clone()
+        if what.ends_with("*") { if java.starts_with(what[0..what.len() - 1]) { return true } } else if java == what || java.starts_with("$what$$") { return true }
+    }
+    false
+}
+
+/// Whether a class of a library is one that programs may use, as far as annotations, sources and Kotlin's names for its own tell.
+fn Model.is_for_programs(m: Model, jar: Jars, java: str) -> bool {
+    let name = java[(std.text.rfind(java, "/") ?? 0) + 1..java.len()].clone()
+    if name.ends_with("Kt") || name.contains("-") { return false }
+    let at = java.clone()
+    // It is hidden with the class it is in.
+    loop {
+        if m.sources.hidden.contains(at) { return false }
+        let .Some(c) = load(jar, at) else { return false }
+        // Google's own have names of one or a few small letters.
+        let short = at[(std.text.rfind(at.replace("$$", "/"), "/") ?? 0) + 1..at.len()].clone()
+        if short.is_empty() || emit.is_lower(short.byte(0)) { return false }
+        if !c.is(PUBLIC) || c.is(SYNTHETIC) || c.is(ANNOTATION) && !c.has_constants() || c.marks.hidden { return false }
+        let up = std.text.rfind(at, "$$") ?? break
+        let last = at[up + 1..at.len()].clone()
+        if last.is_empty() || emit.is_digit(last.byte(0)) || last == "Companion" || last == "DefaultImpls" || last == "WhenMappings" || last.starts_with("$$") { return false }
+        at = at[0..up].clone()
+    }
+    true
+}
+
+/// What only annotates is nothing to a program, but some have the numbers that a function takes: `Priority`.
+fn Class.has_constants(c: Class) -> bool {
+    for f in c.fields { if f.is(STATIC) && f.is(FINAL) && !(f.value is .None) { return true } }
+    false
+}
+
+fn Model.add(mut m: Model, jar: Jars, home: u64, java: str, move choice: Choice) {
+    if m.index.contains(java) { return }
+    let .Some(class) = load(jar, java) else { return }
+    m.index.insert(java.clone(), m.kinds.len())
+    if home > 0 {
+        // A library says itself what it needs.
+        if class.marks.since > OLDEST { m.levels.all.insert(java.clone(), class.marks.since) }
+        for x in class.methods { if x.marks.since > OLDEST { m.levels.all.insert("$java#${x.name}${x.signature}", x.marks.since) } }
+    }
+    let level = m.levels.of(java)
+    m.kinds.push(Kind { java: java.clone(), space: space_of(java), name: name_in(java), class, choice, parent: .None, faces: [], has_heirs: false, level, home })
+}
+
+/// Reads a class and all above it.
+fn Model.keep_line(mut m: Model, jar: Jars, from: str) {
+    let java = from.clone()
+    while !java.is_empty() && !m.others.contains(java) {
+        let .Some(class) = load(jar, java) else { return }
+        let parent = class.parent.clone()
+        m.others.insert(java, class)
+        java = parent
+    }
+}
+
+/// All that a kind is besides itself, each with how to get there from a value of it: `.parent`, `.parent.as_view()`.
+fn Model.ancestors(m: Model, i: u64) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let direct: Vec<(u64, str)> = []
+    if m.kinds[i].parent is .Some(p) { direct.push((p, "parent")) }
+    for f in m.kinds[i].faces { direct.push((f, snake(m.kinds[f].name))) }
+    for (a, field) in direct {
+        if !has_kind(out, a) { out.push((a, ".$field")) }
+        for (b, _) in m.ancestors(a) { if !has_kind(out, b) { out.push((b, ".$field.${m.as_name(b)}()")) } }
+    }
+    out
+}
+
+fn has_kind(all: [(u64, str)], i: u64) -> bool {
+    for (a, _) in all { if a == i { return true } }
+    false
+}
+
+fn Model.as_name(m: Model, i: u64) -> str { "as_${snake(m.kinds[i].name)}" }
+
+/// How the namespace `here` writes the name of a kind.
+fn Model.path(m: Model, i: u64, here: str) -> str {
+    let k = m.kinds[i]
+    if k.space == here { k.name.clone() } else { "${k.space}.${k.name}" }
+}
+
+fn Model.shape(m: Model, t: str) -> Shape {
+    match t {
+        "V" => return .Nothing
+        "Z" | "B" | "C" | "S" | "I" | "J" | "F" | "D" => return .Number(t.clone())
+        "Ljava/lang/String;" => return .Text
+        "Ljava/lang/CharSequence;" => return .Chars
+        "[Ljava/lang/String;" => return .Texts
+        _ => {}
+    }
+    if t.starts_with("[") {
+        let of = t[1..t.len()].clone()
+        return if of.len() == 1 { .Numbers(of) } else if of.starts_with("L") { .Objects(class_in(of)) } else { .Not("an array of arrays") }
+    }
+    let java = class_in(t)
+    match m.known(java, m.now) {
+        .Some(i) => if m.kinds[i].class.is(ENUM) { .Case(i) } else { .Known(i) }
+        .None => .Other(java)
+    }
+}
+
+/// Whether a caller has to expect that exception, as Java's compiler sees it.
+fn Model.is_checked(m: Model, java: str) -> bool {
+    let at = java.clone()
+    loop {
+        if at == "java/lang/RuntimeException" || at == "java/lang/Error" { return false }
+        let .Some(c) = m.others.lookup(at) else { return true }
+        at = c.parent.clone()
+    }
+}
+
+/// `setOnClickListener` is `set_on_click_listener`.
+fn snake(name: str) -> str {
+    let words: Vec<str> = []
+    for w in emit.split_words(name) { words.push(emit.lowercase(w)) }
+    std.text.join(words, "_")
+}

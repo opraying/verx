@@ -1,0 +1,665 @@
+/// `@derive(fx.schema.Schema)` for structs and enums.
+namespace fx.schema
+
+/// One field, as its attributes say.
+priv struct Plan {
+    name: str, key: str, doc: str,
+    /// The type it is read as: the base of a refined type.
+    ty: std.meta.Ty, own: std.meta.Ty, refined: Option<std.meta.Refined>,
+    has_default: bool, fallback: str,
+    flatten: bool, rest: bool, lenient: bool,
+    message: str, missing: str,
+    rules: Option<std.meta.Def>, wire: Option<std.meta.Def>, check: Option<std.meta.Def>,
+    decode: Option<std.meta.Def>, encode: Option<std.meta.Def>, describe: Option<std.meta.Def>,
+    /// The method of `Rules` and its argument.
+    limits: Vec<(str, i64)>,
+    notes: Vec<(str, str)>,
+}
+
+priv fn refuse(field: str, reason: str) -> std.meta.Refused { std.meta.Refused { field: field.clone(), reason: reason.clone() } }
+
+priv fn use_(s: std.meta.Schema, name: str) -> std.meta.Def fails { std.meta.Refused } { std.meta.declared_use(s, "fx.schema.internal.".concat(name))? }
+
+priv fn call(mut b: std.meta.Builder, callee: std.meta.Def, tys: Vec<std.meta.Ty>, args: Vec<std.meta.CallArg>) -> std.meta.Expr from {} {
+    std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee, type_args: tys.clone(), has_member: false, member: "", args: args.clone() })
+}
+priv fn txt(mut b: std.meta.Builder, t: str) -> std.meta.CallArg from {} { let e = std.meta.str_lit(mut b, t); std.meta.read_arg(e) }
+priv fn flag(mut b: std.meta.Builder, on: bool) -> std.meta.CallArg from {} { let e = std.meta.bool_lit(mut b, on); std.meta.read_arg(e) }
+priv fn par(mut b: std.meta.Builder, i: u32) -> std.meta.CallArg from {} { let e = std.meta.param(mut b, i); std.meta.read_arg(e) }
+priv fn par_mut(mut b: std.meta.Builder, i: u32) -> std.meta.CallArg from {} { let e = std.meta.param(mut b, i); std.meta.inout_arg(e) }
+priv fn loc(mut b: std.meta.Builder, n: str) -> std.meta.CallArg from {} { let e = std.meta.local(mut b, n); std.meta.read_arg(e) }
+priv fn loc_mut(mut b: std.meta.Builder, n: str) -> std.meta.CallArg from {} { let e = std.meta.local(mut b, n); std.meta.inout_arg(e) }
+priv fn loc_move(mut b: std.meta.Builder, n: str) -> std.meta.CallArg from {} { let e = std.meta.local(mut b, n); move_arg(e) }
+
+priv fn move_arg(value: std.meta.Expr) -> std.meta.CallArg { std.meta.CallArg { value, convention: .Move } }
+
+/// `camelCase` and its like, from `snake_case` or `PascalCase`.
+priv fn recase(name: str, style: str) -> str {
+    let words: Vec<str> = []
+    let word = ""
+    for c in name.chars() {
+        let upper = c >= 'A' && c <= 'Z'
+        if (c == '_' || c == '-' || upper) && word != "" { words.push(word.clone()); word = "" }
+        if c != '_' && c != '-' { word.push(std.text.lower(std.text.from_scalar(c))) }
+    }
+    if word != "" { words.push(word) }
+    let out = ""
+    for i in 0..words.len() {
+        let w = words[i]
+        match style {
+            "camelCase" | "PascalCase" => if i > 0 || style == "PascalCase" { out.push(std.text.upper(w[0..1])); out.push(w[1..w.len()]) } else { out.push(w) }
+            "kebab-case" => { if i > 0 { out.push("-") }; out.push(w) }
+            "snake_case" => { if i > 0 { out.push("_") }; out.push(w) }
+            "SCREAMING_CASE" => { if i > 0 { out.push("_") }; out.push(std.text.upper(w)) }
+            _ => return name.clone()
+        }
+    }
+    out
+}
+
+/// `self >= 1 && 5 >= self` as limits; `.None` when the rule says anything else.
+priv fn limits_of(rule: str) -> Option<Vec<(str, i64)>> {
+    if rule == "" { return .None }
+    let out: Vec<(str, i64)> = []
+    for part in rule.split("&&") {
+        let w: Vec<str> = [x.clone() for x in part.trim().split(" ") if x != ""]
+        if w.len() != 3 { return .None }
+        let left = w[0] == "self"
+        if !left && w[2] != "self" { return .None }
+        let n = std.text.parse_i64(if left { w[2] } else { w[0] }) catch { std.Malformed { .. } => return .None, std.Overflow {} => return .None }
+        let method = match w[1] {
+            ">=" => if left { "min" } else { "max" }
+            "<=" => if left { "max" } else { "min" }
+            ">" => if left { "greater_than" } else { "less_than" }
+            "<" => if left { "less_than" } else { "greater_than" }
+            _ => return .None
+        }
+        out.push((method, n))
+    }
+    .Some(out)
+}
+
+priv fn default_json(d: std.meta.Default) -> str {
+    match d {
+        .Literal { value } => match value {
+            .Bool { value } => "${value}", .Str { value } => std.json.encode(value)
+            .U8 { value } => "${value}", .U16 { value } => "${value}", .U32 { value } => "${value}", .U64 { value } => "${value}"
+            .I8 { value } => "${value}", .I16 { value } => "${value}", .I32 { value } => "${value}", .I64 { value } => "${value}"
+            _ => ""
+        }
+        _ => ""
+    }
+}
+
+priv fn plan(f: std.meta.Field, style: str) -> Plan fails { std.meta.Refused } {
+    let a = f.attrs
+    let limits: Vec<(str, i64)> = []
+    for (key, method) in [("min", "min"), ("max", "max"), ("above", "greater_than"), ("below", "less_than"), ("min_length", "min_length"), ("max_length", "max_length")] {
+        if std.meta.has_attr(a, key)? { limits.push((method.clone(), std.meta.attr_int(a, key, 0)?)) }
+    }
+    if f.refined is .Some(r) { if limits_of(r.rule) is .Some(more) { for l in more { limits.push(l.clone()) } } }
+    let notes: Vec<(str, str)> = []
+    for key in ["title", "description", "format", "expected", "message"] { if std.meta.has_attr(a, key)? { notes.push((key.clone(), std.meta.attr_str(a, key, "")?)) } }
+    let has_default = !(f.default is std.meta.Default.Required)
+    let p = Plan {
+        name: f.name.clone(), key: std.meta.attr_str(a, "rename", recase(f.name, style))?, doc: f.doc.clone(),
+        ty: match f.refined { .Some(r) => r.base, .None => f.ty }, own: f.ty, refined: f.refined.clone(),
+        has_default, fallback: default_json(f.default),
+        flatten: std.meta.attr_bool(a, "flatten")?, rest: std.meta.attr_bool(a, "rest")?, lenient: std.meta.attr_bool(a, "lenient")?,
+        message: std.meta.attr_str(a, "message", "")?, missing: std.meta.attr_str(a, "missing", "")?,
+        rules: std.meta.attr_fn(a, "rules")?, wire: std.meta.attr_fn(a, "wire")?, check: std.meta.attr_fn(a, "check")?,
+        decode: std.meta.attr_fn(a, "decode")?, encode: std.meta.attr_fn(a, "encode")?, describe: std.meta.attr_fn(a, "describe")?,
+        limits, notes,
+    }
+    if p.key == "" { fail refuse(f.name, "a key cannot be empty") }
+    if p.lenient && !has_default { fail refuse(f.name, "`lenient` needs a declared default") }
+    let own = (p.decode is .Some(_), p.encode is .Some(_), p.describe is .Some(_))
+    if own.0 != own.1 || own.0 != own.2 { fail refuse(f.name, "`decode`, `encode` and `describe` belong together") }
+    if own.0 && p.wire is .Some(_) { fail refuse(f.name, "a field is read by `decode` or through `wire`, not both") }
+    if p.flatten || p.rest { if p.wire is .Some(_) || p.rules is .Some(_) || own.0 || limits_len(p) > 0 { fail refuse(f.name, "put rules and conversions on the type of a flattened field") } }
+    p
+}
+priv fn limits_len(p: Plan) -> u64 { p.limits.len() }
+priv fn Plan.has_rules(p: Plan) -> bool { p.rules is .Some(_) || p.limits.len() > 0 }
+
+/// What stands in the generated code: the steps so far and the names in it.
+priv struct Out { steps: Vec<std.meta.Step> }
+priv fn Out.do_(mut o: Out, expr: std.meta.Expr) { o.steps.push(std.meta.Step.Do { expr }) }
+/// The rules look at a local value, so they end before it is given away.
+priv fn Out.block(mut o: Out, mut b: std.meta.Builder, inner: Out) { let unit = std.meta.unit(mut b); o.do_(std.meta.seq(mut b, inner.steps, unit)) }
+priv fn Out.let_(mut o: Out, name: str, ty: std.meta.Ty, value: std.meta.Expr) { o.steps.push(std.meta.Step.Let { name: name.clone(), ty, value }) }
+
+/// `r.min(1); r.max(5); f(mut r)`
+priv fn rule_calls(s: std.meta.Schema, mut b: std.meta.Builder, mut o: Out, p: Plan, rules: str) fails { std.meta.Refused } {
+    for (method, n) in p.limits {
+        let callee = std.meta.declared_use(s, "fx.schema.Rules.".concat(method))?
+        let lit = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.I64 { value: n } })
+        o.do_(call(mut b, callee, [], [loc_mut(mut b, rules), std.meta.read_arg(lit)]))
+    }
+    if p.rules is .Some(f) { o.do_(call(mut b, f, [], [loc_mut(mut b, rules)])) }
+}
+
+// describing: param 0 is the document, param 1 the node
+
+priv fn describe(s: std.meta.Schema, mut b: std.meta.Builder, mut o: Out, p: Plan, i: u64, at: std.meta.CallArg) fails { std.meta.Refused } {
+    let u64_ty = std.meta.u64_ty(mut b)
+    let node = std.meta.numbered("s_n", i)
+    if p.flatten || p.rest { o.let_(node, u64_ty, call(mut b, use_(s, "flat")?, [p.ty], [par_mut(mut b, 0), at])); return }
+    let head: Vec<std.meta.CallArg> = [par_mut(mut b, 0), at]
+    if p.key != "" {
+        for a in [txt(mut b, p.key), txt(mut b, p.doc), flag(mut b, p.has_default), txt(mut b, p.missing)] { head.push(a) }
+    }
+    if p.describe is .Some(f) {
+        o.let_(node, u64_ty, call(mut b, use_(s, "slot")?, [], head))
+        o.do_(call(mut b, f, [], [par_mut(mut b, 0), loc(mut b, node)]))
+    } else { o.let_(node, u64_ty, call(mut b, use_(s, if p.key == "" { "only" } else { "field" })?, [p.ty], head)) }
+    if p.has_rules() {
+        let r = std.meta.numbered("s_t", i)
+        let rules_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "fx.schema.Rules")?)
+        o.let_(r, rules_ty, call(mut b, use_(s, "telling")?, [], []))
+        rule_calls(s, mut b, mut o, p, r)?
+        o.do_(call(mut b, use_(s, "adopt")?, [], [par_mut(mut b, 0), loc(mut b, node), loc_move(mut b, r)]))
+    }
+    if p.wire is .Some(f) { let link = call(mut b, f, [], []); o.do_(call(mut b, use_(s, "via")?, [], [par_mut(mut b, 0), loc(mut b, node), move_arg(link)])) }
+    if p.check is .Some(f) { o.do_(call(mut b, use_(s, "opaque")?, [], [par_mut(mut b, 0), loc(mut b, node), txt(mut b, std.meta.def_info(s, f).path), txt(mut b, note(p, "expected"))])) }
+    if p.refined is .Some(r) { if limits_of(r.rule) is .None { o.do_(call(mut b, use_(s, "opaque")?, [], [par_mut(mut b, 0), loc(mut b, node), txt(mut b, r.name), txt(mut b, std.meta.refined_what(r))])) } }
+    for (key, value) in p.notes { o.do_(call(mut b, use_(s, "note")?, [], [par_mut(mut b, 0), loc(mut b, node), txt(mut b, key), txt(mut b, value)])) }
+    if p.fallback != "" { o.do_(call(mut b, use_(s, "fallback")?, [], [par_mut(mut b, 0), loc(mut b, node), txt(mut b, p.fallback)])) }
+}
+priv fn note(p: Plan, key: str) -> str { for (k, v) in p.notes { if k == key { return v.clone() } }; "" }
+
+// reading: param 0 is the data, param 1 the context
+
+/// `match which { .Some(name) => good, .None => bad }`
+priv fn when_some(mut b: std.meta.Builder, option: std.meta.Def, which: std.meta.Expr, name: str, good: std.meta.Expr, bad: std.meta.Expr) -> std.meta.Expr from {} {
+    let found = std.meta.bind_pat(mut b, name)
+    let some = std.meta.push_pat(mut b, std.meta.PatNode.Variant { ty: option, variant: "Some", fields: [std.meta.PatField { name: "value", pat: found }] })
+    let wild = std.meta.wild_pat(mut b)
+    let arms: Vec<std.meta.MatchArm> = [std.meta.arm(mut b, some, good), std.meta.arm(mut b, wild, bad)]
+    std.meta.match_expr(mut b, which, arms)
+}
+
+/// Reads one field into the local `s_f<i>`, an `Option`.
+priv fn read(s: std.meta.Schema, mut b: std.meta.Builder, mut o: Out, p: Plan, i: u64, names: str) fails { std.meta.Refused } {
+    let option = std.meta.declared_use(s, "std.Option")?
+    let u64_ty = std.meta.u64_ty(mut b)
+    let json_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "std.json.Value")?)
+    let ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: option, args: [p.ty] })
+    let got = std.meta.numbered("s_f", i)
+    let from = std.meta.numbered("s_m", i)
+    o.let_(from, u64_ty, call(mut b, use_(s, "mark")?, [], [par(mut b, 1)]))
+    let src = par(mut b, 0)
+    if p.wire is .Some(f) {
+        let link = call(mut b, f, [], [])
+        let w = std.meta.numbered("s_w", i)
+        o.let_(w, json_ty, call(mut b, use_(s, "unwire")?, [], [src, txt(mut b, p.key), std.meta.read_arg(link), par_mut(mut b, 1)]))
+        src = loc(mut b, w)
+    }
+    let value = if p.rest { call(mut b, use_(s, "read_rest")?, [p.ty], [src, txt(mut b, names), loc(mut b, from), par_mut(mut b, 1)]) }
+    else if p.decode is .Some(f) {
+        let maybe = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: option, args: [json_ty] })
+        let raw = std.meta.numbered("s_r", i)
+        o.let_(raw, maybe, call(mut b, use_(s, "open")?, [], [src, txt(mut b, p.key), flag(mut b, !p.has_default), loc(mut b, from), par_mut(mut b, 1)]))
+        let which = std.meta.local(mut b, raw)
+        let cx = std.meta.param(mut b, 1)
+        let x = std.meta.local(mut b, "s_x")
+        let good = quote { try { std.Option.Some { value: $f($x, mut $cx)? } } catch { _ => std.Option.None } }
+        let bad = quote { std.Option.None }
+        when_some(mut b, option, which, "s_x", good, bad)
+    } else {
+        let key = if p.flatten { "" } else { p.key.clone() }
+        call(mut b, use_(s, "read")?, [p.ty], [src, txt(mut b, key), flag(mut b, !p.has_default), loc(mut b, from), par_mut(mut b, 1)])
+    }
+    o.let_(got, ty, value)
+    if p.decode is .Some(_) { o.do_(call(mut b, use_(s, "shut")?, [], [par_mut(mut b, 1), loc(mut b, from), txt(mut b, p.key)])) }
+    if p.has_rules() {
+        let r = std.meta.numbered("s_t", i)
+        let rules_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "fx.schema.Rules")?)
+        let done = call(mut b, use_(s, "is_read")?, [p.ty], [loc(mut b, got)])
+        let inner = Out { steps: [] }
+        inner.let_(r, rules_ty, call(mut b, std.meta.declared_use(s, "fx.schema.Rules.under")?, [], [src, txt(mut b, p.key), std.meta.read_arg(done), par(mut b, 1)]))
+        rule_calls(s, mut b, mut inner, p, r)?
+        let said = call(mut b, use_(s, "found")?, [], [loc(mut b, r)])
+        inner.do_(call(mut b, use_(s, "close")?, [], [par_mut(mut b, 1), move_arg(said), txt(mut b, p.key)]))
+        o.block(mut b, inner)
+    }
+    let which = std.meta.local(mut b, got)
+    let cx = std.meta.param(mut b, 1)
+    if p.check is .Some(f) {
+        let m = std.meta.numbered("s_c", i)
+        o.let_(m, u64_ty, call(mut b, use_(s, "mark")?, [], [par(mut b, 1)]))
+        let x = std.meta.local(mut b, "s_x")
+        let verify = quote { $f($x, mut $cx) }
+        let unit = std.meta.unit(mut b)
+        o.do_(when_some(mut b, option, which, "s_x", verify, unit))
+        o.do_(call(mut b, use_(s, "shut")?, [], [par_mut(mut b, 1), loc(mut b, m), txt(mut b, p.key)]))
+    }
+    if p.refined is .Some(r) {
+        let broken = use_(s, "broken")?
+        let key = std.meta.str_lit(mut b, p.key)
+        let start = std.meta.local(mut b, from)
+        let (name, rule) = (r.name.clone(), r.rule.clone())
+        let holds = r.holds
+        let x = std.meta.local(mut b, "s_x")
+        let verify = quote { $broken(mut $cx, $start, $holds($x), $name, $rule, $key) }
+        let unit = std.meta.unit(mut b)
+        o.do_(when_some(mut b, option, which, "s_x", verify, unit))
+    }
+    if p.has_rules() || p.wire is .Some(_) { let one = std.meta.u64_lit(mut b, if p.key == "" { 0 } else { 1 }); o.do_(call(mut b, std.meta.declared_use(s, "fx.schema.hide")?, [p.ty], [par_mut(mut b, 1), loc(mut b, from), std.meta.read_arg(one)])) }
+    if p.message != "" || p.missing != "" { o.do_(call(mut b, use_(s, "say")?, [], [par_mut(mut b, 1), loc(mut b, from), txt(mut b, p.message), txt(mut b, p.missing)])) }
+    if p.lenient { o.do_(call(mut b, use_(s, "soften")?, [p.ty], [par_mut(mut b, 1), loc(mut b, from), loc_mut(mut b, got)])) }
+}
+
+/// The value of a field, refined if its type is.
+priv fn owned(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan, value: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    if p.refined is .None { return value }
+    let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, p.own) else { fail refuse(p.name, "this refined type cannot be made here") }
+    std.meta.refined_value(mut b, def, value)
+}
+
+/// The keys of a flattened field, which a `rest` beside it has to leave alone.
+priv fn keys_of(s: std.meta.Schema, p: Plan, ty: std.meta.Ty, mut names: str) fails { std.meta.Refused } {
+    if std.meta.ty_node(s, ty) is std.meta.TyNode.Named { def, .. } {
+        if std.meta.def_info(s, def).shape is std.meta.DefShape.Struct { fields, .. } {
+            let style = std.meta.attr_str(std.meta.def_attrs(s, def), "rename_all", "")?
+            for f in fields {
+                if std.meta.attr_bool(f.attrs, "flatten")? { keys_of(s, p, f.ty, mut names)? }
+                else { names.push("\n"); names.push(std.meta.attr_str(f.attrs, "rename", recase(f.name, style))?) }
+            }
+            return
+        }
+    }
+    fail refuse(p.name, "beside a `rest` field only a struct can be flattened")
+}
+
+/// Reads every field, then makes the struct or the variant if nothing is wrong.
+priv fn read_all(s: std.meta.Schema, mut b: std.meta.Builder, target: std.meta.Def, self_ty: std.meta.Ty, plans: Vec<Plan>, variant: Option<std.meta.Variant>, known: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let o = Out { steps: [] }
+    let names = known.clone()
+    let rest = for p in plans { if p.rest { break true } } else { false }
+    for p in plans { if p.flatten && rest { keys_of(s, p, p.ty, mut names)? } else { names.push("\n"); names.push(p.key) } }
+    for i in 0..plans.len() { read(s, mut b, mut o, plans[i], i, names)? }
+    let inner = Out { steps: [] }
+    let inits: Vec<std.meta.FieldInit> = []
+    let later: Vec<u64> = []
+    for i in 0..plans.len() {
+        let p = plans[i]
+        if p.has_default && variant is .None { later.push(i); continue }
+        let raw = call(mut b, use_(s, "need")?, [p.ty], [loc_move(mut b, std.meta.numbered("s_f", i))])
+        let value = owned(s, mut b, p, raw)?
+        inits.push(std.meta.FieldInit { name: p.name.clone(), value })
+    }
+    let made = match variant {
+        .None => std.meta.push_expr(mut b, std.meta.ExprNode.StructInit { ty: target, type_args: [], fields: inits })
+        .Some(v) => if v.positional { std.meta.positional_variant(mut b, s.target, v.name, inits) } else { std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: s.target, type_args: [], variant: v.name.clone(), fields: inits }) }
+    }
+    let out = std.meta.local(mut b, "s_out")
+    if later.len() == 0 { inner.steps = [] } else { inner.let_("s_out", self_ty, made) }
+    for i in later {
+        let p = plans[i]
+        let place = std.meta.field_expr(mut b, out, p.name)
+        let got = std.meta.local(mut b, std.meta.numbered("s_f", i))
+        let raw = call(mut b, use_(s, "need")?, [p.ty], [move_arg(got)])
+        let value = owned(s, mut b, p, raw)?
+        let there = call(mut b, use_(s, "is_read")?, [p.ty], [std.meta.read_arg(got)])
+        let e = quote { if $there { $place = $value } else { () } }
+        inner.do_(e)
+    }
+    let build = if later.len() == 0 { made } else { std.meta.seq(mut b, inner.steps, out) }
+    let halt = call(mut b, use_(s, "stopped")?, [self_ty], [])
+    let nothing = quote { $halt? }
+    let good = call(mut b, use_(s, "settle")?, [], [par(mut b, 1), loc(mut b, "s_mark")])
+    let tail = std.meta.if_expr(mut b, good, build, nothing)
+    std.meta.seq(mut b, o.steps, tail)
+}
+
+// writing: param 0 is the value, param 1 the context
+
+priv fn write(s: std.meta.Schema, mut b: std.meta.Builder, mut o: Out, p: Plan, i: u64, value: std.meta.Expr) fails { std.meta.Refused } {
+    let json_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "std.json.Value")?)
+    let u64_ty = std.meta.u64_ty(mut b)
+    let cx = std.meta.param(mut b, 1)
+    let mark = use_(s, "mark")?
+    let shut = use_(s, "shut")?
+    if p.check is .Some(f) {
+        let m = std.meta.numbered("s_c", i)
+        o.let_(m, u64_ty, call(mut b, mark, [], [par(mut b, 1)]))
+        let e = quote { $f($value, mut $cx) }
+        o.do_(e)
+        o.do_(call(mut b, shut, [], [par_mut(mut b, 1), loc(mut b, m), txt(mut b, p.key)]))
+    }
+    if p.encode is .Some(f) {
+        let m = std.meta.numbered("s_m", i)
+        o.let_(m, u64_ty, call(mut b, mark, [], [par(mut b, 1)]))
+        let made = quote { try { std.Option.Some { value: $f($value, mut $cx)? } } catch { _ => std.Option.None } }
+        o.do_(call(mut b, use_(s, "put_made")?, [], [loc_mut(mut b, "s_o"), txt(mut b, p.key), move_arg(made)]))
+        o.do_(call(mut b, shut, [], [par_mut(mut b, 1), loc(mut b, m), txt(mut b, p.key)]))
+        return
+    }
+    if p.flatten || p.rest {
+        let made = call(mut b, use_(s, "one")?, [p.ty], [std.meta.read_arg(value), txt(mut b, ""), par_mut(mut b, 1)])
+        o.do_(call(mut b, use_(s, "put_all")?, [], [loc_mut(mut b, "s_o"), move_arg(made)]))
+        return
+    }
+    if !p.has_rules() && p.wire is .None {
+        o.do_(call(mut b, use_(s, "put")?, [p.ty], [loc_mut(mut b, "s_o"), txt(mut b, p.key), std.meta.read_arg(value), par_mut(mut b, 1)]))
+        return
+    }
+    let since = std.meta.numbered("s_h", i)
+    o.let_(since, u64_ty, call(mut b, mark, [], [par(mut b, 1)]))
+    let e = std.meta.numbered("s_e", i)
+    o.let_(e, json_ty, call(mut b, use_(s, "one")?, [p.ty], [std.meta.read_arg(value), txt(mut b, p.key), par_mut(mut b, 1)]))
+    if p.has_rules() { hold(s, mut b, mut o, p, i, e)? }
+    if p.wire is .Some(f) {
+        let link = call(mut b, f, [], [])
+        o.do_(call(mut b, use_(s, "put_wired")?, [], [loc_mut(mut b, "s_o"), loc(mut b, e), txt(mut b, p.key), std.meta.read_arg(link), par_mut(mut b, 1)]))
+    } else { o.do_(call(mut b, use_(s, "put_all")?, [], [loc_mut(mut b, "s_o"), loc_move(mut b, e)])) }
+    if p.has_rules() || p.wire is .Some(_) { let one = std.meta.u64_lit(mut b, if p.key == "" { 0 } else { 1 }); o.do_(call(mut b, std.meta.declared_use(s, "fx.schema.hide")?, [p.ty], [par_mut(mut b, 1), loc(mut b, since), std.meta.read_arg(one)])) }
+}
+/// Holds what was written to the rules of the field.
+priv fn hold(s: std.meta.Schema, mut b: std.meta.Builder, mut o: Out, p: Plan, i: u64, made: str) fails { std.meta.Refused } {
+    let r = std.meta.numbered("s_t", i)
+    let rules_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "fx.schema.Rules")?)
+    let inner = Out { steps: [] }
+    inner.let_(r, rules_ty, call(mut b, std.meta.declared_use(s, "fx.schema.Rules.under")?, [], [loc(mut b, made), txt(mut b, p.key), flag(mut b, true), par(mut b, 1)]))
+    rule_calls(s, mut b, mut inner, p, r)?
+    let said = call(mut b, use_(s, "found")?, [], [loc(mut b, r)])
+    inner.do_(call(mut b, use_(s, "close")?, [], [par_mut(mut b, 1), move_arg(said), txt(mut b, p.key)]))
+    o.block(mut b, inner)
+}
+priv fn start(s: std.meta.Schema, mut b: std.meta.Builder, object: bool) -> Out fails { std.meta.Refused } {
+    let o = Out { steps: [] }
+    let u64_ty = std.meta.u64_ty(mut b)
+    o.let_("s_mark", u64_ty, call(mut b, use_(s, "mark")?, [], [par(mut b, 1)]))
+    if object { let ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "fx.schema.Obj")?); o.let_("s_o", ty, call(mut b, use_(s, "object")?, [], [])) }
+    o
+}
+priv fn finish_object(s: std.meta.Schema, mut b: std.meta.Builder, o: Out) -> std.meta.Expr fails { std.meta.Refused } {
+    let end = call(mut b, use_(s, "finish")?, [], [par(mut b, 1), loc(mut b, "s_mark"), loc_move(mut b, "s_o")])
+    let done = quote { $end? }
+    std.meta.seq(mut b, o.steps, done)
+}
+/// The value is that of its one field.
+priv fn write_only(s: std.meta.Schema, mut b: std.meta.Builder, p: Plan, value: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let o = start(s, mut b, false)?
+    let json_ty = std.meta.named_ty(mut b, std.meta.declared_use(s, "std.json.Value")?)
+    o.let_("s_e", json_ty, call(mut b, use_(s, "one")?, [p.ty], [std.meta.read_arg(value), txt(mut b, ""), par_mut(mut b, 1)]))
+    if p.has_rules() { hold(s, mut b, mut o, p, 0, "s_e")? }
+    let end = call(mut b, use_(s, "finish_one")?, [], [par(mut b, 1), loc(mut b, "s_mark"), loc_move(mut b, "s_e")])
+    let done = quote { $end? }
+    std.meta.seq(mut b, o.steps, done)
+}
+
+priv fn marked(s: std.meta.Schema, mut b: std.meta.Builder, body: std.meta.Expr) -> std.meta.Expr fails { std.meta.Refused } {
+    let u64_ty = std.meta.u64_ty(mut b)
+    let mark = call(mut b, use_(s, "mark")?, [], [par(mut b, 1)])
+    std.meta.seq(mut b, [std.meta.Step.Let { name: "s_mark", ty: u64_ty, value: mark }], body)
+}
+
+/// Reads and writes a struct: the bodies of `decode` and `encode`; `shape` gets that of `describe`.
+priv fn struct_bodies(s: std.meta.Schema, mut b: std.meta.Builder, mut shape: Out, target: std.meta.Def, self_ty: std.meta.Ty, plans: Vec<Plan>, head: Vec<std.meta.AttrArg>) -> (std.meta.Expr, std.meta.Expr) fails { std.meta.Refused } {
+    let x = std.meta.param(mut b, 0)
+    if std.meta.attr_bool(head, "transparent")? {
+        if plans.len() != 1 { fail refuse("", "`transparent` is for a struct with one field") }
+        let p = plans[0].clone()
+        p.key = ""
+        let here = par(mut b, 1)
+        describe(s, mut b, mut shape, p, 0, here)?
+        let value = std.meta.field_expr(mut b, x, p.name)
+        let write_body = write_only(s, mut b, p, value)?
+        return (read_all(s, mut b, target, self_ty, [p], .None, "")?, write_body)
+    }
+    shape.do_(call(mut b, use_(s, "record")?, [], [par_mut(mut b, 0), par(mut b, 1)]))
+    let out = start(s, mut b, true)?
+    for i in 0..plans.len() {
+        let here = par(mut b, 1)
+        describe(s, mut b, mut shape, plans[i], i, here)?
+        let value = std.meta.field_expr(mut b, x, plans[i].name)
+        write(s, mut b, mut out, plans[i], i, value)?
+    }
+    let begin = call(mut b, use_(s, "begin")?, [self_ty], [par(mut b, 0), txt(mut b, std.meta.attr_str(head, "expected", std.meta.attr_str(head, "identifier", "object")?)?), par_mut(mut b, 1)])
+    let whole = read_all(s, mut b, target, self_ty, plans, .None, "")?
+    let halt = call(mut b, use_(s, "stopped")?, [self_ty], [])
+    let read_body = quote { if $begin? { $whole } else { $halt? } }
+    (read_body, finish_object(s, mut b, out)?)
+}
+
+priv fn enum_bodies(s: std.meta.Schema, mut b: std.meta.Builder, mut shape: Out, self_ty: std.meta.Ty, variants: Vec<std.meta.Variant>, head: Vec<std.meta.AttrArg>, style: str) -> (std.meta.Expr, std.meta.Expr) fails { std.meta.Refused } {
+    let u64_ty = std.meta.u64_ty(mut b)
+    let units = for v in variants { if v.fields.len() > 0 { break false } } else { true }
+    let untagged = std.meta.attr_bool(head, "untagged")?
+    let tag = std.meta.attr_str(head, "tag", if units || untagged { "" } else { "_tag" })?
+    shape.do_(call(mut b, use_(s, "choice")?, [], [par_mut(mut b, 0), par(mut b, 1)]))
+    let read_arms: Vec<std.meta.MatchArm> = []
+    let write_arms: Vec<std.meta.MatchArm> = []
+    let tries: Vec<std.meta.Expr> = []
+    let names = ""
+    for i in 0..variants.len() {
+        let v = variants[i]
+        let key = std.meta.attr_str(v.attrs, "rename", recase(v.name, style))?
+        if i > 0 { names.push(" | ") }
+        names.push(if tag == "" && v.fields.len() > 0 { v.name } else { std.json.encode(key) })
+        let plans: Vec<Plan> = [plan(f, style)? for f in v.fields]
+        if v.positional && plans.len() != 1 { fail refuse(v.name, "name the fields of this variant") }
+        // a variant without a tag that wraps one value is that value
+        let bare = v.positional && tag == ""
+        if v.positional { plans[0].key = if bare { "" } else { "value" }; plans[0].name = "0" }
+        let node = std.meta.numbered("s_v", i)
+        if units { shape.do_(call(mut b, use_(s, "unit")?, [], [par_mut(mut b, 0), par(mut b, 1), txt(mut b, key), txt(mut b, v.doc)])) }
+        else if tag == "" && plans.len() == 0 { shape.do_(call(mut b, use_(s, "unit")?, [], [par_mut(mut b, 0), par(mut b, 1), txt(mut b, key), txt(mut b, v.doc)])) }
+        else {
+            shape.let_(node, u64_ty, call(mut b, use_(s, "tagged")?, [], [par_mut(mut b, 0), par(mut b, 1), txt(mut b, tag), txt(mut b, key), txt(mut b, v.doc)]))
+            for k in 0..plans.len() { let here = loc(mut b, node); describe(s, mut b, mut shape, plans[k], i * 100 + k, here)? }
+        }
+        let body = read_all(s, mut b, s.target, self_ty, plans, .Some(v.clone()), tag)?
+        if untagged {
+            if plans.len() == 0 {
+                let fits = call(mut b, use_(s, "is_text")?, [], [par(mut b, 0), txt(mut b, key), par_mut(mut b, 1)])
+                let halt = call(mut b, use_(s, "stopped")?, [self_ty], [])
+                let e = quote { if $fits? { $body } else { $halt? } }
+                tries.push(e)
+            } else { tries.push(body) }
+        } else {
+            let key_pat = std.meta.str_pat(mut b, key)
+            read_arms.push(std.meta.arm(mut b, key_pat, body))
+        }
+        let pat = std.meta.variant_bind_pat(mut b, s.target, v.name, "s_x_", v.fields)
+        let made = if tag == "" && plans.len() == 0 { call(mut b, use_(s, "text")?, [], [txt(mut b, key)]) }
+        else if bare { let value = std.meta.local(mut b, "s_x_0"); write_only(s, mut b, plans[0], value)? }
+        else {
+            let out = start(s, mut b, true)?
+            out.do_(call(mut b, use_(s, "put_tag")?, [], [loc_mut(mut b, "s_o"), txt(mut b, tag), txt(mut b, key)]))
+            for k in 0..plans.len() { let value = std.meta.local(mut b, "s_x_".concat(plans[k].name)); write(s, mut b, mut out, plans[k], k, value)? }
+            finish_object(s, mut b, out)?
+        }
+        write_arms.push(std.meta.arm(mut b, pat, made))
+    }
+    let none = call(mut b, use_(s, "unknown")?, [self_ty], [par(mut b, 0), txt(mut b, tag), txt(mut b, names), loc(mut b, "s_mark"), par_mut(mut b, 1)])
+    let no = quote { $none? }
+    let x = std.meta.param(mut b, 0)
+    let write_body = std.meta.match_expr(mut b, x, write_arms)
+    let read_body = if untagged {
+        let rest = no
+        let option = std.meta.declared_use(s, "std.Option")?
+        for k in 0..tries.len() {
+            let one = tries[tries.len() - 1 - k]
+            let after = rest
+            let attempt = quote { try { std.Option.Some { value: $one } } catch { _ => std.Option.None } }
+            let clear = call(mut b, use_(s, "forget")?, [], [par_mut(mut b, 1), loc(mut b, "s_mark")])
+            let other = std.meta.seq(mut b, [std.meta.Step.Do { expr: clear }], after)
+            let slot = std.meta.numbered("s_u", k)
+            let maybe = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: option, args: [self_ty] })
+            let which = std.meta.local(mut b, slot)
+            let picked = call(mut b, use_(s, "need")?, [self_ty], [move_arg(which)])
+            let there = call(mut b, use_(s, "is_read")?, [self_ty], [std.meta.read_arg(which)])
+            let step = quote { if $there { $picked } else { $other } }
+            rest = std.meta.seq(mut b, [std.meta.Step.Let { name: slot, ty: maybe, value: attempt }], step)
+        }
+        rest
+    } else {
+        let wild = std.meta.wild_pat(mut b)
+        read_arms.push(std.meta.arm(mut b, wild, no))
+        let tagged = tag != ""
+        let which = call(mut b, use_(s, "tag_of")?, [], [par(mut b, 0), txt(mut b, tag), par_mut(mut b, 1)])
+        let chosen = std.meta.match_expr(mut b, which, read_arms)
+        if tagged { let extra = call(mut b, use_(s, "excess")?, [self_ty], [par(mut b, 0), par_mut(mut b, 1)]); std.meta.seq(mut b, [std.meta.Step.Do { expr: extra }], chosen) } else { chosen }
+    }
+    (read_body, write_body)
+}
+
+/// The functions of the impl, once the bodies are there.
+priv fn impl_fns(s: std.meta.Schema, mut b: std.meta.Builder, move shape: Out, self_ty: std.meta.Ty, bodies: (std.meta.Expr, std.meta.Expr), head: Vec<std.meta.AttrArg>, path: str) -> Vec<std.meta.ImplFn> fails { std.meta.Refused } {
+    let unit = std.meta.unit(mut b)
+    for key in ["identifier", "title", "description", "format", "expected", "message"] {
+        if std.meta.has_attr(head, key)? { shape.do_(call(mut b, use_(s, "note")?, [], [par_mut(mut b, 0), par(mut b, 1), txt(mut b, key), txt(mut b, std.meta.attr_str(head, key, "")?)])) }
+    }
+    let (read_body, encode) = bodies
+    let fns: Vec<std.meta.ImplFn> = [
+        std.meta.ImplFn { name: "describe", overflow: .Default, body: unit },
+        std.meta.ImplFn { name: "decode", overflow: .Default, body: marked(s, mut b, read_body)? },
+        std.meta.ImplFn { name: "encode", overflow: .Default, body: encode },
+        std.meta.ImplFn { name: "path", overflow: .Default, body: std.meta.str_lit(mut b, path) },
+    ]
+    // every function is written out: the compiler (0.0.19) failed on a derived impl that leaves some to the trait's defaults
+    let rules = match std.meta.attr_fn(head, "rules")? { .Some(f) => call(mut b, f, [], [par_mut(mut b, 0)]), .None => std.meta.unit(mut b) }
+    let wire = match std.meta.attr_fn(head, "wire")? { .Some(f) => call(mut b, f, [], []), .None => call(mut b, use_(s, "no_wire")?, [], []) }
+    let check = match std.meta.attr_fn(head, "check")? {
+        .Some(f) => {
+            shape.do_(call(mut b, use_(s, "opaque")?, [], [par_mut(mut b, 0), par(mut b, 1), txt(mut b, std.meta.def_info(s, f).path), txt(mut b, "")]))
+            call(mut b, f, [], [par(mut b, 0), par_mut(mut b, 1)])
+        }
+        .None => std.meta.unit(mut b)
+    }
+    let gone = call(mut b, use_(s, "stopped")?, [self_ty], [])
+    let absent = quote { $gone? }
+    let message = std.meta.str_lit(mut b, std.meta.attr_str(head, "message", "")?)
+    for (name, body) in [("rules", rules), ("wire", wire), ("check", check), ("absent", absent), ("message", message)] { fns.push(std.meta.ImplFn { name: name.clone(), overflow: .Default, body }) }
+    fns[0].body = std.meta.seq(mut b, shape.steps, unit)
+    fns
+}
+/// Whether a type parameter stands in one of these fields.
+priv fn any_open(s: std.meta.Schema, fields: Vec<std.meta.Field>) -> bool { for f in fields { if is_open(s, f.ty) { return true } }; false }
+priv fn is_open(s: std.meta.Schema, t: std.meta.Ty) -> bool {
+    match std.meta.ty_node(s, t) {
+        .Param { .. } => true
+        .Named { args, .. } => { for a in args { if is_open(s, a) { return true } }; false }
+        .Tuple { items } => { for a in items { if is_open(s, a) { return true } }; false }
+        .Array { elem, .. } => is_open(s, elem)
+        .Buf { elem } => is_open(s, elem)
+        _ => false
+    }
+}
+
+priv fn begin_shape(s: std.meta.Schema, mut b: std.meta.Builder, name: str, doc: str) -> Out fails { std.meta.Refused } {
+    let shape = Out { steps: [] }
+    shape.do_(call(mut b, use_(s, "named")?, [], [par_mut(mut b, 0), par(mut b, 1), txt(mut b, name), txt(mut b, doc)]))
+    shape
+}
+
+@budget(max_steps: 16000000)
+pub fn derive_schema(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let head = std.meta.def_attrs(s, s.target)
+    let style = std.meta.attr_str(head, "rename_all", "")?
+    let b = std.meta.builder(s)
+    // each use of a generic type is another type, so it is written in place, without a name
+    let generic = match info.shape {
+        std.meta.DefShape.Struct { fields, .. } => any_open(s, fields)
+        std.meta.DefShape.Enum { variants, .. } => for v in variants { if any_open(s, v.fields) { break true } } else { false }
+        _ => false
+    }
+    let self_ty = std.meta.push_ty(mut b, std.meta.TyNode.SelfType)
+    let shape = begin_shape(s, mut b, if generic { "" } else { info.name }, info.doc)?
+    let bodies: (std.meta.Expr, std.meta.Expr) = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => {
+            let plans: Vec<Plan> = [plan(f, style)? for f in fields]
+            struct_bodies(s, mut b, mut shape, s.target, self_ty, plans, head)?
+        }
+        std.meta.DefShape.Enum { linear: false, variants } => enum_bodies(s, mut b, mut shape, self_ty, variants, head, style)?
+        _ => fail refuse("", "only a struct or an enum that is not linear has a schema")
+    }
+    let fns = impl_fns(s, mut b, move shape, self_ty, bodies, head, if generic { "" } else { info.path })?
+    std.meta.emit(b, fns)
+}
+
+/// The shapes of a model beside the one that is read from the database.
+priv const VARIANTS: [str; 5] = ["Insert", "Update", "Json", "JsonCreate", "JsonUpdate"]
+
+/// Whether a field belongs to a shape, as in Effect's `Model`.
+priv fn belongs(a: Vec<std.meta.AttrArg>, variant: str) -> bool fails { std.meta.Refused } {
+    let only = std.meta.attr_str(a, "only", "")?
+    if only != "" { return for w in only.split(" ") { if w == variant { break true } } else { false } }
+    if std.meta.attr_bool(a, "generated")? { return variant == "Update" || variant == "Json" }
+    if std.meta.attr_bool(a, "generated_by_app")? { return variant == "Insert" || variant == "Update" || variant == "Json" }
+    if std.meta.attr_bool(a, "sensitive")? { return variant == "Insert" || variant == "Update" }
+    true
+}
+
+/// Writes `User.Insert` and the others, each with a schema of its own.
+@budget(max_steps: 32000000)
+pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let head = std.meta.def_attrs(s, s.target)
+    let style = std.meta.attr_str(head, "rename_all", "")?
+    let std.meta.DefShape.Struct { linear: false, fields } = info.shape else { fail refuse("", "only a struct is a model") }
+    if std.meta.has_attr(head, "check")? { fail refuse("", "a `check` of the whole struct doesn't fit its other shapes; put it on a field, or write `impl Schema` by hand") }
+    let b = std.meta.builder(s)
+    let items: Vec<std.meta.Item> = []
+    let trait_def = std.meta.declared_use(s, "fx.schema.Schema")?
+    for v in VARIANTS {
+        let at = items.len()
+        let self_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: at })
+        let plans: Vec<Plan> = []
+        let kept: Vec<std.meta.StructField> = []
+        for f in fields {
+            if !belongs(f.attrs, v)? { continue }
+            let p = plan(f, style)?
+            let default: Option<std.meta.Expr> = match f.default { .Literal { value } => .Some(std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: value.clone() })), _ => .None }
+            // a computed default cannot be repeated in another struct, so there the field is required
+            p.has_default = default is .Some(_)
+            kept.push(std.meta.StructField { name: f.name.clone(), ty: f.ty, default })
+            plans.push(p)
+        }
+        let name = "${info.name}.$v"
+        let shape = begin_shape(s, mut b, name, info.doc)?
+        let bodies = struct_bodies(s, mut b, mut shape, std.meta.emitted_def(at), self_ty, plans, head)?
+        let fns = impl_fns(s, mut b, move shape, self_ty, bodies, head, "${info.path}.$v")?
+        items.push(std.meta.Item.Struct { name, fields: kept })
+        items.push(std.meta.Item.Impl { trait_def, self_type: self_ty, fns })
+    }
+    std.meta.items(b, items)
+}
+/// Writes `User.Partial`: every field of `User`, each of which may be missing.
+@budget(max_steps: 16000000)
+pub fn derive_partial(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let head = std.meta.def_attrs(s, s.target)
+    let style = std.meta.attr_str(head, "rename_all", "")?
+    let std.meta.DefShape.Struct { linear: false, fields } = info.shape else { fail refuse("", "only a struct can be partial") }
+    if std.meta.has_attr(head, "check")? { fail refuse("", "a `check` of the whole struct doesn't fit a partial one") }
+    let b = std.meta.builder(s)
+    let option = std.meta.declared_use(s, "std.Option")?
+    let self_ty = std.meta.push_ty(mut b, std.meta.TyNode.Emitted { item: 0 })
+    let plans: Vec<Plan> = []
+    let kept: Vec<std.meta.StructField> = []
+    for f in fields {
+        let p = plan(f, style)?
+        if p.flatten || p.rest || p.decode is .Some(_) { fail refuse(f.name, "a field that is flattened or read by its own functions cannot be made optional here") }
+        let inner = p.ty
+        // a refined type is kept as its base; its limits still hold as rules
+        if std.meta.instance_item(s, p.ty, "std.Option") is .None { p.ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: option, args: [p.ty] }) }
+        p.refined = .None
+        p.has_default = false
+        p.lenient = false
+        p.fallback = ""
+        p.check = .None
+        let none = std.meta.push_expr(mut b, std.meta.ExprNode.EnumInit { ty: option, type_args: [std.meta.instance_item(s, p.ty, "std.Option") ?? inner], variant: "None", fields: [] })
+        kept.push(std.meta.StructField { name: f.name.clone(), ty: p.ty, default: .Some(none) })
+        plans.push(p)
+    }
+    let name = "${info.name}.Partial"
+    let shape = begin_shape(s, mut b, name, info.doc)?
+    let bodies = struct_bodies(s, mut b, mut shape, std.meta.emitted_def(0), self_ty, plans, head)?
+    let fns = impl_fns(s, mut b, move shape, self_ty, bodies, head, "${info.path}.Partial")?
+    std.meta.items(b, [std.meta.Item.Struct { name, fields: kept }, std.meta.Item.Impl { trait_def: std.meta.declared_use(s, "fx.schema.Schema")?, self_type: self_ty, fns }])
+}

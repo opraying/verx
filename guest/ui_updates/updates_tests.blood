@@ -1,0 +1,138 @@
+namespace guest_ui_updates
+
+const KEY: [u8; 32] = [7u8; 32]
+fn app() -> guest_updates.App { guest_updates.App { id: "notes", version: "1.0.0", key: updates.first_key(KEY).key, number: 1 } }
+
+struct Blank { n: u64 = 0 }
+impl ui.Component<u64, u64, u64> for Blank {
+    fn view(_m: Blank, mut u: ui.Ui) -> Option<u64> { u.text("here", ""); .None }
+    fn update(mut m: Blank, move msg: u64, mut _todo: ui_host.Todo<u64, u64>) { m.n = msg }
+}
+layer Deaf: crossing.Line { fn call(_ask: [u8], _beside: [u8]) -> Vec<u8> { [] } }
+
+fn long(mut out: Vec<u8>, n: u64) { let v = n; while v >= 128 { out.push((v & 127 | 128).to_u8()); v = v >> 7 }; out.push(v.to_u8()) }
+fn section(mut out: Vec<u8>, id: u8, bytes: [u8]) { out.push(id); long(mut out, bytes.len()); out.push_bytes(bytes) }
+fn named(name: str, rest: [u8]) -> Vec<u8> { let out: Vec<u8> = [name.len().to_u8()]; out.push_bytes(std.bytes.of_str(name)); out.push_bytes(rest); out }
+
+/// A guest that always shows the same page, with its number in `due`, or one that crashes at once.
+fn guest(number: u64, crashes: bool = false) -> Vec<u8> {
+    let w = guest_ui.window(100.0, 100.0, 1.0)
+    let around = ui_host.Shown.around(w.scene)
+    let turn = guest_ui.Turn { now: 0, sight: .Some(guest_ui.Sight { around, holds_boxes: false }), pokes: [.Look] }
+    let said: guest_ui.Said = provide { Deaf } { guest_ui.serve<Blank, u64, u64, u64>(.Turn { page: 0, turn: move turn }, { => Blank {} }, { _ => .None }, { _ => .None }) }
+    let to = crossing.Writer {}
+    match move said { .Frame(f) => { f.due = .Some(number); crossing.put(guest_ui.Said.Frame(move f), mut to) }, _ => assert false }
+    let bytes = crossing.done(move to)
+    let out: Vec<u8> = [0, 97, 115, 109, 1, 0, 0, 0]
+    section(mut out, 1, [2, 0x60, 1, 0x7f, 0, 0x60, 2, 0x7f, 0x7f, 0])
+    let call: Vec<u8> = [1, 1, 104]
+    call.push_bytes(named("host_give", [0, 1]))
+    section(mut out, 2, call)
+    section(mut out, 3, [1, 0])
+    section(mut out, 5, [1, 0, 1])
+    let gives: Vec<u8> = [1]
+    gives.push_bytes(named("guest_call", [0, 1]))
+    section(mut out, 7, gives)
+    let body: Vec<u8> = [0]
+    if crashes { body.push(0) } else {
+        body.push_bytes([0x41, 0, 0x41])
+        // Signed: a last byte must not look negative.
+        let v = bytes.len()
+        while v >= 64 { body.push((v & 127 | 128).to_u8()); v = v >> 7 }
+        body.push(v.to_u8())
+        body.push_bytes([0x10, 0])
+    }
+    body.push(0x0b)
+    let code: Vec<u8> = [1]
+    long(mut code, body.len())
+    code.push_bytes(body)
+    section(mut out, 10, code)
+    let data: Vec<u8> = [1, 0, 0x41, 0, 0x0b]
+    long(mut data, bytes.len())
+    data.push_bytes(bytes)
+    section(mut out, 11, data)
+    section(mut out, 0, named("blood.needs", crossing.bytes_of_ops([])))
+    out
+}
+
+fn comes(u: Updates, number: u64, crashes: bool) needs { guest_vm.Kernel, std.sys.Fs } {
+    let file = guest(number, crashes)
+    let hash = [0u8; 32]
+    std.crypto.sha256_into(file, mut hash)
+    let r = guest_release.Release { number, version: "1.0.$number", url: "https://example.com/notes.wasm", sha256: std.enc.hex_str(hash), size: file.len() }
+    assert (try guest_updates.install(u.place, guest_release.publish(KEY, [updates.first_key(KEY)], "notes", r), file, u.has.view_of(), u.limits)) is .Ok(_)
+}
+
+/// Writes down what it is told.
+layer Told(all: std.sync.Atomic<i64>): crashes.Crashes { fn step(_: str) {}  fn tell(what: str, why: str) { if what == "guest" && !why.is_empty() { let _ = all.fetch_add(1, .AcqRel) } } }
+
+/// The app is started, and its window asks for the page until nothing is on trial. Which versions it showed, 0 for one that ended, and which one would come next.
+fn started(u: Updates) -> (Vec<u64>, u64) needs { crashes.Crashes, guest_vm.Kernel, std.sys.Fs, std.tasks.Tasks } {
+    let first = u.open() catch { _ => return ([], 0) }
+    let keeper = guest_ui_host.Keeper.of(first) catch { _ => return ([], 0) }
+    let stand = guest_ui_host.Stand.new(first) catch { _ => return ([], 0) }
+    let (era, over) = (std.sync.Atomic.new(0u64), std.sync.Atomic.new(false))
+    let seen: Vec<u64> = []
+    scope {
+        let looks = fork { u.serve(stand, 200) { n => era.store(n, .Release) }; over.store(true, .Release) }
+        let last: Option<u64> = .None
+        for _ in 0..1000 {
+            let now = era.load(.Acquire)
+            if last != .Some(now) {
+                last = .Some(now)
+                let got = u.perform(stand, mut keeper, .Tell { page: 0, turn: guest_ui.Turn { now: 0, sight: .None, pokes: [.Look] }, era: now }) { _, mut _r, _ => [] }
+                seen.push(match got { .Some(.Came(f)) => f.due ?? 0, _ => 0 })
+            }
+            if over.load(.Acquire) && last == .Some(era.load(.Acquire)) { break }
+            let _ = try std.tasks.sleep(std.time.millis(5))
+        }
+        looks.join_ok()
+    }
+    stand.release()
+    let next = match move u.place.start() { .Some(s) => s.number, .None => 1 }
+    (seen, next)
+}
+
+/// The app is opened, shows its page, and nobody sees it any more. Which version it was.
+fn glimpsed(u: Updates) -> u64 needs { crashes.Crashes, guest_vm.Kernel, std.sys.Fs } {
+    let first = u.open() catch { _ => return 0 }
+    let keeper = guest_ui_host.Keeper.of(first) catch { _ => return 0 }
+    let stand = guest_ui_host.Stand.new(first) catch { _ => return 0 }
+    let got = u.perform(stand, mut keeper, .Tell { page: 0, turn: guest_ui.Turn { now: 0, sight: .None, pokes: [.Look, .Heard(.Presence(.Away))] }, era: 0 }) { _, mut _r, _ => [] }
+    stand.release()
+    match got { .Some(.Came(f)) => f.due ?? 0, _ => 0 }
+}
+fn reported(u: Updates, told: std.sync.Atomic<i64>) -> (Vec<u64>, u64) needs { crashes.Crashes, guest_vm.Kernel, std.sys.Fs, std.tasks.Tasks } { provide { Told(told) } { started(u) } }
+fn updates(folder: str) -> Updates { Updates.new(guest_updates.Place.new(folder, app()), guest(1), "$folder/kept", [], guest_host.Limits {}) }
+
+test "a new version that crashes is replaced while the window is open, and one that lives is kept" {
+    // On a real disk.
+    let told = std.sync.Atomic.new(0i64)
+    provide { std.sys.Host, std.tasks.PoolTasks, guest_vm.Kernel, crashes.Crashes.Nobody } {
+        let folder = "tmp/guest_ui_updates"
+        std.sys.Fs.remove_tree(folder) ?? ()
+        defer std.sys.Fs.remove_tree(folder) ?? ()
+        let u = updates(folder)
+        assert started(u) == ([1], 1)
+        u.release()
+        let u = updates(folder)
+        comes(u, 2, false)
+        assert started(u) == ([2], 2)
+        // Both of its tries, and then the good one, in one start.
+        comes(u, 3, true)
+        u.release()
+        let u = updates(folder)
+        assert reported(u, told) == ([0, 0, 2], 2) && told.load(.Acquire) == 2
+        u.release()
+        // Out of sight at once, each time, before anybody could say that it is well: that does not count.
+        let u = updates(folder)
+        comes(u, 4, false)
+        u.release()
+        for _ in 0..4 {
+            let u = updates(folder)
+            let seen = glimpsed(u)
+            u.release()
+            assert seen == 4
+        }
+    }
+}

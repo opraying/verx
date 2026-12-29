@@ -1,0 +1,114 @@
+/// Where a computer with Linux is, by the service that desktops have for it: GeoClue, which knows it from the networks around, from a modem,
+/// or roughly from its address in the internet.
+///
+/// ```blood
+/// provide { ui_gtk.NoPages, ui_gtk.GTK, location_geoclue.GeoClue } { app() }
+/// ```
+///
+/// GNOME has one switch for all apps, which is off at first, and asks about a single one only if it runs in a sandbox. There the app is known
+/// by its id, so there has to be a `<id>.desktop`, and Flatpak needs `--system-talk-name=org.freedesktop.GeoClue2`.
+namespace location_geoclue
+
+const GEOCLUE: str = "org.freedesktop.GeoClue2"
+const NO_GEOCLUE: str = "GeoClue is not installed here, which knows where a computer is"
+
+pub layer GeoClue: location.Locator needs { ui_gtk.Kit, ui_gtk.Views } {
+    let trail: std.sync.Mutex<Trail> = std.sync.Mutex.new(Trail {});
+    defer closed(trail);
+    fn follow(meters: f64) { trail.with { mut t => t.follow(meters) } }
+    fn now() -> location.Found { trail.with { mut t => { t.go_on(); t.found.clone() } } }
+    fn end() { trail.with { mut t => t.end() } }
+}
+
+fn closed(trail: std.sync.Mutex<Trail>) needs { ui_gtk.Kit } { trail.with { mut t => { t.end(); if t.manager is .Some(m) { m.leave() }; t = Trail {} } } }
+
+struct Trail {
+    meters: f64 = 0.0
+    follows: bool = false
+    /// The bus was asked for the manager.
+    begun: bool = false
+    manager: Option<ui_gtk.Other> = .None
+    /// GeoClue's end of this app.
+    client: Option<ui_gtk.Other> = .None
+    found: location.Found = .Looking
+}
+
+fn Trail.follow(mut t: Trail, meters: f64) needs { ui_gtk.Kit } {
+    let first = !t.follows
+    t.meters = meters
+    t.follows = true
+    if t.client is .Some(c) { set(c, meters) }
+    if !first { return }
+    t.found = .Looking
+    if t.manager is .Some(m) { m.ask("GetClient", "", "", location.MOVED) } else if !t.begun {
+        t.begun = true
+        ui_gtk.meet(.System, GEOCLUE, "/org/freedesktop/GeoClue2/Manager", "$GEOCLUE.Manager", location.MOVED)
+    }
+}
+
+/// GeoClue's names for how close: a country, a city, a neighborhood, a street, and as well as it can.
+fn closeness(meters: f64) -> u32 { if meters < 200.0 { 8u32 } else if meters < 1500.0 { 6 } else if meters < 10000.0 { 5 } else if meters < 100000.0 { 4 } else { 1 } }
+
+fn set(c: ui_gtk.Other, meters: f64) needs { ui_gtk.Kit } {
+    for (name, value) in [("DesktopId", ui_gtk.quoted(glib.prgname() ?? "")), ("RequestedAccuracyLevel", "uint32 ${closeness(meters)}"), ("DistanceThreshold", "uint32 ${std.f64.clamp(meters, 0.0, 1.0e9).to_u32()}")] {
+        c.ask("org.freedesktop.DBus.Properties.Set", "(ssv)", "('$GEOCLUE.Client', '$name', <$value>)", "")
+    }
+}
+
+fn Trail.go_on(mut t: Trail) needs { ui_gtk.Kit, ui_gtk.Views } {
+    for s in ui_gtk.Views.said(location.MOVED) {
+        if s.result is .Some(r) { t.answered(r) } else if s.name == "LocationUpdated" && t.follows && t.client is .Some(c) && c.path() == s.path {
+            let .Some(v) = ui_gtk.value_of("(oo)", s.about) else { continue }
+            let path = ui_gtk.text_in(v.get(), 1)
+            v.release()
+            if path != "/" { ui_gtk.meet(.System, GEOCLUE, path, "$GEOCLUE.Location", location.MOVED) }
+        }
+    }
+}
+
+fn Trail.answered(mut t: Trail, result: glib.Ref) needs { ui_gtk.Kit } {
+    try {
+        if t.manager is .Some(m) && m.is_from(result) {
+            let v = m.answered(result)?
+            let path = ui_gtk.text_in(v.get(), 0)
+            v.release()
+            if t.follows && t.client is .None { ui_gtk.meet(.System, GEOCLUE, path, "$GEOCLUE.Client", location.MOVED) }
+        } else if t.client is .Some(c) && c.is_from(result) {
+            let v = c.answered(result)?
+            v.release()
+        } else {
+            let other = ui_gtk.met(result, location.MOVED)?
+            t.arrived(other)
+        }
+    } catch { glib.GError { message, .. } => if t.follows && t.found is .Looking && message != ui_gtk.LATE { t.found = .Not(trouble_of(message)) } }
+}
+
+fn Trail.arrived(mut t: Trail, other: ui_gtk.Other) needs { ui_gtk.Kit } {
+    if other.kind() == "$GEOCLUE.Location" {
+        if t.follows && other.number("Latitude") is .Some(north) && other.number("Longitude") is .Some(east) { t.found = .At(location.Spot { north, east, within: (other.number("Accuracy") ?? 0.0).max(0.0) }) }
+        other.leave()
+    } else if other.kind() == "$GEOCLUE.Client" && t.follows && t.client is .None {
+        t.client = .Some(other)
+        set(other, t.meters)
+        // The user has a while to answer.
+        other.ask("Start", "", "", location.MOVED, 600000)
+    } else if other.kind() == "$GEOCLUE.Manager" {
+        t.manager = .Some(other)
+        if !other.is_here() { t.found = .Not(trouble.missing(NO_GEOCLUE)) } else if t.follows { other.ask("GetClient", "", "", location.MOVED) }
+    } else { other.leave() }
+}
+
+fn trouble_of(message: str) -> trouble.Trouble {
+    if message.contains("AccessDenied") || message.contains("disabled") { trouble.refused("The user does not want apps to know where the computer is") } else { trouble.failed(plain(message)) }
+}
+/// What GLib puts in front of the words of another program is for programmers.
+fn plain(message: str) -> str {
+    try { std.text.trim(std.text.split_once(message, "Error.")?.after.clone()) } catch { std.NotFound { .. } => message.clone() }
+}
+
+fn Trail.end(mut t: Trail) needs { ui_gtk.Kit } {
+    t.follows = false
+    t.found = .Looking
+    if t.client is .Some(c) { c.ask("Stop", "", "", ""); c.leave() }
+    t.client = .None
+}

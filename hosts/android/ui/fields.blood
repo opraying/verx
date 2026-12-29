@@ -1,0 +1,247 @@
+/// What is typed into: `EditText`, with the system's caret, selection, input methods and undo.
+namespace ui_android
+
+/// As wide as this when nothing says how wide.
+const AREA_WIDTH: f64 = 240.0
+
+/// `TYPE_CLASS_TEXT`, and what is added for more lines and for a password.
+const ONE_LINE: i32 = 1
+const MANY_LINES: i32 = 0x20001
+const HIDDEN: i32 = 0x81
+/// A password in letters that can be read, of which a keyboard suggests and learns nothing: `TYPE_TEXT_VARIATION_VISIBLE_PASSWORD`,
+/// `TYPE_TEXT_FLAG_NO_SUGGESTIONS`.
+const SHOWN: i32 = 0x80091
+
+fn AndroidHost.make_field(mut h: AndroidHost, node: u32) -> jni.Ref needs { Kit } {
+    let area = h.nodes[node.to_u64()].role == .Area
+    let made = android.widget.EditText.hearing(h.context_for(node), android.widget.EditTextHears { on_focus_changed: token(node, FOCUSED), on_selection_changed: if area { token(node, SELECTED) } else { 0 }, on_editor_action: if area { 0 } else { token(node, ENTERED) } })
+    let t = made.get().as_text_view()
+    let v = made.get().as_view()
+    v.set_background(.None)
+    // Its style has some.
+    v.set_padding(0, 0, 0, 0)
+    t.set_include_font_padding(false)
+    // A line is as high as its class says, also one in Chinese.
+    t.set_fallback_line_spacing(false)
+    // Nor by the language of the phone: Android 15 makes every line of a field higher on an Arabic one, also an empty one.
+    try { provide { jni.Api35.Checked } { t.set_locale_preferred_line_height_for_minimum_used(false) } } catch { jni.TooOld { .. } => {} }
+    t.set_min_height(0)
+    t.set_min_width(0)
+    v.set_minimum_height(0)
+    v.set_minimum_width(0)
+    if area { t.set_input_type(MANY_LINES) } else {
+        t.set_input_type(if h.nodes[node.to_u64()].secure { HIDDEN } else { ONE_LINE })
+        t.set_single_line_with_single_line(true)
+        // This would show a password.
+        if h.nodes[node.to_u64()].secure { t.set_input_type(HIDDEN) }
+    }
+    let watch = android.text.TextWatcher.hearing(android.text.TextWatcherHears { on_text_changed: token(node, EDITED) })
+    t.add_text_changed_listener(watch.get())
+    watch.release()
+    let raw = made.into_ref()
+    get_ready(h.nodes[node.to_u64()], raw)
+    raw
+}
+
+/// What is in the field is shown as dots from now on, or can be read. It stays the same field, with its focus, its caret and what can be
+/// undone.
+fn AndroidHost.veil(mut h: AndroidHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    if h.nodes[at].secure { h.nodes[at].was_secure = true }
+    if h.nodes[at].control == h.nodes[at].raw { return }
+    let e = jni.Handle.wrap<android.widget.EditText>(h.nodes[at].control)
+    let t = e.as_text_view()
+    let (from, to) = (t.selection_start(), t.selection_end())
+    t.set_input_type(if h.nodes[at].secure { HIDDEN } else { ONE_LINE })
+    // Android sets the text anew for it, with the caret at its beginning.
+    if from >= 0 && to >= 0 { e.set_selection_with_start_stop(from, to) }
+    h.prepare(node)
+    // Android has letters of its own for a password.
+    h.write_field(node)
+}
+
+/// Get the keyboard ready for what is typed into `node`.
+fn AndroidHost.prepare(h: AndroidHost, node: u32) needs { Kit } {
+    let n = h.nodes[node.to_u64()]
+    if !n.is_typed() || n.control == n.raw { return }
+    get_ready(n, n.control)
+    // One that is up changes only now.
+    if h.focused != .Some(node) { return }
+    let board = jni.Handle.wrap<android.content.Context>(h.context).service<android.view.inputmethod.InputMethodManager>()
+    if board is .Some(b) { b.get().restart_input(view_of(n.control)) }
+    let _ = jni.release_some(move board)
+}
+
+/// Tell the field at `raw`: `TYPE_…` of `InputType`, the action of its Return key, and what a password manager can put in.
+fn get_ready(n: Node, raw: jni.Ref) needs { Kit } {
+    let (t, w, area) = (jni.Handle.wrap<android.widget.TextView>(raw), n.typing.clone(), n.role == .Area)
+    t.set_raw_input_type(if n.was_secure && !n.secure && w.keys != .Number { SHOWN } else { input_type(w, area, n.secure) })
+    // `IME_FLAG_NO_FULLSCREEN`: the app stays in sight in a phone held across. Return in more lines makes a new one.
+    let action: i32 = match w.enter { .Go => 2, .Search => 3, .Send => 4, .Next => 5, .Return | .Done => 6 }
+    t.set_ime_options(0x2000000 | (if area { 0 } else { action }))
+    let hint = match w.fills {
+        "username" => "username", "current-password" => "password", "new-password" => "newPassword", "one-time-code" => "smsOTPCode"
+        "email" => "emailAddress", "tel" => "phone", "name" => "personName", "given-name" => "personGivenName", "family-name" => "personFamilyName"
+        "street-address" => "postalAddress", "postal-code" => "postalCode", "country-name" => "addressCountry", "cc-number" => "creditCardNumber", _ => ""
+    }
+    let hints: Vec<str> = if hint.is_empty() { [] } else { [hint] }
+    view_of(raw).set_autofill_hints(hints)
+}
+
+/// Which keys, and what the keyboard does to the letters by itself. Only the keyboard hears of it: what is pasted stays as it is.
+fn input_type(w: ui_host.Typing, area: bool, secret: bool) -> i32 {
+    if secret { return if w.keys == .Number { 0x12 } else { HIDDEN } }
+    match w.keys { .Number => return 2, .Decimal => return 0x3002, .Phone => return 3, _ => {} }
+    // Nobody wants an address or a password to begin with a capital.
+    let plain = w.keys == .Email || w.keys == .Url || w.keys == .Search || match w.fills { "username" | "current-password" | "new-password" | "one-time-code" | "email" | "url" => true, _ => false }
+    let kind = if area { MANY_LINES } else { ONE_LINE }
+    kind |= match w.keys { .Email => 0x20, .Url => 0x10, _ => 0 }
+    kind |= match w.capitals { .Auto => if plain { 0 } else { 0x4000 }, .Never => 0, .Words => 0x2000, .Sentences => 0x4000, .All => 0x1000 }
+    match w.corrects { .Some(on) => if on { kind | 0x8000 } else { kind | 0x80000 }, .None => if w.fills.is_empty() || !plain { kind } else { kind | 0x80000 } }
+}
+
+fn AndroidHost.measure_area(mut h: AndroidHost, node: u32, input: taffy.LayoutInput) -> taffy.LayoutOutput needs { Kit } {
+    let s = h.look_of(node)
+    let line = s.line_height ?? h.normal_line(s)
+    let width = input.known_width ?? match input.available.width { .Definite(w) => w.min(AREA_WIDTH), _ => AREA_WIDTH }
+    let n = h.nodes[node.to_u64()]
+    let least = std.f64.ceil(line * n.rows)
+    let height = if input.known_height is .Some(t) { t } else if n.most_rows < 0.0 || n.control == n.raw { least } else {
+        let all = h.words_high(node, width).max(least)
+        // Android has lines of whole pixels.
+        if n.most_rows > 0.0 { all.min((std.f64.round(line * h.density) * n.most_rows / h.density).max(least)) } else { all }
+    }
+    taffy.LayoutOutput { width, height, content_width: width, content_height: height, first_baseline: .Some(line * 0.75) }
+}
+
+/// How high the text of an area is where it is so wide, in points. Android breaks its lines, also those of the hint.
+fn AndroidHost.words_high(mut h: AndroidHost, node: u32, width: f64) -> f64 needs { Kit } {
+    let more = std.num.max(h.extra_line(h.look_of(node)).to_i32(), 0)
+    let v = view_of(h.nodes[node.to_u64()].control)
+    let (across, down) = (v.padding_left() + v.padding_right(), v.padding_top() + v.padding_bottom())
+    // `MeasureSpec.EXACTLY` across, and as high as it likes.
+    v.measure((h.px(width) + across) | 0x40000000, 0)
+    let high = v.measured_height() - down + more
+    // Its lines are now those of this width.
+    v.request_layout()
+    h.stale = true
+    high.to_f64() / h.density
+}
+
+fn Node.typed(n: Node) -> str needs { Kit } { jni.Handle.wrap<android.widget.TextView>(n.control).text() }
+
+/// The app says the text is `next`. Only what differs is replaced: the caret stays with its words.
+fn AndroidHost.set_words(mut h: AndroidHost, node: u32, next: str) needs { Kit } {
+    let at = node.to_u64()
+    let before = h.nodes[at].typed()
+    h.nodes[at].known = next.clone()
+    if before == next { return }
+    let e = ui_host.Edited.of(before, next)
+    let from = units_before(before, ui_host.byte_after(before, e.start))
+    let to = units_before(before, ui_host.byte_after(before, e.start + e.gone))
+    let words = jni.Handle.wrap<android.widget.EditText>(h.nodes[at].control).text()
+    if words is .Some(w) {
+        w.get().replace(from, to, e.part)
+        // The caret goes to the end of what is put in, and Android scrolls to it.
+        if h.focused != .Some(node) { jni.Handle.wrap<android.widget.EditText>(h.nodes[at].control).set_selection(0) }
+    }
+    let _ = jni.release_some(move words)
+    // What is put in looks like nothing yet.
+    h.dye(node)
+}
+
+/// Make the stretches of a text area look like their tones.
+fn AndroidHost.dye(mut h: AndroidHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    if h.nodes[at].role != .Area { return }
+    let words = jni.Handle.wrap<android.widget.EditText>(h.nodes[at].control).text()
+    if words is .Some(w) {
+        let text = w.get().as_spannable()
+        for one in std.mem.take(mut h.nodes[at].spans) { text.remove_span(jni.Handle.wrap<jni.Object>(one)); jni.release_ref(one) }
+        let base = h.look_of(node)
+        let spans: Vec<jni.Ref> = []
+        let said = h.nodes[at].typed()
+        let (stretches, tones) = (h.nodes[at].stretches.clone(), h.nodes[at].tones.clone())
+        // They come in order, so the letters are counted once.
+        let (byte, units) = (0u64, 0i32)
+        for s in stretches {
+            let (from, to) = (std.num.min(s.from, said.len()), std.num.min(s.from + s.length, said.len()))
+            if from < byte { byte = 0; units = 0 }
+            units += units_before(said[byte..from], from - byte)
+            let first = units
+            units += units_before(said[from..to], to - from)
+            byte = to
+            if s.tone < tones.len() { h.dye_part(text, first, units, tones[s.tone].visuals, base, mut spans) }
+        }
+        h.nodes[at].spans = move spans
+    }
+    let _ = jni.release_some(move words)
+}
+
+/// The app wants these bytes selected.
+fn AndroidHost.select_words(mut h: AndroidHost, node: u32, from: u64, to: u64) needs { Kit } {
+    let at = node.to_u64()
+    if h.nodes[at].role != .Area { return }
+    let text = h.nodes[at].typed()
+    let a = units_before(text, from)
+    let b = std.num.max(units_before(text, to), a)
+    h.nodes[at].from = a
+    h.nodes[at].to = b
+    // Android would scroll to it. Without the focus it is not seen: `focus` does it then.
+    if h.focused != .Some(node) { return }
+    jni.Handle.wrap<android.widget.EditText>(h.nodes[at].control).set_selection_with_start_stop(a, b)
+}
+
+/// What the user made of the text and the selection. The selection comes first: with a new text the app hears where the caret is
+/// in it.
+fn AndroidHost.hear_words(mut h: AndroidHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let now = h.nodes[at].typed()
+    let wrote = now != h.nodes[at].known
+    h.nodes[at].known = now.clone()
+    if h.nodes[at].role == .Area {
+        let t = jni.Handle.wrap<android.widget.TextView>(h.nodes[at].control)
+        let (a, b) = (t.selection_start(), t.selection_end())
+        let marked = (std.num.max(std.num.min(a, b), 0), std.num.max(std.num.max(a, b), 0))
+        if wrote || marked.0 != h.nodes[at].from || marked.1 != h.nodes[at].to {
+            h.nodes[at].from = marked.0
+            h.nodes[at].to = marked.1
+            h.heard.push((node, .Custom(ui_host.SELECTION, [.Num(byte_of(now, marked.0).to_f64()), .Num(byte_of(now, marked.1).to_f64()), .Num(if wrote { 0.0 } else { 1.0 })])))
+        }
+    }
+    if h.focused == .Some(node) { h.writes = true }
+    if wrote { h.heard.push((node, .Edit(now))) }
+}
+
+/// Have the letters of a field look as its class says.
+fn AndroidHost.write_field(mut h: AndroidHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let s = h.look_of(node)
+    let area = h.nodes[at].role == .Area
+    let t = jni.Handle.wrap<android.widget.TextView>(h.nodes[at].control)
+    t.set_text_size_with_unit(0, ((s.font_size ?? fabric.DEFAULT_FONT_SIZE) * h.density).to_f32())
+    t.set_typeface(.Some(h.face(s.look.font.raw, s.font_weight ?? 400, s.look.italic)))
+    t.set_text_color_with_color(argb(s.text_color))
+    let size = s.font_size ?? fabric.DEFAULT_FONT_SIZE
+    t.set_letter_spacing(if s.letter_spacing is .Some(k) && size > 0.0 { (k / size).to_f32() } else { 0.0f32 })
+    t.set_font_feature_settings(.Some(h.features_css(s)))
+    t.set_hint(h.nodes[at].text)
+    // A placeholder with a look of its own has it from its run.
+    t.set_hint_text_color_with_color(argb(if h.nodes[at].runs.is_empty() { ui_host.half(s.text_color) } else { h.nodes[at].runs[0].visuals.text_color }))
+    if s.accent is .Some(c) { t.set_highlight_color(argb(faded(c, 0.3))) }
+    let across = match s.text_align ?? .Start { .Center => android.view.Gravity.CENTER_HORIZONTAL, .Left => android.view.Gravity.LEFT, .Right => android.view.Gravity.RIGHT, .End => if s.look.rtl { android.view.Gravity.LEFT } else { android.view.Gravity.RIGHT }, _ => if s.look.rtl { android.view.Gravity.RIGHT } else { android.view.Gravity.LEFT } }
+    t.set_gravity(across | (if area { android.view.Gravity.TOP } else { android.view.Gravity.CENTER_VERTICAL }))
+    if area {
+        t.set_line_spacing(h.extra_line(s), 1.0)
+        h.dye(node)
+    }
+    h.place_control(node)
+}
+
+/// How much more than its letters a line of `s` is high, in pixels.
+fn AndroidHost.extra_line(mut h: AndroidHost, s: fabric.NodeVisuals) -> f32 needs { Kit } {
+    let pen = h.pen_of(s, h.density)
+    let (up, down) = reach_of(pen.get().as_paint())
+    pen.release()
+    match s.line_height { .Some(l) => (std.f64.round(l * h.density) - (up + down).to_f64()).to_f32(), .None => 0.0f32 }
+}

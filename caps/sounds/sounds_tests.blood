@@ -1,0 +1,135 @@
+namespace sounds
+
+test "a sound plays, stops and ends, and an empty one fails" {
+    provide { Sounds.Still(3.0) } {
+        let s = Sounds.open("/a.wav", .Music)
+        assert Sounds.now(s) == Now { state: .Paused, length: 3.0 }
+        Sounds.play(s)
+        Sounds.go_to(s, 1.0)
+        assert Sounds.now(s) == Now { state: .Playing, at: 1.0, length: 3.0 }
+        Sounds.pause(s)
+        assert Sounds.now(s).state == .Paused
+        Sounds.play(s)
+        Sounds.go_to(s, 9.0)
+        assert Sounds.now(s) == Now { state: .Ended, at: 3.0, length: 3.0 }
+        assert Sounds.now(Sounds.open("", .Signal)).state is .Not(_)
+    }
+}
+
+test "the microphone asks first, and counts only while it records" {
+    provide { Microphone.Scripted } {
+        Microphone.start("/a.m4a")
+        assert Microphone.now() == .Recording(0.0, 0.5) && Microphone.now() == .Recording(1.0, 0.5)
+        Microphone.pause()
+        assert Microphone.now() == .Paused(1.0) && Microphone.now() == .Paused(1.0)
+        assert Microphone.stop() == 1.0 && Microphone.now() == .Idle
+    }
+    provide { Microphone.Scripted } {
+        Microphone.start("/a.m4a")
+        assert Microphone.now() is .Recording(_, _)
+        Microphone.end()
+        Microphone.end()
+        assert Microphone.now() == .Idle && Microphone.stop() == 0.0
+    }
+    assert loudness(0.0) == 1.0 && loudness(-90.0) == 0.0
+}
+
+test "a note as a file" {
+    let one = note(.Triangle, 440.0, 0.5)
+    let file = wav(one, RATE.to_u32())
+    assert file.len() == 44 + 2 * one.len() && file[0] == "R".byte(0) && file[8] == "W".byte(0)
+    let most: f32 = 0.0
+    for v in one { most = most.max(v) }
+    assert most > 0.3 && most < 0.6 && one[one.len() - 1] == 0.0
+}
+
+/// Both sides in one program. A line is for any thread and this service is not: with each question everything is done again from the beginning.
+layer SoundsHere: crossing.Line {
+    let asked: std.sync.Mutex<Vec<(Vec<u8>, Vec<u8>)>> = std.sync.Mutex.new([]);
+    fn call(ask: [u8], beside: [u8]) -> Vec<u8> {
+        let all = asked.with { mut a => a.push((ask.to_vec(), beside.to_vec())); a.clone() }
+        let out: Vec<u8> = []
+        provide { Sounds.Still(3.0) } {
+            for (q, more) in all {
+                let r = crossing.Reader.of(q.clone())
+                let id: u64 = crossing.take(mut r) catch { _ => return [] }
+                out = Sounds.reply(id, mut r, more.view_of()) catch { _ => return [] }
+            }
+        }
+        out
+    }
+}
+/// Both sides in one program. A line is for any thread and this service is not: with each question everything is done again from the beginning.
+layer MicrophoneHere: crossing.Line {
+    let asked: std.sync.Mutex<Vec<(Vec<u8>, Vec<u8>)>> = std.sync.Mutex.new([]);
+    fn call(ask: [u8], beside: [u8]) -> Vec<u8> {
+        let all = asked.with { mut a => a.push((ask.to_vec(), beside.to_vec())); a.clone() }
+        let out: Vec<u8> = []
+        provide { Microphone.Scripted } {
+            for (q, more) in all {
+                let r = crossing.Reader.of(q.clone())
+                let id: u64 = crossing.take(mut r) catch { _ => return [] }
+                out = Microphone.reply(id, mut r, more.view_of()) catch { _ => return [] }
+            }
+        }
+        out
+    }
+}
+test "from the other side of a line it is the same" {
+    provide { SoundsHere } { provide { Sounds.Far } {
+        let s = Sounds.open("/a.wav", .Signal)
+        Sounds.set_level(s, 0.5)
+        Sounds.play(s)
+        Sounds.go_to(s, 1.0)
+        assert Sounds.now(s) == Now { state: .Playing, at: 1.0, length: 3.0 }
+        Sounds.pause(s)
+        assert Sounds.now(s).state == .Paused && Sounds.now(Sounds.open("", .Music)).state is .Not(_)
+        Sounds.close(s)
+    } }
+    provide { MicrophoneHere } { provide { Microphone.Far } {
+        Microphone.start("/a.m4a")
+        assert Microphone.now() == .Recording(0.0, 0.5) && Microphone.now() == .Recording(1.0, 0.5)
+        Microphone.pause()
+        assert Microphone.now() == .Paused(1.0)
+        Microphone.go_on()
+        assert Microphone.stop() == 1.0 && Microphone.now() == .Idle
+    } }
+}
+
+test "a sound is for the one who opened it, and is closed when they go" {
+    provide { Sounds.Still(3.0) } {
+        let all = Owners.new()
+        let s: Sound = provide { Sounds.For(1, all) } { let s = Sounds.open("/a.wav", .Music); Sounds.play(s); s }
+        provide { Sounds.For(2, all) } { Sounds.pause(s); Sounds.close(s); assert Sounds.now(s).state is .Not(_) && Sounds.now(Sound { id: 77 }).state is .Not(_) }
+        assert Sounds.now(s).state == .Playing
+        all.left(2)
+        assert Sounds.now(s).state == .Playing
+        all.left(1)
+        assert Sounds.now(s).state is .Not(_)
+        // No more than so many at once.
+        provide { Sounds.For(3, all) } {
+            for _ in 0..MOST { assert Sounds.open("/a.wav", .Signal).id != 0 }
+            assert Sounds.now(Sounds.open("/a.wav", .Signal)).state is .Not(_)
+        }
+        all.release()
+    }
+}
+test "one records at a time, and nobody goes with the microphone open" {
+    provide { Microphone.Scripted } {
+        let h = crossing.Holder.new()
+        provide { Microphone.For(1, h) } { Microphone.start("/a.m4a"); assert Microphone.now() == .Recording(0.0, 0.5) }
+        provide { Microphone.For(2, h) } {
+            assert Microphone.now() == .Idle
+            Microphone.start("/b.m4a")
+            Microphone.pause()
+            assert Microphone.now() is .Not(_) && Microphone.stop() == 0.0
+        }
+        assert Microphone.now() is .Recording(_, _)
+        microphone_left(2, h)
+        assert Microphone.now() is .Recording(_, _)
+        microphone_left(1, h)
+        assert Microphone.now() == .Idle
+        provide { Microphone.For(2, h) } { Microphone.start("/b.m4a"); assert Microphone.now() is .Recording(_, _) }
+        h.release()
+    }
+}

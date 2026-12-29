@@ -1,0 +1,182 @@
+/// Playables: a change in the few forms a compositor can play without the app.
+namespace ui_motion
+
+/// Progress within one piece.
+@derive(Copy, Eq, Show)
+pub enum Pace {
+    Linear,
+    /// CSS `cubic-bezier`. y may leave 0 to 1.
+    Cubic { x1: f64, y1: f64, x2: f64, y2: f64 },
+}
+
+/// The value at `at`, a part of the duration, and the pace towards the next key.
+@derive(Eq, Show)
+pub struct Key { pub at: f64, pub value: Sample, pub pace: Pace }
+
+@derive(Eq)
+pub enum Motion {
+    /// One piece: `CABasicAnimation`, two WAAPI keyframes.
+    Tween { from: Sample, to: Sample, pace: Pace },
+    /// A spring as `CASpringAnimation` plays it right: from rest, not overdamped (Core
+    /// Animation clamps those), in its own time.
+    Spring { from: Sample, to: Sample, spring: Spring },
+    /// Pieces fitted within the channel's tolerance: `CAKeyframeAnimation`, WAAPI keyframes.
+    Keys { keys: Vec<Key> },
+}
+
+@derive(Eq)
+pub struct Playable {
+    pub channel: Channel
+    /// Add the values to what else the channel shows.
+    pub additive: bool
+    pub delay: f64
+    pub duration: f64
+    pub motion: Motion
+}
+
+/// So dense that nobody sees the corners between them.
+const KEYS_A_SECOND: f64 = 240.0
+
+/// The change for a compositor, or none when there is nothing to show.
+pub fn Change.playable(c: Change) -> Option<Playable> {
+    if c.is_idle() { return .None }
+    let additive = c.adds()
+    let to = if additive { c.to.add(c.to, -1.0) } else { c.to }
+    let from = if additive { c.from.add(c.to, -1.0) } else { c.from }
+    let duration = c.lasts() - c.curve.delay()
+    if c.speed is .Some(_) {
+        // Each number goes its own way, so there is no one curve for all.
+        let n = std.num.max((duration * KEYS_A_SECOND).ceil().to_u64(), 1)
+        let keys = [Key { at: i.to_f64() / n.to_f64(), value: if i == n { to } else { let at = c.at(c.curve.delay() + duration * i.to_f64() / n.to_f64()); if additive { at.less(c.to) } else { at } }, pace: .Linear } for i in 0..n + 1]
+        return .Some(Playable { channel: c.channel, additive, delay: c.curve.delay(), duration, motion: .Keys { keys } })
+    }
+    if !c.way.is_empty() {
+        // As many as there are frames, or as it passes.
+        let count = std.f64.ceil(duration * 60.0).max((c.way.len() - 1).to_f64()).max(2.0).min(960.0).to_u64()
+        let keys: Vec<Key> = []
+        for i in 0..count + 1 { let at = i.to_f64() / count.to_f64(); keys.push(Key { at, value: if i == count { to } else { c.along(c.curve.part(at, duration).x) }, pace: .Linear }) }
+        return .Some(Playable { channel: c.channel, additive, delay: c.curve.delay(), duration, motion: .Keys { keys } })
+    }
+    let motion: Motion = match c.curve {
+        .Instant => return .None
+        .Timing { ease, .. } => match ease.control_points() {
+            .Some((x1, y1, x2, y2)) => .Tween { from, to, pace: .Cubic { x1, y1, x2, y2 } }
+            .None => if ease is .Linear { .Tween { from, to, pace: .Linear } } else {
+                let keys: Vec<Key> = []
+                travel(mut keys, (0.0, 1.0), ease, 1) { p => from.on_way(to, p) }
+                .Keys { keys }
+            }
+        }
+        .Spring { spring, play_in, .. } => {
+            if play_in is .None && !spring.is_overdamped() {
+                .Spring { from, to, spring }
+            } else {
+                .Keys { keys: c.curve.keys(from, to, duration, c.channel.tolerance()) }
+            }
+        }
+    }
+    .Some(Playable { channel: c.channel, additive, delay: c.curve.delay(), duration, motion })
+}
+
+/// Go on from the last of `keys` over `span`, parts of the duration, along what `value` has for each progress. More than one
+/// of `pieces` for a way that is not straight in the numbers of a sample. A jump is two keys at the same time.
+pub fn travel(mut keys: Vec<Key>, span: (f64, f64), ease: Ease, pieces: u64, value: |f64| -> Sample) {
+    let (start, end) = span
+    let wide = end - start
+    if ease.stays() is .Some(list) {
+        let n = list.len()
+        for i in 0..n {
+            arrive(mut keys, start + wide * i.to_f64() / n.to_f64(), value(list[i]), .Linear)
+            arrive(mut keys, if i + 1 == n { end } else { start + wide * (i + 1).to_f64() / n.to_f64() }, value(list[i]), .Linear)
+        }
+    } else if pieces > 1 {
+        for i in 0..pieces {
+            let part = i.to_f64() / pieces.to_f64()
+            arrive(mut keys, start + wide * part, value(ease.at(part).x), .Linear)
+        }
+    } else {
+        let pace: Pace = match ease.control_points() { .Some((x1, y1, x2, y2)) => .Cubic { x1, y1, x2, y2 }, .None => .Linear }
+        arrive(mut keys, start, value(0.0), pace)
+    }
+    arrive(mut keys, end, value(1.0), .Linear)
+}
+
+/// Add a key, or go on from the last one if it is the same.
+fn arrive(mut keys: Vec<Key>, at: f64, value: Sample, pace: Pace) {
+    let last = keys.len()
+    if last > 0 && keys[last - 1].at == at && keys[last - 1].value == value { keys[last - 1].pace = pace; return }
+    keys.push(Key { at, value, pace })
+}
+
+/// Halve the time until a cubic with the right ends and slopes follows the curve.
+fn Curve.keys(c: Curve, from: Sample, to: Sample, duration: f64, tolerance: f64) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let near = tolerance / from.distance(to).max(1.0e-9)
+    // Cutting it up first keeps a swing from hiding between the points compared.
+    for i in 0..8u64 {
+        c.fit(from, to, duration, near, (i.to_f64() / 8.0, (i + 1).to_f64() / 8.0), 0, mut out)
+    }
+    out.push(Key { at: 1.0, value: to, pace: .Linear })
+    out
+}
+
+/// Progress at `u`, a part of the duration, and its slope over the whole duration.
+fn Curve.part(c: Curve, u: f64, duration: f64) -> Pose {
+    let p = c.progress(c.delay() + u.min(1.0 - 1.0e-9) * duration)
+    Pose { x: if u >= 1.0 { 1.0 } else { p.x }, v: p.v * duration }
+}
+
+fn Curve.fit(c: Curve, from: Sample, to: Sample, duration: f64, near: f64, span: (f64, f64), depth: u64, mut out: Vec<Key>) {
+    let (a, b) = span
+    let wide = b - a
+    let p = c.part(a, duration)
+    let q = c.part(b, duration)
+    let rise = q.x - p.x
+    let y1 = p.v * wide / (3.0 * rise)
+    let y2 = 1.0 - q.v * wide / (3.0 * rise)
+    let cubic_fits = rise.abs() > 1.0e-12 && y1.abs() < 50.0 && y2.abs() < 50.0
+    let straight = true
+    for s in [0.125f64, 0.25, 0.5, 0.75, 0.875] {
+        let real = c.part(a + s * wide, duration).x
+        if (p.x + rise * s - real).abs() > near { straight = false }
+        if cubic_fits && (p.x + rise * cubic(y1, y2, s).0 - real).abs() > near { cubic_fits = false }
+    }
+    if !straight && !cubic_fits && depth < 12 {
+        let m = a + wide * 0.5
+        c.fit(from, to, duration, near, (a, m), depth + 1, mut out)
+        c.fit(from, to, duration, near, (m, b), depth + 1, mut out)
+        return
+    }
+    let pace: Pace = if cubic_fits { .Cubic { x1: 1.0 / 3.0, y1, x2: 2.0 / 3.0, y2 } } else { .Linear }
+    out.push(Key { at: a, value: from.mix(to, p.x), pace })
+}
+
+/// What a compositor shows `t` seconds in, for tests and for platforms without one.
+pub fn Playable.at(p: Playable, t: f64) -> Sample {
+    let u = ((t - p.delay) / p.duration).clamp(0.0, 1.0)
+    match p.motion {
+        .Tween { from, to, pace } => from.mix(to, pace.at(u))
+        .Spring { from, to, spring } => {
+            if u >= 1.0 { return to }
+            from.mix(to, 1.0 + spring.release(-1.0, 0.0).at(u * p.duration).x)
+        }
+        .Keys { keys } => {
+            let last = keys.len() - 1
+            if u >= 1.0 { return keys[last].value }
+            let i: u64 = 0
+            while i + 1 < last && keys[i + 1].at <= u { i += 1 }
+            let k = keys[i]
+            let next = keys[i + 1]
+            let wide = next.at - k.at
+            if wide <= 0.0 { return next.value }
+            k.value.mix(next.value, k.pace.at((u - k.at) / wide))
+        }
+    }
+}
+
+fn Pace.at(p: Pace, u: f64) -> f64 {
+    match p {
+        .Linear => u
+        .Cubic { x1, y1, x2, y2 } => Ease.Bezier { x1, y1, x2, y2 }.at(u).x
+    }
+}

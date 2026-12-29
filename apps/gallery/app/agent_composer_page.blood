@@ -1,0 +1,330 @@
+/// Writing to an agent and steering its run, and what it has before it. The runs are played: a clock leads through their steps.
+namespace ui_gallery
+
+/// How long a step of a run takes, and how long it takes to compact, in milliseconds.
+const AGENT_RUN_STEP: u64 = 2000
+const AGENT_RUN_COMPACT: u64 = 2400
+
+/// How much there is room for: little, so that one sees it fill up.
+const AGENT_RUN_LIMIT: u64 = 48_000
+
+/// What a run is at, what it says once that is done, and how many tokens that was.
+const AGENT_RUN_STEPS: [(str, str, u64); 4] = [
+    ("Reading ledger.rs", "Read ledger.rs, 212 lines", 1400)
+    ("Looking for where amounts are rounded", "Found 3 places that round to whole cents", 600)
+    ("Editing ledger.rs", "Changed 3 lines in ledger.rs", 900)
+    ("Running the tests", "Ran 48 tests, all passed", 1100)
+]
+
+/// The files that can be attached, and their tokens: nobody is asked for real ones here.
+const AGENT_RUN_FILES: [(str, u64); 4] = [("invoice_2026_11.csv", 2200), ("rounding.md", 700), ("ledger_with_every_booking_since_the_first_of_january.csv", 3100), ("todo.txt", 200)]
+
+/// One line of what was said and done. `step`: the agent did it, and it is not an answer.
+@derive(bind.Pack)
+struct AgentRunLine { mine: bool = false, step: bool = false, text: str, files: Vec<str> = [] }
+
+/// All of the demo: what is written, how the run stands, and what is in the context.
+@derive(bind.Pack)
+struct AgentRunDesk {
+    written: ui_agent.RunBox = ui_agent.RunBox {}
+    lines: Vec<AgentRunLine> = []
+    state: ui_agent.State = .Waiting
+    note: str = ""
+    ms: u64 = 0
+    /// The step it is at, and whether the user allowed the one that changes a file.
+    step: u64 = 0
+    allowed: bool = false
+    /// Where the lines of this run begin: trying again takes them back.
+    from: u64 = 0
+    model: str = "large"
+    level: str = "edits"
+    offline: bool = false
+    picked: u64 = 0
+    parts: Vec<ui_agent.ContextPart> = []
+    compacting: bool = false
+    squeezed: u64 = 0
+    saved: u64 = 0
+}
+
+fn agent_run_parts() -> Vec<ui_agent.ContextPart> {
+    [
+        ui_agent.ContextPart { id: "system", name: "System", kind: .System, tokens: 3200, fixed: true },
+        ui_agent.ContextPart { id: "tools", name: "Tools", kind: .Tools, tokens: 8400, fixed: true },
+        ui_agent.ContextPart { id: "memory", name: "Memory", kind: .Memory, tokens: 1600, fixed: true },
+        ui_agent.ContextPart { id: "ledger.rs", name: "ledger.rs", tokens: 6200, pinned: true },
+        ui_agent.ContextPart { id: "ledger_tests.rs", name: "ledger_tests.rs", tokens: 4100 },
+        ui_agent.ContextPart { id: "README.md", name: "README.md", tokens: 900 },
+        ui_agent.ContextPart { id: "talk", name: "Conversation", kind: .Talk, tokens: 10_600, fixed: true },
+    ]
+}
+
+fn agent_run_models() -> Vec<ui_kit.MenuItem> {
+    [
+        ui_kit.MenuItem { id: "large", label: "Large", detail: "For hard questions" }
+        ui_kit.MenuItem { id: "small", label: "Small", detail: "Quick, for small changes" }
+    ]
+}
+
+fn agent_run_levels() -> Vec<ui_kit.MenuItem> {
+    [
+        ui_kit.MenuItem { id: "ask", label: "Ask me", detail: "Before it changes anything", icon: "shield" }
+        ui_kit.MenuItem { id: "edits", label: "Edit files", detail: "Asks before it runs commands", icon: "edit" }
+        ui_kit.MenuItem { id: "all", label: "Do it all", detail: "Asks nothing", icon: "zap" }
+    ]
+}
+
+/// So many more tokens in the conversation.
+fn AgentRunDesk.grow(mut d: AgentRunDesk, by: u64) { for p in mut d.parts { if p.id == "talk" { p.tokens += by } } }
+
+/// A message of the user's is there, and its files are in the context.
+fn AgentRunDesk.heard(mut d: AgentRunDesk, q: ui_agent.RunMessage) {
+    d.lines.push(AgentRunLine { mine: true, text: q.text.clone(), files: [f.name.clone() for f in q.files] })
+    d.grow(100)
+    for f in q.files {
+        if d.parts.any({ p => p.id == f.name }) { continue }
+        let size: u64 = 500
+        for known in AGENT_RUN_FILES { if known.0 == f.name { size = known.1 } }
+        d.parts.push(ui_agent.ContextPart { id: f.name.clone(), name: f.name.clone(), tokens: size })
+    }
+}
+
+/// The run begins, or begins again. In a full context it cannot.
+fn AgentRunDesk.run(mut d: AgentRunDesk) {
+    d.ms = 0
+    d.step = 0
+    d.allowed = false
+    if ui_agent.context_used(d.parts) >= AGENT_RUN_LIMIT {
+        d.state = .Failed
+        d.note = "The context is full: compact it or remove files, then try again"
+        return
+    }
+    d.state = .Running
+    d.note = AGENT_RUN_STEPS[0].0.clone()
+}
+
+fn AgentRunDesk.begin(mut d: AgentRunDesk, q: ui_agent.RunMessage) {
+    d.heard(q)
+    d.from = d.lines.len()
+    d.run()
+}
+
+/// The next message that waits has its turn once a run is through. After one that was stopped or failed it waits for the user.
+fn AgentRunDesk.advance(mut d: AgentRunDesk) {
+    if d.state != .Done || d.offline { return }
+    if d.written.next() is .Some(q) { d.begin(q) }
+}
+
+/// Whether a clock has to run.
+fn AgentRunDesk.moves(d: AgentRunDesk) -> bool { d.state == .Running || d.compacting }
+
+/// A moment later.
+fn AgentRunDesk.tick(mut d: AgentRunDesk, by: u64) {
+    if d.compacting {
+        d.squeezed += by
+        if d.squeezed >= AGENT_RUN_COMPACT {
+            for p in mut d.parts { if p.id == "talk" { d.saved = p.tokens - std.num.min(p.tokens, 2400); p.tokens = std.num.min(p.tokens, 2400) } }
+            d.compacting = false
+        }
+    }
+    if d.state != .Running { return }
+    let needs = (d.level == "ask" && d.step == 2) || (d.level != "all" && d.step == 3)
+    if needs && !d.allowed {
+        d.state = .Asking
+        d.note = if d.step == 2 { "Wants to change ledger.rs" } else { "Wants to run the tests" }
+        return
+    }
+    d.ms += by
+    if d.ms < (d.step + 1) * AGENT_RUN_STEP { return }
+    let done = AGENT_RUN_STEPS[d.step]
+    d.lines.push(AgentRunLine { step: true, text: done.1.clone() })
+    d.grow(done.2)
+    d.step += 1
+    d.allowed = false
+    if d.step < AGENT_RUN_STEPS.len() {
+        d.note = AGENT_RUN_STEPS[d.step].0.clone()
+        return
+    }
+    d.lines.push(AgentRunLine { text: "Amounts keep their full precision now, and are rounded once, when they are shown." })
+    d.grow(200)
+    d.state = .Done
+    d.note = "Done"
+    d.advance()
+}
+
+/// What the user did in the field.
+fn AgentRunDesk.take(mut d: AgentRunDesk, did: ui_agent.RunDid) {
+    let message = d.written.message()
+    let told: Option<ui_agent.RunMessage> = match did { .Now(id) => d.written.waiting(id), .Steer(_) => .Some(message.clone()), _ => .None }
+    let after = ui_agent.run_after(d.written, did)
+    d.written = after
+    if told is .Some(q) { d.heard(q) }
+    match did {
+        .Send(_) => d.begin(message)
+        .Stop => { d.state = .Stopped }
+        .GoOn => { d.state = .Running }
+        .Retry => {
+            let kept: Vec<AgentRunLine> = [d.lines[i].clone() for i in 0..std.num.min(d.from, d.lines.len())]
+            d.lines = kept
+            d.run()
+        }
+        .Attach => {
+            let file = AGENT_RUN_FILES[d.picked % AGENT_RUN_FILES.len()].0.clone()
+            d.picked += 1
+            if !d.written.files.any({ f => f.id == file }) { d.written.files.push(ui_agent.RunFile { id: file.clone(), name: file.clone() }) }
+        }
+        .Model(id) => { d.model = id.clone() }
+        .Level(id) => { d.level = id.clone() }
+        _ => {}
+    }
+    // The one that was being changed may have been the next.
+    d.advance()
+}
+
+/// What the user did with the context.
+fn AgentRunDesk.trim(mut d: AgentRunDesk, did: ui_agent.ContextDid) {
+    match did {
+        .Compact => {
+            d.compacting = true
+            d.squeezed = 0
+            d.saved = 0
+        }
+        .Seen => { d.saved = 0 }
+        _ => {
+            let after = ui_agent.context_after(d.parts, did)
+            d.parts = after
+        }
+    }
+}
+
+fn AgentRunDesk.window(d: AgentRunDesk) -> ui_agent.ContextWindow {
+    ui_agent.ContextWindow { limit: AGENT_RUN_LIMIT, compacting: d.compacting, compacted: d.squeezed.to_f64() / AGENT_RUN_COMPACT.to_f64(), saved: d.saved }
+}
+
+fn agent_composer_page(m: Model, mut u: ui.Ui) {
+    demo_page(m, mut u, "Composer & context", "A field that steers a run, and what the agent has before it") { mut u =>
+        u.item("live") { mut u => u.with_state(AgentRunDesk { parts: agent_run_parts(), written: ui_agent.RunBox { draft: "Stop rounding each booking to whole cents" } }) { mut u, mut d => agent_run_live(mut u, mut d) } }
+        card(mut u, "Stopped", "What was written stays. It goes on from where it was, or begins again", .Share) { mut u =>
+            u.with_state(AgentRunDesk { parts: agent_run_parts(), state: .Stopped, note: AGENT_RUN_STEPS[1].0.clone(), ms: 3400, step: 1, written: ui_agent.RunBox { draft: "Look at the tests first" } }) { mut u, mut d => agent_run_field(mut u, mut d, "", "") }
+        }
+        card(mut u, "Failed, with a long reason", "The reason is read to its end, and the next message still waits", .Share) { mut u =>
+            let waits = ui_agent.RunBox { made: 1, queue: [ui_agent.RunMessage { id: "q1", text: "Then write the release notes, with every change since the last version and who asked for it" }] }
+            u.with_state(AgentRunDesk { parts: agent_run_parts(), state: .Failed, note: "The connection to the model was lost three times in a row. What was changed so far is kept in ledger.rs.", ms: 65_000, step: 2, written: waits }) { mut u, mut d => agent_run_field(mut u, mut d, "", "") }
+        }
+        card(mut u, "Offline", "One can write, but nothing goes, and it says why", .Share) { mut u =>
+            u.with_state(AgentRunDesk { written: ui_agent.RunBox { draft: "Check the November invoices" } }) { mut u, mut d => agent_run_field(mut u, mut d, "You are offline. It can be sent once you are back.", "") }
+        }
+        card(mut u, "Closed", "Nothing can be written", .Share) { mut u =>
+            u.with_state(AgentRunDesk {}) { mut u, mut d => agent_run_field(mut u, mut d, "", "This session was closed yesterday. Start a new one to go on.") }
+        }
+        card(mut u, "Full context", "It says what that means. Remove files, or compact", .Share) { mut u =>
+            let parts = agent_run_parts()
+            for p in mut parts { if p.id == "talk" { p.tokens = 24_200 } }
+            u.with_state(AgentRunDesk { parts }) { mut u, mut d => agent_run_context(mut u, mut d) }
+        }
+        card(mut u, "Only to look at", "Nothing can be removed or pinned", .Share) { mut u =>
+            let _ = ui_agent.context_window(mut u, agent_run_parts(), ui_agent.ContextWindow { limit: 200_000, read_only: true })
+        }
+        card(mut u, "Many files", "More than a few scroll, and long names are cut", .Share) { mut u =>
+            let parts = agent_run_parts()
+            for i in 1u64..25 { parts.push(ui_agent.ContextPart { id: "booking-$i", name: "bookings_of_the_whole_year_by_account_part_${i}.csv", tokens: 400 + i * 10 }) }
+            u.with_state(AgentRunDesk { parts }) { mut u, mut d => agent_run_context(mut u, mut d) }
+        }
+    }
+}
+
+/// The field of a desk, with the ring beside its buttons, and the clock while something goes on.
+fn agent_run_field(mut u: ui.Ui, mut d: AgentRunDesk, blocked: str, closed: str) {
+    let controls = ui_agent.RunControls {
+        state: d.state, note: d.note.clone(), ms: d.ms, models: agent_run_models(), model: d.model.clone(), levels: agent_run_levels(), level: d.level.clone()
+        blocked: blocked.clone(), closed: closed.clone()
+    }
+    let asked: Option<ui_agent.ContextDid> = .None
+    let did = ui_agent.run_controls_with(mut u, d.written, controls) { mut u =>
+        if !d.parts.is_empty() && ui_agent.context_ring(mut u, d.parts, d.window()) is .Some(a) { asked = .Some(a) }
+    }
+    if did is .Some(what) { d.take(what) }
+    if asked is .Some(what) { d.trim(what) }
+    agent_run_clock(mut u, mut d)
+}
+
+fn agent_run_context(mut u: ui.Ui, mut d: AgentRunDesk) {
+    let did = ui_agent.context_window(mut u, d.parts, d.window())
+    if did is .Some(what) { d.trim(what) }
+    agent_run_clock(mut u, mut d)
+}
+
+/// Nothing ticks while nothing goes on.
+fn agent_run_clock(mut u: ui.Ui, mut d: AgentRunDesk) {
+    if d.moves() { u.item("clock") { mut u => if u.every(100) { d.tick(100) } } }
+}
+
+/// The whole of it: what was said, the field, and the context beside it, all of one run.
+fn agent_run_live(mut u: ui.Ui, mut d: AgentRunDesk) {
+    card(mut u, "A run to steer", "Send it, then stop it, go on, tell it something or let the next message wait. It asks before it runs the tests", .Share) { mut u =>
+        agent_run_lines(mut u, d)
+        if d.state == .Asking {
+            u.item("asks") { mut u =>
+                u.row("w-full min-w-0 flex-wrap items-center gap-2") { mut u =>
+                    u.role("group")
+                    u.label(d.note)
+                    u.text("${d.note}. Is that all right?", "flex-1 min-w-[160px] text-[13px] text-label")
+                    if ui_kit.button(mut u, ui_kit.Button { label: "Not now", kind: .Ghost, size: .Sm }) { d.state = .Stopped }
+                    if ui_kit.button(mut u, ui_kit.Button { label: "Allow", size: .Sm, leading: "check" }) {
+                        d.allowed = true
+                        d.state = .Running
+                        d.note = AGENT_RUN_STEPS[d.step].0.clone()
+                    }
+                }
+            }
+        }
+        u.item("field") { mut u => agent_run_field(mut u, mut d, if d.offline { "You are offline. What you write stays here." } else { "" }, "") }
+        labelled(mut u, "Offline") { mut u => if ui_kit.switch(mut u, d.offline, "Offline") is .Some(on) { d.offline = on; d.advance() } }
+    }
+    card(mut u, "What it has before it", "The same context as in the ring beside the field. It fills up with every run; compact it when it says so", .Share) { mut u =>
+        let did = ui_agent.context_window(mut u, d.parts, d.window())
+        if did is .Some(what) { d.trim(what) }
+        if ui_kit.button(mut u, ui_kit.Button { label: "Add 4k of conversation", kind: .Outline, size: .Sm, leading: "plus", disabled: d.compacting }) && !d.compacting { d.grow(4000) }
+    }
+}
+
+/// What was said and done, the last of it in sight.
+fn agent_run_lines(mut u: ui.Ui, d: AgentRunDesk) {
+    if d.lines.is_empty() {
+        u.item("nothing") { mut u =>
+            u.col("w-full h-[200px] items-center justify-center") { mut u =>
+                let _ = ui_kit.empty_state(mut u, ui_kit.Empty { title: "Nothing was asked yet", detail: "A first message is written below: send it", icon: "message-square" })
+            }
+        }
+        return
+    }
+    let n = d.lines.len()
+    u.item("lines") { mut u =>
+        u.scroll("w-full h-[200px]") { mut u =>
+            u.col("w-full min-w-0 gap-2") { mut u =>
+                u.role("list")
+                u.label("What was said and done")
+                for i in 0..n { u.item("$i") { mut u => agent_run_line(mut u, d.lines[i]) } }
+            }
+            u.item("end $n") { mut u => u.col("w-full h-0") { _u => () } }
+            u.reveal(true)
+        }
+    }
+}
+
+fn agent_run_line(mut u: ui.Ui, l: AgentRunLine) {
+    if l.step {
+        u.row("w-full min-w-0 items-center gap-2 text-muted-foreground") { mut u =>
+            u.role("listitem")
+            ui_kit.icon(mut u, "check", 13.0)
+            u.text(l.text, "flex-1 min-w-0 truncate text-[12px] text-muted-foreground")
+        }
+        return
+    }
+    let files = std.text.join(l.files, ", ")
+    u.col(if l.mine { "w-full min-w-0 items-end gap-0.5 ps-8" } else { "w-full min-w-0 items-start gap-0.5 pe-8" }) { mut u =>
+        u.role("listitem")
+        u.label(if l.mine { "You: ${l.text}" } else { "Agent: ${l.text}" })
+        if !l.text.is_empty() { u.paragraph(l.text, if l.mine { "max-w-full px-3 py-1.5 rounded-(--radius-panel) bg-secondary text-[13px] text-secondary-foreground wrap-anywhere" } else { "w-full text-start text-[13px] text-label wrap-anywhere" }) }
+        if !files.is_empty() { u.text(files, "max-w-full truncate text-[11px] text-muted-foreground") }
+    }
+}

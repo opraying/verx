@@ -1,0 +1,285 @@
+/// Background work that lasts as long as the model asks for it.
+///
+/// After every update the model says which work it wants. What is new starts, what is gone is told
+/// to stop, and an answer that comes after that is dropped. Nobody writes a line to cancel.
+namespace ui_work
+
+/// Work the model wants now. `key` says which work it is: another key is other work, and the same
+/// key with another command goes on as it is.
+pub struct Job<Cmd> {
+    pub key: str
+    pub cmd: Cmd
+    /// Wait this long before it starts. Work that is gone by then never began.
+    pub after: std.time.Duration = std.time.millis(0)
+}
+
+/// Tells a job to stop. Unlike the token of a `CancelSource`, waiting for it also ends when the
+/// scope around the wait is cancelled.
+struct Stop { flag: std.sync.Shared<std.sync.WaitFlag> }
+
+fn Stop.new() -> Stop { Stop { flag: std.sync.Shared.new(std.sync.WaitFlag.new()) } }
+fn Stop.share(s: Stop) -> Stop { Stop { flag: s.flag.share() } }
+fn Stop.release(move s: Stop) { std.sync.Shared.release(move s.flag) }
+fn Stop.tell(s: Stop) { s.flag.with() { f => f.notify_all() } }
+fn Stop.is_told(s: Stop) -> bool { s.flag.with() { f => f.is_set() } }
+/// True once told, false when `d` is over or the scope is cancelled.
+fn Stop.wait(s: Stop, d: Option<std.time.Duration>) -> bool {
+    let ns: Option<u64> = match d { .Some(t) => .Some(std.num.max(t.ns, 0).to_u64()), .None => .None }
+    s.flag.with() { f => f.wait_cancel(ns) }
+}
+
+/// Runs `work` on this thread. Once told to stop, whatever it waits for ends.
+fn Stop.around<R>(s: Stop, work: || -> R from {}) -> R needs { std.tasks.Tasks } {
+    scope {
+        let job = std.tasks.scope_token()
+        scope {
+            let ear = fork { if s.wait(.None) { job.cancel() } }
+            let out = work()
+            // Ends the wait of `ear`, and nothing else is left in this scope.
+            std.tasks.Task.cancel(move ear)
+            out
+        }
+    }
+}
+
+/// A job on its way to a thread.
+struct Order<Cmd> { id: u64, cmd: Cmd, after: std.time.Duration, stop: Stop }
+
+fn Order.release<Cmd>(move o: Order<Cmd>) { Stop.release(move o.stop) }
+
+struct Answer<Msg> { id: u64, msg: Msg }
+
+struct Entry { key: str, id: u64, stop: Stop }
+
+/// What both sides see.
+struct Shape {
+    /// Whether the event loop has been woken and has not looked yet.
+    rung: std.sync.Atomic<bool>
+    /// Commands sent once that are not done.
+    owed: std.sync.Atomic<u64>
+    /// Told when `serve` returns.
+    over: std.sync.WaitFlag
+}
+
+/// Between the event loop and the threads that work for it. In `main`:
+///
+/// ```blood
+/// let line: ui_work.Line<Cmd, Msg> = ui_work.Line.new()
+/// scope {
+///     let crew = fork { line.serve(32, { w => work(w) }, { => wake() }) }
+///     let desk = line.desk()
+///     // the event loop, with `desk`
+///     if desk.leave(Patience {}) != .All { std.os.exit(0) }
+///     crew.join_ok()
+/// }
+/// line.close()
+/// ```
+///
+/// The scope stands in `main` because a function that may start threads can only be given closures
+/// that may run on them, and the event loop's cannot.
+pub struct Line<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable> {
+    orders: std.sync.Channel<Order<Cmd>>
+    answers: std.sync.Channel<Answer<Msg>>
+    shape: std.sync.Shared<Shape>
+}
+
+pub fn Line.new<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>() -> Line<Cmd, Msg> {
+    Line { orders: std.sync.Channel.unbounded(), answers: std.sync.Channel.unbounded(), shape: std.sync.Shared.new(Shape { rung: std.sync.Atomic.new(false), owed: std.sync.Atomic.new(0u64), over: std.sync.WaitFlag.new() }) }
+}
+
+/// Once `serve` is over.
+pub fn Line.close<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(move l: Line<Cmd, Msg>) {
+    let Line { orders, answers, shape } = move l
+    std.sync.Channel.close_drain(move orders) { move o => Order.release(move o) }
+    std.sync.Channel.release(move answers)
+    std.sync.Shared.release(move shape)
+}
+
+/// The side of the event loop. It never waits for a job.
+pub struct Desk<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable> {
+    live: Vec<Entry>
+    next: u64
+    orders: std.sync.Sink<Order<Cmd>>
+    answers: std.sync.Receiver<Answer<Msg>>
+    shape: std.sync.Shared<Shape>
+}
+
+pub fn Line.desk<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>) -> Desk<Cmd, Msg> {
+    Desk { live: [], next: ONCE + 1, orders: l.orders.sink(), answers: l.answers.with_receiver() { r => r.share() }, shape: l.shape.share() }
+}
+
+/// How long to wait for work when the app ends, counted from the same moment.
+pub struct Patience {
+    /// For jobs, which have been told to stop.
+    pub jobs: std.time.Duration = std.time.seconds(2)
+    /// For what was sent once, such as saving.
+    pub once: std.time.Duration = std.time.seconds(30)
+}
+
+/// What is still going on after waiting.
+@derive(Eq, Copy)
+pub enum Left {
+    All
+    /// Jobs that do not hear their stop. Nothing is lost by ending the process.
+    Jobs
+    /// So many commands sent once are not done.
+    Once(u64)
+}
+
+/// Stop every job, take no more orders, and wait for what was sent once.
+///
+/// Unless it answers `.All`, end the process: the scope around `serve` would go on waiting. The window
+/// should be gone before this is called. Needs a `serve` that is running.
+pub fn Desk.leave<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(move d: Desk<Cmd, Msg>, patience: Patience) -> Left {
+    let Desk { live, orders, answers, shape, .. } = move d
+    dismiss(move live)
+    orders.close()
+    std.sync.Sink.release(move orders)
+    std.sync.Receiver.release(move answers)
+    let left = shape.with() { s => s.wait(patience) }
+    std.sync.Shared.release(move shape)
+    left
+}
+
+/// How often to look whether the last command sent once is done.
+const LOOK: u64 = 20_000_000u64
+
+fn Shape.wait(s: Shape, patience: Patience) -> Left {
+    let jobs = std.num.max(patience.jobs.ns, 0).to_u64()
+    let once = std.num.max(patience.once.ns, 0).to_u64()
+    if s.over.wait_timeout(jobs) { return .All }
+    let waited = jobs
+    loop {
+        let owed = s.owed.load(.SeqCst)
+        // Looking once more: the threads may just be winding up.
+        if s.over.wait_timeout(LOOK) { return .All }
+        waited += LOOK
+        if owed == 0u64 { return .Jobs }
+        if waited >= once { return .Once(owed) }
+    }
+}
+
+/// Commands sent once have this number. They are not stopped, and their answers always count.
+const ONCE: u64 = 0u64
+
+/// Say which work is wanted now. Of two jobs with the same key the first counts.
+pub fn Desk.want<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(mut d: Desk<Cmd, Msg>, move jobs: Vec<Job<Cmd>>) {
+    let gone: Vec<Entry> = []
+    for e in move std.mem.replace(mut d.live, []) {
+        if jobs.any({ j => j.key == e.key }) { d.live.push(move e) } else { gone.push(move e) }
+    }
+    dismiss(move gone)
+    for j in move jobs {
+        let Job { key, cmd, after } = move j
+        if d.live.any({ e => e.key == key }) { continue }
+        let stop = Stop.new()
+        d.order(Order { id: d.next, cmd: move cmd, after, stop: stop.share() })
+        d.live.push(Entry { key: move key, id: d.next, stop: move stop })
+        d.next += 1
+    }
+}
+
+/// Do `cmd` once, whatever the model says later: saving, for example. Leaving waits longer for it.
+pub fn Desk.once<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(d: Desk<Cmd, Msg>, move cmd: Cmd) {
+    let _ = d.shape.with() { s => s.owed.fetch_add(1u64, .SeqCst) }
+    d.order(Order { id: ONCE, cmd: move cmd, after: std.time.millis(0), stop: Stop.new() })
+}
+
+/// Whether something that was sent once is not done yet.
+pub fn Desk.owes<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(d: Desk<Cmd, Msg>) -> bool { d.shape.with() { s => s.owed.load(.SeqCst) > 0u64 } }
+
+fn Desk.order<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(d: Desk<Cmd, Msg>, move o: Order<Cmd>) {
+    match move d.orders.send(move o) {
+        .Ok(()) => ()
+        .Err(e) => match move e { .Full { item } => Order.release(move item), .Closed { item } => Order.release(move item) }
+    }
+}
+
+/// Newest first: stopping an old job lets the next one in line begin, which had better know by then
+/// that it is not wanted either.
+fn dismiss(move gone: Vec<Entry>) {
+    gone.reverse()
+    for e in move gone {
+        e.stop.tell()
+        Stop.release(move e.stop)
+    }
+}
+
+/// The next answer that is still wanted. Ask until there is none.
+pub fn Desk.answer<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(d: Desk<Cmd, Msg>) -> Option<Msg> {
+    // Before looking: an answer that comes after the look wakes the loop again.
+    d.shape.with() { s => s.rung.store(false, .SeqCst) }
+    while d.answers.try_recv() is .Ok(a) {
+        let Answer { id, msg } = move a
+        if id == ONCE || d.live.any({ e => e.id == id }) { return .Some(move msg) }
+    }
+    .None
+}
+
+/// Tell the event loop something from the middle of the work, how far it is for example. Such a message always arrives, also when
+/// its job was stopped meanwhile. `wake` as for `serve`.
+///
+/// ```blood
+/// fork { line.serve(4, { w => work(w, line) }, { => ui_appkit.wake() }) }
+/// // and in `work`
+/// line.post(Msg.Loaded(half), { => ui_appkit.wake() })
+/// ```
+pub fn Line.post<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, move msg: Msg, wake: || -> ()) {
+    l.reply(ONCE, move msg, wake)
+}
+
+fn Line.reply<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, id: u64, move msg: Msg, wake: || -> ()) {
+    let _ = l.answers.try_send(Answer { id, msg: move msg })
+    let known = l.shape.with() { s => s.rung.swap(true, .SeqCst) }
+    if !known { wake() }
+}
+
+/// Do what the desk orders with `perform`, at most `limit` commands at a time; the others wait in line.
+/// `wake` is called on a thread of its own when there are answers to look at.
+///
+/// Returns after `Desk.leave`, once all of them have ended, so one that does not hear its stop holds
+/// this up; `Desk.leave` says so. What hears it: `std.tasks.sleep`, `Poll.wait`, `spawn_io`, `http`. What does not:
+/// `Clock.sleep`, `Process.run`, blocking reads and long C calls.
+///
+/// One task hands out the orders and starts another runner while there are fewer than `limit` and none
+/// is free. The event loop cannot do this itself: a `fork` belongs to a scope, and may wait.
+pub fn Line.serve<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, limit: u64, perform: |Cmd| -> Option<Msg> from {}, wake: || -> ()) needs { std.tasks.Tasks } {
+    let line: std.sync.Channel<Order<Cmd>> = std.sync.Channel.unbounded()
+    // Runners without work; below zero, orders without a runner.
+    let free: std.sync.Atomic<i64> = std.sync.Atomic.new(0i64)
+    scope {
+        let runners: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        loop {
+            let o = try { l.orders.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+            if free.fetch_sub(1, .AcqRel) <= 0 && runners.len() < limit {
+                let _ = free.fetch_add(1, .AcqRel)
+                runners.push(fork { l.run_orders(line, free, perform, wake) })
+            }
+            match move line.send(move o) {
+                .Ok(()) => ()
+                .Err(e) => match move e { .Full { item } => Order.release(move item), .Closed { item } => Order.release(move item) }
+            }
+        }
+        line.close()
+        for r in move runners { r.join_ok() }
+    }
+    std.sync.Channel.close_drain(move line) { move o => Order.release(move o) }
+    l.shape.with() { s => s.over.notify_all() }
+}
+
+fn Line.run_orders<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(
+    l: Line<Cmd, Msg>, line: std.sync.Channel<Order<Cmd>>, free: std.sync.Atomic<i64>, perform: |Cmd| -> Option<Msg> from {}, wake: || -> (),
+) needs { std.tasks.Tasks } {
+    loop {
+        let o = try { line.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        // Nobody has to listen while this waits, which saves a thread.
+        let quiet = o.after.ns > 0 && o.stop.wait(.Some(o.after))
+        if !quiet && !o.stop.is_told() {
+            let answer = if o.id == ONCE { perform(o.cmd) } else { o.stop.around({ => perform(o.cmd) }) }
+            if move answer is .Some(m) { l.reply(o.id, move m, wake) }
+        }
+        if o.id == ONCE { let _ = l.shape.with() { s => s.owed.fetch_sub(1u64, .SeqCst) } }
+        Order.release(move o)
+        let _ = free.fetch_add(1, .AcqRel)
+    }
+}

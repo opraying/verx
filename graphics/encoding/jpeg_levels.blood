@@ -1,0 +1,141 @@
+namespace encoding
+
+// From coefficients to levels: how coarse each one is, and which levels are worth their bits.
+
+/// How coarse the coefficients of luma and chroma are at quality 50, by rows. That of luma rises more evenly than the one of the
+/// standard: measured on photos, files are a tenth smaller at the same likeness.
+const LUMA_STEPS: [u8; 64] = [
+    16, 18, 22, 28, 35, 44, 55, 68,
+    18, 20, 24, 30, 37, 46, 57, 70,
+    22, 24, 28, 33, 41, 50, 61, 73,
+    28, 30, 33, 39, 46, 56, 66, 79,
+    35, 37, 41, 46, 54, 63, 74, 86,
+    44, 46, 50, 56, 63, 72, 83, 96,
+    55, 57, 61, 66, 74, 83, 94, 106,
+    68, 70, 73, 79, 86, 96, 106, 119
+]
+const CHROMA_STEPS: [u8; 64] = [
+    17, 18, 24, 47, 99, 99, 99, 99, 18, 21, 26, 66, 99, 99, 99, 99, 24, 26, 56, 99, 99, 99, 99, 99, 47, 66, 99, 99, 99, 99, 99, 99,
+    99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99
+]
+
+/// The steps for a quality from 1 to 100, in zigzag order.
+fn steps_for(base: [u8; 64], quality: u64) -> [u16; 64] {
+    let scale = if quality < 50 { 5000 / quality } else { 200 - quality * 2 }
+    let out: [u16; 64] = [0; 64]
+    for i in 0u64..64 { out[i] = std.num.clamp((base[ZIGZAG[i].to_u64()].to_u64() * scale + 50) / 100, 1, 255).to_u16() }
+    out
+}
+
+/// The nearest levels. A little more has to be there for a level that is not 0.
+@overflow(wrap)
+fn Component.round(mut c: Component, steps: [u16; 64]) {
+    let turned: [f32; 64] = [0.0; 64]
+    for i in 0u64..64 { turned[ZIGZAG[i].to_u64()] = 1.0 / (steps[i].to_f32() * 8.0) }
+    c.levels = Vec.filled<i16>(c.raw.len(), 0)
+    for b in 0..c.raw.len() / 64 {
+        let raw = c.raw[b * 64..b * 64 + 64]
+        let near: [i16; 64] = [0; 64]
+        for i in 0u64..64 {
+            let x = raw[i].to_f32() * turned[i]
+            near[i] = (if x < 0.0 { x - 0.5 } else { x + 0.5 }).to_i16()
+        }
+        let to = c.levels.slice_mut(b * 64, b * 64 + 64)
+        for i in 0u64..64 { to[i] = near[ZIGZAG[i].to_u64()] }
+    }
+}
+
+/// How many bits a number takes without the zeros before it.
+@inline(always)
+@overflow(wrap)
+fn length_of(v: u32) -> u32 { 32 - v.leading_zeros() }
+
+/// The room for choosing the levels of a block.
+struct Choice {
+    /// The best cost of all ways that end with this coefficient, the place of the one before it, and its level.
+    cost: [f32; 64] = [0.0; 64]
+    back: [u8; 64] = [0; 64]
+    level: [i16; 64] = [0; 64]
+    /// What is lost if all up to here become 0.
+    lost: [f32; 65] = [0.0; 65]
+}
+
+/// How much a bit may cost, in squares of a step.
+const BIT_PRICE: f32 = 0.11
+
+/// Chooses levels again, so that error and size together are the least. `bits` has the length of every code.
+@overflow(wrap)
+fn Component.choose(mut c: Component, steps: [u16; 64], bits: [f32; 256], price: f32) {
+    let turned: [f32; 64] = [0.0; 64]
+    for i in 0u64..64 { turned[i] = 1.0 / (steps[i].to_f32() * 8.0) }
+    let t = Choice {}
+    for b in 0..c.raw.len() / 64 {
+        let levels = c.levels.slice_mut(b * 64, b * 64 + 64)
+        t.block(c.raw[b * 64..b * 64 + 64], mut levels, turned, bits, price)
+    }
+}
+
+@overflow(wrap)
+fn Choice.block(mut t: Choice, raw: [i16], mut levels: [i16], turned: [f32; 64], bits: [f32; 256], price: f32) {
+    // The places that may keep something, after the first one, which stands for the start.
+    let places: [u8; 64] = [0; 64]
+    let n: u64 = 1
+    t.cost[0] = 0.0
+    t.lost[1] = 0.0
+    for i in 1u64..64 {
+        let x = raw[ZIGZAG[i].to_u64()].to_f32() * turned[i]
+        t.lost[i + 1] = t.lost[i] + x * x
+        let near = levels[i]
+        if near == 0 { continue }
+        let size = if x < 0.0 { -x } else { x }
+        let most = if near < 0 { (-near).to_u32() } else { near.to_u32() }
+        t.step(places, n, i, size, most, bits, price)
+        if x < 0.0 { t.level[i] = -t.level[i] }
+        places[n] = i.to_u8()
+        n += 1
+    }
+    if n == 1 { return }
+    // The end comes after the coefficient where that costs least; after the last of a block it is free.
+    let all = t.lost[64]
+    let best = all + bits[0] * price
+    let last: u64 = 0
+    for k in 1..n {
+        let i = places[k].to_u64()
+        let cost = t.cost[i] + all - t.lost[i + 1] + (if i == 63 { 0.0 } else { bits[0] * price })
+        if cost < best { best = cost; last = i }
+    }
+    for i in 1u64..64 { levels[i] = 0 }
+    while last > 0 {
+        levels[last] = t.level[last]
+        last = t.back[last].to_u64()
+    }
+}
+
+// The best way to a level at `i`: its own size or one less, and any coefficient before it.
+@inline(always)
+@overflow(wrap)
+fn Choice.step(mut t: Choice, places: [u8; 64], n: u64, i: u64, size: f32, most: u32, bits: [f32; 256], price: f32) {
+    let high = length_of(most).to_u64()
+    let low = length_of(most - 1).to_u64()
+    let gap = size - most.to_f32()
+    let whole = gap * gap + high.to_f32() * price
+    let less = (gap + 1.0) * (gap + 1.0) + low.to_f32() * price
+    let best: f32 = 1.0e30
+    let from: u64 = 0
+    let kept = most
+    for k in 0..n {
+        let j = places[k].to_u64()
+        let run = i - j - 1
+        let before = t.cost[j] + t.lost[i] - t.lost[j + 1] + (run >> 4).to_f32() * bits[0xf0] * price
+        let code = (run & 15) << 4
+        let one = before + whole + bits[code | high] * price
+        if one < best { best = one; from = j; kept = most }
+        if most > 1 {
+            let two = before + less + bits[code | low] * price
+            if two < best { best = two; from = j; kept = most - 1 }
+        }
+    }
+    t.cost[i] = best
+    t.back[i] = from.to_u8()
+    t.level[i] = kept.to_i16()
+}

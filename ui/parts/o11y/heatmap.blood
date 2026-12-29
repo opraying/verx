@@ -1,0 +1,652 @@
+/// Latency / distribution heatmap engine and `ui_host.Drawing` renderer.
+/// Ported from `opraying/o11y/O11y/heatmap.mbt` with pixel-column aggregation,
+/// ramp + percentile legend, and exemplar click-through.
+namespace ui_o11y
+
+@derive(Eq)
+pub struct Exemplar {
+    pub time: f64,
+    pub value: f64,
+    pub id: str,
+    pub is_error: bool = false,
+}
+
+/// Time-bucketed column storing counts and newest exemplar per value bucket.
+pub struct HeatColumn {
+    pub col: i64,
+    pub counts: Vec<i32>,
+    pub exemplars: Vec<Option<Exemplar>>,
+}
+
+/// Observations bucketed over `(time_col, value_bucket)` with optional log scale.
+pub struct HeatmapStore {
+    pub step_ms: f64,
+    pub min_v: f64,
+    pub max_v: f64,
+    pub buckets: u64,
+    pub log_scale: bool,
+    pub max_columns: u64,
+    pub columns: Vec<HeatColumn>,
+    pub col_index: std.Map<i64, u64> = std.Map.new(),
+    pub latest_col: i64,
+    pub ver: i32,
+}
+
+pub fn HeatmapStore.new(
+    step_ms: f64 = 1000.0,
+    min: f64 = 1.0,
+    max: f64 = 1000.0,
+    buckets: u64 = 48,
+    max_columns: u64 = 3600,
+) -> HeatmapStore {
+    let bk = if buckets < 2 { 2u64 } else { buckets }
+    let max_v = if max <= min { min + 1.0 } else { max }
+    HeatmapStore {
+        step_ms: if step_ms <= 0.0 { 1000.0 } else { step_ms },
+        min_v: min,
+        max_v,
+        buckets: bk,
+        log_scale: min > 0.0 && max_v > min,
+        max_columns: if max_columns < 16 { 16u64 } else { max_columns },
+        columns: [],
+        col_index: std.Map.new(),
+        latest_col: -1,
+        ver: 0,
+    }
+}
+
+pub fn HeatmapStore.bucket_of(s: HeatmapStore, v: f64) -> Option<u64> {
+    if !is_real(v) { return .None }
+    let t = if s.log_scale {
+        let lo = std.f64.ln(s.min_v.max(0.000000001))
+        let hi = std.f64.ln(s.max_v)
+        (std.f64.ln(v.max(s.min_v.max(0.000000001))) - lo) / (hi - lo)
+    } else {
+        (v - s.min_v) / (s.max_v - s.min_v)
+    }
+    let b = std.f64.floor(t * s.buckets.to_f64()).to_i64()
+    .Some(std.num.clamp(b, 0, s.buckets.to_i64() - 1).to_u64())
+}
+
+pub fn HeatmapStore.bucket_fraction(s: HeatmapStore, bucket: u64) -> f64 {
+    std.num.clamp((bucket.to_f64() + 0.5) / s.buckets.to_f64(), 0.0, 1.0)
+}
+
+pub fn HeatmapStore.value_at_fraction(s: HeatmapStore, frac: f64) -> f64 {
+    let f = std.num.clamp(frac, 0.0, 1.0)
+    if s.log_scale {
+        let lo = std.f64.ln(s.min_v.max(0.000000001))
+        let hi = std.f64.ln(s.max_v)
+        std.f64.exp(lo + f * (hi - lo))
+    } else {
+        s.min_v + f * (s.max_v - s.min_v)
+    }
+}
+
+pub fn HeatmapStore.col_of(s: HeatmapStore, t: f64) -> i64 {
+    std.f64.floor(t / s.step_ms).to_i64()
+}
+
+fn HeatmapStore.find_col(s: HeatmapStore, col: i64) -> Option<u64> {
+    std.Map.lookup(s.col_index, col)
+}
+
+fn HeatmapStore.ensure_col(mut s: HeatmapStore, col: i64) -> u64 {
+    if s.find_col(col) is .Some(i) { return i }
+    let counts: Vec<i32> = [0 for _i in 0..s.buckets]
+    let exemplars: Vec<Option<Exemplar>> = [.None for _i in 0..s.buckets]
+    let idx = s.columns.len()
+    s.columns.push(HeatColumn { col, counts, exemplars })
+    let _ = s.col_index.insert(col, idx)
+    idx
+}
+
+pub fn HeatmapStore.bucket_count(s: HeatmapStore, col: i64, bucket: u64) -> i32 {
+    if bucket >= s.buckets { return 0 }
+    if s.find_col(col) is .Some(i) { s.columns[i].counts[bucket] } else { 0 }
+}
+
+pub fn HeatmapStore.column_total(s: HeatmapStore, col: i64) -> i32 {
+    let .Some(i) = s.find_col(col) else { return 0 }
+    let sum = 0
+    for c in s.columns[i].counts { sum += c }
+    sum
+}
+
+pub fn HeatmapStore.time_extent(s: HeatmapStore) -> (f64, f64) {
+    if s.columns.is_empty() { return (0.0, s.step_ms * 10.0) }
+    let (lo, hi) = (s.columns[0].col, s.columns[0].col)
+    for c in s.columns {
+        if c.col < lo { lo = c.col }
+        if c.col > hi { hi = c.col }
+    }
+    (lo.to_f64() * s.step_ms, (hi + 1).to_f64() * s.step_ms)
+}
+
+fn HeatmapStore.prune(mut s: HeatmapStore) {
+    if s.latest_col < 0 || s.columns.len() <= s.max_columns * 2 { return }
+    let cutoff = s.latest_col + 1 - s.max_columns.to_i64()
+    s.columns.retain({ c => c.col >= cutoff })
+    s.col_index = std.Map.new()
+    for i in 0..s.columns.len() {
+        let _ = s.col_index.insert(s.columns[i].col, i)
+    }
+}
+
+pub fn HeatmapStore.add(mut s: HeatmapStore, t: f64, value: f64) {
+    let .Some(b) = s.bucket_of(value) else { return }
+    let col = s.col_of(t)
+    let idx = s.ensure_col(col)
+    s.columns[idx].counts[b] += 1
+    s.ver += 1
+    if col > s.latest_col { s.latest_col = col }
+    s.prune()
+}
+
+pub fn HeatmapStore.add_exemplar(mut s: HeatmapStore, ex: Exemplar) {
+    let .Some(b) = s.bucket_of(ex.value) else { return }
+    let col = s.col_of(ex.time)
+    let idx = s.ensure_col(col)
+    let keep = match s.columns[idx].exemplars[b] {
+        .Some(old) => ex.is_error || !old.is_error
+        .None => true
+    }
+    if keep { s.columns[idx].exemplars[b] = .Some(ex.clone()) }
+    s.columns[idx].counts[b] += 1
+    s.ver += 1
+    if col > s.latest_col { s.latest_col = col }
+    s.prune()
+}
+
+pub fn HeatmapStore.exemplar_at(s: HeatmapStore, col: i64, bucket: u64) -> Option<Exemplar> {
+    if bucket >= s.buckets { return .None }
+    let .Some(i) = s.find_col(col) else { return .None }
+    s.columns[i].exemplars[bucket].clone()
+}
+
+/// Percentile (`0..1`) of a column's bucketed distribution as a value.
+pub fn HeatmapStore.percentile(s: HeatmapStore, col: i64, p: f64) -> Option<f64> {
+    let .Some(i) = s.find_col(col) else { return .None }
+    let total = 0
+    for c in s.columns[i].counts { total += c }
+    if total == 0 { return .None }
+    let target = std.num.max(std.f64.ceil(std.num.clamp(p, 0.0, 1.0) * total.to_f64()).to_i32(), 1i32)
+    let acc = 0
+    for b in 0..s.buckets {
+        acc += s.columns[i].counts[b]
+        if acc >= target {
+            return .Some(s.value_at_fraction((b + 1).to_f64() / s.buckets.to_f64()))
+        }
+    }
+    .Some(s.max_v)
+}
+
+fn HeatmapStore.aggregate(s: HeatmapStore, c0: i64, c1: i64) -> Vec<i32> {
+    let out: Vec<i32> = [0 for _i in 0..s.buckets]
+    for col in s.columns {
+        if col.col < c0 || col.col >= c1 { continue }
+        for b in 0..s.buckets { out[b] += col.counts[b] }
+    }
+    out
+}
+
+/// Four-stop ramp: indigo -> red -> amber -> warm gold (`t` in `0..1`).
+pub fn heat_ramp(t: f64) -> u32 {
+    let x = std.num.clamp(t, 0.0, 1.0)
+    let (r0, g0, b0) = (59.0f64 / 255.0, 48.0f64 / 255.0, 99.0f64 / 255.0)
+    let (r1, g1, b1) = (190.0f64 / 255.0, 60.0f64 / 255.0, 60.0f64 / 255.0)
+    let (r2, g2, b2) = (240.0f64 / 255.0, 130.0f64 / 255.0, 60.0f64 / 255.0)
+    let (r3, g3, b3) = (253.0f64 / 255.0, 214.0f64 / 255.0, 106.0f64 / 255.0)
+    if x <= 0.45 {
+        let f = x / 0.45
+        rgba_f(r0 + (r1 - r0) * f, g0 + (g1 - g0) * f, b0 + (b1 - b0) * f, 1.0)
+    } else if x <= 0.75 {
+        let f = (x - 0.45) / 0.30
+        rgba_f(r1 + (r2 - r1) * f, g1 + (g2 - g1) * f, b1 + (b2 - b1) * f, 1.0)
+    } else {
+        let f = (x - 0.75) / 0.25
+        rgba_f(r2 + (r3 - r2) * f, g2 + (g3 - g2) * f, b2 + (b3 - b2) * f, 1.0)
+    }
+}
+
+fn agg_percentile(counts: [i32], p: f64) -> Option<f64> {
+    let total = 0
+    for c in counts { total += c }
+    if total == 0 { return .None }
+    let target = std.num.max(std.f64.ceil(std.num.clamp(p, 0.0, 1.0) * total.to_f64()).to_i32(), 1i32)
+    let acc = 0
+    for b in 0..counts.len() {
+        acc += counts[b]
+        if acc >= target {
+            return .Some((b.to_f64() + 0.5) / counts.len().to_f64())
+        }
+    }
+    .Some(1.0)
+}
+
+/// The same out of the colors of the chart: from hardly more than its ground to the first of its series.
+fn heat_ink(t: f64, colors: ui_charts.Colors, full: u32) -> u32 { ui_charts.blend(colors.ground, full, 0.16 + 0.84 * std.num.clamp(t, 0.0, 1.0)) }
+
+/// Percentile colors out of those of the chart: `[p50, p95, p99]`.
+pub fn heatmap_percentile_colors(colors: ui_charts.Colors) -> [u32; 3] {
+    let clear = calm(colors)
+    [colors.text, clear.nth(1), clear.nth(2)]
+}
+
+/// Action emitted by one frame of `heatmap_chart`.
+pub struct HeatAction {
+    pub trace_id: Option<str> = .None,
+    pub events: Vec<LinkedEvent> = [],
+}
+
+/// Whether `a` comes before `b`, each a column and a bucket.
+fn cell_before(a: (i64, u64), b: (i64, u64)) -> bool { a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) }
+
+/// The next cell with a dot, after `from` or before it, among the columns `c0` to `c1`; the first or the last of all without `from`.
+fn next_exemplar(store: HeatmapStore, c0: i64, c1: i64, from: Option<(i64, u64)>, back: bool) -> Option<(i64, u64)> {
+    let best: Option<(i64, u64)> = .None
+    for col in store.columns {
+        if col.col < c0 || col.col >= c1 { continue }
+        for b in 0..store.buckets {
+            if col.exemplars[b] is .None { continue }
+            let here = (col.col, b)
+            let past = match from { .Some(f) => if back { cell_before(here, f) } else { cell_before(f, here) }, .None => true }
+            let nearer = match best { .Some(o) => if back { cell_before(o, here) } else { cell_before(here, o) }, .None => true }
+            if past && nearer { best = .Some(here) }
+        }
+    }
+    best
+}
+
+/// What a screen reader says of a dot.
+fn exemplar_reading(ex: Exemplar, unit: ui_charts.Unit) -> str {
+    "${clock_hms(ex.time)}, ${unit.say(ex.value)}${if ex.is_error { ", failed" } else { "" }}, trace ${ex.id}"
+}
+
+fn find_nearest_exemplar(
+    store: HeatmapStore,
+    plot: ui_charts.Plot,
+    win: (f64, f64),
+    mx: f64,
+    my: f64,
+) -> Option<Exemplar> {
+    let (t0, t1) = win
+    let c0 = store.col_of(t0)
+    let c1 = std.num.max(c0 + 1, store.col_of(t1 - 0.001) + 1)
+    let span_cols = (c1 - c0).to_u64()
+    let cell_h = plot.height / store.buckets.to_f64()
+    let best: Option<Exemplar> = .None
+    let best_d2 = 100.0f64 // 10px generous click radius
+    for col in store.columns {
+        if col.col < c0 || col.col >= c1 { continue }
+        let fx = (col.col - c0).to_f64() / span_cols.to_f64()
+        let x = plot.x + fx * plot.width + plot.width / span_cols.to_f64() * 0.5
+        for b in 0..store.buckets {
+            if col.exemplars[b] is .Some(ex) {
+                let y = plot.y + (store.buckets - 1 - b).to_f64() * cell_h + cell_h / 2.0
+                let d2 = (mx - x) * (mx - x) + (my - y) * (my - y)
+                if d2 < best_d2 { best_d2 = d2; best = .Some(ex.clone()) }
+            }
+        }
+    }
+    best
+}
+
+/// Static base layer of the heatmap (cells, axes, percentile lines, exemplars).
+pub fn draw_heatmap_base(
+    mut c: ui_host.Drawing,
+    store: HeatmapStore,
+    plot: ui_charts.Plot,
+    colors: ui_charts.Colors,
+    percentiles: [f64],
+    unit: ui_charts.Unit,
+    view: Option<(f64, f64)> = .None,
+) {
+    let (t0, t1) = view ?? store.time_extent()
+    let c0 = store.col_of(t0)
+    let c1 = std.num.max(c0 + 1, store.col_of(t1 - 0.001) + 1)
+    let span_cols = (c1 - c0).to_u64()
+    let max_draw = std.num.max(std.f64.floor(plot.width / 2.0).to_u64(), 1)
+    let draw_cols = std.num.min(span_cols, max_draw)
+    let cell_w = plot.width / draw_cols.to_f64()
+    let cell_h = plot.height / store.buckets.to_f64()
+
+    c.stroke(.Rect { x: plot.x, y: plot.y, width: plot.width, height: plot.height }, thin(colors.border))
+
+    for frac in [0.0f64, 0.25, 0.5, 0.75, 1.0] {
+        let y = plot.y + (1.0 - frac) * plot.height
+        let v = store.value_at_fraction(frac)
+        says(mut c, unit.say(v), plot.x - 6.0, y + 3.5, 10.0, .End, colors.muted)
+        if frac > 0.0 && frac < 1.0 {
+            c.stroke(
+                .Path([.Move(plot.x, y.round() + 0.5), .Line(plot.x + plot.width, y.round() + 0.5)]),
+                ui_host.Pen { paint: .Color(ui_charts.faded(colors.text, 0.08)), dash: [2.0, 4.0] },
+            )
+        }
+    }
+
+    draw_time_axis(mut c, plot, t0, t1, colors, plot.y + plot.height + 15.0)
+
+    let peak = 1
+    let cols_data: Vec<Vec<i32>> = []
+    for k in 0..draw_cols {
+        let a = c0 + std.f64.floor(k.to_f64() * span_cols.to_f64() / draw_cols.to_f64()).to_i64()
+        let b = std.num.max(a + 1, c0 + std.f64.floor((k + 1).to_f64() * span_cols.to_f64() / draw_cols.to_f64()).to_i64())
+        let counts = store.aggregate(a, b)
+        for v in counts { if v > peak { peak = v } }
+        cols_data.push(counts)
+    }
+    let log_peak = std.f64.ln(peak.to_f64() + 1.0).max(0.0001)
+    let full = calm(colors).nth(0)
+
+    c.group() { mut c =>
+        c.clip(.Rect { x: plot.x, y: plot.y, width: plot.width, height: plot.height })
+        for k in 0..draw_cols {
+            let x = plot.x + k.to_f64() * cell_w
+            let counts = cols_data[k]
+            for b in 0..store.buckets {
+                let cnt = counts[b]
+                if cnt <= 0 { continue }
+                let intensity = std.f64.ln(cnt.to_f64() + 1.0) / log_peak
+                let y = plot.y + (store.buckets - 1 - b).to_f64() * cell_h
+                let cw = (cell_w - 0.5).max(1.0)
+                let ch = (cell_h - 0.5).max(1.0)
+                c.fill(.Rect { x, y, width: cw, height: ch }, .Color(heat_ink(intensity, colors, full)))
+            }
+        }
+
+        let p_colors = heatmap_percentile_colors(colors)
+        for pi in 0..percentiles.len() {
+            let p = percentiles[pi]
+            let path: Vec<ui_host.Verb> = []
+            let started = false
+            for k in 0..draw_cols {
+                match agg_percentile(cols_data[k], p) {
+                    .Some(fr) => {
+                        let px = plot.x + (k.to_f64() + 0.5) * cell_w
+                        let py = plot.y + (1.0 - fr) * plot.height
+                        if started { path.push(.Line(px, py)) } else { path.push(.Move(px, py)); started = true }
+                    }
+                    .None => { started = false }
+                }
+            }
+            if path.len() >= 2 {
+                // A rim of the ground, or a line would be lost on a cell of its color.
+                c.stroke(.Path(path.clone()), ui_host.Pen { width: 3.5, paint: .Color(ui_charts.faded(colors.ground, 0.8)), cap: .Round, join: .Round })
+                c.stroke(.Path(path), ui_host.Pen { width: 1.5, paint: .Color(p_colors[pi % 3]), cap: .Round, join: .Round })
+            }
+        }
+
+        for col in store.columns {
+            if col.col < c0 || col.col >= c1 { continue }
+            let fx = (col.col - c0).to_f64() / span_cols.to_f64()
+            let x = plot.x + fx * plot.width + plot.width / span_cols.to_f64() * 0.5
+            for b in 0..store.buckets {
+                if col.exemplars[b] is .Some(ex) {
+                    let y = plot.y + (store.buckets - 1 - b).to_f64() * cell_h + cell_h / 2.0
+                    // Those that failed are larger too: not everybody sees that they are red.
+                    let radius = if ex.is_error { 4.6 } else { 3.4 }
+                    c.fill(.Circle { x, y, radius }, .Color(if ex.is_error { colors.down } else { colors.ground }))
+                    c.stroke(.Circle { x, y, radius }, ui_host.Pen { width: 1.2, paint: .Color(if ex.is_error { colors.ground } else { colors.text }) })
+                }
+            }
+        }
+    }
+}
+
+/// Interactive overlay layer of the heatmap (hover cell outline and brush selection).
+pub fn draw_heatmap_overlay(
+    mut c: ui_host.Drawing,
+    store: HeatmapStore,
+    plot: ui_charts.Plot,
+    colors: ui_charts.Colors,
+    view: (f64, f64),
+    hover: Option<(i64, u64)>,
+    brush: Option<(f64, f64)>,
+) {
+    let bottom = plot.y + plot.height
+    if brush is .Some((a, b)) {
+        let (x0, x1) = (plot.x + a * plot.width, plot.x + b * plot.width)
+        c.fill(.Rect { x: x0, y: plot.y, width: (x1 - x0).max(2.0), height: plot.height }, .Color(ui_charts.faded(colors.selection, 0.16)))
+        c.line(x0, plot.y, x0, bottom, thin(colors.selection))
+        c.line(x1, plot.y, x1, bottom, thin(colors.selection))
+        return
+    }
+    let .Some((hc, hb)) = hover else { return }
+    let (t0, t1) = view
+    let c0 = store.col_of(t0)
+    let c1 = std.num.max(c0 + 1, store.col_of(t1 - 0.001) + 1)
+    let span_cols = (c1 - c0).to_u64()
+    if hc < c0 || hc >= c1 || hb >= store.buckets { return }
+    let cell_w = plot.width / span_cols.to_f64()
+    let cell_h = plot.height / store.buckets.to_f64()
+    let fx = (hc - c0).to_f64() / span_cols.to_f64()
+    let x = plot.x + fx * plot.width
+    let y = plot.y + (store.buckets - 1 - hb).to_f64() * cell_h
+    c.stroke(
+        .Rect { x, y, width: cell_w.max(2.0), height: cell_h.max(2.0) },
+        ui_host.Pen { width: 1.5, paint: .Color(colors.text) },
+    )
+}
+
+/// Draw base + overlay heatmap into one `Drawing` (kept for tests).
+pub fn draw_heatmap(
+    mut c: ui_host.Drawing,
+    store: HeatmapStore,
+    plot: ui_charts.Plot,
+    colors: ui_charts.Colors,
+    percentiles: [f64],
+    unit: ui_charts.Unit,
+    hover: Option<(i64, u64)>,
+) {
+    let win = store.time_extent()
+    draw_heatmap_base(mut c, store, plot, colors, percentiles, unit, .Some(win))
+    draw_heatmap_overlay(mut c, store, plot, colors, win, hover, .None)
+}
+
+@derive(bind.Pack)
+struct HeatState {
+    hover: Option<(i64, u64)> = .None,
+    ptr: Option<(f64, f64)> = .None,
+    brush: Option<(f64, f64)> = .None,
+    drag_from: f64 = 0.0,
+    swipe_from: f64 = 0.0,
+    rolls: bool = false,
+    /// What the keys have led to, "" while it is the pointer that reads.
+    said: str = "",
+}
+
+/// Interactive heatmap component synced to a caller viewport (`[view_lo, view_hi]` over `time_bounds`).
+/// Supports hover readout, exemplar click-through, drag pan, Shift+drag brush zoom, swipe,
+/// pinch/Cmd+wheel zoom, double-click reset, and keyboard shortcuts: the arrows left and right go from dot to dot and say what is
+/// there, Return opens it, and with Shift they pan.
+pub fn heatmap_chart(
+    mut u: ui.Ui,
+    name: str,
+    store: HeatmapStore,
+    colors: ui_charts.Colors,
+    size: (f64, f64),
+    unit: ui_charts.Unit = .Millis,
+    percentiles: [f64] = [0.5, 0.95, 0.99],
+    view_lo: f64 = 0.0,
+    view_hi: f64 = 1.0,
+    time_bounds: Option<(f64, f64)> = .None,
+) -> HeatAction {
+    let action = HeatAction {}
+    let left = 52.0
+    let below = 22.0
+    let chart_h = (size.1 - 24.0).max(40.0)
+    let plot = ui_charts.Plot {
+        x: left,
+        y: 6.0,
+        width: (size.0 - left - 8.0).max(16.0),
+        height: (chart_h - below - 10.0).max(16.0),
+    }
+    let (all0, all1) = time_bounds ?? store.time_extent()
+    let span_all = (all1 - all0).max(1.0)
+    let win = (all0 + view_lo * span_all, all0 + view_hi * span_all)
+    let c0 = store.col_of(win.0)
+    let c1 = std.num.max(c0 + 1, store.col_of(win.1 - 0.001) + 1)
+    let span_cols = (c1 - c0).to_u64()
+    let p_colors = heatmap_percentile_colors(colors)
+
+    u.col("w-full gap-1.5") { mut u =>
+        u.row("w-full items-center justify-between px-1") { mut u =>
+            u.row("items-center gap-3") { mut u =>
+                let p_labels: [str; 3] = ["p50", "p95", "p99"]
+                for pi in 0..percentiles.len() {
+                    u.row("items-center gap-1") { mut u =>
+                        u.col("w-3 h-0.5 rounded bg-[${css(p_colors[pi % 3])}]") { _u => () }
+                        u.text(p_labels[pi % 3], "text-[10px] font-mono text-muted-foreground")
+                    }
+                }
+                u.row("items-center gap-1") { mut u =>
+                    u.col("w-2 h-2 rounded-full bg-[${css(colors.down)}]") { _u => () }
+                    u.text("error exemplar", "text-[10px] text-muted-foreground")
+                }
+            }
+            u.row("items-center gap-1.5") { mut u =>
+                u.text("low", "text-[10px] text-muted-foreground")
+                let full = calm(colors).nth(0)
+                u.canvas_kept("w-[64px] h-[8px]", "hm-ramp:${colors.stamp()}") { mut c =>
+                    for i in 0..16u64 {
+                        let t = i.to_f64() / 15.0
+                        c.fill(.Rect { x: i.to_f64() * 4.0, y: 0.0, width: 4.5, height: 8.0 }, .Color(heat_ink(t, colors, full)))
+                    }
+                }
+                u.text("high", "text-[10px] text-muted-foreground")
+            }
+        }
+        u.with_state(HeatState {}) { mut u, mut st =>
+            let _ = u.pressable("relative shrink-0 rounded-md w-[${size.0}px] h-[${chart_h}px] cursor-crosshair focus-visible:ring-2 focus-visible:ring-ring") { mut u =>
+                if u.focus_within() == .Some(false) && !st.said.is_empty() { st.said = ""; st.hover = .None }
+                if u.pointed() is .Some(p) {
+                    if !st.said.is_empty() { st.said = "" }
+                    st.ptr = p
+                    st.hover = match p {
+                        .Some((x, y)) => {
+                            if x < plot.x || x >= plot.x + plot.width || y < plot.y || y >= plot.y + plot.height {
+                                .None
+                            } else {
+                                let fx = (x - plot.x) / plot.width
+                                let fy = 1.0 - (y - plot.y) / plot.height
+                                let col = c0 + std.num.min(std.f64.floor(fx * span_cols.to_f64()).to_u64(), span_cols - 1).to_i64()
+                                let bucket = std.num.min(std.f64.floor(fy * store.buckets.to_f64()).to_u64(), store.buckets - 1)
+                                .Some((col, bucket))
+                            }
+                        }
+                        .None => .None
+                    }
+                }
+                let held = u.held()
+                if u.drag(ui_host.Grip { axis: .Horizontal }) is .Some(d) {
+                    let g = d.gesture
+                    if held.shift || st.brush is .Some(_) {
+                        let a = std.num.clamp((g.x0 - plot.x) / plot.width, 0.0, 1.0)
+                        let b = std.num.clamp((g.x0 + g.dx - plot.x) / plot.width, 0.0, 1.0)
+                        st.brush = if d.phase == .Start || d.phase == .Move { .Some((a.min(b), a.max(b))) } else { .None }
+                        if d.phase == .End && (b - a).abs() * plot.width >= 6.0 {
+                            let vspan = (view_hi - view_lo).max(0.0001)
+                            action.events.push(.Zoom(view_lo + a.min(b) * vspan, view_lo + a.max(b) * vspan))
+                        }
+                    } else {
+                        if d.phase == .Start { st.drag_from = 0.0; st.rolls = false; action.events.push(.GestureStart) }
+                        let df = (st.drag_from - g.dx) / plot.width
+                        st.drag_from = g.dx
+                        if df.abs() > 0.00001 { action.events.push(.Pan(df)) }
+                    }
+                }
+                if u.swipe(.Rolling) is .Some(s) {
+                    if s.phase == .Start { st.swipe_from = 0.0; st.rolls = false; action.events.push(.GestureStart) }
+                    let df = (st.swipe_from - s.gesture.dx) / plot.width
+                    st.swipe_from = s.gesture.dx
+                    if df.abs() > 0.00001 { action.events.push(.Pan(df)) }
+                }
+                if u.zoom() is .Some(z) {
+                    if z.phase == .Start { st.rolls = false; action.events.push(.GestureStart) } else if z.source == .Wheel && !st.rolls { st.rolls = true; action.events.push(.GestureStart) }
+                    if z.phase == .Move {
+                        action.events.push(.ZoomAt(std.num.clamp((z.x - plot.x) / plot.width, 0.0, 1.0), z.scale))
+                    }
+                }
+                if u.double_pressed() {
+                    action.events.push(.Reset)
+                } else if u.pressed() {
+                    if st.ptr is .Some((px, py)) && find_nearest_exemplar(store, plot, win, px, py) is .Some(ex) {
+                        action.trace_id = .Some(ex.id.clone())
+                    } else if st.hover is .Some((col, bucket)) && store.exemplar_at(col, bucket) is .Some(ex) {
+                        action.trace_id = .Some(ex.id.clone())
+                    }
+                    // Where there is no dot there is nothing to open.
+                    u.take()
+                }
+                if u.key() is .Some(k) {
+                    match k {
+                        "ArrowLeft" | "ArrowRight" => {
+                            let back = k == "ArrowLeft"
+                            let from: Option<(i64, u64)> = if st.said.is_empty() { .None } else { st.hover }
+                            // Without a dot in sight they pan as well.
+                            if held.shift || next_exemplar(store, c0, c1, .None, false) is .None {
+                                action.events.push(.GestureStart)
+                                action.events.push(.Pan(if back { -0.3 } else { 0.3 }))
+                            } else if next_exemplar(store, c0, c1, from, back) is .Some((col, bucket)) {
+                                st.hover = .Some((col, bucket))
+                                st.ptr = .None
+                                if store.exemplar_at(col, bucket) is .Some(ex) { st.said = exemplar_reading(ex, unit) }
+                            }
+                            u.take()
+                        }
+                        "ArrowUp" | "+" | "=" => { action.events.push(.GestureStart); action.events.push(.ZoomAt(0.5, 1.5)); u.take() }
+                        "ArrowDown" | "-" => { action.events.push(.GestureStart); action.events.push(.ZoomAt(0.5, 1.0 / 1.5)); u.take() }
+                        "Backspace" => { action.events.push(.Undo); u.take() }
+                        "0" | "Escape" => {
+                            action.events.push(.Reset)
+                            if !st.said.is_empty() { st.said = ""; st.hover = .None }
+                            u.take()
+                        }
+                        _ => ()
+                    }
+                }
+                let base_stamp = "hm:${store.ver}:${plot.width.round().to_i64()}:${plot.height.round().to_i64()}:${win.0}:${win.1}:${ui_charts.stamp_of(percentiles)}:${unit.stamp()}:${colors.stamp()}"
+                u.canvas_kept("absolute inset-0 w-full h-full", base_stamp) { mut c =>
+                    draw_heatmap_base(mut c, store, plot, colors, percentiles, unit, .Some(win))
+                }
+                u.canvas("absolute inset-0 w-full h-full pointer-events-none") { mut c =>
+                    draw_heatmap_overlay(mut c, store, plot, colors, win, st.hover, st.brush)
+                }
+                if st.brush is .None && st.hover is .Some((col, bucket)) && col >= c0 && col < c1 {
+                    let lo = store.value_at_fraction(bucket.to_f64() / store.buckets.to_f64())
+                    let hi = store.value_at_fraction((bucket + 1).to_f64() / store.buckets.to_f64())
+                    let cnt = store.bucket_count(col, bucket)
+                    let total = store.column_total(col)
+                    let share = if total > 0 { cnt.to_f64() / total.to_f64() * 100.0 } else { 0.0 }
+                    let rows: Vec<TipRow> = [
+                        TipRow { label: "Band", value: "${unit.say(lo)} – ${unit.say(hi)}" },
+                        TipRow { label: "Count", value: "$cnt (${fixed1(share)}%)" },
+                    ]
+                    if store.percentile(col, 0.95) is .Some(p95) {
+                        rows.push(TipRow { color: .Some(p_colors[1]), label: "p95", value: unit.say(p95) })
+                    }
+                    if store.exemplar_at(col, bucket) is .Some(ex) {
+                        rows.push(TipRow {
+                            color: .Some(if ex.is_error { colors.down } else { colors.text }),
+                            label: if ex.is_error { "Failed trace" } else { "Trace" },
+                            value: cut(ex.id, 16),
+                        })
+                    }
+                    let (px, py) = st.ptr ?? (
+                        plot.x + ((col - c0).to_f64() + 0.5) / span_cols.to_f64() * plot.width,
+                        plot.y + (1.0 - (bucket.to_f64() + 0.5) / store.buckets.to_f64()) * plot.height,
+                    )
+                    tip_card(
+                        mut u,
+                        Tip { at: (px, .Some(py)), head: clock_hms(col.to_f64() * store.step_ms), rows },
+                        ui_charts.Plot { width: size.0, height: chart_h },
+                    )
+                }
+            }
+            u.label(name)
+            u.announces(st.said)
+        }
+    }
+    action
+}

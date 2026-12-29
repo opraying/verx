@@ -1,0 +1,315 @@
+/// What is typed into: `gtk.Text` for a line and `gtk.TextView` for more, with their caret, selection, input methods and undo.
+/// How their letters look has to be said in GTK's style sheets.
+namespace ui_gtk
+
+/// As wide as this when nothing says how wide.
+const AREA_WIDTH: f64 = 240.0
+
+fn make_area(mut n: Node, node: u32) -> glib.Owned<gtk.Widget> needs { Kit, std.Unsafe } {
+    let text = gtk.TextView.new()
+    text.get().set_wrap_mode(.WordChar)
+    text.get().set_accepts_tab(false)
+    let words = text.get().buffer()
+    let _ = words.get().connect_changed(token(node, REWRITTEN))
+    let _ = gobject.connect(words.get(), "notify::cursor-position", token(node, EDITED))
+    let _ = gobject.connect(words.get(), "notify::has-selection", token(node, EDITED))
+    words.release()
+    let window = gtk.ScrolledWindow.new()
+    window.get().set_policy(.Never, .Automatic)
+    window.get().set_child(.Some(text.get().as_gtk_widget()))
+    let _ = text.get().connect_preedit_changed(token(node, LEANED))
+    watch_focus(text.get().as_gtk_widget().handle(), node)
+    n.parts.push(text.into_ref())
+    as_widget(move window)
+}
+
+/// The padding is in the text view, so that the text scrolls through it.
+fn GtkHost.pad_area(h: GtkHost, node: u32, edge: taffy.Edges) needs { Kit } {
+    let n = h.nodes[node.to_u64()]
+    let t = glib.Handle.wrap<gtk.TextView>(n.parts[0])
+    t.set_left_margin((n.insets.left - edge.left).max(0.0).to_i32())
+    t.set_right_margin((n.insets.right - edge.right).max(0.0).to_i32())
+    t.set_top_margin((n.insets.top - edge.top).max(0.0).to_i32())
+    t.set_bottom_margin((n.insets.bottom - edge.bottom).max(0.0).to_i32())
+}
+
+fn GtkHost.measure_area(h: GtkHost, node: u32, input: taffy.LayoutInput) -> taffy.LayoutOutput needs { Kit } {
+    let s = h.look_of(node)
+    let line = s.line_height ?? h.normal_line(s)
+    let width = input.known_width ?? match input.available.width { .Definite(w) => w.min(AREA_WIDTH), _ => AREA_WIDTH }
+    let n = h.nodes[node.to_u64()]
+    let least = std.f64.ceil(line * n.rows)
+    let height = if input.known_height is .Some(t) { t } else if n.most < 0.0 { least } else {
+        let all = h.words_high(node, s, width).max(least)
+        if n.most > 0.0 { all.min(std.f64.ceil(line * n.most).max(least)) } else { all }
+    }
+    taffy.LayoutOutput { width, height, content_width: width, content_height: height, first_baseline: .Some(line * 0.75) }
+}
+
+/// How high the text is where it is so wide. A `GtkTextView` only knows for the width it has, so this breaks the lines as it does.
+fn GtkHost.words_high(h: GtkHost, node: u32, s: fabric.NodeVisuals, width: f64) -> f64 needs { Kit } {
+    let n = h.nodes[node.to_u64()]
+    let text = n.typed()
+    let (runs, lines): (Vec<ui_host.Run>, Vec<Option<f64>>) = ([], [])
+    let done = 0u64
+    for k in n.stretches {
+        let (from, to) = (std.num.min(k.from, text.len()), std.num.min(k.from + k.length, text.len()))
+        if from < done || to <= from { continue }
+        if from > done { runs.push(ui_host.Run { text: text[done..from].clone(), class: "", visuals: s.clone() }); lines.push(.None) }
+        let tone = n.tones[k.tone].visuals
+        runs.push(ui_host.Run { text: text[from..to].clone(), class: "", visuals: tone.clone() })
+        lines.push(h.line_of_tone(tone, s))
+        done = to
+    }
+    if !runs.is_empty() && done < text.len() { runs.push(ui_host.Run { text: text[done..text.len()].clone(), class: "", visuals: s.clone() }); lines.push(.None) }
+    let made = h.composed_in(text, runs, lines, s)
+    let l = made.get()
+    l.set_wrap(.WordChar)
+    l.set_width(std.f64.floor(width).max(1.0).to_i32() * FINE.to_i32())
+    let high = l.size().1.to_f64() / FINE
+    made.release()
+    std.f64.ceil(high - 0.01)
+}
+
+/// Larger letters have a higher line, unless their class says how high.
+fn GtkHost.line_of_tone(h: GtkHost, s: fabric.NodeVisuals, base: fabric.NodeVisuals) -> Option<f64> needs { Kit } {
+    let (size, usual) = (s.font_size ?? fabric.DEFAULT_FONT_SIZE, base.font_size ?? fabric.DEFAULT_FONT_SIZE)
+    if size <= usual { return .None }
+    .Some(if s.line_height is .Some(l) && s.line_height != base.line_height { l } else { (base.line_height ?? h.normal_line(base)) * size / usual })
+}
+
+fn Node.typed(n: Node) -> str needs { Kit } {
+    if n.role == .Field { return glib.Handle.wrap<gtk.Text>(n.control).as_gtk_editable().text() }
+    let words = kept(glib.Handle.wrap<gtk.TextView>(n.parts[0]).buffer())
+    let (from, to) = words.bounds()
+    words.text(from, to, true)
+}
+
+/// How many letters come before each byte, as GTK counts.
+fn letters_before(text: str, byte: u64) -> i32 {
+    let n = 0
+    for i in 0..byte { if (text.byte(i) & 0xC0u8) != 0x80u8 { n += 1 } }
+    n
+}
+
+fn byte_of(text: str, letters: i32) -> u64 {
+    let n = 0
+    for i in 0..text.len() {
+        if (text.byte(i) & 0xC0u8) == 0x80u8 { continue }
+        if n == letters { return i }
+        n += 1
+    }
+    text.len()
+}
+
+/// The app says the text is `next`. Only what differs is replaced: the caret stays with its words.
+fn GtkHost.set_words(mut h: GtkHost, node: u32, next: str) needs { Kit } {
+    let at = node.to_u64()
+    let before = h.nodes[at].typed()
+    h.nodes[at].known = next.clone()
+    if before == next || (h.composing && h.focused == .Some(node)) { return }
+    let e = ui_host.Edited.of(before, next)
+    let from = letters_before(before, ui_host.byte_after(before, e.start))
+    let to = letters_before(before, ui_host.byte_after(before, e.start + e.gone))
+    if h.nodes[at].role == .Field {
+        let t = glib.Handle.wrap<gtk.Text>(h.nodes[at].control).as_gtk_editable()
+        if to > from { t.delete_text(from, to) }
+        let place = from
+        if !e.part.is_empty() { t.insert_text(e.part, mut place) }
+        return
+    }
+    let words = kept(glib.Handle.wrap<gtk.TextView>(h.nodes[at].parts[0]).buffer())
+    let (a, b) = (words.iter_at_offset(from), words.iter_at_offset(to))
+    if to > from { words.delete(mut a, mut b) }
+    let place = words.iter_at_offset(from)
+    if !e.part.is_empty() { words.insert(mut place, e.part) }
+    // What is put in looks like nothing yet.
+    h.dye(node)
+}
+
+/// Tell GTK how each tone looks: only what is different from the text around it.
+fn GtkHost.mix_tones(h: GtkHost, node: u32) needs { Kit } {
+    let n = h.nodes[node.to_u64()]
+    let table = kept(kept(glib.Handle.wrap<gtk.TextView>(n.parts[0]).buffer()).tag_table())
+    let base = h.look_of(node)
+    let i = 0u64
+    while kept_some(table.lookup("tone$i")) is .Some(old) { table.remove(old); i += 1 }
+    for k in 0..n.tones.len() {
+        let s = n.tones[k].visuals
+        let made = gtk.TextTag.new(.Some("tone$k"))
+        let t = made.get()
+        if s.text_color != base.text_color { gobject.set_text(t, c"foreground", .Some(css_color(s.text_color))) }
+        if is_seen(s.background) { gobject.set_text(t, c"background", .Some(css_color(s.background))) }
+        if s.font_weight != base.font_weight { gobject.set_i64(t, c"weight", (s.font_weight ?? 400).to_i64()) }
+        if s.look.italic { gobject.set_i64(t, c"style", pango.Style.Italic.to_raw().to_i64()) }
+        let (size, usual) = (s.font_size ?? fabric.DEFAULT_FONT_SIZE, base.font_size ?? fabric.DEFAULT_FONT_SIZE)
+        if size != usual { gobject.set_f64(t, c"scale", size / usual) }
+        if h.line_of_tone(s, base) is .Some(line) { gobject.set_f64(t, c"line-height", line / h.normal_line(s)) }
+        if s.look.font.raw != base.look.font.raw {
+            let family = h.families(s.look.font)
+            gobject.set_text(t, c"family", .Some(if family.is_empty() { "sans" } else { family }))
+        }
+        if s.look.decoration is .Some(d) {
+            let (under, through) = match d.line { .Underline => (true, false), .LineThrough => (false, true), .UnderlineLineThrough => (true, true), _ => (false, false) }
+            if under { gobject.set_i64(t, c"underline", (match d.style { .Double => pango.Underline.Double, .Wavy => pango.Underline.Error, _ => pango.Underline.Single }).to_raw().to_i64()) }
+            if through { gobject.set_i64(t, c"strikethrough", 1) }
+            if d.line == .Overline { gobject.set_i64(t, c"overline", pango.Overline.Single.to_raw().to_i64()) }
+        }
+        if s.letter_spacing != base.letter_spacing { gobject.set_i64(t, c"letter-spacing", fine(s.letter_spacing ?? 0.0).to_i64()) }
+        let (own, around) = (h.features(s), h.features(base))
+        if own != around { gobject.set_text(t, c"font-features", .Some(if own.is_empty() { "tnum=0" } else { std.text.join(own, ", ") })) }
+        let _ = table.add(t)
+        made.release()
+    }
+}
+
+/// Make the stretches of a text area look like their tones.
+fn GtkHost.dye(h: GtkHost, node: u32) needs { Kit } {
+    let n = h.nodes[node.to_u64()]
+    if n.role != .Area { return }
+    let words = kept(glib.Handle.wrap<gtk.TextView>(n.parts[0]).buffer())
+    let table = kept(words.tag_table())
+    let (start, end) = words.bounds()
+    words.remove_all_tags(start, end)
+    if n.stretches.is_empty() { return }
+    // They come in order, so the letters are counted once.
+    let text = n.typed()
+    let (byte, letters) = (0u64, 0i32)
+    for s in n.stretches {
+        let from = std.num.min(s.from, text.len())
+        if from < byte { byte = 0; letters = 0 }
+        while byte < from { if (text.byte(byte) & 0xC0u8) != 0x80u8 { letters += 1 }; byte += 1 }
+        let first = letters
+        let to = std.num.min(s.from + s.length, text.len())
+        while byte < to { if (text.byte(byte) & 0xC0u8) != 0x80u8 { letters += 1 }; byte += 1 }
+        if letters > first && kept_some(table.lookup("tone${s.tone}")) is .Some(t) { words.apply_tag(t, words.iter_at_offset(first), words.iter_at_offset(letters)) }
+    }
+}
+
+/// The app wants these bytes selected.
+fn GtkHost.select_words(mut h: GtkHost, node: u32, from: u64, to: u64) needs { Kit } {
+    let at = node.to_u64()
+    if h.nodes[at].role != .Area { return }
+    let text = h.nodes[at].typed()
+    let (a, b) = (letters_before(text, std.num.min(from, text.len())), letters_before(text, std.num.min(to, text.len())))
+    let b = std.num.max(b, a)
+    h.nodes[at].from = a
+    h.nodes[at].to = b
+    let view = glib.Handle.wrap<gtk.TextView>(h.nodes[at].parts[0])
+    let words = kept(view.buffer())
+    words.select_range(words.iter_at_offset(b), words.iter_at_offset(a))
+    let mark = words.get_insert()
+    view.scroll_mark_onscreen(mark.get())
+    mark.release()
+}
+
+/// What the user made of the text and the selection. The selection comes first: with a new text the app hears where the caret is
+/// in it.
+fn GtkHost.hear_words(mut h: GtkHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let now = h.nodes[at].typed()
+    let wrote = now != h.nodes[at].known
+    h.nodes[at].known = now.clone()
+    if h.nodes[at].role == .Area {
+        h.hint_shown(node, now.is_empty())
+        let words = kept(glib.Handle.wrap<gtk.TextView>(h.nodes[at].parts[0]).buffer())
+        let marked = match words.selection_bounds() {
+            .Some((a, b)) => (a.offset(), b.offset())
+            .None => { let m = words.get_insert(); let i = words.iter_at_mark(m.get()).offset(); m.release(); (i, i) }
+        }
+        if wrote || marked.0 != h.nodes[at].from || marked.1 != h.nodes[at].to {
+            h.nodes[at].from = marked.0
+            h.nodes[at].to = marked.1
+            h.heard.push((node, .Custom(ui_host.SELECTION, [.Num(byte_of(now, marked.0).to_f64()), .Num(byte_of(now, marked.1).to_f64()), .Num(if wrote { 0.0 } else { 1.0 })])))
+        }
+    }
+    if wrote { h.heard.push((node, .Edit(now))) }
+}
+
+/// The placeholder of several lines is drawn by the box, below the text view.
+fn GtkHost.hint_shown(mut h: GtkHost, node: u32, shown: bool) needs { Kit } {
+    if h.nodes[node.to_u64()].hinted == shown { return }
+    h.nodes[node.to_u64()].hinted = shown
+    widget(h.nodes[node.to_u64()].raw).queue_draw()
+}
+
+fn GtkHost.write_field(mut h: GtkHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let t = glib.Handle.wrap<gtk.Text>(h.nodes[at].control)
+    let s = h.look_of(node)
+    t.set_placeholder_text(if h.nodes[at].text.is_empty() { .None } else { .Some(h.nodes[at].text.clone()) })
+    t.as_gtk_editable().set_alignment(match side_of(s) { .Center => 0.5f32, .Right => 1.0f32, _ => 0.0f32 })
+    // A placeholder with a look of its own has it from its run.
+    let hint = if h.nodes[at].runs.is_empty() { ui_host.half(s.text_color) } else { h.nodes[at].runs[0].visuals.text_color }
+    let name = "blood-${node}"
+    h.set_rule(node, ".$name { ${letters_css(h, s)} } .$name > placeholder { color: ${css_color(hint)}; opacity: 1; }")
+}
+
+fn GtkHost.write_area(mut h: GtkHost, node: u32) needs { Kit } {
+    let at = node.to_u64()
+    let s = h.look_of(node)
+    let name = "blood-${node}"
+    h.set_rule(node, ".$name, .$name > textview, .$name > textview > text { background: none; ${letters_css(h, s)} line-height: ${px(s.line_height ?? h.normal_line(s))}; }")
+    let looks = if h.nodes[at].runs.is_empty() { let l = s.clone(); l.text_color = ui_host.half(s.text_color); l } else { h.nodes[at].runs[0].visuals.clone() }
+    looks.line_height = .Some(s.line_height ?? h.normal_line(s))
+    let made = h.composed(h.nodes[at].text, [], looks)
+    h.nodes[at].forget_layout()
+    h.nodes[at].layout = .Some(made.into_ref())
+    h.nodes[at].hinted = h.nodes[at].typed().is_empty()
+    if !h.nodes[at].tones.is_empty() { h.mix_tones(node); h.dye(node) }
+    widget(h.nodes[at].raw).queue_draw()
+}
+
+fn px(n: f64) -> str { "${std.f64.round(n * 100.0) / 100.0}px" }
+
+fn css_color(c: u32) -> str {
+    let v = fabric.ColorRGBA.from_u32(c)
+    "rgba(${std.f64.round(v.r * 255.0).to_i32()},${std.f64.round(v.g * 255.0).to_i32()},${std.f64.round(v.b * 255.0).to_i32()},${std.f64.round(v.a * 1000.0) / 1000.0})"
+}
+
+fn letters_css(h: GtkHost, s: fabric.NodeVisuals) -> str {
+    let family = h.families(s.look.font)
+    let out = "color: ${css_color(s.text_color)}; caret-color: ${css_color(s.look.caret ?? s.text_color)}; font-size: ${px(s.font_size ?? fabric.DEFAULT_FONT_SIZE)}; font-weight: ${s.font_weight ?? 400}; min-height: 0;"
+    if !family.is_empty() { out = "$out font-family: ${families_css(family)};" }
+    if s.look.italic { out = "$out font-style: italic;" }
+    if s.letter_spacing is .Some(k) { out = "$out letter-spacing: ${px(k)};" }
+    let features = h.features(s)
+    if !features.is_empty() { out = "$out font-feature-settings: ${std.text.join(["\"${f[0..4]}\" ${f[5..f.len()]}" for f in features], ", ")};" }
+    out
+}
+
+/// The style sheet has a rule for each that needs one.
+fn GtkHost.set_rule(mut h: GtkHost, node: u32, rule: str) needs { Kit } {
+    if std.Map.lookup(h.rules, node) == .Some(rule.clone()) { return }
+    if std.Map.lookup(h.rules, node) is .None { widget(h.nodes[node.to_u64()].control).add_css_class("blood-${node}") }
+    let _ = h.rules.insert(node, rule.clone())
+    h.publish()
+}
+
+/// What is said for all: a popover of ours brings its own look, and only a shadow nobody sees, so that there is room for one. What is
+/// free around it is `FROM_THE_EDGE`.
+const COMMON: str = "popover.blood > contents { padding: 8px; margin: 0; background: none; border: none; border-radius: 0; box-shadow: 0 4px 40px rgba(0,0,0,0.004); }"
+
+fn GtkHost.publish(h: GtkHost) needs { Kit } {
+    let all: Vec<str> = [h.accent_css(), COMMON.clone(), GNOME_SHEET.clone(), h.head_css(), h.skin_css()]
+    for (_, rule) in h.rules.entries() { all.push(rule.clone()) }
+    glib.Handle.wrap<gtk.CssProvider>(h.sheet).load_from_data(std.text.join(all, "\n"))
+}
+
+/// Fill a control with the `accent-…` color of its class.
+fn GtkHost.tint(mut h: GtkHost, node: u32) needs { Kit } {
+    let role = h.nodes[node.to_u64()].role
+    if role == .Field || role == .Area || role == .Press || h.nodes[node.to_u64()].control == h.nodes[node.to_u64()].raw || role == .Scroll { return }
+    let .Some(c) = h.look_of(node).accent else { return }
+    let name = "blood-${node}"
+    let color = css_color(c)
+    h.set_rule(node, match role {
+        .Switch => ".$name:checked { background-color: $color; }"
+        .Slider => ".$name > trough > highlight { background-color: $color; }"
+        .Meter => ".$name > trough > progress { background-color: $color; }"
+        .Check | .Radio => ".$name > check:checked, .$name > radio:checked { background-color: $color; }"
+        .Push => if h.nodes[node.to_u64()].bezel == .Filled { ".$name.suggested-action { background-color: $color; }" } else { ".$name { color: $color; }" }
+        .Segments => ".$name > button:checked { background-color: $color; color: white; }"
+        _ => ""
+    })
+}

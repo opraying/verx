@@ -1,0 +1,330 @@
+/// Pictures that are read row by row, so that one of any size needs only as much memory as what is made of it.
+namespace decoding
+
+/// Makes rows of red, green, blue and alpha smaller as they come: so many in each direction become one.
+struct Shrink { by: u64, wide: u64, high: u64, out_wide: u64, sums: Vec<u32>, rows: u64 = 0, dots: Vec<u8> }
+
+fn Shrink.of(wide: u64, high: u64, by: u64) -> Shrink {
+    let out = up(wide, by)
+    Shrink { by, wide, high, out_wide: out, sums: if by == 1 { [] } else { [0u32 for _ in 0..out * 5] }, dots: std.Vec.with_capacity<u8>(out * up(high, by) * 4) }
+}
+
+fn Shrink.take(mut s: Shrink, row: [u8]) {
+    s.rows += 1
+    if s.by == 1 { s.dots.push_bytes(row[0..s.wide * 4]); return }
+    let to: u64 = 0
+    let left = s.by
+    for x in 0..s.wide {
+        let a = row[x * 4 + 3].to_u32()
+        for c in 0u64..3 { s.sums[to + c] += row[x * 4 + c].to_u32() * a }
+        s.sums[to + 3] += a
+        s.sums[to + 4] += 1
+        left -= 1
+        if left == 0 { left = s.by; to += 5 }
+    }
+    if s.rows % s.by != 0 && s.rows != s.high { return }
+    for x in 0..s.out_wide {
+        let (at, a) = (x * 5, s.sums[x * 5 + 3])
+        for c in 0u64..3 { s.dots.push(if a == 0 { 0u8 } else { ((s.sums[at + c] + a / 2) / a).to_u8() }) }
+        s.dots.push(((a + s.sums[at + 4] / 2) / s.sums[at + 4]).to_u8())
+        for c in 0u64..5 { s.sums[at + c] = 0 }
+    }
+}
+
+/// By how much a picture may be made smaller, 1, 2, 4 and so on up to 64, without falling below what is asked for.
+fn smaller(wide: u64, high: u64, to_wide: u64, to_high: u64) -> u64 {
+    let by: u64 = 1
+    while by < 64 && up(wide, by * 2) >= to_wide && up(high, by * 2) >= to_high { by *= 2 }
+    by
+}
+
+/// What was packed with Deflate, a part at a time.
+struct Flow {
+    at: u64
+    held: u64 = 0
+    count: u64 = 0
+    /// What came out: the last 32768 are still needed for what follows.
+    out: Vec<u8> = []
+    /// What there was before those in `out`, and how much of all was taken.
+    gone: u64 = 0
+    taken: u64 = 0
+    lits: Many = Many.none()
+    dists: Many = Many.none()
+    /// 0 between two blocks, 1 in one with codes, 2 in one that is not packed.
+    state: u64 = 0
+    left: u64 = 0
+    last: bool = false
+    done: bool = false
+    bad: bool = false
+}
+
+/// The codes of a block, which lie the other way round in the file than those of a JPEG.
+struct Many { short: Vec<u32>, ends: [u32; 18], from: [i64; 18], says: Vec<u16> }
+
+fn Many.none() -> Many { Many { short: [], ends: [0; 18], from: [0; 18], says: [] } }
+
+const FAST: u64 = 10
+
+fn turned(v: u64, n: u64) -> u64 { let (out, rest): (u64, u64) = (0, v); for _ in 0..n { out = (out << 1) | (rest & 1); rest >>= 1 }; out }
+
+fn Many.of(sizes: [u8]) -> Many {
+    let counts: [u64; 17] = [0u64; 17]
+    for s in sizes { counts[s.to_u64()] += 1 }
+    counts[0] = 0
+    let next: [u64; 17] = [0u64; 17]
+    let c = Many { short: [0u32 for _ in 0..1u64 << FAST], ends: [0; 18], from: [0; 18], says: [] }
+    let (code, i): (u64, u64) = (0, 0)
+    for size in 1..16u64 {
+        next[size] = code
+        c.from[size] = i.to_i64() - code.to_i64()
+        code += counts[size]
+        i += counts[size]
+        c.ends[size] = std.num.min(code << (15 - size), 32768).to_u32()
+        code <<= 1
+    }
+    for size in 1..16u64 { for v in 0..sizes.len() { if sizes[v].to_u64() == size {
+        c.says.push(v.to_u16())
+        if size <= FAST && next[size] < 1u64 << size {
+            let k = turned(next[size], size)
+            while k < 1u64 << FAST { c.short[k] = (size * 65536 + v).to_u32(); k += 1u64 << size }
+        }
+        next[size] += 1
+    } } }
+    c
+}
+
+fn Flow.fill(mut f: Flow, b: [u8]) {
+    while f.count <= 56 {
+        if f.at < b.len() { f.held |= b[f.at].to_u64() << f.count } else if f.at > b.len() + 64 { f.bad = true }
+        f.at += 1
+        f.count += 8
+    }
+}
+
+fn Flow.bits(mut f: Flow, b: [u8], n: u64) -> u64 {
+    if f.count < n { f.fill(b) }
+    let v = f.held & ((1u64 << n) - 1)
+    f.held >>= n
+    f.count -= n
+    v
+}
+
+fn Flow.code(mut f: Flow, b: [u8], c: Many) -> u64 {
+    if f.count < 16 { f.fill(b) }
+    let e = c.short[f.held & ((1u64 << FAST) - 1)].to_u64()
+    if e != 0 {
+        f.held >>= e >> 16
+        f.count -= e >> 16
+        return e & 0xFFFF
+    }
+    let top = turned(f.held & 0x7FFF, 15)
+    for size in FAST + 1..16u64 {
+        if top < c.ends[size].to_u64() {
+            let i = (top >> (15 - size)).to_i64() + c.from[size]
+            f.held >>= size
+            f.count -= size
+            if i >= 0 && i.to_u64() < c.says.len() { return c.says[i.to_u64()].to_u64() }
+            break
+        }
+    }
+    f.bad = true
+    0
+}
+
+const LONG: [u16; 29] = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258]
+const LONG_BITS: [u8; 29] = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0]
+const FAR: [u16; 30] = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577]
+const FAR_BITS: [u8; 30] = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13]
+const ORDER: [u8; 19] = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+fn Flow.begin(mut f: Flow, b: [u8]) {
+    f.last = f.bits(b, 1) == 1
+    let kind = f.bits(b, 2)
+    if kind == 0 {
+        let _ = f.bits(b, f.count % 8)
+        let size = f.bits(b, 16)
+        if f.bits(b, 16) != size ^ 0xFFFF { f.bad = true; return }
+        f.left = size
+        f.state = 2
+        return
+    }
+    let sizes: Vec<u8> = []
+    if kind == 1 {
+        for i in 0..288u64 { sizes.push(if i < 144 { 8u8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 }) }
+        f.lits = Many.of(sizes)
+        f.dists = Many.of([5u8 for _ in 0..30u64])
+    } else if kind == 2 {
+        let (lits, dists, n) = (f.bits(b, 5) + 257, f.bits(b, 5) + 1, f.bits(b, 4) + 4)
+        let few = std.Vec.zeroed_u8(19)
+        for i in 0..n { few[ORDER[i].to_u64()] = f.bits(b, 3).to_u8() }
+        let codes = Many.of(few)
+        while sizes.len() < lits + dists && !f.bad {
+            let v = f.code(b, codes)
+            if v < 16 { sizes.push(v.to_u8()); continue }
+            let (many, what) = if v == 16 { (3 + f.bits(b, 2), if sizes.is_empty() { 0u8 } else { sizes[sizes.len() - 1] }) } else if v == 17 { (3 + f.bits(b, 3), 0u8) } else { (11 + f.bits(b, 7), 0u8) }
+            for _ in 0..many { sizes.push(what) }
+        }
+        if f.bad || sizes.len() != lits + dists { f.bad = true; return }
+        f.lits = Many.of(sizes[0..lits])
+        f.dists = Many.of(sizes[lits..lits + dists])
+    } else { f.bad = true; return }
+    f.state = 1
+}
+
+/// Makes `n` bytes ready that were not taken yet. False if there are no more, or it is damaged.
+fn Flow.ready(mut f: Flow, b: [u8], n: u64) -> bool {
+    if f.gone + f.out.len() - f.taken >= n { return true }
+    // Of what was taken only the last is kept.
+    let old = f.taken - f.gone
+    if old > 262144 {
+        f.out.drop_front(old - 32768)
+        f.gone += old - 32768
+    }
+    while f.gone + f.out.len() - f.taken < n {
+        if f.bad || f.done { return false }
+        if f.state == 0 { if f.last { f.done = true; return false }; f.begin(b); continue }
+        if f.state == 2 {
+            let some = std.num.min(f.left, 4096)
+            for _ in 0..some { let v = f.bits(b, 8); f.out.push(v.to_u8()) }
+            f.left -= some
+            if f.left == 0 { f.state = 0 }
+            continue
+        }
+        for _ in 0..1024u64 {
+            let v = f.symbol(b)
+            if v < 256 { f.out.push(v.to_u8()); continue }
+            if v == 256 { f.state = 0; break }
+            if v > 285 { f.bad = true; break }
+            let size = LONG[v - 257].to_u64() + f.bits(b, LONG_BITS[v - 257].to_u64())
+            let d = f.far(b)
+            if d > 29 { f.bad = true; break }
+            let back = FAR[d].to_u64() + f.bits(b, FAR_BITS[d].to_u64())
+            if back > f.out.len() { f.bad = true; break }
+            let from = f.out.len() - back
+            for i in 0..size { f.out.push(f.out[from + i]) }
+        }
+    }
+    true
+}
+
+fn Flow.symbol(mut f: Flow, b: [u8]) -> u64 {
+    if f.count < 16 { f.fill(b) }
+    let e = f.lits.short[f.held & ((1u64 << FAST) - 1)].to_u64()
+    if e == 0 { return f.slow(b, true) }
+    f.held >>= e >> 16
+    f.count -= e >> 16
+    e & 0xFFFF
+}
+
+fn Flow.far(mut f: Flow, b: [u8]) -> u64 {
+    if f.count < 16 { f.fill(b) }
+    let e = f.dists.short[f.held & ((1u64 << FAST) - 1)].to_u64()
+    if e == 0 { return f.slow(b, false) }
+    f.held >>= e >> 16
+    f.count -= e >> 16
+    e & 0xFFFF
+}
+
+fn Flow.slow(mut f: Flow, b: [u8], lits: bool) -> u64 {
+    let c = if lits { std.mem.replace(mut f.lits, Many.none()) } else { std.mem.replace(mut f.dists, Many.none()) }
+    let v = f.code(b, c)
+    if lits { f.lits = c } else { f.dists = c }
+    v
+}
+
+/// A PNG that `image` does not take because of its size, or because its end is missing, which stays clear. Those whose rows do not come one after the other are left out.
+fn read_long_png(b: [u8], by: u64) -> Option<image.Image> {
+    if b.len() < 33 { return .None }
+    let (wide, high, deep, kind) = (be(b, 16, 4), be(b, 20, 4), b[24].to_u64(), b[25])
+    let parts: u64 = match kind { 0u8 | 3u8 => 1, 2u8 => 3, 4u8 => 2, 6u8 => 4, _ => return .None }
+    if b[28] != 0 || wide == 0 || high == 0 || wide > 1 << 20 || high > 1 << 20 || !(deep == 8 || deep == 16 || (parts == 1 && (deep == 1 || deep == 2 || deep == 4))) { return .None }
+    let (packed, palette, clear): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    let at: u64 = 8
+    while at + 12 <= b.len() {
+        let (size, body) = (be(b, at, 4), at + 8)
+        if body + size > b.len() {
+            if at_is(b, at + 4, b"IDAT") { packed.push_bytes(b[body..b.len()]) }
+            break
+        }
+        if at_is(b, at + 4, b"IDAT") { packed.push_bytes(b[body..body + size]) }
+        if at_is(b, at + 4, b"PLTE") { palette = b[body..body + size].to_vec() }
+        if at_is(b, at + 4, b"tRNS") { clear = b[body..body + size].to_vec() }
+        if at_is(b, at + 4, b"IEND") { break }
+        at = body + size + 4
+    }
+    let (stride, step) = ((wide * parts * deep + 7) / 8, std.num.max(parts * deep / 8, 1))
+    let (row, above, line) = (std.Vec.zeroed_u8(stride), std.Vec.zeroed_u8(stride), std.Vec.zeroed_u8(wide * 4))
+    let (f, out) = (Flow { at: 2 }, Shrink.of(wide, high, by))
+    for y in 0..high {
+        let there = f.ready(packed, stride + 1)
+        let from = f.taken - f.gone
+        if !there || f.out[from] > 4 {
+            if y == 0 { return .None }
+            for i in 0..line.len() { line[i] = 0 }
+            for _ in y..high { out.take(line) }
+            break
+        }
+        let way = f.out[from]
+        for i in 0..stride { row[i] = f.out[from + 1 + i] }
+        f.taken += stride + 1
+        unfilter(way, step, mut row, above)
+        let _ = paint(row, wide, parts, deep, kind, palette, clear, mut line)?
+        out.take(line)
+        std.mem.swap(mut row, mut above)
+    }
+    .Some(image.Image { w: out.out_wide.to_u32(), h: up(high, by).to_u32(), pixels: out.dots })
+}
+
+/// Up to the end of the picture: some programs put more after it.
+fn png_only(b: [u8]) -> u64 {
+    let at: u64 = 8
+    while at + 12 <= b.len() {
+        let end = at + 12 + be(b, at, 4)
+        if end > b.len() || at_is(b, at + 4, b"IEND") { return std.num.min(end, b.len()) }
+        at = end
+    }
+    b.len()
+}
+
+fn unfilter(way: u8, step: u64, mut row: Vec<u8>, above: Vec<u8>) {
+    let n = row.len()
+    match way {
+        1u8 => for i in step..n { row[i] = row[i].wrapping_add(row[i - step]) }
+        2u8 => for i in 0..n { row[i] = row[i].wrapping_add(above[i]) }
+        3u8 => for i in 0..n { let left: u32 = if i >= step { row[i - step].to_u32() } else { 0 }; row[i] = row[i].wrapping_add(((left + above[i].to_u32()) / 2).to_u8()) }
+        4u8 => for i in 0..n {
+            let (a, up, c): (i32, i32, i32) = if i >= step { (row[i - step].to_i32(), above[i].to_i32(), above[i - step].to_i32()) } else { (0, above[i].to_i32(), 0) }
+            // `abs` would be a call for every byte.
+            let (p, q) = (up - c, a - c)
+            let r = p + q
+            let (pa, pb, pc) = (if p < 0 { -p } else { p }, if q < 0 { -q } else { q }, if r < 0 { -r } else { r })
+            row[i] = row[i].wrapping_add((if pa <= pb && pa <= pc { a } else if pb <= pc { up } else { c }).to_u8())
+        }
+        _ => {}
+    }
+}
+
+/// A row of a PNG as red, green, blue and alpha.
+fn paint(row: Vec<u8>, wide: u64, parts: u64, deep: u64, kind: u8, palette: Vec<u8>, clear: Vec<u8>, mut line: Vec<u8>) -> Option<()> {
+    let (most, wider) = ((1u64 << std.num.min(deep, 8)) - 1, deep / 8)
+    for x in 0..wide {
+        let to = x * 4
+        if parts == 1 {
+            let v = if deep == 16 { row[x * 2].to_u64() } else if deep == 8 { row[x].to_u64() } else { (row[x * deep / 8].to_u64() >> (8 - deep - x * deep % 8)) & most }
+            if kind == 3 {
+                if v * 3 + 3 > palette.len() { return .None }
+                for c in 0u64..3 { line[to + c] = palette[v * 3 + c] }
+                line[to + 3] = if v < clear.len() { clear[v] } else { 255u8 }
+            } else {
+                for c in 0u64..3 { line[to + c] = (v * 255 / most).to_u8() }
+                line[to + 3] = if clear.len() >= 2 && be(clear, 0, 2) == (if deep == 16 { be(row, x * 2, 2) } else { v }) { 0u8 } else { 255 }
+            }
+            continue
+        }
+        let at = x * parts * wider
+        if parts == 2 { for c in 0u64..3 { line[to + c] = row[at] }; line[to + 3] = row[at + wider]; continue }
+        for c in 0u64..3 { line[to + c] = row[at + c * wider] }
+        line[to + 3] = if parts == 4 { row[at + 3 * wider] } else if clear.len() >= 6 && be(clear, 0, 2) == be(row, at, wider) && be(clear, 2, 2) == be(row, at + wider, wider) && be(clear, 4, 2) == be(row, at + 2 * wider, wider) { 0u8 } else { 255 }
+    }
+    .Some(())
+}

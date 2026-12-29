@@ -1,0 +1,1150 @@
+/// Pure-Blood host-agnostic retained-tree reconciler (`LiveTree`).
+/// Ported and adapted from `opraying/reconciler/Reconciler/reconciler.mbt`.
+///
+/// Features:
+/// - O(N log N) LIS keyed diff via `reactive.lis_stay_mask` (minimal host moves)
+/// - Common prefix & suffix fast scan
+/// - Incremental prop diff + controlled-widget echo-back guard
+/// - `keep_alive` subtree parking / revival / eviction
+/// - `portal_target` redirection & named `slot` placement
+/// - Container elision (`is_virtual`)
+/// - Auto-blur on unmount
+/// - Batched reactive `RowPosition` updates via `reactive.Topology` + `reactive.Store<i32>`
+namespace reconciler
+
+priv struct LiveNode {
+    id: u32,
+    host_node: Option<u32>,
+    is_virtual: bool,
+    kind: Kind,
+    key: Option<u64>,
+    ref_name: Option<str>,
+    keep_alive: bool,
+    slot: Option<str>,
+    portal_target: Option<u32>,
+    tab_index: Option<i32>,
+    lifecycle: LifecycleState,
+    props: Vec<PropEntry>,
+    children: Vec<u32>,
+    parent: Option<u32>,
+    row_pos: Option<RowPosition>,
+    /// Parked `keep_alive` children, revived by key.
+    kept: Vec<u32>,
+}
+
+/// Arena-backed retained tree reconciled against any `Host`.
+pub struct LiveTree {
+    root_host: u32,
+    root_id: Option<u32>,
+    nodes: Vec<Option<LiveNode>>,
+    free: Vec<u32>,
+    /// Parked former roots.
+    root_kept: Vec<u32>,
+    kept_count: u64,
+    refs: Map<str, u32>,
+    focused_host: Option<u32>,
+    last_mutations: u64,
+    pending_patches: u64,
+    duplicates: Vec<DuplicateKey>,
+    /// Host nodes of portals mounted in this commit, with the parent they went to; of several one inside the
+    /// other the outermost. Whatever holds them and has the same parent goes before them.
+    fresh_portals: Vec<(u32, u32)>,
+    pos_topo: reactive.Topology,
+    pos_store: reactive.Store<i32>,
+    /// A node was to be the `Same`, and there is none.
+    lost: bool,
+    changed: Vec<u64>,
+}
+
+pub fn LiveTree.new(root_host: u32) -> LiveTree {
+    LiveTree {
+        root_host,
+        root_id: .None,
+        nodes: [],
+        free: [],
+        root_kept: [],
+        kept_count: 0,
+        refs: Map.new(),
+        focused_host: .None,
+        last_mutations: 0,
+        pending_patches: 0,
+        duplicates: [],
+        fresh_portals: [],
+        pos_topo: reactive.Topology.new(),
+        pos_store: reactive.Store.new(),
+        lost: false,
+        changed: [],
+    }
+}
+
+pub fn LiveTree.is_quiet_frame(t: LiveTree) -> bool {
+    quiet_frame_check(t.last_mutations, t.pending_patches)
+}
+
+/// Keys that became duplicates since the last call. Each pair is reported once, when it appears.
+pub fn LiveTree.take_duplicates(mut t: LiveTree) -> Vec<DuplicateKey> {
+    std.mem.take(mut t.duplicates)
+}
+
+/// Whether a node that was to be the `Same` was not there, since the last call. It is empty now: declare everything in full.
+pub fn LiveTree.take_lost(mut t: LiveTree) -> bool { std.mem.replace(mut t.lost, false) }
+/// The keys of the nodes that said `Check` and were not the same, since the last call.
+pub fn LiveTree.take_changed(mut t: LiveTree) -> Vec<u64> { std.mem.take(mut t.changed) }
+/// For whoever keeps the tree in another way.
+pub fn LiveTree.note(mut t: LiveTree, lost: bool, move changed: Vec<u64>) { t.lost = t.lost || lost; for k in changed { t.changed.push(k) } }
+
+pub fn LiveTree.set_focused_host(mut t: LiveTree, node: Option<u32>) {
+    t.focused_host = node
+}
+
+pub fn LiveTree.lookup_ref(t: LiveTree, name: str) -> Option<u32> {
+    let .Some(lid) = t.refs.lookup(name) else { return .None }
+    let idx = lid.to_u64()
+    if (idx >= t.nodes.len()) {
+        return .None
+    }
+    match t.nodes[idx] {
+        .Some(n) => n.host_node
+        .None => .None
+    }
+}
+
+pub fn LiveTree.stats(t: LiveTree) -> TreeStats {
+    let total_live: u64 = 0
+    let materialized: u64 = 0
+    let virtual_cnt: u64 = 0
+    let pos_owners: u64 = 0
+    for i in 0..t.nodes.len() {
+        if (t.nodes[i] is .Some(n)) {
+            if (n.lifecycle != .Disposed) {
+                total_live += 1
+                if (n.is_virtual) {
+                    virtual_cnt += 1
+                } else {
+                    materialized += 1
+                }
+                if (n.row_pos is .Some(_)) {
+                    pos_owners += 1
+                }
+            }
+        }
+    }
+    TreeStats {
+        total_live_nodes: total_live,
+        materialized_nodes: materialized,
+        virtual_nodes: virtual_cnt,
+        kept_subtrees: t.kept_count,
+        active_refs: t.refs.len(),
+        pending_patches: t.pending_patches,
+        active_pos_owners: pos_owners,
+    }
+}
+
+// ============================================================================
+// Internal arena helpers
+// ============================================================================
+
+priv fn alloc_live(mut t: LiveTree, move node: LiveNode) -> u32 {
+    if (t.free.len() > 0) {
+        let id = t.free.pop() catch { NotFound { .. } => 0u32 }
+        let idx = id.to_u64()
+        t.nodes[idx] = .Some(LiveNode {
+            id,
+            host_node: node.host_node,
+            is_virtual: node.is_virtual,
+            kind: node.kind,
+            key: node.key,
+            ref_name: node.ref_name,
+            keep_alive: node.keep_alive,
+            slot: node.slot,
+            portal_target: node.portal_target,
+            tab_index: node.tab_index,
+            lifecycle: node.lifecycle,
+            props: node.props,
+            children: node.children,
+            parent: node.parent,
+            row_pos: node.row_pos,
+            kept: node.kept,
+        })
+        id
+    } else {
+        let id = t.nodes.len().to_u32()
+        t.nodes.push(.Some(LiveNode {
+            id,
+            host_node: node.host_node,
+            is_virtual: node.is_virtual,
+            kind: node.kind,
+            key: node.key,
+            ref_name: node.ref_name,
+            keep_alive: node.keep_alive,
+            slot: node.slot,
+            portal_target: node.portal_target,
+            tab_index: node.tab_index,
+            lifecycle: node.lifecycle,
+            props: node.props,
+            children: node.children,
+            parent: node.parent,
+            row_pos: node.row_pos,
+            kept: node.kept,
+        }))
+        id
+    }
+}
+
+/// Host node that `lid`'s children are inserted into.
+priv fn host_parent_of(t: LiveTree, lid: u32) -> u32 {
+    let .Some(n) = t.nodes[lid.to_u64()] else { return t.root_host }
+    if (n.host_node is .Some(hn)) { return hn }
+    if (n.portal_target is .Some(pt)) { return pt }
+    match n.parent {
+        .Some(pid) => host_parent_of(t, pid)
+        .None => t.root_host
+    }
+}
+
+/// First host node among `ids[from..]`, or `fallback` past the end.
+priv fn first_host_from(t: LiveTree, ids: [u32], from: u64, fallback: Option<u32>) -> Option<u32> {
+    for i in from..ids.len() {
+        if (first_host_node(t, ids[i]) is .Some(hn)) { return .Some(hn) }
+    }
+    fallback
+}
+
+priv fn is_live_virtual(t: LiveTree, lid: u32) -> bool {
+    match t.nodes[lid.to_u64()] {
+        .Some(n) => n.is_virtual
+        .None => false
+    }
+}
+
+priv fn first_host_node(t: LiveTree, lid: u32) -> Option<u32> {
+    let idx = lid.to_u64()
+    if (idx >= t.nodes.len()) {
+        return .None
+    }
+    let .Some(n) = t.nodes[idx] else { return .None }
+    if (n.portal_target is .Some(_)) {
+        return .None
+    }
+    if (!n.is_virtual) {
+        return n.host_node
+    }
+    for i in 0..n.children.len() {
+        if (first_host_node(t, n.children[i]) is .Some(h)) {
+            return .Some(h)
+        }
+    }
+    .None
+}
+
+priv fn insert_live_into_parent<H: Host>(
+    t: LiveTree,
+    mut host: H,
+    parent_host: u32,
+    lid: u32,
+    anchor: Option<u32>,
+) -> u64 {
+    let idx = lid.to_u64()
+    if (idx >= t.nodes.len()) {
+        return 0
+    }
+    let .Some(n) = t.nodes[idx] else { return 0 }
+    if (n.portal_target is .Some(_)) {
+        return 0
+    }
+    if (!n.is_virtual) {
+        let .Some(hn) = n.host_node else { return 0 }
+        match n.slot {
+            .Some(slot_name) => host.insert_slot(parent_host, slot_name.clone(), hn, anchor)
+            .None => host.insert_before(parent_host, hn, anchor)
+        }
+        1
+    } else {
+        let mutations: u64 = 0
+        for i in 0..n.children.len() {
+            mutations += insert_live_into_parent(t, mut host, parent_host, n.children[i], anchor)
+        }
+        mutations
+    }
+}
+
+/// Take `lid` out of the host without destroying it, along with every portal inside it.
+priv fn detach_live<H: Host>(mut t: LiveTree, mut host: H, parent_host: u32, lid: u32) {
+    let .Some(n) = t.nodes[lid.to_u64()] else { return }
+    let target = n.portal_target ?? parent_host
+    let host_node = n.host_node
+    let children = n.children.clone()
+    if (host_node is .Some(hn)) {
+        detach_portals(mut t, mut host, children.view_of())
+        host.remove(target, hn)
+        t.last_mutations += 1
+    } else {
+        for i in 0..children.len() { detach_live(mut t, mut host, target, children[i]) }
+    }
+}
+
+priv fn detach_portals<H: Host>(mut t: LiveTree, mut host: H, ids: [u32]) {
+    for i in 0..ids.len() {
+        let .Some(n) = t.nodes[ids[i].to_u64()] else { continue }
+        if (n.portal_target is .Some(pt)) {
+            detach_live(mut t, mut host, pt, ids[i])
+        } else {
+            let children = n.children.clone()
+            detach_portals(mut t, mut host, children.view_of())
+        }
+    }
+}
+
+/// Put a detached `lid` back, along with every portal inside it.
+priv fn attach_live<H: Host>(mut t: LiveTree, mut host: H, parent_host: u32, lid: u32, anchor: Option<u32>) {
+    let .Some(n) = t.nodes[lid.to_u64()] else { return }
+    let is_portal = n.portal_target is .Some(_)
+    let target = n.portal_target ?? parent_host
+    let at: Option<u32> = if (is_portal) { .None } else { anchor }
+    let host_node = n.host_node
+    let children = n.children.clone()
+    if (host_node is .Some(hn)) {
+        insert_host_node(mut host, target, n.slot, hn, at)
+        t.last_mutations += 1
+        attach_portals(mut t, mut host, children.view_of())
+    } else {
+        for i in 0..children.len() { attach_live(mut t, mut host, target, children[i], at) }
+    }
+}
+
+priv fn attach_portals<H: Host>(mut t: LiveTree, mut host: H, ids: [u32]) {
+    for i in 0..ids.len() {
+        let .Some(n) = t.nodes[ids[i].to_u64()] else { continue }
+        if (n.portal_target is .Some(pt)) {
+            attach_live(mut t, mut host, pt, ids[i], .None)
+        } else {
+            let children = n.children.clone()
+            attach_portals(mut t, mut host, children.view_of())
+        }
+    }
+}
+
+priv fn insert_host_node<H: Host>(mut host: H, parent: u32, slot: Option<str>, node: u32, anchor: Option<u32>) {
+    match slot {
+        .Some(name) => host.insert_slot(parent, name.clone(), node, anchor)
+        .None => host.insert_before(parent, node, anchor)
+    }
+}
+
+/// Move the host nodes under `ids` between host parents, keeping their native state.
+priv fn reparent_live<H: Host>(mut t: LiveTree, mut host: H, from: u32, to: u32, ids: [u32], anchor: Option<u32>) {
+    for i in 0..ids.len() {
+        let .Some(n) = t.nodes[ids[i].to_u64()] else { continue }
+        if (n.portal_target is .Some(_)) { continue }
+        if (n.host_node is .Some(hn)) {
+            host.remove(from, hn)
+            insert_host_node(mut host, to, n.slot, hn, anchor)
+            t.last_mutations += 2
+        } else {
+            let children = n.children.clone()
+            reparent_live(mut t, mut host, from, to, children.view_of(), anchor)
+        }
+    }
+}
+
+/// Parked subtrees drop their refs and focus; reviving registers the refs again.
+priv fn set_subtree_active<H: Host>(mut t: LiveTree, mut host: H, lid: u32, active: bool) {
+    let .Some(n) = t.nodes[lid.to_u64()] else { return }
+    let host_node = n.host_node
+    let ref_name: Option<str> = match n.ref_name { .Some(rn) => .Some(rn.clone()), .None => .None }
+    let children = n.children.clone()
+    if (ref_name is .Some(rn)) {
+        if (active) {
+            t.refs.insert(rn, lid)
+        } else {
+            drop_ref(mut t, rn, lid)
+        }
+    }
+    if (!active) { blur_node(mut t, mut host, host_node) }
+    for i in 0..children.len() { set_subtree_active(mut t, mut host, children[i], active) }
+}
+
+/// Remove `name` only while it still points at `lid`.
+priv fn drop_ref(mut t: LiveTree, name: str, lid: u32) {
+    if (t.refs.lookup(name) == .Some(lid)) {
+        let _ = t.refs.remove(name)
+    }
+}
+
+priv fn blur_node<H: Host>(mut t: LiveTree, mut host: H, host_node: Option<u32>) {
+    if (host_node is .Some(hn) && t.focused_host == .Some(hn)) {
+        host.blur(hn)
+        t.focused_host = .None
+        t.last_mutations += 1
+    }
+}
+
+priv fn push_kept(mut t: LiveTree, parent: Option<u32>, lid: u32) {
+    t.kept_count += 1
+    if (parent is .Some(pid)) {
+        if (std.mem.replace(mut t.nodes[pid.to_u64()], .None) is .Some(pn)) {
+            pn.kept.push(lid)
+            t.nodes[pid.to_u64()] = .Some(pn)
+        }
+    } else {
+        t.root_kept.push(lid)
+    }
+}
+
+/// Remove and return the parked child of `parent` with `key`.
+priv fn take_kept(mut t: LiveTree, parent: Option<u32>, key: u64) -> Option<u32> {
+    if (t.kept_count == 0) { return .None }
+    let ids: Vec<u32> = match parent {
+        .Some(pid) => match t.nodes[pid.to_u64()] {
+            .Some(pn) => pn.kept.clone()
+            .None => []
+        }
+        .None => t.root_kept.clone()
+    }
+    let found: Option<u32> = .None
+    let rest: Vec<u32> = []
+    for i in 0..ids.len() {
+        let hit = match t.nodes[ids[i].to_u64()] {
+            .Some(n) => n.key == .Some(key)
+            .None => false
+        }
+        if (hit) { found = .Some(ids[i]) } else { rest.push(ids[i]) }
+    }
+    if (found is .None) { return .None }
+    t.kept_count -= 1
+    if (parent is .Some(pid)) {
+        if (std.mem.replace(mut t.nodes[pid.to_u64()], .None) is .Some(pn)) {
+            pn.kept = rest
+            t.nodes[pid.to_u64()] = .Some(pn)
+        }
+    } else {
+        t.root_kept = rest
+    }
+    found
+}
+
+priv fn find_prop(props: [PropEntry], name: Prop) -> Option<u64> {
+    for i in 0..props.len() {
+        if (props[i].name == name) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+// ============================================================================
+// Mount / Patch / Unmount / Park / Revive
+// ============================================================================
+
+priv fn mount_node<H: Host>(
+    mut t: LiveTree,
+    mut host: H,
+    parent_lid: Option<u32>,
+    parent_host: u32,
+    anchor: Option<u32>,
+    move spec: SpecNode,
+) -> u32 {
+    if (spec.again == .Same) { t.lost = true }
+    if (spec.keep_alive) {
+        if (spec.key is .Some(k)) {
+            if (take_kept(mut t, parent_lid, k) is .Some(kept_lid)) {
+                let same = match t.nodes[kept_lid.to_u64()] {
+                    .Some(kn) => same_identity(kn, spec)
+                    .None => false
+                }
+                if (same) {
+                    set_lifecycle(mut t, kept_lid, .Revive)
+                    attach_live(mut t, mut host, parent_host, kept_lid, anchor)
+                    set_subtree_active(mut t, mut host, kept_lid, true)
+                    patch_node(mut t, mut host, kept_lid, anchor, move spec)
+                    return kept_lid
+                }
+                unmount_live(mut t, mut host, parent_host, kept_lid, .Parked)
+            }
+        }
+    }
+
+    let is_virt = host.is_virtual(spec.kind, spec.props.view_of())
+    let host_node: Option<u32> = if (is_virt) {
+        .None
+    } else {
+        let hn = host.create(spec.kind)
+        t.last_mutations += 1
+        .Some(hn)
+    }
+
+    if (host_node is .Some(hn)) {
+        for i in 0..spec.props.len() {
+            host.set_prop(hn, spec.props[i].name, spec.props[i].value.clone_val())
+            t.last_mutations += 1
+        }
+    }
+
+    let target_parent_host = spec.portal_target ?? parent_host
+    let target_anchor: Option<u32> = if (spec.portal_target is .Some(_)) { .None } else { anchor }
+    // Children of an elided container land where the container would.
+    let child_parent_host = host_node ?? target_parent_host
+    let child_anchor: Option<u32> = if (is_virt) { target_anchor } else { .None }
+
+    let lid = alloc_live(mut t, LiveNode {
+        id: 0u32,
+        host_node,
+        is_virtual: is_virt,
+        kind: spec.kind,
+        key: spec.key,
+        ref_name: spec.ref_name.clone(),
+        keep_alive: spec.keep_alive,
+        slot: spec.slot.clone(),
+        portal_target: spec.portal_target,
+        tab_index: spec.tab_index,
+        lifecycle: .Mounted,
+        props: spec.props,
+        children: [],
+        parent: parent_lid,
+        row_pos: .None,
+        kept: [],
+    })
+
+    if (spec.ref_name is .Some(rn)) {
+        t.refs.insert(rn, lid)
+    }
+
+    let inside = t.fresh_portals.len()
+    let child_ids: Vec<u32> = Vec.with_capacity(spec.children.len())
+    let child_specs = spec.children
+    note_duplicates(mut t, child_parent_host, keys_of(child_specs.view_of()).view_of(), 0, child_specs.len())
+    let rev_specs: Vec<SpecNode> = Vec.with_capacity(child_specs.len())
+    while (child_specs.len() > 0) {
+        let cs = child_specs.pop() catch { NotFound { .. } => break }
+        rev_specs.push(cs)
+    }
+    while (rev_specs.len() > 0) {
+        let cs = rev_specs.pop() catch { NotFound { .. } => break }
+        let cid = mount_node(mut t, mut host, .Some(lid), child_parent_host, child_anchor, move cs)
+        child_ids.push(cid)
+    }
+
+    if (std.mem.replace(mut t.nodes[lid.to_u64()], .None) is .Some(ln)) {
+        ln.children = child_ids
+        t.nodes[lid.to_u64()] = .Some(ln)
+    }
+    sync_row_positions(mut t, lid)
+
+    if (host_node is .Some(hn)) {
+        // Portals inside are in their parent already; what holds them goes under them.
+        let first = take_portals_into(mut t, inside, target_parent_host)
+        let at = if (target_anchor is .Some(_)) { target_anchor } else { first }
+        insert_host_node(mut host, target_parent_host, spec.slot, hn, at)
+        t.last_mutations += 1
+        if (spec.portal_target is .Some(_) || first is .Some(_)) { t.fresh_portals.push((target_parent_host, hn)) }
+    }
+    lid
+}
+
+/// Forget the portals noted since `from` that went to `parent`, and give the first of them.
+priv fn take_portals_into(mut t: LiveTree, from: u64, parent: u32) -> Option<u32> {
+    let first: Option<u32> = .None
+    let kept = from
+    for i in from..t.fresh_portals.len() {
+        let (to, node) = t.fresh_portals[i]
+        if (to != parent) {
+            t.fresh_portals[kept] = (to, node)
+            kept += 1
+        } else if (first is .None) {
+            first = .Some(node)
+        }
+    }
+    t.fresh_portals.truncate(kept)
+    first
+}
+
+priv fn set_lifecycle(mut t: LiveTree, lid: u32, event: LifecycleEvent) {
+    let idx = lid.to_u64()
+    if (std.mem.replace(mut t.nodes[idx], .None) is .Some(n)) {
+        n.lifecycle = lifecycle_next(n.lifecycle, event)
+        t.nodes[idx] = .Some(n)
+    }
+}
+
+/// How the host node above an unmounting node is going away.
+@derive(Eq, Copy)
+priv enum Teardown {
+    /// The host parent stays: remove, then destroy.
+    Attached,
+    /// Already out of the host, or its host parent is being destroyed too: destroy only.
+    Detached,
+    /// The host took the subtree for an exit animation and owns its nodes.
+    Retired,
+    /// A parked subtree: its portals were detached when it was parked.
+    Parked,
+}
+
+priv fn unmount_live<H: Host>(mut t: LiveTree, mut host: H, parent_host: u32, lid: u32, above: Teardown) {
+    let .Some(node) = std.mem.replace(mut t.nodes[lid.to_u64()], .None) else { return }
+    let children = node.children
+    let kept = node.kept
+    let host_node = node.host_node
+    let target = node.portal_target ?? parent_host
+    // A portal lives in another host parent, so its ancestors' teardown does not cover it.
+    let mode: Teardown = if (node.portal_target is .Some(_) && above != .Parked) { .Attached } else { above }
+    blur_node(mut t, mut host, host_node)
+    if (node.ref_name is .Some(rn)) { drop_ref(mut t, rn, lid) }
+    if (node.row_pos is .Some(rp)) {
+        t.pos_topo.drop_handle(rp.index)
+        t.pos_topo.drop_handle(rp.count)
+        t.pos_store.clear(rp.index)
+        t.pos_store.clear(rp.count)
+    }
+    for i in 0..kept.len() {
+        t.kept_count -= 1
+        unmount_live(mut t, mut host, target, kept[i], .Parked)
+    }
+    t.free.push(lid)
+
+    if (host_node is .Some(hn)) {
+        if (mode != .Retired && mode != .Parked) {
+            if (host.will_unmount(hn)) { mode = .Retired }
+        }
+        let below: Teardown = match mode {
+            .Attached | .Detached => .Detached
+            .Retired => .Retired
+            .Parked => .Parked
+        }
+        for i in 0..children.len() { unmount_live(mut t, mut host, hn, children[i], below) }
+        if (mode == .Retired) { return }
+        if (mode == .Attached) {
+            host.remove(target, hn)
+            t.last_mutations += 1
+        }
+        host.destroy(hn)
+        t.last_mutations += 1
+    } else {
+        for i in 0..children.len() { unmount_live(mut t, mut host, target, children[i], mode) }
+    }
+}
+
+priv fn unmount_or_park<H: Host>(mut t: LiveTree, mut host: H, parent_host: u32, lid: u32) {
+    let .Some(n) = t.nodes[lid.to_u64()] else { return }
+    if (n.keep_alive && n.key is .Some(k)) {
+        let parent = n.parent
+        let key = k
+        // One parked subtree per key: the newer one replaces it.
+        if (take_kept(mut t, parent, key) is .Some(stale)) {
+            unmount_live(mut t, mut host, parent_host, stale, .Parked)
+        }
+        set_subtree_active(mut t, mut host, lid, false)
+        detach_live(mut t, mut host, parent_host, lid)
+        set_lifecycle(mut t, lid, .Park)
+        push_kept(mut t, parent, lid)
+        return
+    }
+    unmount_live(mut t, mut host, parent_host, lid, .Attached)
+}
+
+priv fn patch_props<H: Host>(
+    mut t: LiveTree,
+    mut host: H,
+    host_node: u32,
+    old_props: [PropEntry],
+    new_props: [PropEntry],
+) {
+    for i in 0..old_props.len() {
+        let name = old_props[i].name
+        if (find_prop(new_props, name) is .None) {
+            host.remove_prop(host_node, name)
+            t.last_mutations += 1
+        }
+    }
+    for i in 0..new_props.len() {
+        let name = new_props[i].name
+        let next_val = new_props[i].value
+        match find_prop(old_props, name) {
+            .Some(oi) => {
+                if (old_props[oi].value != next_val) {
+                    host.set_prop(host_node, name, next_val.clone_val())
+                    t.last_mutations += 1
+                }
+            }
+            .None => {
+                host.set_prop(host_node, name, next_val.clone_val())
+                t.last_mutations += 1
+            }
+        }
+    }
+}
+
+priv fn same_identity(n: LiveNode, spec: SpecNode) -> bool {
+    n.kind == spec.kind && n.key == spec.key && n.slot == spec.slot && n.portal_target == spec.portal_target
+}
+
+priv fn sync_row_positions(mut t: LiveTree, parent_lid: u32) {
+    let pidx = parent_lid.to_u64()
+    if (pidx >= t.nodes.len()) {
+        return
+    }
+    let child_ids: Vec<u32> = match t.nodes[pidx] {
+        .Some(pn) => pn.children.clone()
+        .None => return
+    }
+    let count = child_ids.len().to_i32()
+    t.pos_topo.begin_batch()
+    for i in 0..child_ids.len() {
+        let cid = child_ids[i]
+        let cidx = cid.to_u64()
+        let existing_rp: Option<RowPosition> = match t.nodes[cidx] {
+            .Some(cn) => cn.row_pos
+            .None => continue
+        }
+        if (existing_rp is .Some(rp)) {
+            let prev_i = t.pos_store.peek_cloned(t.pos_topo, rp.index) ?? -1
+            let prev_c = t.pos_store.peek_cloned(t.pos_topo, rp.count) ?? -1
+            if (row_position_stale(prev_i, i.to_i32(), prev_c, count)) {
+                let _ = t.pos_store.set(mut t.pos_topo, rp.index, i.to_i32())
+                let _ = t.pos_store.set(mut t.pos_topo, rp.count, count)
+            }
+        } else {
+            let idx_h = t.pos_store.signal(mut t.pos_topo, i.to_i32())
+            let cnt_h = t.pos_store.signal(mut t.pos_topo, count)
+            if (std.mem.replace(mut t.nodes[cidx], .None) is .Some(cn)) {
+                cn.row_pos = .Some(RowPosition { index: idx_h, count: cnt_h })
+                t.nodes[cidx] = .Some(cn)
+            }
+        }
+    }
+    let _ = t.pos_topo.end_batch()
+}
+
+/// `anchor` is the host node after `lid`; only elided containers use it.
+priv fn patch_node<H: Host>(mut t: LiveTree, mut host: H, lid: u32, anchor: Option<u32>, move spec: SpecNode) {
+    if (spec.again == .Same) { return }
+    let before = t.last_mutations
+    let check: Option<u64> = if (spec.again == .Check) { spec.key } else { .None }
+    sync_materialization(mut t, mut host, lid, anchor, spec)
+    let idx = lid.to_u64()
+    let .Some(old_node) = std.mem.replace(mut t.nodes[idx], .None) else { return }
+
+    if (old_node.ref_name != spec.ref_name) {
+        if (old_node.ref_name is .Some(old_rn)) {
+            drop_ref(mut t, old_rn, lid)
+        }
+        if (spec.ref_name is .Some(new_rn)) {
+            t.refs.insert(new_rn.clone(), lid)
+        }
+    }
+
+    if (old_node.host_node is .Some(hn)) {
+        patch_props(mut t, mut host, hn, old_node.props.view_of(), spec.props.view_of())
+    }
+
+    let tail: Option<u32> = if (old_node.is_virtual && old_node.portal_target is .None) { anchor } else { .None }
+    let old_children = old_node.children
+    old_node.props = spec.props
+    old_node.ref_name = spec.ref_name
+    old_node.tab_index = spec.tab_index
+    old_node.keep_alive = spec.keep_alive
+    old_node.children = []
+    t.nodes[idx] = .Some(old_node)
+
+    let child_parent_host = host_parent_of(t, lid)
+    let next_children = reconcile_children(mut t, mut host, lid, child_parent_host, tail, move old_children, move spec.children)
+    if (std.mem.replace(mut t.nodes[idx], .None) is .Some(cur2)) {
+        cur2.children = next_children
+        t.nodes[idx] = .Some(cur2)
+    }
+    sync_row_positions(mut t, lid)
+    if (check is .Some(k) && t.last_mutations != before) { t.changed.push(k) }
+}
+
+/// Create or drop `lid`'s own host node when the host's elision answer changed.
+/// Children move across, so they keep focus and native state.
+priv fn sync_materialization<H: Host>(mut t: LiveTree, mut host: H, lid: u32, anchor: Option<u32>, spec: SpecNode) {
+    let idx = lid.to_u64()
+    let .Some(n) = t.nodes[idx] else { return }
+    let next_virtual = host.is_virtual(spec.kind, spec.props.view_of())
+    if (next_virtual == n.is_virtual) { return }
+    let children = n.children.clone()
+    let outer = match n.portal_target {
+        .Some(pt) => pt
+        .None => match n.parent {
+            .Some(pid) => host_parent_of(t, pid)
+            .None => t.root_host
+        }
+    }
+    let at: Option<u32> = if (n.portal_target is .Some(_)) { .None } else { anchor }
+    let next_host: Option<u32> = if (next_virtual) {
+        if (n.host_node is .Some(hn)) {
+            reparent_live(mut t, mut host, hn, outer, children.view_of(), .Some(hn))
+            blur_node(mut t, mut host, .Some(hn))
+            host.remove(outer, hn)
+            host.destroy(hn)
+            t.last_mutations += 2
+        }
+        .None
+    } else {
+        let hn = host.create(spec.kind)
+        insert_host_node(mut host, outer, spec.slot, hn, first_host_from(t, children.view_of(), 0, at))
+        t.last_mutations += 2
+        reparent_live(mut t, mut host, outer, hn, children.view_of(), .None)
+        .Some(hn)
+    }
+    if (std.mem.replace(mut t.nodes[idx], .None) is .Some(cur)) {
+        cur.is_virtual = next_virtual
+        cur.host_node = next_host
+        // A new host node has none of the props yet.
+        cur.props = []
+        t.nodes[idx] = .Some(cur)
+    }
+}
+
+/// Note the pairs of equal keys in `keys` with at least one child in `from..to`; the rest were
+/// there before.
+priv fn note_duplicates(mut t: LiveTree, parent: u32, keys: [Option<u64>], from: u64, to: u64) {
+    if (from >= to || keys.len() < 2) { return }
+    // Short lists are the common case, and a map would cost more than looking.
+    let seen: Map<u64, u64> = Map.new()
+    let short = keys.len() <= 16
+    for i in 0..keys.len() {
+        let .Some(key) = keys[i] else { continue }
+        let earlier: Option<u64> = if (short) { first_with(keys, i, key) } else { seen.lookup(key) }
+        if (earlier is .Some(first)) {
+            let is_new = (i >= from && i < to) || (first >= from && first < to)
+            if (is_new) { t.duplicates.push(DuplicateKey { parent, key, first, second: i }) }
+        } else if (!short) {
+            seen.insert(key, i)
+        }
+    }
+}
+
+priv fn first_with(keys: [Option<u64>], end: u64, key: u64) -> Option<u64> {
+    for i in 0..end {
+        if (keys[i] == .Some(key)) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn keys_of(specs: [SpecNode]) -> Vec<Option<u64>> {
+    let keys: Vec<Option<u64>> = Vec.with_capacity(specs.len())
+    for s in specs { keys.push(s.key) }
+    keys
+}
+
+/// `tail` is the host node after the whole child list.
+priv fn reconcile_children<H: Host>(
+    mut t: LiveTree,
+    mut host: H,
+    parent_lid: u32,
+    parent_host: u32,
+    tail: Option<u32>,
+    move old_children: Vec<u32>,
+    move new_specs: Vec<SpecNode>,
+) -> Vec<u32> {
+    let old_len = old_children.len()
+    let new_len = new_specs.len()
+    let spec_slots: Vec<Option<SpecNode>> = Vec.with_capacity(new_len)
+    let rev: Vec<SpecNode> = Vec.with_capacity(new_len)
+    while (new_specs.len() > 0) {
+        let sp = new_specs.pop() catch { NotFound { .. } => break }
+        rev.push(sp)
+    }
+    while (rev.len() > 0) {
+        let sp = rev.pop() catch { NotFound { .. } => break }
+        spec_slots.push(.Some(sp))
+    }
+
+    let out: Vec<u32> = Vec.with_capacity(new_len)
+    for _ in 0..new_len {
+        out.push(0u32)
+    }
+
+    // 1. Common prefix scan.
+    let old_start: u64 = 0
+    let new_start: u64 = 0
+    while (old_start < old_len && new_start < new_len) {
+        let oid = old_children[old_start]
+        let same = match (t.nodes[oid.to_u64()], spec_slots[new_start]) {
+            (.Some(on), .Some(ns)) => same_identity(on, ns)
+            _ => false
+        }
+        if (!same) {
+            break
+        }
+        let .Some(sp) = std.mem.replace(mut spec_slots[new_start], .None) else { break }
+        let after: Option<u32> = if (is_live_virtual(t, oid)) { first_host_from(t, old_children.view_of(), old_start + 1, tail) } else { tail }
+        patch_node(mut t, mut host, oid, after, move sp)
+        out[new_start] = oid
+        old_start += 1
+        new_start += 1
+    }
+
+    // 2. Common suffix scan.
+    let old_end = old_len
+    let new_end = new_len
+    while (old_end > old_start && new_end > new_start) {
+        let oid = old_children[old_end - 1]
+        let same = match (t.nodes[oid.to_u64()], spec_slots[new_end - 1]) {
+            (.Some(on), .Some(ns)) => same_identity(on, ns)
+            _ => false
+        }
+        if (!same) {
+            break
+        }
+        let .Some(sp) = std.mem.replace(mut spec_slots[new_end - 1], .None) else { break }
+        let after: Option<u32> = if (is_live_virtual(t, oid)) { first_host_from(t, out.view_of(), new_end, tail) } else { tail }
+        patch_node(mut t, mut host, oid, after, move sp)
+        out[new_end - 1] = oid
+        old_end -= 1
+        new_end -= 1
+    }
+
+    if (new_start < new_end) {
+        let keys: Vec<Option<u64>> = Vec.with_capacity(new_len)
+        for i in 0..new_len {
+            keys.push(match spec_slots[i] {
+                .Some(s) => s.key
+                .None => match t.nodes[out[i].to_u64()] { .Some(n) => n.key, .None => .None }
+            })
+        }
+        note_duplicates(mut t, parent_host, keys.view_of(), new_start, new_end)
+    }
+
+    match classify_diff(old_start, old_end, new_start, new_end) {
+        .Steady => ()
+        .InsertOnly => {
+            let anchor = first_host_from(t, out.view_of(), new_end, tail)
+            for i in new_start..new_end {
+                let .Some(sp) = std.mem.replace(mut spec_slots[i], .None) else { continue }
+                let cid = mount_node(mut t, mut host, .Some(parent_lid), parent_host, anchor, move sp)
+                out[i] = cid
+            }
+        }
+        .DeleteOnly => {
+            for i in old_start..old_end {
+                unmount_or_park(mut t, mut host, parent_host, old_children[i])
+            }
+        }
+        .MiddleEdit => {
+            let mid_new_len = new_end - new_start
+            let matched_old: Vec<i32> = Vec.with_capacity(mid_new_len)
+            let old_used: Vec<bool> = Vec.with_capacity(old_end - old_start)
+            for _ in old_start..old_end {
+                old_used.push(false)
+            }
+            let key_to_old: Map<u64, u64> = Map.new()
+            for oi in old_start..old_end {
+                if (t.nodes[old_children[oi].to_u64()] is .Some(on)) {
+                    if (on.key is .Some(k)) {
+                        key_to_old.insert(k, oi)
+                    }
+                }
+            }
+            // Everything before it is matched, so a long list without keys is not scanned again.
+            let unused = old_start
+            for ni in new_start..new_end {
+                let matched_idx: i32 = -1
+                if (spec_slots[ni] is .Some(ns)) {
+                    if (ns.key is .Some(k)) {
+                        if (key_to_old.lookup(k) is .Some(oi)) {
+                            let rel = oi - old_start
+                            if (!old_used[rel]) {
+                                if (t.nodes[old_children[oi].to_u64()] is .Some(on)) {
+                                    if (same_identity(on, ns)) {
+                                        old_used[rel] = true
+                                        matched_idx = rel.to_i32()
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        while (unused < old_end && old_used[unused - old_start]) { unused += 1 }
+                        for oi in unused..old_end {
+                            let rel = oi - old_start
+                            if (!old_used[rel]) {
+                                if (t.nodes[old_children[oi].to_u64()] is .Some(on)) {
+                                    if (same_identity(on, ns)) {
+                                        old_used[rel] = true
+                                        matched_idx = rel.to_i32()
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                matched_old.push(matched_idx)
+            }
+
+            for oi in old_start..old_end {
+                if (!old_used[oi - old_start]) {
+                    unmount_or_park(mut t, mut host, parent_host, old_children[oi])
+                }
+            }
+
+            let stay_mask = reactive.lis_stay_mask(matched_old.view_of())
+
+            let anchor = first_host_from(t, out.view_of(), new_end, tail)
+            let offset = mid_new_len
+            while (offset > 0) {
+                offset -= 1
+                let ni = new_start + offset
+                let .Some(sp) = std.mem.replace(mut spec_slots[ni], .None) else { continue }
+                let m = matched_old[offset]
+                if (m < 0) {
+                    let cid = mount_node(mut t, mut host, .Some(parent_lid), parent_host, anchor, move sp)
+                    out[ni] = cid
+                    if (first_host_node(t, cid) is .Some(fh)) {
+                        anchor = .Some(fh)
+                    }
+                } else {
+                    let oid = old_children[old_start + m.to_u64()]
+                    patch_node(mut t, mut host, oid, anchor, move sp)
+                    out[ni] = oid
+                    if (!stay_mask[offset]) {
+                        t.last_mutations += insert_live_into_parent(t, mut host, parent_host, oid, anchor)
+                    }
+                    if (first_host_node(t, oid) is .Some(fh)) {
+                        anchor = .Some(fh)
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ============================================================================
+// Public lifecycle API
+// ============================================================================
+
+pub fn LiveTree.mount<H: Host>(mut t: LiveTree, mut host: H, move spec: SpecNode) {
+    if (t.root_id is .Some(_)) {
+        t.dispose(mut host)
+    }
+    t.last_mutations = 0
+    t.fresh_portals.clear()
+    host.begin_commit()
+    let rid = mount_node(mut t, mut host, .None, t.root_host, .None, move spec)
+    t.root_id = .Some(rid)
+    host.end_commit()
+}
+
+pub fn LiveTree.reconcile<H: Host>(mut t: LiveTree, mut host: H, move spec: SpecNode) {
+    t.last_mutations = 0
+    t.fresh_portals.clear()
+    host.begin_commit()
+    match t.root_id {
+        .None => {
+            let rid = mount_node(mut t, mut host, .None, t.root_host, .None, move spec)
+            t.root_id = .Some(rid)
+        }
+        .Some(rid) => {
+            let same = match t.nodes[rid.to_u64()] {
+                .Some(rn) => same_identity(rn, spec)
+                .None => false
+            }
+            if (same) {
+                patch_node(mut t, mut host, rid, .None, move spec)
+            } else {
+                unmount_or_park(mut t, mut host, t.root_host, rid)
+                let new_rid = mount_node(mut t, mut host, .None, t.root_host, .None, move spec)
+                t.root_id = .Some(new_rid)
+            }
+        }
+    }
+    host.end_commit()
+}
+
+/// Only what is in the node with this key: the rest is as it was, and nobody looks at it. `spec` is that node, with what is in it now.
+/// False if there is no such node, and nothing was done.
+pub fn LiveTree.reconcile_in<H: Host>(mut t: LiveTree, mut host: H, key: u64, move spec: SpecNode) -> bool {
+    let found: Option<u32> = .None
+    for i in 0..t.nodes.len() {
+        if (t.nodes[i] is .Some(n) && n.key == .Some(key) && n.lifecycle == .Mounted && same_identity(n, spec)) { found = .Some(i.to_u32()); break }
+    }
+    let .Some(lid) = found else { return false }
+    t.last_mutations = 0
+    t.fresh_portals.clear()
+    let anchor: Option<u32> = if (is_live_virtual(t, lid)) { host_after(t, lid) } else { .None }
+    host.begin_commit()
+    patch_node(mut t, mut host, lid, anchor, move spec)
+    host.end_commit()
+    true
+}
+
+/// The host node after `lid`, in the same host parent.
+priv fn host_after(t: LiveTree, lid: u32) -> Option<u32> {
+    let .Some(n) = t.nodes[lid.to_u64()] else { return .None }
+    if (n.portal_target is .Some(_)) { return .None }
+    let .Some(pid) = n.parent else { return .None }
+    let tail: Option<u32> = if (is_live_virtual(t, pid)) { host_after(t, pid) } else { .None }
+    let .Some(p) = t.nodes[pid.to_u64()] else { return .None }
+    for i in 0..p.children.len() { if (p.children[i] == lid) { return first_host_from(t, p.children.view_of(), i + 1, tail) } }
+    tail
+}
+
+pub fn LiveTree.notify_controlled_change<H: Host>(
+    mut t: LiveTree,
+    mut host: H,
+    host_node: u32,
+    prop_name: Prop,
+    move model_val: PropVal,
+    accepted: bool,
+) {
+    if (accepted) {
+        return
+    }
+    for i in 0..t.nodes.len() {
+        if (t.nodes[i] is .Some(n)) {
+            if (n.host_node == .Some(host_node)) {
+                if (host.is_controlled_prop(n.kind, prop_name)) {
+                    host.set_prop(host_node, prop_name, model_val.clone_val())
+                    t.last_mutations += 1
+                }
+                return
+            }
+        }
+    }
+}
+
+/// Destroy every parked subtree with `key`; whether there was one.
+pub fn LiveTree.evict_kept<H: Host>(mut t: LiveTree, mut host: H, key: u64) -> bool {
+    let evicted = false
+    if (take_kept(mut t, .None, key) is .Some(lid)) {
+        unmount_live(mut t, mut host, t.root_host, lid, .Parked)
+        evicted = true
+    }
+    for i in 0..t.nodes.len() {
+        if (t.kept_count == 0) { break }
+        if (take_kept(mut t, .Some(i.to_u32()), key) is .Some(lid)) {
+            unmount_live(mut t, mut host, t.root_host, lid, .Parked)
+            evicted = true
+        }
+    }
+    evicted
+}
+
+pub fn LiveTree.row_position(t: LiveTree, host_node: u32) -> Option<(i32, i32)> {
+    for i in 0..t.nodes.len() {
+        if (t.nodes[i] is .Some(n)) {
+            if (n.host_node == .Some(host_node)) {
+                let .Some(rp) = n.row_pos else { return .None }
+                let idx = t.pos_store.peek_cloned(t.pos_topo, rp.index) ?? 0
+                let cnt = t.pos_store.peek_cloned(t.pos_topo, rp.count) ?? 0
+                return .Some((idx, cnt))
+            }
+        }
+    }
+    .None
+}
+
+pub fn LiveTree.dispose<H: Host>(mut t: LiveTree, mut host: H) {
+    if (t.root_id is .Some(rid)) {
+        t.root_id = .None
+        unmount_live(mut t, mut host, t.root_host, rid, .Attached)
+    }
+    let parked = std.mem.take(mut t.root_kept)
+    for i in 0..parked.len() {
+        t.kept_count -= 1
+        unmount_live(mut t, mut host, t.root_host, parked[i], .Parked)
+    }
+    t.refs.clear()
+}

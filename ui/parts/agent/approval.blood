@@ -1,0 +1,288 @@
+/// Before an agent does something it asks: what it is about to do, how much can go wrong, and a yes or a no.
+namespace ui_agent
+
+/// How much can go wrong. What is `High` cannot be taken back: one press is not enough for a yes.
+@derive(Eq, Copy, bind.Pack)
+pub enum ApprovalRisk { Low, Medium, High }
+
+pub fn ApprovalRisk.says(r: ApprovalRisk, u: ui.Ui) -> str { match r { .Low => u.say("Low risk"), .Medium => u.say("Medium risk"), .High => u.say("High risk") } }
+
+fn ApprovalRisk.tone(r: ApprovalRisk) -> ui_kit.Tone { match r { .Low => .Neutral, .Medium => .Warning, .High => .Danger } }
+
+/// What was decided. `Open` as long as nothing is.
+@derive(Eq, Copy, bind.Pack)
+pub enum ApprovalOutcome { Open, Approved, Denied, TimedOut }
+
+/// Something an agent is about to do.
+@derive(bind.Pack)
+pub struct Approval {
+    pub id: str
+    /// What it does, in a few words: "Delete the branch release-3".
+    pub title: str
+    /// Why, or what comes of it.
+    pub detail: str = ""
+    /// Which agent asks: a small line above the title. "" for none.
+    pub who: str = ""
+    pub risk: ApprovalRisk = .Low
+    /// On the two buttons.
+    pub yes: str = "Approve"
+    pub no: str = "Deny"
+    /// On the button in the place of `yes` where the risk is high: it has to be held.
+    pub hold: str = "Hold to approve"
+    /// How much time is left to answer, in milliseconds: the app counts it down. None for as long as one likes; with 0 it is too late.
+    pub left_ms: Option<u64> = .None
+    /// How much time there was at first: a bar then shows how much of it is left. 0 for only the words.
+    pub limit_ms: u64 = 0
+    pub outcome: ApprovalOutcome = .Open
+    /// Who decided: "Ida Holm", or "a rule of this project".
+    pub by: str = ""
+    /// What was said with a no.
+    pub reason: str = ""
+    /// Once approved: how far what it does is, how long it took, and what came of it.
+    pub then: State = .Done
+    pub ms: u64 = 0
+    pub result: str = ""
+}
+
+/// How an approval is shown.
+pub struct Approvals {
+    /// It gets the focus when it appears: the button that says no does, never the one that says yes.
+    pub takes_focus: bool = false
+    /// It can be read and not answered, as when somebody else has to.
+    pub disabled: bool = false
+    /// Nothing is said aloud: for what is long past.
+    pub quiet: bool = false
+    /// Decided, it shows from the start what it was about.
+    pub opened: bool = false
+}
+
+/// What the user decided. A no may come with a reason; "" without one.
+pub enum ApprovalDid { Approve, Deny(str) }
+
+/// What holds now: out of time is out of time, also before the app has said so.
+fn Approval.stands(a: Approval) -> ApprovalOutcome { if a.outcome == .Open && a.left_ms == .Some(0) { .TimedOut } else { a.outcome } }
+
+/// The approval after what the user decided. What was approved is under way: the app says when it is done.
+pub fn approval_after(a: Approval, did: ApprovalDid, by: str) -> Approval {
+    match did {
+        .Approve => Approval { outcome: .Approved, by: by.clone(), then: .Running, ..a.clone() }
+        .Deny(reason) => Approval { outcome: .Denied, by: by.clone(), reason: reason.clone(), ..a.clone() }
+    }
+}
+
+/// The approval `ms` milliseconds later. When its time is up, that is the answer.
+pub fn approval_passed(a: Approval, ms: u64) -> Approval {
+    if a.outcome != .Open { return a.clone() }
+    match a.left_ms {
+        .Some(left) => if left > ms { Approval { left_ms: .Some(left - ms), ..a.clone() } } else { Approval { left_ms: .Some(0), outcome: .TimedOut, ..a.clone() } }
+        .None => a.clone()
+    }
+}
+
+/// The time that is left, in whole seconds and never too little: "9 s", "1 min 20 s".
+fn approval_left(u: ui.Ui, ms: u64) -> str {
+    let s = (ms + 999) / 1000
+    if s < 60 { u.say_with("{0} s", ["$s"]) } else { took(u, s * 1000) }
+}
+
+/// "Approved by Ida Holm", or only "Approved" where nobody is named.
+fn approval_by(u: ui.Ui, what: str, by: str) -> str { if by.is_empty() { what.clone() } else { u.say_with("{0} by {1}", ["$what", "$by"]) } }
+
+/// What came of it, in a line.
+fn Approval.line(a: Approval, u: ui.Ui) -> str {
+    let (words, more) = match a.stands() {
+        .Open => ("", "")
+        .Approved => (approval_by(u, u.say("Approved"), a.by), a.result.clone())
+        .Denied => (approval_by(u, u.say("Denied"), a.by), a.reason.clone())
+        .TimedOut => (u.say("Timed out"), u.say("nobody answered"))
+    }
+    if more.is_empty() { words } else { "$words: $more" }
+}
+
+/// The sign before that line.
+fn Approval.sign(a: Approval) -> State { if a.stands() == .Approved { a.then } else { .Stopped } }
+
+/// What a screen reader is told without being asked. The seconds are not in it: it would never be quiet.
+fn Approval.aloud(a: Approval, u: ui.Ui) -> str {
+    if a.stands() != .Open { return "${a.title}. ${a.line(u)}" }
+    if a.left_ms is .Some(ms) && ms <= APPROVAL_HURRY { return u.say_with("Less than 10 seconds left: {0}", ["${a.title}"]) }
+    u.say_with("Approval needed: {0}. {1}", ["${a.title}", "${a.risk.says(u)}"])
+}
+
+/// From here on the time that is left is in the color of a warning.
+const APPROVAL_HURRY: u64 = 10_000
+
+/// Whether a reason is being written, and what; whether what it was about is unfolded; and what gets the focus because the button
+/// that had it is gone.
+@derive(bind.Pack)
+struct ApprovalNow { why: bool = false, note: str = "", open: bool = false, back: bool = false, acted: bool = false }
+
+/// The box around a question of an agent, and around what became of it.
+fn approval_box(asks: bool, edge: str) -> str {
+    let inside = if asks { "gap-3 p-3" } else { "overflow-hidden" }
+    "w-full min-w-0 rounded-(--radius-panel) border-(length:--border-w-control) bg-card $edge $inside"
+}
+
+/// An agent asks before it does something. `body` declares what there is to see of it: the command, the changes, the mail; `approval_code`
+/// does for a command. The buttons are one stop for Tab, and the arrows lead through them. While the focus is in it, Command and Return say
+/// yes and Escape says no; elsewhere in the window these keys are the app's. What has a high risk has to be held, or pressed twice with the
+/// keys, and has no shortcut. Once decided it is one line that says by whom and what came of it, and a press on that shows the rest again.
+/// It has no clock: `approval_passed` counts down what is left, and `approval_after` makes of the approval what the user decided.
+///
+/// ```blood
+/// let did = ui_agent.approval(mut u, s.ask, ui_agent.Approvals {}) { mut u => ui_agent.approval_code(mut u, "git push origin main") }
+/// if did is .Some(d) { s.ask = ui_agent.approval_after(s.ask, d, "Ida Holm") }
+/// ```
+pub fn approval(mut u: ui.Ui, a: Approval, o: Approvals, body: |mut ui.Ui| -> ()) -> Option<ApprovalDid> {
+    let got: Option<ApprovalDid> = .None
+    let asks = a.stands() == .Open
+    u.with_state(ApprovalNow { open: o.opened }) { mut u, mut s =>
+        u.col(approval_box(asks, if asks && a.risk == .High { "border-destructive" } else { "border-border" })) { mut u =>
+            u.role("group")
+            u.label(if asks { u.say_with("Approval needed: {0}, {1}", ["${a.title}", "${a.risk.says(u)}"]) } else { u.say_with("Approval: {0}", ["${a.title}"]) })
+            u.announces(if o.quiet { "" } else { a.aloud(u) })
+            u.animate_layout(if asks { "asks" } else if s.open { "open" } else { "closed" })
+            if asks {
+                if !o.disabled && u.key() is .Some(k) {
+                    if k == "Escape" {
+                        if s.why { s.why = false; s.back = true } else { got = .Some(.Deny("")); s.acted = true }
+                    } else if k == "Enter" && u.held().cmd && !s.why && a.risk != .High {
+                        got = .Some(.Approve)
+                        s.acted = true
+                    }
+                }
+                approval_head(mut u, a)
+                if a.left_ms is .Some(ms) && a.limit_ms > 0 {
+                    ui_kit.progress(mut u, ms.to_f64() / a.limit_ms.to_f64(), if ms <= APPROVAL_HURRY { .Danger } else { .Accent })
+                    u.role("progressbar")
+                    // The seconds are in the words above: here they would be read twice.
+                    u.label(u.say("Time left"))
+                }
+                u.col("w-full min-w-0 gap-2", body)
+                if approval_answers(mut u, a, o, mut s) is .Some(did) { got = .Some(did); s.acted = true }
+            } else {
+                let after = if a.stands() == .Approved && a.ms > 0 { took(u, a.ms) } else { "" }
+                if approval_line(mut u, a.sign(), a.title, a.line(u), after, s.open, s.acted) { s.open = !s.open }
+                if s.open {
+                    u.col("@collapsible.content gap-2") { mut u =>
+                        if !a.detail.is_empty() { u.paragraph(a.detail, "w-full text-start @label.regular.muted.xs") }
+                        body(mut u)
+                    }
+                }
+            }
+        }
+    }
+    got
+}
+
+/// Who asks, for what, how much can go wrong, and how much time is left.
+fn approval_head(mut u: ui.Ui, a: Approval) {
+    let (name, ink) = match a.risk { .Low => ("shield", "text-muted-foreground"), .Medium => ("alert-circle", "text-warning"), .High => ("alert-triangle", "text-destructive") }
+    u.row("w-full min-w-0 items-start gap-3") { mut u =>
+        u.row("w-5 h-5 shrink-0 items-center justify-center $ink") { mut u => ui_kit.icon(mut u, name, 16.0) }
+        u.col("flex-1 min-w-0 gap-1") { mut u =>
+            if !a.who.is_empty() { u.paragraph(u.say_with("{0} asks", ["${a.who}"]), "w-full text-start @label.regular.muted.xs") }
+            u.paragraph(a.title, "w-full text-start @label.bold.label.sm")
+            if !a.detail.is_empty() { u.paragraph(a.detail, "w-full text-start @label.regular.muted.xs") }
+            // The time is last, so that nothing moves when it gets shorter.
+            u.row("w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-1 pt-1") { mut u =>
+                ui_kit.badge_soft(mut u, a.risk.says(u), a.risk.tone())
+                if a.left_ms is .Some(ms) { approval_clock(mut u, ms) }
+            }
+        }
+    }
+}
+
+fn approval_clock(mut u: ui.Ui, ms: u64) {
+    let hurry = ms <= APPROVAL_HURRY
+    u.row("shrink-0 items-center gap-1.5 ${if hurry { "text-destructive" } else { "text-muted-foreground" }}") { mut u =>
+        ui_kit.icon(mut u, "timer", 13.0)
+        u.text(u.say_with("Times out in {0}", ["${approval_left(u, ms)}"]), "tabular-nums ${if hurry { "@label.regular.danger.xs" } else { "@label.regular.muted.xs" }}")
+    }
+}
+
+/// The field for a reason, and the buttons. The one that says no is the first: Tab comes to it before the others.
+fn approval_answers(mut u: ui.Ui, a: Approval, o: Approvals, mut s: ApprovalNow) -> Option<ApprovalDid> {
+    let got: Option<ApprovalDid> = .None
+    if s.why {
+        u.item("why") { mut u =>
+            u.row("w-full min-w-0 items-center") { mut u =>
+                // Return sends the no; so does Command and Return, which means yes everywhere else in the card.
+                if u.returned() { got = .Some(.Deny(s.note.trim().clone())) } else if u.key() == .Some("Escape") { s.why = false; s.back = true }
+                if u.input(s.note, "@input.root @input.alone flex-1 min-w-0") is .Some(text) { s.note = text }
+                u.placeholder(u.say("Why not? The agent reads this"))
+                u.label(u.say("Reason for saying no"))
+                u.autofocus(true)
+            }
+        }
+    }
+    u.row("w-full min-w-0 flex-wrap items-center justify-end gap-2") { mut u =>
+        u.role("group")
+        u.label(u.say("Your answer"))
+        u.walks("both")
+        // Escape closes the field first, so it is not beside the button then.
+        let no = approval_key(mut u, u.say(a.no), "outline", if s.why { "" } else { "Escape" }, o.disabled)
+        u.autofocus(o.takes_focus)
+        if no && !o.disabled { got = .Some(.Deny(if s.why { s.note.trim().clone() } else { "" })) }
+        let why = ui_kit.button(mut u, ui_kit.Button { label: u.say("Say why"), kind: .Ghost, size: approval_size(u), class: approval_high(u), disabled: o.disabled })
+        u.expanded(s.why)
+        u.autofocus_by_keys(s.back)
+        if why && !o.disabled { s.back = s.why; s.why = !s.why }
+        if a.risk == .High {
+            if ui_kit.hold_button(mut u, ui_kit.Button { label: u.say(a.hold), kind: .Danger, size: approval_size(u), class: approval_high(u), disabled: o.disabled }, ui_kit.Hold {}) && !o.disabled { got = .Some(.Approve) }
+        } else {
+            let yes = approval_key(mut u, u.say(a.yes), "primary", if s.why { "" } else { "Cmd+Enter" }, o.disabled)
+            if yes && !o.disabled { got = .Some(.Approve) }
+        }
+    }
+    got
+}
+
+/// Small beside a pointer, larger under a finger.
+fn approval_size(u: ui.Ui) -> ui_kit.Size { if u.by_touch() { .Md } else { .Sm } }
+
+/// As high as a finger needs it.
+fn approval_high(u: ui.Ui) -> str { if u.by_touch() { "min-h-11" } else { "" } }
+
+/// A button that shows the keys that do the same, where there is a keyboard. `look` is a kind of button as the skins call it; `keys` may be "".
+fn approval_key(mut u: ui.Ui, label: str, look: str, keys: str, off: bool) -> bool {
+    let touch = u.by_touch()
+    let ink = if touch { "@button.label.$look" } else { "@button.label.${look}.sm" }
+    let lively = if off { "" } else { "hover:[translate:var(--lift-x)_var(--lift-y)] active:[translate:var(--press-x)_var(--press-y)] active:[scale:var(--press-scale)] @button.motion" }
+    let high = approval_high(u)
+    let shown = if touch || keys.is_empty() { "" } else { u.chord(keys) }
+    let hit = u.pressable("@button.root.${look}.${if touch { "md" } else { "sm" }} $high $lively") { mut u =>
+        u.text(label, ink)
+        if !shown.is_empty() { u.text(shown, "$ink opacity-70") }
+    }
+    u.label(label)
+    u.disabled(off)
+    hit
+}
+
+/// What was decided, in one line, or two where it is narrow: a sign, what it was about, what became of it, and an arrow. Answers whether it
+/// was pressed. With `lands` it takes the focus of who decided with the keys, for those buttons are gone.
+fn approval_line(mut u: ui.Ui, sign: State, title: str, line: str, after: str, open: bool, lands: bool) -> bool {
+    let hit = u.pressable("@listrow.root items-start focus-visible:ring-inset") { mut u =>
+        u.row("h-5 shrink-0 items-center") { mut u => state_sign(mut u, sign) }
+        u.row("flex-1 min-w-0 flex-wrap items-center gap-x-2") { mut u =>
+            u.text(title, "max-w-full min-w-0 truncate @label.regular.label.sm")
+            u.text(line, "max-w-full min-w-0 truncate @label.regular.muted.xs")
+        }
+        if !after.is_empty() { u.row("h-5 shrink-0 items-center") { mut u => u.text(after, "tabular-nums @label.regular.muted.xs") } }
+        u.row("h-5 shrink-0 items-center") { mut u =>
+            u.row("shrink-0 text-muted-foreground @fold.arrow ${if open { "rotate-180" } else { "rotate-0" }}") { mut u => ui_kit.icon(mut u, "chevron-down", 14.0) }
+        }
+    }
+    u.label(if after.is_empty() { "$title. $line" } else { "$title. $line, $after" })
+    u.expanded(open)
+    u.autofocus_by_keys(lands)
+    hit
+}
+
+/// A command, or a few lines of anything, as it is written: for the `body` of an approval.
+pub fn approval_code(mut u: ui.Ui, text: str) {
+    u.col("w-full min-w-0 px-3 py-2 rounded-(--radius-control) bg-foreground/5 [direction:ltr]") { mut u =>
+        u.paragraph(text, "w-full text-start select-text wrap-anywhere font-mono text-xs text-foreground")
+    }
+}

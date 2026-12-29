@@ -1,0 +1,347 @@
+/// Which package has what, how large it is, and what Blood takes it for.
+namespace windows_bindgen
+
+/// One line of `packages.tsv`.
+@derive(Eq) pub struct Package { pub name: str, pub bundle: str, pub strip: Vec<str>, pub spaces: Vec<str> }
+
+/// What says that the services of a package may be called on any thread. The objects of the Windows Runtime can, but for those of windows;
+/// those of COM where the thread that made them says so. What holds a window or the screen is for one thread.
+pub fn Package.anywhere(p: Package) -> str { match p.name { "win32" | "kernel" | "com" | "trust" | "winrt" | "windows_core" | "windows_web" => "shareable ", _ => "" } }
+
+pub struct Model {
+    pub packages: Vec<Package>,
+    pub spaces: Map<str, Space>,
+    pub kinds: Map<str, Kind>,
+    /// Where in `packages` a kind is, and its name there.
+    pub at: Map<str, u64>,
+    pub labels: Map<str, str>,
+    pub sizes: Map<str, Layout>,
+    pub words: Words,
+    pub docs: Map<str, Doc>,
+    /// The library of a symbol, where it is not the one that the metadata names. Empty if there is none.
+    pub moved: Map<str, str>,
+    /// Kinds that there cannot be, and why.
+    pub without: Map<str, str>,
+    /// The interfaces that a program may have objects of its own for.
+    pub answered: Set<str>,
+}
+
+pub struct Doc { pub text: str, pub link: str }
+
+@derive(Copy) pub struct Layout { pub size: u64, pub align: u64 }
+
+/// How a value of the metadata looks in Blood.
+@derive(Eq) pub enum Shape {
+    /// `BOOL`, and the shorter ones by the type they have in C, of which `VARIANT_BOOL` has all its bits for true.
+    Bool(str),
+    Number(str),
+    Enum(str),
+    Flags(str),
+    /// A number or an address with a name of its own, as `HWND`.
+    Handle(str),
+    Struct(str),
+    Interface(str),
+    /// `IUnknown`: whatever is an object.
+    Object,
+    Text,
+    Narrow,
+    Bstr,
+    Hresult,
+    /// An error's number, zero for none.
+    Code,
+    Guid,
+    Callback(str),
+    Void,
+    Address,
+}
+
+pub struct Unsupported { pub why: str }
+
+pub fn packages_in(text: str) -> Vec<Package> {
+    let out: Vec<Package> = []
+    for line in text.lines() {
+        if line.is_empty() || line.starts_with("#") { continue }
+        let parts = line.split("\t")
+        if parts.len() != 4 { continue }
+        out.push(Package { name: parts[0].clone(), bundle: parts[1].clone(), strip: some(parts[2]), spaces: some(parts[3]) })
+    }
+    out
+}
+
+fn some(list: str) -> Vec<str> { [w.clone() for w in list.split(" ") if !w.is_empty() && w != "-"] }
+
+pub fn Model.build(packages: [Package], move spaces: Vec<Space>, words: Words, move docs: Map<str, Doc>, move moved: Map<str, str>, wrong: Set<str>, answered: Set<str>) -> Model {
+    let m = Model {
+        packages: packages.to_vec(), spaces: Map.new(), kinds: Map.new(), at: Map.new(), labels: Map.new(), sizes: Map.new(), words: words.clone(),
+        docs, moved, without: Map.new(), answered: Set.new(),
+    }
+    let interfaces: Set<str> = Set.new()
+    // Classes of C++ that are no COM objects: only their address is of use.
+    let classes: Set<str> = Set.new()
+    for s in spaces { for k in s.kinds { if k.sort == .Interface { let _ = if k.parent.is_empty() && last_part(k.name) != "IUnknown" { classes.insert(k.name.clone()) } else { interfaces.insert(k.name.clone()) } } } }
+    for s in spaces { m.spaces.insert(s.name.clone(), unfolded(m.starred(s, interfaces, classes))) }
+    for i in 0..packages.len() {
+        let taken = emit.Taken.new()
+        for name in packages[i].spaces {
+            let s = m.spaces.lookup(name) ?? continue
+            // For what is there twice, with text in bytes and in UTF-16, there is the latter only.
+            let names: Set<str> = Set.new()
+            for k in s.kinds { let _ = names.insert(k.name.clone()) }
+            for k in s.kinds {
+                m.kinds.insert(k.name.clone(), k.clone())
+                if is_narrow(k.name, names) || m.at.contains(k.name) { continue }
+                m.at.insert(k.name.clone(), i)
+                m.labels.insert(k.name.clone(), if k.sort == .Interface { last_part(k.name) } else { taken.claim(m.label(k, names, packages[i].strip)) })
+            }
+        }
+    }
+    let all = m.at.keys_view().to_vec()
+    for name in all { let _ = m.layout_of(name) }
+    for name in all { if wrong.contains(last_part(name)) { m.without.insert(name.clone(), "${last_part(name)}, which the metadata has other than the headers do") } }
+    // One that cannot be may take others with it.
+    loop {
+        let more = false
+        for name in all {
+            if m.without.contains(name) { continue }
+            let k = m.kinds.lookup(name) ?? continue
+            let why: str = try { m.may_be(k)?; "" } catch { Unsupported { why } => why }
+            if !why.is_empty() {
+                m.without.insert(name.clone(), why)
+                more = true
+            }
+        }
+        if !more { break }
+    }
+    m.find_answered(answered)
+    m
+}
+
+/// Fails if a kind is made of something there is none of.
+fn Model.may_be(m: Model, k: Kind) fails { Unsupported } {
+    let at = m.at.lookup(k.name) ?? 0
+    match k.sort {
+        .Struct | .Union => {
+            for f in k.fields {
+                if f.ty.stars > 0 { continue }
+                match m.shape(f.ty.name)? {
+                    .Struct(o) | .Handle(o) => m.is_before(o, at)?
+                    .Void => fail Unsupported { why: "${last_part(f.ty.name)}, of which nobody says what is in it" }
+                    _ => {}
+                }
+            }
+        }
+        .Interface => {
+            let up = k.parent.clone()
+            if up.is_empty() && last_part(k.name) != "IUnknown" { fail Unsupported { why: "no COM object" } }
+            if k.guid.is_empty() { fail Unsupported { why: "it has no number" } }
+            if up.is_empty() || last_part(up) == "IUnknown" { return }
+            if !m.kinds.contains(up) { fail Unsupported { why: "${last_part(up)}, which is in ${space_of(up)}" } }
+            let _ = m.shape(up)?
+            m.is_before(up, at)?
+        }
+        _ => {}
+    }
+}
+
+/// Whether there is a union in it. Blood has no constants of these.
+pub fn Model.has_union(m: Model, kind: str) -> bool {
+    let k = m.kinds.lookup(kind) ?? return false
+    if k.sort == .Union { return true }
+    if k.sort != .Struct { return false }
+    for f in k.fields { if f.ty.stars == 0 && m.has_union(f.ty.name) { return true } }
+    false
+}
+
+/// A matrix is written as a union of ways to name its numbers. Blood has the first of them.
+fn unfolded(s: Space) -> Space {
+    let known: Map<str, Vec<Field>> = Map.new()
+    for k in s.kinds { if k.name.contains("/") { known.insert(k.name.clone(), k.fields.clone()) } }
+    let out = s.clone()
+    let gone: Set<str> = Set.new()
+    for i in 0..out.kinds.len() {
+        let k = out.kinds[i].clone()
+        if k.sort != .Struct || k.fields.len() != 1 || !k.fields[0].ty.name.starts_with("${k.name}/") { continue }
+        let ways = known.lookup(k.fields[0].ty.name) ?? continue
+        if ways.is_empty() { continue }
+        let first = known.lookup(ways[0].ty.name) ?? continue
+        let is_floats = true
+        for f in first { if f.ty != (Ty { name: "f32", stars: 0, count: .None }) { is_floats = false } }
+        if !is_floats { continue }
+        out.kinds[i].fields = first
+        let _ = gone.insert(k.name.clone())
+    }
+    let kept: Vec<Kind> = []
+    for k in out.kinds { if !k.name.contains("/") || !gone.contains(k.name[0..k.name.find("/") ?? 0]) { kept.push(k.clone()) } }
+    out.kinds = kept
+    out
+}
+
+fn Model.is_before(m: Model, kind: str, at: u64) fails { Unsupported } {
+    let of = m.at.lookup(kind) ?? fail Unsupported { why: "${last_part(kind)}, which is in ${space_of(kind)}" }
+    if of > at { fail Unsupported { why: "${last_part(kind)}, which is in the later package ${m.packages[of].name}" } }
+}
+
+/// The metadata has an interface where C has the address of one.
+fn Model.starred(m: Model, s: Space, interfaces: Set<str>, classes: Set<str>) -> Space {
+    let out = s.clone()
+    // What an `…_open` of ICU gives, an address, is a number to be changed where the metadata asks for it again.
+    let opened: Set<str> = Set.new()
+    for k in s.kinds { if k.sort == .Alias && k.base.name == "i64" && k.base.stars == 0 { let _ = opened.insert(k.name.clone()) } }
+    for i in 0..out.functions.len() {
+        if !out.functions[i].library.lower().starts_with("icu") { continue }
+        for j in 0..out.functions[i].args.len() {
+            let a = out.functions[i].args[j].clone()
+            if a.ty.stars != 1 || !opened.contains(a.ty.name) { continue }
+            out.functions[i].args[j] = Arg { ty: Ty { name: "u64", stars: 0, count: .None }, is_in: true, is_out: false, ..a }
+        }
+    }
+    for i in 0..out.functions.len() { m.star_function(out.functions[i].symbol.clone(), mut out.functions[i], interfaces, classes) }
+    for i in 0..out.kinds.len() {
+        for j in 0..out.kinds[i].fields.len() { star(mut out.kinds[i].fields[j].ty, interfaces, classes) }
+        for j in 0..out.kinds[i].methods.len() { m.star_function("${last_part(out.kinds[i].name)}.${out.kinds[i].methods[j].name}", mut out.kinds[i].methods[j], interfaces, classes) }
+    }
+    out
+}
+
+fn Model.star_function(m: Model, called: str, mut f: Function, interfaces: Set<str>, classes: Set<str>) {
+    star(mut f.result.ty, interfaces, classes)
+    for i in 0..f.args.len() {
+        star(mut f.args[i].ty, interfaces, classes)
+        // The metadata does not know of all arguments that may be missing.
+        let a = f.args[i].clone()
+        if a.is_in && !a.is_out && (a.ty.stars > 0 || a.ty.name == "pwstr" || a.ty.name == "pstr") && m.docs.contains("$called(${a.name}") { f.args[i].optional = true }
+        // What a method gives, and says is not there without an error.
+        if a.is_out && m.docs.contains("$called()") { f.args[i].optional = true }
+    }
+}
+
+fn star(mut ty: Ty, interfaces: Set<str>, classes: Set<str>) {
+    if classes.contains(ty.name) { ty.name = "void" } else if !interfaces.contains(ty.name) { return }
+    ty.stars += 1
+}
+
+/// Whether there is the same with a W for the A at its end.
+pub fn is_narrow(name: str, among: Set<str>) -> bool { name.ends_with("A") && (among.contains("${name[0..name.len() - 1]}W") || among.contains(name[0..name.len() - 1])) }
+
+pub fn without_wide(name: str, among: Set<str>) -> str {
+    if name.ends_with("W") && among.contains("${name[0..name.len() - 1]}A") { name[0..name.len() - 1].clone() } else { name.clone() }
+}
+
+fn Model.label(m: Model, k: Kind, names: Set<str>, strip: [str]) -> str {
+    // One without a name of its own goes by that of the one it is in.
+    let parts = k.name.split("/")
+    if parts.len() > 1 {
+        let out = "${m.words.type_label(last_part(without_wide(parts[0], names)), strip)}Part"
+        for i in 1..parts.len() {
+            let own = parts[i].replace("_e__Struct", "").replace("_e__Union", "").replace("Anonymous", "").replace("_", "")
+            if i > 1 { out.push("Part") }
+            if !own.is_empty() { out.push(if emit.is_digit(own.byte(0)) { own } else { joined(m.words.of(own)) }) }
+        }
+        return out
+    }
+    let short = last_part(without_wide(k.name, names))
+    m.words.type_label(short, strip)
+}
+
+/// How large a kind is and at what multiples it may be.
+fn Model.layout_of(mut m: Model, name: str) -> Layout {
+    if m.sizes.lookup(name) is .Some(l) { return l }
+    let k = m.kinds.lookup(name) ?? return Layout { size: 8, align: 8 }
+    let out = Layout { size: 8, align: 8 }
+    match k.sort {
+        .Interface | .Callback => {}
+        .Enum | .Flags | .Alias => out = m.layout(k.base)
+        .Struct | .Union => {
+            out = Layout { size: 0, align: 1 }
+            for f in k.fields {
+                let l = m.layout(f.ty)
+                let align = if k.pack > 0 { std.num.min(l.align, k.pack) } else { l.align }
+                out.align = std.num.max(out.align, align)
+                if k.sort == .Union { out.size = std.num.max(out.size, l.size) } else { out.size = rounded(out.size, align) + l.size }
+            }
+            out.size = rounded(out.size, out.align)
+        }
+    }
+    m.sizes.insert(name.clone(), out)
+    out
+}
+
+pub fn rounded(n: u64, to: u64) -> u64 { (n + to - 1) / to * to }
+
+pub fn Model.layout(mut m: Model, ty: Ty) -> Layout {
+    let one = if ty.stars > 0 { Layout { size: 8, align: 8 } } else {
+        match ty.name {
+            "u8" | "i8" => Layout { size: 1, align: 1 }
+            "u16" | "i16" => Layout { size: 2, align: 2 }
+            "u32" | "i32" | "f32" => Layout { size: 4, align: 4 }
+            "guid" => Layout { size: 16, align: 4 }
+            "u64" | "i64" | "f64" => Layout { size: 8, align: 8 }
+            _ => m.layout_of(ty.name)
+        }
+    }
+    Layout { size: one.size * (ty.count ?? 1), align: one.align }
+}
+
+/// What a type is, without its stars.
+pub fn Model.shape(m: Model, name: str) -> Shape fails { Unsupported } {
+    match name {
+        "void" => return .Void
+        "guid" => return .Guid
+        "u8" | "i8" | "u16" | "i16" | "u32" | "i32" | "u64" | "i64" | "f32" | "f64" => return .Number(name.clone())
+        _ => {}
+    }
+    match last_part(name) {
+        "BOOL" => return .Bool("i32")
+        "BOOLEAN" => return .Bool("u8")
+        "VARIANT_BOOL" => return .Bool("i16")
+        "PWSTR" | "PCWSTR" => return .Text
+        "PSTR" | "PCSTR" => return .Narrow
+        "BSTR" => return .Bstr
+        "HRESULT" => return .Hresult
+        "WIN32_ERROR" => return .Code
+        "IUnknown" => return .Object
+        _ => {}
+    }
+    let k = m.kinds.lookup(name) ?? fail Unsupported { why: "${last_part(name)}, which is in ${space_of(name)}" }
+    if m.without.lookup(name) is .Some(why) { fail Unsupported { why } }
+    // Only its address goes around.
+    if k.sort == .Struct && k.fields.is_empty() { return .Void }
+    match k.sort {
+        .Enum => .Enum(name.clone())
+        .Flags => .Flags(name.clone())
+        .Struct | .Union => .Struct(name.clone())
+        .Interface => .Interface(name.clone())
+        .Callback => .Callback(name.clone())
+        .Alias => if is_number(k) { m.shape(k.base.name)? } else { .Handle(name.clone()) }
+    }
+}
+
+/// `COLORREF` and `WPARAM` are numbers under another name. What is freed, or has a value for none, is more than that.
+fn is_number(k: Kind) -> bool {
+    let name = last_part(k.name)
+    k.base.stars == 0 && k.base.name != "void" && k.free.is_empty() && k.invalid.is_empty() && !name.starts_with("H") && name != "SOCKET"
+}
+
+/// Windows made these, counts who has them, and keeps more beside them than the struct says: they go to a call by the address it gave, never as a copy.
+pub fn is_kept(name: str) -> bool {
+    last_part(name) is "CERT_CONTEXT" | "CRL_CONTEXT" | "CTL_CONTEXT" | "CERT_CHAIN_CONTEXT" | "CERT_SERVER_OCSP_RESPONSE_CONTEXT"
+}
+
+/// Whether a value of it has the address of something else in it.
+pub fn Model.has_address(m: Model, ty: Ty) -> bool {
+    if ty.stars > 0 { return true }
+    let k = m.kinds.lookup(ty.name) ?? return false
+    match k.sort {
+        .Callback | .Interface => true
+        .Struct | .Union => {
+            for f in k.fields { if m.has_address(f.ty) { return true } }
+            false
+        }
+        .Alias => match last_part(k.name) { "PWSTR" | "PCWSTR" | "PSTR" | "PCSTR" | "BSTR" => true, _ => false }
+        _ => false
+    }
+}
+
+pub fn Model.doc(m: Model, name: str) -> str {
+    match m.docs.lookup(name) { .Some(d) => d.text, .None => "" }
+}

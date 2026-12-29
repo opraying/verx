@@ -1,0 +1,106 @@
+/// One app of a name at a time: started again, or asked to open an address or a file, it hands that to the one that runs, by
+/// `org.freedesktop.Application`, which is also how a desktop asks for it (`DBusActivatable`).
+namespace ui_gtk
+
+const APP: str = "org.freedesktop.Application"
+
+const APP_XML: str = """
+<node>
+  <interface name="org.freedesktop.Application">
+    <method name="Activate"><arg name="platform_data" type="a{sv}" direction="in"/></method>
+    <method name="Open"><arg name="uris" type="as" direction="in"/><arg name="platform_data" type="a{sv}" direction="in"/></method>
+    <method name="ActivateAction"><arg name="action_name" type="s" direction="in"/><arg name="parameter" type="av" direction="in"/><arg name="platform_data" type="a{sv}" direction="in"/></method>
+  </interface>
+</node>
+"""
+
+fn app_path(id: str) -> str { "/${std.text.replace(std.text.replace(id, ".", "/"), "-", "_")}" }
+
+/// Whether it begins like an address: a word, with a letter first, and a colon.
+fn is_address(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == ':' { return i > 1 }
+        let letter = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
+        if !letter && (i == 0 || !(c >= '0' && c <= '9' || c == '+' || c == '-' || c == '.')) { return false }
+    }
+    false
+}
+
+/// The addresses and the whole paths of files among the words the program was started with, all as addresses.
+fn given_addresses() -> Vec<str> needs { Kit } {
+    let f = gio.File.new_for_path("/proc/self/cmdline")
+    defer f.release()
+    let all: Vec<u8> = try { let (bytes, _) = f.get().load_contents(.None)?; move bytes } catch { glib.GError { .. } => [] }
+    let words = std.text.split(std.text.from_utf8_lossy(all), "\0")
+    let out: Vec<str> = []
+    for i in 1..words.len() {
+        if is_address(words[i]) { out.push(words[i].clone()) }
+        else if words[i].starts_with("/") { let one = gio.File.new_for_path(words[i]); out.push(one.get().uri()); one.release() }
+    }
+    out
+}
+
+/// Take the name `id`, and hear of what there is to open. False if another one has it: that knows of `addresses` now, and this one
+/// is to end.
+fn GtkHost.move_in(mut h: GtkHost, id: str, addresses: [str]) -> bool needs { Kit } {
+    if !id.is_empty() && h.bus() is .Some(bus) {
+        let got = try { take_name(bus, id)? } catch { glib.GError { .. } => "" }
+        if got == "(3,)" { return try { knock(bus, id, addresses)?; false } catch { glib.GError { .. } => true } }
+    }
+    if !id.is_empty() { for a in addresses { h.tell(.Opened(a.clone())) } }
+    true
+}
+
+/// What the bus says to that. The object is there before the name is ours.
+fn take_name(bus: gio.DBusConnection, id: str) -> str needs { Kit } fails { glib.GError } {
+    let node = gio.DBusNodeInfo.for_xml(APP_XML)?
+    defer node.release()
+    if node.get().lookup_interface(APP) is .Some(about) {
+        defer about.release()
+        let _ = bus.register_object(app_path(id), about.get(), .Some(glib.Handle.wrap<gobject.Closure>(BusSys.ear(abroad(0u32, CALLED), 0))), .None, .None)?
+    }
+    // 4: rather not than wait for it.
+    let .Some(v) = value_of("(su)", "(${quoted(id)}, 4)") else { return "" }
+    defer v.release()
+    let r = bus.call_sync(.Some("org.freedesktop.DBus"), "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", .Some(v.get()), .None, std.Flags.empty(), -1, .None)?
+    let got = r.get().print(false)
+    r.release()
+    got
+}
+
+/// Tell the one that runs, with what lets its window come to the front.
+fn knock(bus: gio.DBusConnection, id: str, addresses: [str]) needs { Kit } fails { glib.GError } {
+    let leave = match kept_some(gdk.Display.default()) { .Some(d) => d.startup_notification_id() ?? "", .None => "" }
+    let data = if leave.is_empty() { "@a{sv} {}" } else { "{'activation-token': <${quoted(leave)}>, 'desktop-startup-id': <${quoted(leave)}>}" }
+    let v = if addresses.is_empty() { value_of("(a{sv})", "($data,)") } else { value_of("(asa{sv})", "([${std.text.join([quoted(a) for a in addresses], ", ")}], $data)") }
+    let .Some(v) = v else { return }
+    defer v.release()
+    let r = bus.call_sync(.Some(id.clone()), app_path(id), APP, if addresses.is_empty() { "Activate" } else { "Open" }, .Some(v.get()), .None, std.Flags.empty(), -1, .None)?
+    r.release()
+}
+
+/// Another one of us, or the desktop, wants something.
+fn GtkHost.answer_app(mut h: GtkHost, signal: glib.Signal) needs { Kit } {
+    let .Some(call) = signal.object_at<gio.DBusMethodInvocation>(6) else { return }
+    defer call.release()
+    let given = call.get().parameters()
+    defer given.release()
+    let name = call.get().method_name()
+    if name == "Open" {
+        let all = given.get().child_value(0)
+        for i in 0..all.get().n_children() { h.tell(.Opened(text_in(all.get(), i))) }
+        all.release()
+    }
+    if name == "Open" || name == "Activate" {
+        let data = given.get().child_value(if name == "Open" { 1 } else { 0 })
+        let leave = found_text(data.get(), "activation-token")
+        if leave.is_empty() { leave = found_text(data.get(), "desktop-startup-id") }
+        data.release()
+        if h.main_window() is .Some(w) {
+            if !leave.is_empty() { w.set_startup_id(leave) }
+            w.present()
+        }
+    }
+    give_answer(call.get(), .Some(("", "")))
+}

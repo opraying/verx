@@ -1,0 +1,143 @@
+/// `backdrop-filter` and glass: what is behind a box, through filters. Android has that for whole windows only. But all it has drawn
+/// is kept, view by view, so what lies behind is drawn once more, as large as the box, through a `RenderEffect`. Since Android 12;
+/// before that glass is only less clear.
+namespace ui_android
+
+/// The filters for what is behind `node`, none if it does not show that.
+fn AndroidHost.backdrop_of(h: AndroidHost, node: u32) -> Vec<tailwind.FilterOp> {
+    let n = h.nodes[node.to_u64()]
+    if n.look is .Some(s) && !s.backdrop_filter.is_empty() { return s.backdrop_filter.clone() }
+    if n.role == .Glass { [.Blur(20.0), .Saturate(1.6)] } else { [] }
+}
+
+/// The ground of glass that has no color of its own.
+fn AndroidHost.glass_tint(h: AndroidHost, node: u32) -> u32 needs { Kit } {
+    let clear = jni.api() >= 31
+    if h.is_dark(node) { if clear { 0x1F1F2599u32 } else { 0x1F1F25E6u32 } } else if clear { 0xFFFFFF99u32 } else { 0xFFFFFFE6u32 }
+}
+
+/// Note whether `node` shows what is behind it.
+fn AndroidHost.find_glass(mut h: AndroidHost, node: u32) needs { Kit } {
+    let sees = jni.api() >= 31 && !h.backdrop_of(node).is_empty()
+    if sees == h.panes_of_glass.contains(node) { return }
+    if sees { h.panes_of_glass.push(node); return }
+    h.end_glass(node)
+}
+
+fn AndroidHost.end_glass(mut h: AndroidHost, node: u32) needs { Kit } {
+    h.panes_of_glass.retain({ n => n != node })
+    if h.nodes[node.to_u64()].behind is .Some(r) { jni.release_ref(r) }
+    h.nodes[node.to_u64()].behind = .None
+}
+
+/// Something may look different behind them.
+fn AndroidHost.stir_glass(h: AndroidHost) needs { Kit } { for node in h.panes_of_glass { view_of(h.nodes[node.to_u64()].raw).invalidate() } }
+
+fn place_of(r: jni.Ref) -> (i32, i32) needs { Kit } {
+    let at = [0i32, 0i32]
+    view_of(r).location_in_window(mut at)
+    (at[0], at[1])
+}
+
+/// Draw what is behind `node` in it.
+fn AndroidHost.draw_behind(mut h: AndroidHost, node: u32, on: android.graphics.Canvas, s: fabric.NodeVisuals) needs { Kit } {
+    let at = node.to_u64()
+    let (width, height) = (h.px(h.nodes[at].width), h.px(h.nodes[at].height))
+    if !h.panes_of_glass.contains(node) || width <= 0 || height <= 0 || !on.is_hardware_accelerated() { return }
+    try { provide { jni.Api29.Checked, jni.Api31.Checked } {
+        let raw = match h.nodes[at].behind { .Some(r) => r, .None => { let made = android.graphics.RenderNode.new(.Some("glass")).into_ref(); h.nodes[at].behind = .Some(made); made } }
+        let r: android.graphics.RenderNode = jni.Handle.wrap(raw)
+        let _ = r.set_position_with_left_top_right_bottom(0, 0, width, height)
+        let all: Option<jni.Ref> = .None
+        for op in h.backdrop_of(node) { all = then_filter(all, op, h.density, .Mirror) }
+        match all { .Some(e) => { let _ = r.set_render_effect(.Some(jni.Handle.wrap<android.graphics.RenderEffect>(e))); jni.release_ref(e) }, .None => { let _ = r.set_render_effect(.None) } }
+        let c = r.begin_recording()
+        h.copy_behind(node, jni.Handle.wrap<android.graphics.Canvas>(jni.Handle.handle(c.get())))
+        c.release()
+        r.end_recording()
+        let kept = on.save()
+        let box = h.nodes[at].box()
+        h.brush(on).clip(box.times(h.density), Corners.of(s, box.width, box.height).times(h.density))
+        on.draw_render_node(r)
+        on.restore_to_count(kept)
+    } } catch { jni.TooOld { .. } => {} }
+}
+
+/// All that Android draws before `node`, from its corner: the boxes around it, and in each what comes before the way to `node`. That is
+/// all drawn by now, and only shown again.
+fn AndroidHost.copy_behind(h: AndroidHost, node: u32, on: android.graphics.Canvas) needs { Kit } {
+    let own = place_of(h.nodes[node.to_u64()].raw)
+    let way: Vec<u32> = [node]
+    let top = node
+    while top != ui_host.ROOT && h.nodes[top.to_u64()].pinned is .None { top = h.nodes[top.to_u64()].parent; way.push(top) }
+    let kept = on.save()
+    if top != ui_host.ROOT {
+        // A popover lies over the app and over those opened before it.
+        if h.pages.is_empty() { copy_child(h.stage, view_of(h.nodes[0].raw), on, own) } else { h.copy_around(ui_host.ROOT, on, own) }
+        if h.drawer_at(top) is .Some(i) {
+            h.copy_children(h.over, .Some(h.drawers[i].moves), on, own)
+            h.copy_children(h.drawers[i].moves, .Some(h.nodes[top.to_u64()].raw), on, own)
+        } else { h.copy_children(h.over, .Some(h.nodes[top.to_u64()].raw), on, own) }
+    }
+    for i in 1..way.len() {
+        let around = way.len() - i
+        h.copy_box(way[around], on, own)
+        h.copy_children(h.nodes[way[around].to_u64()].body, .Some(h.nodes[way[around - 1].to_u64()].raw), on, own)
+    }
+    on.restore_to_count(kept)
+}
+
+/// What a box itself looks like.
+fn AndroidHost.copy_box(h: AndroidHost, node: u32, on: android.graphics.Canvas, own: (i32, i32)) needs { Kit } {
+    let n = h.nodes[node.to_u64()]
+    let (x, y) = place_of(n.raw)
+    let d = h.density.to_f32()
+    let _ = on.save()
+    on.translate((x - own.0).to_f32(), (y - own.1).to_f32())
+    on.scale(d, d)
+    h.brush(on).paint_box(h.look_now(node), n.box(), match n.tile { .Some(t) => .Some((t, h.density)), .None => .None })
+    on.restore()
+}
+
+/// What is in `group`, up to `last` if that is given. A web page draws itself with another part of the system, which crashes in a
+/// copy: that has a hole there.
+fn AndroidHost.copy_children(h: AndroidHost, group: jni.Ref, last: Option<jni.Ref>, on: android.graphics.Canvas, own: (i32, i32)) needs { Kit } {
+    let g = group_of(group)
+    for i in 0..match last { .Some(r) => g.index_of_child(view_of(r)), .None => g.child_count() } {
+        let one = g.child_at(i)
+        if one is .Some(v) && v.get().visibility() == android.view.View.VISIBLE {
+            match h.around_page(jni.Handle.handle(v.get())) { .Some(node) => h.copy_around(node, on, own), .None => copy_child(group, v.get(), on, own) }
+        }
+        let _ = jni.release_some(move one)
+    }
+}
+
+/// The node with this view, if it is a web page or has one in it.
+fn AndroidHost.around_page(h: AndroidHost, view: jni.Ref) -> Option<u32> needs { Kit } {
+    for p in h.pages {
+        let at = p.node
+        while at != ui_host.ROOT { if jni.same(h.nodes[at.to_u64()].raw, view) { return .Some(at) }; at = h.nodes[at.to_u64()].parent }
+    }
+    .None
+}
+
+/// A box with a web page in it, part by part.
+fn AndroidHost.copy_around(h: AndroidHost, node: u32, on: android.graphics.Canvas, own: (i32, i32)) needs { Kit } {
+    h.copy_box(node, on, own)
+    let n = h.nodes[node.to_u64()]
+    if n.role == .Web { return }
+    let (x, y) = place_of(n.raw)
+    let _ = on.save()
+    if h.look_of(node).clips || n.role == .Scroll { let _ = on.clip_rect_with_left_top_right_bottom((x - own.0).to_f32(), (y - own.1).to_f32(), (x - own.0 + h.px(n.width)).to_f32(), (y - own.1 + h.px(n.height)).to_f32()) }
+    h.copy_children(n.body, .None, on, own)
+    on.restore()
+}
+
+/// `ViewGroup.drawChild` is for views that extend it, and so not in the bindings.
+fn copy_child(group: jni.Ref, child: android.view.View, on: android.graphics.Canvas, own: (i32, i32)) needs { Kit } {
+    let (x, y) = place_of(group)
+    let _ = on.save()
+    on.translate((x - own.0).to_f32(), (y - own.1).to_f32())
+    let _ = jni.on(group, c"android/view/ViewGroup", c"drawChild", c"(Landroid/graphics/Canvas;Landroid/view/View;J)Z", [.object(jni.Handle.handle(on)), .object(jni.Handle.handle(child)), .long(view_of(group).drawing_time())])
+    on.restore()
+}

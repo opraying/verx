@@ -1,0 +1,126 @@
+/// Reads aloud with the voices of Windows, and writes down what it hears.
+///
+/// ```blood
+/// provide { ui_winui.WinUi3, spoken_win.Voice, spoken_win.Dictation } { app() }
+/// ```
+///
+/// The voices are those that are installed for the languages of the computer. What is dictated Windows sends to Microsoft, if the user has
+/// allowed that in its settings; there is no way to have it written down on the computer alone.
+namespace spoken_win
+
+const MADE: u32 = 1
+const ENDED: u32 = 2
+const BROKE: u32 = 3
+/// The numbers of the bells go by what is read, so that a late one of the text before does nothing.
+const KINDS: u32 = 4
+
+pub layer Voice: spoken.Reader needs { ui_winui.Kit, ui_winui.Views } {
+    let throat: std.sync.Mutex<Throat> = std.sync.Mutex.new(Throat {});
+    defer hoarse(throat);
+    fn read(text: str, language: str, pace: f64) { throat.with { mut t => t.read(text, language, pace) } }
+    fn end() { throat.with { mut t => t.stop() } }
+    fn now() -> spoken.Aloud { throat.with { mut t => { t.go_on(); t.aloud.clone() } } }
+}
+
+fn hoarse(throat: std.sync.Mutex<Throat>) needs { ui_winui.Kit } { throat.with { mut t => t.stop() } }
+
+fn let_go(r: win32.Ref) needs { ui_winui.Kit } { win32.adopted<win32.IUnknown>(r).release() }
+
+/// It owns a reference to each.
+struct Throat { aloud: spoken.Aloud = .Silent, turn: u32 = 0, level: f64 = 1.0, makes: Option<win32.Ref> = .None, player: Option<win32.Ref> = .None }
+
+fn Throat.stop(mut t: Throat) needs { ui_winui.Kit } {
+    t.turn += 1
+    t.aloud = .Silent
+    if t.makes is .Some(o) { let_go(o) }
+    if t.player is .Some(p) {
+        let its = win32.Interface.wrap<windows_media.MediaPlayer>(p)
+        let _ = try its.pause()
+        let _ = try winrt.AsIClosable.as_closable(its).close()
+        let_go(p)
+    }
+    t.makes = .None
+    t.player = .None
+}
+
+fn Throat.bell(t: Throat, kind: u32) -> u64 needs { ui_winui.Kit } { ui_winui.rings(spoken.READ, (t.turn & 0x0FFF_FFFF) * KINDS + kind) }
+
+fn Throat.read(mut t: Throat, text: str, language: str, pace: f64) needs { ui_winui.Kit } {
+    t.stop()
+    if std.text.trim(text).is_empty() { return }
+    t.aloud = .Preparing
+    if (try t.make(text, language, pace)) is .Err(e) { t.stop(); t.aloud = .Not(ui_winui.trouble_of(e)) }
+}
+
+fn Throat.make(mut t: Throat, text: str, language: str, pace: f64) needs { ui_winui.Kit } fails { win32.Error } {
+    let mouth = windows_media.SpeechSynthesizer.new()?
+    defer mouth.release()
+    if !language.is_empty() && !takes_voice(mouth.get(), language)? { t.aloud = .Not(trouble.missing("There is no voice for $language")); return }
+    let how = mouth.get().options()?
+    defer how.release()
+    how.get().set_speaking_rate(pace.clamp(0.5, 6.0))?
+    let o = mouth.get().synthesize_text_to_stream_async(text)?
+    t.makes = .Some(o.share().into_ref())
+    defer o.release()
+    o.get().tell(t.bell(MADE))?
+}
+
+/// Whether one voice speaks a language: that country's if there is one, and else any that speaks it.
+fn takes_voice(mouth: windows_media.SpeechSynthesizer, language: str) -> bool needs { ui_winui.Kit } fails { win32.Error } {
+    let all = windows_media.SpeechSynthesizer.all_voices()?
+    defer all.release()
+    let found = best_of([of(all.get(), i)? for i in 0..all.get().size()?], language)
+    let .Some(i) = found else { return false }
+    let v = all.get().at(i.to_u32())?
+    defer v.release()
+    mouth.set_voice(v.get())?
+    true
+}
+
+fn of(all: windows_media.VoiceInformationVectorView, i: u32) -> str needs { ui_winui.Kit } fails { win32.Error } { let v = all.at(i)?; defer v.release(); v.get().language()? }
+
+fn best_of(all: [str], language: str) -> Option<u64> {
+    let want = language.lower()
+    for i in 0..all.len { if all[i].lower() == want { return .Some(i) } }
+    let short = want.split("-")[0]
+    for i in 0..all.len { if all[i].lower().split("-")[0] == short { return .Some(i) } }
+    .None
+}
+
+fn Throat.go_on(mut t: Throat) needs { ui_winui.Kit, ui_winui.Views } {
+    for s in ui_winui.Views.said(spoken.READ) {
+        if s.number / KINDS == t.turn & 0x0FFF_FFFF {
+            match s.number % KINDS {
+                MADE => if (try t.begin()) is .Err(e) { t.stop(); t.aloud = .Not(ui_winui.trouble_of(e)) }
+                ENDED => t.stop()
+                BROKE => { t.stop(); t.aloud = .Not(trouble.missing("Windows has nothing to play a sound with")) }
+                _ => {}
+            }
+        }
+        if s.with is .Some(r) { let_go(r) }
+    }
+}
+
+fn Throat.begin(mut t: Throat) needs { ui_winui.Kit } fails { win32.Error } {
+    let .Some(o) = t.makes else { return }
+    let sound = win32.Interface.wrap<windows_media.SpeechSynthesisStreamOperation>(o).results()?
+    defer sound.release()
+    let_go(o)
+    t.makes = .None
+    let made = windows_media.MediaPlayer.new()?.into_ref()
+    t.player = .Some(made)
+    let p = win32.Interface.wrap<windows_media.MediaPlayer>(made)
+    // It is no music: the media keys and the panel of the volume have nothing to do with it.
+    let keys = p.command_manager()?
+    defer keys.release()
+    keys.get().set_is_enabled(false)?
+    p.set_audio_category(.Speech)?
+    p.set_volume(t.level)?
+    let _ = p.on_media_ended(t.bell(ENDED))?
+    let _ = p.on_media_failed(t.bell(BROKE))?
+    let from = windows_media.MediaSource.create_from_stream(sound.get(), windows_core.AsIContentTypeProvider.as_content_type_provider(sound.get()).content_type()?)?
+    defer from.release()
+    p.set_source(.Some(windows_media.AsIMediaPlaybackSource.as_media_playback_source(from.get())))?
+    p.play()?
+    t.aloud = .Reading
+}

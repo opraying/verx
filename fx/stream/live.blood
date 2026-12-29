@@ -1,0 +1,90 @@
+/// The ends that have a clock. They run any stream, also one with steps that need the time, and sleep until
+/// there is something to do. In a test provide `std.tasks.SimClock` and `std.tasks.Tasks.Deterministic`: then the time is made
+/// up, and a wait is over at once.
+///
+/// They hear when the scope around them is cancelled, as `std.tasks.sleep` does, and then fail with `std.tasks.Cancelled`; one
+/// that waits for a channel looks for that twenty times a second. So a job of `ui_work` that runs a stream ends when it is no longer wanted.
+/// The two that take a closure give it as a `Result` instead: write `?` after both.
+namespace fx.stream
+
+/// Waits until it is worth asking the source again, or the scope is cancelled.
+priv fn idle<S: ?Discard + Rest>(mut src: S, t: Time) needs { std.sys.Clock, std.tasks.Tasks } {
+    let ns = match t.wakes() { .Some(when) => std.u64.saturating_sub(when, std.sys.Clock.now()), .None => std.u64.MAX }
+    if ns == 0 { return }
+    // A channel does not hear that the scope was cancelled.
+    let short = if src.has_rest() { std.num.min<u64>(ns, LOOK_UP) } else { nap(ns) }
+    if !src.rest(short) { try { std.tasks.sleep(std.time.nanos(short))? } catch { std.tasks.Cancelled { .. } => () } }
+}
+priv const LOOK_UP: u64 = 50000000
+
+/// Calls `f` with each item as it comes. `f` may use what is around it, read and write, and fail: then the stream stops.
+@inline pub fn Stream.try_live_each<S: ?Discard + Rest + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X>(move s: Stream<S, P, A, B, X>, f: |move B| -> () fails E) -> Result<Result<(), X>, std.tasks.Cancelled> needs { std.sys.Clock, std.tasks.Tasks } fails E {
+    let s = move s
+    defer s.close()
+    loop {
+        if fx.lock.cancelled() { break .Err(std.tasks.Cancelled {}) }
+        let t = at(std.sys.Clock.now())
+        match s.pull_at(mut t) {
+            .Item { value } => f(move value)?
+            .Wait => idle<S>(mut s.src, t)
+            .End => break .Ok(.Ok(()))
+            .Failed { error } => break .Ok(.Err(error))
+        }
+    }
+}
+@inline pub fn Stream.live_each<S: ?Discard + Rest + Source<A, std.tasks.NoError>, P: Pipe<A, B, std.tasks.NoError>, A: std.Storable, B: std.Storable>(move s: Stream<S, P, A, B, std.tasks.NoError>, f: |move B| -> () fails E) -> Result<(), std.tasks.Cancelled> needs { std.sys.Clock, std.tasks.Tasks } fails E {
+    let s = move s
+    defer s.close()
+    loop {
+        if fx.lock.cancelled() { break .Err(std.tasks.Cancelled {}) }
+        let t = at(std.sys.Clock.now())
+        match s.pull_at(mut t) {
+            .Item { value } => f(move value)?
+            .Wait => idle<S>(mut s.src, t)
+            .End | .Failed { .. } => break .Ok(())
+        }
+    }
+}
+/// Runs the stream into a sink; stops as soon as the sink has enough.
+pub fn Stream.try_live_run<S: ?Discard + Rest + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X, K: Taker<B, R>, R>(move s: Stream<S, P, A, B, X>, move to: Sink<K, B, R>) -> Result<R, X> needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let s = move s
+    let Sink { by: k, a: _, r: _ } = move to
+    let inlet = Inlet<B> { held: .None, over: false }
+    let cut = false
+    let error: Option<X> = loop {
+        if fx.lock.cancelled() { cut = true; break .None }
+        let t = at(std.sys.Clock.now())
+        match s.pull_at(mut t) {
+            .Item { value } => { inlet.held = .Some(move value); if !k.take(mut inlet) { break .None } }
+            .Wait => idle<S>(mut s.src, t)
+            .End => break .None
+            .Failed { error } => break .Some(error)
+        }
+    }
+    s.close()
+    if cut { fail std.tasks.Cancelled {} }
+    match error { .Some(e) => .Err(e), .None => .Ok(Taker.done(move k)) }
+}
+pub fn Stream.live_run<S: ?Discard + Rest + Source<A, std.tasks.NoError>, P: Pipe<A, B, std.tasks.NoError>, A: std.Storable, B: std.Storable, K: Taker<B, R>, R: std.Storable>(move s: Stream<S, P, A, B, std.tasks.NoError>, move to: Sink<K, B, R>) -> R needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } { sure<R>(s.try_live_run(move to)?) }
+/// All items as a list.
+pub fn Stream.try_live_collect<S: ?Discard + Rest + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X>(move s: Stream<S, P, A, B, X>) -> Result<Vec<B>, X> needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } { s.try_live_run(to_list<B>())? }
+pub fn Stream.live_collect<S: ?Discard + Rest + Source<A, std.tasks.NoError>, P: Pipe<A, B, std.tasks.NoError>, A: std.Storable, B: std.Storable>(move s: Stream<S, P, A, B, std.tasks.NoError>) -> Vec<B> needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } { sure<Vec<B>>(s.try_live_run(to_list<B>())?) }
+/// Sends every item into a channel, as `into_channel` does.
+pub fn Stream.try_live_into_channel<S: ?Discard + Rest + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Portable + std.Storable, X>(move s: Stream<S, P, A, B, X>, ch: std.sync.Channel<B>) -> Result<(), X> needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
+    let s = move s
+    let cut = false
+    let error: Option<X> = loop {
+        if fx.lock.cancelled() { cut = true; break .None }
+        let t = at(std.sys.Clock.now())
+        match s.pull_at(mut t) {
+            .Item { value } => if ch.send(move value) is .Err(_) { break .None }
+            .Wait => idle<S>(mut s.src, t)
+            .End => break .None
+            .Failed { error } => break .Some(error)
+        }
+    }
+    s.close()
+    if cut { fail std.tasks.Cancelled {} }
+    match error { .Some(e) => .Err(e), .None => .Ok(()) }
+}
+pub fn Stream.live_into_channel<S: ?Discard + Rest + Source<A, std.tasks.NoError>, P: Pipe<A, B, std.tasks.NoError>, A: std.Storable, B: std.Portable + std.Storable>(move s: Stream<S, P, A, B, std.tasks.NoError>, ch: std.sync.Channel<B>) needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } { sure<()>(s.try_live_into_channel(ch)?) }

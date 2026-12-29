@@ -1,0 +1,327 @@
+/// Events, delegates, and what lists and operations that take time have besides their methods.
+namespace windows_bindgen
+
+/// The arguments that are objects, as bits: what is told of an event has these with it.
+fn RtWriter.objects_in(w: RtWriter, m: RtModel, x: RtMethod) -> u64 {
+    let out: u64 = 0
+    for i in 0..x.args.len() {
+        let is_object = try {
+            match m.shape(x.args[i].ty, w.at)? { .Object | .Kind(_) | .Delegate(_) => true, _ => false }
+        } catch { Unsupported { .. } => x.args[i].ty.name.contains(".") && m.shape_is_object(x.args[i].ty) }
+        if is_object { out = out | 1u64 << i }
+    }
+    out
+}
+
+fn RtModel.shape_is_object(m: RtModel, ty: RtType) -> bool {
+    match m.kinds.lookup(ty.name) {
+        .Some(k) => k.sort == .Class || k.sort == .Interface || k.sort == .Delegate
+        .None => true
+    }
+}
+
+/// `on_click` hands the event on to the closure of the loop, and `when_click` answers it at once.
+fn RtWriter.write_event(mut w: RtWriter, m: RtModel, x: RtMethod, label: str, this: str, place: str, about: str, mut taken: emit.Taken, mut iids: RtIids, mut page: emit.Page) {
+    let handler = if x.args.len() == 1 { x.args[0].ty.clone() } else { return }
+    let all = m.methods_of(handler)
+    if all.len() != 1 {
+        w.skipped.push(emit.Skipped { owner: label.clone(), name: x.name.clone(), why: "${last_part(handler.name)}, which is in ${space_of(handler.name)}" })
+        return
+    }
+    let invoke = all[0].clone()
+    let name = snake(x.name)
+    let token = w.rt("EventRegistrationToken")
+    let needs = "needs { ${w.service}, ${w.rt("Runtime")} } fails { win32.Error }"
+    let call = "takes_ref_gives_event_registration_token"
+    w.declare_call(call, emit.listed("    ", "@indirect fn $call", ["at: u64", "this: win32.Ref", "handler: Option<win32.Ref>", "mut out: $token"], " -> i32"))
+    let iid = iids.name(if handler.args.is_empty() { last_part(handler.name) } else { m.part_label_of_handler(handler) }, m.iid(handler))
+    let first = "    let part = $place?\n"
+    let rest = "    let out = $token.ZERO\n    let code = ${w.service}.$call(part.at, part.this, .Some(handler), mut out)\n    ${w.rt("done")}(.Some(handler))\n    part.end(code)?\n    out\n}"
+    let doc = m.about(about, "", x.gone)
+    if invoke.result.name == "void" {
+        let on = taken.claim("on_$name")
+        let head = "pub fn $label.$on(${if this.is_empty() { "" } else { "this: $this, " }}token: u64) -> $token $needs {\n"
+        let told = doc.clone()
+        told.push("")
+        for l in emit.wrapped("The closure of the loop hears it with `token`: see `winrt.is_told`.") { told.push(l.clone()) }
+        page.define(told, "$head$first    let handler = ${w.rt("teller")}($iid, token, ${invoke.args.len()}, ${w.objects_in(m, invoke)})\n$rest")
+        w.written += 1
+    }
+    try {
+        let a = w.closure_for(m, invoke, "", invoke.result.name != "void", false)?
+        let when = taken.claim("when_$name")
+        w.declare_doer(a)
+        let params: Vec<str> = []
+        if !this.is_empty() { params.push("this: $this") }
+        params.push("f: ${a.closure}")
+        let code = emit.listed("", "@inline\npub fn $label.$when", params, " -> $token needs { ${w.service}, ${w.rt("Runtime")}, win32.Runtime, win32.Unknown, win32.Classes, std.Unsafe } fails { win32.Error } {")
+        code.push("\n$first    let handler = ${w.service}.${a.call}($iid, { ${a.names} =>\n${a.body}    })\n$rest")
+        let said = doc.clone()
+        said.push("")
+        for l in emit.wrapped("At once, wherever it happens. The closure takes nothing from around it but constants.") { said.push(l.clone()) }
+        page.define(said, code)
+        w.written += 1
+    } catch { Unsupported { why } => w.skipped.push(emit.Skipped { owner: label.clone(), name: "when_$name", why }) }
+}
+
+fn RtModel.part_label_of_handler(m: RtModel, ty: RtType) -> str {
+    let out = ""
+    for a in ty.args { out.push(m.part_label(a)) }
+    "${out}Handler"
+}
+
+/// A closure in Blood that C calls as a method.
+struct RtClosure { closure: str, raw: str, raws: Vec<str>, names: str, binds: Vec<str>, body: str, call: str }
+
+/// `this` is the type of the object that has the method; empty for a delegate, of which nobody wants to know. With `optional`,
+/// the closure may have no object to give.
+fn RtWriter.closure_for(w: RtWriter, m: RtModel, x: RtMethod, this: str, may_fail: bool, optional: bool) -> RtClosure fails { Unsupported } {
+    let labels = rt_arg_names(x)
+    let types: Vec<str> = []
+    let raw: Vec<str> = ["win32.Ref"]
+    let names: Vec<str> = [if this.is_empty() { "_" } else { "this" }]
+    let given: Vec<str> = []
+    let words: Vec<str> = []
+    if !this.is_empty() {
+        types.push(this.clone())
+        given.push("win32.Interface.wrap(this)")
+    }
+    // Where the results go: their address, their type, and how one is put there.
+    let outs: Vec<(str, RtType)> = []
+    for i in 0..x.args.len() {
+        let a = x.args[i].clone()
+        let label = labels[i].clone()
+        names.push(label.clone())
+        if a.ty.is_array { fail Unsupported { why: "a method of one's own with an array of ${a.ty.name}" } }
+        if a.is_out {
+            raw.push("u64")
+            words.push("out")
+            outs.push((label, a.ty))
+            continue
+        }
+        let s = m.shape(a.ty, w.at)?
+        let (t, word) = w.raw_of(m, s)
+        match s {
+            .Bool | .Enum(_) | .Flags(_) => { raw.push(t); types.push(w.type_of(m, s)?); given.push(w.taken(m, s, label)); words.push(word) }
+            .Number(_) => { raw.push(t.clone()); types.push(t); given.push(label); words.push(word) }
+            .Text => { raw.push("u64"); types.push("str"); given.push("${w.rt("text_at")}($label)"); words.push("text") }
+            .Guid | .Struct(_) => {
+                // What is as large as a number comes like one on x86-64, and the rest by its address.
+                let size = m.room(a.ty).size
+                raw.push("u64")
+                words.push("u64")
+                types.push(t.clone())
+                given.push(if size == 1 || size == 2 || size == 4 || size == 8 { "win32.from_bits<$t>($label)" } else { "win32.at<$t>($label)" })
+            }
+            .Object | .Kind(_) => {
+                raw.push("Option<win32.Ref>")
+                words.push("ref")
+                types.push(w.type_of(m, s)?)
+                given.push("${w.rt("lent")}($label)")
+            }
+            .Delegate(k) => {
+                if !m.at.contains(k) { fail Unsupported { why: "a ${a.ty.show()}" } }
+                raw.push("Option<win32.Ref>")
+                words.push("ref")
+                types.push(w.name_of(m, k))
+                given.push("${w.rt("lent")}($label)")
+            }
+            .Maybe(t) => {
+                let of = w.value_shape(m, t)?
+                match of { .Number(_) | .Struct(_) | .Guid => {}, _ => fail Unsupported { why: "a reference to ${t.show()} for a method of one's own" } }
+                let plain = w.raw_of(m, of).0
+                raw.push("Option<win32.Ref>")
+                words.push("ref")
+                types.push("Option<$plain>")
+                given.push("${w.rt("seen")}<$plain>($label, ${guid_code(m.iid(a.ty))})")
+            }
+            .Many(_) => fail Unsupported { why: "${a.ty.show()} for a method of one's own" }
+        }
+    }
+    if x.result.name != "void" {
+        // How many there are goes before where they begin.
+        if x.result.is_array { raw.push("u64"); names.push("out_count"); words.push("count") }
+        raw.push("u64")
+        names.push("out")
+        words.push("out")
+        // The result comes first.
+        let rest = outs.clone()
+        outs = [("out", x.result.clone())]
+        for o in rest { outs.push(o.clone()) }
+    }
+    let results: Vec<str> = []
+    let puts = ""
+    for i in 0..outs.len() {
+        let (at, ty) = outs[i].clone()
+        let v = if outs.len() == 1 { "answer" } else { "answer_$i" }
+        let s = m.shape(RtType { is_array: false, ..ty.clone() }, w.at)?
+        let t = w.type_of(m, s)?
+        if ty.is_array {
+            match s {
+                .Object | .Kind(_) => {
+                    results.push("Vec<win32.Owned<$t>>")
+                    puts.push("                ${w.rt("put_objects")}(${at}_count, $at, $v)\n")
+                }
+                .Text => { results.push("Vec<str>"); puts.push("                ${w.rt("put_texts")}(${at}_count, $at, $v)\n") }
+                .Bool | .Enum(_) | .Flags(_) | .Number(_) | .Guid | .Struct(_) => {
+                    let all = if w.given(m, s, "one") == "one" { v.clone() } else { "[${w.given(m, s, "one")} for one in $v]" }
+                    results.push("Vec<$t>")
+                    puts.push("                ${w.rt("put_row")}<${w.raw_of(m, s).0}>(${at}_count, $at, $all, ${m.room(ty).size})\n")
+                }
+                _ => fail Unsupported { why: "a method of one's own that gives an array of ${ty.name}" }
+            }
+            continue
+        }
+        match s {
+            .Object | .Kind(_) => {
+                results.push(if optional { "Option<win32.Owned<$t>>" } else { "win32.Owned<$t>" })
+                puts.push("                ${w.rt(if optional { "put_some" } else { "put_object" })}($at, ${v})\n")
+            }
+            .Text => { results.push("str"); puts.push("                ${w.rt("put_text")}($at, $v)\n") }
+            .Bool | .Enum(_) | .Flags(_) | .Number(_) | .Guid | .Struct(_) => { results.push(t); puts.push("                win32.put<${w.raw_of(m, s).0}>($at, ${w.given(m, s, v)})\n") }
+            _ => fail Unsupported { why: "a method of one's own that gives a ${ty.show()}" }
+        }
+    }
+    let result = if results.is_empty() { "()" } else if results.len() == 1 { results[0].clone() } else { "(${std.text.join(results, ", ")})" }
+    let call = "f(${std.text.join(given, ", ")})"
+    let body = if !may_fail { "        $call\n        0\n" } else {
+        let bound = if outs.is_empty() { "_" } else if outs.len() == 1 { "answer" } else { "(${std.text.join(["answer_$i" for i in 0..outs.len()], ", ")})" }
+        "        match $call {\n            .Ok($bound) => {\n$puts                0\n            }\n            .Err(why) => why.code\n        }\n"
+    }
+    RtClosure {
+        closure: "|${std.text.join(types, ", ")}| -> ${if may_fail { "Result<$result, win32.Error>" } else { "()" }}",
+        raw: "|${std.text.join(raw, ", ")}| -> i32",
+        raws: raw.clone(),
+        names: std.text.join(names, ", "),
+        binds: names.clone(),
+        body,
+        call: emit.shortened("when_${if words.is_empty() { "plain" } else { std.text.join(words, "_") }}", 120),
+    }
+}
+
+/// Makes a delegate of a closure: all of them by one function in C, for each shape by a name of its own.
+fn RtWriter.declare_doer(mut w: RtWriter, a: RtClosure) {
+    let _ = w.symbols.insert("blood_winrt_doer")
+    if !w.calls.contains(a.call) { w.calls.insert(a.call.clone(), "    fn ${a.call}(iid: win32.Guid, f: ${a.raw}) -> win32.Ref = \"blood_winrt_doer\"") }
+}
+
+/// Whether a program may have objects of its own that are one.
+fn RtModel.has_answers(m: RtModel, ty: RtType) -> bool {
+    if !ty.args.is_empty() || !m.at.contains(ty.name) { return false }
+    let k = m.kinds.lookup(ty.name) ?? return false
+    k.sort == .Interface && k.params == 0 && (k.only_for.is_empty() || m.overridable.contains(ty.name))
+}
+
+/// The part of an interface's page for objects of a program's own that have it.
+fn RtWriter.write_rt_answers(mut w: RtWriter, m: RtModel, k: RtKind, label: str, mut page: emit.Page) {
+    let all = m.methods_of(rt_plain(k.name))
+    if all.is_empty() { return }
+    let has_base = m.overridable.contains(k.name)
+    page.section(if has_base { "For a class of your own: see `compose` of `${m.labels.lookup(k.only_for) ?? last_part(k.only_for)}`" } else { "For an object of your own that is one: see `win32.Class`" })
+    let above = ""
+    for p in k.parents { if m.has_answers(p.ty) && !has_base && !(m.methods_of(p.ty).is_empty()) { above.push("    ${w.name_of(m, p.ty.name)}.implement(mut c)\n") } }
+    let otherwise = ""
+    let taken = emit.Taken.new()
+    let pages: Vec<(Vec<str>, str)> = []
+    for n in 0..all.len() {
+        let x = all[n].clone()
+        let own = match x.role {
+            .Adder => "add_${snake(x.name)}"
+            _ => rt_method_name(x)
+        }
+        let when = taken.claim("when_${if own.starts_with("on_") { own[3..own.len()].clone() } else { own }}")
+        try {
+            let a = w.closure_for(m, x, label, true, m.optional.contains("${if has_base { k.only_for } else { k.name }}.${x.plain}"))?
+            let shape = a.call[5..a.call.len()].clone()
+            let _ = w.symbols.insert("blood_win32_class_when")
+            let params = ["plan: u64", "of: win32.Guid", "at: u32", "f: ${a.raw}"]
+            if !w.calls.contains("answer_$shape") { w.calls.insert("answer_$shape", emit.listed("    ", "fn answer_$shape", params, " -> i32 = \"blood_win32_class_when\"")) }
+            if has_base {
+                let _ = w.symbols.insert("blood_win32_class_otherwise")
+                if !w.calls.contains("otherwise_$shape") { w.calls.insert("otherwise_$shape", emit.listed("    ", "fn otherwise_$shape", params, " -> i32 = \"blood_win32_class_otherwise\"")) }
+                let raws: Vec<str> = ["at: u64"]
+                let binds: Vec<str> = []
+                let args: Vec<str> = ["base.at", "base.this"]
+                for i in 0..a.raws.len() {
+                    raws.push("${if i == 0 { "this" } else { "a$i" }}: ${a.raws[i]}")
+                    binds.push(if i == 0 { "this" } else { "a$i" })
+                    if i > 0 { args.push("a$i") }
+                }
+                w.declare_call("base_$shape", emit.listed("    ", "@indirect fn base_$shape", raws, " -> i32"))
+                otherwise.push("        let _ = ${w.service}.otherwise_$shape(c.plan(), $label.iid(), ${n + 6}, { ${std.text.join(binds, ", ")} =>\n            let base = ${w.rt("base")}(this, $label.iid(), ${n + 6})\n            if base.at == 0 { return ${w.rt("NOT_THERE")} }\n            let code = ${w.service}.base_$shape(${std.text.join(args, ", ")})\n            ${w.rt("done")}(.Some(base.this))\n            code\n        })\n")
+            }
+            let head = emit.listed("", "@inline\npub fn $label.$when", ["mut c: win32.Class", "f: ${a.closure}"], " needs { ${w.service}, ${w.rt("Runtime")}, win32.Runtime, win32.Unknown, win32.Classes, std.Unsafe } {")
+            let about = m.about("${if has_base { k.only_for } else { k.name }}.${x.plain}", "", x.gone)
+            pages.push((about, "$head\n    $label.implement(mut c)\n    c.note(${w.service}.answer_$shape(c.plan(), $label.iid(), ${n + 6}, { ${a.names} =>\n${a.body}    }), \"${x.name}\")\n}"))
+        } catch { Unsupported { why } => w.skipped.push(emit.Skipped { owner: "$label, of your own", name: x.name.clone(), why }) }
+    }
+    let add = "c.add($label.iid(), ${w.rt("IInspectable")}.iid(), ${all.len() + 6})"
+    let needs = if otherwise.is_empty() { "win32.Classes" } else { "${w.service}, ${w.rt("Runtime")}, win32.Classes, std.Unsafe" }
+    let body = if otherwise.is_empty() { "    let _ = $add\n" } else { "    if $add {\n$otherwise    }\n" }
+    page.define(["Says that the class has this interface. Each `when_…` does so too."], "${if otherwise.is_empty() { "" } else { "@inline\n" }}pub fn $label.implement(mut c: win32.Class) needs { $needs } {\n$above$body}")
+    for (doc, code) in pages {
+        page.define(doc, code)
+        w.written += 1
+    }
+}
+
+fn RtWriter.write_delegate(mut w: RtWriter, m: RtModel, ty: RtType, k: RtKind, label: str, mut iids: RtIids, mut page: emit.Page) {
+    let all = m.methods_of(ty)
+    if all.len() != 1 { return }
+    let invoke = all[0].clone()
+    let iid = "$label.iid()"
+    try {
+        let (code, _) = w.method(m, invoke, "$label.invoke", "${w.rt("part")}(this, $iid, 3)", label, "", "", mut iids)?
+        page.define(["Calls it."], code)
+        w.written += 1
+    } catch { Unsupported { why } => w.skipped.push(emit.Skipped { owner: label.clone(), name: "invoke", why }) }
+    page.section("Making one")
+    if invoke.result.name == "void" {
+        let doc: Vec<str> = []
+        for l in emit.wrapped("One that hands each call on to the closure of the loop, with `token`: see `winrt.is_told`.") { doc.push(l.clone()) }
+        page.define(doc, "pub fn $label.telling(token: u64) -> win32.Owned<$label> needs { ${w.rt("Runtime")} } {\n    win32.adopted(${w.rt("teller")}($iid, token, ${invoke.args.len()}, ${w.objects_in(m, invoke)}))\n}")
+    }
+    try {
+        let a = w.closure_for(m, invoke, "", invoke.result.name != "void", false)?
+        w.declare_doer(a)
+        let doc: Vec<str> = []
+        for l in emit.wrapped("One that calls `f` at once, on whatever thread. The closure takes nothing from around it but constants.") { doc.push(l.clone()) }
+        let code = emit.listed("", "@inline\npub fn $label.of", ["f: ${a.closure}"], " -> win32.Owned<$label> needs { ${w.service}, ${w.rt("Runtime")}, win32.Runtime, win32.Unknown, win32.Classes, std.Unsafe } {")
+        page.define(doc, "$code\n    win32.adopted(${w.service}.${a.call}($iid, { ${a.names} =>\n${a.body}    }))\n}")
+    } catch { Unsupported { why } => w.skipped.push(emit.Skipped { owner: label.clone(), name: "of", why }) }
+}
+
+fn RtWriter.write_extras(mut w: RtWriter, m: RtModel, ty: RtType, label: str, parts: [RtType], mut page: emit.Page) {
+    for p in parts {
+        if !is_row(p) { continue }
+        let s = m.shape(p.args[0], w.at) ?? continue
+        let t = w.type_of(m, s) ?? continue
+        let needs = "needs { ${w.service}, ${w.rt("Runtime")}${match s { .Object | .Kind(_) => ", win32.Runtime, win32.Unknown", _ => "" }} } fails { win32.Error }"
+        match s {
+            .Object | .Kind(_) => page.define(["Goes through all of them in order."], "pub fn $label.each(this: $label, f: |$t| -> ()) $needs {\n    for i in 0..this.size()? {\n        let it = this.at(i)?\n        f(it.get())\n        it.release()\n    }\n}")
+            _ => page.define(["All of them in order."], "pub fn $label.to_vec(this: $label) -> Vec<$t> $needs {\n    let out: Vec<$t> = []\n    for i in 0..this.size()? { out.push(this.at(i)?) }\n    out\n}")
+        }
+        break
+    }
+    let short = last_part(ty.name)
+    if !ty.name.starts_with(FOUNDATION) || !short.starts_with("IAsyncAction") && !short.starts_with("IAsyncOperation") { return }
+    let all = m.methods_of(ty)
+    for n in 0..all.len() {
+        let x = all[n].clone()
+        if x.role != .Setter { continue }
+        let handler = x.args[0].ty.clone()
+        let invoke = m.methods_of(handler)
+        if invoke.len() != 1 { continue }
+        let of = "${w.rt("part")}(this, $label.iid(), ${n + 6})?, ${guid_code(m.iid(handler))}"
+        if x.name == "Completed" {
+            let doc: Vec<str> = []
+            for l in emit.wrapped("Tells the closure of the loop with `token` when it is done, with the number of an `AsyncStatus` as `m.lparam`. Then `results` has what came of it, or its error.") { doc.push(l.clone()) }
+            page.define(doc, "pub fn $label.tell(this: $label, token: u64) needs { ${w.rt("Runtime")} } fails { win32.Error } {\n    ${w.rt("tell_done")}($of, token)?\n}")
+            page.define(["Waits until it is done, for so many milliseconds at most. False if it is not done by then."], "pub fn $label.wait(this: $label, ms: u32) -> bool needs { ${w.rt("Runtime")} } fails { win32.Error } {\n    ${w.rt("wait_done")}($of, ms)?\n}")
+        }
+        if x.name == "Progress" {
+            let is_number = match m.shape(invoke[0].args[1].ty, w.at) ?? RtShape.Object { .Number(t) => !t.starts_with("f"), .Enum(_) => true, _ => false }
+            if is_number { page.define(["Tells the closure of the loop with `token` how far it is, as `m.lparam`."], "pub fn $label.tell_progress(this: $label, token: u64) needs { ${w.rt("Runtime")} } fails { win32.Error } {\n    ${w.rt("tell_done")}($of, token)?\n}") }
+        }
+    }
+}

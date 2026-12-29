@@ -1,0 +1,414 @@
+/// What an agent is going to do: a plan the user looks through and changes, which then runs, and in the end is a line that says
+/// how it went.
+namespace ui_agent
+
+/// How far a plan is as a whole. The app says so: only it knows when a run begins and ends.
+@derive(Eq, Copy, bind.Pack)
+pub enum PlanPhase {
+    /// It can be changed, and waits for a yes.
+    Draft
+    Running
+    Over
+}
+
+/// What a plan is like.
+pub struct Plan {
+    /// What it is for, above the steps.
+    pub title: str = "Plan"
+    pub phase: PlanPhase = .Draft
+    /// Only for reading: nothing is changed, approved, stopped or tried again.
+    pub read_only: bool = false
+    /// The agent is still writing it: more steps come, and it cannot be approved yet.
+    pub writing: bool = false
+    /// What came of it, under the line that says how it went.
+    pub note: str = ""
+    /// What it cost, in hundredths of a cent; 0 to say nothing.
+    pub cost: u64 = 0
+    /// Once it is over: whether its steps are in sight from the start. After a failure they are.
+    pub open: bool = false
+}
+
+/// What the user wants. Of the plan: a step called otherwise; one put at another place, from 0 among those that are in it; one
+/// more at the end; one taken out, and brought back; the plan approved, or given up. Of the run: to stop it, to go on again from
+/// a step, and a step that asks allowed or not.
+pub enum PlanDid { Rename(str, str), Move(str, u64), Add(str), Remove(str), Undo(str), Approve, Discard, Stop, Retry(str), Allow(str), Deny(str) }
+
+/// The steps after what the user wanted. `fresh` is the id of the one that is added, which nothing else has. What is taken out
+/// stays, as `gone`, until the plan is approved. The phase is for the app: `.Approve` and `.Retry` run it, and after `.Stop` it is over.
+pub fn plan_after(steps: [TrailStep], did: PlanDid, fresh: str) -> Vec<TrailStep> {
+    let out: Vec<TrailStep> = [s.clone() for s in steps]
+    match did {
+        .Rename(id, title) => { for s in mut out { if s.act.id == id { s.act.title = title.clone() } } }
+        .Move(id, to) => out = plan_moved(steps, id, to)
+        .Add(title) => out.push(TrailStep { act: Act { id: fresh.clone(), title: title.clone() } })
+        .Remove(id) => {
+            let last: u64 = 0
+            for s in steps { if s.gone > last { last = s.gone } }
+            for s in mut out { if s.act.id == id { s.gone = last + 1 } }
+        }
+        .Undo(id) => { for s in mut out { if s.act.id == id { s.gone = 0 } } }
+        .Approve => out.retain({ s => s.gone == 0 })
+        .Stop => { for s in mut out { if !s.act.state.is_over() { s.act.state = .Stopped } } }
+        .Retry(id) => out = trail_after(steps, .Retry(id.clone()))
+        .Allow(id) => out = trail_after(steps, .Allow(id.clone()))
+        .Deny(id) => out = trail_after(steps, .Deny(id.clone()))
+        .Discard => {}
+    }
+    out
+}
+
+/// The step of that id at place `to` among those that are in the plan. Those taken out keep to the one they were before.
+fn plan_moved(steps: [TrailStep], id: str, to: u64) -> Vec<TrailStep> {
+    let taken: Vec<TrailStep> = [s.clone() for s in steps if s.act.id == id]
+    let out: Vec<TrailStep> = []
+    let place: u64 = 0
+    let there = false
+    for s in steps {
+        if s.act.id == id { continue }
+        if s.gone == 0 {
+            if place == to { for x in taken { out.push(x.clone()) }; there = true }
+            place += 1
+        }
+        out.push(s.clone())
+    }
+    if !there { for x in taken { out.push(x.clone()) } }
+    out
+}
+
+/// The step that was taken out last.
+fn plan_last_gone(steps: [TrailStep]) -> Option<TrailStep> {
+    let last: u64 = 0
+    for s in steps { if s.gone > last { last = s.gone } }
+    if last == 0 { return .None }
+    for s in steps { if s.gone == last { return .Some(s.clone()) } }
+    .None
+}
+
+/// How a run stands, or how it ended.
+pub fn plan_state(steps: [TrailStep], phase: PlanPhase) -> State {
+    if phase == .Draft { return .Asking }
+    let order: [State; 3] = [.Asking, .Failed, .Stopped]
+    for x in order { if steps.any({ s => s.gone == 0 && s.act.state == x }) { return x } }
+    if phase == .Running { .Running } else { .Done }
+}
+
+fn plan_count(u: ui.Ui, n: u64) -> str { if n == 1 { u.say("1 step") } else { u.say_with("{0} steps", ["$n"]) } }
+
+/// How it ended, in a few words: "6 steps done", "Failed at step 4 of 6".
+fn plan_ended(u: ui.Ui, steps: [TrailStep]) -> str {
+    let n = steps.len
+    for i in 0..n { if steps[i].act.state == .Failed { return u.say_with("Failed at step {0} of {1}", ["${i + 1}", "$n"]) } }
+    let done = trail_done(steps)
+    if done == n { u.say_with("{0} done", ["${plan_count(u, n)}"]) } else { u.say_with("Stopped after {0} of {1}", ["$done", "${plan_count(u, n)}"]) }
+}
+
+/// Which step is being called otherwise and what is written so far, whether one is being added, whether the steps of a run that is
+/// over are in sight once the user said so, and which control gets the focus because the one that had it is gone.
+@derive(bind.Pack)
+struct PlanSeen { editing: str = "", title: str = "", adding: bool = false, fresh: str = "", said: bool = false, open: bool = false, hand: str = "" }
+
+/// The focus comes to the control just declared, for who uses the keys, if `hand` names it. Once it is there that is over.
+fn PlanSeen.leads(mut h: PlanSeen, mut u: ui.Ui, name: str) {
+    let here = h.hand == name
+    u.autofocus_by_keys(here)
+    if here && u.focus_change() is .Some(true) { h.hand = "" }
+}
+
+/// What is written becomes the name of the step. Nothing written, or nothing new, leaves it as it was.
+fn PlanSeen.names(mut h: PlanSeen, s: TrailStep) -> Option<PlanDid> {
+    let title = h.title.trim().clone()
+    h.editing = ""
+    h.title = ""
+    if title.is_empty() || title == s.act.title { .None } else { .Some(.Rename(s.act.id.clone(), title)) }
+}
+
+/// A plan from the first look to the end. As a draft its steps can be called otherwise, put in another order by their handles, taken
+/// out, which can be taken back, and added; then it is approved or given up. While it runs it is a `trail` with the time
+/// above it and a button that stops it. Once it is over it is a line that says how it went, and opens to the steps.
+///
+/// The rows of a draft are one stop for Tab, and the arrows lead through what is in them; on a handle the arrows up and down move the row.
+/// Return on a name changes it, Return again keeps that and Escape leaves it as it was. It remembers what is being written;
+/// the steps are the app's, and `plan_after` makes of them what the user wanted.
+///
+/// ```blood
+/// if ui_agent.plan(mut u, s.steps, ui_agent.Plan { title: "Move the crane", phase: s.phase }) is .Some(did) {
+///     s.made += 1
+///     s.steps = ui_agent.plan_after(s.steps, did, "step-${s.made}")
+///     if did is .Approve { s.phase = .Running }
+/// }
+/// ```
+pub fn plan(mut u: ui.Ui, steps: [TrailStep], p: Plan) -> Option<PlanDid> { plan_with(mut u, steps, p) { _u, _id => () } }
+
+/// The same; `under` declares what belongs under the step of an id that has `more`, while the plan runs and after that.
+pub fn plan_with(mut u: ui.Ui, steps: [TrailStep], p: Plan, under: |mut ui.Ui, str| -> ()) -> Option<PlanDid> {
+    let got: Option<PlanDid> = .None
+    let all: Vec<TrailStep> = [s.clone() for s in steps if s.gone == 0]
+    u.with_state(PlanSeen {}) { mut u, mut h =>
+        u.col("w-full min-w-0 gap-3") { mut u =>
+            u.role("group")
+            u.label(u.say_with("Plan: {0}", [u.say(p.title)]))
+            u.announces(plan_tells(u, steps, all, p))
+            u.item("head") { mut u => if plan_head(mut u, all, p, mut h) { got = .Some(.Stop) } }
+            if p.phase == .Draft {
+                u.item("draft") { mut u => if plan_draft(mut u, all, p, mut h) is .Some(did) { got = .Some(did) } }
+                if !p.read_only { u.item("foot") { mut u => if plan_foot(mut u, steps, all, p, mut h) is .Some(did) { got = .Some(did) } } }
+            } else {
+                let shown = p.phase == .Running || (if h.said { h.open } else { p.open || plan_state(all, p.phase) == .Failed })
+                if p.phase == .Over { u.item("end") { mut u => plan_end(mut u, all, p, shown, mut h) } }
+                if shown {
+                    u.item("steps") { mut u =>
+                        match trail_with(mut u, all, Trail { label: u.say_with("Steps of {0}", [u.say(p.title)]), read_only: p.read_only, speaks: p.phase == .Running }, under) {
+                            .Some(.Retry(id)) => {
+                                got = .Some(.Retry(id.clone()))
+                                // A step with nothing to open has no button for the focus: it goes to the one that stops the run.
+                                if all.any({ s => s.act.id == id && !s.more && s.parts.is_empty() }) { h.hand = "stop" }
+                            }
+                            .Some(.Allow(id)) => got = .Some(.Allow(id.clone()))
+                            .Some(.Deny(id)) => got = .Some(.Deny(id.clone()))
+                            .None => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    got
+}
+
+/// What is said aloud: that a step was taken out, and how the run ended. While it runs the steps say where it is.
+fn plan_tells(u: ui.Ui, steps: [TrailStep], all: [TrailStep], p: Plan) -> str {
+    match p.phase {
+        .Draft => match plan_last_gone(steps) { .Some(s) => u.say_with("Removed {0}", ["${s.act.title}"]), .None => "" }
+        .Running => ""
+        .Over => "${plan_ended(u, all)}, ${took(u, trail_ms(all))}"
+    }
+}
+
+/// What it is for and how it stands, and while it runs how far it is and the button that stops it. Whether that was pressed.
+fn plan_head(mut u: ui.Ui, all: [TrailStep], p: Plan, mut h: PlanSeen) -> bool {
+    let stops = false
+    let n = all.len
+    let state = plan_state(all, p.phase)
+    u.col("w-full min-w-0 gap-1.5") { mut u =>
+        u.row("w-full min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5") { mut u =>
+            u.paragraph(u.say(p.title), "flex-1 min-w-[140px] text-start @label.bold.label.sm")
+            if p.writing && p.phase == .Draft { ui_kit.badge_soft(mut u, u.say("Writing the plan"), .Accent) } else if p.phase == .Draft && p.read_only { ui_kit.badge_soft(mut u, u.say("Read only"), .Neutral) } else if p.phase != .Draft || n > 0 { state_badge(mut u, state) }
+            if p.phase == .Running && !p.read_only {
+                u.item("stop") { mut u =>
+                    stops = ui_kit.button(mut u, ui_kit.Button { label: u.say("Stop"), kind: .Outline, size: .Sm, leading: "square" })
+                    u.label(u.say("Stop the run"))
+                    u.autofocus_by_keys(h.hand == "stop")
+                    // It goes when the run ends. Only if it had the focus then, that goes on to the line that says how it went.
+                    if u.focus_change() is .Some(on) { h.hand = if on { "end" } else { "" } }
+                }
+            }
+        }
+        if p.phase == .Draft {
+            let about: u64 = 0
+            for s in all { about += s.about }
+            if n > 0 { u.text(if about > 0 { u.say_with("{0} · about {1}", ["${plan_count(u, n)}", "${took(u, about)}"]) } else { plan_count(u, n) }, "w-full min-w-0 truncate tabular-nums @label.regular.muted.xs") }
+        } else if p.phase == .Running {
+            let done = trail_done(all)
+            u.row("w-full min-w-0 items-center justify-between gap-3") { mut u =>
+                u.text(u.say_with("{0} of {1} done", ["$done", "${plan_count(u, n)}"]), "min-w-0 truncate tabular-nums @label.regular.muted.xs")
+                u.text(took(u, trail_ms(all)), "min-w-[52px] shrink-0 text-end tabular-nums @label.regular.muted.xs")
+            }
+            ui_kit.progress(mut u, if n > 0 { done.to_f64() / n.to_f64() } else { 0.0 }, if state == .Failed { .Danger } else if state == .Asking { .Warning } else { .Accent })
+            u.role("progressbar")
+            u.label(u.say_with("{0}, {1} of {2} done", [u.say(p.title), "$done", "${plan_count(u, n)}"]))
+        }
+    }
+    if stops { h.hand = "end" }
+    stops
+}
+
+/// The line of a run that is over: how it went, how long it took and what it cost. A press shows the steps, or puts them away.
+fn plan_end(mut u: ui.Ui, all: [TrailStep], p: Plan, shown: bool, mut h: PlanSeen) {
+    let line = plan_ended(u, all)
+    let time = took(u, trail_ms(all))
+    let sum = if p.cost > 0 { "$time · ${cost(p.cost)}" } else { time.clone() }
+    u.col("w-full min-w-0 gap-1.5") { mut u =>
+        let hit = u.pressable("@listrow.root.compact") { mut u =>
+            state_sign(mut u, plan_state(all, .Over))
+            u.text(line, "flex-1 min-w-0 truncate text-sm font-medium text-foreground")
+            u.text(sum, "shrink-0 tabular-nums @label.regular.muted.xs")
+            tool_turn(mut u, shown)
+        }
+        u.label("$line, $sum")
+        u.expanded(shown)
+        h.leads(mut u, "end")
+        if hit { h.said = true; h.open = !shown }
+        if !p.note.is_empty() { u.paragraph(p.note, "w-full px-2.5 text-start select-text @label.regular.label.sm") }
+    }
+}
+
+/// How high a row of a draft is: a name, and a line about it.
+const PLAN_ROW: f64 = 48.0
+
+/// The steps of a draft, or what is there while there are none.
+fn plan_draft(mut u: ui.Ui, all: [TrailStep], p: Plan, mut h: PlanSeen) -> Option<PlanDid> {
+    let got: Option<PlanDid> = .None
+    let n = all.len
+    u.col("w-full min-w-0 gap-2") { mut u =>
+        if n == 0 && !p.writing {
+            u.item("none") { mut u => let _ = ui_kit.empty_state(mut u, ui_kit.Empty { title: u.say("No steps"), detail: if p.read_only { u.say("This plan is empty") } else { u.say("Add one to have something to approve") }, icon: "list-checks" }) }
+        } else if p.read_only || p.writing {
+            // Nothing is moved while more is on its way.
+            u.item("still") { mut u => plan_still(mut u, all, p) }
+        } else {
+            u.item("rows") { mut u =>
+                u.col("w-full min-w-0") { mut u =>
+                    u.role("group")
+                    u.label(u.say("Steps, in the order they run"))
+                    u.walks("both")
+                    let went = ui_kit.sortable(mut u, n, ui_kit.Sortable { row: PLAN_ROW, names: [s.act.title.clone() for s in all] }) { mut u, i, held =>
+                        if plan_row(mut u, all[i], (i, n), held, mut h) is .Some(did) { got = .Some(did) }
+                    }
+                    if went is .Some((from, to)) { got = .Some(.Move(all[from].act.id.clone(), to)) }
+                }
+            }
+        }
+        if p.writing {
+            u.item("writing") { mut u =>
+                u.col("w-full min-w-0 gap-2 px-2.5 py-1.5") { mut u =>
+                    u.role("status")
+                    u.label(u.say("Writing the plan"))
+                    ui_kit.skeleton_line(mut u, "w-2/3")
+                    ui_kit.skeleton_line(mut u, "w-1/3")
+                }
+            }
+        }
+    }
+    got
+}
+
+/// The steps to look at, with their numbers.
+fn plan_still(mut u: ui.Ui, all: [TrailStep], p: Plan) {
+    u.col("w-full min-w-0 gap-3 px-2.5 py-1") { mut u =>
+        u.role("list")
+        u.label(u.say_with("Steps of {0}", [u.say(p.title)]))
+        for i in 0..all.len {
+            let s = all[i]
+            u.item(s.act.id) { mut u =>
+                u.row("w-full min-w-0 items-start gap-3") { mut u =>
+                    u.role("listitem")
+                    u.label(u.say_with("Step {0} of {1}: {2}", ["${i + 1}", "${all.len}", "${s.act.title}"]))
+                    u.text("${i + 1}", "w-4 shrink-0 pt-0.5 text-end tabular-nums @label.regular.muted.xs")
+                    u.col("flex-1 min-w-0 gap-0.5") { mut u =>
+                        u.paragraph(s.act.title, "w-full text-start text-sm font-medium text-foreground")
+                        if !s.act.detail.is_empty() { u.paragraph(u.say(s.act.detail), "w-full text-start @label.regular.muted.xs") }
+                    }
+                    if s.about > 0 { u.text(took(u, s.about), "shrink-0 pt-0.5 tabular-nums @label.regular.muted.xs") }
+                }
+            }
+        }
+    }
+}
+
+/// The inside of a row that can be moved: its number, its name, which a press makes a field, and the button that takes it out.
+fn plan_row(mut u: ui.Ui, s: TrailStep, place: (u64, u64), held: bool, mut h: PlanSeen) -> Option<PlanDid> {
+    let got: Option<PlanDid> = .None
+    let id = s.act.id.clone()
+    let (i, _) = place
+    // On the narrowest phones the name needs the room more; a screen reader hears the number all the same.
+    if u.window_size().0 >= 360.0 { u.item("number") { mut u => u.text("${i + 1}", "w-4 shrink-0 text-end tabular-nums @label.regular.muted.xs") } }
+    if h.editing == id {
+        u.item("field $id") { mut u =>
+            if ui_kit.input(mut u, h.title, ui_kit.Input { label: u.say_with("Name of step {0}", ["${i + 1}"]), size: .Sm, class: "flex-1 min-w-0" }) is .Some(text) { h.title = text }
+            u.autofocus(true)
+            let key = u.key()
+            let left = u.focus_change() is .Some(false)
+            if key == .Some("Escape") {
+                h.editing = ""
+                h.title = ""
+                h.hand = "name $id"
+            } else if key == .Some("Enter") {
+                got = h.names(s)
+                h.hand = "name $id"
+            } else if left {
+                // Who goes elsewhere meant what is written.
+                got = h.names(s)
+            }
+        }
+        return got
+    }
+    u.item("name $id") { mut u =>
+        let hit = u.pressable("flex-1 min-w-0 h-full px-1.5 flex-col items-start justify-center rounded-(--radius-control) hover:bg-hover focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring transition-[colors/hover]") { mut u =>
+            u.text(s.act.title, "max-w-full min-w-0 truncate text-sm text-foreground ${if held { "font-semibold" } else { "font-medium" }}")
+            if !s.act.detail.is_empty() { u.text(u.say(s.act.detail), "max-w-full min-w-0 truncate @label.regular.muted.xs") }
+        }
+        u.label(u.say_with("Rename step {0}: {1}", ["${i + 1}", "${s.act.title}"]))
+        h.leads(mut u, "name $id")
+        if hit { h.editing = id.clone(); h.title = s.act.title.clone() }
+    }
+    // There is room for it only beside a name that can be read.
+    if s.about > 0 && u.window_size().0 >= 560.0 { u.item("about") { mut u => u.text(took(u, s.about), "shrink-0 tabular-nums @label.regular.muted.xs") } }
+    u.item("remove $id") { mut u =>
+        let away = ui_kit.button(mut u, ui_kit.Button { label: u.say_with("Remove step {0}: {1}", ["${i + 1}", "${s.act.title}"]), kind: .Ghost, size: .Icon, leading: "x", icon_size: 14.0, class: "w-7 h-7" })
+        if away { got = .Some(.Remove(id.clone())); h.hand = "undo" }
+    }
+    got
+}
+
+/// Under the rows: what was taken out last and the way back, one step more, and the two answers to the plan.
+fn plan_foot(mut u: ui.Ui, steps: [TrailStep], all: [TrailStep], p: Plan, mut h: PlanSeen) -> Option<PlanDid> {
+    let got: Option<PlanDid> = .None
+    u.col("w-full min-w-0 gap-3") { mut u =>
+        if plan_last_gone(steps) is .Some(s) {
+            u.item("gone") { mut u =>
+                u.row("w-full min-w-0 items-center gap-2 px-2.5") { mut u =>
+                    u.row("shrink-0 text-muted-foreground") { mut u => ui_kit.icon(mut u, "trash", 13.0) }
+                    u.text(u.say_with("Removed {0}", ["${s.act.title}"]), "flex-1 min-w-0 truncate @label.regular.muted.xs")
+                    let back = ui_kit.button(mut u, ui_kit.Button { label: u.say("Undo"), kind: .Outline, size: .Sm, leading: "undo" })
+                    u.label(u.say_with("Undo: bring {0} back", ["${s.act.title}"]))
+                    h.leads(mut u, "undo")
+                    if back { got = .Some(.Undo(s.act.id.clone())); h.hand = "name ${s.act.id}" }
+                }
+            }
+        }
+        if h.adding { u.item("adding") { mut u => if plan_adds(mut u, mut h) is .Some(title) { got = .Some(.Add(title)) } } }
+        u.item("answers") { mut u =>
+            u.row("w-full min-w-0 flex-wrap items-center gap-2") { mut u =>
+                if !h.adding && !p.writing {
+                    u.item("add") { mut u =>
+                        let adds = ui_kit.button(mut u, ui_kit.Button { label: u.say("Add step"), kind: .Ghost, size: .Sm, leading: "plus" })
+                        h.leads(mut u, "add")
+                        if adds { h.adding = true }
+                    }
+                }
+                u.col("flex-1") { _u => () }
+                if ui_kit.button(mut u, ui_kit.Button { label: u.say("Discard"), kind: .Ghost, size: .Sm }) { got = .Some(.Discard) }
+                let ready = all.len > 0 && !p.writing
+                if ui_kit.button(mut u, ui_kit.Button { label: u.say("Approve and run"), size: .Sm, disabled: !ready }) && ready {
+                    got = .Some(.Approve)
+                    h.adding = false
+                    h.fresh = ""
+                    h.hand = "stop"
+                }
+            }
+        }
+    }
+    got
+}
+
+/// The field for one step more. It stays for the next one after Return, and goes with Escape.
+fn plan_adds(mut u: ui.Ui, mut h: PlanSeen) -> Option<str> {
+    let got: Option<str> = .None
+    u.row("w-full min-w-0 items-center gap-2") { mut u =>
+        if ui_kit.input(mut u, h.fresh, ui_kit.Input { label: u.say("New step"), placeholder: u.say("What should it do?"), size: .Sm, class: "flex-1 min-w-0" }) is .Some(text) { h.fresh = text }
+        u.autofocus(true)
+        let key = u.key()
+        let ready = !h.fresh.trim().is_empty()
+        let adds = ui_kit.button(mut u, ui_kit.Button { label: u.say("Add"), kind: .Outline, size: .Sm, disabled: !ready })
+        let done = ui_kit.button(mut u, ui_kit.Button { label: u.say("Close"), kind: .Ghost, size: .Sm })
+        if (adds || key == .Some("Enter")) && ready {
+            got = .Some(h.fresh.trim().clone())
+            h.fresh = ""
+        } else if done || key == .Some("Escape") {
+            h.adding = false
+            h.fresh = ""
+            h.hand = "add"
+        }
+    }
+    got
+}

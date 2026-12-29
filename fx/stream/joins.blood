@@ -1,0 +1,392 @@
+/// Streams made of other streams. `Y` is any source of the same items, so a stream too.
+namespace fx.stream
+
+/// Waits for either. When both have something to wait for, it looks at the second one every few milliseconds:
+/// where that is too slow, let both send into one channel.
+priv fn rest_two<S: ?Discard + Rest, Y: ?Discard + Rest>(mut one: S, mut two: Y, ns: u64) -> bool {
+    if one.has_rest() { one.rest(if two.has_rest() && ns > 4000000 { 4000000 } else { ns }) } else { two.rest(ns) }
+}
+
+priv fn joined<S: ?Discard + Source<A, X>, A: std.Storable, X>(move src: S) -> Stream<S, Start<A, X>, A, A, X> { from_source<S, A, X>(move src) }
+
+pub linear struct Concat<S, Y> { priv one: S, priv two: Y, priv second: bool }
+impl<S: ?Discard + Source<A, X>, Y: ?Discard + Source<A, X>, A, X> Source<A, X> for Concat<S, Y> {
+    @inline fn fetch(mut s: Concat<S, Y>, mut t: Time) -> Step<A, X> {
+        if !s.second {
+            match s.one.fetch(mut t) {
+                .End => s.second = true
+                .Item { value } => return .Item { value }
+                .Wait => return .Wait
+                .Failed { error } => return .Failed { error }
+            }
+        }
+        s.two.fetch(mut t)
+    }
+    fn close(move s: Concat<S, Y>) { let Concat { one, two, second: _ } = move s; Source.close(move one); Source.close(move two) }
+}
+impl<S: ?Discard + Whole, Y: ?Discard + Whole> Whole for Concat<S, Y> {}
+impl<S: ?Discard + Timeless, Y: ?Discard + Timeless> Timeless for Concat<S, Y> {}
+impl<S: ?Discard + Rest, Y: ?Discard + Rest> Rest for Concat<S, Y> {
+    fn rest(mut s: Concat<S, Y>, ns: u64) -> bool { if s.second { s.two.rest(ns) } else { s.one.rest(ns) } }
+    fn has_rest(s: Concat<S, Y>) -> bool { if s.second { s.two.has_rest() } else { s.one.has_rest() } }
+}
+/// This stream, and then the other.
+pub fn Stream.concat<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X, Y: ?Discard + Source<B, X>>(move s: Stream<S, P, A, B, X>, move then: Y) -> Stream<Concat<Stream<S, P, A, B, X>, Y>, Start<B, X>, B, B, X> {
+    joined<Concat<Stream<S, P, A, B, X>, Y>, B, X>(Concat { one: move s, two: move then, second: false })
+}
+
+pub linear struct Zip<S, Y, A, B> { priv one: S, priv two: Y, priv held: Option<A>, priv b: Option<B> }
+impl<S: ?Discard + Source<A, X>, Y: ?Discard + Source<B, X>, A: std.Storable, B, X> Source<(A, B), X> for Zip<S, Y, A, B> {
+    fn fetch(mut s: Zip<S, Y, A, B>, mut t: Time) -> Step<(A, B), X> {
+        if s.held is .None {
+            match s.one.fetch(mut t) {
+                .Item { value } => s.held = own<A>(.Some(value))
+                .Wait => return .Wait
+                .End => return .End
+                .Failed { error } => return .Failed { error }
+            }
+        }
+        match s.two.fetch(mut t) {
+            .Item { value } => .Item { value: (must<A>(std.mem.replace<Option<A>>(mut s.held, .None)), value) }
+            .Wait => .Wait
+            .End => .End
+            .Failed { error } => .Failed { error }
+        }
+    }
+    fn close(move s: Zip<S, Y, A, B>) { let Zip { one, two, held: _, b: _ } = move s; Source.close(move one); Source.close(move two) }
+}
+impl<S: ?Discard + Whole, Y: ?Discard + Whole, A, B> Whole for Zip<S, Y, A, B> {}
+impl<S: ?Discard + Timeless, Y: ?Discard + Timeless, A, B> Timeless for Zip<S, Y, A, B> {}
+impl<S: ?Discard + Rest, Y: ?Discard + Rest, A, B> Rest for Zip<S, Y, A, B> {
+    fn rest(mut s: Zip<S, Y, A, B>, ns: u64) -> bool { if s.held is .None { s.one.rest(ns) } else { s.two.rest(ns) } }
+    fn has_rest(s: Zip<S, Y, A, B>) -> bool { if s.held is .None { s.one.has_rest() } else { s.two.has_rest() } }
+}
+/// Pairs of one item of each, until either ends.
+pub fn Stream.zip<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X, T: ?Discard + Source<C, X>, Q: Pipe<C, D, X>, C: std.Storable, D: std.Storable>(move s: Stream<S, P, A, B, X>, move other: Stream<T, Q, C, D, X>) -> Stream<Zip<Stream<S, P, A, B, X>, Stream<T, Q, C, D, X>, B, D>, Start<(B, D), X>, (B, D), (B, D), X> {
+    joined<Zip<Stream<S, P, A, B, X>, Stream<T, Q, C, D, X>, B, D>, (B, D), X>(Zip { one: move s, two: move other, held: .None, b: .None })
+}
+
+pub linear struct Merge<S, Y> { priv one: S, priv two: Y, priv one_over: bool, priv two_over: bool, priv turn: bool }
+impl<S: ?Discard + Source<A, X>, Y: ?Discard + Source<A, X>, A, X> Source<A, X> for Merge<S, Y> {
+    fn fetch(mut s: Merge<S, Y>, mut t: Time) -> Step<A, X> {
+        for _ in 0..2 {
+            s.turn = !s.turn
+            if s.turn && !s.one_over {
+                match s.one.fetch(mut t) { .Item { value } => return .Item { value }, .Wait => (), .End => s.one_over = true, .Failed { error } => return .Failed { error } }
+            } else if !s.turn && !s.two_over {
+                match s.two.fetch(mut t) { .Item { value } => return .Item { value }, .Wait => (), .End => s.two_over = true, .Failed { error } => return .Failed { error } }
+            }
+        }
+        if s.one_over && s.two_over { .End } else { .Wait }
+    }
+    fn close(move s: Merge<S, Y>) { let Merge { one, two, one_over: _, two_over: _, turn: _ } = move s; Source.close(move one); Source.close(move two) }
+}
+impl<S: ?Discard + Whole, Y: ?Discard + Whole> Whole for Merge<S, Y> {}
+impl<S: ?Discard + Timeless, Y: ?Discard + Timeless> Timeless for Merge<S, Y> {}
+impl<S: ?Discard + Rest, Y: ?Discard + Rest> Rest for Merge<S, Y> {
+    fn rest(mut s: Merge<S, Y>, ns: u64) -> bool { if s.one_over { s.two.rest(ns) } else if s.two_over { s.one.rest(ns) } else { rest_two<S, Y>(mut s.one, mut s.two, ns) } }
+    fn has_rest(s: Merge<S, Y>) -> bool { !s.one_over && s.one.has_rest() || !s.two_over && s.two.has_rest() }
+}
+/// Items of both, in turn as long as both have one. In an end without time a source that blocks holds up the
+/// other; `live_each` and the like take from whichever has an item.
+pub fn Stream.merge<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X, Y: ?Discard + Source<B, X>>(move s: Stream<S, P, A, B, X>, move other: Y) -> Stream<Merge<Stream<S, P, A, B, X>, Y>, Start<B, X>, B, B, X> {
+    joined<Merge<Stream<S, P, A, B, X>, Y>, B, X>(Merge { one: move s, two: move other, one_over: false, two_over: false, turn: false })
+}
+
+pub linear struct Interleave<S, Y> { priv one: S, priv two: Y, priv one_over: bool, priv two_over: bool, priv second: bool }
+impl<S: ?Discard + Source<A, X>, Y: ?Discard + Source<A, X>, A, X> Source<A, X> for Interleave<S, Y> {
+    fn fetch(mut s: Interleave<S, Y>, mut t: Time) -> Step<A, X> {
+        loop {
+            if s.one_over && s.two_over { break .End }
+            let second = s.two_over == false && (s.second || s.one_over)
+            match if second { s.two.fetch(mut t) } else { s.one.fetch(mut t) } {
+                .Item { value } => { s.second = !second; break .Item { value } }
+                .End => { if second { s.two_over = true } else { s.one_over = true } }
+                .Wait => break .Wait
+                .Failed { error } => break .Failed { error }
+            }
+        }
+    }
+    fn close(move s: Interleave<S, Y>) { let Interleave { one, two, one_over: _, two_over: _, second: _ } = move s; Source.close(move one); Source.close(move two) }
+}
+impl<S: ?Discard + Whole, Y: ?Discard + Whole> Whole for Interleave<S, Y> {}
+impl<S: ?Discard + Timeless, Y: ?Discard + Timeless> Timeless for Interleave<S, Y> {}
+impl<S: ?Discard + Rest, Y: ?Discard + Rest> Rest for Interleave<S, Y> {
+    fn rest(mut s: Interleave<S, Y>, ns: u64) -> bool { if !s.two_over && (s.second || s.one_over) { s.two.rest(ns) } else { s.one.rest(ns) } }
+    fn has_rest(s: Interleave<S, Y>) -> bool { if !s.two_over && (s.second || s.one_over) { s.two.has_rest() } else { s.one.has_rest() } }
+}
+/// One item of each in turn, and the rest of the longer one. Unlike `merge` it waits for the one whose turn it is, so the
+/// order is always the same.
+pub fn Stream.interleave<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X, Y: ?Discard + Source<B, X>>(move s: Stream<S, P, A, B, X>, move other: Y) -> Stream<Interleave<Stream<S, P, A, B, X>, Y>, Start<B, X>, B, B, X> {
+    joined<Interleave<Stream<S, P, A, B, X>, Y>, B, X>(Interleave { one: move s, two: move other, one_over: false, two_over: false, second: false })
+}
+
+/// `inner` is a list of one at most: what an `Option` holds cannot be changed in place.
+pub linear struct FlatMap<S, Y, B> { priv outer: S, priv inner: Vec<Y>, priv f: fn(move B) -> Y }
+impl<S: ?Discard + Source<B, X>, Y: ?Discard + Source<C, X>, B, C, X> Source<C, X> for FlatMap<S, Y, B> {
+    fn fetch(mut s: FlatMap<S, Y, B>, mut t: Time) -> Step<C, X> {
+        let f = s.f
+        loop {
+            if s.inner.len() > 0 {
+                match s.inner[0].fetch(mut t) {
+                    .Item { value } => break .Item { value }
+                    .Wait => break .Wait
+                    .Failed { error } => break .Failed { error }
+                    .End => match s.inner.try_pop() { .Some(used) => Source.close(move used), .None => () }
+                }
+            }
+            match s.outer.fetch(mut t) {
+                .Item { value } => Vec.push_linear<Y>(mut s.inner, f(move value))
+                .Wait => break .Wait
+                .End => break .End
+                .Failed { error } => break .Failed { error }
+            }
+        }
+    }
+    fn close(move s: FlatMap<S, Y, B>) {
+        let FlatMap { outer, inner, f: _ } = move s
+        Vec.drain_with(move inner) { move used => Source.close(move used) }
+        Source.close(move outer)
+    }
+}
+impl<S: ?Discard + Whole, Y: ?Discard + Whole, B> Whole for FlatMap<S, Y, B> {}
+impl<S: ?Discard + Timeless, Y: ?Discard + Timeless, B> Timeless for FlatMap<S, Y, B> {}
+impl<S: ?Discard + Rest, Y: ?Discard + Rest, B> Rest for FlatMap<S, Y, B> {
+    fn rest(mut s: FlatMap<S, Y, B>, ns: u64) -> bool { if s.inner.len() > 0 { s.inner[0].rest(ns) } else { s.outer.rest(ns) } }
+    fn has_rest(s: FlatMap<S, Y, B>) -> bool { if s.inner.len() > 0 { s.inner[0].has_rest() } else { s.outer.has_rest() } }
+}
+
+pub linear struct MapError<S, X, Z> { priv src: S, priv f: fn(move X) -> Z }
+impl<S: ?Discard + Source<A, X>, A, X, Z> Source<A, Z> for MapError<S, X, Z> {
+    @inline fn fetch(mut s: MapError<S, X, Z>, mut t: Time) -> Step<A, Z> {
+        let f = s.f
+        match s.src.fetch(mut t) { .Item { value } => .Item { value }, .Wait => .Wait, .End => .End, .Failed { error } => .Failed { error: f(move error) } }
+    }
+    fn close(move s: MapError<S, X, Z>) { let MapError { src, f: _ } = move s; Source.close(move src) }
+}
+impl<S: ?Discard + Whole, X, Z> Whole for MapError<S, X, Z> {}
+impl<S: ?Discard + Timeless, X, Z> Timeless for MapError<S, X, Z> {}
+impl<S: ?Discard + Rest, X, Z> Rest for MapError<S, X, Z> {
+    fn rest(mut s: MapError<S, X, Z>, ns: u64) -> bool { s.src.rest(ns) }
+    fn has_rest(s: MapError<S, X, Z>) -> bool { s.src.has_rest() }
+}
+/// Changes the failure.
+pub fn Stream.map_error<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X, Z>(move s: Stream<S, P, A, B, X>, f: fn(move X) -> Z) -> Stream<MapError<Stream<S, P, A, B, X>, X, Z>, Start<B, Z>, B, B, Z> {
+    joined<MapError<Stream<S, P, A, B, X>, X, Z>, B, Z>(MapError { src: move s, f })
+}
+
+pub linear struct MayFail<S, Z> { priv src: S, priv z: Option<Z> }
+impl<S: ?Discard + Source<A, std.tasks.NoError>, A, Z> Source<A, Z> for MayFail<S, Z> {
+    @inline fn fetch(mut s: MayFail<S, Z>, mut t: Time) -> Step<A, Z> { match s.src.fetch(mut t) { .Item { value } => .Item { value }, .Wait => .Wait, .End | .Failed { .. } => .End } }
+    fn close(move s: MayFail<S, Z>) { let MayFail { src, z: _ } = move s; Source.close(move src) }
+}
+impl<S: ?Discard + Whole, Z> Whole for MayFail<S, Z> {}
+impl<S: ?Discard + Timeless, Z> Timeless for MayFail<S, Z> {}
+impl<S: ?Discard + Rest, Z> Rest for MayFail<S, Z> {
+    fn rest(mut s: MayFail<S, Z>, ns: u64) -> bool { s.src.rest(ns) }
+    fn has_rest(s: MayFail<S, Z>) -> bool { s.src.has_rest() }
+}
+/// Names a type of failure: `failure<Bad>()`.
+pub struct Failure<Z> { priv z: Option<Z> }
+pub fn failure<Z>() -> Failure<Z> { Failure { z: .None } }
+/// The same stream as one that may fail with `Z`, so that `try_map` or a stream that fails can follow:
+/// `s.may_fail(failure<Bad>()).try_map(parse)`.
+pub fn Stream.may_fail<S: ?Discard + Source<A, std.tasks.NoError>, P: Pipe<A, B, std.tasks.NoError>, A: std.Storable, B: std.Storable, Z>(move s: Stream<S, P, A, B, std.tasks.NoError>, with: Failure<Z>) -> Stream<MayFail<Stream<S, P, A, B, std.tasks.NoError>, Z>, Start<B, Z>, B, B, Z> {
+    joined<MayFail<Stream<S, P, A, B, std.tasks.NoError>, Z>, B, Z>(MayFail { src: move s, z: .None })
+}
+
+pub linear struct OrElse<S, Y, X, Z> { priv one: S, priv two: Vec<Y>, priv f: fn(move X) -> Y, priv z: Option<Z> }
+impl<S: ?Discard + Source<A, X>, Y: ?Discard + Source<A, Z>, A, X, Z> Source<A, Z> for OrElse<S, Y, X, Z> {
+    fn fetch(mut s: OrElse<S, Y, X, Z>, mut t: Time) -> Step<A, Z> {
+        if s.two.len() == 0 {
+            match s.one.fetch(mut t) {
+                .Item { value } => return .Item { value }
+                .Wait => return .Wait
+                .End => return .End
+                .Failed { error } => { let f = s.f; Vec.push_linear<Y>(mut s.two, f(move error)) }
+            }
+        }
+        s.two[0].fetch(mut t)
+    }
+    fn close(move s: OrElse<S, Y, X, Z>) {
+        let OrElse { one, two, f: _, z: _ } = move s
+        Source.close(move one)
+        Vec.drain_with(move two) { move used => Source.close(move used) }
+    }
+}
+impl<S: ?Discard + Whole, Y: ?Discard + Whole, X, Z> Whole for OrElse<S, Y, X, Z> {}
+impl<S: ?Discard + Timeless, Y: ?Discard + Timeless, X, Z> Timeless for OrElse<S, Y, X, Z> {}
+impl<S: ?Discard + Rest, Y: ?Discard + Rest, X, Z> Rest for OrElse<S, Y, X, Z> {
+    fn rest(mut s: OrElse<S, Y, X, Z>, ns: u64) -> bool { if s.two.len() > 0 { s.two[0].rest(ns) } else { s.one.rest(ns) } }
+    fn has_rest(s: OrElse<S, Y, X, Z>) -> bool { if s.two.len() > 0 { s.two[0].has_rest() } else { s.one.has_rest() } }
+}
+/// When this stream fails, goes on with the stream that `f` makes of the failure.
+pub fn Stream.or_else<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X, T: ?Discard + Source<C, Z>, Q: Pipe<C, B, Z>, C: std.Storable, Z>(move s: Stream<S, P, A, B, X>, f: fn(move X) -> Stream<T, Q, C, B, Z>) -> Stream<OrElse<Stream<S, P, A, B, X>, Stream<T, Q, C, B, Z>, X, Z>, Start<B, Z>, B, B, Z> {
+    joined<OrElse<Stream<S, P, A, B, X>, Stream<T, Q, C, B, Z>, X, Z>, B, Z>(OrElse { one: move s, two: Vec.new_linear(), f, z: .None })
+}
+/// The items of the stream that `f` makes of each item, one stream after the other.
+pub fn Stream.flat_map<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X, T: ?Discard + Source<C, X>, Q: Pipe<C, D, X>, C: std.Storable, D: std.Storable>(move s: Stream<S, P, A, B, X>, f: fn(move B) -> Stream<T, Q, C, D, X>) -> Stream<FlatMap<Stream<S, P, A, B, X>, Stream<T, Q, C, D, X>, B>, Start<D, X>, D, D, X> {
+    joined<FlatMap<Stream<S, P, A, B, X>, Stream<T, Q, C, D, X>, B>, D, X>(FlatMap { outer: move s, inner: Vec.new_linear(), f })
+}
+
+pub linear struct Raise<S, Z> { priv src: S, priv z: Option<Z> }
+impl<S: ?Discard + Source<Result<A, Z>, std.tasks.NoError>, A, Z> Source<A, Z> for Raise<S, Z> {
+    @inline fn fetch(mut s: Raise<S, Z>, mut t: Time) -> Step<A, Z> {
+        match s.src.fetch(mut t) {
+            .Item { value } => match value { .Ok(value) => .Item { value }, .Err(error) => .Failed { error } }
+            .Wait => .Wait
+            .End | .Failed { .. } => .End
+        }
+    }
+    fn close(move s: Raise<S, Z>) { let Raise { src, z: _ } = move s; Source.close(move src) }
+}
+impl<S: ?Discard + Whole, Z> Whole for Raise<S, Z> {}
+impl<S: ?Discard + Timeless, Z> Timeless for Raise<S, Z> {}
+impl<S: ?Discard + Rest, Z> Rest for Raise<S, Z> {
+    fn rest(mut s: Raise<S, Z>, ns: u64) -> bool { s.src.rest(ns) }
+    fn has_rest(s: Raise<S, Z>) -> bool { s.src.has_rest() }
+}
+/// Makes an `Err` item the failure of the stream. With `to_results` on the other side, a failure
+/// gets through a channel, which has no failure of its own.
+pub fn Stream.raise<S: ?Discard + Source<A, std.tasks.NoError>, P: Pipe<A, Result<B, Z>, std.tasks.NoError>, A: std.Storable, B: std.Storable, Z>(move s: Stream<S, P, A, Result<B, Z>, std.tasks.NoError>) -> Stream<Raise<Stream<S, P, A, Result<B, Z>, std.tasks.NoError>, Z>, Start<B, Z>, B, B, Z> {
+    joined<Raise<Stream<S, P, A, Result<B, Z>, std.tasks.NoError>, Z>, B, Z>(Raise { src: move s, z: .None })
+}
+
+pub linear struct Settle<S, X> { priv src: S, priv over: bool, priv x: Option<X> }
+impl<S: ?Discard + Source<A, X>, A, X> Source<Result<A, X>, std.tasks.NoError> for Settle<S, X> {
+    @inline fn fetch(mut s: Settle<S, X>, mut t: Time) -> Step<Result<A, X>, std.tasks.NoError> {
+        if s.over { return .End }
+        match s.src.fetch(mut t) {
+            .Item { value } => .Item { value: .Ok(value) }
+            .Wait => .Wait
+            .End => .End
+            .Failed { error } => { s.over = true; .Item { value: .Err(error) } }
+        }
+    }
+    fn close(move s: Settle<S, X>) { let Settle { src, over: _, x: _ } = move s; Source.close(move src) }
+}
+impl<S: ?Discard + Whole, X> Whole for Settle<S, X> {}
+impl<S: ?Discard + Timeless, X> Timeless for Settle<S, X> {}
+impl<S: ?Discard + Rest, X> Rest for Settle<S, X> {
+    fn rest(mut s: Settle<S, X>, ns: u64) -> bool { s.src.rest(ns) }
+    fn has_rest(s: Settle<S, X>) -> bool { s.src.has_rest() }
+}
+/// The items as `Ok`, and a failure as a last item `Err`. The result cannot fail.
+pub fn Stream.to_results<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X: std.Storable>(move s: Stream<S, P, A, B, X>) -> Stream<Settle<Stream<S, P, A, B, X>, X>, Start<Result<B, X>, std.tasks.NoError>, Result<B, X>, Result<B, X>, std.tasks.NoError> {
+    joined<Settle<Stream<S, P, A, B, X>, X>, Result<B, X>, std.tasks.NoError>(Settle { src: move s, over: false, x: .None })
+}
+/// `inner` is a list of one at most.
+pub linear struct SwitchMap<S, Y, B> { priv outer: S, priv inner: Vec<Y>, priv f: fn(move B) -> Y, priv over: bool }
+impl<S: ?Discard + Source<B, X>, Y: ?Discard + Source<C, X>, B, C, X> Source<C, X> for SwitchMap<S, Y, B> {
+    fn fetch(mut s: SwitchMap<S, Y, B>, mut t: Time) -> Step<C, X> {
+        let f = s.f
+        while !s.over {
+            match s.outer.fetch(mut t) {
+                .Item { value } => {
+                    match s.inner.try_pop() { .Some(old) => Source.close(move old), .None => () }
+                    Vec.push_linear<Y>(mut s.inner, f(move value))
+                }
+                .Wait => break
+                .End => s.over = true
+                .Failed { error } => return .Failed { error }
+            }
+        }
+        if s.inner.len() > 0 {
+            match s.inner[0].fetch(mut t) {
+                .Item { value } => return .Item { value }
+                .Wait => return .Wait
+                .Failed { error } => return .Failed { error }
+                .End => match s.inner.try_pop() { .Some(used) => Source.close(move used), .None => () }
+            }
+        }
+        if s.over { .End } else { .Wait }
+    }
+    fn close(move s: SwitchMap<S, Y, B>) {
+        let SwitchMap { outer, inner, f: _, over: _ } = move s
+        Vec.drain_with(move inner) { move used => Source.close(move used) }
+        Source.close(move outer)
+    }
+}
+impl<S: ?Discard + Whole, Y: ?Discard + Whole, B> Whole for SwitchMap<S, Y, B> {}
+impl<S: ?Discard + Timeless, Y: ?Discard + Timeless, B> Timeless for SwitchMap<S, Y, B> {}
+impl<S: ?Discard + Rest, Y: ?Discard + Rest, B> Rest for SwitchMap<S, Y, B> {
+    fn rest(mut s: SwitchMap<S, Y, B>, ns: u64) -> bool {
+        if s.inner.len() == 0 { s.outer.rest(ns) } else if s.over { s.inner[0].rest(ns) } else { rest_two<S, Y>(mut s.outer, mut s.inner[0], ns) }
+    }
+    fn has_rest(s: SwitchMap<S, Y, B>) -> bool { !s.over && s.outer.has_rest() || s.inner.len() > 0 && s.inner[0].has_rest() }
+}
+/// The items of the stream that `f` makes of the newest item; a new item closes the stream before it. For a search
+/// as someone types. All items that are there count at once, so a source that never runs out gives nothing.
+pub fn Stream.switch_map<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X, T: ?Discard + Source<C, X>, Q: Pipe<C, D, X>, C: std.Storable, D: std.Storable>(move s: Stream<S, P, A, B, X>, f: fn(move B) -> Stream<T, Q, C, D, X>) -> Stream<SwitchMap<Stream<S, P, A, B, X>, Stream<T, Q, C, D, X>, B>, Start<D, X>, D, D, X> {
+    joined<SwitchMap<Stream<S, P, A, B, X>, Stream<T, Q, C, D, X>, B>, D, X>(SwitchMap { outer: move s, inner: Vec.new_linear(), f, over: false })
+}
+
+pub linear struct HaltWhen<S, Y, C> { priv one: S, priv two: Y, priv quiet: bool, priv c: Option<C> }
+impl<S: ?Discard + Source<A, X>, Y: ?Discard + Source<C, X>, A, C, X> Source<A, X> for HaltWhen<S, Y, C> {
+    fn fetch(mut s: HaltWhen<S, Y, C>, mut t: Time) -> Step<A, X> {
+        if !s.quiet { match s.two.fetch(mut t) { .Item { value: _ } => return .End, .Wait => (), .End => s.quiet = true, .Failed { error } => return .Failed { error } } }
+        s.one.fetch(mut t)
+    }
+    fn close(move s: HaltWhen<S, Y, C>) { let HaltWhen { one, two, quiet: _, c: _ } = move s; Source.close(move one); Source.close(move two) }
+}
+impl<S: ?Discard + Timeless, Y: ?Discard + Timeless, C> Timeless for HaltWhen<S, Y, C> {}
+impl<S: ?Discard + Rest, Y: ?Discard + Rest, C> Rest for HaltWhen<S, Y, C> {
+    fn rest(mut s: HaltWhen<S, Y, C>, ns: u64) -> bool { if s.quiet { s.one.rest(ns) } else { rest_two<S, Y>(mut s.one, mut s.two, ns) } }
+    fn has_rest(s: HaltWhen<S, Y, C>) -> bool { s.one.has_rest() || !s.quiet && s.two.has_rest() }
+}
+/// Ends as soon as `stop` has an item. If `stop` ends without one, this stream goes on.
+pub fn Stream.halt_when<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Storable, X, T: ?Discard + Source<C, X>, Q: Pipe<C, D, X>, C: std.Storable, D: std.Storable>(move s: Stream<S, P, A, B, X>, move stop: Stream<T, Q, C, D, X>) -> Stream<HaltWhen<Stream<S, P, A, B, X>, Stream<T, Q, C, D, X>, D>, Start<B, X>, B, B, X> {
+    joined<HaltWhen<Stream<S, P, A, B, X>, Stream<T, Q, C, D, X>, D>, B, X>(HaltWhen { one: move s, two: move stop, quiet: false, c: .None })
+}
+
+pub linear struct ZipLatest<S, Y, A, B> { priv one: S, priv two: Y, priv a: Option<A>, priv b: Option<B>, priv one_over: bool, priv two_over: bool, priv turn: bool }
+impl<S: ?Discard + Source<A, X>, Y: ?Discard + Source<B, X>, A: std.Clone + std.Storable, B: std.Clone + std.Storable, X> Source<(A, B), X> for ZipLatest<S, Y, A, B> {
+    fn fetch(mut s: ZipLatest<S, Y, A, B>, mut t: Time) -> Step<(A, B), X> {
+        let waits: u64 = 0
+        while waits < 2 {
+            s.turn = !s.turn
+            if s.turn {
+                if s.one_over { waits = waits + 1; continue }
+                match s.one.fetch(mut t) { .Item { value } => s.a = own<A>(.Some(value)), .Wait => { waits = waits + 1; continue }, .End => { s.one_over = true; if s.a is .None { return .End }; continue }, .Failed { error } => return .Failed { error } }
+            } else {
+                if s.two_over { waits = waits + 1; continue }
+                match s.two.fetch(mut t) { .Item { value } => s.b = own<B>(.Some(value)), .Wait => { waits = waits + 1; continue }, .End => { s.two_over = true; if s.b is .None { return .End }; continue }, .Failed { error } => return .Failed { error } }
+            }
+            waits = 0
+            let a = own<A>(s.a.clone())
+            let b = own<B>(s.b.clone())
+            if a is .Some(_) && b is .Some(_) { return .Item { value: (must<A>(move a), must<B>(move b)) } }
+        }
+        if s.one_over && s.two_over { .End } else { .Wait }
+    }
+    fn close(move s: ZipLatest<S, Y, A, B>) { let ZipLatest { one, two, a: _, b: _, one_over: _, two_over: _, turn: _ } = move s; Source.close(move one); Source.close(move two) }
+}
+impl<S: ?Discard + Whole, Y: ?Discard + Whole, A, B> Whole for ZipLatest<S, Y, A, B> {}
+impl<S: ?Discard + Timeless, Y: ?Discard + Timeless, A, B> Timeless for ZipLatest<S, Y, A, B> {}
+impl<S: ?Discard + Rest, Y: ?Discard + Rest, A, B> Rest for ZipLatest<S, Y, A, B> {
+    fn rest(mut s: ZipLatest<S, Y, A, B>, ns: u64) -> bool { if s.one_over { s.two.rest(ns) } else if s.two_over { s.one.rest(ns) } else { rest_two<S, Y>(mut s.one, mut s.two, ns) } }
+    fn has_rest(s: ZipLatest<S, Y, A, B>) -> bool { !s.one_over && s.one.has_rest() || !s.two_over && s.two.has_rest() }
+}
+/// Pairs of the newest item of each, a new pair whenever either has a new item, until both end.
+pub fn Stream.zip_latest<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B: std.Clone + std.Storable, X, T: ?Discard + Source<C, X>, Q: Pipe<C, D, X>, C: std.Storable, D: std.Clone + std.Storable>(move s: Stream<S, P, A, B, X>, move other: Stream<T, Q, C, D, X>) -> Stream<ZipLatest<Stream<S, P, A, B, X>, Stream<T, Q, C, D, X>, B, D>, Start<(B, D), X>, (B, D), (B, D), X> {
+    joined<ZipLatest<Stream<S, P, A, B, X>, Stream<T, Q, C, D, X>, B, D>, (B, D), X>(ZipLatest { one: move s, two: move other, a: .None, b: .None, one_over: false, two_over: false, turn: false })
+}
+// Items put in go to the first stream.
+impl<S: ?Discard + Fed<I>, X, Z, I> Fed<I> for MapError<S, X, Z> { fn accept(mut s: MapError<S, X, Z>, mut from_: Inlet<I>) -> bool { s.src.accept(mut from_) } }
+impl<S: ?Discard + Endable, X, Z> Endable for MapError<S, X, Z> { fn no_more(mut s: MapError<S, X, Z>) { s.src.no_more() } }
+impl<S: ?Discard + Fed<I>, Z, I> Fed<I> for MayFail<S, Z> { fn accept(mut s: MayFail<S, Z>, mut from_: Inlet<I>) -> bool { s.src.accept(mut from_) } }
+impl<S: ?Discard + Endable, Z> Endable for MayFail<S, Z> { fn no_more(mut s: MayFail<S, Z>) { s.src.no_more() } }
+impl<S: ?Discard + Fed<I>, Z, I> Fed<I> for Raise<S, Z> { fn accept(mut s: Raise<S, Z>, mut from_: Inlet<I>) -> bool { s.src.accept(mut from_) } }
+impl<S: ?Discard + Endable, Z> Endable for Raise<S, Z> { fn no_more(mut s: Raise<S, Z>) { s.src.no_more() } }
+impl<S: ?Discard + Fed<I>, X, I> Fed<I> for Settle<S, X> { fn accept(mut s: Settle<S, X>, mut from_: Inlet<I>) -> bool { s.src.accept(mut from_) } }
+impl<S: ?Discard + Endable, X> Endable for Settle<S, X> { fn no_more(mut s: Settle<S, X>) { s.src.no_more() } }
+impl<S: ?Discard + Fed<I>, Y: ?Discard, B, I> Fed<I> for FlatMap<S, Y, B> { fn accept(mut s: FlatMap<S, Y, B>, mut from_: Inlet<I>) -> bool { s.outer.accept(mut from_) } }
+impl<S: ?Discard + Endable, Y: ?Discard, B> Endable for FlatMap<S, Y, B> { fn no_more(mut s: FlatMap<S, Y, B>) { s.outer.no_more() } }
+impl<S: ?Discard + Fed<I>, Y: ?Discard, B, I> Fed<I> for SwitchMap<S, Y, B> { fn accept(mut s: SwitchMap<S, Y, B>, mut from_: Inlet<I>) -> bool { s.outer.accept(mut from_) } }
+impl<S: ?Discard + Endable, Y: ?Discard, B> Endable for SwitchMap<S, Y, B> { fn no_more(mut s: SwitchMap<S, Y, B>) { s.outer.no_more() } }
+impl<S: ?Discard + Fed<I>, Y: ?Discard, C, I> Fed<I> for HaltWhen<S, Y, C> { fn accept(mut s: HaltWhen<S, Y, C>, mut from_: Inlet<I>) -> bool { s.one.accept(mut from_) } }
+impl<S: ?Discard + Endable, Y: ?Discard, C> Endable for HaltWhen<S, Y, C> { fn no_more(mut s: HaltWhen<S, Y, C>) { s.one.no_more() } }
+impl<S: ?Discard + Fed<I>, Y: ?Discard, I> Fed<I> for Merge<S, Y> { fn accept(mut s: Merge<S, Y>, mut from_: Inlet<I>) -> bool { s.one.accept(mut from_) } }
+impl<S: ?Discard + Endable, Y: ?Discard> Endable for Merge<S, Y> { fn no_more(mut s: Merge<S, Y>) { s.one.no_more() } }
+impl<S: ?Discard + Fed<I>, Y: ?Discard, A, B, I> Fed<I> for ZipLatest<S, Y, A, B> { fn accept(mut s: ZipLatest<S, Y, A, B>, mut from_: Inlet<I>) -> bool { s.one.accept(mut from_) } }
+impl<S: ?Discard + Endable, Y: ?Discard, A, B> Endable for ZipLatest<S, Y, A, B> { fn no_more(mut s: ZipLatest<S, Y, A, B>) { s.one.no_more() } }

@@ -1,0 +1,114 @@
+/// Reading aloud, for Android.
+///
+/// ```blood
+/// provide { ui_android.Android, spoken_android.Aloud, spoken_android.Ear } { app() }
+/// ```
+///
+/// Both are other apps, which the manifest has to name: `scripts/android.py` does when it finds `ENGINE` or `LISTENER` in the program.
+namespace spoken_android
+
+const ENGINE: str = "android.intent.action.TTS_SERVICE"
+
+pub layer Aloud: spoken.Reader needs { ui_android.Kit, ui_android.Views } {
+    let mouth: std.sync.Mutex<Mouth> = std.sync.Mutex.new(Mouth {});
+    defer shut(mouth);
+    fn read(text: str, language: str, pace: f64) { mouth.with { mut m => m.hear(); m.read(text, language, pace) } }
+    fn end() { mouth.with { mut m => m.hear(); m.stop() } }
+    fn now() -> spoken.Aloud { mouth.with { mut m => m.hear(); m.aloud.clone() } }
+}
+
+struct Mouth {
+    /// Owned.
+    engine: Option<jni.Ref> = .None
+    ready: bool = false
+    /// The text, its language and its pace, as long as the engine is not ready.
+    wanted: Option<(str, str, f64)> = .None
+    /// Counts the texts: what is said about an old one is late.
+    turn: u64 = 0
+    aloud: spoken.Aloud = .Silent
+}
+
+fn shut(mouth: std.sync.Mutex<Mouth>) needs { ui_android.Kit } {
+    mouth.with { mut m =>
+        if m.engine is .Some(r) { voice(r).shutdown(); jni.release_ref(r) }
+        m.engine = .None
+    }
+}
+
+fn voice(r: jni.Ref) -> android.speech.tts.TextToSpeech { jni.Handle.wrap(r) }
+
+/// Whether another app does this.
+fn is_there(service_: str) -> bool needs { ui_android.Kit, ui_android.Views } {
+    let i = android.content.Intent.new_with_action(service_)
+    let all = ui_android.here().package_manager()
+    let one = all.get().resolve_service(i.get(), 0)
+    i.release()
+    all.release()
+    jni.release_some(move one)
+}
+
+fn Mouth.read(mut m: Mouth, text: str, language: str, pace: f64) needs { ui_android.Kit, ui_android.Views } {
+    m.stop()
+    if std.text.trim(text).is_empty() { return }
+    m.wanted = .Some((text.clone(), language.clone(), pace))
+    if m.ready { m.say(); return }
+    if m.engine is .Some(_) { m.aloud = .Preparing; return }
+    if !is_there(ENGINE) { m.wanted = .None; m.aloud = .Not(trouble.missing("No app on this phone reads aloud")); return }
+    m.aloud = .Preparing
+    let ear = android.speech.tts.TextToSpeechOnInitListener.hearing(ui_android.rings_for(spoken.READ, "ready"))
+    let made = android.speech.tts.TextToSpeech.new(ui_android.here(), ear.get())
+    ear.release()
+    let hears = android.speech.tts.UtteranceProgressListener.hearing(android.speech.tts.UtteranceProgressListenerHears { on_start: ui_android.rings_with(spoken.READ, "began"), on_done: ui_android.rings_with(spoken.READ, "done"), on_error: ui_android.rings_with(spoken.READ, "broke") })
+    let _ = made.get().set_on_utterance_progress_listener(.Some(hears.get()))
+    hears.release()
+    m.engine = .Some(made.into_ref())
+}
+
+fn Mouth.say(mut m: Mouth) needs { ui_android.Kit } {
+    let .Some((text, language, pace)) = m.wanted else { return }
+    let .Some(r) = m.engine else { return }
+    let how = if language.is_empty() { android.java.util.Locale.default() } else { android.java.util.Locale.for_language_tag(language) }
+    let can = voice(r).set_language(how.get())
+    how.release()
+    if can < android.speech.tts.TextToSpeech.LANG_AVAILABLE { m.aloud = .Not(trouble.missing("This phone has no voice for ${if language.is_empty() { "its language" } else { language.clone() }}")); m.wanted = .None; return }
+    let _ = voice(r).set_speech_rate(std.f64.clamp(pace, 0.1, 10.0).to_f32())
+    m.turn += 1
+    m.aloud = .Preparing
+    // As many letters as it takes at once: a letter has one byte or more.
+    let all = spoken.parts(text, android.speech.tts.TextToSpeech.max_speech_input_length().to_u64())
+    m.wanted = .None
+    for i in 0..all.len() {
+        let queue = if i == 0 { android.speech.tts.TextToSpeech.QUEUE_FLUSH } else { android.speech.tts.TextToSpeech.QUEUE_ADD }
+        if voice(r).speak_with_utterance_id(all[i], queue, .None, "${m.turn} ${all.len() - 1 - i}") != android.speech.tts.TextToSpeech.SUCCESS { m.aloud = .Not(trouble.failed("The voice does not answer")); return }
+    }
+}
+
+fn Mouth.stop(mut m: Mouth) needs { ui_android.Kit } {
+    m.wanted = .None
+    m.turn += 1
+    if m.ready && m.engine is .Some(r) { let _ = voice(r).stop() }
+    m.aloud = .Silent
+}
+
+fn Mouth.hear(mut m: Mouth) needs { ui_android.Kit, ui_android.Views } {
+    for s in ui_android.Views.said(spoken.READ) {
+        if s.what == "ready" {
+            m.ready = s.number == 0
+            if m.ready { m.say() } else { m.wanted = .None; m.aloud = .Not(trouble.failed("The voice of this phone did not start")); m.close() }
+            continue
+        }
+        // Which text it is about, and how many parts come after this one.
+        let id = if s.object is .Some(o) { ui_android.words_of(o) } else { "" }
+        if s.object is .Some(o) { jni.release_ref(o) }
+        if !id.starts_with("${m.turn} ") { continue }
+        if s.what == "began" { m.aloud = .Reading }
+        else if s.what == "broke" { m.aloud = .Not(trouble.failed("The voice of this phone could not read it")) }
+        else if id.ends_with(" 0") { m.aloud = .Silent }
+    }
+}
+
+/// So that the next text tries again.
+fn Mouth.close(mut m: Mouth) needs { ui_android.Kit } {
+    if m.engine is .Some(r) { voice(r).shutdown(); jni.release_ref(r) }
+    m.engine = .None
+}

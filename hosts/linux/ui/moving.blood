@@ -1,0 +1,238 @@
+/// What moves. GTK has no engine of its own that plays a change, as Core Animation is one: its own widgets work out each
+/// frame when the frame clock asks. So does this, with the values of `ui_motion`. Where a box is and how it is turned, and how
+/// far it is seen through, GTK does with what it has drawn already; for the rest that one box is drawn again.
+namespace ui_gtk
+
+/// The value on the screen, if something plays on `channel`. As in CSS the last animation counts, and all of them before
+/// transitions.
+fn GtkHost.sample(h: GtkHost, node: u32, channel: ui_motion.Channel) -> Option<ui_motion.Sample> {
+    let n = h.nodes[node.to_u64()]
+    for i in 0..n.cycles.len() {
+        let k = n.cycles.len() - 1 - i
+        if n.cycles[k].at(channel, h.now - n.begun[k]) is .Some(v) { return .Some(v) }
+    }
+    if h.sampler.is_active() { h.sampler.shown(node, channel) } else { .None }
+}
+
+/// Put the box where it is now.
+fn GtkHost.settle(mut h: GtkHost, node: u32) needs { Kit } {
+    if node == ui_host.ROOT { return }
+    let at = node.to_u64()
+    let n = h.nodes[at]
+    let f = n.frame
+    let (x, y, width, height) = (f.x, f.y, f.width, f.height)
+    if h.sample(node, .Position) is .Some(.Pair { x: px, y: py }) { x = px; y = py }
+    if h.sample(node, .Size) is .Some(.Pair { x: pw, y: ph }) { width = pw; height = ph }
+    let (opacity, turned): (f64, fabric.Transform) = match n.look { .Some(s) => (s.opacity, n.followed.on(s.transform)), .None => (1.0, n.followed.on(fabric.Transform {})) }
+    let shape = h.sample(node, .Transform) ?? turned.at(width, height)
+    let spot = Spot { node: node.to_u64(), x, y, width, height, asks: h.panes.any({ p => p.node == node }) }
+    if shape is .Matrix { a, b, c, d, e, f, g, h } { spot.g = g; spot.h = h; spot.a = a; spot.b = b; spot.c = c; spot.d = d; spot.e = e; spot.f = f }
+    if n.role == .Glass { spot.glazed = true }
+    if n.look is .Some(s) {
+        spot.glazed = spot.glazed || !s.backdrop_filter.is_empty()
+        spot.mode = mode_of(s.blend)
+        spot.alone = s.opacity < 1.0 || !s.filter.is_empty() || spot.is_mixed()
+    }
+    if n.followed.opacity is .Some(o) { opacity = o } else if h.sample(node, .Opacity) is .Some(.Number(o)) { opacity = o }
+    let v = widget(n.raw)
+    opacity = opacity.max(0.0).min(1.0)
+    // What is mixed gets it after that, for the drawing with a card mixes nothing right that is seen through as a whole.
+    let mixes = spot.mode != 0
+    if mixes { spot.faded = opacity }
+    v.set_opacity(if mixes { 1.0 } else { opacity })
+    h.place_control(node, width, height)
+    let was = h.nodes[at].spot
+    if was.same_as(spot) { return }
+    h.nodes[at].spot = spot
+    h.note_mixed(node)
+    v.as_g_object().set_state(spot)
+    if spot.asks { v.queue_resize(); return }
+    if was.width != width || was.height != height { v.queue_allocate(); v.queue_draw() }
+    if kept_some(v.parent()) is .Some(p) { p.queue_allocate() }
+}
+
+fn Spot.same_as(s: Spot, o: Spot) -> bool {
+    s.x == o.x && s.y == o.y && s.width == o.width && s.height == o.height && s.asks == o.asks && s.glazed == o.glazed && s.mode == o.mode && s.faded == o.faded && s.alone == o.alone && s.a == o.a && s.b == o.b && s.c == o.c && s.d == o.d && s.e == o.e && s.f == o.f && s.g == o.g && s.h == o.h
+}
+
+fn GtkHost.set_cycles(mut h: GtkHost, node: u32, cycles: [ui_motion.Cycle]) needs { Kit } {
+    let at = node.to_u64()
+    let begun: Vec<f64> = []
+    let used: Vec<u64> = []
+    // One that went on before is where it was.
+    for c in cycles {
+        let when = h.now
+        for i in 0..h.nodes[at].cycles.len() {
+            if h.nodes[at].cycles[i].name != c.name || used.contains(i) { continue }
+            when = h.nodes[at].begun[i]
+            used.push(i)
+            break
+        }
+        begun.push(when)
+    }
+    h.nodes[at].cycles = [c.clone() for c in cycles]
+    h.nodes[at].begun = begun
+    h.settle(node)
+    widget(h.nodes[at].raw).queue_draw()
+}
+
+fn GtkHost.is_playing(h: GtkHost) -> bool { h.roll is .Some(_) || h.sampler.is_active() || h.nodes.any({ n => n.live && !n.cycles.is_empty() }) }
+
+fn is_place(c: ui_motion.Channel) -> bool { c == .Position || c == .Size || c == .Transform || c == .Opacity }
+
+fn GtkHost.play(mut h: GtkHost, now: f64) -> bool needs { Kit } {
+    // What waits for its first frame begins with this one.
+    let late = now - h.now
+    if late > 1.0 { for i in 0..h.nodes.len() { if h.nodes[i].live { for k in 0..h.nodes[i].begun.len() { if h.nodes[i].begun[k] == h.now { h.nodes[i].begun[k] = now } } } } }
+    h.now = now
+    h.roll_on(now)
+    let moved: Vec<u32> = []
+    for one in h.sampler.step(now) {
+        if one.node.to_u64() >= h.nodes.len() || !h.nodes[one.node.to_u64()].live { continue }
+        if !moved.contains(one.node) { moved.push(one.node) }
+        if !is_place(one.channel) { widget(h.nodes[one.node.to_u64()].raw).queue_draw() }
+    }
+    for i in 0..h.nodes.len() {
+        if !h.nodes[i].live || h.nodes[i].cycles.is_empty() { continue }
+        let node = i.to_u32()
+        if !moved.contains(node) { moved.push(node) }
+        if h.nodes[i].cycles.any({ c => c.plays.any({ p => !is_place(p.channel) }) }) { widget(h.nodes[i].raw).queue_draw() }
+    }
+    for node in moved { h.settle(node) }
+    h.is_playing()
+}
+
+fn packed(s: ui_motion.Sample) -> Option<u32> {
+    let .Color { r, g, b, a } = s else { return .None }
+    let out = 0u32
+    for part in [r, g, b, a] { out = out * 256u32 + std.f64.round(part.max(0.0).min(1.0) * 255.0).to_u32() }
+    .Some(out)
+}
+
+/// How `node` looks at this moment.
+fn GtkHost.look_now(h: GtkHost, node: u32) -> fabric.NodeVisuals {
+    let s = h.look_of(node)
+    let n = h.nodes[node.to_u64()]
+    if n.cycles.is_empty() && !h.sampler.is_active() { return s }
+    if h.sample(node, .Background) is .Some(v) { s.background = packed(v) ?? s.background }
+    if h.sample(node, .TextColor) is .Some(v) { s.text_color = packed(v) ?? s.text_color }
+    if h.sample(node, .BorderColor) is .Some(v) { s.border_color = packed(v) ?? s.border_color }
+    if h.sample(node, .BorderWidth) is .Some(.Number(v)) { s.border_width = v }
+    if h.sample(node, .CornerRadius) is .Some(.Number(v)) { s.corner_radius = v; s.corners = .None }
+    for i in 0..s.shadows.len() {
+        let mark = s.shadows[i].mark
+        if h.sample(node, .BoxShadow(mark, .Color)) is .Some(v) { s.shadows[i].color = packed(v) ?? s.shadows[i].color }
+        // It comes as a standard deviation.
+        if h.sample(node, .BoxShadow(mark, .Softness)) is .Some(.Number(v)) { s.shadows[i].blur = v * 2.0 }
+        if h.sample(node, .BoxShadow(mark, .Spread)) is .Some(.Number(v)) { s.shadows[i].spread = v }
+        if h.sample(node, .BoxShadow(mark, .Offset)) is .Some(.Pair { x, y }) { s.shadows[i].dx = x; s.shadows[i].dy = y }
+    }
+    let drops = 0u8
+    for i in 0..s.filter.len() {
+        if s.filter[i] is .DropShadow(d) {
+            let next = d.clone()
+            if h.sample(node, .DropShadow(drops, .Color)) is .Some(v) { next.color = packed(v) ?? next.color }
+            if h.sample(node, .DropShadow(drops, .Softness)) is .Some(.Number(v)) { next.blur = v }
+            if h.sample(node, .DropShadow(drops, .Offset)) is .Some(.Pair { x, y }) { next.dx = x; next.dy = y }
+            s.filter[i] = .DropShadow(next)
+            drops += 1u8
+        } else if s.filter[i].effect() is .Some((effect, _)) {
+            if h.sample(node, .Filter(effect, ui_host.nth_of(s.filter, i))) is .Some(.Number(v)) { s.filter[i] = with_amount(effect, v) }
+        }
+    }
+    for i in 0..s.backdrop_filter.len() {
+        if s.backdrop_filter[i].effect() is .Some((effect, _)) {
+            if h.sample(node, .Backdrop(effect, ui_host.nth_of(s.backdrop_filter, i))) is .Some(.Number(v)) { s.backdrop_filter[i] = with_amount(effect, v) }
+        }
+    }
+    s
+}
+
+fn with_amount(e: ui_motion.Effect, n: f64) -> tailwind.FilterOp {
+    match e {
+        .Blur => .Blur(n), .Brightness => .Brightness(n), .Contrast => .Contrast(n), .Grayscale => .Grayscale(n), .HueRotate => .HueRotate(n)
+        .Invert => .Invert(n), .Opacity => .Opacity(n), .Saturate => .Saturate(n), .Sepia => .Sepia(n)
+    }
+}
+
+/// What a box draws, if the signal asks for that.
+fn GtkHost.draw(mut h: GtkHost, signal: glib.Signal) -> bool needs { Kit, std.Unsafe } {
+    let what = signal.token % KINDS
+    if what != UNDER && what != OVER && what != BACK && what != GLAZE && what != UNGLAZE { return false }
+    let node = (signal.token / KINDS).to_u32()
+    let (who, on) = gtk.Widget.snapshot_from(signal)
+    if signal.token / KINDS >= ICONS && what == UNDER && who is .Some(w) && on is .Some(o) { h.draw_icon(signal.token / KINDS - ICONS, w.get(), o.get()) }
+    let _ = glib.release_some(move who)
+    if on is .Some(o) && node.to_u64() < h.nodes.len() && h.nodes[node.to_u64()].live {
+        match what {
+            0 => { h.draw_under(node, o.get()); h.shape_pane(node) }
+            50 => h.draw_back(node, o.get())
+            51 => h.begin_glass(node, o.get())
+            52 => h.end_glass(node, o.get())
+            _ => h.draw_over(node, o.get())
+        }
+    }
+    let _ = glib.release_some(move on)
+    true
+}
+
+fn GtkHost.drawn_area(h: GtkHost, node: u32) -> Area needs { Kit } {
+    if node != ui_host.ROOT { return h.nodes[node.to_u64()].box() }
+    let w = widget(h.nodes[0].raw)
+    Area { x: 0.0, y: 0.0, width: w.width().to_f64(), height: w.height().to_f64() }
+}
+
+fn GtkHost.paint_own(h: GtkHost, node: u32, on: gtk.Snapshot, s: fabric.NodeVisuals, box: Area) needs { Kit } {
+    if s.trim is .Some(trim) {
+        let (below, above) = s.around_trim()
+        paint_box(on, below, box, .None, h.forgets == .Some(true))
+        h.append_drawing(on, ui_host.trim_drawing(trim, h.coats_of(node, s, box)), box)
+        paint_box(on, above, box, .None, h.forgets == .Some(true))
+        return
+    }
+    paint_box(on, s, box, match h.nodes[node.to_u64()].tile { .Some(t) => .Some(glib.Handle.wrap<gdk.Texture>(t)), .None => .None }, h.forgets == .Some(true))
+}
+
+fn GtkHost.draw_under(mut h: GtkHost, node: u32, on: gtk.Snapshot) needs { Kit } {
+    let at = node.to_u64()
+    let s = h.look_now(node)
+    if node == ui_host.ROOT { h.wake_glass() }
+    if h.forgets is .None { h.forgets = .Some(forgets_alpha(widget(h.nodes[0].raw))) }
+    let box = h.drawn_area(node)
+    let veiled = h.push_veil(node, on, s, box)
+    let pushed = push_filters(on, s.filter) + if veiled { 2 } else { 0 }
+    h.paint_own(node, on, s, box)
+    let role = h.nodes[at].role
+    match role {
+        .Text | .Press => h.draw_tinted(node, on, s.clone(), box)
+        .Area => if h.nodes[at].hinted {
+            let faint = s.clone()
+            faint.text_color = if h.nodes[at].runs.is_empty() { ui_host.half(s.text_color) } else { h.nodes[at].runs[0].visuals.text_color }
+            h.draw_words(node, on, move faint)
+        }
+        .Icon => draw_symbol(on, h.nodes[at].text, box.within(h.nodes[at].insets), s.text_color)
+        .Picture => h.draw_picture(node, on, s)
+        .Canvas => h.draw_canvas(node, on, s)
+        .Film => h.draw_film(node, on, s)
+        .Gpu => h.draw_easel(node, on, s)
+        _ => {}
+    }
+    let clips = s.clips || role == .Scroll || role == .Field || role == .Area || role == .Web
+    if clips {
+        let e = if role == .Web { h.nodes[at].insets } else { border_of(s) }
+        on.push_rounded_clip(rounded(box.within(e), Corners.of(s, box.width, box.height).within(e)))
+    }
+    h.nodes[at].pushed = pushed
+    h.nodes[at].clipped = clips
+}
+
+fn GtkHost.draw_over(mut h: GtkHost, node: u32, on: gtk.Snapshot) needs { Kit } {
+    let at = node.to_u64()
+    if h.nodes[at].clipped { on.pop() }
+    let s = h.look_of(node)
+    if h.nodes[at].ringed { s.outline = .Some(tailwind.OutlineSpec { width: 2.0, offset: 1.0, color: s.accent ?? h.accent, style: .Solid }) }
+    if s.outline is .Some(_) { paint_outline(on, s, h.nodes[at].box()) }
+    for _ in 0..h.nodes[at].pushed { on.pop() }
+    h.nodes[at].pushed = 0
+    h.nodes[at].clipped = false
+}

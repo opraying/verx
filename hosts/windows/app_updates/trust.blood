@@ -1,0 +1,74 @@
+/// Who signed a program, as Windows sees it (Authenticode).
+namespace app_updates_win
+
+/// What `WinVerifyTrust` is to look at: whether a file is as somebody signed it whom this Windows trusts.
+const VERIFY: win32.Guid = win32.Guid { a: 0x00AAC56B, b: 0xCD44, c: 0x11D0, d: [0x8C, 0xC2, 0x00, 0xC0, 0x4F, 0xC2, 0x95, 0xEE] }
+/// `WTD_UI_NONE`, `WTD_CHOICE_FILE`, `WTD_STATEACTION_VERIFY` and `WTD_STATEACTION_CLOSE`, `WTD_REVOCATION_CHECK_NONE`.
+const SILENT: u32 = 2
+const A_FILE: u32 = 1
+const OPEN: u32 = 1
+const CLOSE: u32 = 2
+/// Whether a certificate was taken back is not asked: somebody who is offline then could not start what was fetched before.
+const UNASKED: u32 = 0x10
+
+struct Seal { holds: bool, by: str }
+
+/// Reads and writes what lies at an address: `win32.at` wants `std.Unsafe`, which no layer has that threads share.
+pub shareable extern service Memory {
+    priv fn put_file(to: u64, from: trust.WinTrustFileInfo, size: u64) -> u64 = "memcpy"
+    priv fn take_found(mut to: trust.CryptProviderData, from: u64, size: u64) -> u64 = "memcpy"
+    priv fn take_signer(mut to: trust.CryptProviderSgnr, from: u64, size: u64) -> u64 = "memcpy"
+    priv fn take_cert(mut to: trust.CryptProviderCert, from: u64, size: u64) -> u64 = "memcpy"
+}
+
+/// `by` is empty for a program that nobody signed.
+fn seal_of(program: str) -> Seal needs { Calls } {
+    let room = win32.Room.new()
+    let size = std.mem.size_of<trust.WinTrustFileInfo>()
+    let file = room.bytes(size)
+    let _ = Memory.put_file(file, trust.WinTrustFileInfo { cb_struct: size.to_u32(), file_path: room.text(program.replace("/", "\\")), ..trust.WinTrustFileInfo.ZERO }, size)
+    let asked = trust.WinTrustData.zero()
+    asked.cb_struct = std.mem.size_of<trust.WinTrustData>().to_u32()
+    asked.ui_choice = SILENT
+    asked.union_choice = A_FILE
+    asked.part.file = file
+    asked.state_action = OPEN
+    asked.prov_flags = UNASKED
+    let action = VERIFY
+    let code = trust.WinTrustCalls.win_verify_trust_ex(win32.Hwnd.NONE, mut action, mut asked)
+    // What it found stays until it is closed.
+    let by = signer_in(trust.wt_helper_prov_data_from_state_data(asked.wvt_state_data))
+    asked.state_action = CLOSE
+    let _ = trust.WinTrustCalls.win_verify_trust_ex(win32.Hwnd.NONE, mut action, mut asked)
+    (move room).free()
+    Seal { holds: code == 0, by }
+}
+
+/// The name in the certificate of the first who signed.
+fn signer_in(at: u64) -> str needs { Calls } {
+    if at == 0 { return "" }
+    let found = trust.CryptProviderData.zero()
+    let _ = Memory.take_found(mut found, at, std.mem.size_of<trust.CryptProviderData>())
+    if found.cs_signers == 0 || found.pas_signers == 0 { return "" }
+    let signer = trust.CryptProviderSgnr.ZERO
+    let _ = Memory.take_signer(mut signer, found.pas_signers, std.mem.size_of<trust.CryptProviderSgnr>())
+    if signer.cs_cert_chain == 0 || signer.pas_cert_chain == 0 { return "" }
+    let first = trust.CryptProviderCert.ZERO
+    let _ = Memory.take_cert(mut first, signer.pas_cert_chain, std.mem.size_of<trust.CryptProviderCert>())
+    if first.cert == 0 { return "" }
+    let name: Vec<u16> = [0 for _ in 0..512]
+    let size = name.len().to_u32()
+    let _ = trust.CryptographyCalls.cert_get_name_string_w(first.cert, trust.CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, 0, mut name, size)
+    win32.text_in(name)
+}
+
+/// Whoever signed the old program signed the new one too. Where nobody signed the old one, only the key of the updates stands for the new one.
+fn trusts(new: str, old: str) needs { Calls } fails { updates.Refused } {
+    // What the user keeps to open the app leads to this name.
+    if (std.path.file_name(new) ?? "") != (std.path.file_name(old) ?? "") { fail updates.Refused.NotForUs("its program has another name") }
+    let was = seal_of(old)
+    if !was.by.is_empty() { if wrong_with(seal_of(new), was.by) is .Some(why) { fail updates.Refused.NotForUs("its signature: $why") } }
+}
+fn wrong_with(new: Seal, by: str) -> Option<str> {
+    if new.by.is_empty() { .Some("there is none, and $by signed the app") } else if !new.holds { .Some("it does not hold") } else if new.by != by { .Some("it is of ${new.by}, and not of $by") } else { .None }
+}

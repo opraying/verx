@@ -1,0 +1,992 @@
+/// Arguments and results, in Blood and in the call underneath.
+namespace linux_bindgen
+
+/// The pieces of one function, gathered argument by argument.
+struct Call {
+    generics: Vec<str>,
+    params: Vec<str>,
+    declared: Vec<str>,
+    passed: Vec<str>,
+    /// What the body starts with.
+    before: Vec<str>,
+    /// Types and values that go with the result.
+    more: Vec<(str, str)>,
+    /// What to do when nothing comes of it.
+    undo: Vec<str>,
+    notes: Vec<str>,
+}
+
+fn Call.new() -> Call { Call { generics: [], params: [], declared: [], passed: [], before: [], more: [], undo: [], notes: [] } }
+
+fn qualified(package: str, name: str, from: str) -> str { if package == from { name.clone() } else { "$package.$name" } }
+
+/// `gtk.Widget`, or `Widget` in `gtk` itself.
+fn Writer.name_of(w: Writer, full_name: str) -> str { qualified(package_of(first_part(full_name)), type_label(last_part(full_name)), w.package) }
+
+/// The trait for what is a `Widget`.
+fn Writer.trait_of(w: Writer, full_name: str) -> str { qualified(package_of(first_part(full_name)), "As${type_label(last_part(full_name))}", w.package) }
+
+/// `Child` for the argument `child`: `fn append<Child: AsWidget>(this: Box, child: Child)`. A `widget` is `SomeWidget`, for
+/// `Widget` has to stay the class.
+fn Writer.generic_name(w: Writer, m: Model, argument: str) -> str {
+    let name = case_name(argument)
+    if m.kinds.contains("${w.library}.$name") { return "Some$name" }
+    match name {
+        "String" | "Option" | "Vec" | "Map" | "Set" | "Result" | "Self" | "Range" | "Array" | "Type" => "Some$name"
+        _ => name
+    }
+}
+
+fn Writer.add_argument(mut w: Writer, m: Model, mut c: Call, name: str, a: Arg) fails { Unsupported } {
+    let t = m.map(a.ty, w.library)?
+    let extra: u64 = if a.direction == .In || a.in_place { 0 } else { 1 }
+    if stars(a.ty.c) != usual_stars(t) + extra {
+        // The rare struct that goes by value.
+        if !(t is .Value(_) && stars(a.ty.c) == 0 && a.direction == .In) { fail Unsupported { why: "${a.ty.c} for ${a.ty.name}" } }
+    }
+    match a.direction {
+        .In => w.add_given(m, mut c, name, a, t)?
+        .Out => w.add_asked(m, mut c, name, a, t)?
+        .Both => match t {
+            .Number(n) => { c.params.push("mut $name: $n"); c.declared.push("mut $name: $n"); c.passed.push("mut $name") }
+            .Value(n) => {
+                let s = w.name_of(n)
+                c.params.push("mut $name: $s")
+                c.declared.push("mut $name: $s")
+                c.passed.push("mut $name")
+            }
+            _ => fail Unsupported { why: "${a.ty.name} that is replaced" }
+        }
+    }
+}
+
+fn Writer.add_given(mut w: Writer, m: Model, mut c: Call, name: str, a: Arg, t: Type) fails { Unsupported } {
+    let keeps = a.gift == .Everything
+    match t {
+        .Unit => fail Unsupported { why: "nothing as an argument" }
+        .Number(n) => { c.params.push("$name: $n"); c.declared.push("$name: $n"); c.passed.push(name.clone()) }
+        .Bool => { c.params.push("$name: bool"); c.declared.push("$name: i32"); c.passed.push("if $name { 1 } else { 0 }") }
+        .Text => {
+            c.params.push(if a.nullable { "$name: Option<str>" } else { "$name: str" })
+            c.declared.push("$name: u64")
+            c.before.push("let ${name}_c = glib.c_text${if a.nullable { "_some" } else { "" }}($name)")
+            if !keeps { c.before.push("defer glib.Runtime.free(${name}_c)") }
+            c.passed.push("${name}_c")
+        }
+        .Texts => {
+            c.params.push("$name: [str]")
+            c.declared.push("$name: u64")
+            c.before.push("let ${name}_c = glib.c_texts($name)")
+            if !keeps { c.before.push("defer glib.Runtime.free_texts(${name}_c)") }
+            c.passed.push("${name}_c")
+        }
+        .Enum(e) => { c.params.push("$name: ${w.name_of(e)}"); c.declared.push("$name: i32"); c.passed.push("$name.to_raw()") }
+        .Flags(e) => { c.params.push("$name: std.Flags<${w.name_of(e)}>"); c.declared.push("$name: u32"); c.passed.push("$name.bits().to_u32()") }
+        .Value(v) => {
+            if keeps { fail Unsupported { why: "a struct to keep" } }
+            let s = w.name_of(v)
+            // Without `const` C writes to it: `gtk_text_buffer_insert` moves the place behind the text.
+            if stars(a.ty.c) == 1 && !a.ty.c.starts_with("const ") && !a.nullable {
+                c.params.push("mut $name: $s")
+                c.declared.push("mut $name: $s")
+                c.passed.push("mut $name")
+                return
+            }
+            let whole = if a.nullable { "Option<$s>" } else { s.clone() }
+            c.params.push("$name: $whole")
+            // Without `move` the call gets a pointer.
+            c.declared.push("${if stars(a.ty.c) == 0 { "move " } else { "" }}$name: $whole")
+            c.passed.push(name.clone())
+        }
+        .Object(o) => {
+            let object = w.name_of(o)
+            if a.nullable {
+                c.params.push("$name: Option<view $object>")
+                c.declared.push("$name: Option<glib.Ref>")
+                c.passed.push("glib.${if keeps { "given_some" } else { "handle_of" }}($name)")
+                return
+            }
+            c.declared.push("$name: glib.Ref")
+            let k = m.kinds.get(o) ?? return
+            let value = name.clone()
+            if k.sort == .Record {
+                c.params.push("$name: $object")
+            } else {
+                let g = w.generic_name(m, name)
+                c.generics.push("$g: ${w.trait_of(o)}")
+                c.params.push("$name: $g")
+                value = "$name.as_${m.cast(o)}()"
+            }
+            c.passed.push(if keeps { "glib.given($value)" } else { "$value.handle()" })
+        }
+        .List { .. } => fail Unsupported { why: "a list as an argument" }
+    }
+}
+
+/// What an array has in a row; empty for what it cannot.
+fn Writer.item_type(w: Writer, t: Type, in_a_row: bool) -> str {
+    match t {
+        .Number(n) => n.clone()
+        .Value(v) => if in_a_row { w.name_of(v) } else { "" }
+        _ => ""
+    }
+}
+
+/// An argument that is only written becomes a result.
+fn Writer.add_asked(mut w: Writer, m: Model, mut c: Call, name: str, a: Arg, t: Type) fails { Unsupported } {
+    match t {
+        .Number(n) => {
+            // C leaves a baseline alone where there is none, and counts on it to be -1 then.
+            c.before.push("let $name: $n = ${if n.starts_with("f") { "0.0" } else if n == "i32" && name.ends_with("baseline") { "-1" } else { "0" }}")
+            c.declared.push("mut $name: $n")
+            c.more.push((n.clone(), name.clone()))
+        }
+        .Bool | .Enum(_) => { c.before.push("let $name: i32 = 0"); c.declared.push("mut $name: i32"); c.more.push(w.read_value(m, t, name)) }
+        .Flags(_) => { c.before.push("let $name: u32 = 0"); c.declared.push("mut $name: u32"); c.more.push(w.read_value(m, t, name)) }
+        .Text | .Texts => {
+            c.before.push("let $name: u64 = 0")
+            c.declared.push("mut $name: u64")
+            let how = if a.gift == .Nothing { "at" } else { "" }
+            let is_one = t == .Text
+            c.more.push((if is_one { "Option<str>" } else { "Vec<str>" }, "glib.${if how == "at" { if is_one { "text_at" } else { "texts_at" } } else if is_one { "take_text" } else { "take_texts" }}($name)"))
+        }
+        .Object("GObject.Value") if a.in_place => {
+            // `gobject` makes an empty one, and C gives it its type.
+            c.before.push("let $name = ${qualified("gobject", "value_room", w.package)}()")
+            c.declared.push("$name: glib.Ref")
+            c.more.push(("glib.Owned<${w.name_of("GObject.Value")}>", "glib.adopted($name)"))
+            c.undo.push("${qualified("gobject", "drop_room", w.package)}($name)")
+            w.need_values()
+            c.passed.push(name.clone())
+            return
+        }
+        .Object(o) => {
+            // Room for a whole object, which only C can make.
+            if a.in_place { fail Unsupported { why: "room for ${a.ty.name}" } }
+            c.before.push("let $name = glib.Slot.new()")
+            c.declared.push("mut $name: glib.Slot")
+            c.more.push(("Option<glib.Owned<${w.name_of(o)}>>", "glib.${if a.gift == .Nothing { "retained" } else { "adopted" }}_some($name.get())"))
+        }
+        .Value(v) => {
+            if !a.in_place { fail Unsupported { why: "pointer to ${a.ty.name}" } }
+            let s = w.name_of(v)
+            c.before.push("let $name = $s.ZERO")
+            c.declared.push("mut $name: $s")
+            c.more.push((s, name.clone()))
+        }
+        _ => fail Unsupported { why: "${a.ty.name} to write to" }
+    }
+    c.passed.push("mut $name")
+}
+
+/// The type in Blood, and how to get it from `raw`, for what is only another number to C.
+fn Writer.read_value(w: Writer, m: Model, t: Type, raw: str) -> (str, str) {
+    match t {
+        .Bool => ("bool", "$raw != 0")
+        .Enum(e) => (w.name_of(e), "${w.name_of(e)}.from_raw($raw)")
+        .Flags(e) => ("std.Flags<${w.name_of(e)}>", "std.Flags.from_bits_truncate<${w.name_of(e)}>($raw.to_u64())")
+        .Number(n) => (n.clone(), raw.clone())
+        _ => ("()", raw.clone())
+    }
+}
+
+/// What the call underneath returns, the type of that in Blood, and how to get it from `raw`. Empty for nothing.
+fn Writer.result(mut w: Writer, m: Model, r: Arg, own: str) -> (str, str, str) fails { Unsupported } {
+    let t = if own.is_empty() { m.map(r.ty, w.library)? } else { Type.Object(own.clone()) }
+    if t == .Unit {
+        if stars(r.ty.c) > 0 { fail Unsupported { why: r.ty.c.clone() } }
+        return ("", "", "")
+    }
+    if stars(r.ty.c) != usual_stars(t) && !(t is .Value(_)) { fail Unsupported { why: "${r.ty.c} for ${r.ty.name}" } }
+    let gives = if r.gift == .Nothing { "Nothing" } else if r.gift == .Container { "List" } else { "All" }
+    match t {
+        .Number(n) => (n.clone(), n.clone(), "raw")
+        .Bool | .Enum(_) => {
+            let (ty, value) = w.read_value(m, t, "raw")
+            ("i32", ty, value)
+        }
+        .Flags(_) => {
+            let (ty, value) = w.read_value(m, t, "raw")
+            ("u32", ty, value)
+        }
+        .Text => {
+            let read = if r.gift == .Nothing { "glib.text_at(raw)" } else { "glib.take_text(raw)" }
+            if r.nullable { ("u64", "Option<str>", read) } else { ("u64", "str", "$read ?? \"\"") }
+        }
+        .Texts => {
+            if r.gift == .Container { fail Unsupported { why: "an array to free but not the texts" } }
+            ("u64", "Vec<str>", if r.gift == .Nothing { "glib.texts_at(raw)" } else { "glib.take_texts(raw)" })
+        }
+        .Object(o) => {
+            let owned = "glib.Owned<${w.name_of(o)}>"
+            let how = if r.gift != .Nothing { "adopted" } else if own.is_empty() { "retained" } else { "made" }
+            if r.nullable { ("Option<glib.Ref>", "Option<$owned>", "glib.${how}_some(raw)") } else { ("glib.Ref", owned, "glib.$how(raw)") }
+        }
+        .Value(v) => {
+            let s = w.name_of(v)
+            if stars(r.ty.c) == 0 { return (s.clone(), s, "raw") }
+            if stars(r.ty.c) > 1 { fail Unsupported { why: "result ${r.ty.c}" } }
+            w.need_struct(v)
+            // Those that make or copy one on the heap: here they are copied by assigning, and made from `ZERO`.
+            if r.gift != .Nothing && !r.nullable { fail Unsupported { why: "a struct on the heap" } }
+            if r.gift != .Nothing {
+                let of = m.kinds.get(v) ?? fail Unsupported { why: v.clone() }
+                if of.get_type.is_empty() || of.get_type == "intern" { fail Unsupported { why: "a struct on the heap" } }
+                return ("Option<glib.Ref>", "Option<$s>", "glib.freed(raw, $s.read_some(raw), c\"b${of.get_type}\")")
+            }
+            if r.nullable { ("Option<glib.Ref>", "Option<$s>", "$s.read_some(raw)") } else { ("glib.Ref", s.clone(), "$s.read(raw)") }
+        }
+        .List { of, single } => {
+            if of.is_empty() { ("u64", "Vec<str>", "glib.texts_in(raw, $single, .$gives)") }
+            else { ("u64", "Vec<glib.Owned<${w.name_of(of)}>>", "glib.objects_in(raw, $single, .$gives)") }
+        }
+        .Unit => ("", "", "")
+    }
+}
+
+fn Writer.need_values(mut w: Writer) {
+    let service = qualified("gobject", "Values", w.package)
+    if !w.more_needs.contains(service) { w.more_needs.push(service) }
+}
+
+fn is_values(a: Arg) -> bool { a.ty.array is .Some(_) && a.ty.items.len() == 1 && a.ty.items[0].name == "GObject.Value" }
+
+/// Whether C counts on a value that it writes to having its type already. The GIR says so only in words.
+fn wants_typed(f: Function) -> bool { f.home is .Table(_) || f.symbol == "gdk_content_provider_get_value" || f.symbol == "g_closure_invoke" }
+
+/// Reading a struct is for the service that goes with it.
+fn Writer.need_struct(mut w: Writer, full_name: str) {
+    let service = "${w.name_of(full_name)}Sys"
+    if !w.more_needs.contains(service) { w.more_needs.push(service) }
+}
+
+fn is_bytes(a: Arg) -> bool { a.ty.array is .Some(x) && x.length is .Some(_) && a.ty.items.len() == 1 && a.ty.items[0].name == "guint8" }
+
+/// A length that C gave.
+fn Writer.as_u64(w: Writer, m: Model, a: Arg, label: str) -> str fails { Unsupported } {
+    let .Number(n) = m.map(a.ty, w.library)? else { fail Unsupported { why: "a length that is no number" } }
+    if n == "u64" { label.clone() } else { "$label.to_u64()" }
+}
+
+/// What a function that C calls gets and gives, for one of the program's own: `fn(glib.Ref, u64) -> i32`.
+fn Writer.callback(w: Writer, m: Model, name: str) -> str fails { Unsupported } {
+    let k = m.kinds.get(name) ?? fail Unsupported { why: "callback $name" }
+    if k.functions.is_empty() || name == "GObject.Callback" || name == "GLib.DestroyNotify" { fail Unsupported { why: "callback $name" } }
+    let f = k.functions[0].clone()
+    let takes: Vec<str> = []
+    for a in f.args { takes.push(w.raw_type(m, a)?) }
+    let gives = w.raw_type(m, f.result)?
+    "std.ffi.CFn<fn(${std.text.join(takes, ", ")}) -> ${if gives.is_empty() { "()" } else { gives }}>"
+}
+
+/// A closure as an argument: its type in Blood, the type of the call underneath, and the closure that goes between them.
+struct Lent { own: str, raw: str, literal: str }
+
+/// None for one that C gives something that no closure can take. It stays a function by its name.
+fn Writer.lent_closure(mut w: Writer, m: Model, a: Arg, label: str, receiver: str, mut names: emit.Taken) -> Option<Lent> {
+    try { Option.Some(w.closure_for(m, a, label, receiver, mut names)?) } catch { Unsupported { .. } => .None }
+}
+
+fn Writer.closure_for(mut w: Writer, m: Model, a: Arg, label: str, receiver: str, mut names: emit.Taken) -> Lent fails { Unsupported } {
+    let k = m.kinds.get(a.ty.name) ?? fail Unsupported { why: "callback ${a.ty.name}" }
+    if k.functions.is_empty() { fail Unsupported { why: "callback ${a.ty.name}" } }
+    let f = k.functions[0].clone()
+    let gets: Vec<str> = []
+    let raw_gets: Vec<str> = []
+    let given: Vec<str> = []
+    let passed: Vec<str> = []
+    for i in 0..f.args.len() {
+        let x = f.args[i].clone()
+        let is_pointer = x.ty.name == "gpointer" || x.ty.name == "gconstpointer"
+        // The closure has around it whatever it needs.
+        if is_pointer && i + 1 == f.args.len() { raw_gets.push("u64"); given.push("_"); continue }
+        let name = names.claim(if emit.is_identifier(x.name) { not_reserved(x.name) } else { "value" })
+        given.push(name.clone())
+        // The functions that order any list say nothing of what is in it; here it is objects.
+        if is_pointer && receiver == "Gio.ListStore" {
+            gets.push(qualified("gobject", "Object", w.package))
+            raw_gets.push("glib.Ref")
+            passed.push("glib.Handle.wrap($name)")
+            continue
+        }
+        if is_pointer || x.ty.array is .Some(_) || x.direction != .In { fail Unsupported { why: "a closure with ${x.ty.name}" } }
+        // `pts` with an `n_pts` is many, though the GIR does not say so of `gsk_path_foreach`.
+        for y in f.args { if y.name == "n_${x.name}" { fail Unsupported { why: "a closure with an array" } } }
+        let t = m.map(x.ty, w.library)?
+        raw_gets.push(w.raw_type(m, x)?)
+        // Only for reading: what it does to a copy C does not see, and none of these wants anything else.
+        if t is .Value(v) && stars(x.ty.c) == 1 && !x.nullable {
+            w.need_struct(v)
+            gets.push(w.name_of(v))
+            passed.push("${w.name_of(v)}.read($name)")
+            continue
+        }
+        let (ty, value) = w.lent(m, x, t, name)?
+        gets.push(ty)
+        passed.push(value)
+    }
+    let (raw, own, value) = match m.map(f.result.ty, w.library)? {
+        .Unit => ("()", "()", "%")
+        .Number(n) => (n.clone(), n.clone(), "%")
+        .Bool => ("i32", "bool", "if % { 1 } else { 0 }")
+        .Enum(e) => ("i32", w.name_of(e), "%.to_raw()")
+        _ => fail Unsupported { why: "a closure that gives ${f.result.ty.name}" }
+    }
+    let call = value.replace("%", "$label(${std.text.join(passed, ", ")})")
+    let head = "{ ${std.text.join(given, ", ")} =>"
+    Lent {
+        own: "|${std.text.join(gets, ", ")}| -> $own",
+        raw: "|${std.text.join(raw_gets, ", ")}| -> $raw",
+        // One of its own line stands among arguments that do too.
+        literal: if head.len() + call.len() > 80 { "$head\n        $call\n    }" } else { "$head $call }" },
+    }
+}
+
+fn Writer.raw_type(w: Writer, m: Model, a: Arg) -> str fails { Unsupported } {
+    // Whatever it is that the program gave, and what C passes on without a type.
+    if a.ty.name == "gpointer" || a.ty.name == "gconstpointer" || a.direction != .In { return "u64" }
+    match m.map(a.ty, w.library)? {
+        .Unit => ""
+        .Number(n) => n
+        .Bool | .Enum(_) => "i32"
+        .Flags(_) => "u32"
+        .Object(_) | .Value(_) => if a.nullable { "Option<glib.Ref>" } else { "glib.Ref" }
+        _ => "u64"
+    }
+}
+
+/// The names another function of the same kind already has, for what would lose its `get_`.
+fn has_name(all: [Function], name: str) -> bool {
+    for f in all { if f.name == name { return true } }
+    false
+}
+
+fn gives_something(f: Function) -> bool {
+    for a in f.args { if a.direction == .Out { return true } }
+    f.result.ty.name != "none"
+}
+
+fn blood_name(f: Function, all: [Function]) -> str {
+    if f.role == .Maker && f.name.starts_with("new_") {
+        let short = f.name[4..f.name.len()].clone()
+        return if not_reserved(short) == short { short } else { f.name.clone() }
+    }
+    if f.name.starts_with("get_") && f.name.len() > 4 && gives_something(f) {
+        let short = f.name[4..f.name.len()].clone()
+        if !emit.is_digit(short.byte(0)) && !has_name(all, short) && !has_name(all, "new_$short") { return not_reserved(short) }
+    }
+    not_reserved(f.name)
+}
+
+/// One function of `receiver`, a kind's name in full, or a loose one if that is empty.
+/// Whether it makes a struct in the room it is given, which nobody has to have before.
+pub fn fills(f: Function, receiver: str) -> bool {
+    f.role == .Method && f.result.ty.name == receiver && (f.name == "init" || f.name.starts_with("init_"))
+}
+
+fn Writer.function(mut w: Writer, m: Model, f: Function, receiver: str, service: str, name: str) -> (str, Vec<str>) fails { Unsupported } {
+    if is_too_new(w.library, f.doc.since) { fail Unsupported { why: "came with ${w.library} ${f.doc.since}" } }
+    w.more_needs = []
+    let c = Call.new()
+    let names = emit.Taken.new()
+    for own in ["this", "raw", "error", "token", "class"] { let _ = names.claim(own) }
+    let is_value = m.values.contains(receiver)
+    let is_new = is_value && fills(f, receiver)
+    if f.home == .Class {
+        c.params.push("c: ${qualified("gobject", "Subclass", w.package)}")
+        c.declared.push("class: u64")
+        c.passed.push("class")
+        c.before.push("let class = c.at()")
+        c.before.push("if class == 0 { return }")
+        w.more_needs.push(qualified("gobject", "Subclasses", w.package))
+    } else if f.role == .Method {
+        let label = w.name_of(receiver)
+        if is_value {
+            let how = if f.changes { "mut this" } else { "this" }
+            if is_new { c.before.push("let this = $label.ZERO") } else { c.params.push("$how: $label") }
+            c.declared.push("$how: $label")
+            c.passed.push(how)
+        } else {
+            c.params.push("this: $label")
+            c.declared.push("this: glib.Ref")
+            c.passed.push(if f.keeps { "glib.given(this)" } else { "this.handle()" })
+        }
+    }
+    let of = m.interface_type(receiver)
+    if f.home is .Table(at) {
+        c.declared.push("at: u64")
+        c.passed.push("$at")
+        if !of.is_empty() { c.declared.push("of: u64"); c.passed.push("$service.$of()") }
+    }
+    // Arguments that nobody has to give: how long an array is, and what a callback is given back.
+    let count_of: Vec<Option<u64>> = [.None for _ in 0..f.args.len()]
+    let is_data: Vec<bool> = [false for _ in 0..f.args.len()]
+    // The other way round: how long what C gives is.
+    let is_length: Vec<bool> = [false for _ in 0..f.args.len()]
+    let is_number: Vec<bool> = [false for _ in 0..f.args.len()]
+    let is_destroy: Vec<bool> = [false for _ in 0..f.args.len()]
+    // A progress that is told while the program goes on, and what C gives back with it.
+    let is_told: Vec<bool> = [false for _ in 0..f.args.len()]
+    let is_told_with: Vec<Option<u64>> = [.None for _ in 0..f.args.len()]
+    if is_bytes(f.result) && f.result.ty.length_at() < f.args.len() { is_length[f.result.ty.length_at()] = true }
+    let takes_time = false
+    for a in f.args { if a.ty.name == "Gio.AsyncReadyCallback" { takes_time = true } }
+    for i in 0..f.args.len() {
+        let a = f.args[i].clone()
+        if a.ty.array is .Some(x) && x.length is .Some(n) && n < f.args.len() && !x.to_null && a.direction == .In {
+            // Values are gone from their `Vec` when it is time to count; what they go with is still there.
+            let is_first = count_of[n] is .None
+            if is_first || !is_values(a) { count_of[n] = .Some(i) }
+        }
+        if a.ty.name == "Gio.AsyncReadyCallback" && a.data is .Some(d) && d < f.args.len() { is_data[d] = true }
+        if a.direction == .Out && is_bytes(a) && a.ty.length_at() < f.args.len() {
+            if a.in_place { count_of[a.ty.length_at()] = .Some(i) } else { is_length[a.ty.length_at()] = true }
+        }
+        // C would still read or write there when the program has gone on.
+        if takes_time && a.ty.array is .Some(x) && !x.to_null { fail Unsupported { why: "an array that is used after the call" } }
+        if !a.scope.is_empty() && a.ty.name != "Gio.AsyncReadyCallback" {
+            if a.data is .Some(d) && d < f.args.len() && d != i {
+                if takes_time && a.ty.name == "Gio.FileProgressCallback" { is_told[i] = true; is_told_with[d] = .Some(i) } else { is_number[d] = true }
+            }
+            if a.destroy is .Some(d) && d < f.args.len() { is_destroy[d] = true }
+        }
+        if a.ty.name == "..." { fail Unsupported { why: "variable arguments" } }
+    }
+    let labels: Vec<str> = []
+    for a in f.args { labels.push(names.claim(if a.name == "progress_callback" { "progress" } else if emit.is_identifier(a.name) { not_reserved(a.name) } else { "value" })) }
+    // What C only calls before the call returns can be a closure, with all that is around it.
+    let lives_now: Vec<Option<Lent>> = []
+    for i in 0..f.args.len() {
+        let a = f.args[i].clone()
+        let it: Option<Lent> = if a.scope == "call" && !takes_time && a.data is .Some(_) { w.lent_closure(m, a, labels[i], receiver, mut names) } else { .None }
+        if it is .Some(_) && a.data is .Some(d) && d < f.args.len() { is_number[d] = false; is_destroy[d] = true }
+        lives_now.push(move it)
+    }
+    // C is told one length for all that go together.
+    for i in 0..f.args.len() {
+        let of = count_of[i] ?? continue
+        if is_values(f.args[of]) { fail Unsupported { why: "nothing but values" } }
+        for j in 0..f.args.len() {
+            let a = f.args[j].clone()
+            if j != of && a.direction == .In && a.ty.array is .Some(x) && x.length == .Some(i) && !x.to_null {
+                // One that is linear has to be gone before anything can stop.
+                if !is_values(a) { c.before.push("assert ${labels[j]}.len() == ${labels[of]}.len()") }
+                c.notes.push("There are as many `${labels[j]}` as `${labels[of]}`.")
+            }
+        }
+    }
+    for i in 0..f.args.len() {
+        let a = f.args[i].clone()
+        let label = labels[i].clone()
+        // "Since GLib 2.76 it is possible to pass `NULL` for @item": before that, the program ends there.
+        if f.doc.text.contains("possible to pass `NULL` for @${a.name}") { a.nullable = false }
+        if a.direction == .Out && a.in_place && a.ty.name == "GObject.Value" && wants_typed(f) {
+            a.direction = .In
+            if !(f.home is .Table(_)) { c.notes.push("`$label` has the type already that is wanted, as from `gobject.Value.of_type`.") }
+        }
+        if count_of[i] is .Some(of) {
+            let .Number(n) = m.map(a.ty, w.library)? else { fail Unsupported { why: "a length that is no number" } }
+            c.declared.push("$label: $n")
+            let count = "${labels[of]}.len()${if n == "u64" { "" } else { ".to_$n()" }}"
+            if f.args[of].direction == .Out {
+                c.before.push("let $label = $count")
+                count = label.clone()
+            }
+            c.passed.push(count)
+            continue
+        }
+        // How long a text is: C counts when told -1.
+        if i > 0 && (a.name == "len" || a.name == "length") && f.args[i - 1].ty.name == "utf8" && a.direction == .In {
+            if m.map(a.ty, w.library)? is .Number(n) && (n.starts_with("i") || !f.args[i - 1].nullable) {
+                c.declared.push("$label: $n")
+                c.passed.push(if n.starts_with("i") { "-1" } else if n == "u64" { "${labels[i - 1]}.len()" } else { "${labels[i - 1]}.len().to_$n()" })
+                continue
+            }
+        }
+        if is_data[i] { c.declared.push("$label: u64"); c.passed.push("token"); continue }
+        if a.ty.name == "Gio.AsyncReadyCallback" {
+            c.params.push("token: u64")
+            c.declared.push("$label: u64")
+            c.passed.push("glib.Loop.ready()")
+            c.notes.push("The answer comes as a signal with this `token`; its result is `gio.result_of(signal)`.")
+            continue
+        }
+        if is_destroy[i] { c.declared.push("$label: u64"); c.passed.push("0"); continue }
+        if is_number[i] { c.params.push("$label: u64"); c.declared.push("$label: u64"); c.passed.push(label.clone()); continue }
+        if is_length[i] {
+            let .Number(n) = m.map(a.ty, w.library)? else { fail Unsupported { why: "a length that is no number" } }
+            c.before.push("let $label: $n = 0")
+            c.declared.push("mut $label: $n")
+            c.passed.push("mut $label")
+            continue
+        }
+        if a.direction == .Out && a.in_place && is_bytes(a) {
+            c.params.push("mut $label: [u8]")
+            c.declared.push("@ptr mut $label: [u8]")
+            c.passed.push("mut $label")
+            continue
+        }
+        if a.direction == .Out && a.in_place && a.ty.array is .Some(x) && x.fixed is .Some(n) && a.ty.items.len() == 1 {
+            let of = w.item_type(m.map(a.ty.items[0], w.library)?, stars(a.ty.c) == 1)
+            if of.is_empty() { fail Unsupported { why: "array of ${a.ty.items[0].name}" } }
+            let zero = if of.starts_with("f") { "0.0" } else if number_type(a.ty.items[0].name) is .Some(_) { "0" } else { "$of.ZERO" }
+            c.before.push("let $label: [$of; $n] = [$zero; $n]")
+            c.declared.push("@ptr mut $label: [$of]")
+            c.passed.push("mut $label")
+            c.more.push(("[$of; $n]", label.clone()))
+            continue
+        }
+        if a.direction == .Out && is_bytes(a) && a.ty.length_at() < labels.len() {
+            c.before.push("let $label: u64 = 0")
+            c.declared.push("mut $label: u64")
+            c.passed.push("mut $label")
+            c.more.push(("Vec<u8>", "glib.${if a.gift == .Nothing { "bytes_at" } else { "take_bytes" }}($label, ${w.as_u64(m, f.args[a.ty.length_at()], labels[a.ty.length_at()])?})"))
+            continue
+        }
+        if is_told[i] {
+            // Nothing is told in the call itself: it comes as signals, as the end of it does.
+            c.params.push("$label: Option<u64>")
+            c.declared.push("$label: u64")
+            let progress = qualified("gio", "Progress", w.package)
+            c.passed.push("$progress.told($label)")
+            if !w.more_needs.contains(progress) { w.more_needs.push(progress) }
+            c.notes.push("How far it is comes as signals with the token `$label`, if there is one: `gio.progress_of(signal)`.")
+            continue
+        }
+        if is_told_with[i] is .Some(of) { c.declared.push("$label: u64"); c.passed.push("${labels[of]} ?? 0"); continue }
+        if lives_now[i] is .Some(it) {
+            c.params.push("$label: ${it.own}")
+            c.declared.push("$label: ${it.raw}")
+            c.passed.push(it.literal.clone())
+            continue
+        }
+        if !a.scope.is_empty() {
+            // C wants the answer at once, so it cannot be a signal.
+            if a.data is .None { fail Unsupported { why: "callback ${a.ty.name}" } }
+            let shape = w.callback(m, a.ty.name)?
+            c.params.push("$label: $shape")
+            c.declared.push("$label: $shape")
+            c.passed.push(label.clone())
+            c.notes.push("`$label` is a `@c_fn` of the program's: see `docs/LINUX_API.md`.")
+            continue
+        }
+        if a.ty.array is .Some(x) && a.direction == .In && !x.to_null && a.ty.items.len() == 1 {
+            if is_values(a) && a.gift == .Nothing && x.length is .Some(_) {
+                let row = names.claim("row")
+                let count = names.claim("count")
+                c.params.push("move $label: Vec<glib.Owned<${w.name_of("GObject.Value")}>>")
+                c.before.push("let $count = $label.len()")
+                c.before.push("let $row = ${qualified("gobject", "value_row", w.package)}(move $label)")
+                c.before.push("defer ${qualified("gobject", "free_row", w.package)}($row, $count)")
+                if count_of[x.length ?? 0] is .Some(of) { c.before.push("assert ${labels[of]}.len() == $count") }
+                c.declared.push("$label: u64")
+                c.passed.push(row)
+                w.need_values()
+                continue
+            }
+            if m.map(a.ty.items[0], w.library)? is .Enum(e) && a.gift == .Nothing && x.length is .Some(_) {
+                let numbers = names.claim("${label}_raw")
+                c.params.push("$label: [${w.name_of(e)}]")
+                c.before.push("let $numbers: Vec<i32> = [x.to_raw() for x in $label]")
+                c.declared.push("@ptr $label: [i32]")
+                c.passed.push(numbers)
+                continue
+            }
+            // Numbers, and structs one after the other.
+            let of = w.item_type(m.map(a.ty.items[0], w.library)?, stars(a.ty.c) == 1)
+            if of.is_empty() { fail Unsupported { why: "array of ${a.ty.items[0].name}" } }
+            if a.gift != .Nothing || x.length is .None && x.fixed is .None { fail Unsupported { why: "array of who knows how many" } }
+            c.params.push("$label: [$of]")
+            c.declared.push("@ptr $label: [$of]")
+            c.passed.push(label.clone())
+            if x.length is .None && x.fixed is .Some(n) { c.before.push("assert $label.len() == $n"); c.notes.push("`$label` has $n.") }
+            continue
+        }
+        w.add_argument(m, mut c, label, a)?
+    }
+    let own = if f.role == .Maker && !is_value { receiver.clone() } else { "" }
+    let (raw, ty, value) = if is_bytes(f.result) {
+        let at = f.result.ty.length_at()
+        if at >= labels.len() { fail Unsupported { why: "array of who knows how many" } }
+        ("u64", "Vec<u8>", "glib.${if f.result.gift == .Nothing { "bytes_at" } else { "take_bytes" }}(raw, ${w.as_u64(m, f.args[at], labels[at])?})")
+    } else {
+        w.result(m, f.result, own)?
+    }
+    // C gives back where it wrote, which is here.
+    if is_new { c.more.push((w.name_of(receiver), "this")); ty = ""; value = "" }
+    // Nothing comes back with an error, and a `Ref` cannot be nothing.
+    let or_fails = f.throws && raw == "glib.Ref"
+    if or_fails { raw = "Option<glib.Ref>" }
+    if f.throws { c.declared.push("mut error: glib.ErrorSlot"); c.passed.push("mut error"); c.before.push("let error = glib.ErrorSlot.new()") }
+
+    // A yes or no says whether the rest was found, or that there is an error.
+    let is_yes = ty == "bool"
+    let results: Vec<(str, str)> = []
+    if !ty.is_empty() && !(is_yes && (f.throws || !c.more.is_empty())) { results.push((ty.clone(), value.clone())) }
+    for x in c.more { results.push(x.clone()) }
+    let types: Vec<str> = []
+    let values: Vec<str> = []
+    for (t, v) in results { types.push(t.clone()); values.push(v.clone()) }
+    let all_types = if types.is_empty() { "" } else if types.len() == 1 { types[0].clone() } else { "(${std.text.join(types, ", ")})" }
+    let all_values = if values.is_empty() { "" } else if values.len() == 1 { values[0].clone() } else { "(${std.text.join(values, ", ")})" }
+    let maybe = is_yes && !f.throws && !c.more.is_empty()
+    let back = if all_types.is_empty() { "" } else if maybe { " -> Option<$all_types>" } else { " -> $all_types" }
+
+    let label = f.symbol.clone()
+    // What a loose function is of is the library.
+    let (all, needed) = if receiver.is_empty() { let r = release_of(w.library, f.doc.since); (r, r) } else { m.releases(receiver, f.doc.since, f.role == .Method) }
+    if f.home is .Table(_) {
+        label = "parent_${without_fn(f.name)}"
+        fits_parent(c, if of.is_empty() { 2 } else { 3 }, raw)?
+        let way = if of.is_empty() { "blood_gobject_parent" } else { "blood_gobject_interface_parent" }
+        w.declare_as(service, "${emit.listed("    ", "fn $label", c.declared, "${if raw.is_empty() { "" } else { " -> $raw" }} = \"$way\"")}\n", label, way)
+    } else {
+        w.declare_since(service, "${emit.listed("    ", "fn $label", c.declared, "${if raw.is_empty() { "" } else { " -> $raw" }} = \"$label\"")}\n", label, all)
+    }
+    let call = emit.listed("", "$service.$label", c.passed, "")
+    let body: Vec<str> = []
+    for b in c.before { body.push(b.clone()) }
+    let uses_raw = !raw.is_empty() && !(is_yes && f.throws) && !is_new
+    if f.throws || maybe || !c.more.is_empty() {
+        body.push(if or_fails { "let raw = $call ?? fail error.take()" } else if uses_raw { "let raw = $call" } else if raw.is_empty() { call } else { "let _ = $call" })
+        let undo = if c.undo.is_empty() { "" } else { "    ${std.text.join(c.undo, "\n    ")}\n" }
+        if or_fails && !undo.is_empty() { fail Unsupported { why: "something and a value" } }
+        if f.throws && !or_fails { body.push(if undo.is_empty() { "if error.is_set() { fail error.take() }" } else { "if error.is_set() {\n$undo    fail error.take()\n}" }) }
+        if maybe { body.push(if undo.is_empty() { "if raw == 0 { return .None }" } else { "if raw == 0 {\n$undo    return .None\n}" }); body.push(".Some($all_values)") }
+        else if !all_values.is_empty() { body.push(all_values) }
+    } else if all_values.is_empty() {
+        body.push(call)
+    } else if value == "raw" {
+        body.push(call)
+    } else if value.contains("(raw)") && std.text.count(value, "raw") == 1 {
+        body.push(value.replace("(raw)", "($call)"))
+    } else {
+        body.push("let raw = $call")
+        body.push(value)
+    }
+    let text = std.text.join(body, "\n").replace("\n", "\n    ")
+    let more_needs = ""
+    for n in w.more_needs { if n != service { more_needs.push(", $n") } }
+    let needs = "needs { $service${if text.contains("glib.") { ", glib.Runtime" } else { "" }}${if text.contains("glib.Loop.") { ", glib.Loop" } else { "" }}${more_needs}${w.release_needed(needed)} }"
+    let fails = if f.throws { " fails { glib.GError }" } else { "" }
+    let generics = if c.generics.is_empty() { "" } else { "<${std.text.join(c.generics, ", ")}>" }
+    ("${emit.listed("", "pub fn $name$generics", c.params, "$back $needs$fails {")}\n    $text\n}", c.notes)
+}
+
+/// `blood_gobject_parent` passes on six whole numbers or pointers and four doubles.
+fn fits_parent(c: Call, first: u64, raw: str) fails { Unsupported } {
+    let whole: u64 = 0
+    let real: u64 = 0
+    // After the object and the place.
+    for i in first..c.declared.len() {
+        if c.declared[i].ends_with(": f64") && !c.declared[i].starts_with("mut ") { real = real + 1 }
+        else if c.declared[i].contains("move ") || c.declared[i].ends_with(": f32") { fail Unsupported { why: "a parent's function with such arguments" } }
+        else { whole = whole + 1 }
+    }
+    if whole > 6 || real > 4 || raw.starts_with("f") { fail Unsupported { why: "a parent's function with such arguments" } }
+}
+
+/// Where a function of a class's own is to put bytes, which argument says how many there is room for, and which is told how
+/// many there are, if the result does not say it.
+@derive(Copy) struct Room { at: u64, size: u64, count: Option<u64> }
+
+fn room_in(f: Function) -> Option<Room> {
+    // The file has the first as a pointer to who knows what, and the second as bytes to read.
+    if f.symbol == "GInputStreamClass.read_fn" { return .Some(Room { at: 0, size: 1, count: .None }) }
+    if f.symbol == "GConverterIface.convert" { return .Some(Room { at: 2, size: 3, count: .Some(6) }) }
+    for i in 0..f.args.len() {
+        let a = f.args[i].clone()
+        if a.direction == .Out && is_bytes(a) && a.ty.length_at() < f.args.len() { return .Some(Room { at: i, size: a.ty.length_at(), count: .None }) }
+    }
+    .None
+}
+
+/// Which argument is the callback of a call that takes time.
+fn ready_in(f: Function) -> Option<u64> {
+    for i in 0..f.args.len() { if f.args[i].ty.name == "Gio.AsyncReadyCallback" && f.args[i].data is .Some(_) { return .Some(i) } }
+    .None
+}
+
+/// What the caller can stop it with.
+fn cancellable_in(f: Function, labels: [str]) -> str {
+    for i in 0..f.args.len() { if f.args[i].ty.name == "Gio.Cancellable" { return if f.args[i].nullable { labels[i].clone() } else { ".Some(${labels[i]})" } } }
+    ".None"
+}
+
+/// The function that says how such a call ended: `read_finish` for `read_async`, `eject_finish` for `eject`.
+fn finish_of(k: Kind, f: Function) -> Option<Function> {
+    let stem = if f.name.ends_with("_async") { f.name[0..f.name.len() - 6].clone() } else { without_fn(f.name) }
+    for g in k.virtuals { if g.name == "${stem}_finish" { return .Some(g.clone()) } }
+    .None
+}
+
+/// Whether `f` is the end of a call that takes time, and so nobody's to write.
+fn ends_another(k: Kind, f: Function) -> bool {
+    for g in k.virtuals { if ready_in(g) is .Some(_) && finish_of(k, g) is .Some(end) && end.name == f.name { return true } }
+    false
+}
+
+/// `read_fn` has the name it has because its class has a `read` too.
+fn without_fn(name: str) -> str { if name.ends_with("_fn") { name[0..name.len() - 3].clone() } else { name.clone() } }
+
+/// What the closure of one's own function gives, and what becomes of it: `%` stands for the value.
+struct Back { raw: str, own: str, value: str, failed: str }
+
+fn Writer.back(mut w: Writer, m: Model, f: Function, at: str) -> Back fails { Unsupported } {
+    let r = m.map(f.result.ty, w.library)?
+    if stars(f.result.ty.c) != usual_stars(r) { fail Unsupported { why: "a class's own function that gives ${f.result.ty.c}" } }
+    let maybe = f.result.nullable
+    let gives_all = f.result.gift == .Everything
+    // What it gives without giving it away stays with the object.
+    let kept = if gives_all { "" } else { "${qualified("gobject", "kept", w.package)}(this, c\"$at\", " }
+    match r {
+        .Unit => Back { raw: "", own: "", value: "", failed: "" }
+        // C is told of a mistake by a number that cannot be a count.
+        .Number(n) => Back { raw: n.clone(), own: n.clone(), value: "%", failed: if n.starts_with("i") { "-1" } else if n.starts_with("f") { "0.0" } else { "0" } }
+        .Bool => Back { raw: "i32", own: "bool", value: "if % { 1 } else { 0 }", failed: "0" }
+        .Enum(e) => Back { raw: "i32", own: w.name_of(e), value: "%.to_raw()", failed: match failure_in(m, e) { .Some(c) => "${w.name_of(e)}.$c.to_raw()", .None => "0" } }
+        .Flags(e) => Back {
+            raw: "u32",
+            own: "std.Flags<${w.name_of(e)}>",
+            value: "%.bits().to_u32()",
+            failed: match failure_in(m, e) { .Some(c) => "std.Flags.of(${w.name_of(e)}.$c).bits().to_u32()", .None => "0" },
+        }
+        .Text => {
+            let copy = "glib.c_text${if maybe { "_some" } else { "" }}(%)"
+            let value = if gives_all { copy } else { "${qualified("gobject", "Subclasses", w.package)}.keep_text(this, c\"$at\", $copy)" }
+            Back { raw: "u64", own: if maybe { "Option<str>" } else { "str" }, value, failed: "0" }
+        }
+        .Texts => {
+            if !gives_all { fail Unsupported { why: "a class's own function that gives texts it keeps" } }
+            Back { raw: "u64", own: "Vec<str>", value: "glib.c_texts(%)", failed: "0" }
+        }
+        .Object(o) => {
+            let one = "glib.Owned<${w.name_of(o)}>"
+            let own = if maybe { "Option<$one>" } else { one }
+            // Nothing comes back with an error, and a `Ref` cannot be nothing.
+            let raw = if maybe || !gives_all || f.throws { "Option<glib.Ref>" } else { "glib.Ref" }
+            let value = if !gives_all { "$kept${if maybe { "%" } else { ".Some(%)" }})" } else if maybe { "glib.into_ref_some(%)" } else if f.throws { ".Some(%.into_ref())" } else { "%.into_ref()" }
+            Back { raw, own, value, failed: ".None" }
+        }
+        .List { of, single } => {
+            if of.is_empty() || single || !gives_all { fail Unsupported { why: "a class's own function that gives ${f.result.ty.name}" } }
+            Back { raw: "u64", own: "Vec<glib.Owned<${w.name_of(of)}>>", value: "glib.list_of(%)", failed: "0" }
+        }
+        .Value(_) => fail Unsupported { why: "a class's own function that gives ${f.result.ty.name}" }
+    }
+}
+
+/// The value of an enum that says there is an error, if it has one.
+fn failure_in(m: Model, name: str) -> Option<str> {
+    let k = m.kinds.get(name) ?? return .None
+    for x in k.members { if x.name == "failed" || x.name == "error" || x.name == "generic_error" { return .Some(case_name(x.name)) } }
+    .None
+}
+
+/// What somebody waits for who calls `f`, by the function that says how it ended, and how that is written in `gio.Answers`.
+fn Writer.awaited(mut w: Writer, m: Model, end: Function, has_room: bool) -> (str, str) fails { Unsupported } {
+    if end.args.len() != 1 { fail Unsupported { why: "a class's own function that is answered with more than one thing" } }
+    let b = w.back(m, end, end.symbol)?
+    if has_room && b.own == "i64" { return ("Vec<u8>", "finish_whole") }
+    if b.own == "bool" { return ("()", "finish_yes") }
+    if b.own == "i64" { return ("i64", "finish_whole") }
+    if b.raw == "u64" && b.own != "u64" || b.raw == "Option<glib.Ref>" { return (b.own, "finish_pointer") }
+    fail Unsupported { why: "a class's own function that is answered with ${end.result.ty.name}" }
+}
+
+/// What a function of one's own gives besides its result, and how that is written to where C says: `%` stands for the value.
+fn put_by(a: Arg, t: Type, label: str) -> (str, str) fails { Unsupported } {
+    let extra: u64 = if a.in_place { 0 } else { 1 }
+    if a.direction == .Both || stars(a.ty.c) != usual_stars(t) + extra { fail Unsupported { why: "a class's own function that writes ${a.ty.name}" } }
+    match t {
+        .Number("i32") => ("i32", "put_i32($label, %)")
+        .Number("u64") => ("u64", "put_u64($label, %)")
+        .Bool => ("bool", "put_i32($label, if % { 1 } else { 0 })")
+        .Text => if a.gift == .Everything { ("Option<str>", "put_text($label, glib.c_text_some(%))") } else { fail Unsupported { why: "a class's own function that writes a text it keeps" } }
+        _ => fail Unsupported { why: "a class's own function that writes ${a.ty.name}" }
+    }
+}
+
+/// What C lends a function of one's own, by the `label` it has as it comes.
+fn Writer.lent(mut w: Writer, m: Model, a: Arg, t: Type, label: str) -> (str, str) fails { Unsupported } {
+    if a.gift != .Nothing || stars(a.ty.c) != usual_stars(t) { fail Unsupported { why: "a class's own function that is given ${a.ty.name}" } }
+    match t {
+        .Number(n) => (n.clone(), label.clone())
+        .Bool | .Enum(_) | .Flags(_) => w.read_value(m, t, label)
+        .Text => if a.nullable { ("Option<str>", "glib.text_at($label)") } else { ("str", "glib.text_at($label) ?? \"\"") }
+        .Object(o) => if a.nullable { ("Option<${w.name_of(o)}>", "glib.wrap_some($label)") } else { (w.name_of(o), "glib.Handle.wrap($label)") }
+        .Value(v) => {
+            if !a.ty.c.starts_with("const ") { fail Unsupported { why: "a class's own function that changes a struct" } }
+            w.need_struct(v)
+            if a.nullable { ("Option<${w.name_of(v)}>", "${w.name_of(v)}.read_some($label)") } else { (w.name_of(v), "${w.name_of(v)}.read($label)") }
+        }
+        _ => fail Unsupported { why: "a class's own function with ${a.ty.name}" }
+    }
+}
+
+/// What a class answers itself: `on_measure` takes a closure that gets and gives what `measure` does. One that may fail
+/// gives a `Result`, and one that takes time gets an `Answer`.
+fn Writer.override(mut w: Writer, m: Model, k: Kind, f: Function, at: u64, service: str, name: str) -> str fails { Unsupported } {
+    w.more_needs = []
+    let receiver = k.name.clone()
+    let subclasses = qualified("gobject", "Subclasses", w.package)
+    let answers = qualified("gio", "Answers", w.package)
+    let count = f.args.len()
+    let room = room_in(f)
+    let ready = ready_in(f)
+    let names = emit.Taken.new()
+    for own in ["this", "answer", "c", "f", "it", "why"] { let _ = names.claim(own) }
+    let labels: Vec<str> = []
+    for a in f.args { labels.push(names.claim(if emit.is_identifier(a.name) { not_reserved(a.name) } else { "value" })) }
+    // What the closure does not get as it is: how long an array is, where to write, and whom to tell.
+    let is_hidden: Vec<bool> = [false for _ in 0..count]
+    for a in f.args { if a.direction == .In && is_bytes(a) && a.ty.length_at() < count { is_hidden[a.ty.length_at()] = true } }
+    if room is .Some(r) {
+        is_hidden[r.at] = true
+        is_hidden[r.size] = false
+        if r.count is .Some(n) { is_hidden[n] = true }
+    }
+    if ready is .Some(i) {
+        is_hidden[i] = true
+        if f.args[i].data is .Some(d) && d < count { is_hidden[d] = true }
+    }
+    let gets: Vec<str> = [w.name_of(receiver)]
+    let raw_gets: Vec<str> = ["glib.Ref"]
+    let passed: Vec<str> = ["glib.Handle.wrap(this)"]
+    let gives: Vec<str> = []
+    // What is written where C says, with `%` for the value.
+    let puts: Vec<str> = []
+    for i in 0..count {
+        let a = f.args[i].clone()
+        let label = labels[i].clone()
+        if is_hidden[i] {
+            let is_pointer = ready is .Some(r) && r == i || a.ty.array is .Some(_)
+            raw_gets.push(if is_pointer { "u64" } else { w.raw_type(m, a)? })
+            continue
+        }
+        if a.direction == .In && is_bytes(a) && a.gift == .Nothing && a.ty.length_at() < count {
+            let n = a.ty.length_at()
+            gets.push("[u8]")
+            raw_gets.push("u64")
+            passed.push("glib.bytes_at($label, ${w.as_u64(m, f.args[n], labels[n])?})")
+            continue
+        }
+        if !a.scope.is_empty() || a.ty.array is .Some(_) || a.ty.name == "..." { fail Unsupported { why: "a class's own function with ${if a.ty.array is .Some(_) { "an array" } else { a.ty.name.clone() }}" } }
+        let t = m.map(a.ty, w.library)?
+        // C has made it, and maybe with the type that it wants: the closure puts something in.
+        if a.direction == .Out && a.in_place && a.ty.name == "GObject.Value" {
+            gets.push(w.name_of("GObject.Value"))
+            raw_gets.push("glib.Ref")
+            passed.push("glib.Handle.wrap($label)")
+            continue
+        }
+        if a.direction != .In {
+            let (ty, put) = put_by(a, t, label)?
+            gives.push(ty)
+            raw_gets.push("u64")
+            puts.push("$subclasses.$put")
+            continue
+        }
+        let raw = w.raw_type(m, a)?
+        let (ty, value) = w.lent(m, a, t, label)?
+        gets.push(ty)
+        raw_gets.push(raw)
+        passed.push(value)
+    }
+
+    let body: Vec<str> = []
+    let own = ""
+    let raw = ""
+    let then = ""
+    let of = m.interface_type(receiver)
+    if ready is .Some(i) {
+        let end = finish_of(k, f) ?? fail Unsupported { why: "a class's own function that nobody ends" }
+        let place = m.place(m.table_of(k) ?? fail Unsupported { why: "a class's own function that nobody ends" }, end.name) ?? fail Unsupported { why: "a class's own function that nobody ends" }
+        let (ty, how) = w.awaited(m, end, room is .Some(_))?
+        gets.push("move ${qualified("gio", "Answer", w.package)}<$ty>")
+        let told = "this, ${cancellable_in(f, labels)}, ${labels[i]}, ${labels[f.args[i].data ?? 0]}"
+        passed.push(match room {
+            .Some(r) => "${qualified("gio", "Answer", w.package)}.with_room($told, ${labels[r.at]}, ${w.as_u64(m, f.args[r.size], labels[r.size])?})"
+            .None => "${qualified("gio", "Answer", w.package)}.new($told)"
+        })
+        body.push("f(${std.text.join(passed, ", ")})")
+        then = "\n    c.note($answers.$how(c.plan(), $place, ${if of.is_empty() { "0" } else { "$service.$of()" }}), .AnsweredTwice, \"${end.name}\")"
+    } else {
+        let b = w.back(m, f, f.symbol)?
+        raw = b.raw.clone()
+        let asked = "f(${std.text.join(passed, ", ")})"
+        let is_yes = b.own == "bool"
+        if f.throws {
+            raw_gets.push("u64")
+            labels.push(names.claim("error"))
+            let error = labels[count].clone()
+            let ok: Vec<str> = []
+            let fills = room is .Some(r) && r.count is .None
+            if !is_yes && !fills { ok.push(b.own.clone()) }
+            for g in gives { ok.push(g.clone()) }
+            if room is .Some(_) { ok.push("Vec<u8>") }
+            own = "Result<${if ok.is_empty() { "()" } else if ok.len() == 1 { ok[0].clone() } else { "(${std.text.join(ok, ", ")})" }}, glib.GError>"
+            // A yes or no says whether there is an error, and a count how many bytes there are.
+            let value = if room is .Some(r) {
+                let bytes = "${labels[r.at]}, ${w.as_u64(m, f.args[r.size], labels[r.size])?}, it_${ok.len()}, $error"
+                if r.count is .Some(n) { "if $subclasses.fill_some(${labels[n]}, $bytes) != 0 { ${b.value} } else { ${b.failed} }" }
+                else if b.own != "i64" || !gives.is_empty() { fail Unsupported { why: "a class's own function that fills an array and gives more" } }
+                else { "$subclasses.fill($bytes)".replace("it_1", "%") }
+            } else if is_yes { "1" } else { b.value.clone() }
+            body.push("match $asked {")
+            if ok.len() < 2 && puts.is_empty() {
+                body.push("    .Ok(${if value.contains("%") { "it" } else { "_" }}) => ${value.replace("%", "it")}")
+            } else {
+                let parts: Vec<str> = []
+                for i in 0..ok.len() { parts.push("it_${i + 1}") }
+                body.push("    .Ok(it) => {")
+                if ok.len() > 1 { body.push("        let (${std.text.join(parts, ", ")}) = it") } else { parts = ["it"] }
+                let first: u64 = if is_yes { 0 } else { 1 }
+                for i in 0..puts.len() { body.push("        ${puts[i].replace("%", parts[first + i])}") }
+                body.push("        ${value.replace("%", parts[0])}")
+                body.push("    }")
+            }
+            body.push("    .Err(why) => {")
+            body.push("        why.put($error)")
+            body.push("        ${b.failed}")
+            body.push("    }")
+            body.push("}")
+        } else if room is .Some(_) {
+            fail Unsupported { why: "a class's own function that fills an array" }
+        } else if gives.is_empty() {
+            own = b.own.clone()
+            body.push(if raw.is_empty() { asked } else { b.value.replace("%", asked) })
+        } else {
+            if f.result.gift == .Nothing && b.raw == "Option<glib.Ref>" { fail Unsupported { why: "a class's own function that gives what it keeps and more" } }
+            let several = gives.len() > 1 || !b.own.is_empty() && !is_yes
+            let first: u64 = if b.own.is_empty() || is_yes { 0 } else { 1 }
+            let pad = if is_yes { "    " } else { "" }
+            body.push(if is_yes { "if $asked is .Some(answer) {" } else { "let answer = $asked" })
+            for i in 0..puts.len() { body.push("$pad${puts[i].replace("%", "answer${if several { ".${i + first}" } else { "" }}")}") }
+            if is_yes { body.push("    1"); body.push("} else { 0 }") } else if first == 1 { body.push(b.value.replace("%", "answer.0")) }
+            let all: Vec<str> = []
+            if first == 1 { all.push(b.own.clone()) }
+            for g in gives { all.push(g.clone()) }
+            own = if several { "(${std.text.join(all, ", ")})" } else { all[0].clone() }
+            if is_yes { own = "Option<$own>" }
+        }
+    }
+
+    let call = "on_${without_fn(f.name)}"
+    let way = if of.is_empty() { "blood_gobject_subclass_on" } else { "blood_gobject_subclass_on_interface" }
+    w.declare_as(service, "    fn $call(plan: u64, at: u64, ${if of.is_empty() { "" } else { "of: u64, " }}f: |${std.text.join(raw_gets, ", ")}| -> ${if raw.is_empty() { "()" } else { raw }}) -> i32 = \"$way\"\n", call, way)
+    let text = std.text.join(body, "\n        ")
+    let subclass = qualified("gobject", "Subclass", w.package)
+    let needs = service.clone()
+    if text.contains("gobject.kept(") || text.contains("$subclasses.") { needs.push(", $subclasses") }
+    if ready is .Some(_) { needs.push(", $answers") }
+    for mark in ["glib.text_at", "glib.c_text", "glib.bytes_at", "glib.list_of", "why.put("] {
+        if text.contains(mark) { needs.push(", glib.Runtime"); break }
+    }
+    for n in w.more_needs { if n != service { needs.push(", $n") } }
+    needs.push(w.release_needed(m.releases(receiver, f.doc.since, true).1))
+    let shape = "|${std.text.join(gets, ", ")}| -> ${if own.is_empty() { "()" } else { own }}"
+    let given: Vec<str> = ["this"]
+    for l in labels { given.push(l.clone()) }
+    "@inline\n${emit.listed("", "pub fn $name", ["mut c: $subclass", "f: $shape"], " needs { $needs } {")}\n    c.note($service.$call(c.plan(), $at, ${if of.is_empty() { "" } else { "$service.$of(), " }}{ ${std.text.join(given, ", ")} =>\n        $text\n    }), .AnsweredTwice, \"${f.name}\")$then\n}"
+}
