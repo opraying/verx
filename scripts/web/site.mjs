@@ -77,4 +77,25 @@ await run(b, {
     await js("localStorage.removeItem('ui_tone')"); await b.reload(); await at('/about'); assert.deepEqual(await js('tones'), [false])
     await b.tell('Emulation.setEmulatedMedia', { features: [] })
   },
+  'on the pages of components whatever stands for a number says which, and what opens has a name': async () => {
+    for (const to of ['slider', 'range-slider', 'progress', 'color-picker', 'time-field', 'number-input', 'split-view']) {
+      await b.tell('Page.navigate', { url: url + 'docs/components/' + to }); await at('/docs/components/' + to); await same(to)
+      // The parts of a date and a time have words, and no number.
+      assert.deepEqual(await js("[...document.querySelectorAll('#app [role=slider], #app [role=spinbutton], #app [role=meter], #app [role=progressbar], #app [role=scrollbar]')].filter(e => !e.hasAttribute('aria-valuenow') && !(e.role === 'progressbar' && e.ariaLabel)).map(e => e.outerHTML.slice(0, 200))"), [], to)
+    }
+    for (const to of ['dialog', 'sheet', 'menu', 'select', 'date-picker', 'popover']) {
+      await b.tell('Page.navigate', { url: url + 'docs/components/' + to }); await at('/docs/components/' + to)
+      await b.press("[...document.querySelectorAll('#app [role=group][aria-label=\"Example that runs\"] button')].find(e => e.matches('[aria-haspopup],[aria-expanded]') || /…|Open|Show/.test(e.textContent) || true)")
+      await sleep(500)
+      const names = await js("[...document.querySelectorAll('[role=dialog],[role=alertdialog],[role=menu],[role=listbox]')].filter(e => e.checkVisibility()).map(e => e.getAttribute('aria-label') ?? '')")
+      assert.ok(names.length && names.every(Boolean), `${to}: ${JSON.stringify(names)}`)
+    }
+  },
+  'an example that was shown in another design is in that of the site again': async () => {
+    await b.tell('Page.navigate', { url: url + 'docs/components/button' }); await at('/docs/components/button')
+    const looks = "(() => { const g = document.querySelector('#app [role=group][aria-label=\"Example that runs\"]'), e = [...g.querySelectorAll('button')].find(e => /Save/.test(e.textContent)); const s = getComputedStyle(e); return [s.backgroundColor, s.borderRadius, s.fontFamily.split(',')[0]].join(';') })()", was = await js(looks)
+    const choose = async (from, to) => { await b.press(`[...document.querySelectorAll('#app button')].find(e => e.ariaLabel === 'Design system' || e.textContent.trim() === '${from}')`); await until("document.querySelector('[role=listbox] [role=option]')", 'the list'); await sleep(250); await b.press(`[...document.querySelectorAll('[role=option]')].find(e => e.textContent.trim() === '${to}')`); await sleep(500) }
+    await choose('This site', 'Material 3'); assert.notEqual(await js(looks), was)
+    await choose('Material 3', 'This site'); assert.equal(await js(looks), was)
+  },
 }, folder)
