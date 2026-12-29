@@ -6,6 +6,8 @@ description: Create a task app, write its state, and show a form and a list that
 ---
 In this tutorial you build **Tasks**, a small app with a list, a page for each task, storage in SQLite, tests, an icon and a packaged release. It has five parts, and each ends with an app that runs. You need [Verx installed](/docs/getting-started) and nothing else; Blood is explained as it comes up.
 
+Parts 1 and 2 work on macOS, Linux and Windows. From part 3 on, the entry packages are shown for macOS and iOS.
+
 The finished app is in the repository of the framework, in [`apps/tasks`](https://github.com/opraying/verx/tree/main/apps/tasks).
 
 ## Step 1: Create the project

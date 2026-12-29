@@ -194,7 +194,9 @@ fn list_page(m: Model, mut at: ui_nav.At, mut u: ui.Ui) -> Option<Msg> {
 
 ## Step 5: Open the database on macOS
 
-`app/` now needs a database, and the entry package of each system provides one. Replace `cmd/macos/main.blood`:
+`app/` now needs a database, and the entry package of each system provides one. This tutorial does it for macOS and iOS. The packages `cmd/linux`, `cmd/windows` and `cmd/android` do not compile until they provide a database too. Until then, take their lines out of `entry` in `verx.jsonc`.
+
+Replace `cmd/macos/main.blood`:
 
 ```blood
 /// The window on a Mac, the file of the database, and a thread that works on it.

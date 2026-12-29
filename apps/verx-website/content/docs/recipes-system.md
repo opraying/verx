@@ -1,5 +1,5 @@
 ---
-title: Recipes: notifications, links and background work
+title: Notifications, links and background work
 category: Recipes
 order: 4
 description: Send notifications, open your app from a link, save before the app is closed, and keep working in the background.

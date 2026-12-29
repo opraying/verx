@@ -28,7 +28,7 @@ verx pack -t macos-arm64 --release           # dist/macos-arm64/tasks-1.0.0-maco
 | `ios-arm64`, `ios-sim-arm64` | `app`, `ipa` | macOS; Linux with Apple's SDKs |
 | `android-arm64` | `apk`, `aab` | macOS, Linux, Windows |
 | `windows-x64`, `windows-arm64` | `zip`, `msix`, `exe` | Windows; macOS and Linux with Microsoft's SDK |
-| `linux-x64`, `linux-arm64` | `deb`, `rpm`, `appimage`, `tar.gz` | macOS, Linux, Windows |
+| `linux-x64`, `linux-arm64` | `deb`, `rpm`, `appimage`, `tar.gz` | macOS, Linux |
 | `server`, `server-linux-x64` and others | `tar.gz` | See [servers](/docs/servers) |
 
 Several targets are separated with a comma: `-t macos-arm64,android-arm64`. `-f` chooses formats for one run. `verx doctor -t TARGET` lists what is missing on your computer.

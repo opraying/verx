@@ -22,7 +22,7 @@ On Windows, in PowerShell:
 irm https://verx.app/install.ps1 | iex
 ```
 
-The script puts `verx` into `~/.verx/bin` and offers to install the Blood compiler if you do not have it. Open a new terminal afterwards and check that it works:
+The script puts `verx` into `~/.verx/bin` (on Windows into `%LOCALAPPDATA%\Programs\verx`) and offers to install the Blood compiler if you do not have it. Open a new terminal afterwards and check that it works:
 
 ```sh
 verx --version
@@ -34,8 +34,8 @@ verx doctor
 | You develop on | You need |
 | --- | --- |
 | A Mac with Apple Silicon | Xcode, for apps for macOS and iOS |
-| Linux, x64 or arm64 | The development packages of GTK 4, libadwaita and WebKitGTK |
-| Windows, x64 | The C++ build tools of Visual Studio |
+| Linux, x64 or arm64 | GTK 4 and libadwaita, which most desktops have, and `verx sdk install linux` |
+| Windows, x64 | The C++ build tools of Visual Studio, and `verx sdk install winappsdk --accept-license` |
 
 > [!NOTE]
 > There is no version of `verx` for Macs with an Intel processor. You can still build apps for them: `macos-x64` is one of the targets.
@@ -53,7 +53,7 @@ This creates the folder `hello`, which is a git repository with a small app in i
 | `verx.jsonc` | The name, the id and the version of the app, and the entry package of each system |
 | `app/app.blood` | The app itself, the same on every system |
 | `app/app_tests.blood` | Its test |
-| `cmd/macos`, `cmd/ios`, … | A small package for each system that opens the window |
+| `cmd/macos`, `cmd/ios`, … | A small package for each of macOS, iOS, Android, Linux and Windows that opens the window |
 | `framework` | Verx, at the version your app uses |
 | `workspace.blood` | The packages of the repository, and the version of the compiler |
 
@@ -67,7 +67,7 @@ verx dev -C hello
 
 `verx dev` builds the app, opens it, and builds and opens it again whenever you save a file. The first build takes the longest, because the framework is compiled too. If your change does not compile, the error is printed and the window you had stays open.
 
-Without `-t`, the target is the system you are on. To choose another one, name it:
+Without `-t`, the target is the system you are on: `verx dev` and `verx run` work on macOS, Linux and Windows. To choose another one, name it:
 
 ```sh
 verx devices                              # simulators, emulators and phones you can use
@@ -154,7 +154,7 @@ The result is in `hello/dist`: a `.app` on a Mac, a `.tar.gz` on Linux, a `.zip`
 
 ## If something goes wrong
 
-- **`verx: command not found`**: open a new terminal, or add `~/.verx/bin` to your `PATH`.
+- **`verx: command not found`**: open a new terminal. If that does not help, see [troubleshooting](/docs/troubleshooting).
 - **A tool or an SDK is missing**: run `verx doctor -t TARGET`, for instance `verx doctor -t ios-sim-arm64`. It names what is missing and the command that gets it.
 - **`cannot read safe package tree`**: run `blood pkg fetch` in the repository.
 

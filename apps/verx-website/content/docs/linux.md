@@ -8,7 +8,7 @@ On Linux, a Verx app is a GTK 4 app with libadwaita. The header bar, dialogs, te
 
 ## What you need
 
-You can build for Linux on a Mac, on Windows and on Linux. One command installs the tools, and no GTK packages are needed on the computer that builds:
+You can build for Linux on a Mac and on Linux. One command installs the tools, and no GTK packages are needed on the computer that builds:
 
 ```sh
 verx sdk install linux
@@ -21,7 +21,7 @@ Your users need GTK 4.8, libadwaita 1.2 and GLib 2.74 or newer, for instance Deb
 
 ## Run it
 
-On Linux:
+On Linux, with GTK 4 and libadwaita installed (on Debian and Ubuntu, `libgtk-4-1` and `libadwaita-1-0`):
 
 ```sh
 verx dev

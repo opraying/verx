@@ -1,29 +1,30 @@
 ---
-title: A reference made of the sources
+title: An API reference generated from the source
 date: 2026-12-29
-order: 3
-description: Seven thousand names, their comments and their lines, read by one script each time this site is built.
+order: 9
+description: The reference on this website is read from the source code at every build. How a script finds the public symbols, and what makes the pages easy to read.
 ---
-The [reference](/api) of this site is not written. It is read out of the sources whenever the site is built, so it cannot say anything that the code does not say.
+Nobody writes the [API reference](/api) of this website. A script reads it from the source code whenever the site is built, so it always describes the current version.
 
-## What counts as public
+## Finding the public symbols
 
-Blood makes that easy: `pub` is public, and `///` above it is its documentation. The compiler can tell both, with `blood show NAME --docs --json`. We tried that first. For one symbol it is what you want. For seven thousand it is not: the first one took minutes, since the compiler reads the whole workspace to be sure of its answer.
+In Blood, `pub` marks what is public, and lines with `///` above it are its documentation. The compiler can report both with `blood show NAME --docs --json`, and we tried that first. It is right for one symbol. For all of them it was too slow, because the compiler reads the whole workspace to be certain.
 
-So a script of a few hundred lines reads the files. It blanks out strings and comments, so that a brace in a text is no brace, and then looks for heads: from `pub` to the brace that opens the body. It takes a few seconds for all of it. For some of the symbols it asks the compiler too, and complains if they do not agree.
+So the script reads the files itself. It first blanks out strings and comments, so that a brace in a text is not mistaken for code. Then it looks for declarations, from `pub` to the brace that opens the body. That takes a few seconds for the whole repository. For a sample of the symbols it also asks the compiler, and the build fails if the two disagree.
 
-## What a reader wants to see
+## Making it readable
 
-A list of symbols in the order of the alphabet is easy to make and hard to read. Some small decisions made more difference than we thought:
+An alphabetical list is easy to produce and hard to use. These decisions helped:
 
-- Methods stand with their type, wherever in the package they are written.
-- Services come first. In most packages they are the point, and the rest is what they take and give.
-- A long signature gets a line for each argument.
-- A private field is left out, but not in silence: a struct that has some says so.
-- Each symbol has the line where it is written. Many questions end there.
+- Methods are listed with their type, in whichever file they are written.
+- Services come first. In most packages they are what you came for.
+- A long signature gets a line for each parameter.
+- Private fields are not shown, but a struct says that it has some.
+- Every symbol links to its line in the source.
+- A package that is too long for one page is divided by file, the way its authors divided it.
 
-Packages that are too long for one page are divided by their files, which is how whoever wrote them thought of them.
+## What it did for the source
 
-## It shows what is missing
+A comment that makes sense above its code can be useless on a page of its own. Reading the generated pages showed us packages without any description, and comments that explain the implementation but not what a function is for. Nobody notices this in an editor.
 
-The nicest effect is on the sources. A comment that made sense to whoever wrote it, above the code, looks quite different alone on a page. Some packages had no word about themselves at all, and nobody had noticed, since nobody sees that in an editor.
+The examples in the [guides](/docs) are checked as well: those that are complete are compiled, and their tests run.

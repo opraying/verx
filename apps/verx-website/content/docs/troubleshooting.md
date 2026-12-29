@@ -10,7 +10,7 @@ Look for the message you see. If it is not here, start with `verx doctor`, which
 
 ### verx: command not found
 
-The installer puts `verx` into `~/.verx/bin`. Open a new terminal, or add the folder to your `PATH`:
+The installer puts `verx` into `~/.verx/bin`, and on Windows into `%LOCALAPPDATA%\Programs\verx`. Open a new terminal, or add the folder to your `PATH`:
 
 ```sh
 export PATH="$HOME/.verx/bin:$PATH"
@@ -30,7 +30,7 @@ xcrun simctl boot "iPhone 17"
 
 ### There are no libraries of a Linux
 
-Run `verx sdk install linux`.
+Run `verx sdk install linux`. This works on a Mac and on Linux.
 
 ### cannot read safe package tree
 
@@ -154,7 +154,7 @@ C libraries, yes: declare the functions as an `extern service`. For the systems 
 
 ### Can I develop on Windows or Linux?
 
-Yes. `verx` runs there, for apps for Windows, Linux and Android. Apple's systems need a Mac, or Apple's SDKs on Linux.
+Yes. `verx dev` and `verx run` work there with apps for the same system. On Linux you can also build for Windows and Android. Apple's systems need a Mac, or Apple's SDKs on Linux.
 
 ### What does it cost?
 

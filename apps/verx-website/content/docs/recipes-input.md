@@ -1,5 +1,5 @@
 ---
-title: Recipes: files, dragging and shortcuts
+title: Files, dragging and shortcuts
 category: Recipes
 order: 2
 description: Open and save files, accept dropped files, sort by dragging, and add shortcuts with a command palette.

@@ -136,7 +136,7 @@ verx sdk install android --accept-license
 | Name | What it installs |
 | --- | --- |
 | `android` | Android SDK and NDK |
-| `linux` | The tools to build for Linux from any system |
+| `linux` | The tools to build for Linux on a Mac or on Linux |
 | `windows` | Microsoft's headers and libraries |
 | `winappsdk` | The Windows App SDK, for WinUI |
 | `appimage` | The runtime that an AppImage contains |

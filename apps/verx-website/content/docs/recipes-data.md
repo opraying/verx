@@ -1,5 +1,5 @@
 ---
-title: Recipes: loading and changing data
+title: Load and change data
 category: Recipes
 order: 1
 description: Load data, debounce a search, page through a long list, and update optimistically.

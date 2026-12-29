@@ -1,29 +1,35 @@
 ---
-title: One loop, written twice
+title: One interpreter loop, generated twice
 date: 2026-12-29
-order: 4
-description: Our interpreter for WebAssembly has its inner loop in C and in Blood, both generated from one table.
+order: 7
+description: iOS does not let apps compile code at run time, so we wrote an interpreter for WebAssembly. Its inner loop exists in C and in Blood, both generated from one table.
 ---
-An iPhone does not let an app make code at run time. If a part of an app is to be replaced without a new release, something has to interpret it. We decided to write that ourselves, for one compiler: it has to run the WebAssembly that Blood makes, and run it well. Other modules may run too, but nobody tuned it for them.
+In Verx, a part of an app can be a [guest](/docs/guests): a WebAssembly module that is replaced without a new release. iOS does not allow an app to compile code at run time, so there an interpreter has to run it. We wrote one for exactly one kind of module, those that the Blood compiler produces.
 
-## What it does
+## From WebAssembly to our own instructions
 
-A function is translated once, when it is first called, into our own instructions: words of 64 bits with an operation and three places in a frame. Most functions of an app are never called, and so never translated. The frame of a called function begins where its arguments are, so a call copies nothing.
+A function is translated when it is called for the first time. Most functions of an app never are, so they cost nothing.
 
-A comparison and the branch after it are one instruction. Forty other pairs and triples that come often are fused as well.
+Our instructions are 64 bits wide: an operation and three places in the frame of the function. Three decisions make them fast:
 
-## Two loops
+- The frame of a called function begins where its arguments already are. A call copies nothing.
+- A comparison and the branch after it are one instruction.
+- Forty other pairs and triples that often follow each other are combined as well.
 
-The innermost loop is what everything waits for. In C, with a compiler that has tail calls, each instruction can jump right to the next one and keep its values in registers. But that compiler is not there for every system we want to run on.
+## Why there are two loops
 
-So a generator writes the loop twice from one table of instructions: in C for where that works, in Blood for everywhere else. The one in C allocates nothing and knows little. When it meets something it lacks, it goes back to Blood, which does it and calls it again.
+Everything waits for the innermost loop, which reads an instruction and performs it. In C, a compiler with guaranteed tail calls can jump from each instruction directly to the next, and keep the important values in registers. That works for arm64 and x86-64, but not everywhere we want to run.
 
-Two programs that should do the same are a good test of each other. `scripts/guest.py check` runs both side by side and then compares every byte of the guest's memory. A guest that draws is also compared with what Node drew for the same file, for a wrong result is never fast.
+So a generator writes the loop twice from one table of instructions: in C where that is possible, and in Blood for everything else. The C version allocates no memory and knows only the common instructions. When it meets another one, it returns to Blood, which performs it and calls the C loop again.
 
-## Cheating, carefully
+## Two implementations test each other
 
-Much of the time of an app goes into a few functions of the library: comparing bytes, asking for memory, reading JSON. The interpreter can do those itself, natively, if it is sure what they are.
+`scripts/guest.py check` runs both loops side by side and compares every byte of the guest's memory. For guests that draw something, the result is also compared with what Node.js produces from the same file.
 
-It is sure because the packer compares them, instruction by instruction, with those that our own versions were written after. If the compiler changes them, the packer says so, and the guest's own functions run instead. It is then slower, and never wrong.
+## Shortcuts, and how one failed
 
-We learned that the hard way. The first version for JSON was written after sources that were newer than the compiler in use. A table had another layout, and every text came out empty. Since then a print of the function is compared, and not its name.
+Much of the time goes into a few library functions: comparing bytes, allocating memory, reading JSON. The interpreter can perform these natively, if it is certain that it knows what they do.
+
+We learned to be careful. The first native version for JSON was written after sources that were newer than the compiler we used. One table had another layout, and every text came out empty.
+
+Since then, the build compares the function in the guest with the one our native version was written for, instruction by instruction. If the compiler changes it, the guest's own function runs instead. That is slower, but correct.

@@ -1,5 +1,5 @@
 ---
-title: Recipes: dark mode and languages
+title: Dark mode and languages
 category: Recipes
 order: 3
 description: Let the user choose light or dark, translate your app, format numbers and dates, and support right-to-left languages.

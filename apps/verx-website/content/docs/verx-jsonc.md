@@ -8,13 +8,14 @@ description: Every field of the file that describes your app.
 
 ```json
 {
+  "$schema": "https://github.com/opraying/verx-toolchain/releases/latest/download/verx.schema.json",
   "schema_version": 1,
   "app": { "name": "Tasks", "slug": "tasks", "id": "org.example.tasks", "version": "0.1.0" },
   "entry": { "macos": "cmd/macos", "ios": "cmd/ios" }
 }
 ```
 
-`verx check` finds mistakes in it. Paths are relative to the file.
+`verx check` finds mistakes in it, and with `$schema` your editor completes the names. Paths are relative to the file.
 
 ## app
 
