@@ -302,12 +302,12 @@ def test(half=None):
     fills = f'{ROOT}/.scratch/web/reader_fills'
     run('blood', 'build', 'reader_hosts_trial.main', '-o', fills)
     tried('node', 'scripts/web/reader_served.mjs', fills, server_of('reader'), out, f'{ROOT}/.scratch/web/test')
-    for app, script in (('gallery', 'gallery'), ('web', 'trial'), ('own_controls', 'own')):
+    for app, script in (('gallery', 'gallery'), ('web', 'trial'), ('own_controls', 'own'), ('verx-website', 'site')):
         # The one that is large is divided, and every one of its pages has to go all the same.
         out = build(app, ['/', '/charts', '/motion', '/agent-fleet', '/data-table', '/list', '/image'] if app == 'gallery' else ())
         failed += too_heavy(app, out)
         # Before anything is opened: those of the last time are of another app by now.
-        written = pages(app, out) if app == 'gallery' else []
+        written = pages(app, out) if app in ('gallery', 'verx-website') else []
         server = Server(('127.0.0.1', 0), functools.partial(Files, directory=out))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f'http://localhost:{server.server_port}/'

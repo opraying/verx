@@ -169,7 +169,7 @@ export class Page {
     new Events(this)
     new Files(this)
     style.complete = () => this.#draw()
-    this.history.begin()
+    this.history.begin(this.#written)
     this.poke({ is: 'Look' })
   }
 
@@ -260,7 +260,7 @@ export class Page {
         this.turns.push(performance.now() - began)
       }
     } catch (e) { this.#end(e) } finally { this.#busy = waits }
-    if (!waits) { this.history.follow(); this.history.shown() }
+    if (!waits) { if (this.#taken) this.history.taken(); this.history.follow(); this.history.shown() }
     return heard
   }
   /** A turn in which the app may wait for the browser, to have the clipboard read for example. The page stays as it is until then, and what happens meanwhile comes after it. */
