@@ -1,24 +1,43 @@
 ---
-title: Native controls and your own
+title: Native controls
 category: Interface
 order: 7
-description: A map, a PDF, a camera: put a view of the system among the others.
+description: Use controls of the system, and embed your own native views, such as a map or a PDF.
 ---
-Boxes, text, motion and most controls are declared once and drawn the same way everywhere. Some things are better left to the system.
+Verx draws most components itself, so that they look the same everywhere and follow your theme. For some things the system's own control is better: a date picker, a map, a PDF viewer. This page shows how to use built-in system controls and how to bring your own.
 
-## What is native anyway
+## What is already native
 
-Text fields, scrolling, the menus and windows of the system, web pages (`u.web_page`) and films (`u.film`) are always those of the system. So are the bars and sheets on an iPhone, through [navigation](/docs/navigation).
+You do not have to do anything for these:
 
-## Controls of the system
+- Text fields and text areas, with autocorrection, input methods and the context menu
+- Scrolling
+- Navigation bars, sheets, menus and windows, through [navigation](/docs/navigation)
+- Web pages (`u.web_page`) and video (`u.film`)
 
-`u.control` asks for a control of the system by its kind, in the place where one of `ui_kit` would be: its slider, its switch, its date picker. What is there differs from system to system.
+## Use a system control
 
-## A view that Verx does not know
+The controls of `ui_kit` are drawn by Verx. `ui.Ui` itself has the plain controls of the platform, and they are used in the same way:
 
-An app can bring one, without a change to the framework. It is in two packages.
+```blood whole
+namespace volume
 
-The first knows no system. It has a name, what the control shows, and what it says:
+pub fn volume(mut u: ui.Ui, value: f64, muted: bool) -> (Option<f64>, Option<bool>) {
+    let to = u.slider(value, 0.0, 1.0, "w-full")
+    u.label("Volume")
+    let mute = u.toggle(muted, "")
+    u.label("Mute")
+    (to, mute)
+}
+```
+
+You get an `NSSlider` on a Mac, a `UISlider` on an iPhone and an `<input type="range">` in a browser. The others are `u.checkbox`, `u.segmented`, `u.menu`, `u.progress` and `u.input`. Controls that only one system has, such as the date picker of macOS, are in the packages [ui_macos](/api/ui_macos) and [ui_gnome](/api/ui_gnome).
+
+## Embed your own native view
+
+An app can add a view without changing the framework. It takes two packages.
+
+**The first is independent of the system.** It has a name, the data that the view shows, and the events it sends:
 
 ```blood whole
 namespace gauge
@@ -39,30 +58,46 @@ pub fn gauge(mut u: ui.Ui, level: f64) -> Option<f64> {
 }
 ```
 
-The look is one value. When it is another than before, all of it is handed over and the control sees for itself what has changed.
+`Look` is one value. If it differs from the last one, the view gets all of it and applies what changed.
 
-The second package makes the view, for one system. It is a layer of `ui_craft.Craft`:
+**The second creates the view on one system.** It implements `ui_craft.Craft` for it, with the [bindings](/api/bindings):
 
-| Operation | What it does |
+| Function | What it does |
 | --- | --- |
-| `make` | A new view, for a first look |
-| `update` | It has another look now |
-| `measure` | How large it wants to be, where no class says so |
-| `end` | It goes: take away delegates and observers |
-| `is_harmless` | Whether an app that is not trusted may give this value. No, unless you say otherwise |
+| `make` | Creates the view for the first `Look` |
+| `update` | Applies a new `Look` |
+| `measure` | Returns the size it wants, if no class sets one |
+| `end` | Removes delegates and observers |
+| `is_harmless` | Whether a [guest](/docs/guests) may send this value. `false` unless you say otherwise |
+
+The entry package of that system provides it:
 
 ```blood
 provide { ui_appkit.AppKit } { provide { gauge_apple.Gauge, ui_craft.Crafted } { … } }
 ```
 
-The place, the corners, the motion and the scrolling belong to the box around it; the view need not know of them.
+Position, corners, animation and scrolling are applied to the element around the view, so the view does not have to handle them.
 
-The whole of it for a PDF is in `ui/pdf` and `hosts/apple/pdf`, one control for Mac, iPhone and iPad. `e2e/own_controls` has one with a different view on each.
+There are two complete examples in the repository: a PDF viewer in `ui/pdf` and `hosts/apple/pdf`, and [`e2e/own_controls`](https://github.com/opraying/verx/tree/main/e2e/own_controls), with a different view on each system.
 
-## Where it works
+## Wrap a JavaScript widget
 
-Views of your own work on macOS, on iPhone and iPad, and in browsers, where they are elements. On Linux, Windows and Android `u.has_own` is false so far. A name that nobody makes leaves an empty box and a line in `scene.problems`.
+In a browser, your own control is an element that you create in TypeScript. This is the way to use an existing JavaScript library, such as a map. `scripts/web.py types` generates the TypeScript types from the `Look` and `Said` of the first package.
 
-## Calling the system yourself
+## Call a system API without a view
 
-A package for one system can call all of it through the [bindings](/api/bindings), in Blood. Keep it in `cmd/` or in a package of its own, and give the app a service: then it has a stand-in for tests, and the other systems still compile.
+You can call any system API through the bindings, in Blood. Keep that code in `cmd/SYSTEM/` or in a package of its own, and hide it behind a service. The app then compiles everywhere, and tests provide a fake. See [platform services](/docs/platform-services).
+
+## What differs between systems
+
+| | Your own views (`u.own`) |
+| --- | --- |
+| macOS, iOS, web | Supported |
+| Linux, Windows, Android | Not yet. `u.has_own` returns `false`, so show a fallback as in the example |
+
+If you declare a control that nobody provides, its place stays empty and `scene.problems` has a line about it.
+
+## Where to go next
+
+- [Bindings](/api/bindings): what each system offers.
+- [GPU](/docs/gpu), if you want to draw it yourself.

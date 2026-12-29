@@ -1,28 +1,29 @@
 ---
-title: What an app is
+title: App model
 category: Start
-order: 2
-description: A model, messages, a view and an update: the four parts of every app, and where slow work goes.
+order: 7
+description: State, messages, a view and an update function, and how background work fits in.
 ---
-An app is a value that can draw itself. It says what is on the screen for the state it is in, and answers messages by becoming another state. Nothing else changes it.
+A Verx app is a **component**: a struct with the state, an enum with the messages that can change it, a `view` that renders the state, and an `update` that handles a message. If you know Redux, The Elm Architecture or The Composable Architecture, you know the shape already.
 
-| Part | What it does |
-| --- | --- |
-| `Model` | Everything the app knows. A struct |
-| `Msg` | What may happen. An enum: each press, each answer that comes back |
-| `view` | The model as an interface. It answers with at most one message |
-| `update` | The model after a message, and what is to be done |
-
-All four, in an app that is one number. It runs here, and the code below it is the code that runs.
+This is a whole app. It runs here, and the code below it is the code that runs.
 
 ```blood live counter
 ```
 
-## View
+| Part | What it does |
+| --- | --- |
+| `Model` | The state: a plain struct |
+| `Msg` | The events: an enum with a case for each thing that can happen |
+| `view` | Renders the state. Returns the message the user caused, or nothing |
+| `update` | Changes the state for a message, and asks for side effects |
+| `wants` | The background work that the present state needs |
 
-`view` runs again whenever the model has changed. It declares the whole interface each time, and the framework finds what is different and hands only that to the system. So there is nothing to keep in step by hand: no node to look up, no listener to take away.
+## Render the state
 
-A control answers at the place where it is declared. `ui_kit.button` is true in the turn in which it was pressed; a field answers with the text that was typed.
+`view` declares the whole interface each time the state changes. Verx compares it with the last one and changes only what is different in the native views. You never look up a view or remove a listener.
+
+There are no callbacks. A control returns what happened to it at the place where you declare it: `ui_kit.button` returns `true` if it was pressed, `ui_kit.input` returns the new text if it was edited.
 
 ```blood whole
 namespace names
@@ -58,43 +59,88 @@ impl ui.Component<Msg, ()> for Model {
 }
 ```
 
-`u.item` gives a row a name. When the list changes its order, the state of each row, its focus and its place on the screen go with the name.
+`u.item(key)` gives a row of a list its identity, like `key` in React or `id` in SwiftUI. When the order changes, the state, the focus and the animation of a row move with its key. Use an id from your data, and not the position.
 
-## State of one component
+## Split a view into components
 
-Not everything is the business of the app. Whether a panel is unfolded can stay where it is needed:
+A component without state of its own is a function. Pass it what it needs, and return what the user did:
 
-```blood
-u.with_state(Open {}) { mut u, mut s =>
-    if u.button("Details", "") { s.on = !s.on }
-    if s.on { u.text(m.details, "") }
+```blood whole
+namespace rating
+
+/// Five stars. Returns the number the user chose.
+pub fn rating(mut u: ui.Ui, value: u64) -> Option<u64> {
+    let chosen: Option<u64> = .None
+    u.row("gap-1") { mut u =>
+        for n in 1..=5 {
+            u.item("$n") { mut u =>
+                let kind: ui_kit.Kind = if n <= value { .Primary } else { .Outline }
+                if ui_kit.button(mut u, ui_kit.Button { label: "$n of 5", leading: "star", size: .Icon, kind }) { chosen = .Some(n) }
+            }
+        }
+    }
+    chosen
 }
 ```
 
-It lives as long as the component is declared. What must outlive the screen, or what another part has to know, belongs in the model.
+The caller turns the result into a message: `if rating(mut u, m.stars) is .Some(n) { msg = .Some(.Rate(n)) }`.
 
-## Update
+## Keep state local to a component
 
-`update` gets the model, one message, and a `Todo`: the list of what is to be done now that the model is another one.
+Some state matters to nobody else: whether a section is open, which tab is shown. `u.with_state` keeps it for as long as the component is on the screen, like `useState` in React or `@State` in SwiftUI:
 
-- `todo.cmds` are commands for the main thread. They have to be quick: open a window, write to the clipboard.
-- `todo.work` is done once in the background and never stopped, such as saving.
-- `todo.copy_text`, `todo.scroll_to` and others are for what every app needs.
+```blood whole
+namespace folds
 
-`update` cannot fail and does not wait. That makes it easy to test: a model, a message, another model.
+@derive(bind.Pack)
+struct Fold { on: bool = false }
 
-## Work that lasts
+pub fn details(mut u: ui.Ui, title: str, text: str) {
+    u.with_state(Fold {}) { mut u, mut s =>
+        u.col("gap-2") { mut u =>
+            if ui_kit.button(mut u, ui_kit.Button { label: title.clone(), kind: .Ghost }) { s.on = !s.on }
+            if s.on { u.paragraph(text, "text-sm text-muted-foreground") }
+        }
+    }
+}
+```
 
-A search that is running, a page that is loading: the model says that it is wanted, and as long as it says so, the work goes on.
+`@derive(bind.Pack)` lets Verx store the struct. Put state into the model instead if another part of the app reads it, if it must survive when the component disappears, or if a test should see it.
+
+## Ask for side effects
+
+`update` cannot wait, and it cannot fail. It changes the state and writes what has to be done to `todo`:
+
+| Call | Use it for |
+| --- | --- |
+| `todo.work.push(x)` | One piece of background work that must finish, such as saving. You define `x` as an enum |
+| `todo.cmds.push(x)` | A quick command for the main thread, handled in the entry package of the system |
+| `todo.copy_text(text)` | Copy to the clipboard |
+| `todo.scroll_to(…)`, `scroll_to_end(…)` | Scroll a container |
+| `todo.tone(.Dark)` | Switch to dark, light or the setting of the system |
+| `todo.quit()` | Close the app |
+
+## Run work while the state needs it
+
+A search or a page that loads is different from saving: it should stop when nobody needs it any more. For that, `wants` returns the jobs that the present state needs, each with a key.
 
 ```blood live finder
 ```
 
-The answer comes when nobody has typed for 400 milliseconds. After each turn the keys are compared. A new key begins, a key that is gone is stopped. So when somebody types on, the search for the old words stops by itself, and its answer cannot come late and take the place of the new one.
+After every update, Verx compares the keys:
 
-## Who does the work
+- A **new key** starts its job.
+- A **missing key** cancels its job, and an answer that comes anyway is dropped.
+- The **same key** changes nothing.
 
-The app names its work, and does not say with what. That is in the package that starts it, in `cmd/`: which thread, which database, which network.
+When you type another letter, the key changes, so the old search is cancelled and cannot arrive late and overwrite the new result. This replaces the cleanup function of `useEffect` and the `id` of `.task` in SwiftUI. The job itself waits 400 milliseconds before it starts; that is the whole debounce.
+
+> [!TIP]
+> Build a key from everything the job depends on, such as `"search:${query}:${page}"`. If the key stays the same and only the job differs, the old job keeps running.
+
+## Open the app on a system
+
+The app says what work it has, and not how it is done. The entry package in `cmd/` decides that: which threads, which database, which network.
 
 ```blood
 provide { ui_appkit.AppKit } {
@@ -103,11 +149,16 @@ provide { ui_appkit.AppKit } {
 }
 ```
 
-What an app needs is written in its types as `needs { … }`, so a service that nobody provides is a mistake that the compiler finds. [Platform services](/docs/platform-services) shows how.
+A function that needs a service says so in its type, for instance `needs { database.Database }`. If no one provides it, the app does not compile. [Tutorial 3](/docs/tutorial-storage) shows an entry with a database and a background thread.
 
-## What this buys
+## Pitfalls
 
-- **Tests need no screen.** Send messages, look at the model or at the tree.
-- **A web page can be written on a server.** The same view runs there and becomes HTML.
-- **Every step can be looked at again.** Wrap the model in `ui_rewind.watch` and the app has a list of all its messages, with what each of them changed.
-- **An app can be replaced while it is out.** A model that can be written down can be handed to a newer version of the app.
+- **At most one message per event.** `view` returns a single `Option<Msg>`. If two controls set `msg`, the last one wins. This matters only if one press causes two messages; make one message for both instead.
+- **Do not compute heavy things in `view`.** It runs after each message. Compute in `update` or in the background and keep the result in the model.
+- **Conditional siblings need keys.** If something appears *before* other components that have local state, wrap it in `u.item("name")`. Otherwise the components after it move by one, and their state is lost.
+
+## Where to go next
+
+- [Data and queries](/docs/data): caching, retries, pages and optimistic updates, on top of `wants`.
+- [Testing](/docs/testing): send messages and check the result.
+- [Debugging](/docs/debugging): go back through every message with `ui_rewind`.
