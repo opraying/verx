@@ -446,11 +446,11 @@ def first(text, most=150):
 def told(doc):
     """A doc comment as Markdown: what looks like a mark outside of code is meant as it stands."""
     out, code = [], False
-    for part in re.split(r'(```[\s\S]*?```|`[^`]*`)', doc):
+    for part in re.split(r'(```[\s\S]*?```|`[^`]*`|\*\*\w[^*\n]*\*\*)', doc):
         if m := re.fullmatch(r'`?(docs/\w+\.md)`?', part):
             out.append(source(m[1]))
             continue
-        out.append(part if part.startswith('`') else re.sub(r'([<*])', r'\\\1', part))
+        out.append(part if part.startswith(('`', '**')) else re.sub(r'([<*])', r'\\\1', part))
     return ''.join(out)
 
 
@@ -492,6 +492,7 @@ def uses():
     return count
 
 
+MAIN = 'Main types and functions'
 NAMED = re.compile(r'(?<![\w.])([a-z]\w*(?:\.[a-z]\w*)*)\.([A-Za-z]\w*)')
 
 
@@ -511,7 +512,9 @@ def sections(space, files):
         return out + [(section_title(path), about, all_, 'More') for path, about, all_ in files if os.path.basename(path)[:-6] not in listed]
     used = uses()
     rest = sorted(files[1:], key=lambda f: -sum(used[space, s['name']] for s in f[2] if '.' not in s['name']))
-    return [(section_title(path), about, all_, '') for path, about, all_ in files[:1] + rest]
+    out = [(section_title(path), about, all_, '') for path, about, all_ in files[:1] + rest]
+    # Under the name of the package a heading with the same name says nothing.
+    return [(MAIN if len(out) > 1 and out[0][0].lower() == space.rsplit('.', 1)[-1].replace('_', ' ') else out[0][0], *out[0][1:]), *out[1:]] if out else []
 
 
 def listing(files):
@@ -531,7 +534,8 @@ def listing(files):
             return s['name'].split('.')[0] if '.' in s['name'] else None
         # The type that a function answers with is only there to be named: after the functions.
         behind = [s for s in types if re.match(r'Implements `', s['doc'])]
-        for t in sorted((s for s in types if s not in behind), key=lambda s: s['kind'] not in ('service', 'trait')):
+        # The one that the file is called after comes first, then services.
+        for t in sorted((s for s in types if s not in behind), key=lambda s: (s['name'].lower() != os.path.basename(s['path'])[:-6].replace('_', ''), s['kind'] not in ('service', 'trait'))):
             out.append((level, t['name'], t))
             out += [(level + 1, s['name'], s) for s in all_ if of(s) == t['name']]
         # What this file adds to a type of another one.
@@ -569,7 +573,7 @@ def linked(text, space, own, places):
     out = []
     for part in re.split(r'(`{3}[\s\S]*?`{3}|\[[^\]]*\]\([^)]*\)|`[^`\n]*`)', text):
         m = re.fullmatch(r'`([\w.]+?)(?:\(\))?`', part)
-        at = None if not m or m[1] == own else places.get(m[1]) if '.' in m[1] and not m[1][0].isupper() else places.get(f'{space}.{m[1]}')
+        at = None if not m or m[1] == own else places.get(m[1]) if '.' in m[1] and not m[1][0].isupper() else places.get(f'{space}.{m[1]}') or places.get(f'{space}.{own.split(".")[0] if "." in own else "Ui"}.{m[1]}')
         out.append(f'[{part}]({at})' if at else part)
     return ''.join(out)
 
@@ -577,14 +581,16 @@ def linked(text, space, own, places):
 def body_of(files, space):
     out = []
     for level, title, s in listing(files):
-        out += [f'{"#" * level} {title}', '']
+        # What the page calls code is a name of the reference, and nothing else.
+        name = f'`{title}`' if not isinstance(s, str) and 'all' not in s else title
+        out += [f'{"#" * level} {name}', '']
         if isinstance(s, str):
             out += [told(s), ''] if s else []
             continue
         out += ['```blood', s['sig'], '```', '']
         out += [f'{MARK}says {space} {s["name"]}\n{told(s["doc"])}{MARK}', ''] if s['doc'] else []
         types = names_in(s['sig'], space, s['name']) if 'all' not in s else []
-        out += [f'{source(s["path"], s["line"])}{MARK}types {" ".join(types)}{MARK}{MARK}used {space}.{s["name"]}{MARK}', '']
+        out += [f'{MARK}more {space}.{s["name"]} {" ".join(types)}{MARK}', '', source(s['path'], s['line']), '']
     return '\n'.join(out)
 
 
@@ -617,16 +623,16 @@ def filled(pages, places):
         if what == 'says':
             head, _, text = rest.partition('\n')
             return linked(text, *head.split(' '), places)
-        if what == 'types':
-            known = [n for n in rest.split() if n in places]
-            return ' · Types: ' + ', '.join(f'[`{n.rsplit(".", 1)[-1] if n.rsplit(".", 1)[0] == here[0] else n}`]({places[n]})' for n in known) if known else ''
-        if what == 'used':
-            first_ = about.get(places.get(rest), [])
-            more = guides.get(rest, {})
+        if what == 'more':
+            name_, *types = rest.split()
+            known = [n for n in types if n in places]
+            out = ['Types: ' + ', '.join(f'[`{n.rsplit(".", 1)[-1] if n.rsplit(".", 1)[0] == here[0] else n}`]({places[n]})' for n in known)] if known else []
+            first_ = about.get(places.get(name_), [])
+            more = guides.get(name_, {})
             # What nearly every page uses, such as a row, says nothing about any of them.
             others = sorted(((n, x) for n, x in more.items() if (n, x[1]) not in first_), key=lambda i: (-i[1][0], i[0])) if len(more) <= 12 else []
             those = (first_ + [(n, x[1]) for n, x in others])[:MOST]
-            return ' · Used in: ' + links(those) if those else ''
+            return ' · '.join(out + (['Used in: ' + links(those)] if those else []))
         count, titles = collections.Counter(), {}
         for name_, by in guides.items():
             if name_.rsplit('.', 1)[0] == rest or rest == 'ui' and name_.startswith('ui.Ui.'):
@@ -653,7 +659,7 @@ def reference(p, space, files, name, others, found, pages):
         # The file with the name of the whole goes on where the package begins.
         about = f'{about}\n\n{files[0][1]}'.strip()
         files = [(files[0][0], '', files[0][2]), *files[1:]]
-    out = [f'# {space}', '', f'{MARK}space {space}{MARK}', f'{MARK}says {space} -\n{told(about)}{MARK}' if about else f'The package `{p["name"]}`.', '']
+    out = [f'# `{space}`', '', f'{MARK}space {space}{MARK}', f'{MARK}says {space} -\n{told(about)}{MARK}' if about else f'The package `{p["name"]}`.', '']
     caps = f', caps: [{", ".join(p["caps"])}]' if p['caps'] else ''
     out += ['```blood', '// package.blood', f'Dep {{ name: "{p["name"]}"{caps}{", allow_ffi: true" if p["ffi"] else ""} }}', '```', '', source(p['folder'] + '/package.blood'), '']
     near = [f'[{d}](/api/{others[d]})' for d in p['deps'] if d in others and others[d] != name]
@@ -670,7 +676,7 @@ def reference(p, space, files, name, others, found, pages):
             if group != last:
                 out += [f'## {group}', '']
                 last = group
-            at = f'{name}-{slug(title)}'
+            at = f'{name}-{"main" if title == MAIN else slug(title)}'
             parts.append({'slug': at, 'title': title, 'about': first(a, 110)})
             page = f'# {title}\n\n{told(a) or f"Public names of `{space}`."}\n\nPart of [{space}](/api/{name}).\n\n{MARK}space {space}{MARK}\n\n{body_of([(title, "", all_, "")], space)}'
             pages[f'api/{at}'] = page
@@ -838,7 +844,7 @@ def contents():
             several = len(p['spaces']) > 1
             if several and p['name'] not in p['spaces']:
                 rows = [f'| [{space}](/api/{names[p["name"], space]}) | {told(first(f[0][1], 110))} |' for space, f in sorted(p['spaces'].items())]
-                pages[f'api/{p["name"]}'] = '\n'.join([f'# {p["name"]}', '', told(p['about']), '', '```blood', '// package.blood', f'Dep {{ name: "{p["name"]}" }}', '```', '', '## Namespaces', '', '| | |', '| --- | --- |', *rows, ''])
+                pages[f'api/{p["name"]}'] = '\n'.join([f'# `{p["name"]}`', '', told(p['about']), '', '```blood', '// package.blood', f'Dep {{ name: "{p["name"]}" }}', '```', '', '## Namespaces', '', '| | |', '| --- | --- |', *rows, ''])
                 items.append({'slug': p['name'], 'title': p['name'], 'about': first(p['about'], 110), 'parts': []})
                 found.append(('package', p['name'], title, f'/api/{p["name"]}', first(p['about'], 110)))
             for space, files in sorted(p['spaces'].items()):
