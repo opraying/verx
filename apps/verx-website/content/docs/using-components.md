@@ -4,7 +4,7 @@ category: Interface
 order: 2
 description: Put ready-made components into a view, handle what the user does, and write your own.
 ---
-A component is a function that you call in your view. The package [ui_kit](/api/ui_kit) has more than eighty of them, from buttons to tables. [Components](/docs/components) shows each one with a live example and all its options.
+A component is a function that you call in your view. The package [ui_kit](/api/ui_kit) has more than eighty of them, from buttons to tables. [Components](/docs/components) shows each one with a live example and all its options. Change the values in the panel beside the example, and the code below it follows. You can [add such a panel to your own app](/docs/tuning).
 
 This is a small settings page with a text field, a choice, a checkbox and a question:
 

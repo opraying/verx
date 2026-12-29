@@ -7,7 +7,7 @@ symbol: ui_kit.number_input, ui_kit.stepper
 options: ui_kit.Number, ui_kit.stepper
 related: slider, input, form
 ---
-```blood play number_input_play disabled
+```blood play number_input_play high:Highest=2..50@12&step=1..5@1&disabled
 ```
 
 While the user types, the field accepts anything. When they leave it, a number outside `low` and `high` is corrected.

@@ -7,7 +7,7 @@ symbol: ui_kit.hold_button
 options: ui_kit.Hold, ui_kit.Button
 related: button, alert, dialog
 ---
-```blood play hold_button_play kind=Primary|Outline|*Danger&size=Sm|*Md|Lg
+```blood play hold_button_play kind=Primary|Outline|*Danger&size=Sm|*Md|Lg&takes:Hold_for=400..4000@1200/100_ms
 ```
 
 `ui_kit.hold_button` returns `true` once, when the button is full. If the user lets go earlier it empties again and shows the `hint`.

@@ -7,7 +7,7 @@ symbol: ui_kit.carousel, ui_kit.carousel_with
 options: ui_kit.Carousel
 related: masonry, tabs, pagination
 ---
-```blood play carousel_play +dots&looping&peek:Show_the_next&disabled
+```blood play carousel_play +dots&looping&in_view=1..3@1/0.1&disabled&~settle:Motion
 ```
 
 With `in_view` above 1 a part of the next slide is visible. That tells the user there is more.

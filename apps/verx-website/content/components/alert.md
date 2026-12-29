@@ -7,7 +7,7 @@ symbol: ui_kit.alert
 options: ui_kit.Question
 related: dialog, hold-button, toast
 ---
-```blood play alert_play +grave
+```blood play alert_play title!='Delete_this_album?&yes!='Delete&+grave&~enter:Motion
 ```
 
 The answer is `true` for yes and `false` for no. With `grave` the button is red and `Enter` does not confirm.

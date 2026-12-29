@@ -7,7 +7,7 @@ symbol: ui_kit.input
 options: ui_kit.Input, ui_kit.Labelled
 related: text-area, password, number-input, form, combobox
 ---
-```blood play input_play size=Sm|*Md|Lg&icon&clearable&busy&valid&invalid&disabled
+```blood play input_play placeholder!='Project_name&size=Sm|*Md|Lg&icon&clearable&busy&valid&invalid&disabled&~control:Corners=0..24_px
 ```
 
 The field does not keep its text. It returns the whole new text when the user changes it, and you pass that back in the next render.

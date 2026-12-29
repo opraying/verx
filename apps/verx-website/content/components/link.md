@@ -7,7 +7,7 @@ symbol: ui_kit.link
 options: ui_kit.link, ui_kit.Leads
 related: button, breadcrumb
 ---
-```blood play link_play leads=Inside|Out|Nowhere
+```blood play link_play text='Read_the_release_notes&leads=Inside|Out|Nowhere
 ```
 
 `.Out` marks a link that leaves the app. `.Nowhere` is for a link whose page is not available: it is drawn faint and cannot be pressed.

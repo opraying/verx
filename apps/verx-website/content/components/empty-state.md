@@ -7,7 +7,7 @@ symbol: ui_kit.empty_state
 options: ui_kit.Empty
 related: skeleton, callout, list
 ---
-```blood play empty_state_play +icon&+detail&+action
+```blood play empty_state_play title!='No_messages&+icon&+detail&+action
 ```
 
 The answer is `true` when the button was pressed.

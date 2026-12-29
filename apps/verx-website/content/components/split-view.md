@@ -7,7 +7,7 @@ symbol: ui_kit.split_view
 options: ui_kit.Split
 related: dock, sidebar
 ---
-```blood play split_view_play upright
+```blood play split_view_play low:Smallest=40..160@90/10_px&high:Largest=180..400@320/10_px&upright
 ```
 
 The answer is the size the user wants for the first pane. A double click on the line returns to `usual`. When the window changes its size, only the second pane changes.

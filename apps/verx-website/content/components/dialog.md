@@ -7,7 +7,7 @@ symbol: ui_kit.dialog_of, ui_kit.dialog
 options: ui_kit.Dialog, ui_kit.Behind, ui_kit.Answer
 related: alert, sheet, popover, form
 ---
-```blood play dialog_play behind=Dimmed|Blurred|Clear&+closes
+```blood play dialog_play title='Rename_project&behind=Dimmed|Blurred|Clear&+closes&~card:Corners=0..32_px&~enter:Motion
 ```
 
 Your app keeps `open`. The dialog answers `.Close` for Escape, the close button or a press outside, and `.Submit` for Return in a field. It stays open until you change `open`.

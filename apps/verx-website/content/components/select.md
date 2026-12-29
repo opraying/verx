@@ -7,7 +7,7 @@ symbol: ui_kit.select
 options: ui_kit.Select, ui_kit.MenuItem
 related: combobox, radios, segments, menu
 ---
-```blood play select_play invalid&disabled
+```blood play select_play invalid&disabled&~control:Corners=0..24_px
 ```
 
 ## Groups, icons and disabled rows

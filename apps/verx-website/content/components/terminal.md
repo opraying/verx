@@ -7,7 +7,7 @@ symbol: ui_terminal.terminal_view
 options: ui_terminal.Terminal, ui_terminal.Line, ui_terminal.Tone, ui_terminal.Asked
 related: code-editor, command-palette, agent
 ---
-```blood play terminal_play +placeholder
+```blood play terminal_play placeholder='Type_a_command
 ```
 
 The component shows lines and reads commands. It runs nothing itself: your app gets `.Run(command)` and adds the answer with `ui_terminal.keep`. The word `clear` answers `.Clear`.

@@ -7,7 +7,7 @@ symbol: ui_kit.badge, ui_kit.badge_soft
 options: ui_kit.badge, ui_kit.Tone
 related: callout, avatar, kbd
 ---
-```blood play badge_play tone=Accent|Neutral|Info|Success|Warning|Danger&soft!
+```blood play badge_play text='In_review&tone=Accent|Neutral|Info|Success|Warning|Danger&soft!
 ```
 
 ## All tones

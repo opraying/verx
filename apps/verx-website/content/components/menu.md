@@ -7,7 +7,7 @@ symbol: ui_kit.menu
 options: ui_kit.MenuItem, ui_host.Placement
 related: context-menu, split-button, menu-bar, select, command-palette
 ---
-```blood play menu_play side:Side=Bottom|Top|Left|Right&align:Align=Start|Center|End&rename_disabled
+```blood play menu_play side:Side=Bottom|Top|Left|Right&align:Align=Start|Center|End&rename_disabled&~enter:Motion
 ```
 
 Declare the menu right after the button it belongs to. Your app keeps `open`. The menu answers with `.Item(id)`, or with `.Nothing` when the user closes it.

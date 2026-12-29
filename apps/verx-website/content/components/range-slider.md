@@ -7,7 +7,7 @@ symbol: ui_kit.range_slider, ui_kit.range_slider_apart
 options: ui_kit.range_slider, ui_kit.Slider, ui_kit.Reach
 related: slider, date-range-picker, number-input
 ---
-```blood play range_slider_play +unit&coarse:Big_steps&disabled
+```blood play range_slider_play step=1..25@1&+unit&disabled&~primary:Color
 ```
 
 Pressing the track moves the nearer end. The two ends cannot pass each other. `upright` does not apply to a range slider.
