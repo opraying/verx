@@ -1,0 +1,177 @@
+---
+title: Recipes: files, dragging and shortcuts
+category: Recipes
+order: 2
+description: Open and save files, accept dropped files, sort by dragging, and add shortcuts with a command palette.
+---
+Short solutions for input. [Input and gestures](/docs/input) explains the calls they use.
+
+## Let the user choose a file
+
+Opening a file panel takes two steps, because the user can take as long as they like. `choose` returns a number. When the panel closes, the bell `file_panel.ANSWERED` rings and you ask for the answer.
+
+```blood whole
+namespace opens_files
+
+pub struct Model { panel: u64 = 0, text: str = "", wrong: str = "" }
+pub enum Msg { Choose, Panel(u64), Look, Chosen(file_panel.File), Read(str), Failed(str) }
+/// For the main thread.
+pub enum Act { Choose, Look(u64) }
+/// For a background thread.
+pub enum Work { Read(file_panel.File) }
+
+pub fn perform(act: Act) -> Option<Msg> needs { file_panel.FilePanels } {
+    match act {
+        .Choose => try { .Some(.Panel(file_panel.FilePanels.choose(file_panel.Wanted { endings: ["txt", "md"] })?)) } catch { t => .Some(.Failed(t.why.clone())) }
+        .Look(panel) => match file_panel.FilePanels.answer(panel) {
+            .Files(all) => .Some(.Chosen(all[0].clone()))
+            .Not(t) => if t.worth_saying() { .Some(.Failed(t.why.clone())) } else { .None }      // not if the user cancelled
+            _ => .None
+        }
+    }
+}
+
+pub fn work(w: Work) -> Option<Msg> needs { file_panel.Files } {
+    let Work.Read(f) = w
+    try { .Some(.Read(std.text.from_utf8(file_panel.Files.read(f)?)?)) } catch { _ => .Some(.Failed("${f.name} is not a text file.")) }
+}
+
+impl ui.Component<Msg, Act, Work> for Model {
+    fn view(m: Model, mut u: ui.Ui) -> Option<Msg> {
+        let msg: Option<Msg> = .None
+        if u.rang(file_panel.ANSWERED) { msg = .Some(.Look) }
+        u.col("p-4 gap-3") { mut u =>
+            if ui_kit.button(mut u, ui_kit.Button { label: "Open…" }) { msg = .Some(.Choose) }
+            if !m.wrong.is_empty() { u.paragraph(m.wrong, "text-destructive") }
+            u.paragraph(m.text, "select-text")
+        }
+        msg
+    }
+    fn update(mut m: Model, move msg: Msg, mut todo: ui_host.Todo<Act, Work>) {
+        match move msg {
+            .Choose => todo.cmds.push(.Choose)
+            .Panel(n) => m.panel = n
+            .Look => todo.cmds.push(.Look(m.panel))
+            .Chosen(f) => { m.wrong = ""; todo.work.push(.Read(f)) }
+            .Read(text) => m.text = text
+            .Failed(why) => m.wrong = why
+        }
+    }
+}
+```
+
+`many: true` allows several files and `folder: true` asks for a folder. To save, call `FilePanels.save(name, bytes)`; it writes the file for you.
+
+Provide the panel in `cmd/`, for instance `file_panel_appkit.AppKit` together with `file_panel.Files.ByPath` on a Mac. The entry package handles the commands: pass `{ act => opens_files.perform(act) }` to `run_with`. In a test, `FilePanels.Scripted([.Chooses(["/notes.txt"])])` plays the user.
+
+> [!NOTE]
+> A `File` is valid until the app quits. On iOS and Android its address is not a path, so always read it with `Files.read`.
+
+## Accept files dropped on the app
+
+`files_over` says that files are being held over the element, and `files_dropped` that they were released:
+
+```blood whole
+namespace drops
+
+@derive(bind.Pack)
+struct Over { on: bool = false }
+
+pub fn drop_zone(mut u: ui.Ui) -> Vec<file_panel.File> {
+    let got: Vec<file_panel.File> = []
+    u.with_state(Over {}) { mut u, mut over =>
+        u.col("w-full h-40 items-center justify-center rounded-xl border border-dashed ${if over.on { "border-primary bg-muted" } else { "border-line" }}") { mut u =>
+            u.text(if over.on { "Drop to add" } else { "Drag files here" }, "text-muted-foreground")
+        }
+        if u.files_over() is .Some(on) { over.on = on }
+        if u.files_dropped() is .Some(d) { over.on = false; got = [file_panel.File.at(p) for p in d.paths] }
+    }
+    got
+}
+```
+
+Offer a button with a file panel too. Not everybody can drag, and phones have nothing to drag from.
+
+## Sort a list by dragging
+
+`ui_kit.sortable` gives each row a handle. It works with a mouse, with a finger, and with the arrow keys:
+
+```blood whole
+namespace sorts
+
+/// Returns the row that was moved, and its new position.
+pub fn tracks(mut u: ui.Ui, names: [str]) -> Option<(u64, u64)> {
+    ui_kit.sortable(mut u, names.len, ui_kit.Sortable { names: names.to_vec() }) { mut u, i, held =>
+        u.text(names[i], if held { "font-medium" } else { "" })
+    }
+}
+
+pub fn moved(mut names: Vec<str>, from: u64, to: u64) {
+    let one = try names.remove(from)
+    if one is .Ok(name) { let _ = try names.insert(to, name.clone()) }
+}
+
+test "a row moves to its new place" {
+    let all: Vec<str> = ["a", "b", "c"]
+    moved(mut all, 0, 2)
+    assert all == ["b", "c", "a"]
+}
+```
+
+## Drag something freely
+
+```blood whole
+namespace cards_drag
+
+@derive(bind.Pack, Copy)
+struct At { x: f64 = 0.0, y: f64 = 0.0, from_x: f64 = 0.0, from_y: f64 = 0.0 }
+
+pub fn card(mut u: ui.Ui) {
+    u.with_state(At {}) { mut u, mut at =>
+        u.col("absolute left-[${at.x}px] top-[${at.y}px] w-40 h-24 rounded-xl bg-primary cursor-grab") { _u => () }
+        if u.drag(ui_host.Grip {}) is .Some(d) {
+            if d.phase == .Start { at.from_x = at.x; at.from_y = at.y }
+            at.x = at.from_x + d.gesture.dx
+            at.y = at.from_y + d.gesture.dy
+        }
+    }
+}
+```
+
+[Motion](/docs/motion) shows how the card continues with the speed of the hand when it is released.
+
+## Define commands once, with shortcuts and a palette
+
+A list of `ui_kit.Command` serves the keyboard shortcuts, a searchable palette and a cheat sheet:
+
+```blood whole
+namespace commands
+
+@derive(bind.Pack)
+struct Open { palette: bool = false, sheet: bool = false }
+
+fn all() -> Vec<ui_kit.Command> {
+    [
+        ui_kit.Command { id: "new", title: "New note", icon: "plus", shortcut: "cmd+n" }
+        ui_kit.Command { id: "find", title: "Find", icon: "search", shortcut: "cmd+f" }
+        ui_kit.Command { id: "export", title: "Export as PDF", words: ["print", "save"] }
+    ]
+}
+
+/// Declare it once, at the top of the view. Returns the id of the command the user chose.
+pub fn commands(mut u: ui.Ui) -> Option<str> {
+    let chosen = ui_kit.command_keys(mut u, all())
+    u.with_state(Open {}) { mut u, mut open =>
+        if u.shortcut("cmd+k") { open.palette = true }
+        if u.shortcut("?") { open.sheet = true }
+        if ui_kit.command_palette(mut u, open.palette, all(), "What do you want to do?") is .Some(picked) {
+            open.palette = false
+            if picked is .Item(id) { chosen = .Some(id) }
+        }
+        if ui_kit.shortcut_sheet(mut u, open.sheet, all()) { open.sheet = false }
+    }
+    chosen
+}
+```
+
+`cmd` is Control on Windows and Linux, and the palette shows it that way. On a Mac, put the same commands into the menu bar with `u.menu_bar`, since that is where Mac users look first.
