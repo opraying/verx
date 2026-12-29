@@ -426,6 +426,13 @@ const tests = {
     await js(long + ".scrollTo({ top: 0, behavior: 'smooth' })"); await until(said + ".endsWith('rests 0.')")
     assert.equal(await js(said), `goes ${Math.trunc(from)}.rests ${Math.trunc(to)}.goes ${Math.trunc(to)}.rests 0.`)
   },
+  async 'a line says how much was read'() {
+    const line = named('Read') + '.firstElementChild', wide = async () => Math.round((await box(line)).width), go = y => js(`${named('Long')}.scrollTo({ top: ${y}, behavior: 'instant' })`)
+    // 40 lines of 24 in a window of 120.
+    const seen = []; for (const y of [0, 420, 840, 900]) { await go(y); await sleep(120); seen.push(await wide()) }
+    assert.deepEqual(seen, [0, 150, 300, 300]); assert.equal((await box(line)).x, (await box(named('Read'))).x)
+    await go(0); await sleep(300)
+  },
   async 'a row that was seen does not come in again'() {
     const rows = named('Rows'), go = y => js(`${rows}.scrollTo({ top: ${y}, behavior: 'instant' })`), waits = () => js(`[...${rows}.querySelectorAll('[data-unseen]')].map(e => e.textContent)`)
     const plays = () => js(`[...${rows}.querySelectorAll('span')].filter(e => ['Row 0', 'Row 1', 'Row 2'].includes(e.textContent)).map(e => getComputedStyle(e).opacity).join()`)

@@ -79,10 +79,13 @@ u.col("transition-[transform,opacity] duration-700 ease-out unseen:opacity-0 uns
 | `.Through`（默认，CSS 的 `cover`） | 第一条边从下面进来 | 最后一条边从上面出去 | 视差：一路匀速 |
 | `.Enters`（`entry`） | 第一条边进来 | 整个都进来，或占满窗口 | 要让人读的东西 |
 | `.Leaves`（`exit`） | 第一条边开始出去 | 全部出去 | 页头收起、散开 |
+| `.Stays`（`contain`） | 开头到了顶上 | 末尾到了底下 | 一篇文章读了多少 |
 
-- 分三段，是因为只有 `.Through` 不够：它的刻度随窗口高度变，页尾的东西又永远走不到 1，淡入会停在半路。`.Enters` 只和东西自己的大小有关，到了页尾也走得完。
+- 跟着走的有 `.Opacity`、`.Scale`、`.ScaleX`、`.ScaleY`、`.TranslateX`、`.TranslateY`。缩放以中间为准，class 里写了 `origin-left` 之类的就以那里为准。
+- **读到哪里的一条线**：`ui_kit.reading_line(mut u, "article")`，放在滚动区外面，`article` 是正文的 `u.id`。
+- 分几段，是因为只有 `.Through` 不够：它的刻度随窗口高度变，页尾的东西又永远走不到 1，淡入会停在半路。`.Enters` 只和东西自己的大小有关，到了页尾也走得完。
 - 按布局的位置算，不算变形，否则它会追着自己跑。竖着能滚按竖的算，不然按横的；没有东西可滚时就是 class 写的样子。
-- 减弱动态效果时停在窗口中间该有的样子：三种分别是 0.5、1、0。
+- 减弱动态效果时停在窗口中间该有的样子：前三种分别是 0.5、1、0。`.Stays` 说的是读了多少，不是动画，照样走。
 - 点击按看见的位置判断，和 `follow_scroll` 相同。
 
 ## 网页
