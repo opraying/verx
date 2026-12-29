@@ -195,7 +195,23 @@ def pages(app, out):
     if app in TEXTS:
         run(sys.executable, '-B', TEXTS[app], out)
     run('blood', 'run', part(app, 'pages') or f'{app}/cmd/pages', '--', out)
+    if os.path.exists(out + '/cards.html'):
+        shared(app, out)
     return sorted(os.path.basename(p)[:-5] for p in glob.glob(out + '/*.html') if os.path.basename(p) != 'index.html')
+
+
+def shared(app, out):
+    """The pictures that are shown with its addresses. They take a browser and some seconds, so those of the same cards stay."""
+    kept = f'{ROOT}/.scratch/web/work/{app}.cards'
+    said = '\n'.join(mark(p) for p in (out + '/cards.html', out + '/cards.json', ROOT + '/scripts/web/cards.mjs'))
+    if os.path.isdir(out + '/cards') and os.path.exists(kept) and open(kept).read() == said:
+        for name in ('cards.html', 'cards.json'):
+            os.remove(f'{out}/{name}')
+        return
+    run('node', 'scripts/web/cards.mjs', out, f'{ROOT}/.scratch/web/test')
+    os.makedirs(os.path.dirname(kept), exist_ok=True)
+    with open(kept, 'w') as f:
+        f.write(said)
 
 
 def types(package):

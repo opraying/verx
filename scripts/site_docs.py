@@ -664,13 +664,64 @@ def contents():
     return pages, {'guides': guides, 'api': api, 'blog': posts['blog'], 'changelog': posts['changelog'], 'symbols': count}, found
 
 
+def sources_of(said):
+    """What each page is made of, as folders and files from the root: {address: path}."""
+    out = {f'/docs/{e["slug"]}': f'apps/verx-website/content/docs/{e["slug"]}.md' for g in said['guides'] for e in g['items']}
+    out |= {f'/{what}/{p["slug"]}': f'apps/verx-website/content/{what}/{p["slug"]}.md' for what in ('blog', 'changelog') for p in said[what]}
+    folders = {}
+    for _, all_ in grouped():
+        for p in all_:
+            folders[p['name']] = p['folder']
+            folders |= {space: p['folder'] for space in p['spaces']}
+    for g in said['api']:
+        for e in g['items']:
+            if folder := folders.get(e['title'].split(' ')[0]):
+                out |= {f'/api/{x["slug"]}': folder for x in [e, *e['parts']]}
+    return out
+
+
+def changed(said):
+    """When the content of each page last changed, as its history has it: {address: day}. Empty without a history, and a page without one has none: no day is better than a wrong one."""
+    paths = sources_of(said)
+    log = subprocess.run(['git', 'log', '--no-renames', '--name-only', '--format=%x00%cs', '--', *sorted(set(paths.values()))], cwd=ROOT, capture_output=True, text=True)
+    days = {}
+    for commit in log.stdout.split('\0')[1:]:
+        day, *files = commit.split('\n')
+        for f in files:
+            # The newest comes first. What is below the folder of a package counts for that package only.
+            for at in ([f] if f.endswith('.md') else [f.rpartition('/')[0]]):
+                days.setdefault(at, day)
+    return {address: days[path] for address, path in paths.items() if path in days}
+
+
+ABOUT_VERX = 'Verx is an open-source framework for apps on macOS, iOS, Android, Windows, Linux and the web. The interface is written once in Blood, a compiled language, and is made of native views on each system.'
+
+
+def for_models(pages, said):
+    """llms.txt, as llmstxt.org has it: what there is to read, as Markdown. And llms-full.txt: all guides in one."""
+    def line(place, e):
+        return f'- [{e["title"]}]({SITE}/text/{place}/{e["slug"]}.md): {e["about"]}'
+    out = ['# Verx', '', f'> {ABOUT_VERX}', '', f'Every link leads to a page of {SITE} as Markdown. All guides in one file: {SITE}/llms-full.txt', '']
+    for g in said['guides']:
+        out += [f'## {g["title"]}', '', *(line('docs', e) for e in g['items']), '']
+    for what, title in (('changelog', 'Changelog'), ('blog', 'Blog')):
+        out += [f'## {title}', '', *(line(what, p) for p in said[what]), '']
+    out += ['## Optional', '', *(line('api', e) for g in said['api'] for e in g['items']), '']
+    guides = [pages[f'docs/{e["slug"]}'].strip() for g in said['guides'] for e in g['items']]
+    return '\n'.join(out), f'{ABOUT_VERX}\n\n' + '\n\n---\n\n'.join(guides) + '\n'
+
+
+def whole_links(text):
+    """The reader of Markdown takes only whole addresses, and the app takes its own from them again. So the file is good elsewhere too."""
+    return re.sub(r'\]\((/[^)]*)\)', lambda m: f']({SITE}{m[1]})', text)
+
+
 def written(out):
     pages, said, found = contents()
     for name in glob.glob(f'{out}/text/**/*.md', recursive=True):
         os.remove(name)
     for name, text in pages.items():
-        # The reader of Markdown takes only whole addresses, and the app takes its own from them again. So the file is good elsewhere too.
-        text = re.sub(r'\]\((/[^)]*)\)', lambda m: f']({SITE}{m[1]})', text)
+        text = whole_links(text)
         path = f'{out}/text/{name}.md'
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'w', encoding='utf-8') as f:
@@ -679,6 +730,11 @@ def written(out):
         json.dump(said, f, ensure_ascii=False, separators=(',', ':'))
     with open(f'{out}/text/search.txt', 'w', encoding='utf-8') as f:
         f.write('\n'.join('\t'.join(re.sub(r'\s+', ' ', x) for x in row) for row in found))
+    with open(f'{out}/text/changed.txt', 'w', encoding='utf-8') as f:
+        f.write(''.join(f'{address}\t{day}\n' for address, day in sorted(changed(said).items())))
+    for name, text in zip(('llms.txt', 'llms-full.txt'), for_models(pages, said)):
+        with open(f'{out}/{name}', 'w', encoding='utf-8') as f:
+            f.write(whole_links(text))
     print(f'site_docs: {len(pages)} pages, {said["symbols"]} symbols, {len(found)} things to find')
 
 
@@ -831,6 +887,8 @@ def check():
             wrong.append(f'the search leads nowhere: {title}: {at}')
     files = [name.replace('/', '-') for name in pages]
     wrong += [f'two pages have one file: {name}' for name in {f for f in files if files.count(f) > 1}]
+    wrong += [f'llms.txt leads nowhere: {to}' for to in re.findall(r'\]\(' + SITE + r'/text/([^)]*)\.md\)', for_models(pages, said)[0]) if to not in pages]
+    wrong += [f'nobody knows what the page is made of: {at}' for at, path in sources_of(said).items() if not os.path.exists(f'{ROOT}/{path}')]
     wrong += told_by_blood(SOME)
     print('\n'.join(wrong) or f'site_docs: {len(pages)} pages, and nothing leads nowhere')
     return 1 if wrong else 0
