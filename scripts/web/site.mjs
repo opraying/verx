@@ -47,4 +47,18 @@ await run(b, {
     assert.equal(await js("document.activeElement === document.querySelector('#app a, #app button') && !document.activeElement.closest('[data-leaving]')"), true)
     assert.match(await js("[...document.querySelectorAll('[aria-live]')].map(e => e.textContent).join()"), /Pricing/)
   },
+  'dark or light is as the system says until somebody chooses, and what they chose is there before anything is seen': async () => {
+    const dark = () => js("document.documentElement.classList.contains('dark')"), system = to => b.tell('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: to }] })
+    // Every tone there was since the first thing of the page was in the document.
+    await b.tell('Page.addScriptToEvaluateOnNewDocument', { source: "self.tones = []; new MutationObserver(() => { if (document.getElementById('app')) { const d = document.documentElement.classList.contains('dark'); if (self.tones.at(-1) !== d) self.tones.push(d) } }).observe(document, { subtree: true, childList: true, attributes: true })" })
+    const button = "document.querySelector('#app button[aria-label^=\"Switch between\"]')"
+    await system('dark'); await sleep(100); assert.equal(await dark(), true)
+    await b.reload(); await at('/pricing'); assert.deepEqual(await js('tones'), [true]); await same('dark')
+    await b.press(button); await sleep(300); assert.equal(await dark(), false)
+    await b.reload(); await at('/pricing'); assert.deepEqual(await js('tones'), [false]); await same('light')
+    await b.press(button); await system('light'); await sleep(300); assert.equal(await dark(), true)
+    await b.tell('Page.navigate', { url: url + 'about' }); await at('/about'); assert.deepEqual(await js('tones'), [true]); await same('kept')
+    await js("localStorage.removeItem('ui_tone')"); await b.reload(); await at('/about'); assert.deepEqual(await js('tones'), [false])
+    await b.tell('Emulation.setEmulatedMedia', { features: [] })
+  },
 }, folder)

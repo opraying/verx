@@ -1312,6 +1312,12 @@ export function putUiHostFilmStep(w: Writer, x: UiHostFilmStep) {
   }
 }
 
+// ui_host.Tone
+const namesUiHostTone = ['System', 'Light', 'Dark', 'Other'] as const
+export type UiHostTone = typeof namesUiHostTone[number]
+export function takeUiHostTone(r: Reader): UiHostTone { return namesUiHostTone[r.tag()] ?? r.wrong('ui_host.Tone') }
+export function putUiHostTone(w: Writer, x: UiHostTone) { w.tag(namesUiHostTone.indexOf(x)) }
+
 // guest_ui.Wish
 export type GuestUiWish =
   | { is: 'Copy', 0: string }
@@ -1329,6 +1335,7 @@ export type GuestUiWish =
   | { is: 'Render', 0: string, 1: UiHostDrawing, 2: number, 3: number, 4: number }
   | { is: 'Scroll', 0: bigint, 1: number, 2: number }
   | { is: 'Tell', 0: string }
+  | { is: 'Tone', 0: UiHostTone }
 export function takeGuestUiWish(r: Reader): GuestUiWish {
   switch (r.tag()) {
     case 0: return { is: 'Copy', 0: r.str() }
@@ -1346,6 +1353,7 @@ export function takeGuestUiWish(r: Reader): GuestUiWish {
     case 12: return { is: 'Render', 0: r.str(), 1: takeUiHostDrawing(r), 2: r.f64(), 3: r.f64(), 4: r.f64() }
     case 13: return { is: 'Scroll', 0: r.u64(), 1: r.f64(), 2: r.u8() }
     case 14: return { is: 'Tell', 0: r.str() }
+    case 15: return { is: 'Tone', 0: takeUiHostTone(r) }
     default: return r.wrong('guest_ui.Wish')
   }
 }
@@ -1366,6 +1374,7 @@ export function putGuestUiWish(w: Writer, x: GuestUiWish) {
     case 'Render': w.tag(12); w.str(x[0]); putUiHostDrawing(w, x[1]); w.f64(x[2]); w.f64(x[3]); w.f64(x[4]); break
     case 'Scroll': w.tag(13); w.u64(x[0]); w.f64(x[1]); w.u8(x[2]); break
     case 'Tell': w.tag(14); w.str(x[0]); break
+    case 'Tone': w.tag(15); putUiHostTone(w, x[0]); break
   }
 }
 
@@ -2463,7 +2472,7 @@ export interface GuestUiPages {
 }
 export function answersGuestUiPages(s: GuestUiPages): Array<Answers> {
   return [
-    { id: 0xfd640071d146994en, name: 'guest_ui.Pages.call', answer: (r, beside) => { const a = [takeGuestUiCall(r)] as const; return told(() => s.call(...a), (w, x) => putGuestUiSaid(w, x)) } },
+    { id: 0xbbb9dfb4d0e67762n, name: 'guest_ui.Pages.call', answer: (r, beside) => { const a = [takeGuestUiCall(r)] as const; return told(() => s.call(...a), (w, x) => putGuestUiSaid(w, x)) } },
   ]
 }
 

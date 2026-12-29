@@ -429,6 +429,7 @@ export class Page {
       else if (w.is === 'SizeLines') { const all = sizes(this.ground.top, w[1]); queueMicrotask(() => this.poke({ is: 'Heard', 0: { is: 'Sized', 0: w[0], 1: all } })) }
       else if (w.is === 'HaulTo') this.hauls.goTo(w[0], w[1], w[2])
       else if (w.is === 'Tell') this.ground.tell(w[0])
+      else if (w.is === 'Tone') this.#style.want(w[0])
       else if (w.is === 'ToFront') window.focus()
       else if (w.is === 'Feel') { if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(8) }
       else this.skipped.add(`the wish ${w.is}`)
