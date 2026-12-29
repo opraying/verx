@@ -304,6 +304,7 @@ let app = ui.window(ui_rewind.watch(Model.start()), 390.0, 800.0, 3.0)
 - `Themes.window` 和 `window_as` 的 `dark` 写 `.None`，就跟着系统。应用写了 `.Some`，就由应用定，别的都不算。
 - **给用户一个按钮**：`todo.tone(.Other)`，换成眼前没有的那一种；菜单里分三项就写 `.System`、`.Light`、`.Dark`。模型里不用记，两种画面不同的地方写 `dark:`（月亮写 `dark:hidden`，太阳写 `hidden dark:flex`）。
 - **网页**由浏览器记住，同一个地址下所有的页都算，别的标签页也跟着换。重新打开时，画出第一笔以前就已经对了，预先写好的页也一样。嵌在别人网页里的（`<blood-app>`）只管到那一页关上。
+- **图表**：应用不知道是深是浅时用 `ui_charts.Colors.either(设计)`，两种都画好，看见合适的那一种，和 `dark:` 一样；知道的写 `Colors.of(设计, dark)`，只画一次。`ui_o11y` 的图还要由应用说。
 - **自己的窗口里**只管到应用退出。要一直记着，就和别的设置一起存，启动时再说一次。
 
 ## 一起发送的几个字段
