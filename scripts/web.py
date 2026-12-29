@@ -326,6 +326,7 @@ def test(half=None):
         if app == 'gallery':
             tried('node', 'scripts/web/drags.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/moors.mjs', url, f'{ROOT}/.scratch/web/test')
+            tried('node', 'scripts/web/inks.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('env', 'WITHOUT=new', 'node', 'scripts/web/gallery.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/rest.mjs', out, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/pages.mjs', url, f'{ROOT}/.scratch/web/test', *written)
@@ -345,6 +346,7 @@ def check():
     run('node', 'scripts/web/filed.mjs')
     run('node', 'scripts/web/toil.mjs')
     run('node', 'scripts/web/pads.mjs')
+    run('node', 'scripts/web/inks.mjs')
     # What runs a server that is Wasm, and the entries of one, for Node, Bun and Cloudflare.
     run('tsc', '-p', ROOT + '/e2e/hosts/hosts')
     for package in ('gen/web', 'ui/html'):

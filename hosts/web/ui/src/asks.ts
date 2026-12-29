@@ -1,4 +1,5 @@
 // What a node asks for once, when it appears or when the prop comes on: to be seen, to have the focus, to begin at its end.
+import { unitsOf } from './inks.ts'
 import type { Page } from './page.ts'
 import { jump } from './jumps.ts'
 import { type Node, text } from './tree.ts'
@@ -76,7 +77,7 @@ export class Asks {
   select(id: string, from: number, to: number) {
     const e = this.#of(id), field = e instanceof HTMLInputElement || e instanceof HTMLTextAreaElement ? e : e?.querySelector<HTMLInputElement | HTMLTextAreaElement>('input,textarea')
     field?.focus({ preventScroll: true })
-    field?.setSelectionRange(from, to)
+    if (field) { const at = unitsOf(field.value); field.setSelectionRange(at(from), at(to)) }
   }
   named(id: string): bigint | undefined { return this.#named.get(id) }
   #of(id: string): Element | undefined { const uid = this.named(id); return uid === undefined ? undefined : this.#page.dom.at.get(uid) }

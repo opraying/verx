@@ -28,4 +28,4 @@ The editor is the text field of the system, so its usual keys work. `Tab` indent
 | System | While typing |
 | --- | --- |
 | Mac, iPhone, iPad | The text has its colors. |
-| Browser | The text is plain. Use `code_view` beside it to show colors. |
+| Browser | The text has its colors. While an input method composes a word, it is plain. |

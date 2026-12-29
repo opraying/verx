@@ -6,7 +6,8 @@ import { isField } from './layers.ts'
 import { calm } from './moves.ts'
 import { Owns } from './own.ts'
 import { CONTEXT_MENU, NOBODY, type Page } from './page.ts'
-import type { UiCoreHostEvent, UiHostHeld } from './wire.gen.ts'
+import { text } from './tree.ts'
+import type { UiCoreHostEvent, UiHostChord, UiHostHeld } from './wire.gen.ts'
 
 const PRESS = 1, KEY = 2, POINTER = 16, HOVER = 32, SCROLL = 64, FOCUS = 128, SCROLLING = 8192
 /** So long nothing is heard of a scroll until it stands still, in milliseconds: `QUIET` of ui/engine/host/snapping.blood. A browser has `scrollend` for it, but not every one. */
@@ -22,6 +23,12 @@ function underneath(e: KeyboardEvent): string | undefined {
 type Keys = Pick<MouseEvent, 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'>
 const held = (e: Keys, clicks = 0): UiHostHeld => ({ ...NOBODY, cmd: e.metaKey, ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, clicks: BigInt(clicks) })
 const NAMES: Record<string, string> = { ' ': 'Space' }
+const same = (a: UiHostChord, b: UiHostChord) => a.key === b.key && a.cmd === b.cmd && a.ctrl === b.ctrl && a.alt === b.alt && a.shift === b.shift
+/** `Chord.parse`. */
+function chordOf(name: string): UiHostChord {
+  const [, before, key] = /^((?:\w+\+)*)(.+)$/.exec(name.toLowerCase())!, all = before!.split('+')
+  return { cmd: all.includes('cmd') || all.includes('mod'), ctrl: all.includes('ctrl'), alt: all.includes('alt'), shift: all.includes('shift'), key: key! }
+}
 
 export class Events {
   readonly #page: Page
@@ -38,8 +45,10 @@ export class Events {
     root.addEventListener('contextmenu', e => { const s = this.#at(e); if (s && page.menu(s.uid!, e.clientX, e.clientY, held(e))) e.preventDefault() })
     root.addEventListener('input', e => this.#input(e))
     // A word of an input method is told when it is there, and until then the app does not touch the field.
-    root.addEventListener('compositionstart', e => { page.dom.composing = e.target as Element })
+    root.addEventListener('compositionstart', e => { page.dom.composing = e.target as Element; page.inks.typed(e.target) })
     root.addEventListener('compositionend', e => { page.dom.composing = null; this.#input(e) })
+    // Where it is told depends on the browser: at the document, or at the field.
+    for (const on of new Set([document, page.ground.tree])) on.addEventListener('selectionchange', () => { if (!page.dom.composing) page.selects() }, { signal })
     keys.addEventListener('keydown', e => this.#key(e as KeyboardEvent))
     root.addEventListener('mousedown', e => this.#keepFocus(e))
     addEventListener('blur', () => page.layers.closeAll(), { signal })
@@ -122,6 +131,7 @@ export class Events {
     else if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) this.#send(s, { is: 'Edit', 0: t.value })
     // While a part of the app is on its way it knows nothing of it yet.
     if (!this.#page.stands) this.#page.dom.settle(t as Element)
+    this.#page.inks.typed(t)
   }
   /** In the order of a window of ours: Escape, a shortcut, the popover that listens, what has the focus, the arrows of a group, and then the browser. */
   #key(e: KeyboardEvent) {
@@ -146,6 +156,7 @@ export class Events {
   }
   #keyed(e: KeyboardEvent): boolean {
     const page = this.#page, layers = page.layers, plain = !(e.metaKey || e.ctrlKey || e.altKey), field = isField(focusIn(page.dom.root))
+    if (field && this.#takes(e, layers.focused)) return true
     if (plain && e.key === 'Escape' && (this.#cancel() || layers.close())) return true
     const own = layers.listening(), focus = layers.focused
     // The key for the menu of what has the focus. Elsewhere than on a Mac the browser has one, and says so.
@@ -175,15 +186,26 @@ export class Events {
     on.scrollBy({ top: far, behavior: calm() ? 'instant' : 'smooth' })
     return true
   }
+  /** A key that the field wants for itself, by `Ui.text_key`: `Window.text_key`. */
+  #takes(e: KeyboardEvent, focus: bigint | null): boolean {
+    const node = focus === null ? undefined : this.#page.nodes(focus)[0], asked = this.#typed(e)
+    const name = text(node?.props.text_keys).split(' ').find(n => n && asked.some(t => same(t, chordOf(n))))
+    if (!node || !name) return false
+    this.#page.tell(node.uid, { is: 'Custom', 0: 'text_key', 1: [{ is: 'Str', 0: name }] }, held(e))
+    return true
+  }
   #chord(e: KeyboardEvent): boolean {
+    const found = this.#typed(e).find(t => this.#page.chords.some(c => same(c, t)))
+    if (found) this.#page.poke({ is: 'Chord', 0: found })
+    return found !== undefined
+  }
+  /** What was typed; where Control is Command, as itself too. */
+  #typed(e: KeyboardEvent): UiHostChord[] {
     const mac = /Mac|iPhone|iPad/.test(navigator.userAgent)
     // With Alt a Mac types another sign.
     const key = (e.altKey && /^(Key|Digit)/.test(e.code) ? e.code.replace(/^(Key|Digit)/, '') : (e.metaKey || e.ctrlKey) && underneath(e) || (NAMES[e.key] ?? e.key)).toLowerCase()
     const typed = { cmd: mac ? e.metaKey : e.ctrlKey, ctrl: mac && e.ctrlKey, alt: e.altKey, shift: e.shiftKey, key }
-    const asked = [typed, ...(!mac && e.ctrlKey ? [{ ...typed, cmd: false, ctrl: true }] : [])]
-    const found = asked.find(t => this.#page.chords.some(c => c.key === t.key && c.cmd === t.cmd && c.ctrl === t.ctrl && c.alt === t.alt && c.shift === t.shift))
-    if (found) this.#page.poke({ is: 'Chord', 0: found })
-    return found !== undefined
+    return [typed, ...(!mac && e.ctrlKey ? [{ ...typed, cmd: false, ctrl: true }] : [])]
   }
   /** Takes back a drag that is going on. */
   #cancel(): boolean {
@@ -201,7 +223,7 @@ export class Events {
   #focus(e: FocusEvent, on: boolean) {
     const s = this.#at(e)
     if (!s) return
-    if (on) this.#page.layers.went(s.uid!)
+    if (on) { this.#page.layers.went(s.uid!); this.#page.enters(e.target as Element, s.uid!) }
     if (this.#hears(s, FOCUS)) this.#send(s, { is: 'Focus', 0: on })
   }
 

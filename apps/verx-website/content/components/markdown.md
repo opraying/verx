@@ -30,4 +30,4 @@ Headings, lists and tables keep their roles for a screen reader.
 
 ## Platform differences
 
-The editor colors the text while typing on a Mac, iPhone and iPad. In a browser it stays plain.
+The editor colors the text while typing on a Mac, iPhone and iPad. In a browser it colors the marks, but headings and bold text keep the size and weight of the rest.

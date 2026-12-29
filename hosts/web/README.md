@@ -41,10 +41,11 @@ Blood UI 在浏览器里的那一半：`ui/`（TypeScript，跑在浏览器里�
 | 功能 | 做了没有 |
 |---|---|
 | 后台工作原地等答案（JSPI） | 做了：见下表 |
-| 弹层定位、选中标记跟着走（anchor positioning：Safari 26、Chrome 129、Firefox 147） | 做了：`ui/src/moors.ts` 量位置，滚动和改大小时跟着改，挑空地大的一边 |
+| 弹层定位、选中标记跟着走（anchor positioning：Safari 26、Chrome 129、Firefox 147） | 做了：`ui/src/moors.ts` 量位置，滚动和改大小时跟着改；先放在要求的一边，放不下才换到另一边 |
 | 后台写文件（`createWritable`，Safari 26） | 做了：先在旁边写一份，再写进原来的文件；写到一半断掉，两份里总有一份是好的 |
 | 随自己的位置动（`ViewTimeline`，`u.follow_view`；Safari 26、Chrome 115 起，Firefox 没有） | 做了：没有时滚动中由脚本算，样子相同 |
 | 图片遮罩、不让选中文字 | 做了：多写一份带 `-webkit-` 的 |
+| 边写边上色（`u.stretches`，代码和 Markdown 编辑器） | 做了：`ui/src/inks.ts` 在输入框上盖一层同样的字，只显示颜色和下划线、删除线；字号、粗细和底色不显示，因为会让字移位。输入法组字时显示原来的字 |
 | 输入框随内容变高（`field-sizing`） | 没做，不做也能用 |
 
 ### JS 补不了的，只能定底线或者明说

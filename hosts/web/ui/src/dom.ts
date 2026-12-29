@@ -1,11 +1,14 @@
 // Makes a part of the document what the elements say, and touches nothing that is so already. What a server wrote is taken over the same way.
 import { focusIn } from './ground.ts'
 import type { Spec } from './element.ts'
+import { INKS } from './inks.ts'
 import { isLeaving } from './moves.ts'
 import { LACKS } from './style.ts'
 
 const SVG = 'http://www.w3.org/2000/svg'
 type Drawn = HTMLElement | SVGElement
+/** What lies in the document and is not declared. */
+const apart = (e: Element) => isLeaving(e) || e.hasAttribute(INKS)
 
 /** Puts a text in a field. The caret stays with its words, as in a window of ours: only what differs is another. */
 function says(e: HTMLInputElement | HTMLTextAreaElement, next: string) {
@@ -14,12 +17,20 @@ function says(e: HTMLInputElement | HTMLTextAreaElement, next: string) {
   if (was === next) return
   // Some kinds of fields have no caret that a page may ask for.
   const from = e.selectionStart, to = e.selectionEnd, way = e.selectionDirection
-  e.value = next
-  if (from === null || to === null || focusIn(e.getRootNode() as Document | ShadowRoot) !== e) return
+  if (from === null || to === null || focusIn(e.getRootNode() as Document | ShadowRoot) !== e) { e.value = next; return }
   let start = 0, end = 0
   while (start < was.length && start < next.length && was[start] === next[start]) start++
   while (end < was.length - start && end < next.length - start && was.at(-1 - end) === next.at(-1 - end)) end++
   const moved = (at: number) => at <= start ? at : at >= was.length - end ? at + next.length - was.length : next.length - end
+  // Another value makes the browser forget what there is to undo; what is put in as if it were typed is one step of it. The app knows of it, so nobody is told.
+  if (e instanceof HTMLTextAreaElement) {
+    const deaf = (x: Event) => x.stopPropagation(), more = next.slice(start, next.length - end)
+    e.addEventListener('input', deaf)
+    e.setSelectionRange(start, was.length - end)
+    document.execCommand(more ? 'insertText' : 'delete', false, more)
+    e.removeEventListener('input', deaf)
+  }
+  if (e.value !== next) e.value = next
   e.setSelectionRange(moved(from), moved(to), way ?? undefined)
 }
 
@@ -72,11 +83,11 @@ export class Dom {
 
   #kids(parent: Element, all: Spec[], text: string | undefined, svg: boolean) {
     const keep = new Set<ChildNode>()
-    const on = (n: ChildNode | null) => { while (n instanceof Element && isLeaving(n)) n = n.nextSibling; return n }
+    const on = (n: ChildNode | null) => { while (n instanceof Element && apart(n)) n = n.nextSibling; return n }
     const named = new Map<string, Element>(), loose: Element[] = [], wanted = new Set(all.map(s => s.attrs['data-u']))
     for (const e of [...parent.children]) {
       const u = e.getAttribute('data-u')
-      if (isLeaving(e)) continue
+      if (apart(e)) continue
       if (!u) loose.push(e)
       else if (wanted.has(u)) named.set(u, e)
       else { if (!this.#stays(e, this.#node.get(e))) e.remove(); this.#note(e, 'too much') }
@@ -110,7 +121,7 @@ export class Dom {
       if (s.uid) this.at.set(s.uid, e as Drawn)
       if (made && s.waits) this.fresh.push([e as Drawn, s])
     }
-    for (let e = parent.firstChild; e;) { const after: ChildNode | null = e.nextSibling; if (!keep.has(e) && !(e instanceof Element && isLeaving(e))) { e.remove(); this.#note(e, `${e.textContent?.slice(0, 40)} is too much`) }; e = after }
+    for (let e = parent.firstChild; e;) { const after: ChildNode | null = e.nextSibling; if (!keep.has(e) && !(e instanceof Element && apart(e))) { e.remove(); this.#note(e, `${e.textContent?.slice(0, 40)} is too much`) }; e = after }
   }
 
   /** Somebody changed what a field shows, and the app knows. If it says the same as before, no frame tells of it, and the field shows that again. */

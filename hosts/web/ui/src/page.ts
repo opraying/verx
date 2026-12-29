@@ -23,6 +23,7 @@ import { Later, type Rest } from './rest.ts'
 import type { Turn } from './given.ts'
 import { type Entries, History } from './history.ts'
 import { PAGE, type Place, type Style } from './style.ts'
+import { Inks, readInks, Selections } from './inks.ts'
 import { Layers } from './layers.ts'
 import { hasOwn, Owns } from './own.ts'
 import { Moves } from './moves.ts'
@@ -107,6 +108,8 @@ export class Page {
   readonly hauls: Hauls
   readonly drags: Drags
   readonly menus: Menus
+  readonly inks: Inks
+  readonly #selections: Selections
   readonly #keyboard: Keyboard
   readonly history: History
   chords: UiHostChord[] = []
@@ -143,6 +146,8 @@ export class Page {
     this.#moves = new Moves(ground, () => this.layers.keyed, style)
     this.dom = new Dom(ground.root, (e, s) => this.#moves.leave(e, s))
     this.#waits = new Unseen(this.dom, ground)
+    this.inks = new Inks(() => this.dom.composing)
+    this.#selections = new Selections(ground.root)
     this.moors = new Moors(ground.root, ground.ends)
     this.#boxes = new Boxes(ground.ends)
     this.#written = this.#late.is || this.dom.root.firstElementChild !== null
@@ -211,6 +216,14 @@ export class Page {
     if (own.props.context_items) return this.menus.at(own, x, y)
     this.tell(uid, { is: 'Custom', 0: 'contextmenu', 1: [x - box.left, y - box.top].map(n => ({ is: 'Num', 0: n })) }, held)
     return true
+  }
+  readonly #id = (uid: bigint) => text(this.#up.get(uid)?.node.props.id)
+  /** Somebody is in this field from now on. */
+  enters(e: Element, uid: bigint) { this.#selections.enter(e, uid) }
+  /** The caret or the selection may be elsewhere, and nothing was typed. */
+  selects() {
+    const s = this.#selections.moved(this.#id)
+    if (s) this.tell(s.uid, { is: 'Custom', 0: 'selection', 1: [s.from, s.to, 1].map(n => ({ is: 'Num', 0: n })) })
   }
   /** Something that is moved about is elsewhere now, which is in what the app sees. */
   berthed() { this.poke() }
@@ -377,6 +390,7 @@ export class Page {
       lists.push([at, text(n.props.class)])
       if (n.props.__zoom_to) gates.push(text(n.props.__zoom_to))
       if (n.props.runs !== undefined) for (const [classes] of items(n.props.runs)) lists.push([at, inLine(classes)])
+      if (n.props.stretches) for (const look of new Set(readInks(text(n.props.value), text(n.props.stretches)).flatMap(l => l.looks.map(k => k[2])))) lists.push([at, look])
       for (const k of n.kids) gather(k, at)
     }
     gather(this.tree, PAGE)
@@ -390,6 +404,7 @@ export class Page {
     this.dom.show(page(this.tree, context))
     this.#waits.take()
     this.moors.look(this.dom.at, specs)
+    this.inks.look(this.dom.at, specs, (at, look) => this.#style.worn(at, look))
     this.#boxes.look(clamped.flatMap(uid => this.dom.at.get(uid) ?? []))
     this.#moves.after(this.dom.at, specs)
     this.#waits.look()
@@ -480,7 +495,7 @@ export class Page {
       return [{ uid, width, height, inner, offset, goal: null, smooth: false, end: offset + inner >= e.scrollHeight - 1, near: false }]
     })
     const focus = this.dom.spec(focusIn(this.dom.root))?.uid
-    return { around: this.#around(), holds_boxes: true, seen, berths: this.hauls.berths(), selections: [], gateways: this.#taken ? this.#gates : [], focus: focus ? this.way(focus).map(h => h.uid) : [], grip: this.drags.grip === null ? [] : this.way(this.drags.grip).map(h => h.uid),
+    return { around: this.#around(), holds_boxes: true, seen, berths: this.hauls.berths(), selections: this.#selections.now(this.#id), gateways: this.#taken ? this.#gates : [], focus: focus ? this.way(focus).map(h => h.uid) : [], grip: this.drags.grip === null ? [] : this.way(this.drags.grip).map(h => h.uid),
       // Where it was written there was none, and the app is as it was there until it has done the same.
       knows_gpu: this.#gpu.known || this.#written && !this.#gpu.here, gpu: this.#taken ? this.#gpu.here : null,
       // A server knows of none, so neither does the app until it has done what was done there.
