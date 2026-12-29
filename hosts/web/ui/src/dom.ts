@@ -34,6 +34,9 @@ export class Dom {
   /** What a server wrote otherwise than it is declared here: that was seen, and then it was another. */
   readonly differs: string[] = []
   #taking: boolean
+  /** What came with the last `show`, and whether a server wrote it, so that it may have been seen. */
+  fresh: [Drawn, Spec][] = []
+  taken = false
   /** What each element was made to be. One without is from a server, and its attributes are read. */
   readonly #was = new WeakMap<Element, Spec>()
   /** The element of a node, and the other way round. */
@@ -49,6 +52,8 @@ export class Dom {
 
   show(all: Spec[]) {
     this.#held.clear()
+    this.fresh = []
+    this.taken = this.#taking
     const moves: boolean = 'moveBefore' in Element.prototype
     if (!moves) for (let n: Node | null = focusIn(this.root); n && n !== this.root; n = n.parentNode) this.#held.add(n)
     this.at.clear(); this.#kids(this.root, all, undefined, false); this.#taking = false
@@ -85,8 +90,10 @@ export class Dom {
     }
     for (const s of all) {
       const u = s.attrs['data-u'], inSvg = svg || s.tag === 'svg'
+      let made = false
       let e = u ? named.get(u) : loose.shift()
       if (e && (e.localName !== s.tag || keep.has(e) || s.tag === 'iframe' && ['src', 'srcdoc', 'sandbox'].some(k => (this.#was.has(e!) ? this.#was.get(e!)!.attrs[k] : e!.getAttribute(k)) != s.attrs[k]))) e = undefined
+      if (!e || this.#taking) made = true
       if (!e) { e = inSvg ? document.createElementNS(SVG, s.tag) : document.createElement(s.tag); this.#note(parent, `<${s.tag}> is missing`) }
       keep.add(e)
       this.#attrs(e, s)
@@ -101,6 +108,7 @@ export class Dom {
       this.#after(e, s)
       this.#node.set(e, s)
       if (s.uid) this.at.set(s.uid, e as Drawn)
+      if (made && s.waits) this.fresh.push([e as Drawn, s])
     }
     for (let e = parent.firstChild; e;) { const after: ChildNode | null = e.nextSibling; if (!keep.has(e) && !(e instanceof Element && isLeaving(e))) { e.remove(); this.#note(e, `${e.textContent?.slice(0, 40)} is too much`) }; e = after }
   }

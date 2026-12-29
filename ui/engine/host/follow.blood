@@ -6,9 +6,27 @@ namespace ui_host
 @derive(Copy, Eq)
 pub enum Follow { Opacity, Scale, TranslateX, TranslateY }
 
-/// What it goes by: how far a `Scroll` is scrolled, or where something is that is moved about.
+/// What it goes by: how far a `Scroll` is scrolled, where something is that is moved about, or how far something has come through what is
+/// in sight of the `Scroll` around it.
 @derive(Copy, Eq)
-pub enum Lead { Scroll, X, Y }
+pub enum Lead { Scroll, X, Y, View(Passing) }
+
+/// Which part of the way through, from 0 to 1. `Through` is all of it: from where its first edge comes in at the bottom until its last one
+/// is out at the top. `Enters` ends as soon as all of it is in, or it fills the room, and `Leaves` begins where the first of it goes: so
+/// both are over after its own size, whatever the window's, and what stands at the end of a page comes in to the end too, where `Through`
+/// stops on the way. CSS calls them `cover`, `entry` and `exit`.
+@derive(Copy, Eq)
+pub enum Passing { Through, Enters, Leaves }
+
+/// For something of this `size` that begins at `at` in what is in sight, `room` long.
+fn Passing.part(p: Passing, at: f64, size: f64, room: f64) -> f64 {
+    let own = size.min(room).max(1.0)
+    let far = match p { .Through => (room - at) / (room + size).max(1.0), .Enters => (room - at) / own, .Leaves => 1.0 - (at + size) / own }
+    far.max(0.0).min(1.0)
+}
+
+/// Where it is for somebody who wants less motion: as in the middle of the window.
+fn Passing.still(p: Passing) -> f64 { match p { .Through => 0.5, .Enters => 1.0, .Leaves => 0.0 } }
 
 /// The values at some places of the way, in order, and the `Ui.id` of what leads, or nothing for the one around.
 struct Trail { what: Follow, lead: Lead, stops: Vec<(f64, f64)>, of: str }
@@ -24,6 +42,15 @@ pub struct Followed {
 }
 
 pub fn Followed.moves(f: Followed) -> bool { f.x != 0.0 || f.y != 0.0 || f.scale != 1.0 }
+
+fn Followed.take(mut f: Followed, what: Follow, value: f64) {
+    match what {
+        .Opacity => f.opacity = .Some(value.max(0.0).min(1.0))
+        .Scale => f.scale = value
+        .TranslateX => f.x = value
+        .TranslateY => f.y = value
+    }
+}
 
 /// Transformed by its class first.
 pub fn Followed.on(f: Followed, t: fabric.Transform) -> fabric.Transform {
@@ -46,7 +73,7 @@ fn along(stops: [(f64, f64)], at: f64) -> f64 {
 
 /// What `FOLLOW_*` holds: what leads and its id on the first line, then a line for each stop.
 pub fn write_trail(lead: Lead, stops: [(f64, f64)], of: str) -> str {
-    let out = "${match lead { .Scroll => "s", .X => "x", .Y => "y" }}$of"
+    let out = "${match lead { .Scroll => "s", .X => "x", .Y => "y", .View(.Through) => "v", .View(.Enters) => "e", .View(.Leaves) => "l" }}$of"
     for (at, value) in stops { out = "$out\n$at $value" }
     out
 }
@@ -59,7 +86,9 @@ fn read_trail(what: Follow, text: str) -> Trail {
         if pair.len() == 2 { stops.push((pair[0], pair[1])) }
     }
     let head = lines[0].clone()
-    Trail { what, lead: if head.starts_with("x") { .X } else if head.starts_with("y") { .Y } else { .Scroll }, stops: move stops, of: head[1..head.len()].clone() }
+    let lead: Lead = match head[0..std.num.min(head.len(), 1)] { "x" => .X, "y" => .Y, "v" => .View(.Through), "e" => .View(.Enters), "l" => .View(.Leaves), _ => .Scroll }
+    if head.is_empty() { return Trail { what, lead, stops: move stops, of: "" } }
+    Trail { what, lead, stops: move stops, of: head[1..head.len()].clone() }
 }
 
 fn followed_by(name: reconciler.Prop) -> Option<Follow> {
@@ -171,6 +200,28 @@ fn Scene.clear_of_bars(mut s: Scene, node: u32) {
     }
 }
 
+/// How far `node` has come through what is in sight of the `Scroll` around it, by where it lies and not by what a transform does to it. None
+/// where nothing scrolls, as in a browser: then it looks as its class says.
+fn Scene.passed(s: Scene, node: u32, by: Passing) -> Option<f64> {
+    if s.env.reduce_motion { return .Some(by.still()) }
+    let f = s.nodes[node.to_u64()].frame
+    let (x, y) = (f.x, f.y)
+    let up = s.parent_of(node)
+    while up is .Some(p) {
+        let n = p.to_u64()
+        if s.nodes[n].kind is .Scroll {
+            let (room, all) = (s.nodes[n].frame, s.nodes[n].content)
+            if all.height > room.height + 0.5 { return .Some(by.part(y - s.nodes[n].offset_y, f.height, room.height)) }
+            return if all.width > room.width + 0.5 { .Some(by.part(x - s.nodes[n].offset_x, f.width, room.width)) } else { .None }
+        }
+        if s.is_surface(p) { return .None }
+        x += s.nodes[n].frame.x
+        y += s.nodes[n].frame.y
+        up = s.parent_of(p)
+    }
+    .None
+}
+
 /// Before the app is shown for the first time, after that and after every scroll: everything that follows.
 fn Scene.trail(mut s: Scene) {
     if s.trailing.is_empty() { return }
@@ -183,17 +234,17 @@ fn Scene.trail(mut s: Scene) {
         let now = Followed {}
         let lost: Option<(Lead, str)> = .None
         for t in s.nodes[at].trails {
+            if t.lead is .View(by) {
+                let who: Option<u32> = if t.of.is_empty() { .Some(node) } else { s.named(t.of) }
+                if who is .None { lost = .Some((t.lead, t.of.clone())) }
+                if who is .Some(w) && s.passed(w, by) is .Some(far) { now.take(t.what, along(t.stops, far)) }
+                continue
+            }
             let far: f64 = match s.leader(node, t.lead, t.of) {
                 .Some(l) => if t.lead != .Scroll { match s.nodes[l.to_u64()].sledge { .Some(g) => g.value(t.lead == .Y), .None => 0.0 } } else if s.nodes[l.to_u64()].horizontal { s.nodes[l.to_u64()].offset_x } else { s.nodes[l.to_u64()].offset_y }
                 .None => { if t.lead != .Scroll || t.of.is_empty() || s.named(t.of) is .None { lost = .Some((t.lead, t.of.clone())) }; 0.0 }
             }
-            let value = along(t.stops, far)
-            match t.what {
-                .Opacity => now.opacity = .Some(value.max(0.0).min(1.0))
-                .Scale => now.scale = value
-                .TranslateX => now.x = value
-                .TranslateY => now.y = value
-            }
+            now.take(t.what, along(t.stops, far))
         }
         if s.nodes[at].sledge is .Some(g) && !g.handle {
             now.x += g.value(false)
@@ -201,7 +252,7 @@ fn Scene.trail(mut s: Scene) {
         }
         if lost is .Some((lead, of)) {
             let kind = if lead == .Scroll { "scrolls" } else { "is moved about" }
-            s.report(if of.is_empty() { "something follows what $kind, and there is nothing like that around it" } else { "nothing that $kind has the id \"$of\" to follow" })
+            s.report(if lead is .View(_) { "nothing has the id \"$of\" to follow" } else if of.is_empty() { "something follows what $kind, and there is nothing like that around it" } else { "nothing that $kind has the id \"$of\" to follow" })
         }
         if now == s.nodes[at].followed { continue }
         s.nodes[at].followed = now

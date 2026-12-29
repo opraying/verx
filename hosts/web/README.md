@@ -43,6 +43,7 @@ Blood UI 在浏览器里的那一半：`ui/`（TypeScript，跑在浏览器里�
 | 后台工作原地等答案（JSPI） | 做了：见下表 |
 | 弹层定位、选中标记跟着走（anchor positioning：Safari 26、Chrome 129、Firefox 147） | 做了：`ui/src/moors.ts` 量位置，滚动和改大小时跟着改，挑空地大的一边 |
 | 后台写文件（`createWritable`，Safari 26） | 做了：先在旁边写一份，再写进原来的文件；写到一半断掉，两份里总有一份是好的 |
+| 随自己的位置动（`ViewTimeline`，`u.follow_view`；Safari 26、Chrome 115 起，Firefox 没有） | 做了：没有时滚动中由脚本算，样子相同 |
 | 图片遮罩、不让选中文字 | 做了：多写一份带 `-webkit-` 的 |
 | 输入框随内容变高（`field-sizing`） | 没做，不做也能用 |
 

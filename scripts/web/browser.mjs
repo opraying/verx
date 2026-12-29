@@ -36,9 +36,9 @@ function closeLeft(notes) {
   }
 }
 
-/** `WITHOUT=new`: as the oldest browsers that there is an app for (hosts/web/README.md). Wasm cannot stand still for an answer, work can only write into files themselves, and nothing is placed by another thing:
+/** `WITHOUT=new`: as the oldest browsers that there is an app for (hosts/web/README.md). Wasm cannot stand still for an answer, work can only write into files themselves, nothing is placed by another thing or moved by what is scrolled:
  *  this one can still do that, but `moors.ts` takes it that it cannot, and says so to it. */
-const DROPS = 'delete WebAssembly.Suspending; delete WebAssembly.promising; if (!self.document) delete FileSystemFileHandle.prototype.createWritable'
+const DROPS = 'delete self.ViewTimeline; delete WebAssembly.Suspending; delete WebAssembly.promising; if (!self.document) delete FileSystemFileHandle.prototype.createWritable'
 const PLACES = "{ const can = CSS.supports.bind(CSS); CSS.supports = (...a) => !String(a[0]).includes('position-area') && can(...a) }"
 const WITHOUT = process.env.WITHOUT !== 'new' ? null : `${DROPS}; ${PLACES}; { const Was = self.Worker, first = URL.createObjectURL(new Blob([${JSON.stringify(DROPS)}], { type: 'text/javascript' }))
   self.Worker = function (url, how) { return new Was(URL.createObjectURL(new Blob(['import ' + JSON.stringify(first) + '; import ' + JSON.stringify(new URL(url, location.href).href)], { type: 'text/javascript' })), { ...how, type: 'module' }) } }`

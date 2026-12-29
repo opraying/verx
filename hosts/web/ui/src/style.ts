@@ -25,6 +25,8 @@ export class Style {
   /** The lists that say how something goes, and those with which it glides when it gets another place. */
   readonly #leaves = new Set<string>()
   readonly #glides = new Set<string>()
+  /** Those that say how something looks until it has been in sight. */
+  readonly #waits = new Set<string>()
   #parts: GuestUiDress['parts'] = []
   /** Classes that mean nothing, and rules a browser refused. */
   readonly unknown = new Set<string>()
@@ -60,6 +62,7 @@ export class Style {
     this.#worn.clear()
     this.#leaves.clear()
     this.#glides.clear()
+    this.#waits.clear()
     this.#dark = dress.dark
     this.tone()
     this.#ground.top.dir = dress.mirrored ? 'rtl' : 'ltr'
@@ -96,6 +99,7 @@ export class Style {
       const own = key(at, fresh[i]!)
       this.#worn.set(own, w.name)
       if (w.css.includes('[data-leaving]')) this.#leaves.add(own)
+      if (w.css.includes('[data-unseen]')) this.#waits.add(own)
       if (/transition-property:[^;]*\b(left|top)\b/.test(w.css)) this.#glides.add(own)
       for (const c of w.unknown) this.unknown.add(c)
       for (const rule of this.#ground.css(w.css).split('\n')) if (rule) try { this.#rules.insertRule(rule, this.#rules.cssRules.length) } catch { this.unknown.add(rule) }
@@ -103,6 +107,8 @@ export class Style {
   }
   leaves(at: Place, list: string): boolean { return this.#leaves.has(key(at, list)) }
   glides(at: Place, list: string): boolean { return this.#glides.has(key(at, list)) }
+  /** Most apps have none, and then nobody looks for one. */
+  waits(at: Place, list: string): boolean { return this.#waits.size > 0 && this.#waits.has(key(at, list)) }
   /** The class that has the rules of a list, or `LACKS` if nobody can make them yet. */
   worn(at: Place, list: string): string { return list ? this.#worn.get(key(at, list)) ?? LACKS : '' }
   /** Of several `names` the innermost counts that there is, and for dark and light the innermost that says something. */

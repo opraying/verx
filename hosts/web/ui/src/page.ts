@@ -25,6 +25,7 @@ import { Layers } from './layers.ts'
 import { hasOwn, Owns } from './own.ts'
 import { Moves } from './moves.ts'
 import { Moors } from './moors.ts'
+import { Unseen } from './unseen.ts'
 import { bytes, Late, type Said } from './late.ts'
 import { file, render, sizes } from './picture.ts'
 import { items, type Node, readTree, text } from './tree.ts'
@@ -97,6 +98,7 @@ export class Page {
   #holds = false
   readonly #asks: Asks
   readonly #moves: Moves
+  readonly #waits: Unseen
   readonly ground: Ground
   readonly layers: Layers
   readonly hauls: Hauls
@@ -137,6 +139,7 @@ export class Page {
     this.#late = new Late(ground.late)
     this.#moves = new Moves(ground, () => this.layers.keyed, style)
     this.dom = new Dom(ground.root, (e, s) => this.#moves.leave(e, s))
+    this.#waits = new Unseen(this.dom, ground)
     this.moors = new Moors(ground.root, ground.ends)
     this.#boxes = new Boxes(ground.ends)
     this.#written = this.#late.is || this.dom.root.firstElementChild !== null
@@ -376,14 +379,16 @@ export class Page {
     this.#gates = gates
     this.#style.prepare(lists)
     const clamped: bigint[] = []
-    const context: Context = { clamped: uid => clamped.push(uid), drawings: this.#drawings, photo: n => this.#photos.get(n) ?? null, asset: s => this.assets.of(s), pixels: m => this.#pixelsAt(m), href: to => hrefIn(this.#languages, to), place: PAGE, within: (at, names) => this.#style.within(at, names), worn: (at, c) => this.#style.worn(at, c), leaves: (at, c) => this.#style.leaves(at, c), glides: (at, c) => this.#style.glides(at, c), skipped: what => this.skipped.add(what) }
+    const context: Context = { clamped: uid => clamped.push(uid), drawings: this.#drawings, photo: n => this.#photos.get(n) ?? null, asset: s => this.assets.of(s), pixels: m => this.#pixelsAt(m), href: to => hrefIn(this.#languages, to), place: PAGE, within: (at, names) => this.#style.within(at, names), worn: (at, c) => this.#style.worn(at, c), leaves: (at, c) => this.#style.leaves(at, c), glides: (at, c) => this.#style.glides(at, c), waits: (at, c) => this.#style.waits(at, c), skipped: what => this.skipped.add(what) }
     const had = this.layers.focused
     const specs = (e: Element) => this.dom.specOf(e)
     this.#moves.before(this.tree, this.dom.at, specs)
     this.dom.show(page(this.tree, context))
+    this.#waits.take()
     this.moors.look(this.dom.at, specs)
     this.#boxes.look(clamped.flatMap(uid => this.dom.at.get(uid) ?? []))
     this.#moves.after(this.dom.at, specs)
+    this.#waits.look()
     this.layers.look(this.tree, had, this.#asks.look(this.tree))
     this.#embeds.look(this.tree)
     this.#owns.look(this.tree)

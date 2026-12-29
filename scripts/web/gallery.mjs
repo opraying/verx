@@ -41,6 +41,27 @@ const tests = {
     const end = await js(line(1000))
     assert(end.below >= 0 && end.below < 12, JSON.stringify(end))
   },
+  async 'something goes by its own place in a scroll, and what is seen for the first time comes up once'() {
+    await go('Scroll')
+    const boat = (name, nth) => `[...document.querySelectorAll('#app *')].filter(e => !e.children.length && e.textContent === '${name}')[${nth}]`
+    const ledge = (name, nth) => `${boat(name, nth)}.closest('.scroll')`, look = (name, nth) => `(e => ({ seen: +getComputedStyle(e).opacity, tall: e.getBoundingClientRect().height, waits: e.hasAttribute('data-unseen') }))(${boat(name, nth)}.parentElement)`
+    await js(ledge('Alba', 0) + ".scrollIntoView({ block: 'center' })"); await sleep(300)
+    // 68 from one to the next in 240, and each is 56 high: Fulmar comes at 352.
+    const at = async y => { await js(`${ledge('Alba', 0)}.scrollTop = ${y}`); await sleep(150); return js(look('Fulmar', 0)) }
+    const [low, half, mid, out] = [await at(100), await at(156), await at(260), await at(380)]
+    assert(low.seen < 0.01 && mid.seen === 1 && Math.abs(mid.tall - 56) < 0.1, JSON.stringify({ low, mid }))
+    // 42 of 294 on its way, which is 0.143 of it, or 0.476 of the first stop.
+    near(half.seen, 0.476, 0.03); near(half.tall, 56 * (0.8 + 0.2 * 0.476), 0.7)
+    assert(out.seen < 0.6 && out.seen > 0.2, JSON.stringify(out))
+    await js(ledge('Alba', 1) + ".scrollIntoView({ block: 'center' })"); await sleep(900)
+    assert.deepEqual([(await js(look('Alba', 1))).seen, (await js(look('Juno', 1))).waits], [1, true])
+    const come = await during(`['Juno', 'Linnet'].map(n => +getComputedStyle([...document.querySelectorAll('#app *')].filter(e => !e.children.length && e.textContent === n)[1].parentElement).opacity)`, async () => { await js(`${ledge('Alba', 1)}.scrollTop = 400`); await sleep(900) })
+    assert(come.some(([a, b]) => a > 0.05 && a < 0.95 && b < a), 'in turn ' + JSON.stringify(come))
+    assert.deepEqual(come.at(-1), [1, 1])
+    await js(`${ledge('Alba', 1)}.scrollTop = 0`); await sleep(200)
+    assert.deepEqual(await js(look('Juno', 1)).then(l => [l.seen, l.waits]), [1, false])
+    assert.deepEqual(await js('window.ui_web.page.dom.differs'), [])
+  },
   async 'a menu is beside its button, hears the arrows and goes with Escape'() {
     await go('Menu')
     await press(button('Note'))

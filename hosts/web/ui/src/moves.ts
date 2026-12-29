@@ -90,6 +90,9 @@ function takeTurns(turns: Turns, begins: string, all: Animation[][]) {
   some.forEach((plays, i) => { if (waits[i]) for (const a of plays) a.effect?.updateTiming({ delay: (a.effect.getTiming().delay ?? 0) + waits[i]! }) })
 }
 
+/** These are seen just now, side by side in `box`: they come in their turn, if that says so. */
+export function comeInTurn(how: string, who: Element[]) { const turns = readTurns(how); if (turns) takeTurns(turns, turns.begins, who.map(playing)) }
+
 export class Moves {
   readonly #shares: Shares
   #resized = false
