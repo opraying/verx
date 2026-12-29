@@ -8,6 +8,9 @@ repository. The MoonBit versions (`mbt-*`) are given up; do not port from them o
 - `gen/<platform>/` — generator source: for Apple, `gen/apple/objc2` reads the SDK headers and
   `gen/apple/bindgen` writes the packages. Generated are `bindings/apple/*/sdk/`,
   `package.blood` (but for `bloodobjc`) and `skipped.tsv`: never hand-edit, change the generator.
+- `verx`, the tool that makes, runs and packs apps, is a repository of its own, `verx-toolchain`, usually beside this one. It has copies of `core/updates`, `core/crossing`,
+  `guest/release` and `gen/android/hostgen`: change them here, then `scripts/shared.py take` there. Scripts here use the installed one or what `VERX` names, `scripts/verx.sh`.
+  What it has to know of the framework stands in `framework.json` and `guest/vm/natives.tsv`; `scripts/places.py check` holds the first to what is here.
 - `gen/emit` — what the generators of all systems share: names, the layout of a page, the folder and manifest of a package.
   All of them are one workspace, `gen/workspace.blood`.
 - `gen/apple/frameworks.tsv` — the frameworks there are bindings for, each after those it uses, and
@@ -69,7 +72,7 @@ repository. The MoonBit versions (`mbt-*`) are given up; do not port from them o
 - Check with `blood check` alone, never with the name of a package: with a name Blood reads the whole workspace, 13 seconds of processor or more, and keeps nothing of it, so
   each run costs that again. Alone it costs the same once, and then 0.3 seconds until the next new function, constant or file.
   Only when a `package.blood` was just changed is the whole one dear (400 seconds of processor): then the package first, and all of it before the merge. `docs/blood_issues/033-named-check-keeps-nothing.md`.
-- What leads to no binding (`core`, most of `ui`, `guest`, `toolchain`, `ui_gallery`: `scripts/near.py --list`) is checked and tested faster in a workspace without them: `scripts/near.py check`,
+- What leads to no binding (`core`, most of `ui`, `guest`, `ui_gallery`: `scripts/near.py --list`) is checked and tested faster in a workspace without them: `scripts/near.py check`,
   `scripts/near.py test ui/engine/taffy -k grid`. After a changed function 7 seconds of processor and 2 GB instead of 13 to 31 and 4; the first time 300. The whole `blood check` is still needed before a merge.
   Keep it so: such a package takes no dependency, not even for its tests, that leads to `bindings/`. A new test belongs to the lowest layer that owns the behaviour, with one more that shows it in the whole.
 - `cannot read safe package tree`: run `blood pkg fetch`. A conflict in `package.lock`: take the one of `main`, then `blood pkg update`.

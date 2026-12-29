@@ -7,4 +7,4 @@
 
 放在这里而不是下载：只有五个文件，编译器换版本时要能马上改。
 
-只有 `toolchain/picture_diff` 用它。
+只有 `vendor/picture_diff` 用它。

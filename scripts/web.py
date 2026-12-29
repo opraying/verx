@@ -131,23 +131,13 @@ def build(app, first=(), release=False):
     return out
 
 
-def verx_made():
-    """verx, compiled only if it is not as it was: the code may name a picture that verx has yet to give a name, and then nothing here compiles."""
-    verx, said, sum_ = f'{ROOT}/.scratch/web/verx', f'{ROOT}/.scratch/web/verx.sum', summed(pack.Packages(ROOT), 'verx')
-    if not os.path.exists(verx) or not os.path.exists(said) or open(said).read() != sum_:
-        run('blood', 'build', 'toolchain/verx/', '-o', verx)
-        with open(said, 'w') as f:
-            f.write(sum_)
-    return verx
-
-
 def pictures(app, out):
     """The pictures of the app and the list of them, as verx puts them into other apps. One without any has an empty list, so that no page asks for what is not there."""
     config = f'{ROOT}/{places.app(ROOT, app)}/verx.jsonc'
     if os.path.exists(config):
         with open(config, encoding='utf-8') as f:
             if '"resources"' in f.read():
-                run(verx_made(), 'assets', '-C', os.path.dirname(config), '-o', out)
+                run(places.verx(ROOT), 'assets', '-C', os.path.dirname(config), '-o', out)
                 return
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out)

@@ -244,7 +244,7 @@ BINDINGS = os.path.join(ROOT, "bindings", "windows")
 UPPER = os.path.join(ROOT, "hosts", "windows")
 SHARED = [places.place(ROOT, n) for n in ("colors", "platform", "fabric", "reactive", "reconciler", "taffy", "tailwind", "ui_core", "pixels", "ui_motion", "ui_work", "clipboard", "file_panel", "notices", "outward", "playing", "emblem", "webgpu", "device", "formats", "images", "identity", "location", "permissions", "sounds", "spoken", "pads", "around", "ui", "ui_host", "ui_pictures", "ui_windows", "canvas_trial", "http_trial", "lasting_trial", "updates", "app_updates")]
 # What is brought over there, and replaced each time.
-FOLDERS = ["apps", "e2e", "probes", "bindings", "caps", "core", "data", "fx", "fx_sys", "graphics", "guest", "hosts", "programs", "server", "ui", "vendor", "gen", "toolchain"]
+FOLDERS = ["apps", "e2e", "probes", "bindings", "caps", "core", "data", "fx", "fx_sys", "graphics", "guest", "hosts", "programs", "server", "ui", "vendor", "gen"]
 
 
 def twin():
@@ -471,28 +471,38 @@ def fetch_back(name, to):
     subprocess.run(["scp", "-q", "-r", "-o", "BatchMode=yes", host() + ":" + THERE.replace("\\", "/") + "/" + name, to], check=True)
 
 
+def verx_there():
+    """verx for Windows: the program that VERX_WINDOWS names, or that of the newest release of verx-toolchain."""
+    if os.environ.get("VERX_WINDOWS"):
+        return os.environ["VERX_WINDOWS"]
+    to = os.path.join(WORK, "verx")
+    shutil.rmtree(to, ignore_errors=True)
+    os.makedirs(to)
+    subprocess.run(["gh", "release", "download", "--repo", "opraying/verx-toolchain", "--pattern", "verx-windows-x64.tar.gz", "--dir", to], check=True)
+    subprocess.run(["tar", "-xzf", os.path.join(to, "verx-windows-x64.tar.gz"), "-C", to, "verx.exe"], check=True)
+    return os.path.join(to, "verx.exe")
+
+
 def updates():
     """verx over there makes the versions of e2e/updates, and scripts/windows/updates.ps1 has the app go through them."""
-    known, verx, open_ = near.packages(), [], ["verx"]
-    while open_:
-        name = open_.pop()
-        if name in known and known[name][0] not in verx:
-            verx.append(known[name][0])
-            open_ += known[name][1]
-    trial = "e2e/updates"
-    sync(more=[p for p in verx if p not in SHARED] + [trial + "/app", trial + "/cmd/windows"])
+    trial, verx = "e2e/updates", verx_there()
+    sync(more=[trial + "/app", trial + "/cmd/windows"])
     # verx looks whether all that verx.jsonc names is there, and packs only what it is asked for.
     os.makedirs(os.path.join(COPY, trial, "cmd", "macos"), exist_ok=True)
     for name in ("verx.jsonc", "updates.keys", "cmd/macos/package.blood"):
         shutil.copy(os.path.join(ROOT, trial, name), os.path.join(COPY, trial, name))
     send_all()
-    send(os.path.join(ROOT, "scripts", "windows", "updates.ps1"))
+    send(os.path.join(ROOT, "scripts", "windows", "updates.ps1"), verx)
     return there(FETCH + f"powershell -NoProfile -ExecutionPolicy Bypass -File {THERE}\\updates.ps1")
 
 
 # Libraries that stand for many others, and need a newer Windows or another kind of program.
 UMBRELLAS = re.compile(r"^(onecore|windowsapp|windowscore|mincore|gdi32full|user32p|kernelbase|ntstc|wdmsec|.*_downlevel|.*_apiset)")
 USUAL = ["kernel32", "user32", "gdi32", "advapi32", "ole32", "oleaut32", "shell32", "shlwapi", "shcore", "comctl32", "synchronization", "version", "powrprof", "psapi", "dbghelp", "userenv"]
+
+
+# Libraries that Microsoft has for one processor only. A package that asks for one cannot be linked for the other, so what is in them stays out.
+NOT_ON_ARM = ("d3dcsx", "infocardapi")
 
 
 def libraries():
@@ -513,7 +523,9 @@ def libraries():
     order = [n for n in USUAL if n in have] + sorted(n for n in have if n not in USUAL and not UMBRELLAS.match(n))
     out = []
     for symbol, library in sorted(set(map(tuple, asked))):
-        if symbol not in have.get(library, ()):
+        if library in NOT_ON_ARM:
+            out.append(symbol + "\t")
+        elif symbol not in have.get(library, ()):
             out.append(symbol + "\t" + next((n for n in order if symbol in have[n]), ""))
     with open(os.path.join(ROOT, "gen", "windows", "libraries.tsv"), "w") as f:
         f.write("# Symbols that are not in the library the metadata names: the one that has them, or none at all.\n# Written by scripts/windows.py libraries.\n")

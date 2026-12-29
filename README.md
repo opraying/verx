@@ -47,18 +47,18 @@ Not every system has every part yet; the guides say where something is missing.
 
 ## Try it
 
-You need a Mac with Xcode and Blood 0.0.25.
+You need a Mac with Apple Silicon and Xcode.
 
 ```sh
-git clone https://github.com/opraying/verx && cd verx
-blood build verx.main -o out/verx      # the tool
+curl -fsSL https://verx.app/install.sh | sh     # the tool, and Blood if you have none
 
-out/verx run -C apps/gallery           # every component, in one app
-out/verx new apps/hello                # an app of your own
-out/verx dev -C apps/hello             # opens it, and again whenever you save
+verx new hello                                  # a repository of your own, with an app in it
+verx dev -C hello                               # opens it, and again whenever you save
 ```
 
-`out/verx doctor` says what is missing on your machine, for the other systems too.
+`verx doctor` says what is missing on your machine, for the other systems too. The tool is a repository of its own, [verx-toolchain](https://github.com/opraying/verx-toolchain).
+
+To see every component in one app, clone this repository and say `verx run -C apps/gallery`.
 
 ## Learn more
 
