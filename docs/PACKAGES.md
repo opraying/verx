@@ -44,7 +44,7 @@
 ## 新建一个包
 
 1. 选目录：按 [LAYERS.md](LAYERS.md) 的“目录”放进它那一层；能运行的放 `apps/`、`e2e/` 或 `probes/`。
-2. 写 `package.blood`：首行说明它做什么、从哪个 MBT 包来；测试单独一个 `Batch`。中立包写明 `caps: []`。照抄 `ui/engine/colors/package.blood` 即可。
+2. 写 `package.blood`：首行说明它做什么。**不写 `batches`**：里面的路径从工作区的根写起，框架放进别人的仓库就不对了；不写时 `*_tests.blood` 自己就是测试。中立包写明 `caps: []`。照抄 `ui/engine/colors/package.blood` 即可。
 3. 工作区用通配登记，不用改 `workspace.blood`（`caps/` 有第一个包时加上 `"caps/*"`）。
 4. 包名不能和 Blood 自带的重名，例如 `ui`、`motion`。
 5. `blood check`、`blood test`、`blood lint` 通过后再提交，`git add` 写明路径。

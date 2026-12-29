@@ -21,7 +21,7 @@ tools of Visual Studio with an SDK, and a clang on its path or llvm-mingw from w
 is the right one, and otherwise put beside the rest. Programs with windows run in the session of whoever is logged in there.
 WINDOWS_TAGS picks tests of the packages that need a screen by their tag; "plain" are those without one.
 
-Every checkout has its own folder there, so that nobody writes over the work of another: D:\\Workspace\\blood-objc for the
+Every checkout has its own folder there, so that nobody writes over the work of another: D:\\Workspace\\verx for the
 main one, and .scratch\\NAME in it for a worktree in .scratch/NAME. All this goes to .scratch\\windows in that folder, as here,
 and touches nothing else. WINDOWS_DIR names another folder.
 """
@@ -250,7 +250,7 @@ FOLDERS = ["apps", "e2e", "probes", "bindings", "caps", "core", "data", "fx", "f
 def twin():
     """The folder over there that stands for this checkout."""
     above, name = os.path.split(ROOT)
-    return "D:\\Workspace\\blood-objc" + (f"\\.scratch\\{name}" if os.path.basename(above) == ".scratch" else "")
+    return "D:\\Workspace\\verx" + (f"\\.scratch\\{name}" if os.path.basename(above) == ".scratch" else "")
 
 
 THERE = os.environ.get("WINDOWS_DIR", twin()) + "\\.scratch\\windows"

@@ -52,11 +52,14 @@
 
  `workspace.blood` 用通配（`"caps/*"`、`"hosts/apple/*"` 等；Blood 不支持 `bindings/*/*`，也不把没有 `package.blood` 的目录当错），新建包不用再登记；`apps/`、`e2e/`、`probes/` 里的要逐个写上（应用的各系统入口在自己的 `cmd/` 里）。
 
-包之间按名字引用，不按路径；搬目录只需改每个 `package.blood` 里的 `include`。
+包之间按名字引用，不按路径；所以搬目录不用改包。`package.blood` 里不写 `batches`，它的路径从工作区的根写起。
 
-## 单独发布
+## 放进别人的仓库
 
-不需要拆仓库。纯 Blood 的包打一个 Git tag 即可，别人用 `github:owner/repo@tag` 加 `--path` 指向子目录。前提是每个包只依赖上表允许的包。
+框架整个放在使用者仓库的 `framework/` 里，它的包写成 `"framework/ui/*"` 这样的成员。要写哪些、要给什么权限、最少要哪一版 `verx`，都在根目录的 `framework.json`；加了新的一层目录，那里也要加。
+`scripts/newcomer.py` 照一个新用户的样子走一遍：新仓库、新应用、检查、测试、构建。`apps/` 里的应用证明不了这件事，它们是我们自己工作区的成员。
+
+**只要一个纯 Blood 的包时，**纯 Blood 的包打一个 Git tag 即可，别人用 `github:owner/repo@tag` 加 `--path` 指向子目录。前提是每个包只依赖上表允许的包。
 
 **绑定不能这样引用。** 2026-12-23 实测，Blood 0.0.19 不允许外部包使用 `std.Unsafe`，写授权也不行，我们的绑定因此编译不过。能用的办法是把绑定放进使用者自己的工作区（复制或 Git submodule），并在 `workspace.blood` 里登记：`members: ["app", "vendor/apple/*"]`。这样只需写 `allow_ffi: true`，已编译并运行通过。依赖绑定的包（如 `ui_appkit`）也一样。
 
