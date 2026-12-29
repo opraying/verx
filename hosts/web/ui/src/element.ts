@@ -255,7 +255,6 @@ function common(n: Node, a: Record<string, string>, tag: string) {
   if (p.selected) a['data-selected'] = ''
   if (p.disabled && tag !== 'button') a['aria-disabled'] = 'true'
   if (p.__modal) a['aria-modal'] = 'true'
-  if (p.__announce) a['aria-live'] = 'polite'
   const place = text(p.__place).split(' ')
   if (place.length === 3 && place[2] === '0') a['aria-rowindex'] = place[0]!
   else if (place.length >= 2) { a['aria-posinset'] = num(Number(place[0])); a['aria-setsize'] = num(Number(place[1])) }

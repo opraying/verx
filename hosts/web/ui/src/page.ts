@@ -1,6 +1,7 @@
 // The turns of an app: what happened goes in, and what it declares comes out and is shown.
 import { Dom } from './dom.ts'
 import { jump } from './jumps.ts'
+import { Aloud } from './aloud.ts'
 import { Asks } from './asks.ts'
 import { type Context, page, type UiHostPixels, inLine } from './element.ts'
 import { Drags } from './drags.ts'
@@ -98,6 +99,7 @@ export class Page {
   #jobs = new Map<string, number>()
   #holds = false
   readonly #asks: Asks
+  readonly #aloud: Aloud
   readonly #moves: Moves
   readonly #waits: Unseen
   readonly ground: Ground
@@ -158,6 +160,7 @@ export class Page {
     worker.failed = why => this.#failed(`work.js: ${why}`)
     if (!('popover' in HTMLElement.prototype) || !CSS.supports('color', 'color-mix(in oklab, red, blue)')) told(this.#over, OLD)
     this.#asks = new Asks(this)
+    this.#aloud = new Aloud(ground)
     this.#embeds = new Embeds(this)
     this.#owns = new Owns(this, this.#belongings)
     this.layers = new Layers(this)
@@ -391,6 +394,7 @@ export class Page {
     this.#moves.after(this.dom.at, specs)
     this.#waits.look()
     this.layers.look(this.tree, had, this.#asks.look(this.tree))
+    this.#aloud.look(this.tree, this.dom.taken)
     this.#embeds.look(this.tree)
     this.#owns.look(this.tree)
     this.hauls.look(this.tree, this.#courses)

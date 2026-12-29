@@ -1,0 +1,35 @@
+// `Ui.announces`: words that a screen reader says without being asked. They are not on the page, so they get a place of their own beside the app that is read whenever it changes. The node itself is no
+// such place: everything that changes in it would be read, and for a page that is all there is.
+import type { Ground } from './ground.ts'
+import { type Node, text } from './tree.ts'
+
+/** Until then an empty place has been seen empty: the same words once more are news only so. In milliseconds. */
+const EMPTY = 60
+
+export class Aloud {
+  readonly #place = document.createElement('div')
+  #was = new Map<bigint, string>()
+  #wait: ReturnType<typeof setTimeout> | undefined
+  #words: string[] = []
+
+  constructor({ root, ends }: Ground) {
+    this.#place.setAttribute('aria-live', 'polite')
+    Object.assign(this.#place.style, { position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap', pointerEvents: 'none' })
+    root.after(this.#place)
+    ends.addEventListener('abort', () => { clearTimeout(this.#wait); this.#place.remove() })
+  }
+
+  /** `quiet`: it was on the page already, and is read with that. */
+  look(tree: Node, quiet: boolean) {
+    const now = new Map<bigint, string>()
+    const walk = (n: Node) => { const said = text(n.props.__announce); if (said) now.set(n.uid, said); n.kids.forEach(walk) }
+    walk(tree)
+    const fresh = quiet ? [] : [...now].filter(([uid, said]) => this.#was.get(uid) !== said).map(([, said]) => said)
+    this.#was = now
+    if (!fresh.length) return
+    this.#words.push(...fresh)
+    this.#place.textContent = ''
+    clearTimeout(this.#wait)
+    this.#wait = setTimeout(() => { this.#place.textContent = this.#words.join('. '); this.#words = [] }, EMPTY)
+  }
+}
