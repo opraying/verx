@@ -69,6 +69,8 @@ void blood_objc_stop(bool *at) { if (at) *at = true; }
 // blocks of all types: the caller declares it with those of the block.
 #if defined(__arm64__)
 __attribute__((naked)) void blood_objc_call_block(void) { __asm__("ldr x16, [x0, #16]\n br x16"); }
+#elif defined(__x86_64__)
+__attribute__((naked)) void blood_objc_call_block(void) { __asm__("jmpq *16(%rdi)"); }
 #else
-#error "bloodobjc needs an Apple silicon Mac"
+#error "bloodobjc has no way to call a block on this processor"
 #endif

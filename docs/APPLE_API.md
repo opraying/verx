@@ -33,7 +33,7 @@ manager.get().remove_item_at_path(path.get())?      // fails { objc.CocoaError }
 12. **一份包给所有有这个框架的系统用**，名单在 `gen/apple/frameworks.tsv`。只有部分系统才有的接口，签名里要说明是哪些系统，见“iOS 和其他系统”。已弃用的写明原因。
 
 13. **C 的对象也是类。** 有 `…GetTypeID` 的（`CGPathRef`、`CGColorRef` 等）和 Objective-C 对象一样用 `Owned` 管理，相关函数是它的方法：`CGPathAddLineToPoint(path, …)` 是 `path.get().add_line_to_point(…)`。名字里有 `Create`、`Copy` 的，返回值归调用方。`CFStringRef`、`CFArrayRef` 等就是 `NsString`、`NsArray`。`const CGAffineTransform *` 写作 `Option<CgAffineTransform>`，`.None` 是不变换。
-14. **每个系统的头文件各读一遍再合并**，枚举值取 Apple 芯片上的。`NSTextAlignment` 和 `NSImageResizingMode` 在 Intel Mac 上数值不同，所以这套绑定目前不支持 Intel。
+14. **每个系统的头文件各读一遍再合并**，枚举值取 Apple 芯片上的。AppKit 的 `NSTextAlignment` 和 `NSImageResizingMode` 在 Intel Mac 上各有两个值对调，`to_raw`、`from_raw` 按处理器取（`gen/apple/bindgen/enums.blood` 的 `swapped_on_intel`）。返回大结构体的调用由 Blood 自己处理（`objc_msgSend_stret`）。
 
 15. **方法除结果外还写出的值**：数字和结构体的参数写作 `mut x: T`（`color.get().get_red_green_blue_alpha(mut r, mut g, mut b, mut a)`），传入的值方法也看得到；对象跟结果一起返回：`let (found, text) = scanner.get().scan_string(…)`。要写进一整个数组的见下一条。
 
