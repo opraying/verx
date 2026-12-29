@@ -47,7 +47,7 @@ const TAGS: Record<string, string> = {
   'heading:1': 'h1', 'heading:2': 'h2', 'heading:3': 'h3', 'heading:4': 'h4', 'heading:5': 'h5', 'heading:6': 'h6',
   'landmark:main': 'main', 'landmark:nav': 'nav', 'landmark:header': 'header', 'landmark:footer': 'footer', 'landmark:aside': 'aside', 'landmark:section': 'section', 'landmark:article': 'article', 'landmark:search': 'search',
 }
-const ROLES = new Set('alert alertdialog application article cell checkbox columnheader combobox dialog feed figure form grid gridcell group heading img link list listbox listitem log main menu menubar menuitem menuitemcheckbox menuitemradio meter navigation none note option presentation progressbar radio radiogroup region row rowgroup rowheader scrollbar search searchbox separator slider spinbutton status switch tab table tablist tabpanel term textbox timer toolbar tooltip tree treegrid treeitem'.split(' '))
+const ROLES = new Set('alert alertdialog application article banner cell checkbox columnheader combobox complementary contentinfo dialog feed figure form grid gridcell group heading img link list listbox listitem log main menu menubar menuitem menuitemcheckbox menuitemradio meter navigation none note option presentation progressbar radio radiogroup region row rowgroup rowheader scrollbar search searchbox separator slider spinbutton status switch tab table tablist tabpanel term textbox timer toolbar tooltip tree treegrid treeitem'.split(' '))
 /** What a button may hold in html: no blocks, and nothing that is pressed itself. */
 const PHRASE = new Set(['span', 'svg', 'img', 'progress', 'video', 'canvas'])
 
