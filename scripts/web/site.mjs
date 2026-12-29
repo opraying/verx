@@ -91,6 +91,16 @@ await run(b, {
       assert.ok(names.length && names.every(Boolean), `${to}: ${JSON.stringify(names)}`)
     }
   },
+  'pages that do not fit are fewer, and never on a second line': async () => {
+    const seen = "[...document.querySelectorAll('#app [role=navigation] button')].filter(e => /^(Prev|Next|\\d+)$/.test(e.textContent)).map(e => e.parentElement).slice(0, 1).flatMap(e => [...e.closest('[role=navigation]').querySelectorAll('span')]).filter(e => e.checkVisibility()).map(e => [e.textContent, Math.round(e.getBoundingClientRect().y + e.getBoundingClientRect().height / 2)])"
+    for (const [width, wanted] of [[1440, 'Prev 1 … 3 4 5 6 Next'], [420, 'Prev 1 … 3 4 5 6 Next'], [360, 'Prev 1 … 4 … 6 Next'], [280, 'Prev 4 / 6 Next']]) {
+      await b.tell('Emulation.setDeviceMetricsOverride', { width, height: 900, deviceScaleFactor: 1, mobile: false })
+      await b.tell('Page.navigate', { url: url + 'docs/components/pagination' }); await at('/docs/components/pagination'); await same('pagination')
+      const all = await js(seen)
+      assert.equal(all.map(x => x[0]).join(' '), wanted, `${width}`); assert.ok(Math.max(...all.map(x => x[1])) - Math.min(...all.map(x => x[1])) < 6, `${width}: ${JSON.stringify(all)}`)
+    }
+    await b.tell('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false })
+  },
   'an example that was shown in another design is in that of the site again': async () => {
     await b.tell('Page.navigate', { url: url + 'docs/components/button' }); await at('/docs/components/button')
     const looks = "(() => { const g = document.querySelector('#app [role=group][aria-label=\"Example that runs\"]'), e = [...g.querySelectorAll('button')].find(e => /Save/.test(e.textContent)); const s = getComputedStyle(e); return [s.backgroundColor, s.borderRadius, s.fontFamily.split(',')[0]].join(';') })()", was = await js(looks)
