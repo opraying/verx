@@ -26,10 +26,16 @@ class Part {
     this.tried = new Promise(done => { this.missed = done; void this.there.then(() => done()) })
   }
 }
-export async function brought(url: string, priority: 'high' | 'low'): Promise<WebAssembly.Module> {
-  const got = await fetch(url, { priority })
-  if (!got.ok) throw new Error(String(got.status))
-  return WebAssembly.compileStreaming(got)
+export async function brought(url: string, priority: 'high' | 'low', tries = 2): Promise<WebAssembly.Module> {
+  try {
+    const got = await fetch(url, { priority })
+    if (!got.ok) throw new Error(String(got.status))
+    return await WebAssembly.compileStreaming(got)
+  } catch (e) {
+    // It fails now and then where the page before was left while it loaded the same file, and does not a second time.
+    if (tries === 1) throw e
+    return brought(url, priority, tries - 1)
+  }
 }
 /** What a thread that loads says. */
 interface Loaded { brought: string, of: WebAssembly.Module | null }
