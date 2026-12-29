@@ -26,7 +26,7 @@
                                              repeated with .scratch/pack/GalleryTwin/GalleryTwin .scratch/pack/GalleryTwin/files/gallery.wasm broken FROM 1 PAGE
                                              Then the same with what two pages want of the GPU (`broken-gpu` in place of `broken`)
     scripts/guest.py own                     a guest that shows a PDF with the PDFView of this Mac, without a window: a control the app allows, one it does not, and values that are refused or damaged
-    scripts/guest.py app --profile FILE      the gallery with the guests, for a device, by scripts/pack.py: .scratch/pack/Gallery/Gallery.app
+    scripts/guest.py app --profile FILE      the gallery with the guests, for a device, by verx: .scratch/guest/ios-arm64/Gallery.app
     scripts/guest.py mac                     the gallery of this Mac with the guests: "UI Playground", opened on their page
     scripts/guest.py phone UDID [ROUNDS]     cold starts there, one new process for each line. Nobody else may be using the gallery there
 
@@ -49,6 +49,7 @@ import threading
 import time
 from collections import Counter
 
+import apple
 import pack
 import places
 
@@ -545,8 +546,12 @@ def asm(wanted):
 def app(profile_file):
     for g in GUESTS:
         packed(g)
-    others = [f'{FILES}/guest_{g}.{end}' for g in GUESTS for end in ('wasm', 'kept', 'print')]
-    made('apps/gallery/cmd/ios').make('ios', ['--release', '--device', '--profile', os.path.abspath(profile_file)], others)
+    subprocess.run([places.verx(ROOT), 'pack', '-C', WORKSPACE + '/apps/gallery', '-t', 'ios-arm64', '-f', 'app', '--release', '-o', OUT], env=dict(os.environ, BLOOD_CALLS='off'), check=True)
+    made = OUT + '/ios-arm64/Gallery.app'
+    # As in mac(): the guests are files of this trial, and the signature is over them too.
+    shutil.copytree(FILES, made, dirs_exist_ok=True)
+    apple.sign(made, os.path.abspath(profile_file))
+    print(made)
 
 
 def mac():
