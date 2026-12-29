@@ -27,7 +27,7 @@ import { Layers } from './layers.ts'
 import { hasOwn, Owns } from './own.ts'
 import { Moves } from './moves.ts'
 import { Moors } from './moors.ts'
-import { Unseen } from './unseen.ts'
+import { isNear, Unseen } from './unseen.ts'
 import { bytes, Late, type Said } from './late.ts'
 import { file, render, sizes } from './picture.ts'
 import { items, type Node, readTree, text } from './tree.ts'
@@ -477,7 +477,7 @@ export class Page {
       const inner = e.clientHeight, offset = e.scrollTop
       // Without what a transform does to it, as the app reckons.
       const { width, height } = e instanceof HTMLElement ? sizeOf(e) : e.getBoundingClientRect()
-      return [{ uid, width, height, inner, offset, goal: null, smooth: false, end: offset + inner >= e.scrollHeight - 1, near: false }]
+      return [{ uid, width, height, inner, offset, goal: null, smooth: false, end: offset + inner >= e.scrollHeight - 1, near: isNear(e) }]
     })
     const focus = this.dom.spec(focusIn(this.dom.root))?.uid
     return { around: this.#around(), holds_boxes: true, seen, berths: this.hauls.berths(), selections: [], gateways: this.#taken ? this.#gates : [], focus: focus ? this.way(focus).map(h => h.uid) : [], grip: this.drags.grip === null ? [] : this.way(this.drags.grip).map(h => h.uid),
