@@ -31,7 +31,7 @@ To ask a yes or no question use an [Alert](/docs/components/alert). For somethin
 | `Enter` | In a field: answers `.Submit`. |
 | `Escape` | Answers `.Close`. |
 
-The role is `dialog`. The title is visible text, but it is not yet the accessible name of the dialog. After closing, the focus returns to where it was.
+The role is `dialog`. The title is its accessible name. After closing, the focus returns to where it was.
 
 ## Platform differences
 
