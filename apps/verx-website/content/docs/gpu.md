@@ -2,9 +2,9 @@
 title: GPU and shaders
 category: Interface
 order: 8
-description: WebGPU on every native system, and shaders that the compiler checks.
+description: WebGPU on every system and in browsers that have it, and shaders that the compiler checks.
 ---
-There is one API for the GPU, that of WebGPU, and shaders are WGSL. It is Metal on the systems of Apple, Direct3D 12 on Windows and Vulkan elsewhere.
+There is one API for the GPU, that of WebGPU, and shaders are WGSL. It is Metal on the systems of Apple, Direct3D 12 on Windows, Vulkan on Linux and Android, and in a browser its own WebGPU.
 
 ## A view
 
