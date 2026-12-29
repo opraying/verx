@@ -12,7 +12,7 @@
 - 各处都要读、谁也不改的值不用一层层传：外面 `u.give(Shop { currency: "EUR" }) { mut u => … }`，里面哪一层都能 `u.given<Shop>()`。按类型找，最里面的一个算；`unless_same` 会把它算进去。值要小，每问一次就读一次。只有一个组件要的还是写成参数。
 - 整块停用用 `u.disabled_within(m.sending) { mut u => … }`，相当于浏览器的 `fieldset disabled`：里面的按钮、输入框、菜单、滑块都停用，自己说 `disabled(false)` 也没用。画法不同的控件用 `u.is_disabled_here()` 问。
 - 一页要等几样东西时，各部分自己说没到：`fail ui_kit.NotYet {}`，外面 `u.whole` 接住，换成 `ui_kit.waits(mut u) { … 占位 … }`；占位过一会儿才出现。只等一样东西时 `ui_kit.loading` 更短。
-- 一个应用能做的事写成一份 `Vec<ui_kit.Command>`：`command_keys` 让里面的快捷键生效，`command_menu` 按 id 挑出菜单的行，`command_palette` 搜它，`shortcut_sheet` 列出所有快捷键。停用、改名、改键都只改一处。
+- 一个应用能做的事写成一份 `Vec<ui_kit.Command>`：`command_keys` 让里面的快捷键生效，`command_menu` 按 id 挑出菜单的行，`command_palette` 搜它（几百条以内；几千条、或由应用自己去找的，用 `command_search`：输入交给应用，只画看得见的行），`shortcut_sheet` 列出所有快捷键。停用、改名、改键都只改一处。
 - 随应用带的图片放在应用的 `assets/` 里，写 `u.asset(reader_assets.logo, "w-24")`。名字由 `verx` 生成，写错编译不过。
   - 大小按点数声明，文件没读到之前就占好位置；用哪个倍数的文件由屏幕决定，换屏幕会跟着换。
   - 应用在窗口上说文件在哪里：`app.scene.assets = ui_host.Assets.read(文件夹, assets.json 的内容)?`。没有的名字不显示，`u.arrived()` 得到 `.Failed`，`Scene.problems` 记一句。
@@ -191,6 +191,8 @@ if u.scrolling() is .Some(s) { if s.going { … } else { msg = .Some(.KeepPlace(
 
 `u.scrolling()` 说的是整个一段：从动之前的位置开始，到停下为止，手指、滚轮、按键、`scroll-smooth` 都算。手指按住不动、松手后的惯性、滑去吸附点、半路又被手指接住，都还是同一段；0.15 秒没有动静才算停。应用直接跳过去的（没有 `scroll-smooth` 的 `scroll_to`）没有开始和停下，只有 `u.scrolled()` 会说。整个滚动区没了，就不会再说停下。
 
+**直接放在 `u.scroll` 里的东西不会被压扁**，该多高就多高，不用写 `shrink-0`；放不下就滚动。窗口里和网页里一样。
+
 **滚动时视图不一定重跑。** 只有视图问过的东西变了才重跑：列表要露新行，`u.at_end()`、`u.near_end()`、`u.top_header()`（带组头的列表停在哪一组）变了，或者写了 `u.scrolled()`。所以别指望靠滚动顺带更新视图里直接读的时钟、随机数；要按时更新的，写 `u.every()`。
 
 ## 放大、缩小
@@ -297,6 +299,7 @@ let app = ui.window(ui_rewind.watch(Model.start()), 390.0, 800.0, 3.0)
 - 这一块是什么用 `u.role("…")`，写 ARIA 的名字；叫什么用 `u.label("…")`。页面的几大块（`banner`、`navigation`、`main`、`complementary`、`contentinfo`、`search`、`form`、`region`）写上，读屏的人能在它们之间跳。
 - **只是好看的**（底纹、再写一遍的大字、会动的背景）写 `u.decoration()`：它和里面的一切都不念。里面不要有能按的。网页、GTK、Windows、安卓、iOS 和 Mac 都认。
 - **代表一个数的**用 `u.range(值, 低, 高, 步)`。数后面有单位，或者数说不清楚时，再写 `u.value_said("40 %")`：读屏念它，不念数。`ui_kit.slider` 写了 `unit`、`places` 或 `says` 就自己带上。Windows 的读屏先念数，再念它。
+- **不等人问就念的**（存好了、出错了、到了哪一页）写 `u.announces("Saved")`。网页上它在应用旁边一个看不见的地方，只念这一句；写它的那一块里别的东西变了不念。
 - 自己起名字的属性（`u.prop`）网页不认识：`ui_site.write` 照样写出页面，`Written.skipped` 说是哪几个。
 
 ## 深色和浅色
@@ -304,6 +307,7 @@ let app = ui.window(ui_rewind.watch(Model.start()), 390.0, 800.0, 3.0)
 - `Themes.window` 和 `window_as` 的 `dark` 写 `.None`，就跟着系统。应用写了 `.Some`，就由应用定，别的都不算。
 - **给用户一个按钮**：`todo.tone(.Other)`，换成眼前没有的那一种；菜单里分三项就写 `.System`、`.Light`、`.Dark`。模型里不用记，两种画面不同的地方写 `dark:`（月亮写 `dark:hidden`，太阳写 `hidden dark:flex`）。
 - **网页**由浏览器记住，同一个地址下所有的页都算，别的标签页也跟着换。重新打开时，画出第一笔以前就已经对了，预先写好的页也一样。嵌在别人网页里的（`<blood-app>`）只管到那一页关上。
+- **图表**：应用不知道是深是浅时用 `ui_charts.Colors.either(设计)`，两种都画好，看见合适的那一种，和 `dark:` 一样；知道的写 `Colors.of(设计, dark)`，只画一次。`ui_o11y` 的图还要由应用说。
 - **自己的窗口里**只管到应用退出。要一直记着，就和别的设置一起存，启动时再说一次。
 
 ## 一起发送的几个字段

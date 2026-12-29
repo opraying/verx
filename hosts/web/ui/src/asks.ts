@@ -1,5 +1,6 @@
 // What a node asks for once, when it appears or when the prop comes on: to be seen, to have the focus, to begin at its end.
 import type { Page } from './page.ts'
+import { jump } from './jumps.ts'
 import { type Node, text } from './tree.ts'
 
 const STOPS = 'input:not(:disabled),textarea:not(:disabled),select:not(:disabled)'
@@ -40,7 +41,7 @@ export class Asks {
       }
       if (e && p.__tail) {
         tails.add(n.uid)
-        if (this.#tails.get(n.uid) ?? p.__tail === 'opens') e.scrollTop = e.scrollHeight
+        if (this.#tails.get(n.uid) ?? p.__tail === 'opens') jump(e, () => { e.scrollTop = e.scrollHeight })
         this.#tails.set(n.uid, atEnd(e))
       }
       // One without a file, and one that a server wrote and that was there before the app.
@@ -92,7 +93,7 @@ function show(e: Element, across: boolean, margin: number, at: number | null) {
     const [from, size, start, all] = across ? [own.left, own.width, room.left, up.clientWidth] : [own.top, own.height, room.top, up.clientHeight]
     const before = from - start - margin, after = before + size + 2 * margin - all
     const by = at !== null ? before - at * (all - size - 2 * margin) : before < 0 ? before : after > 0 ? Math.min(after, before) : 0
-    if (by) up.scrollBy(across ? { left: by } : { top: by })
+    if (by) jump(up, () => up.scrollBy(across ? { left: by } : { top: by }))
     return
   }
 }

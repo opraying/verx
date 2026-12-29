@@ -1,5 +1,7 @@
 // The turns of an app: what happened goes in, and what it declares comes out and is shown.
 import { Dom } from './dom.ts'
+import { jump } from './jumps.ts'
+import { Aloud } from './aloud.ts'
 import { Asks } from './asks.ts'
 import { type Context, page, type UiHostPixels, inLine } from './element.ts'
 import { Drags } from './drags.ts'
@@ -97,6 +99,7 @@ export class Page {
   #jobs = new Map<string, number>()
   #holds = false
   readonly #asks: Asks
+  readonly #aloud: Aloud
   readonly #moves: Moves
   readonly #waits: Unseen
   readonly ground: Ground
@@ -157,6 +160,7 @@ export class Page {
     worker.failed = why => this.#failed(`work.js: ${why}`)
     if (!('popover' in HTMLElement.prototype) || !CSS.supports('color', 'color-mix(in oklab, red, blue)')) told(this.#over, OLD)
     this.#asks = new Asks(this)
+    this.#aloud = new Aloud(ground)
     this.#embeds = new Embeds(this)
     this.#owns = new Owns(this, this.#belongings)
     this.layers = new Layers(this)
@@ -390,6 +394,7 @@ export class Page {
     this.#moves.after(this.dom.at, specs)
     this.#waits.look()
     this.layers.look(this.tree, had, this.#asks.look(this.tree))
+    this.#aloud.look(this.tree, this.dom.taken)
     this.#embeds.look(this.tree)
     this.#owns.look(this.tree)
     this.hauls.look(this.tree, this.#courses)
@@ -422,7 +427,7 @@ export class Page {
       else if (w.is === 'ScrollTo') this.#asks.scrollTo(w[0], w[1], w[2])
       else if (w.is === 'ScrollToRow') this.#toRow(w[0], w[1], f.lists)
       else if (w.is === 'Select') this.#asks.select(w[0], Number(w[1]), Number(w[2]))
-      else if (w.is === 'Scroll') this.dom.at.get(w[0])?.scrollTo({ top: w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })
+      else if (w.is === 'Scroll') { const e = this.dom.at.get(w[0]); if (e) jump(e, () => e.scrollTo({ top: w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })) }
       else if (w.is === 'Browse') this.#embeds.browse(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Film') this.#embeds.film(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Render') void render(this.ground.top, w[1], w[2], w[3], w[4]).then(got => this.poke({ is: 'Heard', 0: { is: 'Rendered', 0: w[0], 1: got } }))
@@ -445,7 +450,7 @@ export class Page {
     const uid = this.#asks.named(id), e = uid === undefined ? undefined : this.dom.at.get(uid)
     if (uid === undefined || !e) console.warn(`nothing has the id "${id}" to scroll`)
     else if (lists.includes(uid)) this.poke({ is: 'Rows', 0: uid, 1: to })
-    else if (to.is === 'End') e.scrollTo({ top: e.scrollHeight, behavior: 'auto' })
+    else if (to.is === 'End') jump(e, () => e.scrollTo({ top: e.scrollHeight, behavior: 'auto' }))
     else console.warn(`"${id}" is no list, so it has no rows to scroll to`)
   }
 
