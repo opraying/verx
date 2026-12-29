@@ -19,3 +19,9 @@ export function at(name: string, files: URL, { of, apart }: Marks): URL {
   if (mark) to.search = 'v=' + mark
   return to
 }
+
+/** The folder of the app that a script of ours lies in, and whether by what is in it. What the app keeps in the browser goes by that folder, so it is the same for every version. */
+export function folderOf(script: string): { files: URL, apart: boolean } {
+  const url = new URL(script), apart = /\/f\/[0-9a-f]{16}\/[^/]*$/.test(url.pathname)
+  return { files: new URL(apart ? '../../' : '.', url), apart }
+}

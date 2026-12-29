@@ -39,7 +39,7 @@ PAGE = """<!doctype html>
 <link rel="preload" as="fetch" crossorigin href="%s">
 <link rel="preload" as="fetch" crossorigin href="%s">
 <div id="app"></div>
-<script type="module" src="%s" data-app="app.wasm"%s data-marks='%s'></script>
+<script type="module" src="%s" data-app="app.wasm" data-marks='%s'></script>
 </html>
 """
 
@@ -127,7 +127,7 @@ def build(app, first=(), release=False):
     # Only now they are as they stay. The page says of each file what is in it, and the script for the pages of others has nobody else to say it.
     marks = {name: mark(f'{out}/{name}') for name in ('app.wasm', 'web_kit.wasm', 'work.js')}
     # A server gives a file under a mark only if that is in it. A host of plain files cannot: there each lies in a folder of its own.
-    apart = not writes_pages(app)
+    apart = not part(app, 'server')
     bundle(out, app, marks, ('embed',), apart)
     front(out, app, marks, apart)
     if apart:
@@ -287,7 +287,7 @@ def front(out, app, marks, apart):
     all_ = {**marks, 'ui_web.js': mark(out + '/ui_web.js')} if marks else {}
     at = [f'/f/{all_[name]}/{name}' if apart else f'/{name}' + (f'?v={all_[name]}' if all_ else '') for name in ('app.wasm', 'web_kit.wasm', 'ui_web.js')]
     with open(out + '/index.html', 'w') as f:
-        f.write(PAGE % (app, *at, ' data-from="/"' if apart else '', json.dumps(marks)))
+        f.write(PAGE % (app, *at, json.dumps(marks)))
 
 
 def bundle(out, app, marks={}, only=('main', 'embed', 'work'), apart=False):

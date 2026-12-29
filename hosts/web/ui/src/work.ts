@@ -12,6 +12,7 @@ import { noticesElsewhere } from './notices.ts'
 import type { Scouted, Who } from './scout.ts'
 import { requests, requestsElsewhere } from './requests.ts'
 import { store, storeElsewhere } from './store.ts'
+import { folderOf } from './marks.ts'
 import { chance, device, outwardElsewhere, time } from './answers.ts'
 import { answersClipboardClipboard, answersDeviceDevice, answersFilePanelFilePanels, answersFilePanelFiles, answersFormatsFormats, answersFxStoreStore, answersGuestClockTime, answersGuestHttpRequests, answersGuestRandomChance, answersGuestUiPages, answersLocationLocator, answersNoticesNotices, answersOutwardOutward, answersPadsPads, answersPlayingPlayers, answersSoundsMicrophone, answersSoundsSounds, answersSpokenEar, answersSpokenReader } from './wire.gen.ts'
 
@@ -20,7 +21,7 @@ interface Worker { guest: Guest, asks: ReturnType<typeof requests> }
 const MOST = 4
 let module: WebAssembly.Module, rest: Rest | null = null
 /** The folder of the app: at another site than the page if that is somebody else's. */
-const here = new URL('.', import.meta.url)
+const { files: here } = folderOf(import.meta.url)
 const idle: Worker[] = [], waiting: Array<{ id: number, work: Uint8Array }> = [], busy = new Map<number, { stop(): void }>()
 
 const answers = (asks: Worker['asks']) => [
