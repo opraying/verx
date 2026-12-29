@@ -147,6 +147,13 @@ await run(b, {
     assert(!map.bad && map.all.length > 500 && !map.all.includes('/404') && map.days > 100, String(map.all.length))
     for (const [, to] of (await read('/llms.txt')).text.matchAll(/\]\(https:\/\/[^/]*(\/text\/docs\/[^)]*)\)/g)) assert.equal((await read(to)).status, 200, to)
   },
+  'a key that is pressed before the app is there does what it does once it is': async () => {
+    const { identifier } = await b.tell('Page.addScriptToEvaluateOnNewDocument', { source: 'const get = fetch; const wait = new Promise(done => { window.let_go = done }); window.fetch = (...a) => wait.then(() => get(...a))' })
+    await b.tell('Page.navigate', { url: url + 'docs/fx' }); await until("location.pathname === '/docs/fx' && document.querySelector('#app h1') && !window.ui_web")
+    for (const type of ['rawKeyDown', 'keyUp']) await b.tell('Input.dispatchKeyEvent', { type, key: 'k', code: 'KeyK', windowsVirtualKeyCode: 75, modifiers: await js("/Mac/.test(navigator.userAgent) ? 4 : 2") })
+    await js('let_go()'); await b.tell('Page.removeScriptToEvaluateOnNewDocument', { identifier })
+    await until("document.querySelector('[role=dialog] input, [popover] input')", 'the search'); await key('Escape', 27); await sleep(400)
+  },
   'an address without a page has the page for that, also one of a guide that is not there, and the closest name': async () => {
     for (const to of ['404', 'nothing-here', 'docs/navigaton']) { await b.tell('Page.navigate', { url: url + to }); await at('/' + to); await same(to); assert.match(await js('document.title'), /^Page Not Found/) }
     const closest = "[...document.querySelectorAll('#app a[href$=\"/docs/navigation\"]')].find(e => !e.closest('[role=contentinfo], [role=banner]'))"

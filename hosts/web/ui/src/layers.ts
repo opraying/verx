@@ -74,8 +74,7 @@ export class Layers {
 
   /** Several controls that are one stop for Tab: what has the focus, had it last, is chosen, or the first. */
   #rove(groups: Node[]) {
-    for (const e of this.#ringed) if (e.isConnected) { const own = this.#page.dom.spec(e)?.attrs.tabindex; if (own === undefined) e.removeAttribute('tabindex'); else e.setAttribute('tabindex', own) }
-    this.#ringed.clear()
+    const now = new Set<HTMLElement>()
     for (const g of groups) {
       const ring = this.#ring(g.uid)
       const uids = ring.map(e => this.#page.dom.spec(e)?.uid)
@@ -83,14 +82,17 @@ export class Layers {
       let at = ring.indexOf(this.#active as HTMLElement)
       if (at < 0 && last !== undefined) at = uids.indexOf(last)
       if (at < 0) at = ring.findIndex(e => e.hasAttribute('data-checked') && e.role !== 'checkbox' && e.role !== 'switch')
-      ring.forEach((e, i) => { if (i !== Math.max(0, at)) { e.setAttribute('tabindex', '-1'); this.#ringed.add(e) } })
+      ring.forEach((e, i) => { if (i !== Math.max(0, at)) now.add(e) })
     }
+    for (const e of this.#ringed) if (e.isConnected && !now.has(e)) { const own = this.#page.dom.spec(e)?.attrs.tabindex; if (own === undefined) e.removeAttribute('tabindex'); else e.setAttribute('tabindex', own) }
+    for (const e of now) if (e.getAttribute('tabindex') !== '-1') e.setAttribute('tabindex', '-1')
+    this.#ringed = now
   }
   #ring(group: bigint): HTMLElement[] {
     const e = this.#page.dom.at.get(group), surface = e?.closest('[popover]') ?? null
     if (!e) return []
     // Those this made no stop of Tab are still stops for the arrows.
-    return [...e.querySelectorAll<HTMLElement>(`${STOPS},[tabindex="-1"]`)].filter(x => (x.closest('[popover]') ?? null) === surface && !x.closest('[data-leaving]') && (x.tabIndex >= 0 || this.#ringed.has(x)) && x.checkVisibility())
+    return [...e.querySelectorAll<HTMLElement>(`${STOPS},[tabindex="-1"]`)].filter(x => (x.closest('[popover]') ?? null) === surface && !x.closest('[data-leaving]') && (this.#ringed.has(x) ? Number(this.#page.dom.spec(x)?.attrs.tabindex ?? 0) >= 0 : x.tabIndex >= 0) && x.checkVisibility())
   }
   walk(e: KeyboardEvent): boolean {
     const f = this.#active

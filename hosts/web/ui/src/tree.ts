@@ -11,6 +11,8 @@ export interface Node {
   tab: number | null
   portal: number | null
   kids: Node[]
+  /** By which a frame names it that says only what is new. */
+  key?: bigint
 }
 
 const KEYED = 1, NAMED = 4, SLOT = 8, PORTAL = 16, TAB = 32, LASTS = 64
@@ -28,7 +30,7 @@ export function readTree(bytes: Uint8Array, props: string[], kinds: string[]): N
     const has = r.u8()
     // How long it is, for who keeps what was the same.
     if (has & LASTS) r.u32()
-    if (has & KEYED) r.u64()
+    const key = has & KEYED ? r.u64() : undefined
     if (has & NAMED) r.str()
     if (has & SLOT) r.str()
     const portal = has & PORTAL ? r.u32() : null
@@ -41,11 +43,19 @@ export function readTree(bytes: Uint8Array, props: string[], kinds: string[]): N
     const uid = typeof own.uid === 'bigint' ? BigInt.asUintN(64, own.uid) : typeof own.uid === 'number' ? BigInt(own.uid) : 0n
     const kids: Node[] = []
     for (let n = r.tag(); n > 0; n--) kids.push(node(deep + 1))
-    return { kind, uid, props: own, tab, portal, kids }
+    return has & LASTS && key !== undefined ? { kind, uid, props: own, tab, portal, kids, key } : { kind, uid, props: own, tab, portal, kids }
   }
   const root = node(0)
   r.done()
   return root
+}
+
+/** `tree` with `now` in place of the node that has its key. Null if there is none: then somebody else has another tree than we do. */
+export function putIn(tree: Node, now: Node): Node | null {
+  if (now.key === undefined) return null
+  if (tree.key === now.key) return now
+  const into = (n: Node): boolean => n.kids.some((k, i) => { if (k.key !== now.key) return into(k); n.kids[i] = now; return true })
+  return into(tree) ? tree : null
 }
 
 function value(r: Reader): Value {

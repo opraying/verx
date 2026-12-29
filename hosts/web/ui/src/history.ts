@@ -31,7 +31,7 @@ export interface Entries {
 }
 function tag<T extends 'meta' | 'link'>(which: string, name: T, how: Partial<HTMLElementTagNameMap[T]>, value: Partial<HTMLElementTagNameMap[T]> | null) {
   const had = document.head.querySelector<HTMLElementTagNameMap[T]>(which)
-  if (!value) had?.remove(); else if (had) Object.assign(had, value); else document.head.append(Object.assign(document.createElement(name), how, value))
+  if (!value) had?.remove(); else if (had) { for (const [k, v] of Object.entries(value)) if ((had as unknown as Record<string, unknown>)[k] !== v) Object.assign(had, { [k]: v }) } else document.head.append(Object.assign(document.createElement(name), how, value))
 }
 export function browser(languages: Languages = NONE): Entries {
   history.scrollRestoration = 'manual'

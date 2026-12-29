@@ -4,7 +4,7 @@ import type { Ground } from './ground.ts'
 import type { Guest } from './guest.ts'
 import { Later } from './rest.ts'
 import type { Scout } from './scout.ts'
-import { type GuestUiDress, putWebKitAsk, takeWebKitSaid, type UiHostTone, type WebKitAsk, type WebKitSaid } from './wire.gen.ts'
+import { type GuestUiDress, putGuestUiDress, putWebKitAsk, takeWebKitSaid, type UiHostTone, type WebKitAsk, type WebKitSaid } from './wire.gen.ts'
 
 /** Where on the page something is: in a part with a design of its own, by its number, and dark or light if a part says so. */
 export interface Place { part: number, dark: boolean | null }
@@ -52,6 +52,7 @@ export class Style {
 
   get rest() { return this.#kit.rest }
   get did() { return this.#kit.did }
+  get size() { return this.#kit.size }
 
   constructor(kit: Guest, ground: Ground) {
     this.#kit = kit
@@ -96,7 +97,18 @@ export class Style {
     if (this.#stale && this.whole) { this.#given?.remove(); this.#given = null }
     for (const rule of fresh) try { this.#rules.insertRule(rule, this.#rules.cssRules.length) } catch { this.unknown.add(rule) }
   }
+  /** Of the page alone its rules do not say whether it is dark, and which way one reads: the element around it does. */
+  #isAsIt(dress: GuestUiDress): boolean {
+    const w = new Writer()
+    putGuestUiDress(w, { ...dress, dark: null, mirrored: false })
+    const now = w.done(), was = this.#said
+    this.#said = now
+    return was !== null && was.length === now.length && was.every((b, i) => b === now[i])
+  }
+  /** The last `Dress`, as `#isAsIt` compares it. */
+  #said: Uint8Array | null = null
   dress(dress: GuestUiDress) {
+    if (this.#isAsIt(dress) && this.dressed && !this.#dress) { this.#dark = dress.dark; this.#mirrored = dress.mirrored; this.#show(); return }
     this.#dress = null
     let said
     try { said = this.#kit.kit({ is: 'Dress', desk: this.#desk, dress }) } catch (e) { this.#dress = dress; this.#later(e); return }
@@ -105,6 +117,7 @@ export class Style {
   }
   /** The same while `kit` is asked elsewhere. Nothing of it is seen before `took`. */
   async dressBy(kit: Scout, dress: GuestUiDress) {
+    this.#isAsIt(dress)
     try { this.#dressed(dress, await kitBy(kit, { is: 'Dress', desk: this.#desk, dress })) } catch (e) { if (!(e instanceof Later)) throw e; this.dress(dress) }
   }
   async prepareBy(kit: Scout, lists: Iterable<[Place, string]>) {

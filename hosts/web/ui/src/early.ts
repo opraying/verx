@@ -1,15 +1,17 @@
 // What the user did to the page of a server before the app was there: it is done again once somebody hears it. The script that keeps it is in
 // ui/html/document.blood, and for an app in somebody else's page in part.blood. A real link needs none of this, the browser follows it.
 
-export type Early = Array<{ to: Element, value?: string, on?: boolean }> & { stop?: () => void }
+export type Early = Array<{ to: Element, value?: string, on?: boolean, key?: KeyboardEventInit }> & { stop?: () => void }
 
 /** Call this right after the page was taken over, before anything is painted. */
 export function again(all: Early | undefined) {
   if (!all) return
   all.stop?.()
   all.forEach((did, i) => {
-    const { to, value, on } = did
+    const { to, value, on, key } = did
     if (!to.isConnected) return
+    // What a browser does with a key by itself it has done, and does not do for one that comes from here.
+    if (key) { to.dispatchEvent(new KeyboardEvent('keydown', { ...key, bubbles: true, cancelable: true, composed: true })); return }
     if (value === undefined) { to.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, detail: 1 })); return }
     // Of a field only the last counts.
     if (all.findLastIndex(d => d.to === to && d.value !== undefined) !== i) return

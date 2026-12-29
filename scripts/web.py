@@ -389,6 +389,7 @@ def test(half=None):
             tried('node', 'scripts/web/drags.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/moors.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/inks.mjs', url, f'{ROOT}/.scratch/web/test')
+            tried('node', 'scripts/web/toll.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('env', 'WITHOUT=new', 'node', 'scripts/web/gallery.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/rest.mjs', out, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/pages.mjs', url, f'{ROOT}/.scratch/web/test', *written)

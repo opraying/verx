@@ -31,7 +31,7 @@ import { Moors } from './moors.ts'
 import { isNear, Unseen } from './unseen.ts'
 import { bytes, Late, type Said } from './late.ts'
 import { file, render, sizes } from './picture.ts'
-import { items, type Node, readTree, text } from './tree.ts'
+import { items, type Node, putIn, readTree, text } from './tree.ts'
 import { Reader, Writer } from './bytes.ts'
 import type { Scout, Scouted, Scouts } from './scout.ts'
 import { breath } from './breath.ts'
@@ -64,6 +64,7 @@ export class Page {
   readonly turns: number[] = []
   /** What went to the app and back: `Guest.did`. */
   get did() { return this.#guest.did }
+  get size() { return this.#guest.size }
 
   readonly #guest: Guest
   readonly #style: Style
@@ -291,6 +292,8 @@ export class Page {
     if (!waits) { if (this.#taken) this.history.taken(); this.history.follow(); this.history.shown() }
     return heard
   }
+  /** The number of the tree that is here, by which the app may say only what is new in it. */
+  #tree_is = 0n
   /** What to say to the app now, if there is anything new. */
   #next(): GuestUiCall & { is: 'Turn' } | null {
     const sight = this.#sight(), bytes = this.#bytes(sight), same = this.#seen !== null && bytes.length === this.#seen.length && bytes.every((b, i) => b === this.#seen![i])
@@ -298,7 +301,7 @@ export class Page {
     this.#seen = bytes
     const now = this.#pokes.length ? this.#pokes : [{ is: 'Look' } as const]
     this.#pokes = []
-    return { is: 'Turn', page: this.#number, turn: { now: this.#now(), sight: same ? null : sight, pokes: now, drawn: 0n, holds: null, compares: 0n } }
+    return { is: 'Turn', page: this.#number, turn: { now: this.#now(), sight: same ? null : sight, pokes: now, drawn: 0n, holds: this.#tree_is, compares: 0n } }
   }
   /** The page is the app's from now on. */
   #take(f: GuestUiFrame, made?: { all: Spec[], clamped: bigint[] }) {
@@ -433,10 +436,20 @@ export class Page {
 
   /** Whether the page is to be shown anew. */
   #absorb(f: GuestUiFrame, dressed = false): boolean {
+    if (f.page !== this.#number) this.#tree_is = 0n
     this.#number = f.page
+    let parts = f.parts.length > 0
     if (f.names) this.#names = f.names
-    if (f.tree_2) {
-      this.tree = readTree(f.tree_2, ...this.#names)
+    if (f.tree_2) this.tree = readTree(f.tree_2, ...this.#names)
+    // Only a part of it is another, as the rows of a list that is scrolled.
+    else if (f.parts.length) {
+      let tree = f.on === this.#tree_is ? this.tree : null
+      for (const [, bytes] of f.parts) tree = tree && putIn(tree, readTree(bytes, ...this.#names))
+      // It says all of it the next time.
+      if (!tree) { this.#tree_is = 0n; this.#pokes.push({ is: 'Look' }); parts = false } else this.tree = tree
+    }
+    if (this.tree && (f.tree_2 || parts)) {
+      this.#tree_is = f.number
       this.#up.clear()
       const walk = (n: Node, up: Node | null) => { if (n.uid) this.#up.set(n.uid, { node: n, up }); for (const k of n.kids) walk(k, n.uid ? n : up) }
       walk(this.tree, null)
@@ -459,7 +472,7 @@ export class Page {
     const marks = new Set([...this.#drawings.values()].flatMap(d => d.marks.filter(m => m.is === 'Pixels')))
     for (const [m, url] of this.#pixels) if (!marks.has(m)) { setTimeout(() => URL.revokeObjectURL(url), LOADS); this.#pixels.delete(m) }
     this.#watched = [...new Set([...f.watch, ...f.lists])]
-    return !!(f.tree_2 || f.themes || f.drawings.length || f.photos.length)
+    return !!(f.tree_2 || parts || f.themes || f.drawings.length || f.photos.length)
   }
   /** The lists of classes in the tree with where each is, and what boxes lead to. */
   #lists(): { all: [Place, string][], gates: string[] } {

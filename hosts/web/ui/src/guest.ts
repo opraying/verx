@@ -46,6 +46,8 @@ export class Guest {
   #run: { said: Array<{ mark: number, answer: Uint8Array }>, at: number } | null = null
   /** For tests: how often it was called, how often it asked, and how many bytes went over for both. */
   readonly did = { calls: 0, asks: 0, bytes: 0 }
+  /** How much memory it has, in bytes: it never gives any back. */
+  get size(): number { return this.#exports.memory.buffer.byteLength }
   /** Nobody waits for what the next call answers, so it ends with `Later` rather than have the page stand still for a part. */
   patient = false
   /** Until it has all parts. */

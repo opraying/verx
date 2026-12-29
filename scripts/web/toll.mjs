@@ -15,19 +15,23 @@ document.addEventListener('DOMContentLoaded', () => new MutationObserver(all => 
 new PerformanceObserver(l => { for (const e of l.getEntries()) toll.slow = Math.max(toll.slow, e.duration) }).observe({ type: 'event', durationThreshold: 16 })
 new PerformanceObserver(l => { for (const e of l.getEntries()) toll.long = Math.max(toll.long, e.duration) }).observe({ type: 'longtask' })` })
 const COUNT = '({ calls: ui_web.page.did.calls + ui_web.style.did.calls, asks: ui_web.page.did.asks + ui_web.style.did.asks, bytes: ui_web.page.did.bytes + ui_web.style.did.bytes, turns: ui_web.page.turns.length, ...toll })'
-const input = "[...document.querySelectorAll('#app input, #app textarea')].find(e => e.checkVisibility())"
+// Beside the list of all pages.
+const own = what => `[...document.querySelectorAll('${what}')].find(e => e.checkVisibility() && e.getBoundingClientRect().x > 240 && e.getBoundingClientRect().y > 60)`, input = own('#app input, #app textarea')
 const at = words => js(`(r => [r.x + r.width / 2, r.y + r.height / 2])((${words}).getBoundingClientRect())`)
 const letter = text => key(text, text.toUpperCase().charCodeAt(0), text)
+const list = "[...document.querySelectorAll('.scroll')].find(e => e.querySelector(':scope > [aria-posinset]'))", part = list.replace('.find(', '.findLast(')
+const wheel = async what => { const [x, y] = await at(what); await mouse('mouseMoved', x, y, { button: 'none' }); for (let i = 0; i < 5; i++) { await b.tell('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY: 400 }); await sleep(100) } }
 /** Each: its name, the page, what comes before that is not counted, and what is. */
 const TRIES = [
-  ['a menu opens', 'menu', null, () => press("document.querySelector('#app main button, #app button[aria-haspopup=menu]')")],
-  ['a letter in the search of commands', 'command', async () => { await press(input) }, () => letter('a')],
+  ['a menu opens', 'menu', null, () => press(own('#app button'))],
+  ['a letter in the search of commands', 'command', async () => { await press(own('#app button')); await sleep(400); await press("document.activeElement") }, () => letter('a')],
   ['a letter in a field', 'input', async () => { await press(input) }, () => letter('a')],
   ['a letter in the editor', 'editor', async () => { await press(input) }, () => letter('a')],
   ['a tab', 'tabs', null, () => press("[...document.querySelectorAll('#app [role=tab][aria-selected=false]')][0]")],
   ['dark', 'button', null, () => press(button('Dark'))],
   ['another page', 'button', null, () => press(button('Slider'))],
-  ['a long list scrolls', 'list', async () => { const [x, y] = await at("[...document.querySelectorAll('.scroll')].find(e => e.querySelector(':scope > [aria-posinset]'))"); await mouse('mouseMoved', x, y) }, async () => { const [x, y] = await at("[...document.querySelectorAll('.scroll')].find(e => e.querySelector(':scope > [aria-posinset]'))"); for (let i = 0; i < 5; i++) { await b.tell('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY: 400 }); await sleep(100) } }],
+  ['a long list scrolls', 'list', () => js(`(${list}).scrollIntoView({ block: 'center' })`), () => wheel(list)],
+  ['a list that is a part of its page scrolls', 'list', () => js(`(${part}).scrollIntoView({ block: 'center' })`), () => wheel(part)],
   ['the pointer over a chart', 'charts', null, async () => { const [x, y] = await at("[...document.querySelectorAll('#app svg')].find(e => e.getBoundingClientRect().width > 250)"); for (let i = 0; i < 5; i++) { await mouse('mouseMoved', x + i * 20, y, { button: 'none' }); await sleep(100) } }],
   ['a table is sorted', 'data-table', null, () => press("document.querySelector('#app [role=columnheader] button, #app th button')")],
 ]
@@ -39,14 +43,15 @@ try {
     try {
       await b.tell('Page.navigate', { url: url + page }); await b.until(`location.pathname.endsWith('/${page}') && window.ui_web?.page.whole`); await sleep(700)
       await before?.(); await sleep(500)
-      const quiet = await js(COUNT); await sleep(500); const was = await js(`(toll.slow = toll.long = 0, ${COUNT})`)
+      // What goes on by itself would be counted with it.
+      const turns = () => js('ui_web.page.turns.length')
+      for (let n = -1, i = 0; n !== (n = await turns()); i++) { assert(i < 20, 'the page does something while nobody does'); await sleep(500) }
+      const was = await js(`(toll.slow = toll.long = 0, ${COUNT})`)
       await act(); await sleep(800)
       const now = await js(COUNT), d = k => now[k] - was[k], said = [d('calls') + d('asks'), Math.ceil(d('bytes') / 1024), d('changes'), d('same')], most = limits.get(name)
       console.log(`     ${name}: ${d('turns')} turns, ${d('calls')} calls and ${d('asks')} questions, ${(d('bytes') / 1024).toFixed(1)} KB, ${d('changes')} changes and ${d('same')} to the same; seen after ${now.slow || 'less than 16'} ms, longest task ${now.long} ms`)
       if (process.env.SLOW) continue
       assert(most, 'toll.tsv does not say what it may cost')
-      // What goes on by itself would be counted with it.
-      assert.equal(was.turns, quiet.turns, 'the page does something while nobody does')
       for (const [i, what] of ['crossings', 'KB', 'changes', 'changes to the same'].entries()) assert(said[i] <= most[i], `${said[i]} ${what}, and toll.tsv allows ${most[i]}`)
       console.log('ok   ' + name)
     } catch (e) { bad++; console.log(`BAD  ${name}\n     ${e.message}`) }
