@@ -1,74 +1,83 @@
 ---
 title: Architecture
-category: Start
-order: 3
-description: One tree, one turn at a time, and a thin host for each system.
+category: Inside
+order: 1
+description: What happens between a press and the next frame, and how the parts of Verx fit together.
 ---
-Verx has three parts that know little of each other: the app, which is a value; the tree, which finds out what is different; and a host for each system, which makes it so.
+You do not need this page to write an app. It helps when you want to know why something is fast or slow, extend Verx, or contribute to it.
+
+Verx has three parts: your app, which is a value; the tree, which finds out what changed; and a host for each system, which applies the changes to native views.
 
 ```
 your app          Model, Msg, view, update
    │ declares
-ui                the tree, classes, layout, focus, motion
-   │ hands over what has changed
-ui_host           one small interface: make, set, move, destroy
+ui                tree, classes, layout, focus, motion
+   │ sends changes
+ui_host           one interface: create, set, move, destroy
    │
-hosts/…           AppKit · UIKit · GTK · WinUI · Android · the browser
+hosts/…           AppKit · UIKit · GTK · WinUI · Android · browser
 ```
 
-## A turn
+## From an event to a frame
 
 1. Something happens: a press, a key, an answer from the network. The host reports it.
-2. The view runs. The control that was meant answers, and there is a message.
-3. `update` makes the next model.
-4. The view runs again, for that model. The tree is compared with the one before.
-5. Classes are resolved, the layout is computed, and all that is different goes to the system as one batch.
+2. `view` runs. The control that was pressed answers with `true`, and your code returns a message.
+3. `update` changes the model.
+4. `view` runs again with the new model. Verx compares the result with the previous tree.
+5. Classes are resolved, the layout is computed, and all differences go to the system in one batch.
 
-A batch is applied as a whole. A view, its picture and the motion that both begin with are on the screen in the same frame.
+A batch is applied as a whole, so a new view, its image and an animation that starts with it appear in the same frame.
 
-## The tree is kept
+## The tree keeps its elements
 
-The view declares everything anew, but the nodes stay. A node that is declared again at its place, or under the same `u.item`, is the same node, with its focus, its scroll and its text cursor. Only what is different is told to the system.
+`view` describes everything each time, but the elements stay. An element at the same place, or with the same key in `u.item`, is the same element, and keeps its focus, scroll position and text cursor. Only differences reach the system.
 
-Parts that cost a lot can say when they need not run: `u.unless_same(value)` leaves a part as it was while the value is equal, `u.kept(stamp)` keeps what was computed, and `u.list` declares only the rows that can be seen.
+For parts that are expensive to describe there are `u.unless_same`, `u.kept` and `u.list`. [Performance](/docs/performance) explains when to use them.
 
 ## Layout and text
 
-Layout is the same code on every native system: flexbox and grid, after the rules of CSS, in [taffy](/api/taffy). The browser lays out by itself, from the same classes. Text is measured by the system that draws it, so it has the fonts, the languages and the rendering of that system.
+On native systems, layout is computed by [taffy](/api/taffy), an implementation of flexbox and grid by the rules of CSS. In a browser, the browser does it, from the same classes. Text is measured and drawn by the system, so it uses the system's fonts, languages and rendering.
 
 ## Hosts
 
-A host turns nodes into what its system has. Boxes become layers or views, a field is the field of the system, with its keyboard, its spelling and its input methods, and a scroll is the scroll of the system. On Apple's systems springs and transitions are played by Core Animation, in another process, so they stay smooth when the app is busy.
-
-Hosts are written in Blood too, on bindings that are generated from the headers and metadata of each system. There is no layer of Objective-C, Java or C++ to keep up. [Bindings](/api/bindings) says how many there are.
+A host translates elements to what its system has. Boxes become layers or views. A text field is the system's text field, with its keyboard, spelling and input methods, and a scroll area is the system's scroll view. On Apple platforms, Core Animation plays transitions in a process of its own, so they stay smooth while the app is busy.
 
 | Host | System |
 | --- | --- |
 | `ui_appkit` | macOS |
-| `ui_uikit` | iOS and iPadOS; tvOS, watchOS and visionOS are at an earlier stage |
+| `ui_uikit` | iOS and iPadOS. tvOS, watchOS and visionOS are at an early stage |
 | `ui_gtk` | Linux, with GTK 4 and libadwaita |
 | `ui_winui` | Windows, with WinUI 3 |
 | `ui_android` | Android |
 | `hosts/web` | Browsers |
 
-## The web is another way round
+Hosts are written in Blood as well. They call the system through [bindings](/api/bindings) that are generated from Apple's headers, GObject introspection files, Microsoft's metadata and Android's `android.jar`.
 
-In a browser the app is a WebAssembly module, and the page may be there before it: written by a server, or beforehand as files. When the module comes, it takes the page over and changes nothing of it. This site works like that. [The web](/docs/web) tells the rest.
+## The web works differently
 
-## Layers
+In a browser, the app is a WebAssembly module, and the page can exist before it: prerendered, or written by a server. When the module has loaded, it takes over the existing elements. [The web](/docs/web) describes how.
 
-Packages lie in layers, and a script refuses a dependency that goes the wrong way.
+## Packages and layers
+
+Packages are arranged in layers. `scripts/places.py check` refuses a dependency in the wrong direction.
 
 | Folder | What is in it |
 | --- | --- |
-| `core` | What everything else needs: routes, platform, answers that are kept |
-| `graphics` | Pixels, pictures, WebGPU and WGSL |
-| `data` | The database and what is kept on disk |
-| `fx` | Schemas, streams, queues and other effects |
-| `caps` | What a system can do, as services without a system |
-| `ui` | The interface: engine, kit, looks and large components |
+| `core` | Routes, platform detection, cached answers, crash reports |
+| `graphics` | Images, WebGPU and WGSL |
+| `data` | Database, files and cache on disk |
+| `fx`, `fx_sys` | Schemas, streams, retries, jobs and cron |
+| `caps` | Interfaces of platform services, each with a version for tests |
+| `ui` | Engine, components, system styles, larger components |
 | `guest` | Apps as WebAssembly inside other apps |
-| `server` | Servers, and pages written on them |
-| `hosts` | The only place that knows a system |
+| `server` | HTTP servers, sessions, server-side rendering |
+| `hosts` | Everything that depends on one system |
+| `bindings` | Generated access to the APIs of each system |
 
-Nothing outside `hosts` leads to a system, not even for its tests. So an app, too, compiles without any.
+Nothing outside `hosts` depends on a system, not even in its tests. That is why your app package compiles and can be tested on any computer.
+
+## Where to go next
+
+- [Guests](/docs/guests): the app as WebAssembly inside a native host.
+- [Native controls](/docs/native-controls): write one yourself.
+- [Source code](https://github.com/opraying/verx).

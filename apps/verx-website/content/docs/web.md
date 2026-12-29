@@ -1,68 +1,92 @@
 ---
 title: The web
-category: Web
-order: 1
-description: The same app in a browser: written beforehand or on a server, then taken over by WebAssembly.
+category: Systems
+order: 7
+description: Run your app in the browser, with pages that are readable before the app has loaded.
 ---
-In a browser an app is a WebAssembly module that writes HTML and CSS. Not a canvas: text can be selected, found and translated, links are links, and a screen reader has the same tree as for any page.
+In a browser, a Verx app is a WebAssembly module that produces ordinary HTML and CSS. Text can be selected and searched, links are links, and screen readers work as on any other page. This website is a Verx app.
 
-## Three ways to serve it
+> [!NOTE]
+> `verx build -t web` is in preparation. Until it is there, web builds are made with `scripts/web.py` in the repository of Verx, for an app that lies in its folder `apps/`. The commands below use the examples from there.
 
-| Way | What it is for |
-| --- | --- |
-| Files alone | An app behind a sign-in, where nobody needs a page before it runs |
-| Pages written beforehand | A site like this one, where the pages are the same for everybody |
-| A server that writes pages | Pages that depend on who asks, or on data that changes |
+## Choose how to serve it
 
-In the last two the reader sees the page before the app is there.
+| Way | Use it for | What the server needs |
+| --- | --- | --- |
+| Client only | Apps behind a login | Any host for static files |
+| Prerendered pages | Websites and documentation, where the pages are the same for everybody | Any host for static files |
+| Server-side rendering | Pages that depend on the user or on data that changes | A [server](/docs/servers) written in Blood |
 
-## Written beforehand
+With the last two, visitors and search engines get readable HTML before the module has loaded.
 
-`ui_site.write` runs the app for one address and gives back the HTML.
+```sh
+python3 scripts/web.py serve stories          # build, and open on this machine
+python3 scripts/web.py pages verx-website     # prerender every page
+```
+
+## Prerender pages
+
+`ui_site.write` runs the app for one address and returns the HTML. Call it for each page in `cmd/pages`:
 
 ```blood
 let made = ui_site.write<Model, Msg, Act, Work>(Model.start(), "/pricing", ui_site.Visitor {}, "/", { _act => .None })
 ```
 
-`ui_site.write_done` also does the work that the page wants, such as reading a file, and puts the answers into the page. The browser then asks for none of them again. With `apart: true` the answers are files beside the page, one for all pages that need the same. The page you are reading was made that way: its text is not in the module, and when you go on, only the next text is fetched.
+If a page loads data, use `ui_site.write_done`. It runs the work that the page asks for in `wants` and puts the answers into the HTML, so the browser does not load them again.
 
-`ui_html.site_map` and `ui_html.robots` write the two files that search engines look for.
+`ui_html.site_map` and `ui_html.robots` write `sitemap.xml` and `robots.txt`.
 
-## On a server
+## Render on a server
 
-`ui_server.serve` does the same for each request. It waits a moment for the data (30 milliseconds unless told otherwise), sends the page with what is there, and the rest as it comes, over the same connection. `apps/stories` is the example.
+`ui_server.serve` renders each request. It waits up to 30 milliseconds for data, sends what it has, and streams the rest into the same response as it arrives. [`apps/stories`](https://github.com/opraying/verx/tree/main/apps/stories) is a complete example.
 
-```sh
-python3 scripts/web.py serve stories
-```
+## How hydration works
 
-## Taking over
+When the module has loaded, it repeats the steps the server took, with the same data, and arrives at the same tree. It then uses the existing elements instead of replacing them. What the visitor clicked or typed before is kept and handled afterwards.
 
-When the module has come, it goes the same steps that the server went, with the same answers, and arrives at the same tree. So it takes the elements over as they stand. What was pressed or typed before that is kept and done then.
+For that to work, the first render must be the same in both places:
 
-The page has to come out the same on both sides. What only a browser knows, such as the size of the window, is asked for in the view and settles after the first page. In a test build `window.ui_web.page.dom.differs` lists what did not match; it should be empty.
+- Do not use the current time or a random number in `view`. Put them into the model.
+- The size of the window and the preference for dark mode are not known on the server. Use breakpoints such as `md:` and `dark:`, which become CSS.
 
-## What a page says of itself
+In a test build, `window.ui_web.page.dom.differs` lists the differences. It should be empty.
+
+## Describe a page for search and sharing
 
 ```blood
 u.about(ui_host.About { text: story.summary.clone(), picture: "/harbour.webp", picture_says: "The harbour in the morning", kind: .Article })
 ```
 
-That becomes the description, the tags for sharing and the canonical address. The title comes from the page that `ui_nav` shows. `u.nowhere()` makes it a 404 on a server, and keeps search engines away from it.
+This becomes the description, the Open Graph tags and the canonical address. The title comes from `page_head` of [navigation](/docs/navigation). When there is nothing at an address, call `u.nowhere()`: the server answers 404, and search engines skip the page.
 
-## How much is loaded
+## Reduce the download
 
-This site loads about a megabyte in all, packed, and each page can be read before that. `scripts/web.py build APP --first / /story/3` opens those pages in Chrome, notes which functions run, and divides the module: what a page needs comes first, the rest once it stands.
+Split the module by page. Name one address for each kind of page that visitors open directly:
 
-## In the page of somebody else
+```sh
+python3 scripts/web.py build stories --first / /story/3 --release
+```
+
+The script opens these pages in Chrome, records which functions run, and puts them first. The rest loads after the page has appeared.
+
+## Embed the app in another page
 
 ```html
 <script type="module" src="https://app.example/blood_app.js"></script>
 <blood-app at="/story/3" style="height: 600px"></blood-app>
 ```
 
-The element lives in a shadow root, so neither side changes the other's look. `data` hands it a value, and a `said` event tells what the app says.
+The element uses a shadow root, so the styles of the page and those of the app do not affect each other. Set the property `data` to pass a value to the app, and listen for the event `said` to receive one. In the app, these are `u.from_page()` and `todo.to_page(…)`.
 
-## What a browser does not have
+## Limits
 
-There is one thread for the app, and work in the background goes through a worker. The GPU is not connected yet. Of the [services](/docs/platform-services), those that browsers offer are there: files, the clipboard, notifications, sharing, formats, storage.
+- The app has one thread. Background work runs in a worker.
+- [GPU content](/docs/gpu) needs a browser with WebGPU.
+- A file panel can only open directly after a press, and notifications need permission and have no buttons.
+- Only the [services](/docs/platform-services) that browsers offer are available.
+- Values that the app stores belong to the website it is embedded in.
+
+## Where to go next
+
+- [Servers](/docs/servers): routes, sessions and deployment.
+- [Accessibility](/docs/accessibility).

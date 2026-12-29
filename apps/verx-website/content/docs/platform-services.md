@@ -2,9 +2,13 @@
 title: Platform services
 category: Systems
 order: 1
-description: Files, the clipboard, notifications, sound, location: one interface for each, and who answers it.
+description: Use files, the clipboard, notifications, location and more through one interface on every system.
 ---
-What a system can do is a service: an interface without a system behind it. The app asks for it by name in its types, and the package that starts the app says who answers.
+A platform service is an interface to something the operating system can do. Your app calls the interface, and the entry package of each system provides the implementation. The app stays free of platform code, and tests provide a fake.
+
+## Use a service
+
+A function that calls a service names it in `needs`:
 
 ```blood whole
 namespace copies
@@ -17,6 +21,8 @@ pub fn copy(text: str) -> Msg needs { clipboard.Clipboard } {
 }
 ```
 
+In a test, a clipboard in memory takes its place:
+
 ```blood whole
 namespace copies
 
@@ -28,62 +34,66 @@ test "what is copied can be pasted" {
 }
 ```
 
-In the test the clipboard is a value in memory. On a Mac the same code runs with `provide { clipboard_appkit.AppKit }`. If nobody provides it, the program does not compile.
+On a Mac, the entry package provides the real one:
 
-## What there is
+```blood
+provide { ui_appkit.AppKit, clipboard_appkit.AppKit } { … }
+```
 
-| Service | What for |
-| --- | --- |
-| [file_panel](/api/file_panel) | Let the user choose files and folders, save, and read them |
-| [clipboard](/api/clipboard) | Text, HTML, pictures and files that were copied |
-| [notices](/api/notices) | Notifications, with buttons, and what became of each |
-| [outward](/api/outward) | Open an address, share, keep the screen on |
-| [playing](/api/playing) | What is playing, and the keys for it |
-| [emblem](/api/emblem) | The number or the progress on the icon |
-| [device](/api/device) | Battery, heat, network, and what device it is |
-| [sounds](/api/sounds) | Play files, record |
-| [spoken](/api/spoken) | Read text aloud, take dictation |
-| [location](/api/location) | Where the device is |
-| [permissions](/api/permissions) | What the user has allowed: look, ask, open the settings |
-| [identity](/api/identity) | Whether it is the owner: finger, face, code |
-| [safe](/api/safe) | Keys, tokens and passwords |
-| [formats](/api/formats) | Numbers, money, dates and lists as the reader writes them |
-| [images](/api/images) | Read and write pictures |
-| [pads](/api/pads) | Game controllers |
-| [around](/api/around) | What others offer in the local network |
-| [lasting](/api/lasting) | WebSockets and events from a server, joined again when they break |
+If you forget to provide a service, the app does not compile, and the error names the service. An implementation in the framework is called a **layer**; its name ends in the system it is for, such as `clipboard_gtk` or `clipboard_uikit`.
 
-Each has a layer for tests. Most have one for macOS, iOS, Linux, Windows and Android, and several for the browser. Those that are missing: the safe is on Apple's systems only so far, and dictation is not there on Linux.
+Call services from the function that handles your commands (`todo.cmds`, on the main thread) or your work (`todo.work`, in the background), not from `view` or `update`. [Recipes for system features](/docs/recipes-system) has complete examples.
 
-## When it does not work
+## The services
 
-Whatever is asked of a device, there are five ways in which it may not come, and they are the same everywhere: `trouble.Trouble { kind, why }`.
-
-| Kind | What happened | What an app does |
+| Service | What for | Missing on |
 | --- | --- | --- |
-| `Refused` | The user or the system does not allow it | Say why it is needed, and offer the settings |
-| `Missing` | This device has no such thing | Go another way |
-| `Cancelled` | The user left without an answer | Say nothing |
-| `NotNow` | It is locked, or somebody else has it | Try later. Nothing is lost |
-| `Failed` | It was tried and went wrong | Show `why` and let them try again |
+| [file_panel](/api/file_panel) | Let the user choose files and folders, save, and read them | |
+| [clipboard](/api/clipboard) | Text, HTML, images and files | |
+| [notices](/api/notices) | Notifications with buttons | |
+| [outward](/api/outward) | Open an address, share, keep the screen on | No share sheet on Linux |
+| [device](/api/device) | Battery, temperature, network, device type | |
+| [location](/api/location) | Where the device is | |
+| [identity](/api/identity) | Fingerprint, face or passcode of the owner | |
+| [permissions](/api/permissions) | Look up and request permissions | Linux |
+| [safe](/api/safe) | Passwords, keys and tokens | Android, Windows, Linux |
+| [sounds](/api/sounds) | Play and record audio | |
+| [spoken](/api/spoken) | Read text aloud, dictation | No dictation on Linux |
+| [playing](/api/playing) | Now playing, media keys | |
+| [emblem](/api/emblem) | Number and progress on the app icon | Android |
+| [formats](/api/formats) | Numbers, money and dates for the user's region | |
+| [images](/api/images) | Decode and encode images | macOS and iOS use `hosts/apple/pictures` |
+| [pads](/api/pads) | Game controllers | |
+| [around](/api/around) | Devices and services in the local network (Bonjour) | |
+| [lasting](/api/lasting) | WebSockets and server-sent events, reconnected automatically | |
 
-`why` is a sentence for people, and another one on each system. An app goes by the kind.
+Browsers provide some of them: files, the clipboard, notifications, sharing, formats and storage.
+
+## Handle a refusal
+
+A service can fail for reasons that are not errors in your app. They are the same five everywhere, in `trouble.Trouble { kind, why }`:
+
+| Kind | What happened | What to do |
+| --- | --- | --- |
+| `Refused` | The user or the system denies it | Explain why you need it, and offer to open the settings |
+| `Missing` | This device cannot do it | Offer another way |
+| `Cancelled` | The user closed the panel | Nothing |
+| `NotNow` | The device is locked, or something else uses it | Try again later |
+| `Failed` | It was tried and went wrong | Show `why`, and let the user try again |
+
+`why` is a sentence for people that differs between systems. Decide by `kind`. `t.worth_saying()` is `false` for `Cancelled`, so you do not show a message the user does not expect.
+
+## Wait for an answer
+
+Many answers come later: a file was chosen, the network came back. The service then rings a **bell**, an event with a name. The view listens for it, and you ask the service again:
 
 ```blood
-let panel = file_panel.FilePanels.choose(file_panel.Wanted {}) catch { t => return .Some(.Trouble(t)) }
+if u.rang(device.CHANGED) { msg = .Some(.Look) }       // in view; .Look asks device.Device.network()
 ```
 
-## Hearing of a change
+## Explain permissions
 
-Many answers come later: a file was chosen, the battery is low, a sound is over. The service rings a bell with a name, the view hears it, and the app asks again.
-
-```blood
-if u.rang(device.CHANGED) { msg = .Some(.Look) }
-```
-
-## What the app has to say of itself
-
-Systems want a sentence for each thing that needs leave. They stand in `verx.jsonc`, once for all of them:
+Systems show a sentence when they ask the user for a permission. Write it once in `verx.jsonc`:
 
 ```json
 "capabilities": {
@@ -94,11 +104,13 @@ Systems want a sentence for each thing that needs leave. They stand in `verx.jso
 }
 ```
 
-`verx check` says what is missing before you build.
+`verx check` reports a missing reason before you build. Say what the user gets from it; Apple rejects apps with reasons such as "The app needs your location".
 
-## A service of your own
+Ask for a permission when the user does something that needs it, never at launch. The user can revoke it at any time, so handle `Refused` every time.
 
-Declare one, and give it a layer for each system in `cmd/` and one for tests.
+## Write a service of your own
+
+Declare the interface, and give it an implementation for each system in `cmd/` and one for tests:
 
 ```blood whole
 namespace printing
@@ -109,4 +121,9 @@ pub shareable service Printer { fn print(text: str) -> bool }
 pub layer Printer.Willing: Printer { fn print(text: str) -> bool { !text.is_empty() } }
 ```
 
-`shareable` means that work in the background may use it too.
+`shareable` allows background work to use it too. In `cmd/macos` you implement it with the [bindings](/api/bindings) of AppKit, in `cmd/windows` with those of Windows.
+
+## Where to go next
+
+- [Recipes for system features](/docs/recipes-system): notifications, links, background work.
+- The pages of [macOS](/docs/macos), [iOS](/docs/ios), [Android](/docs/android), [Windows](/docs/windows), [Linux](/docs/linux) and the [web](/docs/web).
