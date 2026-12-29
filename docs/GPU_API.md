@@ -8,7 +8,8 @@ matter of a backend: Metal on Apple's systems, Vulkan or Direct3D 12 elsewhere, 
 | `graphics/webgpu` | The API. It depends on nothing, and needs no rights. `Gpu.Fake` is there for tests |
 | `graphics/wgsl` | Shaders the compiler checks, with structs for what goes into them |
 | `graphics/webgpu_bgpu` | `webgpu.Gpu` over [bgpu](../vendor/bgpu/UPSTREAM.md) |
-| `ui/webgpu` | Draws the views of `Ui.gpu`, on any platform and with any `webgpu.Gpu` |
+| `ui/webgpu` | Draws the views of `Ui.gpu`, on any system and with any `webgpu.Gpu` |
+| `hosts/web/ui/src/gpu.ts` | Draws them in a browser, with its own WebGPU |
 
 ## A view
 
@@ -133,6 +134,8 @@ screen, and may be another one later: `gpu_ground` is asked again with every fra
 | | macOS | iOS | Android | Windows | Linux | Web |
 |---|---|---|---|---|---|---|
 | `webgpu.Device` | yes | yes | yes | yes | yes | no |
-| `Ui.gpu` | yes | yes | yes | yes | yes | no |
+| `Ui.gpu` | yes | yes | yes | yes | yes | where the browser has WebGPU |
 
-"No" means that `has_gpu` is false there, or that no app can provide a `webgpu.Gpu` yet.
+In a browser the app provides nothing: the page draws the views (`hosts/web/ui/src/gpu.ts`), and `has_gpu` is false where the browser has none, as on a page
+that was written beforehand until the app is there. Which browsers have it, and how much a frame may do: `hosts/web/README.md`. "No" means that no app can
+provide a `webgpu.Gpu` there yet.
