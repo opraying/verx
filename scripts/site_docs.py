@@ -3,9 +3,11 @@
 
     scripts/site_docs.py FOLDER         writes FOLDER/text: a page of Markdown for each, contents.json and search.txt. scripts/web.py pages verx-website does it
     scripts/site_docs.py examples       checks every example of the guides that says it is whole, with blood
+    scripts/site_docs.py hub            writes apps/verx-website/components/shown.blood, which knows the examples of /docs/components: after one is added there
     scripts/site_docs.py check          the tests of this file, that no link of a page leads nowhere, and that every symbol is what blood says it is, for some of them
 
 A fence `blood live NAME` in a guide has nothing in it: there runs apps/verx-website/pieces/NAME.blood, with its own source below it. A new one is named in pieces.blood there too.
+The pages of /docs/components are made by scripts/site_components.py.
 
 The reference is read from the sources: "///" and "pub". blood show knows the same, but takes minutes for the first symbol, and there are thousands.
 """
@@ -583,7 +585,7 @@ def pieces_wrong():
     with open(PIECES + '/pieces.blood', encoding='utf-8') as f:
         known = re.findall(r'"(\w+)"', re.search(r'const NAMES[^=]*= \[(.*?)\]', f.read(), re.S)[1])
     shown, out = [], []
-    for path in sorted(glob.glob(CONTENT + '/*/*.md')):
+    for path in sorted(p for p in glob.glob(CONTENT + '/*/*.md') if '/components/' not in p):
         text = head(path)[1]
         here = LIVE.findall(text)
         shown += here
@@ -658,10 +660,16 @@ def contents():
                 found.append(('package', shown, title, f'/api/{name}', first(about, 110)))
                 count += sum(len(all_) for _, _, all_ in files)
         api.append({'title': title, 'items': items})
+    # Where each public name is described, for the pages of the components.
+    places = {f'{space}.{title}': at for _, title, space, at, _ in found if at.startswith('/api/') and '?at=' in at}
+    symbols_ = {f'{space}.{s["name"]}': {**s, 'at': places.get(f'{space}.{s["name"]}', '/api')} for _, all_ in groups for p in all_ for space, files in p['spaces'].items() for _, _, l in files for s in l}
+    import site_components
+    kit, components = site_components.pages(symbols_, found)
+    pages.update(kit)
     pages['api/hosts'], hosts = hosts_page(found)
     pages['api/bindings'] = bindings_page()
     api.append({'title': 'Systems', 'items': [{'slug': 'hosts', 'title': 'Hosts', 'parts': [], 'about': f'The {hosts} packages that answer the services on each system'}, {'slug': 'bindings', 'title': 'Bindings', 'parts': [], 'about': 'The interfaces of Apple’s systems, Linux, Windows and Android'}]})
-    return pages, {'guides': guides, 'api': api, 'blog': posts['blog'], 'changelog': posts['changelog'], 'symbols': count}, found
+    return pages, {'guides': guides, 'components': components, 'api': api, 'blog': posts['blog'], 'changelog': posts['changelog'], 'symbols': count}, found
 
 
 def written(out):
@@ -730,7 +738,7 @@ def examples(words):
 def lost(pages):
     """The links of our own pages that lead nowhere, and what a table of the search names that is not there."""
     own = {'/' + name: {at for _, _, at in anchors(text)} for name, text in pages.items()}
-    known = {'/', '/docs', '/api', '/blog', '/changelog', '/features', '/pricing', '/about', '/resources', '/studio-cloud', *own}
+    known = {'/', '/docs', '/docs/components', '/api', '/blog', '/changelog', '/features', '/pricing', '/about', '/resources', '/studio-cloud', *own}
     out = []
     for name, text in pages.items():
         for to in re.findall(r'\]\((/[^)\s]*)\)', text):
@@ -822,8 +830,9 @@ SOME = ['ui_nav.show_with', 'ui_kit.copy_button', 'ui_site.write_done', 'routes.
 def check():
     sample()
     sample_consts()
+    import site_components
     pages, said, found = contents()
-    wrong = [f'leads nowhere: {x}' for x in lost(pages)] + pieces_wrong()
+    wrong = [f'leads nowhere: {x}' for x in lost(pages)] + pieces_wrong() + site_components.wrong()
     own = {name: {at for _, _, at in anchors(text)} for name, text in pages.items()}
     for kind, title, _, at, _ in found:
         place, _, place_in = at[1:].partition('?at=')
@@ -837,6 +846,13 @@ def check():
 
 
 if __name__ == '__main__':
+    # What it is called here is its own name for site_components.
+    sys.modules['site_docs'] = sys.modules['__main__']
+    if sys.argv[1:] == ['hub']:
+        import site_components
+        with open(site_components.HUB, 'w', encoding='utf-8') as hub:
+            hub.write(site_components.hub(site_components.Code()))
+        sys.exit()
     if sys.argv[1:] == ['check']:
         sys.exit(check())
     if sys.argv[1:2] == ['examples']:
