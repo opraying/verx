@@ -131,7 +131,7 @@ export class Events {
     layers.keyed = true
     if (!e.metaKey && Owns.wantsKeys(page, focusIn(page.dom.root))) return
     if (this.#chooses(e) || this.#keyed(e)) e.preventDefault()
-    else if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLElement && e.target.localName !== 'button' && e.target.role && !isField(e.target) && this.#at(e) && e.target.localName !== 'a') { e.preventDefault(); e.target.click() }
+    else if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLElement && e.target.localName !== 'button' && e.target.role && !isField(e.target) && this.#at(e) && !(e.target.localName === 'a' && e.target.hasAttribute('href'))) { e.preventDefault(); e.target.click() }
   }
   /** The arrows in one of a few: the next one is chosen, and has the focus. */
   #chooses(e: KeyboardEvent): boolean {
