@@ -44,12 +44,11 @@ GROUPS = [
 ]
 # Those that say nothing of themselves at the top of their package.blood.
 ABOUT = {
-    'emblem': 'The sign on the icon of the app, and what it says there.',
-    'av1dec': 'Reads still pictures in AV1, in Blood alone.',
-    'vp8dec': 'Reads still pictures in VP8, in Blood alone.',
-    'vp8enc': 'Writes still pictures in VP8, in Blood alone.',
-    'webp': 'Writes WebP files, in Blood alone.',
-    'guest_vm': 'Runs an app that was compiled to WebAssembly: an interpreter for native apps.',
+    'av1dec': 'Decodes still pictures in AV1, the format inside of AVIF files. It is written in Blood. Use `decoding` to read picture files.',
+    'vp8dec': 'Decodes still pictures in VP8, the format inside of lossy WebP files. It is written in Blood.',
+    'vp8enc': 'Encodes still pictures as VP8, the format inside of lossy WebP files. It is written in Blood.',
+    'webp': 'Writes WebP files. It is written in Blood.',
+    'guest_vm': 'Runs an app compiled to WebAssembly inside of a native app. It is the interpreter that `guest_host` uses.',
 }
 # A page of the reference with more than so many letters is divided: a page for each file, and one that lists them.
 LONG = 30_000
