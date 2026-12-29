@@ -10,15 +10,16 @@ type Phase = 'Start' | 'Move' | 'End' | 'Cancel'
 type Axis = 'Any' | 'Horizontal' | 'Vertical'
 const AXES = ['Any', 'Horizontal', 'Vertical'] as const
 /** `Grip.packed`. */
-export interface Grip { axis: Axis, threshold: number, scrolls: boolean, rests: boolean, along: Axis }
+export interface Grip { axis: Axis, threshold: number, scrolls: boolean, rests: boolean, along: Axis, mouse: boolean }
+const MOUSE = 2 ** 30
 export function gripOf(n: Node | undefined): Grip | null {
   if (n?.props.drag === undefined) return null
   const p = number(n.props.drag)
-  return { axis: AXES[p % 4] ?? 'Any', scrolls: (p >> 2) % 2 === 1, rests: (p >> 3) % 2 === 1, along: AXES[(p >> 4) % 4] ?? 'Any', threshold: Math.floor(p / 64) / 8 }
+  return { axis: AXES[p % 4] ?? 'Any', scrolls: (p >> 2) % 2 === 1, rests: (p >> 3) % 2 === 1, along: AXES[(p >> 4) % 4] ?? 'Any', threshold: Math.floor(p % MOUSE / 64) / 8, mouse: p >= MOUSE }
 }
 const wayOf = (g: Grip): Axis => g.axis === 'Any' ? g.along : g.axis
 /** For the style sheet, which says what is left to the browser of a finger on it. ui/html/element.blood has the same. */
-export const dragged = (g: Grip): string => g.rests ? 'rests' : { Any: 'xy', Horizontal: 'x', Vertical: 'y' }[wayOf(g)]
+export const dragged = (g: Grip): string => g.mouse ? 'mouse' : g.rests ? 'rests' : { Any: 'xy', Horizontal: 'x', Vertical: 'y' }[wayOf(g)]
 
 /** As the recognizer of ui/engine/base has them, in milliseconds. */
 const SPEED = 60, STILL = 100
@@ -109,7 +110,7 @@ export class Drags {
     let across = false, down = false
     for (const at of around(e.target, dom.root)) {
       const own = dom.specOf(at), grip = own?.uid && dom.at.get(own.uid) === at ? gripOf(own.node) : null
-      if (!grip) { if (touch) { across ||= over(at, true); down ||= over(at, false) } continue }
+      if (!grip || grip.mouse && touch) { if (touch) { across ||= over(at, true); down ||= over(at, false) } continue }
       // What scrolls between the finger and what it would drag comes first.
       if (!grip.rests && (across && grip.axis !== 'Vertical' || down && grip.axis !== 'Horizontal')) return
       if (own!.node!.props.disabled) return
