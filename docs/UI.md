@@ -12,7 +12,7 @@
 - 各处都要读、谁也不改的值不用一层层传：外面 `u.give(Shop { currency: "EUR" }) { mut u => … }`，里面哪一层都能 `u.given<Shop>()`。按类型找，最里面的一个算；`unless_same` 会把它算进去。值要小，每问一次就读一次。只有一个组件要的还是写成参数。
 - 整块停用用 `u.disabled_within(m.sending) { mut u => … }`，相当于浏览器的 `fieldset disabled`：里面的按钮、输入框、菜单、滑块都停用，自己说 `disabled(false)` 也没用。画法不同的控件用 `u.is_disabled_here()` 问。
 - 一页要等几样东西时，各部分自己说没到：`fail ui_kit.NotYet {}`，外面 `u.whole` 接住，换成 `ui_kit.waits(mut u) { … 占位 … }`；占位过一会儿才出现。只等一样东西时 `ui_kit.loading` 更短。
-- 一个应用能做的事写成一份 `Vec<ui_kit.Command>`：`command_keys` 让里面的快捷键生效，`command_menu` 按 id 挑出菜单的行，`command_palette` 搜它，`shortcut_sheet` 列出所有快捷键。停用、改名、改键都只改一处。
+- 一个应用能做的事写成一份 `Vec<ui_kit.Command>`：`command_keys` 让里面的快捷键生效，`command_menu` 按 id 挑出菜单的行，`command_palette` 搜它（几百条以内；几千条、或由应用自己去找的，用 `command_search`：输入交给应用，只画看得见的行），`shortcut_sheet` 列出所有快捷键。停用、改名、改键都只改一处。
 - 随应用带的图片放在应用的 `assets/` 里，写 `u.asset(reader_assets.logo, "w-24")`。名字由 `verx` 生成，写错编译不过。
   - 大小按点数声明，文件没读到之前就占好位置；用哪个倍数的文件由屏幕决定，换屏幕会跟着换。
   - 应用在窗口上说文件在哪里：`app.scene.assets = ui_host.Assets.read(文件夹, assets.json 的内容)?`。没有的名字不显示，`u.arrived()` 得到 `.Failed`，`Scene.problems` 记一句。
