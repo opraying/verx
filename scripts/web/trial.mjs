@@ -426,6 +426,15 @@ const tests = {
     await js(long + ".scrollTo({ top: 0, behavior: 'smooth' })"); await until(said + ".endsWith('rests 0.')")
     assert.equal(await js(said), `goes ${Math.trunc(from)}.rests ${Math.trunc(to)}.goes ${Math.trunc(to)}.rests 0.`)
   },
+  async 'a row that was seen does not come in again'() {
+    const rows = named('Rows'), go = y => js(`${rows}.scrollTo({ top: ${y}, behavior: 'instant' })`), waits = () => js(`[...${rows}.querySelectorAll('[data-unseen]')].map(e => e.textContent)`)
+    const plays = () => js(`[...${rows}.querySelectorAll('span')].filter(e => ['Row 0', 'Row 1', 'Row 2'].includes(e.textContent)).map(e => getComputedStyle(e).opacity).join()`)
+    await sleep(400); assert.equal(await plays(), '1,1,1'); assert((await waits()).length > 0)
+    await go(4000); await until(`${rows}.textContent.includes('Row 100')`); await sleep(100); assert.equal(await plays(), '')
+    // As soon as they are there.
+    await js(`{ window.met = []; const e = ${rows}, f = () => { const s = [...e.querySelectorAll('span')].find(x => x.textContent === 'Row 1'); if (s) met.push(getComputedStyle(s).opacity); if (met.length < 5) requestAnimationFrame(f) }; f() } 0`)
+    await go(0); await until('met.length === 5'); assert.deepEqual(await js('[...new Set(met)]'), ['1'])
+  },
   async 'a folder that is let go is listed'() {
     await load(url + 'given'); await at('/given', 'Given')
     const said = "document.querySelector('#app [aria-label=\"Heard\"]').textContent"

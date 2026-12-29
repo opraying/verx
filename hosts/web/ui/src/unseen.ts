@@ -25,11 +25,22 @@ function inSight(e: Element, comesIn: number): boolean {
   return true
 }
 
+const uidOf = (e: Element) => e.getAttribute('data-u') ?? ''
+/** The outermost list that `e` is in a row of. */
+function listAround(e: Element): Element | null {
+  let list: Element | null = null
+  for (let row = e.closest('.scroll > [aria-posinset]'); row; row = list!.closest('.scroll > [aria-posinset]')) list = row.parentElement
+  return list
+}
+
 export class Unseen {
   readonly #dom: Dom
   readonly #waits = new Set<Element>()
   /** What makes a page longer moves what comes after it, and nobody scrolls. */
   readonly #sizes = new ResizeObserver(() => this.look())
+
+  /** What was seen in the rows of a list. A row that is scrolled away is gone, and comes back as another element. */
+  readonly #met = new WeakMap<Element, Set<string>>()
 
   constructor(dom: Dom, { ends }: Ground) {
     this.#dom = dom
@@ -43,7 +54,7 @@ export class Unseen {
   /** What came just now waits from here on. What a server wrote and is in sight already does not: it would go and come back. */
   take() {
     if (!this.#dom.fresh.length || calm()) return
-    const all = this.#dom.fresh.map(([e]) => e).filter(e => !this.#dom.taken || !inSight(e, 1))
+    const all = this.#dom.fresh.map(([e]) => e).filter(e => (!this.#dom.taken || !inSight(e, 1)) && !this.#met.get(listAround(e)!)?.has(uidOf(e)))
     for (const e of all) { e.setAttribute(UNSEEN, ''); this.#waits.add(e) }
     for (const s of new Set(all.map(scrollAround))) if (s) for (const x of [s, ...s.children]) this.#sizes.observe(x)
   }
@@ -56,7 +67,12 @@ export class Unseen {
   }
   #see(all: Element[]) {
     if (!all.length) return
-    for (const e of all) { e.removeAttribute(UNSEEN); this.#waits.delete(e) }
+    for (const e of all) {
+      e.removeAttribute(UNSEEN)
+      this.#waits.delete(e)
+      const list = listAround(e), met = list && (this.#met.get(list) ?? new Set())
+      if (met) this.#met.set(list, met.add(uidOf(e)))
+    }
     if (!this.#waits.size) this.#sizes.disconnect()
     for (const box of new Set(all.map(e => e.parentElement))) {
       const how = box && text(this.#dom.specOf(box)?.node?.props.__in_turn)
