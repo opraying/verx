@@ -14,7 +14,8 @@ export class Aloud {
 
   constructor({ root, ends }: Ground) {
     this.#place.setAttribute('aria-live', 'polite')
-    Object.assign(this.#place.style, { position: 'absolute', width: '1px', height: '1px', overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap', pointerEvents: 'none' })
+    // Of the window, so that the page does not become longer by it.
+    Object.assign(this.#place.style, { position: 'fixed', top: '0', left: '0', width: '1px', height: '1px', overflow: 'hidden', clipPath: 'inset(50%)', whiteSpace: 'nowrap', pointerEvents: 'none' })
     root.after(this.#place)
     ends.addEventListener('abort', () => { clearTimeout(this.#wait); this.#place.remove() })
   }
