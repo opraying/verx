@@ -15,6 +15,7 @@ Put the values into a struct, with the current ones as defaults. `dials.Tuned` n
 ```blood whole
 namespace tuned
 
+@derive(Eq)
 pub enum Weight { Normal, Bold }
 
 pub struct Card {
