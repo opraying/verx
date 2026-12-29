@@ -1,65 +1,67 @@
-/// Lazy streams: a source, a chain of steps, and an end that runs it.
+/// Lazy streams: a source, a series of steps, and a function that runs them, such as `collect`.
 ///
-/// Nothing runs until an end asks for items, and it runs on the caller's own thread, with no lock
-/// and no task. A `std.sync.Channel` joins a stream to other threads: see `receive`, `poll` and
-/// `Stream.into_channel`.
+/// fx.stream.items([1, 2, 3]).map({ x => x * 2 }).collect()     // [2, 4, 6]
+///
+/// Nothing happens until the stream is run, and it runs on the thread of the caller. Use a `std.sync.Channel` to
+/// connect it to other threads: see `receive`, `poll` and `Stream.into_channel`.
 namespace fx.stream
 
-/// The answer to one request for an item.
+/// The answer to a request for an item.
 pub enum Step<A, X> {
     Item { value: A }
-    /// Nothing yet. Only a source that must not block says so; ask again later.
+    /// There is no item yet. Only sources that do not block return it.
     Wait
     End
     Failed { error: X }
 }
 
-/// What a step takes its input from: at most one item, and whether that was all.
+/// The input of a step: at most one item, and whether the source has ended.
 pub struct Inlet<A> { pub held: Option<A>, pub over: bool }
 
-/// The time an end tells its source, and when it is worth asking again.
+/// The current time for a source, and when to ask it again.
 ///
-/// Sources and steps read no clock: time comes to them here. So one `debounce` serves a user interface
-/// that asks once a frame, a thread that sleeps in between, and a test that makes up its own time.
+/// Sources and steps do not read a clock themselves. So the same `debounce` works in a user interface, in a thread that
+/// sleeps, and in a test with simulated time.
 @derive(Copy) pub struct Time { priv now: u64, priv wake: u64, priv live: bool }
-/// The time `now`, in nanoseconds from any fixed point, such as `std.sys.Clock.now()`.
+/// Creates a time in nanoseconds from any fixed start, such as `std.sys.Clock.now()`.
 pub fn at(now: u64) -> Time { Time { now, wake: std.u64.MAX, live: true } }
-/// For ends that know no time. A source may block then; one that needs the time is `Timed` and gets it.
+/// Returns the time in nanoseconds.
 @inline priv fn timeless() -> Time { Time { now: 0, wake: std.u64.MAX, live: false } }
 pub fn Time.now(t: Time) -> u64 { t.now }
-/// A source that answers `Wait` says here when it will have something to say.
+/// Sets when the source will have something new. Sources call it before they return `Wait`.
 pub fn Time.wake_at(mut t: Time, when: u64) { if when < t.wake { t.wake = when } }
-/// The earliest time that was asked for. `None`: only another item changes anything.
+/// Returns the earliest requested time, or `.None` if only a new item changes anything.
 pub fn Time.wakes(t: Time) -> Option<u64> { if t.wake == std.u64.MAX { .None } else { .Some(t.wake) } }
-/// Whether the end has a clock. A source must not block then.
+/// Returns whether the stream is run with a clock. The source must not block then.
 pub fn Time.is_live(t: Time) -> bool { t.live }
 
-/// Where items come from. `close` gives back what it holds, however far it was read.
+/// A source of items. `close` releases its resources, even if not all items were read.
 pub trait Source<A, X> {
     fn fetch(mut s: Self, mut t: Time) -> Step<A, X> from {}
     fn close(move s: Self)
 }
 
-/// A source that never answers `Wait`. The ends that run a stream to its end ask for one.
+/// A source that never returns `Wait`. Functions such as `collect` require it.
 pub trait Whole {}
-/// A source that does without the time. `Stream.ready` asks for one; for others there is `Stream.ready_at`.
+/// A source that does not need the time. `Stream.ready` requires it; for others, use `Stream.ready_at`.
 pub trait Timeless {}
-/// How to wait when the source answers `Wait` to an end that has the time (`live_each` and the like).
+/// How to wait for a source that returned `Wait`, for `live_each` and similar functions.
 pub trait Rest {
-    /// Waits until there may be an item, at most `ns`. False: it has nothing to wait for but the time, and did not wait.
+    /// Waits at most `ns` nanoseconds until there may be an item. Returns false without waiting if the source only
+    /// depends on the time.
     fn rest(mut s: Self, ns: u64) -> bool
-    /// Whether `rest` waits for something other than the time.
+    /// Returns whether `rest` can wait for something other than the time.
     fn has_rest(s: Self) -> bool
 }
 
-/// One step of a chain: takes from the inlet, gives any number of items for each it takes.
+/// A step of a stream: reads from the inlet, and returns any number of items for each.
 pub trait Pipe<A, B, X> { fn pull(mut s: Self, mut from_: Inlet<A>) -> Step<B, X> from {} }
 
-/// Items of `B`, made by the chain `P` from the items of `A` that the source `S` gives, or the
-/// failure `X`. It must be used up: run it with an end such as `collect`, or `close` it.
+/// A stream of items `B`. The source `S` produces items `A`, which the steps `P` convert, and `X` is the type of
+/// errors. Every stream has to be used: run it, or call `close`.
 pub linear struct Stream<S, P, A, B, X> { priv src: S, priv pipe: P, priv inlet: Inlet<A>, priv out: Option<B>, priv error: Option<X> }
 
-/// The start of every chain: gives what it takes.
+/// The first step of every stream, which does not change the items.
 pub struct Start<A, X> { priv a: Option<A>, priv x: Option<X> }
 
 impl<A: std.Storable, X> Pipe<A, A, X> for Start<A, X> {
@@ -68,13 +70,13 @@ impl<A: std.Storable, X> Pipe<A, A, X> for Start<A, X> {
     }
 }
 
-/// Takes the item out, when there is one.
+/// Removes and returns the item.
 @inline pub fn Inlet.take<A: std.Storable>(mut i: Inlet<A>) -> Option<A> { std.mem.replace<Option<A>>(mut i.held, .None) }
 
 /// The value as an owner: a type parameter that is `Storable` holds no borrow, which the checker sees only here.
 @inline priv fn own<T: std.Storable>(move x: Option<T>) -> Option<T> { let slot = move x; std.mem.replace<Option<T>>(mut slot, .None) }
 
-/// A stream of what a source gives.
+/// Creates a stream from your own source.
 pub fn from_source<S: ?Discard + Source<A, X>, A: std.Storable, X>(move src: S) -> Stream<S, Start<A, X>, A, A, X> {
     chain(move src, Start { a: .None, x: .None }, Inlet { held: .None, over: false })
 }
@@ -83,9 +85,9 @@ pub fn from_source<S: ?Discard + Source<A, X>, A: std.Storable, X>(move src: S) 
     Stream { src: move src, pipe: move pipe, inlet: move inlet, out: .None, error: .None }
 }
 
-/// Asks for one item. The ends below are easier; use this to take items in your own loop.
+/// Requests one item, for your own loop. Usually, functions such as `each` are easier.
 @inline pub fn Stream.pull<S: ?Discard + Timeless + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B, X>(mut s: Stream<S, P, A, B, X>) -> Step<B, X> { let t = timeless(); s.pull_at(mut t) }
-/// Asks for one item at the time `t`. After `Wait`, `t.wakes()` says when to ask again at the latest.
+/// Requests one item at the time `t`. After `Wait`, `t.wakes()` returns the latest time for the next request.
 @inline pub fn Stream.pull_at<S: ?Discard + Source<A, X>, P: Pipe<A, B, X>, A: std.Storable, B, X>(mut s: Stream<S, P, A, B, X>, mut t: Time) -> Step<B, X> {
     loop {
         match s.pipe.pull(mut s.inlet) {
@@ -102,10 +104,10 @@ pub fn from_source<S: ?Discard + Source<A, X>, A: std.Storable, X>(move src: S) 
     }
 }
 
-/// Reaches the source, for example to put more into a queue.
+/// Calls `f` with the source, for example to add items to a queue.
 @inline pub fn Stream.with_source<S: ?Discard, P, A, B, X, R>(mut s: Stream<S, P, A, B, X>, f: |mut S| -> R from {}) -> R { f(mut s.src) }
 
-/// Gives back what the source holds, without reading the rest.
+/// Releases the source without reading the remaining items.
 pub fn Stream.close<S: ?Discard + Source<A, X>, P, A, B, X>(move s: Stream<S, P, A, B, X>) {
     let Stream { src, pipe: _, inlet: _, out: _, error: _ } = move s
     Source.close(move src)
@@ -122,22 +124,22 @@ impl<S: ?Discard + Rest, P, A, B, X> Rest for Stream<S, P, A, B, X> {
     fn rest(mut s: Stream<S, P, A, B, X>, ns: u64) -> bool { s.src.rest(ns) }
     fn has_rest(s: Stream<S, P, A, B, X>) -> bool { s.src.has_rest() }
 }
-/// A source that takes items on the same thread, such as a `Queue`, also with timed steps around it.
+/// A source that accepts items on the same thread, such as a `Queue`.
 pub trait Fed<I> {
-    /// Takes what `from_` holds. False: there was no room, and `from_` still holds it.
+    /// Takes the item from `from_`. Returns false if there was no space; the item then stays.
     fn accept(mut s: Self, mut from_: Inlet<I>) -> bool
 }
-/// Such a source can also be told that no more comes.
+/// A source that can be told that no more items follow.
 pub trait Endable { fn no_more(mut s: Self) }
 impl<S: ?Discard + Endable, P, A, B, X> Endable for Stream<S, P, A, B, X> { fn no_more(mut s: Stream<S, P, A, B, X>) { s.src.no_more() } }
 impl<S: ?Discard + Fed<I>, P, A, B, X, I> Fed<I> for Stream<S, P, A, B, X> { fn accept(mut s: Stream<S, P, A, B, X>, mut from_: Inlet<I>) -> bool { s.src.accept(mut from_) } }
-/// Puts an item into the queue at the start of the stream: `queue.stream().debounce(..)`. Nothing runs until
-/// `ready` or `ready_at`. Gives the item back when the queue has no room or has ended.
+/// Adds an item to the queue at the start of the stream, as in `queue.stream().debounce(..)`. It is processed by
+/// `ready` or `ready_at`. Returns the item if the queue is full or has ended.
 pub fn Stream.put<S: ?Discard + Fed<I>, P, A, B, X, I: std.Storable>(mut s: Stream<S, P, A, B, X>, move item: I) -> Option<I> {
     let inlet = Inlet<I> { held: .None, over: false }
     inlet.held = .Some(move item)
     let _ = s.src.accept(mut inlet)
     own<I>(std.mem.replace<Option<I>>(mut inlet.held, .None))
 }
-/// Says that no more items come, so that the stream can end.
+/// Reports that no more items follow, so that the stream can end.
 pub fn Stream.put_end<S: ?Discard + Endable, P, A, B, X>(mut s: Stream<S, P, A, B, X>) { s.src.no_more() }

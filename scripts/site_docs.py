@@ -209,7 +209,7 @@ def symbols(path, text):
             space, about, docs = m[1], docs or plain, []
         elif line.startswith('@'):
             end = i
-            if '(' in line:
+            if re.match(r'@\w+\(', line):
                 stop = closed(bare, starts[i] + line.index('('))
                 while end + 1 < len(lines) and starts[end + 1] < stop:
                     end += 1
@@ -225,12 +225,16 @@ def symbols(path, text):
             elif m := re.match(r'@\w+\s+(pub .*)', line):
                 lines[i], starts[i] = m[1], starts[i] + m.start(1)
                 continue
+            elif re.match(r'@\w+\s+\w', line):
+                docs, marks = [], []
+                i += 1
+                continue
             marks.append('\n'.join(lines[i:end + 1]))
             i = end
         elif m := re.match(DECLARED, line):
             kind, name, begin = m['kind'], m['name'], starts[i]
             got = {'kind': kind, 'name': name, 'doc': '\n'.join(docs).strip(), 'line': i + 1, 'path': path}
-            derives = [x for x in marks if x.startswith('@derive')]
+            derives = [x for x in marks if x.startswith('@derive(')]
             if kind in ('fn', 'layer'):
                 end = head_end(bare, begin)
                 got['sig'] = shaped(text[begin:end])
