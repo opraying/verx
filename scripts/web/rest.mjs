@@ -91,12 +91,12 @@ await test('a page of a server stays as it is until the app can show it, and wha
   await b.js(slider + ".scrollIntoView({ block: 'center' })"); await b.press(slider); await sleep(100)
   assert.equal(await b.js(here), 'Week calendar')
   half = 'there'; await b.js("dispatchEvent(new Event('online')); 0")
-  await b.until(here + " === 'Slider'"); assert.equal(await b.js("!!document.querySelector('style[data-server]')"), false)
+  await b.until(here + " === 'Slider'"); assert.equal(await b.js('ui_web.style.whole'), true)
   assert.equal(await b.js('ui_web.page.dom.differs.length'), 0); assert.equal(await b.js(said), '')
 }, 'week-calendar', true)
 await test('what a server wrote keeps its styles until all of ours are there', 'there', async b => {
   kit = 'away'; await b.reload(); await b.until('window.ui_web?.page.tree')
-  const looks = "[...document.querySelectorAll('#app *')].map(e => { const s = getComputedStyle(e); return [s.color, s.padding, s.display, s.borderRadius, s.backgroundColor, s.font].join() }).join('\\n')", server = "!!document.querySelector('style[data-server]')"
+  const looks = "[...document.querySelectorAll('#app *')].map(e => { const s = getComputedStyle(e); return [s.color, s.padding, s.display, s.borderRadius, s.backgroundColor, s.font].join() }).join('\\n')", server = "!ui_web.style.whole && !!document.querySelector('style[data-server]')"
   await sleep(500); assert.equal(await b.js('ui_web.style.whole'), false, 'nothing is missing: this tests nothing')
   assert.equal(await b.js(server), true); assert.equal(await b.js("document.querySelectorAll('#app .lacks').length"), 0); const before = await b.js(looks)
   kit = 'there'; await b.js("dispatchEvent(new Event('online')); 0"); await b.until('!' + server); assert.equal(await b.js('ui_web.style.whole'), true)

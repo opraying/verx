@@ -137,12 +137,15 @@ export class Rest {
   }
 }
 
+/** `scripts/web/split.mjs` gives them these names, in an app that is not divided as well. The place in its stack is one of them. */
+export function globalsOf(exports: WebAssembly.Exports): [string, WebAssembly.Global][] {
+  if (!('rest.g0' in exports)) throw new Error('this app was built for another ui_web.js: build it again')
+  return Object.entries(exports).filter(([name]) => /^rest\.g\d+$/.test(name)).map(([name, g]) => [name, g as WebAssembly.Global])
+}
 /** All that a call changes in a guest. The table only changes when a part comes. */
 export function kept(exports: WebAssembly.Exports): () => void {
-  // The place in its stack is one of them. `scripts/web/split.mjs` gives them these names, in an app that is not divided as well.
-  if (!('rest.g0' in exports)) throw new Error('this app was built for another ui_web.js: build it again')
   const memory = exports.memory as WebAssembly.Memory, was = new Uint8Array(memory.buffer).slice()
-  const globals = Object.entries(exports).filter(([name]) => /^rest\.g\d+$/.test(name)).map(([, g]) => [g as WebAssembly.Global, (g as WebAssembly.Global).value] as const)
+  const globals = globalsOf(exports).map(([, g]) => [g, g.value] as const)
   return () => {
     // It may have grown, and cannot shrink. What is new is as empty as the guest finds it when it asks for more.
     const now = new Uint8Array(memory.buffer)

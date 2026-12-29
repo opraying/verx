@@ -19,8 +19,6 @@ const read = new Promise<void>(done => {
   document.addEventListener('readystatechange', look)
 })
 const { page, style } = await start(() => read.then(() => own(document.getElementById('app')!)), files, app, browser(languages), base ? `${files.pathname}${base}/` : files.pathname, marksOf(said?.marks, said?.from !== undefined), languages).catch(e => { ended(e instanceof Error ? e.message : String(e), document.body); throw e })
-// A part of the app may be missing still, if a request failed: the page stays as the server wrote it until it is there.
-void page.styled.then(() => document.querySelector('style[data-server]')?.remove())
 // For tests and for the console.
 Object.assign(window, { ui_web: { page, style } })
 await page.drawn

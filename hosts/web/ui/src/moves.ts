@@ -39,7 +39,13 @@ function boxOf(e: Element): Box {
 }
 
 /** Commas of a function are none of the list. */
-const list = (css: string) => css.split(/,\s*(?![^()]*\))/)
+const lists = new Map<string, string[]>()
+/** An app says a few of these, and each of many elements. */
+function list(css: string): string[] {
+  let all = lists.get(css)
+  if (!all) { if (lists.size > 500) lists.clear(); lists.set(css, all = css.split(/,\s*(?![^()]*\))/)) }
+  return all
+}
 const ms = (css: string) => parseFloat(css) * (css.endsWith('ms') ? 1 : 1000)
 /** How the class of an element moves one of these properties. */
 export function paceOf(e: Element, what: string[]): Pace | null {
@@ -212,8 +218,9 @@ export class Moves {
   }
 
   /** The document is as it is to be: from here the browser plays. */
-  after(at: Map<bigint, Element>, specs: (e: Element) => Spec | undefined) {
-    for (const { turns, who, were } of this.#turns) {
+  after(at: Map<bigint, Element>, specs: (e: Element) => Spec | undefined, taken: boolean) {
+    // What a server wrote has begun without us, and nothing of it comes just now.
+    if (!taken) for (const { turns, who, were } of this.#turns) {
       takeTurns(turns, turns.begins, who.flatMap(uid => at.get(uid) ?? []).map(playing))
       // Those that go are still among what was there, in its order.
       if (turns.leaves) takeTurns(turns, turns.leaves, were.flatMap(e => this.#going.find(g => g.e === e) ?? []).map(g => g.who.flatMap(playing)))

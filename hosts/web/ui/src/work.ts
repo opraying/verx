@@ -9,9 +9,10 @@ import { padsElsewhere } from './pads.ts'
 import { earElsewhere, readerElsewhere } from './spoken.ts'
 import { clipboardElsewhere, files, panelsElsewhere } from './given.ts'
 import { noticesElsewhere } from './notices.ts'
-import { requests } from './requests.ts'
-import { store } from './store.ts'
-import { chance, outwardElsewhere, time } from './answers.ts'
+import type { Scouted, Who } from './scout.ts'
+import { requests, requestsElsewhere } from './requests.ts'
+import { store, storeElsewhere } from './store.ts'
+import { chance, device, outwardElsewhere, time } from './answers.ts'
 import { answersClipboardClipboard, answersDeviceDevice, answersFilePanelFilePanels, answersFilePanelFiles, answersFormatsFormats, answersFxStoreStore, answersGuestClockTime, answersGuestHttpRequests, answersGuestRandomChance, answersGuestUiPages, answersLocationLocator, answersNoticesNotices, answersOutwardOutward, answersPadsPads, answersPlayingPlayers, answersSoundsMicrophone, answersSoundsSounds, answersSpokenEar, answersSpokenReader } from './wire.gen.ts'
 
 interface Worker { guest: Guest, asks: ReturnType<typeof requests> }
@@ -29,7 +30,7 @@ const answers = (asks: Worker['asks']) => [
   ...answersGuestHttpRequests(asks), ...answersGuestRandomChance(chance), ...answersGuestClockTime(time),
   ...answersFilePanelFiles(files()), ...answersClipboardClipboard(clipboardElsewhere()), ...answersFilePanelFilePanels(panelsElsewhere()), ...answersNoticesNotices(noticesElsewhere()), ...answersOutwardOutward(outwardElsewhere()), ...answersLocationLocator(locationElsewhere()), ...answersFormatsFormats(formats),
   ...answersSoundsSounds(soundsElsewhere()), ...answersSoundsMicrophone(microphone()), ...answersPlayingPlayers(playersElsewhere()), ...answersPadsPads(padsElsewhere()), ...answersSpokenReader(readerElsewhere()), ...answersSpokenEar(earElsewhere()),
-  ...answersDeviceDevice({ power: () => ({ battery: null, saving: false, heat: 'Usual' }), network: () => ({ way: 'Other', metered: false, works: navigator.onLine }), about: () => ({ maker: '', model: '', system: navigator.userAgent, version: '' }) }),
+  ...answersDeviceDevice(device),
 ]
 
 async function start(): Promise<Worker> {
@@ -58,11 +59,37 @@ async function perform(id: number, work: Uint8Array) {
 }
 function next() { while (busy.size < MOST && waiting.length) { const { id, work } = waiting.shift()!; void perform(id, work) } }
 
-self.onmessage = (e: MessageEvent<{ module: WebAssembly.Module, url: string, goal: string, reads: string } | { part: number, of: WebAssembly.Module } | { bring: string, priority: 'high' | 'low' } | { id: number, work: Uint8Array } | { stop: number }>) => {
+/** The guests that begin for the page and go there: `scout.ts`. */
+let scouts: Record<Who, { rest: Rest | null, guest: Promise<Guest> }> | null = null, turn: Promise<unknown> = Promise.resolve(), kitRest: Rest | null = null
+function scout(kit: WebAssembly.Module, url: string, origin: number) {
+  // The clock of the page began at another time than that of this thread, and it is the page's that the app goes on with.
+  const by = (performance.timeOrigin - origin) * 1000
+  kitRest = Rest.of(kit, url, '')
+  if (kitRest) kitRest.asks = part => self.postMessage({ wants: part, kit: true })
+  const own = [...answersGuestUiPages({ call: () => ({ is: 'Worked', 0: null }) }), ...answersGuestRandomChance(chance), ...answersFormatsFormats(formats), ...answersFxStoreStore(storeElsewhere()), ...answersGuestHttpRequests(requestsElsewhere()), ...answersDeviceDevice(device),
+    ...answersGuestClockTime({ ...time, now: () => BigInt(Math.round(performance.now() * 1000 + by)) * 1000n, sleep: () => { throw new Error('it takes time') } })]
+  // What only the page can answer ends it here, and the page does it all itself.
+  scouts = { app: { rest, guest: Guest.start(module, rest, own, true, true) }, kit: { rest: kitRest, guest: Guest.start(kit, kitRest, [], true) } }
+  for (const s of Object.values(scouts)) s.guest.catch(() => {})
+}
+async function ask(n: number, who: Who, bytes: Uint8Array | null) {
+  const say = (m: Scouted, all: Transferable[] = []) => self.postMessage(m, { transfer: all })
+  try {
+    const { rest, guest } = scouts![who], g = await guest
+    if (bytes) { const answer = await g.rawWaiting(bytes); say({ scouted: n, answer }, [answer.buffer]); return }
+    const left = g.leave(rest?.parts.flatMap((p, i) => p.module ? [i] : []) ?? [])
+    say({ scouted: n, left }, [left.memory.buffer])
+    delete (scouts as Partial<typeof scouts>)![who]
+  } catch (e) { say({ scouted: n, failed: e instanceof Error ? e.message : String(e) }) }
+}
+
+self.onmessage = (e: MessageEvent<{ kit: WebAssembly.Module, url: string, origin: number } | { scout: number, who: Who, bytes: Uint8Array | null } | { module: WebAssembly.Module, url: string, goal: string, reads: string } | { part: number, of: WebAssembly.Module, kit?: boolean } | { bring: string, priority: 'high' | 'low' } | { id: number, work: Uint8Array } | { stop: number }>) => {
   const m = e.data
   if ('module' in m) { module = m.module; prefer(m.reads); rest = Rest.of(module, m.url, m.goal); if (rest) rest.asks = part => self.postMessage({ wants: part }); return }
   if ('bring' in m) { brought(m.bring, m.priority).catch(() => null).then(of => self.postMessage({ brought: m.bring, of })); return }
-  if ('part' in m) { rest?.parts[m.part]!.has(m.of); return }
+  if ('origin' in m) { scout(m.kit, m.url, m.origin); return }
+  if ('scout' in m) { turn = turn.then(() => ask(m.scout, m.who, m.bytes)); return }
+  if ('part' in m) { (m.kit ? kitRest : rest)?.parts[m.part]!.has(m.of); return }
   if ('stop' in m) {
     const at = waiting.findIndex(w => w.id === m.stop)
     if (at >= 0) waiting.splice(at, 1); else busy.get(m.stop)?.stop()

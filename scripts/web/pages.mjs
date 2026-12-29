@@ -8,10 +8,13 @@ let bad = 0
 for (const id of pages) {
   await b.tell('Page.navigate', { url: url + id })
   try { await b.until("location.pathname === " + JSON.stringify('/' + id) + " && (window.ui_web?.page.tree || document.getElementById('ended'))", id) } catch (e) { bad++; console.log(`BAD  ${id}: ${e.message}`); continue }
-  const said = await b.js("({ differs: window.ui_web?.page.dom.differs ?? [document.getElementById('ended')?.textContent], own: !!document.querySelector('style[data-server]') })")
+  const said = await b.js("({ differs: window.ui_web?.page.dom.differs ?? [document.getElementById('ended')?.textContent], own: !document.querySelector('style[data-server]'), why: window.ui_web?.page.scouts?.why ?? 'nobody was asked' })")
+  // Ours say the same, and the browser is not to go through all of the page for that.
   // What the page names beforehand is what the script asks for, or the browser would load it twice.
   const files = await b.js("performance.getEntriesByType('resource').map(e => new URL(e.name).pathname).filter(p => /\\/(app|web_kit)\\.wasm$|ui_web\\.js$/.test(p))")
   if (files.length !== 3 || files.some(p => !/^\/f\/[0-9a-f]{16}\//.test(p))) said.differs.push('its files: ' + files.join(' '))
+  // It began on another thread: scout.ts.
+  if (said.why) said.differs.push('the page did it itself: ' + said.why)
   if (said.differs.length || said.own) { bad++; console.log(`BAD  ${id}: ${said.differs.length}`); for (const d of said.differs.slice(0, 4)) console.log('     ' + d.slice(0, 300)) }
 }
 const wrong = bad

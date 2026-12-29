@@ -24,7 +24,7 @@ export const time: GuestClockTime = {
   sleep: ns => new Promise(done => setTimeout(done, Number(ns / 1_000_000n))),
 }
 
-const device: DeviceDevice = {
+export const device: DeviceDevice = {
   power: () => ({ battery: null, saving: false, heat: 'Usual' }),
   network: () => ({ way: 'Other', metered: false, works: navigator.onLine }),
   about: () => ({ maker: '', model: '', system: navigator.userAgent, version: '' }),

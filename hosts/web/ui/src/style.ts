@@ -1,8 +1,10 @@
 // The style sheets of the page: one that all have, and one that grows with the classes that come up.
+import { Reader, Writer } from './bytes.ts'
 import type { Ground } from './ground.ts'
 import type { Guest } from './guest.ts'
 import { Later } from './rest.ts'
-import type { GuestUiDress, UiHostTone } from './wire.gen.ts'
+import type { Scout } from './scout.ts'
+import { type GuestUiDress, putWebKitAsk, takeWebKitSaid, type UiHostTone, type WebKitAsk, type WebKitSaid } from './wire.gen.ts'
 
 /** Where on the page something is: in a part with a design of its own, by its number, and dark or light if a part says so. */
 export interface Place { part: number, dark: boolean | null }
@@ -10,6 +12,7 @@ export const PAGE: Place = { part: 0, dark: null }
 /** Where a browser keeps what the user wants of dark and light. `ui/html/document.blood` reads it too, before anything is seen. */
 const TONE = 'ui_tone'
 const kept = (): boolean | null => { try { const t = localStorage.getItem(TONE); return t ? t === 'dark' : null } catch { return null } }
+async function kitBy(kit: Scout, what: WebKitAsk): Promise<WebKitSaid> { const w = new Writer(); putWebKitAsk(w, what); const r = new Reader(await kit.call(w.done())), said = takeWebKitSaid(r); r.done(); return said }
 const key = (at: Place, list: string) => `${at.part} ${at.dark} ${list}`
 
 /** Instead of a class whose rules are still missing. An element that has another keeps that until then: see `Dom`. */
@@ -47,9 +50,13 @@ export class Style {
     this.#kit.has(e.part).then(() => { this.#lacks = false; const d = this.#dress; this.#dress = null; if (d) this.dress(d); this.complete() }, () => {})
   }
 
+  get rest() { return this.#kit.rest }
+  get did() { return this.#kit.did }
+
   constructor(kit: Guest, ground: Ground) {
     this.#kit = kit
     this.#ground = ground
+    this.#given = ground.whole ? document.querySelector('style[data-server]') : null
     if (ground.whole) {
       this.#wanted = kept()
       // From another tab.
@@ -58,22 +65,70 @@ export class Style {
     ground.tree.adoptedStyleSheets.push(this.#base, this.#rules)
   }
 
+  /** The style sheet of a server that wrote this page, and whether ours stand instead of it. Until nothing of ours is missing it stays all the same. */
+  #given: HTMLStyleElement | null
+  #stale = false
+  /** Rules that are not in the style sheet yet, the first of them by itself: `Dress` begins a new one. */
+  #next: { base: string | null, rules: string[] } = { base: null, rules: [] }
+  /** Puts them there, once the page is about to be what they are for. All at once, for each time the browser looks at every element again. */
+  /** `begins`: only if it begins a new one, by which everything may have another place. */
+  put(begins = false) {
+    if (begins && this.#next.base === null) return
+    const { base, rules } = this.#next
+    this.#next = { base: null, rules: [] }
+    let fresh = rules
+    if (base !== null) {
+      const had = this.#given?.textContent ?? ''
+      // What the server wrote stays, if we say the same: with a new style sheet the browser would reckon and lay out everything once more, to the same end.
+      if (had.startsWith(base)) {
+        const all = new Set(had.slice(base.length).split('\n'))
+        fresh = rules.filter(r => !all.has(r))
+        this.#base.replaceSync('')
+        this.#rules.replaceSync('')
+        this.#stale = false
+      } else {
+        this.#stale = true
+        this.#base.replaceSync(base)
+        this.#rules.replaceSync(rules.join('\n'))
+        if (this.#rules.cssRules.length === rules.length) fresh = []; else this.#rules.replaceSync('')
+      }
+    }
+    if (this.#stale && this.whole) { this.#given?.remove(); this.#given = null }
+    for (const rule of fresh) try { this.#rules.insertRule(rule, this.#rules.cssRules.length) } catch { this.unknown.add(rule) }
+  }
   dress(dress: GuestUiDress) {
     this.#dress = null
     let said
     try { said = this.#kit.kit({ is: 'Dress', desk: this.#desk, dress }) } catch (e) { this.#dress = dress; this.#later(e); return }
+    this.#dressed(dress, said)
+    this.#show()
+  }
+  /** The same while `kit` is asked elsewhere. Nothing of it is seen before `took`. */
+  async dressBy(kit: Scout, dress: GuestUiDress) {
+    try { this.#dressed(dress, await kitBy(kit, { is: 'Dress', desk: this.#desk, dress })) } catch (e) { if (!(e instanceof Later)) throw e; this.dress(dress) }
+  }
+  async prepareBy(kit: Scout, lists: Iterable<[Place, string]>) {
+    for (const [at, fresh] of this.#fresh(lists)) try { this.#wore(at, fresh, await kitBy(kit, { is: 'Wear', desk: this.#desk, part: at.part, dark: at.dark, lists: fresh })) } catch (e) { if (!(e instanceof Later)) throw e }
+  }
+  /** The page is ours from now on. */
+  took() { this.#show() }
+  #dressed(dress: GuestUiDress, said: WebKitSaid) {
     if (said.is !== 'Dressed') return
     this.#desk = said.desk
     this.#parts = dress.parts
-    this.#base.replaceSync(this.#ground.css(said.css))
-    this.#rules.replaceSync('')
+    this.#next = { base: this.#ground.css(said.css), rules: [] }
     this.#worn.clear()
     this.#leaves.clear()
     this.#glides.clear()
     this.#waits.clear()
     this.#dark = dress.dark
+    this.#mirrored = dress.mirrored
+  }
+  #mirrored = false
+  #show() {
     this.tone()
-    this.#ground.top.dir = dress.mirrored ? 'rtl' : 'ltr'
+    const { top } = this.#ground, dir = this.#mirrored ? 'rtl' : 'ltr'
+    if (top.dir !== dir) top.dir = dir
   }
   /** What the app says, or null: as the system. */
   #dark: boolean | null = null
@@ -82,8 +137,10 @@ export class Style {
   /** Dark or light, also when the system changes while the page is open: the app says nothing new then. */
   tone() {
     const root = this.#ground.top, dark = this.#dark ?? this.#wanted ?? matchMedia('(prefers-color-scheme: dark)').matches
+    const is = dark ? 'dark' : 'light'
+    if (root.dataset.theme === is && root.style.colorScheme === is && root.classList.contains('dark') === dark) return
     root.classList.toggle('dark', dark)
-    root.dataset.theme = root.style.colorScheme = dark ? 'dark' : 'light'
+    root.dataset.theme = root.style.colorScheme = is
   }
   /** `Todo.tone`. In somebody else's page it is for as long as that is open. */
   want(to: UiHostTone) {
@@ -92,15 +149,19 @@ export class Style {
     this.tone()
   }
 
-  /** Asks for all that are new at once. */
+  /** Asks for all that are new at once. `put` is to follow. */
   prepare(lists: Iterable<[Place, string]>) {
+    for (const [at, all] of this.#fresh(lists)) this.#wear(at, all)
+  }
+  /** Those nobody asked for yet, by where they are. */
+  #fresh(lists: Iterable<[Place, string]>): [Place, string[]][] {
     const places = new Map<string, [Place, Set<string>]>()
     for (const [at, l] of lists) {
       if (!l || this.#worn.has(key(at, l))) continue
       const of = key(at, ''), had = places.get(of)
       if (had) had[1].add(l); else places.set(of, [at, new Set([l])])
     }
-    for (const [at, all] of places.values()) this.#wear(at, [...all])
+    return [...places.values()].map(([at, all]) => [at, [...all]])
   }
   #wear(at: Place, fresh: string[]) {
     let said
@@ -110,6 +171,9 @@ export class Style {
       if (fresh.length > 1) for (const l of fresh) this.#wear(at, [l])
       return
     }
+    this.#wore(at, fresh, said)
+  }
+  #wore(at: Place, fresh: string[], said: WebKitSaid) {
     if (said.is !== 'Worn') return
     said[0].forEach((w, i) => {
       const own = key(at, fresh[i]!)
@@ -118,7 +182,7 @@ export class Style {
       if (w.css.includes('[data-unseen]')) this.#waits.add(own)
       if (/transition-property:[^;]*\b(left|top)\b/.test(w.css)) this.#glides.add(own)
       for (const c of w.unknown) this.unknown.add(c)
-      for (const rule of this.#ground.css(w.css).split('\n')) if (rule) try { this.#rules.insertRule(rule, this.#rules.cssRules.length) } catch { this.unknown.add(rule) }
+      for (const rule of this.#ground.css(w.css).split('\n')) if (rule) this.#next.rules.push(rule)
     })
   }
   leaves(at: Place, list: string): boolean { return this.#leaves.has(key(at, list)) }
