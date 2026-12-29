@@ -501,6 +501,10 @@ UMBRELLAS = re.compile(r"^(onecore|windowsapp|windowscore|mincore|gdi32full|user
 USUAL = ["kernel32", "user32", "gdi32", "advapi32", "ole32", "oleaut32", "shell32", "shlwapi", "shcore", "comctl32", "synchronization", "version", "powrprof", "psapi", "dbghelp", "userenv"]
 
 
+# Libraries that Microsoft has for one processor only. A package that asks for one cannot be linked for the other, so what is in them stays out.
+NOT_ON_ARM = ("d3dcsx", "infocardapi")
+
+
 def libraries():
     """Where the metadata names a library that programs cannot be linked with, the one that has the symbol, or none."""
     sync()
@@ -519,7 +523,9 @@ def libraries():
     order = [n for n in USUAL if n in have] + sorted(n for n in have if n not in USUAL and not UMBRELLAS.match(n))
     out = []
     for symbol, library in sorted(set(map(tuple, asked))):
-        if symbol not in have.get(library, ()):
+        if library in NOT_ON_ARM:
+            out.append(symbol + "\t")
+        elif symbol not in have.get(library, ()):
             out.append(symbol + "\t" + next((n for n in order if symbol in have[n]), ""))
     with open(os.path.join(ROOT, "gen", "windows", "libraries.tsv"), "w") as f:
         f.write("# Symbols that are not in the library the metadata names: the one that has them, or none at all.\n# Written by scripts/windows.py libraries.\n")
