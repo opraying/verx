@@ -7,7 +7,7 @@ import { open } from './browser.mjs'
 const WIDE = 1200, HIGH = 630
 const [folder, scratch] = process.argv.slice(2), names = JSON.parse(readFileSync(folder + '/cards.json', 'utf8'))
 // Only to be looked at: no app takes it over.
-const page = readFileSync(folder + '/cards.html', 'utf8').replace(/<script[^]*?<\/script>/g, '').replace(/<link rel="preload"[^>]*>/g, '')
+const page = readFileSync(folder + '/cards.html', 'utf8').replace(/<script[^]*?<\/script>/g, '').replace(/<link rel="preload"[^>]*>/g, '').replaceAll(' loading="lazy"', '')
 const server = createServer((q, a) => {
   const at = folder + decodeURIComponent(q.url.split('?')[0])
   if (q.url === '/') { a.writeHead(200, { 'Content-Type': 'text/html' }); a.end(page) }
