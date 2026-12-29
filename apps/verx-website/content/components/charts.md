@@ -12,7 +12,7 @@ related: stat-card, meter, table
 
 A chart is a list of layers over one axis. Point at it to read the values. Press a name in the legend to hide its layer.
 
-A chart takes its colors as numbers. `ui_charts.Colors.of(design, dark)` makes them from your theme. If your app knows whether it is dark, one chart is enough. The function `both_ways` in the example is for pages that do not know. In this page the colors of the charts do not follow the design system above.
+A chart takes its colors as numbers. `ui_charts.Colors.either(design)` makes them from your theme, for light and for dark. If your app knows which of the two it shows, use `Colors.of(design, dark)`. On this page the charts do not follow the design system chosen above.
 
 ## Areas and limits
 

@@ -12,11 +12,25 @@ const at = async (where, what = where) => { await until(`window.ui_web?.page.tre
 const same = async what => assert.deepEqual(await js('window.ui_web.page.dom.differs'), [], what)
 const scroll = "[...document.querySelectorAll('#app *')].find(e => !e.closest('[data-leaving]') && e.scrollHeight > e.clientHeight + 200 && /auto|scroll/.test(getComputedStyle(e).overflowY))"
 const top = () => js(`Math.round(${scroll}.scrollTop)`)
-const goes = async to => { await b.press(`[...document.querySelectorAll('#app [role=banner] a[href$="${to}"]')].at(-1)`); await at(to) }
+/** The pages of the product are in a menu of the bar. */
+const goes = async to => {
+  await b.press("[...document.querySelectorAll('#app [role=banner] button')].find(e => /^Product/.test(e.textContent) || e.ariaLabel === 'Product')")
+  const link = `[...document.querySelectorAll('a[href$="${to}"]')].find(e => !e.closest('[role=contentinfo]') && !e.closest('[data-leaving]') && e.checkVisibility())`
+  await until(link, 'the menu'); await sleep(250); await b.press(link); await at(to)
+}
 
 await run(b, {
   'every page is taken over as it was written, opened by itself': async () => {
     for (const to of ['pricing', 'features', 'about', 'resources', 'studio-cloud', 'docs']) { await b.tell('Page.navigate', { url: url + to }); await at('/' + to); await same(to) }
+  },
+  'on a screen for fingers a page is as it was written too': async () => {
+    const f = await open('about:blank', folder, { width: 420, height: 860, touch: true })
+    try {
+      for (const to of ['', 'features', 'pricing', 'docs', 'resources', 'studio-cloud']) {
+        await f.tell('Page.navigate', { url: url + to }); await f.until(`location.pathname === '/${to}' && window.ui_web?.page.tree`, to); await sleep(200)
+        assert.deepEqual(await f.js("[matchMedia('(pointer: coarse)').matches, ...window.ui_web.page.dom.differs]"), [true], to)
+      }
+    } finally { await f.close() }
   },
   'loaded again after other pages it is taken over too, and on the way back and forward': async () => {
     await goes('/features'); await goes('/pricing')
@@ -45,7 +59,9 @@ await run(b, {
     assert.equal(await js('document.activeElement === document.body'), true)
     await key('Tab', 9)
     assert.equal(await js("document.activeElement === document.querySelector('#app a, #app button') && !document.activeElement.closest('[data-leaving]')"), true)
-    assert.match(await js("[...document.querySelectorAll('[aria-live]')].map(e => e.textContent).join()"), /Pricing/)
+    // It is said in a place of its own: of one with the whole page in it all that changes there would be read.
+    assert.deepEqual(await js("[...document.querySelectorAll('body > [aria-live]')].map(e => e.textContent.split(' ')[0])"), ['Pricing'])
+    assert.equal(await js("document.querySelector('#app[aria-live], #app [aria-live]')"), null)
   },
   'dark or light is as the system says until somebody chooses, and what they chose is there before anything is seen': async () => {
     const dark = () => js("document.documentElement.classList.contains('dark')"), system = to => b.tell('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: to }] })

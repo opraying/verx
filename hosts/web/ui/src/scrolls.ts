@@ -1,5 +1,6 @@
 // How far everything is scrolled, for each entry of the browser: whoever comes back to one, or loads it again, finds it as it was.
 import type { Dom } from './dom.ts'
+import { jump } from './jumps.ts'
 
 /** By node: from the left and from the top. */
 export type Tops = Record<string, [number, number]>
@@ -53,7 +54,7 @@ export class Scrolls {
       if (!e) continue
       // One that stays at its end sees to itself.
       if (!w.not.has(e) && !this.#dom.specOf(e)?.node?.props.__tail) {
-        e.scrollTo({ left: x, top: y, behavior: 'instant' })
+        jump(e, () => e.scrollTo({ left: x, top: y, behavior: 'instant' }))
         if (Math.abs(e.scrollTop - y) > 1 || Math.abs(e.scrollLeft - x) > 1) continue
       }
       delete w.tops[name]

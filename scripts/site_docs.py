@@ -615,7 +615,7 @@ def minutes(text):
 def contents():
     """All pages: {address: Markdown}, what contents.json says, and the lines of search.txt."""
     pages, found = {}, []
-    guides, order = [], ['Start', 'Interface', 'Systems', 'Data and servers', 'Web', 'Shipping', 'Inside']
+    guides, order = [], ['Start', 'Tutorial', 'Interface', 'Systems', 'Data and servers', 'Recipes', 'Shipping', 'Reference', 'Inside']
     read = [(os.path.basename(p)[:-3], *head(p)) for p in glob.glob(CONTENT + '/docs/*.md')]
     for c in sorted({h['category'] for _, h, _ in read}, key=lambda c: (order.index(c) if c in order else 99, c)):
         items = sorted((x for x in read if x[1]['category'] == c), key=lambda x: int(x[1]['order']))

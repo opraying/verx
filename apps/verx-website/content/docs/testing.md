@@ -2,9 +2,11 @@
 title: Testing
 category: Shipping
 order: 1
-description: Windows without a screen, steps in words, and a walker who presses everything.
+description: Test an app without a screen, simulator or browser: messages, user steps, and random input.
 ---
-Tests of an app need no screen, no simulator and no browser. `ui_host.Platform.Fake` is a system that keeps what it is told, and everything above it is the real thing: layout, focus, motion, hits.
+Tests of a Verx app run as a normal program. They use a fake platform that keeps everything in memory, while layout, focus, motion and hit testing are the real ones. A test therefore notices a button that is covered or scrolled out of view.
+
+This is the app that the examples test:
 
 ```blood whole
 namespace todos
@@ -28,13 +30,9 @@ impl ui.Component<Msg, ()> for Model {
 }
 ```
 
-## Three kinds
+## Write a test
 
-**The model alone.** A message in, another model out. Most rules of an app can be tested so.
-
-**Steps, as a user takes them.** Each line names what to do by the role and the name that a screen reader says. The press goes through the real layout: a button that is covered, switched off or scrolled away is a failure.
-
-**A walk at random.** `ui_wander` presses, types, drags, scrolls and changes the width, looks after each step, and shortens what it finds to the fewest steps.
+A test has a name and a body, in a file whose name ends in `_tests.blood`. These are the three kinds you will use:
 
 ```blood whole
 namespace todos
@@ -61,30 +59,64 @@ test "nothing breaks, whatever one does" (seed: u64) {
 }
 ```
 
-What the walker finds:
+1. **A message.** Send one, then check the model. Use it for the rules of your app.
+2. **Steps**, as a user takes them. They find elements by role and name, as a screen reader does.
+3. **Random input.** `ui_wander` presses, types, drags, scrolls and resizes, and reduces a failure to the fewest steps.
 
-- Mistakes that the scene reports, such as two rows with one key.
-- What a real system would not survive, and what never comes to rest.
-- Controls without a name, or with only a sign for one.
-- What sticks out at the right and cannot be scrolled to, and a focus on something that nobody sees.
-- What moves although nobody did anything.
+## Describe steps
 
-## Services
-
-Each service has a layer for tests, so nothing is read from the machine: `Clipboard.Memory`, `FilePanels.Scripted([…])`, `Locator.Fixed(…)`, a database in memory, `std.sys.MemFs` for files, `http.Client.Stub` for the network. Time is a value as well.
+Each line of a script is one step. The first line is `steps 1`, the version of the format.
 
 ```blood
-provide { std.sys.MemFs, file_panel.FilePanels.Scripted([.Chooses(["/a.json"]), .Leaves]), file_panel.Files.ByPath } { … }
+let trouble = ui_steps.run(mut w, "steps 1\nput Buy bread into field \"New task\"\nkey return\nsee \"Buy bread\"")
+assert trouble == ""
 ```
 
-## Pictures and films
+`run` returns an empty text when all steps worked, and otherwise the line that failed and what was on the screen. The [tutorial](/docs/tutorial-tests) goes through a longer one.
 
-On a Mac, `scripts/screens.py keep` and `check` compare pictures of the gallery from before a change with those after it, to the last byte. `scripts/film.py` records a motion frame by frame with a clock of its own, and says where something jumps.
+## Test with random input
 
-## Running them
+`wander` finds problems that nobody thinks of testing:
+
+- two rows with the same key
+- controls without an accessible name
+- content that sticks out and cannot be scrolled to, or focus on something invisible
+- something that moves although nothing happened
+- a crash after an unusual sequence
+
+It gets a seed from the test, and a failure prints the seed so that you can repeat it. One walk is enough while you write; use more before a release.
+
+## Replace services
+
+Every [platform service](/docs/platform-services) has a version for tests:
+
+| Service | In a test |
+| --- | --- |
+| Files | `std.sys.MemFs` |
+| Network | `http.Client.Stub(…)` |
+| Database | A database in memory. See [data and queries](/docs/data) |
+| File panel | `file_panel.FilePanels.Scripted([.Chooses(["/a.json"]), .Leaves])` |
+| Clipboard | `clipboard.Clipboard.Memory` |
+| Location | `location.Locator.Fixed(…)` |
+| Notifications | `notices.Notices.Memory` |
+
+```blood
+provide { std.sys.MemFs, file_panel.FilePanels.Scripted([.Leaves]), file_panel.Files.ByPath } { … }
+```
+
+## Run the tests
 
 ```sh
-blood test apps/hello/app          # one package
-blood test apps/hello/app -k word  # those with a word in their name
-blood check                        # everything compiles, also what no test reaches
+blood test app                 # one package
+blood test app -k basket       # tests with this word in their name
+blood check                    # compiles everything, including code that no test reaches
 ```
+
+## Limits
+
+The fake platform measures text by itself, so line breaks can differ from those of a real system. Look at each system you ship for before a release. Native controls, the keyboard and the system's dialogs are not part of these tests.
+
+## Where to go next
+
+- [Debugging and developer tools](/docs/debugging).
+- [Packaging](/docs/packaging), which also shows how to build in CI.

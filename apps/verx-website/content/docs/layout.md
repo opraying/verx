@@ -1,10 +1,10 @@
 ---
-title: Layout and classes
+title: Layout and styling
 category: Interface
 order: 1
-description: Boxes, rows, grids and text, styled with the classes of Tailwind on every system.
+description: Arrange content with rows, columns and grids, style it with utility classes, and adapt it to the space there is.
 ---
-An interface is made of boxes in boxes. Each says how it looks in a string of classes, with the names and the meaning they have in Tailwind.
+You build layouts from nested containers and style them with utility classes. The classes have the names and meanings of Tailwind CSS, and Verx resolves them itself, so they work the same in a native window and in the browser.
 
 ```blood whole
 namespace cards
@@ -20,57 +20,133 @@ pub fn card(mut u: ui.Ui, title: str, detail: str, amount: str) {
 }
 ```
 
+## Containers
+
 | Call | What it is |
 | --- | --- |
-| `u.col`, `u.row` | Boxes that stack downwards, or side by side |
-| `u.grid` | A grid: `grid-cols-3`, `grid-cols-[200px_1fr]` |
-| `u.scroll` | A box whose content may be larger than it |
-| `u.list` | A long list, which declares only the rows that can be seen |
-| `u.text`, `u.paragraph` | Text in one line, and text that breaks into several |
-| `u.rich_text`, `u.linked_text` | One text in several looks, with places to press |
-| `u.flowing` | Words and boxes that break into lines together |
-| `u.image`, `u.asset` | A picture from a file, or one that comes with the app |
-| `u.overlay`, `u.popover` | What lies over the rest, or beside something |
+| `u.col`, `u.row` | Flex containers, vertical and horizontal |
+| `u.grid` | A CSS grid: `grid-cols-3`, `grid-cols-[200px_1fr]` |
+| `u.scroll` | A scroll container. `overflow-x-auto` makes it horizontal |
+| `u.list` | A virtualized list: only the visible rows exist |
+| `u.overlay` | Content above the rest of the window |
+| `u.popover` | Content beside an element, in a window of its own where the system has that |
 
-## Classes
+## Text and images
 
-They are read when the app runs, by the package [tailwind](/api/tailwind), and give the same values everywhere: a `p-4` is 16 points on an iPhone and 16 pixels in a browser. Values of your own go into brackets, as in `h-[340px]` and `bg-[#0F766E]`.
+| Call | What it is |
+| --- | --- |
+| `u.text` | Text in one line |
+| `u.paragraph` | Text that wraps |
+| `u.heading(level, …)` | A heading, also for screen readers |
+| `u.rich_text`, `u.linked_text` | One text with several styles, or with links |
+| `u.flowing` | Text with inline elements, such as badges, that wrap with the words |
+| `u.image`, `u.asset` | An image from a file, or one that is part of the app |
 
-A word before a colon says when: `hover:`, `active:`, `focus-visible:`, `disabled:`, `dark:`, `group-hover:`, `starting:` for how a thing comes in and `leaving:` for how it goes.
+## Center something, or push things apart
 
-A class that nobody knows is not passed over in silence: it is written down in `scene.problems`, which the first test of a new app looks at.
+The container has the fixed size, and `items-…` and `justify-…` align its content:
 
-## Colors by what they are for
+```blood whole
+namespace places
 
-`text-foreground`, `bg-card`, `border-line` and `text-primary` are names for a purpose. The [theme](/docs/themes) says what color it is, in the light and in the dark. An app that uses only those has a dark mode without a further line.
+pub fn places(mut u: ui.Ui) {
+    u.col("w-full gap-4") { mut u =>
+        u.col("h-40 items-center justify-center rounded-lg bg-muted") { mut u => u.text("In the center", "") }
+        u.row("items-center gap-2") { mut u =>
+            u.text("Left", "")
+            u.spacer()
+            u.text("Right", "")
+        }
+        u.grid("grid-cols-2 gap-2") { mut u =>
+            for name in ["One", "Two", "Three", "Four"] { u.item(name) { mut u => u.col("p-3 rounded-md border border-line") { mut u => u.text(name, "") } } }
+        }
+    }
+}
+```
 
-## By the room there is
+## Fill the window and scroll the rest
 
-A component should know how wide the place is that it stands in, and not on what device.
+A page often has a fixed header and a scrolling body. Give the outer column the full height, and let the scroll container take what is left. `min-h-0` allows it to be smaller than its content:
 
-Make the room narrower, and the button goes below the words:
+```blood whole
+namespace pages
+
+pub fn page(mut u: ui.Ui, title: str, lines: [str]) {
+    u.col("size-full bg-background text-foreground") { mut u =>
+        u.row("shrink-0 px-4 py-3 border-b border-line") { mut u => u.heading(1, title, "text-lg font-semibold") }
+        u.scroll("w-full flex-1 min-h-0") { mut u =>
+            u.col("w-full p-4 gap-3 pb-safe") { mut u => for l in lines { u.item(l) { mut u => u.paragraph(l, "") } } }
+        }
+    }
+}
+```
+
+## Show a long list
+
+`u.list` declares only the rows that are visible, and some around them. It needs the number of rows, a key for each and a function that draws one:
+
+```blood whole
+namespace logs
+
+pub fn log(mut u: ui.Ui, lines: [str]) {
+    u.list(ui.ListOptions {}, lines.len, "w-full h-80", { i => "$i" }) { mut u, i =>
+        u.text(lines[i], "px-3 py-1 text-sm")
+    }
+}
+```
+
+Rows may have different heights. For a list with selection and keyboard navigation use `ui_kit.long_list`.
+
+## Classes and variants
+
+Values are the same on every system: `p-4` is 16 points on an iPhone and 16 pixels in a browser. Values of your own go in brackets, as in `h-[340px]` or `bg-[#0F766E]`.
+
+A prefix says when a class applies:
+
+| Variant | When |
+| --- | --- |
+| `hover:`, `active:`, `focus-visible:`, `disabled:` | State of the element |
+| `group-hover:` | A parent with the class `group` is hovered |
+| `dark:` | Dark mode |
+| `md:`, `lg:` | Width of the window |
+| `@md:`, `@lg:` | Width of the nearest `@container` |
+| `ios:`, `macos:`, `desktop:` | The system |
+| `pointer-coarse:`, `pointer-fine:` | Touch, or a mouse |
+| `starting:`, `leaving:` | When the element appears or disappears, for [motion](/docs/motion) |
+
+Colors are named by purpose, such as `text-foreground`, `bg-card` and `border-line`. If you use only these, dark mode works without more code. [Themes](/docs/themes) lists them.
+
+## Adapt to the available space
+
+A component should depend on the width of its place, not on the device. `@container` makes an element a container, and `@md:` inside it asks for its width. Make this one narrower, and the button moves below the text:
 
 ```blood live room
 ```
 
-`@md:` asks the nearest `@container` around it. In a sidebar, a sheet or on a phone the same component arranges itself for the room it has. Without a container it asks the window, as `md:` does.
-
-| You want to know | Ask |
+| You want to know | Use |
 | --- | --- |
-| How wide this place is | `@container` and `@md:`, or `u.size()` when the structure differs |
-| Which system it is | `u.platform()`, or the classes `ios:`, `macos:`, `desktop:` |
-| Whether a finger or a mouse is used now | `u.by_touch()` |
-| How large a thing should be to be hit | `pointer-coarse:` and `pointer-fine:` |
+| How much space there is here | `@container` with `@md:`, or `u.size()` if the structure changes |
+| Which system it is | `u.platform()`, or `ios:` and `macos:` |
+| Whether the user uses touch now | `u.by_touch()` |
+| How large a target should be | `pointer-coarse:` and `pointer-fine:` |
 
-One is no substitute for another. A tablet may have a mouse, a computer may have a screen to touch, and a phone may be wide.
+Do not derive one from the other: a tablet can have a mouse, and a laptop a touch screen.
 
-## Safe areas
+`u.size()` returns the size of the element that was just declared. It is known after the first layout and before anything is shown, so the change is not visible.
 
-`pt-safe`, `pb-safe` and their like leave room for the notch, the bars of the system and the keyboard. They are 0 where there is nothing in the way, and in a page whose bar has already left the room.
+## Leave room for notches and keyboards
 
-## Where something is
+`pt-safe`, `pb-safe`, `pl-safe` and `pr-safe` add padding for the notch, the home indicator, the system bars and the on-screen keyboard. They are 0 where nothing is in the way, for instance below a navigation bar that already leaves the room.
 
-`u.size()` gives the size of the box that was just declared, and the view runs again when it is another. It is known after the first layout, before anything is seen, so nothing jumps.
+## Pitfalls
 
-> [!TIP]
-> In a list, wrap each row in `u.item(key)`. In a list of hundreds, use `u.list` or `ui_kit.long_list`: they declare what is in sight, and one screen before and after it.
+- **Text is cut off instead of wrapping**: `u.text` is one line. Use `u.paragraph`.
+- **A child with `flex-1` is too wide**: add `min-w-0`, so that it may be smaller than its content.
+- **A scroll container does not scroll**: it needs a limited height, from `h-…` or from `flex-1 min-h-0` in a column.
+- **A class has no effect**: look at `scene.problems`, which [tests](/docs/testing) check. A class that Verx does not know is listed there.
+
+## Where to go next
+
+- [Components](/docs/components), so that you do not style every button yourself.
+- [Themes](/docs/themes) for colors, corners and fonts.
+- The package [tailwind](/api/tailwind) in the reference.

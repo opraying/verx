@@ -85,13 +85,15 @@ export class Shares {
       if (own && (stays(last) || now.some(x => x.name === n.name && !before.some(b => b.uid === x.uid && b.name === x.name)))) continue
       if (last.surface !== n.surface || resized || calm()) continue
       flown.add(n.e)
-      this.#fly(last, n)
+      // Without the name it is something else now: of siblings without keys the next one has moved up into it.
+      const was = specs(last.e)
+      this.#fly(last, n, !was || at.get(was.uid!) !== last.e || text(was.node?.props.shared) === n.name)
     }
     this.#last = now
     return flown
   }
 
-  #fly(old: Seen, now: Seen) {
+  #fly(old: Seen, now: Seen, stays: boolean) {
     const { e, spec } = now, place = spec.place!
     this.#land(old.e)
     this.#land(e)
@@ -114,7 +116,7 @@ export class Shares {
     picture.inert = true
     Object.assign(picture.style, { position: 'absolute', inset: 'auto', left: here.x + 'px', top: here.y + 'px', width: here.width + 'px', height: here.height + 'px', minWidth: '0', minHeight: '0', maxWidth: 'none', maxHeight: 'none', margin: '0', boxSizing: 'border-box', gridArea: 'auto', transformOrigin: '0 0', zIndex: '2147483647', pointerEvents: 'none' })
     within.append(picture)
-    const hidden: Element[] = [e, ...(old.e !== e && old.e.isConnected ? [old.e] : [])]
+    const hidden: Element[] = [e, ...(stays && old.e !== e && old.e.isConnected ? [old.e] : [])]
     for (const x of hidden) x.setAttribute(HIDDEN, '')
     this.#flights.set(e, { picture, hidden, within })
 
