@@ -8,7 +8,7 @@ On Linux, a Verx app is a GTK 4 app with libadwaita. The header bar, dialogs, te
 
 ## What you need
 
-You can build for Linux on a Mac and on Linux. One command installs the tools, and no GTK packages are needed on the computer that builds:
+You can build for Linux on macOS, Linux and Windows. One command installs the tools, and no GTK packages are needed on the computer that builds:
 
 ```sh
 verx sdk install linux
@@ -36,7 +36,7 @@ It works with Wayland and X11. From another system, build a package and open it 
 - Notifications, media controls and progress in the dock, over D-Bus
 - Orca, through the accessibility API of GTK
 
-Components are drawn by Verx. The theme `adwaita` follows the look of GNOME, and [ui_gnome](/api/ui_gnome) has rows and tabs in that style.
+The components of `ui_kit` are not widgets of GTK: Verx builds them itself, in the style of the [theme](/docs/themes). The theme `adwaita` follows the look of GNOME, and [ui_gnome](/api/ui_gnome) has rows and tabs in that style.
 
 ## Package it
 

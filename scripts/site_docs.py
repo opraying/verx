@@ -826,7 +826,7 @@ def contents():
         for p in sorted(glob.glob(f'{CONTENT}/{what}/*.md'), key=lambda p: (head(p)[0]['date'], -int(head(p)[0].get('order', 0))), reverse=True):
             h, body = head(p)
             s = os.path.basename(p)[:-3]
-            posts[what].append({'slug': s, 'title': h['title'], 'about': h['description'], 'date': h['date'], 'note': h.get('version') or f'{minutes(body)} min'})
+            posts[what].append({'slug': s, 'title': h['title'], 'about': h['description'], 'date': h['date'], 'note': h.get('version') or f'{minutes(body)} min', 'topic': h.get('topic', ''), 'figure': h.get('figure', '')})
             pages[f'{what}/{s}'] = f'# {h["title"]}\n\n{h["description"]}\n\n{body}\n'
             found.append(('post' if what == 'blog' else 'release', h['title'], h['date'], f'/{what}/{s}', first(h['description'], 110)))
     groups, api, count = grouped(), [], 0

@@ -37,7 +37,7 @@ From a Mac or Linux you can build and package a Windows app, but not run it. Cop
 - Notifications in the notification center, progress on the taskbar button, media controls
 - Narrator and other screen readers, through UI Automation
 
-Components are drawn by Verx. The theme `winui3` follows the look of Windows 11.
+The components of `ui_kit` are not controls of WinUI: Verx builds them itself, in the style of the [theme](/docs/themes). The theme `winui3` follows the look of Windows 11.
 
 ## Package it
 

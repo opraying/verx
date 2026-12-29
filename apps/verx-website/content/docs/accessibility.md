@@ -68,7 +68,7 @@ Toasts, validation errors in forms and progress from `ui_kit` are announced alre
 
 ## Support the keyboard
 
-- Everything that can be pressed must be reachable with Tab. `u.button` and `u.pressable` are; a container with `u.pressed()` is not.
+- Everything that can be pressed must be reachable with Tab. `u.button`, `u.pressable` and the links in `u.linked_text` are; a container with `u.pressed()` is not.
 - Show the focus. Components have a focus ring; for your own elements use `focus-visible:ring-2`.
 - Offer another way for every drag. `ui_kit.sortable`, for instance, also works with the keyboard.
 
@@ -100,7 +100,6 @@ Try to finish the most important task of the app with the display turned off. Th
 
 ## Limits
 
-- Links inside a paragraph (`u.linked_text`) cannot yet be reached with Tab, and a screen reader does not say that they are links. Repeat important links as a button or a `ui_kit.link`.
 - What you draw in `u.canvas` and `u.gpu` is one element. Give it a `u.label` with the message of the picture.
 
 ## Where to go next

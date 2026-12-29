@@ -42,7 +42,11 @@ A press keeps a box selected while you move the pointer. While the inspector is 
 std.sys.println("model: ${m.items.len()} tasks")
 ```
 
-`println` is not available in `view` and `update`, because they have no effects. Print in the function that performs commands or work, or use the replay above. `verx run` shows the output, for Android and simulators too.
+`println` is not available in `view` and `update`, because they have no effects. Print in the function that performs commands or work, or use the replay above. `verx run` shows the output, also that of an Android device or an iPhone. For an app in the simulator, start it once more with its output:
+
+```sh
+xcrun simctl launch --console-pty --terminate-running-process booted org.example.tasks
+```
 
 ## Slow motion down
 

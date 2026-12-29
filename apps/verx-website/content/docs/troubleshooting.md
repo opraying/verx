@@ -18,11 +18,7 @@ export PATH="$HOME/.verx/bin:$PATH"
 
 ### There is no simulator of an iPhone
 
-Install one in Xcode under Settings › Components, then start it:
-
-```sh
-xcrun simctl boot "iPhone 17"
-```
+Install one in Xcode under Settings › Components. `verx` starts it when it needs it.
 
 ### The app has no entry for a target
 
@@ -30,7 +26,7 @@ xcrun simctl boot "iPhone 17"
 
 ### There are no libraries of a Linux
 
-Run `verx sdk install linux`. This works on a Mac and on Linux.
+Run `verx sdk install linux`. This works on macOS, Linux and Windows.
 
 ### cannot read safe package tree
 
@@ -154,7 +150,7 @@ C libraries, yes: declare the functions as an `extern service`. For the systems 
 
 ### Can I develop on Windows or Linux?
 
-Yes. `verx dev` and `verx run` work there with apps for the same system. On Linux you can also build for Windows and Android. Apple's systems need a Mac, or Apple's SDKs on Linux.
+Yes. `verx dev` and `verx run` work there with apps for the same system. On Linux you can also build for Windows and Android, and on Windows for Linux. Apple's systems need a Mac, or Apple's SDKs on Linux.
 
 ### What does it cost?
 

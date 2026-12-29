@@ -2,6 +2,8 @@
 title: Rounded corners that fit into each other
 date: 2026-12-29
 order: 2
+topic: Interface
+figure: nested-corners
 description: A button inside a rounded card needs a smaller radius than the card. Why we let the layout compute it, and the rules it follows.
 ---
 Put a rounded button into the corner of a rounded card. If both have a radius of 16, the button looks wrong: the gap between the two curves is wider at the corner than along the edges. The curves are parallel only if they share a center:
