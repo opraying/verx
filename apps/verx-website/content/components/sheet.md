@@ -24,7 +24,7 @@ The answer is `true` when the user is done. Change `open` in your state then.
 | `Tab` | Moves inside the sheet only. |
 | `Escape` | Closes it. |
 
-The role is `dialog`. The title is visible text, but it is not yet the accessible name of the sheet.
+The role is `dialog`. The title is its accessible name.
 
 ## Platform differences
 
