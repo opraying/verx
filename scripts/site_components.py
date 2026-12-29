@@ -2,7 +2,7 @@
 
 In a text, a fence with nothing in it is filled from apps/verx-website/components:
     blood live NAME            the function NAME runs there, with its own source below it
-    blood play NAME CONTROLS   the same with controls beside it: "kind=Primary|Outline&box:Size=Sm|*Md&disabled&+dots", read by knobs.blood there
+    blood play NAME CONTROLS   the same with controls beside it: "kind=Primary|Outline&row=8..64@40_px&label='Save&disabled&~settle:Motion", read by knobs.blood there
 
 The head says what the page is about: `symbol`, the name in the reference; `options`, the structs, enums and functions whose fields are listed; `related`, other pages.
 Which function a name stands for is in components/shown.blood, which `scripts/site_docs.py hub` writes.
@@ -46,6 +46,10 @@ class Code:
                 while text[:start].rstrip('\n') != text[:start][:-2] and (line := text[text.rfind('\n', 0, start - 1) + 1:start]).startswith('@'):
                     start -= len(line)
                 self.all[m[2]] = (path, text[start:end], m[1])
+            # What a type of ours does for a trait belongs to it.
+            for m in re.finditer(r'^impl [\w.]+ for (\w+) \{', bare, re.M):
+                own = self.all[m[1]]
+                self.all[m[1]] = (own[0], own[1] + '\n' + text[m.start():docs.closed(bare, m.end() - 1)], own[2])
 
     def shown(self):
         return {n: t for n, (_, t, k) in self.all.items() if k == 'fn' and re.match(r'fn \w+\(mut u: ui\.Ui(, k: Knobs)?\) \{', t) and re.search(r'^fn ' + n + r'\b', t, re.M) and not n.endswith('_part')}
@@ -73,7 +77,9 @@ def hub(code):
     out = ['/// Which function a name on a page of /docs/components stands for. Made by `scripts/site_docs.py hub`: do not edit.', 'namespace verx_website_components', '', 'pub fn show(name: str, k: Knobs, mut u: ui.Ui) {', '    match name {']
     shown = code.shown()
     out += [f'        "{n}" => {n}(mut u{", k" if ", k: Knobs)" in t.split(chr(10))[0] else ""})' for n, t in sorted(shown.items())]
-    return '\n'.join([*out, '        _ => ()', '    }', '}', '', '/// All of them.', f'pub const NAMES: [str; {len(shown)}] = [', *(f'    "{n}"' for n in sorted(shown)), ']', ''])
+    plays = sorted((n, c) for _, _, body in texts() for how, n, c in FENCE.findall(body) if how == 'play')
+    return '\n'.join([*out, '        _ => ()', '    }', '}', '', '/// All of them.', f'pub const NAMES: [str; {len(shown)}] = [', *(f'    "{n}"' for n in sorted(shown)), ']',
+                      '/// The controls that the page of an example gives it.', f'pub const PLAYS: [(str, str); {len(plays)}] = [', *(f'    ("{n}", "{c}")' for n, c in plays), ']', ''])
 
 
 # -- What can be set -----------------------------------------------------------------------
@@ -218,8 +224,9 @@ def wrong():
             out.append(f'{slug}: a page begins with an example that has controls, and has at least one more')
         for _, name, controls in here:
             text = code.all[name][1] if name in code.all else ''
-            asked = set(re.findall(r'k\.(?:on|at)\("(\w+)"\)', text)) | set(re.findall(r'(?<![\w.])(\w+)\(k\)', text))
-            given = {re.match(r'\+?(\w+)', c)[1] for c in controls.split('&') if c}
+            asked = set(re.findall(r'k\.(?:on|at|num|count)\("(\w+)"\)', text)) | set(re.findall(r'(?<![\w.])(\w+)\(k\)', text))
+            # What begins with ~ is of the theme: no example asks for it.
+            given = {re.match(r'\+?(\w+)', c)[1] for c in controls.split('&') if c and c[0] != '~'}
             if asked != given:
                 out.append(f'{slug}: {name} asks for {sorted(asked)}, and the fence has {sorted(given)}')
             out += [f'{slug}: {name}: a line has more than {docs.WIDE} signs: {l.strip()}' for l in text.split('\n') if len(l) > docs.WIDE + 4]

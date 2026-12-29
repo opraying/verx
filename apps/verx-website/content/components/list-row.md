@@ -7,7 +7,7 @@ symbol: ui_kit.list_row, ui_kit.list_section
 options: ui_kit.ListRow, ui_kit.list_section
 related: list, facts, switch, avatar
 ---
-```blood play list_row_play +icon&+subtitle&+detail&chevron&selected&compact&disabled
+```blood play list_row_play title!='Storage&+icon&+subtitle&+detail&chevron&selected&compact&disabled
 ```
 
 `list_row` can be pressed. `still_row` only shows something and can hold a control, such as a [Switch](/docs/components/switch). `list_row_with` adds your own content at the end.

@@ -7,7 +7,7 @@ symbol: ui_kit.button_group
 options: ui_kit.button_group, ui_kit.Button
 related: button, segments, toggles, toolbar
 ---
-```blood play button_group_play size=Sm|*Md|Lg&upright!
+```blood play button_group_play size=Sm|*Md|Lg&upright!&~control:Corners=0..24_px
 ```
 
 The answer is the index of the button that was pressed. The first text names the group for a screen reader.

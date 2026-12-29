@@ -7,7 +7,7 @@ symbol: ui_kit.steps
 options: ui_kit.Steps, ui_kit.Step
 related: form, progress, timeline, breadcrumb
 ---
-```blood play steps_play upright&wrong
+```blood play steps_play upright&wrong&~move:Motion
 ```
 
 `at` is the index of the current step. When it is past the last one, all steps are done. The user can press a finished step to go back.

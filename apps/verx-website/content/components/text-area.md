@@ -7,7 +7,7 @@ symbol: ui_kit.text_area
 options: ui_kit.text_area
 related: input, markdown, form
 ---
-```blood play text_area_play rows!=Three|Six&counted!
+```blood play text_area_play rows=2..10@3&most:Letters_allowed=0..280@0/20
 ```
 
 `rows` is the number of visible lines. A longer text scrolls. Pass 0 for `most` to leave out the count.

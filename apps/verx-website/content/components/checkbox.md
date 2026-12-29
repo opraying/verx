@@ -7,7 +7,7 @@ symbol: ui_kit.checkbox, ui_kit.checkbox_over
 options: ui_kit.checkbox, ui_kit.BoxSize, ui_kit.Much
 related: switch, radios, toggles, form
 ---
-```blood play checkbox_play box:Size=Sm|*Md|Lg&disabled
+```blood play checkbox_play label='Send_me_a_weekly_summary&box:Size=Sm|*Md|Lg&disabled&~primary:Color&~release:Motion
 ```
 
 The answer is the new state. Pressing the label works too.

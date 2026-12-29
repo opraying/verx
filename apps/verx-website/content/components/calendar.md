@@ -7,7 +7,7 @@ symbol: ui_kit.calendar
 options: ui_kit.Calendar, ui_kit.Date
 related: date-picker, date-range-picker, timeline
 ---
-```blood play calendar_play monday&no_weekends&bare
+```blood play calendar_play monday&no_weekends&bare&~control:Corners=0..24_px&~primary:Color
 ```
 
 Press the title to choose a month, and once more for the year. `bare` removes the frame, for a calendar inside a card.

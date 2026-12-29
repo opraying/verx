@@ -7,7 +7,7 @@ symbol: ui_kit.toaster, ui_kit.Toast
 options: ui_kit.Toast, ui_kit.Toaster, ui_kit.Spot
 related: callout, notice-center, alert
 ---
-```blood play toast_play tone!=Success|Accent|Neutral|Info|Warning|Danger&spot:Place=BottomEnd|Bottom|Top|TopEnd&+action&body
+```blood play toast_play title!='Changes_saved&tone!=Success|Accent|Neutral|Info|Warning|Danger&spot:Place=BottomEnd|Bottom|Top|TopEnd&+action&body&stays:Stays_for=1000..10000@4000/500_ms&~panel:Corners=0..32_px&~enter:Motion
 ```
 
 Keep one `Toaster` in your state and declare `toaster` once, at the end of the view. Call `show` from anywhere. The answer is the id of the message whose action was pressed.

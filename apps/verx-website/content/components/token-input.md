@@ -7,7 +7,7 @@ symbol: ui_kit.token_input
 options: ui_kit.token_input
 related: combobox, input, badge
 ---
-```blood play token_input_play +placeholder!
+```blood play token_input_play placeholder='Add_a_tag
 ```
 
 The answer is the whole new list. No token appears twice.

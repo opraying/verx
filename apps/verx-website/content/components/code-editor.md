@@ -7,7 +7,7 @@ symbol: ui_editor.code_editor, ui_editor.code_view
 options: ui_editor.code_editor, ui_editor.Editor, ui_editor.code_view
 related: diff, markdown, terminal, text-area
 ---
-```blood play code_editor_play tall
+```blood play code_editor_play height!=100..400@180/20_px
 ```
 
 The first text is the id of the field. It has to be unique in the window. The answer has the new `text`. If `select` is set, pass it to `todo.select` in `update`, so that the cursor is where the user expects it.

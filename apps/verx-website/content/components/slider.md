@@ -7,7 +7,7 @@ symbol: ui_kit.slider
 options: ui_kit.Slider, ui_kit.Tick
 related: range-slider, number-input, progress
 ---
-```blood play slider_play coarse:Big_steps&unit&ends:End_labels&upright&disabled
+```blood play slider_play high:Highest=10..200@100/10&step=1..25@1&unit&ends:End_labels&upright&disabled&~primary:Color
 ```
 
 With `unit` the value appears above the thumb while the user moves it.

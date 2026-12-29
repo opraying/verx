@@ -7,7 +7,7 @@ symbol: ui_kit.spinner
 options: ui_kit.spinner
 related: progress, skeleton, button
 ---
-```blood play spinner_play large!
+```blood play spinner_play label='Loading&size=12..96@24/2_px
 ```
 
 ## With a text

@@ -7,7 +7,7 @@ symbol: ui_kit.masonry
 options: ui_kit.Masonry, ui_kit.masonry
 related: carousel, list, skeleton
 ---
-```blood play masonry_play wide
+```blood play masonry_play column!:Column_width=60..240@110/10_px&gap=0..24@8_px&height!=160..400@300/20_px
 ```
 
 `ratio` is the width of a cell divided by its height. The grid needs it before the picture is loaded, so that nothing moves later. Only cells near the visible part exist.

@@ -7,7 +7,7 @@ symbol: ui_editor.diff_view, ui_editor.diff
 options: ui_editor.diff_view, ui_editor.DiffLine, ui_editor.Change
 related: code-editor, table
 ---
-```blood play diff_play +context!
+```blood play diff_play around:Lines_around=0..3@3
 ```
 
 The last argument is the number of unchanged lines around each change. The default is 3.

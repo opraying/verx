@@ -7,7 +7,7 @@ symbol: ui_kit.segmented_named, ui_kit.segments_named
 options: ui_kit.segmented_named, ui_kit.Choice
 related: tabs, radios, toggles, button-group
 ---
-```blood play segments_play icons_only&disabled
+```blood play segments_play icons_only&disabled&~move:Motion
 ```
 
 The user can press an option or drag the mark to it.

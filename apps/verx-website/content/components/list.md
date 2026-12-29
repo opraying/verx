@@ -7,7 +7,7 @@ symbol: ui_kit.long_list
 options: ui_kit.Listing, ui_kit.Chosen, ui_kit.RowsAsk
 related: list-row, table, sortable, tree
 ---
-```blood play list_play many
+```blood play list_play height!=120..360@220/20_px&many
 ```
 
 Your app keeps `Chosen`, and the list changes it. Selection goes by id, so it survives sorting and filtering.
