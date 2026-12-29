@@ -117,6 +117,9 @@ def build(app, first=(), release=False):
     for old in glob.glob(out + '/app.*.wasm*') + glob.glob(out + '/web_kit.*.wasm*'):
         os.remove(old)
     if first:
+        if app in TEXTS:
+            # Its pages ask for them.
+            run(sys.executable, '-B', TEXTS[app], out)
         run('node', 'scripts/web/split.mjs', out, f'{ROOT}/.scratch/web/test', server_of(app) if writes_pages(app) else '-', *first)
     else:
         run('node', 'scripts/web/split.mjs', out, '-', '-')
@@ -370,14 +373,13 @@ def check():
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = p.add_subparsers(dest='command', required=True)
-    for name in ('build', 'serve'):
+    for name in ('build', 'serve', 'pages'):
         c = commands.add_parser(name)
         c.add_argument('app')
         c.add_argument('--release', action='store_true', help='pack it as small as can be, which takes longer')
         c.add_argument('--first', nargs='+', default=[], metavar='/ADDRESS', help='divide the Wasm: what these pages need is loaded first, the rest after it (needs Chrome)')
         if name == 'serve':
             c.add_argument('--port', type=int, default=4180)
-    commands.add_parser('pages').add_argument('app')
     commands.add_parser('types').add_argument('package')
     commands.add_parser('test').add_argument('--half', choices=('with', 'without'), help='only in a browser that has all it needs, or only in one that lacks what is new')
     commands.add_parser('check')
@@ -390,7 +392,7 @@ def main():
         elif a.command == 'types':
             print('written' if types(a.package) else 'as it was')
         elif a.command == 'pages':
-            print(f"{len(pages(a.app, build(a.app)))} pages")
+            print(f"{len(pages(a.app, build(a.app, a.first, a.release)))} pages")
         else:
             out = build(a.app, a.first, a.release)
             if a.command == 'serve' and writes_pages(a.app):
