@@ -1,28 +1,33 @@
 """What is done to a guest after the compiler, for our interpreter. Used by scripts/guest.py.
 
 Blood's runtime has functions whose meaning is fixed and which run very often. A build with symbols says which they are: their numbers go
-into a section of our own, `blood.native` (pairs of the number of a function and its place in NATIVE, from 1, then where the allocator keeps its list),
+into a section of our own, `blood.native` (pairs of the number of a function and its place in `guest/vm/natives.tsv`, then where the allocator keeps its list),
 and the names are taken out again. The functions stay in the file, so any other engine runs it as before, and ours too, if it does not know the number.
 """
 import hashlib
+import os
 import struct
 
-# The order is that of the instructions in guest/vm/translate.blood: only add at the end. The fifth was json_derive_next_field up to Blood 0.0.23, whose tables
-# of names are others: a guest that is already somewhere says 5, and an interpreter with the new json.c must not take it for the new one.
-NATIVE = ('memcmp', '__multi3', '__blood_wasm_alloc', '__blood_wasm_free', '', 'blood$std.stop_at_slow', 'blood$std.json_derive_next_field')
-# Parameters and result, to be sure that the name means what it should.
-TYPES = {'memcmp': (b'\x7f\x7f\x7f', b'\x7f'), '__multi3': (b'\x7f\x7e\x7e\x7e\x7e', b''),
-         '__blood_wasm_alloc': (b'\x7f\x7f', b'\x7f'), '__blood_wasm_free': (b'\x7f', b''),
-         'blood$std.json_derive_next_field': (b'\x7f\x7f\x7e\x7f\x7f\x7f\x7e\x7f', b''), 'blood$std.stop_at_slow': (b'\x7f\x7e\x7e', b'\x7e')}
-# gen/guest_vm/heap.c does what these two do, on the same memory, and was written after functions with these prints. Has the compiler another allocator
-# now, then compare it with heap.c before a print is changed; until then the guest's own functions run.
-# The first is what LLVM 23 makes of it (Blood on a Mac), the second LLVM 20 (on Linux): the same but for how an address, a choice of 0 or 2 and a value read twice are written.
-HEAP = {'__blood_wasm_alloc': ('e15ab43161792f0d8eea9e338e156dcb', '4bcd8180479389da207d729eb81edd72'), '__blood_wasm_free': ('3f4e8b288d3880cd0f0279608ab7662e', 'e9cdd93d8a437e20057d93d613efecfb')}
+TABLE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'guest/vm/natives.tsv')
 
-# gen/guest_vm/json.c likewise. These are functions of Blood's library; into a print goes, with the function, those of HELPERS that it calls.
-# The second is that of the gallery, a large guest: the same helpers and the same places of the answer, with one more loop in vectors.
-JSON = {'blood$std.json_derive_next_field': ('51da6b8b71a415d61fcfe999eb9c9421', '6db750707370896e86704aa163c70248'), 'blood$std.stop_at_slow': ('b2db19880483cf704dadb307a3bdb83e',)}
-HELPERS = ('blood$std.json_derive_table_find', 'blood$std.json_derive_table_read_u64_slow', 'blood$std.stop_at_slow', 'blood$std.skip_ws_slow')
+
+def table():
+    """The rows of `guest/vm/natives.tsv`, which says what they mean and which verx reads too."""
+    with open(TABLE, encoding='utf-8') as f:
+        rows = [line.rstrip('\n').split('\t') for line in f if line.strip() and not line.startswith('#')]
+    if rows[0] != ['format', '1']:
+        raise SystemExit(f'{TABLE}: a format that scripts/guest_pack.py does not know')
+    kinds = {'i32': 0x7f, 'i64': 0x7e, 'f32': 0x7d, 'f64': 0x7c}
+    typed = lambda words: bytes(kinds[w] for w in words.split())
+    native = [row[1:] for row in rows if row[0] == 'native']
+    prints = lambda check: {name: tuple(said.split()) for _, name, how, _, _, said in native if how == check}
+    return ({name: int(place) for place, name, *_ in native}, {name: (typed(takes), typed(gives)) for _, name, _, takes, gives, _ in native},
+            prints('heap'), prints('reads'), tuple(row[1] for row in rows if row[0] == 'helper'))
+
+
+# The place of each function, its parameters and result, and the prints of those that heap.c and json.c of gen/guest_vm were written after. Into a print of
+# JSON go, with the function, those of HELPERS that it calls.
+NATIVE, TYPES, HEAP, JSON, HELPERS = table()
 
 
 def number(data, at):
@@ -286,7 +291,7 @@ def pack(data):
                 print(f'{name} is not the one that gen/guest_vm/heap.c was written after: {print_}')
     # Both or none: they work on the same list.
     whole = len(heaps) == len(HEAP) and len(set(heaps.values())) == 1
-    for i, name in enumerate(NATIVE):
+    for name, place in NATIVE.items():
         f = by_name.get(name)
         if f is None or name in HEAP and not whole:
             continue
@@ -297,7 +302,7 @@ def pack(data):
                 continue
         if types[of[f]] != TYPES[name]:
             raise SystemExit(f'{name} has another type than it should')
-        content += packed(f) + packed(i + 1)
+        content += packed(f) + packed(place)
         found.append(name)
     ours = section('blood.native', packed(len(found)) + content + packed(next(iter(heaps.values())) if whole else 0))
     kept = b''.join(whole for kind, _, whole, _ in parts if kind != 0)

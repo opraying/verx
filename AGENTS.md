@@ -16,7 +16,6 @@ repository. The MoonBit versions (`mbt-*`) are given up; do not port from them o
   `scripts/guest.py gen`, `check`; `docs/GUEST_INTERPRETER.md`. `scripts/pack.py` makes an app with its guests; `scripts/pack.py test` after a change to it.
 - `gen/web` writes `hosts/web/ui/src/wire.gen.ts`, the types and operations of guests in TypeScript: never by hand, `gen/web/generate.sh`. The rest of `hosts/web/ui` is by hand.
   `scripts/web.py check` after a change to it or to what crosses to a guest, `scripts/web.py test` in a browser.
-- `gen/python-retired/` — the first generator. Never run it: it overwrites a package.
 - An app that names a folder in `app.resources` of its `verx.jsonc` has a `package.blood` and an `assets.blood` there that verx writes: never by hand, change the pictures and run `verx build`.
 - The other files in `bindings/apple/*/` are handwritten: helpers and tests. Their selectors,
   extern services and `.m` files are taken into `package.blood` by the generator.

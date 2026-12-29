@@ -74,7 +74,7 @@ def run(*words):
 def summed(packages, package):
     """All that goes into a package, as one number."""
     sum_ = hashlib.sha256()
-    for path in [ROOT + '/workspace.blood', ROOT + '/package.lock', __file__, pack.__file__, pack.guest_pack.__file__]:
+    for path in [ROOT + '/workspace.blood', ROOT + '/package.lock', __file__, pack.__file__, pack.guest_pack.__file__, pack.guest_pack.TABLE]:
         with open(path, 'rb') as f:
             sum_.update(f.read())
     for name in sorted(packages.ways(package)):
