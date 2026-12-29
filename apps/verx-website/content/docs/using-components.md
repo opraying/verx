@@ -1,10 +1,12 @@
 ---
-title: Components
+title: Using components
 category: Interface
 order: 2
-description: Buttons, fields, lists, menus and dialogs, and how one is put together from smaller parts.
+description: Put ready-made components into a view, handle what the user does, and write your own.
 ---
-[ui_kit](/api/ui_kit) has the components that most apps need. They look as the [theme](/docs/themes) says, can be used with the keyboard, are read aloud, and answer in the place where they are declared.
+A component is a function that you call in your view. The package [ui_kit](/api/ui_kit) has more than eighty of them, from buttons to tables. [Components](/docs/components) shows each one with a live example and all its options.
+
+This is a small settings page with a text field, a choice, a checkbox and a question:
 
 ```blood whole
 namespace settings
@@ -43,48 +45,45 @@ impl ui.Component<Msg, ()> for Model {
 }
 ```
 
-## What there is
+## Handle what the user does
 
-| Group | Components |
-| --- | --- |
-| Actions | `button`, `copy_button`, `hold_button`, `menu`, `context_menu`, `command_palette` |
-| Fields | `input`, `password`, `text_area`, `code_input`, `date_picker`, `time_field`, `color_picker`, `Form` |
-| Choices | `checkbox`, `switch`, `radios`, `segments`, `toggles`, `rating` |
-| Lists | `long_list`, `long_grid`, `sortable`, `kanban`, `masonry`, `list_section` |
-| Over the page | `dialog`, `alert`, `sheet`, `flyout`, `popover`, `tooltip`, `hover_card` |
-| State | `progress`, `spinner`, `badge`, `callout`, `empty_state`, `skeleton_line` |
+A component returns what the user wants, in the place where you call it. `ui_kit.button` returns `true` when it was pressed. `ui_kit.input` returns `.Some(text)` with the new text.
 
-Larger ones are packages of their own, and an app that does not use them does not carry them: [ui_charts](/api/ui_charts), [ui_editor](/api/ui_editor), [ui_agent](/api/ui_agent), [ui_o11y](/api/ui_o11y) and others under *Large components* in the reference. The gallery shows all of them: `verx run -C apps/gallery`.
+A component never changes the value you pass. `checkbox` gets `on` and returns `.Some(false)` when the user unchecks it. The mark stays until your model has the new value and you pass that in the next render.
 
-## An answer is not a change
+If you ignore an answer, the control seems to do nothing. The framework reports this in `scene.problems` in a test and in the console of a browser.
 
-A component never changes what you gave it. `checkbox` is given `on` and answers `Some(false)` when it was pressed; it shows the mark until the model says otherwise. If an answer is dropped, the framework notices: a control that said something while nothing changed is reported in `scene.problems`.
+## Keep small state in the view
 
-## Over a small window
+Whether a menu is open rarely matters to the rest of the app. Keep such state next to the component with `u.with_state`. Most examples on the component pages do this.
 
-What hangs beside a button on a large window comes up from below on a small one that is used with a finger. `date_picker`, `flyout` and the lists to choose from do this by themselves. On iPhone and Android the sheet is that of the system.
+## Build a form
 
-## Forms
+`ui_kit.Form` remembers which fields the user has touched, and shows each error at the right time. You compute what is wrong from the values, so a rule about two fields is always up to date. See [Form](/docs/components/form).
 
-`ui_kit.Form` knows what the user has touched, and nothing about what is wrong: that is worked out from the values each time, so a rule between two fields is never one step behind.
+## Write your own component
 
-```blood
-let f = m.form.begin()
-f.field(mut u, ui_kit.FormField { name: "email", label: "Email", value: m.email.clone(), wrong: m.email_error() }) { mut u, wrong =>
-    if ui_kit.input(mut u, m.email, ui_kit.Input { label: "Email", invalid: wrong }) is .Some(text) { … }
-}
-let sent = f.send(mut u, ui_kit.Button { label: "Create account" })
-```
-
-- A field says what is wrong once it was filled in and left, or when the form was to be sent. It stops the moment it is right.
-- If something is wrong when the form is sent, the focus goes to the first such field.
-- Return sends the form. On a keyboard on the screen it goes to the next field first.
-
-## Your own
-
-A component is a function that takes `mut u: ui.Ui`. There is nothing to register.
+A component of your own is a function with `mut u: ui.Ui` as its first parameter. There is nothing to register.
 
 ```blood live stepper
 ```
 
-What is said after a node belongs to it: `u.role` and `u.label` here are those of the row.
+A call such as `u.role` or `u.label` applies to the element declared just before it. Here that is the row.
+
+## Differences between systems
+
+| Component | In a large window | On a phone |
+| --- | --- | --- |
+| [Select](/docs/components/select), [Date picker](/docs/components/date-picker), `flyout` | Opens beside the control | Comes up from the bottom of the screen |
+| [Tooltip](/docs/components/tooltip) | Appears when the pointer rests | Does not appear with a finger |
+| [Sheet](/docs/components/sheet) | Closes with a button or `Escape` | Can also be pushed out with a finger |
+
+## Large components
+
+Charts, the code editor, the terminal and the parts for agents have packages of their own. An app that does not use them does not contain them. Add the package to the `deps` in your `package.blood` before you use it.
+
+## Where next
+
+- [Components](/docs/components): every component with a live example.
+- [Themes](/docs/themes): change the look of all components at once.
+- [Layout and classes](/docs/layout): arrange them on the page.

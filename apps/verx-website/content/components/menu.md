@@ -12,7 +12,7 @@ related: context-menu, split-button, menu-bar, select, command-palette
 
 Declare the menu right after the button it belongs to. Your app keeps `open`. The menu answers with `.Item(id)`, or with `.Nothing` when the user closes it.
 
-If there is no room on the chosen side, the menu opens on the other one.
+`side` is a wish. If there is no room on that side, the menu opens on the opposite one. In a browser it opens on whichever of the two has more room.
 
 ## Checks, headings and submenus
 

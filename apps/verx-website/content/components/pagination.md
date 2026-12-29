@@ -7,7 +7,7 @@ symbol: ui_kit.pagination
 options: ui_kit.pagination
 related: table, carousel, steps
 ---
-```blood play pagination_play +many
+```blood play pagination_play many
 ```
 
 Pages are counted from 1. In a narrow container only the current page is shown, such as "6 / 40".

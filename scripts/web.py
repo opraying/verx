@@ -181,7 +181,7 @@ def too_heavy(app, out):
 # What writes the texts that an app's pages are made of.
 TEXTS = {'verx-website': 'scripts/site_docs.py'}
 # By which pages an app is divided when `pages APP --first` names none: one of each kind that somebody opens directly, and each guide that has a piece running in it.
-FIRST = {'verx-website': ['/', '/features', '/resources', '/studio-cloud', '/pricing', '/about', '/blog', '/api/ui_kit', *(f'/docs/{g}' for g in ('getting-started', 'app-model', 'layout', 'components', 'using-components', 'themes', 'motion', 'input', 'navigation', 'gpu', 'data'))]}
+FIRST = {'verx-website': ['/', '/features', '/resources', '/studio-cloud', '/pricing', '/about', '/blog', '/docs', '/api', '/api/ui_kit', '/docs/components/button', '/docs/components/select', *(f'/docs/{g}' for g in ('getting-started', 'app-model', 'layout', 'components', 'using-components', 'themes', 'motion', 'input', 'navigation', 'gpu', 'data'))]}
 
 
 def pages(app, out):
