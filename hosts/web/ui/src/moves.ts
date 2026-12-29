@@ -7,17 +7,20 @@ import { Shares, times } from './shares.ts'
 import type { Style } from './style.ts'
 import type { Node } from './tree.ts'
 import { text } from './tree.ts'
+import { eased, Glides, type Going, going, later, type Leg, moments, resumes, turned } from './ways.ts'
 
 export type Box = { x: number, y: number, width: number, height: number }
 type Way = { e: Element, was: Box, now: Box, pace: Pace, grows: boolean }
 /** A box on its way to another size: its own animation, those that keep what is in it as it is to be, and where it goes. */
-type Sizing = { plays: Animation, pins: Animation[], from: Box, to: Box, pace: Pace }
+type Sizing = { plays: Animation, pins: Animation[], legs: Leg[], to: Box, pace: Pace }
+/** A box that is to be as large as `now`, and what it lacks of that on the way. */
+type Size = { e: HTMLElement, now: Box, pace: Pace, legs: Leg[] }
 export type Pace = { duration: number, delay: number, easing: string }
 
 const LEAVING = 'data-leaving'
 /** For somebody who wants less motion these do not move; colors and what fades do. */
+const PLACES = new Set(['left', 'top', 'right', 'bottom']), SIZES = new Set(['width', 'height'])
 const WAYS = new Set(['transform', 'translate', 'scale', 'rotate', 'left', 'top', 'right', 'bottom', 'width', 'height'])
-const GLIDES = 'glides'
 /** Popovers that say nothing about how they go. */
 const FADE = 120
 /** What only slides in or out fades for so long for somebody who wants less motion: `CALM_FADE` in ui/engine/host/marking.blood. */
@@ -123,14 +126,22 @@ export class Moves {
   readonly #style: Style
   /** What was in the hand. */
   readonly #held = new Set<Element>()
+  readonly #glides = new Glides()
+  readonly #tree: Ground['tree']
+  /** What the style sheet moved as the page changed. */
+  #went: Going[] = []
+  /** What is on its way out, by node, and whether it goes back into a box. */
+  readonly #left = new Map<bigint, { e: HTMLElement, into: boolean }>()
 
   constructor({ root, tree }: Ground, keyed: () => boolean, style: Style) {
     this.#style = style
+    this.#tree = tree
     this.#shares = new Shares(root, style)
     this.#root = root
     this.#keyed = keyed
     // The browser starts these by itself. They are at their end at once.
     tree.addEventListener('transitionrun', e => {
+      if ((e as TransitionEvent).propertyName === 'translate' && e.target instanceof Element) this.#glides.yields(e.target)
       // Of what goes, `#calmly` sees to it.
       if (!calm() || !(e.target instanceof Element) || e.target.hasAttribute(LEAVING) || !WAYS.has((e as TransitionEvent).propertyName)) return
       for (const a of e.target.getAnimations()) if (a instanceof CSSTransition && a.transitionProperty === (e as TransitionEvent).propertyName) a.finish()
@@ -172,6 +183,7 @@ export class Moves {
     this.#height = clientHeight
     if (resized || calm()) this.#all = null
     this.#resized = resized
+    this.#went = resized || calm() ? [] : going(this.#tree)
     this.#shares.before()
     for (const [uid, e] of at) {
       const s = specs(e)
@@ -207,12 +219,15 @@ export class Moves {
       for (const [k, v] of Object.entries({ position: popover ? 'fixed' : 'absolute', 'position-area': 'none', 'position-try-fallbacks': 'none', inset: 'auto', left: box.x + 'px', top: box.y + 'px', width: box.width + 'px', height: box.height + 'px', margin: '0', 'box-sizing': 'border-box' })) e.style.setProperty(k, v)
     }
     for (const x of who) x.setAttribute(LEAVING, '')
+    this.#left.set(s.uid!, { e, into: !!s.node?.props.__zoom_from })
     this.#going.push({ e, who, fades: popover && !who.length, into: text(s.node?.props.__zoom_from) })
     return true
   }
 
   /** The document is as it is to be: from here the browser plays. */
   after(at: Map<bigint, Element>, specs: (e: Element) => Spec | undefined) {
+    const back = this.#resume(at)
+    if (this.#went.length) turned(this.#went)
     for (const { turns, who, were } of this.#turns) {
       takeTurns(turns, turns.begins, who.flatMap(uid => at.get(uid) ?? []).map(playing))
       // Those that go are still among what was there, in its order.
@@ -220,7 +235,7 @@ export class Moves {
     }
     if (this.#had) for (const [uid, e] of at) if (!this.#had.has(uid)) this.#calmly(e, false)
     this.#glide(at, specs, this.#shares.after(at, specs, this.#resized))
-    for (const { uid, name } of this.#opens) { const e = at.get(uid); if (e instanceof HTMLElement) this.#zoom(e, name, at, false) }
+    for (const { uid, name } of this.#opens) { const e = at.get(uid); if (e instanceof HTMLElement) this.#zoom(e, name, at, false, back.get(uid)); back.get(uid)?.remove() }
     const going = this.#going
     this.#going = []
     for (const { e, who, fades, into } of going) {
@@ -228,9 +243,25 @@ export class Moves {
       const plays: Animation[] = fades ? [e.animate({ opacity: 0 }, { duration: FADE, easing: 'ease-out', fill: 'forwards' })] : who.flatMap(x => this.#had ? this.#calmly(x, true) : playing(x))
       if (zooms) plays.push(zooms)
       // One that has nothing to play is gone at once.
-      if (!plays.length) e.remove()
-      else void Promise.allSettled(plays.map(a => a.finished)).then(() => e.remove())
+      const gone = () => { e.remove(); for (const [uid, l] of this.#left) if (l.e === e) this.#left.delete(uid) }
+      if (!plays.length) gone()
+      else void Promise.allSettled(plays.map(a => a.finished)).then(gone)
     }
+  }
+
+  /** What comes again before it was gone goes on from where it is seen. Those that come out of a box do so in `#zoom`: they are given back. */
+  #resume(at: Map<bigint, Element>): Map<bigint, HTMLElement> {
+    const back = new Map<bigint, HTMLElement>()
+    for (const [uid, { e, into }] of this.#left) {
+      const now = at.get(uid)
+      // One that goes only now makes room for another thing in its place.
+      if (!(now instanceof HTMLElement) || now === e || this.#going.some(g => g.e === e)) continue
+      this.#left.delete(uid)
+      if (into) { back.set(uid, e); continue }
+      resumes(e, now, this.#went)
+      e.remove()
+    }
+    return back
   }
 
   /** One that comes is where it belongs, and one that goes stays where it was. If only that would have shown it, it fades. What plays then. */
@@ -243,13 +274,15 @@ export class Moves {
   }
 
   /** A page comes out of the box that leads to it, and goes back into it: as wide as that, with its corners. The rest is as its class says, and all of it where that box cannot be seen: ui/engine/host/zoom.blood. */
-  #zoom(e: HTMLElement, name: string, at: Map<bigint, Element>, back: boolean): Animation | null {
+  #zoom(e: HTMLElement, name: string, at: Map<bigint, Element>, back: boolean, was?: HTMLElement): Animation | null {
     const gate = at.get(this.#gates.get(name) ?? -1n), up = e.parentElement
     if (!gate?.isConnected || !up || e.contains(gate) || calm() || this.#resized) return null
     const box = gate.getBoundingClientRect(), around = up.getBoundingClientRect(), pace = paceOf(e, ['transform', 'translate', 'scale', 'all'])
     if (!pace || !box.width || !e.offsetWidth || box.bottom <= around.y || box.y >= around.bottom || box.right <= around.x || box.x >= around.right) return null
     for (const a of e.getAnimations()) if (a instanceof CSSTransition && ['transform', 'translate', 'scale', 'border-radius'].some(p => a.transitionProperty.startsWith(p) || a.transitionProperty.endsWith('-radius'))) a.cancel()
     const part = box.width / e.offsetWidth, small: Keyframe = { transformOrigin: '0 0', scale: String(part), translate: `${box.x - around.x - e.offsetLeft}px ${box.y - around.y - e.offsetTop}px`, borderRadius: times(getComputedStyle(gate).borderRadius, 1 / part) }
+    // It was still on its way back into the box.
+    if (was) { const s = getComputedStyle(was); Object.assign(small, { scale: s.scale, translate: s.translate, borderRadius: s.borderRadius }) }
     if (!back) return e.animate([small, { transformOrigin: '0 0', scale: '1', translate: '0px 0px' }], { ...pace, fill: 'backwards' })
     // From where it is seen now, which may be on its way here.
     e.style.transformOrigin = '0 0'
@@ -257,25 +290,25 @@ export class Moves {
   }
 
   #glide(at: Map<bigint, Element>, specs: (e: Element) => Spec | undefined, flown: Set<Element>) {
-    const all = this.#all, moved: Way[] = [], paused = new Map<Element, Sizing & { time: CSSNumberish | null }>()
+    const all = this.#all, moved: Way[] = [], paused = new Map<Element, Sizing>()
     // Boxes on their way have the size of the moment: without it for as long as it takes to look where all is going to be.
-    for (const [e, s] of this.#sizes) { paused.set(e, { ...s, time: s.plays.currentTime }); for (const a of [s.plays, ...s.pins]) a.cancel() }
+    for (const [e, s] of this.#sizes) { const t = Number(s.plays.currentTime ?? 0); paused.set(e, { ...s, legs: s.legs.map(l => later(l, t)).filter(l => l.ms > 0) }); for (const a of [s.plays, ...s.pins]) a.cancel() }
     this.#sizes.clear()
     // What is let go glides home from the hand, and not as the style sheet has it, which knows no speed.
     for (const e of this.#held) for (const a of e.getAnimations()) if (a instanceof CSSTransition && WAYS.has(a.transitionProperty)) a.cancel()
     // First everything is read and then everything is started, so the page is laid out only once more, for where things begin.
-    const come: { e: Element, now: Box }[] = []
+    const come: { e: Element, now: Box }[] = [], placed: Element[] = []
     for (const e of at.values()) {
       const was = this.#boxes.get(e), s = specs(e), hand = text(s?.node?.props.carried)
       // In the hand it is where that is, at once.
-      if (hand.startsWith('at ')) { for (const a of e.getAnimations()) if (a.id === GLIDES) a.cancel(); continue }
+      if (hand.startsWith('at ')) { this.#glides.stop(e); continue }
       if (flown.has(e) || !e.isConnected || s?.node?.kind === 'popover') continue
       if (!was) { if (all) come.push({ e, now: boxOf(e) }); continue }
       const now = boxOf(e)
       if (this.#held.has(e)) {
         const [how, vx, vy] = hand.split(' '), fast: [number, number] = how === 'flung' ? [Number(vx) * 1000, Number(vy) * 1000] : [0, 0]
         const goes = this.#style.thrown(s!.place!, text(s!.node!.props.class), [was.x - now.x, was.y - now.y], fast)
-        if (goes) e.animate(goes.way.map(([x, y]) => ({ translate: `${x}px ${y}px` })), { id: GLIDES, duration: goes.ms, composite: 'add' })
+        if (goes) this.#glides.thrown(e, goes.way, goes.ms)
         const pace = placePace(e)
         if (pace) moved.push({ e, was: { ...was, x: now.x, y: now.y }, now, pace, grows: true })
         continue
@@ -287,20 +320,24 @@ export class Moves {
         if (pace && from && from !== anchorOf(s) && !this.#keyed()) moved.push({ e, was, now, pace, grows: true })
         continue
       }
-      // A place that is written down moves by the style sheet.
+      // A place that is written down moves by the style sheet, if that is not to be had better.
+      if (loose && s?.glides && !this.#resized && !calm()) placed.push(e)
       if (loose && (s?.glides || !all)) continue
       const pace = all ?? placePace(e)
       if (pace) moved.push({ e, was, now, pace, grows: all !== null && !loose && e instanceof HTMLElement && s?.text === undefined && !s?.node?.props.runs })
     }
+    this.#place(placed)
     // A box that goes where it went goes on. So does one that gets another size meanwhile without a word of moving: what it still lacks is added to that, as the systems do.
-    const goes = new Map(moved.map(m => [m.e, m])), sizes: { e: HTMLElement, was: Box, now: Box, pace: Pace, time: CSSNumberish | null }[] = []
+    // And one that is sent elsewhere has both to go: then it stays with what is around it, which glides so too.
+    const goes = new Map(moved.map(m => [m.e, m])), sizes: Size[] = [], leg = (was: Box, now: Box, pace: Pace) => eased(was.width - now.width, was.height - now.height, pace)
+    const other = (a: Box, b: Box) => Math.abs(a.width - b.width) >= 1 || Math.abs(a.height - b.height) >= 1
     for (const [e, on] of paused) {
       if (!e.isConnected) continue
-      const now = goes.get(e)?.now ?? boxOf(e), same = Math.abs(on.to.width - now.width) < 1 && Math.abs(on.to.height - now.height) < 1
-      if (same || !goes.get(e)?.grows) sizes.push({ e: e as HTMLElement, was: { ...now, width: Math.max(0, now.width + on.from.width - on.to.width), height: Math.max(0, now.height + on.from.height - on.to.height) }, now, pace: on.pace, time: on.time })
+      const way = goes.get(e), now = way?.now ?? boxOf(e), turns = way?.grows && other(on.to, now)
+      sizes.push({ e: e as HTMLElement, now, pace: turns ? way.pace : on.pace, legs: turns ? [...on.legs, leg(on.to, now, way.pace)] : on.legs })
     }
     const on = new Set<Element>(sizes.map(s => s.e))
-    for (const { e, was, now, pace, grows } of moved) if (grows && !on.has(e) && (Math.abs(was.width - now.width) >= 1 || Math.abs(was.height - now.height) >= 1)) sizes.push({ e: e as HTMLElement, was, now, pace, time: null })
+    for (const { e, was, now, pace, grows } of moved) if (grows && !on.has(e) && other(was, now)) sizes.push({ e: e as HTMLElement, now, pace, legs: [leg(was, now, pace)] })
     this.#grow(sizes)
 
     // A box that is not as large yet has what is in its middle or at its end elsewhere. So everything goes from where it was seen to where it is in the page as that begins.
@@ -320,31 +357,45 @@ export class Moves {
       if (!d || e.style.position !== 'absolute') continue
       e.style.left = parseFloat(e.style.left) + d[0] + 'px'
       e.style.top = parseFloat(e.style.top) + d[1] + 'px'
-      shift(e, -d[0], -d[1], all)
+      this.#glides.go(e, -d[0], -d[1], all)
     }
   }
   /** The places are whole points here, so one of them may be no more than that. */
-  #shift(e: Element, dx: number, dy: number, pace: Pace) { if (Math.abs(dx) > 1 || Math.abs(dy) > 1) shift(e, dx, dy, pace) }
+  #shift(e: Element, dx: number, dy: number, pace: Pace) { if (Math.abs(dx) > 1 || Math.abs(dy) > 1) this.#glides.go(e, dx, dy, pace) }
+  /** What the style sheet would move by `left` and `top`, laying out the page in each frame, glides there as everything else does. */
+  #place(all: Element[]) {
+    // One that gets another size besides is laid out in each frame anyway.
+    const some = all.flatMap(e => { const goes = e.getAnimations().filter(a => a instanceof CSSTransition), ways = goes.some(a => SIZES.has(a.transitionProperty)) || !this.#glides.alone(e) ? [] : goes.filter(a => PLACES.has(a.transitionProperty)), pace = ways.length ? placePace(e) : null; return pace ? [{ e, ways, pace }] : [] })
+    const was = some.map(({ e }) => e.getBoundingClientRect())
+    for (const { ways } of some) for (const a of ways) a.cancel()
+    const now = some.map(({ e }) => e.getBoundingClientRect())
+    some.forEach(({ e, pace }, i) => this.#glides.go(e, was[i]!.x - now[i]!.x, was[i]!.y - now[i]!.y, pace))
+  }
 
   /** Boxes grow or shrink as in the systems: only the box is seen to. What is around it is where it belongs, for its margin makes up for its size, and what is in it is laid out as it is to be from the
    *  beginning: a word that has room in the end is not broken on the way there. */
-  #grow(all: { e: HTMLElement, was: Box, now: Box, pace: Pace, time: CSSNumberish | null }[]) {
+  #grow(all: Size[]) {
     const growing = new Set<Element>(all.map(a => a.e))
     // Read first: with the first animation the page is another one.
-    const read = all.map(({ e, was, now, pace, time }) => {
-      const s = getComputedStyle(e), flows = s.position !== 'absolute' && s.position !== 'fixed', from: Keyframe = {}, to: Keyframe = {}, border = s.boxSizing === 'border-box'
-      for (const [side, end] of [['height', 'marginBottom'], ['width', 'marginRight']] as const) {
+    const read = all.map(({ e, now, pace, legs }) => {
+      const s = getComputedStyle(e), flows = s.position !== 'absolute' && s.position !== 'fixed', border = s.boxSizing === 'border-box'
+      // One that has begun nothing yet is played as its pace says it. What is on several ways at once is drawn.
+      const ms = Math.max(0, ...legs.map(l => l.ms)), times = legs.length === 1 && legs[0]!.pace ? [0, ms] : moments(ms)
+      const way = times.map((t, i): { by: [number, number], [side: string]: string | [number, number] } => { let [w, h] = [0, 0]; if (i + 1 < times.length) for (const l of legs) if (t < l.ms) { const [x, y] = l.at(t); w += x; h += y } return { by: [w, h] } })
+      for (const [i, [side, end]] of ([['width', 'marginRight'], ['height', 'marginBottom']] as const).entries()) {
         const min = side === 'height' ? 'minHeight' : 'minWidth', max = side === 'height' ? 'maxHeight' : 'maxWidth', margin = parseFloat(s[end]) || 0
         // With the parts of a pixel, or its last word would have no room.
         const size = border && parseFloat(s[side]) || now[side]
         // The side that stays is held too: what is around it may be smaller for as long.
-        const begins = Math.abs(was[side] - now[side]) < 1 ? size : was[side]
-        from[side] = from[min] = from[max] = begins + 'px'
-        to[side] = to[min] = to[max] = size + 'px'
-        if (flows && begins !== size) { from[end] = margin + size - begins + 'px'; to[end] = margin + 'px' }
+        const goes = way.some(k => Math.abs(k.by[i]!) >= 1)
+        for (const k of way) {
+          const by = goes ? Math.max(-size, k.by[i]!) : 0
+          k[side] = k[min] = k[max] = size + by + 'px'
+          if (flows && goes) k[end] = margin - by + 'px'
+        }
       }
-      from.boxSizing = to.boxSizing = 'border-box'
-      if (s.display.includes('grid')) for (const k of ['gridTemplateColumns', 'gridTemplateRows'] as const) if (s[k] !== 'none') from[k] = to[k] = s[k]
+      const same: Keyframe = { boxSizing: 'border-box' }
+      if (s.display.includes('grid')) for (const k of ['gridTemplateColumns', 'gridTemplateRows'] as const) if (s[k] !== 'none') same[k] = s[k]
       const kids: [Element, Keyframe][] = []
       const lines = new Set<number>()
       let ends = 0
@@ -356,19 +407,17 @@ export class Moves {
         kids.push([k, { width: c.width, minWidth: c.width, maxWidth: c.width, height: c.height, minHeight: c.height, maxHeight: c.height }])
       }
       if (s.flexWrap === 'wrap') {
-        if (lines.size === 1) from.flexWrap = to.flexWrap = 'nowrap'
+        if (lines.size === 1) same.flexWrap = 'nowrap'
         // Its lines fill it in the end, so what it is higher by on the way is not shared out among them.
-        else if (e.clientHeight - parseFloat(s.paddingBottom) - ends < 1.5) from.alignContent = to.alignContent = 'flex-start'
+        else if (e.clientHeight - parseFloat(s.paddingBottom) - ends < 1.5) same.alignContent = 'flex-start'
       }
-      return { e, was, now, pace, time, from, to, kids }
+      return { e, now, pace, legs, ms, way: way.map(({ by, ...k }) => ({ ...k as Keyframe, ...same })), kids }
     })
-    for (const { e, was, now, pace, time, from, to, kids } of read) {
-      const timing = { ...pace, fill: 'backwards' as const }, plays = e.animate([from, to], timing), pins = kids.map(([k, as]) => k.animate([as, as], timing))
-      if (time !== null) for (const a of [plays, ...pins]) a.currentTime = time
-      this.#sizes.set(e, { plays, pins, from: was, to: now, pace })
+    for (const { e, now, pace, legs, ms, way, kids } of read) {
+      const timing = way.length === 2 && legs[0]?.pace ? { ...legs[0].pace, fill: 'backwards' as const } : { duration: ms }
+      const plays = e.animate(way, timing), pins = kids.map(([k, as]) => k.animate([as, as], timing))
+      this.#sizes.set(e, { plays, pins, legs, to: now, pace })
       plays.onfinish = () => { if (this.#sizes.get(e)?.plays === plays) this.#sizes.delete(e) }
     }
   }
 }
-
-function shift(e: Element, dx: number, dy: number, pace: Pace) { e.animate([{ translate: `${dx}px ${dy}px` }, { translate: '0px 0px' }], { ...pace, id: GLIDES, composite: 'add', fill: 'backwards' }) }

@@ -4,12 +4,16 @@ import type { Spec } from './element.ts'
 import { type Box, calm, FLIGHT, paceOf, settle, type Pace } from './moves.ts'
 import type { Style } from './style.ts'
 import { text } from './tree.ts'
+import { numbers, taking } from './ways.ts'
 
 const LOOK = ['backgroundColor', 'borderColor', 'borderWidth', 'borderRadius', 'boxShadow'] as const
 type Look = Record<(typeof LOOK)[number], string>
 /** What is handed down to it where it is declared. */
 const HANDED = ['color', 'font', 'letterSpacing', 'textAlign', 'direction', 'whiteSpace'] as const
-interface Seen { name: string, uid: bigint, e: HTMLElement, spec: Spec, surface: HTMLElement, box: Box, look: Look, around: Set<Element>, fast: [number, number], page: [Element, Pace] | null }
+interface Seen { name: string, uid: bigint, e: HTMLElement, spec: Spec, surface: HTMLElement, at: Seat, look: Look, around: Set<Element>, fast: [number, number, number], page: [Element, Pace] | null }
+
+/** How something is seen: the middle of it, its size and by how many degrees it is turned. What leans or is raised by its class is so from the first moment to the last. */
+interface Seat { x: number, y: number, width: number, height: number, turn: number }
 
 const HIDDEN = 'data-flying'
 /** Slower than this, in points a second, is no throw. */
@@ -32,7 +36,20 @@ export function boxIn(e: Element, within: Element): Box {
   }
   return { x, y, width: e.offsetWidth, height: e.offsetHeight }
 }
-export const times = (css: string, by: number) => css.replace(/(-?[\d.]+)px/g, (_, n: string) => Number(n) * by + 'px')
+export const times = (css: string, by: number) => css.replace(/(-?[\d.]+(?:e[-+]?\d+)?)px/g, (_, n: string) => Number(n) * by + 'px')
+
+/** What is so many times as large as it is written. */
+const lookOf = (s: CSSStyleDeclaration, by: number) => Object.fromEntries(LOOK.map(k => [k, by === 1 || k === 'boxShadow' ? s[k] : times(s[k], by)])) as Look
+function seatOf(e: HTMLElement, within: Element, s: CSSStyleDeclaration): Seat {
+  const b = boxIn(e, within), [x = 0, y = 0] = numbers(s.translate, [b.width, b.height]) ?? [], [across = 1, down = across] = numbers(s.scale, [1, 1]) ?? []
+  return { x: b.x + b.width / 2 + x, y: b.y + b.height / 2 + y, width: b.width * across, height: b.height * down, turn: numbers(s.rotate, [1, 1])?.[0] ?? 0 }
+}
+
+/** Where the corner of a box as wide as `laid` goes for it to be seen as `at` says, how many times as large it is, and how high before that. */
+function cornered(at: Seat, laid: Box) {
+  const by = laid.width ? at.width / laid.width : 1, a = at.turn * Math.PI / 180, x = at.width / 2, y = at.height / 2
+  return { by, turn: at.turn, height: by ? at.height / by : laid.height, x: at.x - laid.x - (x * Math.cos(a) - y * Math.sin(a)), y: at.y - laid.y - (x * Math.sin(a) + y * Math.cos(a)) }
+}
 
 export class Shares {
   readonly #root: HTMLElement
@@ -54,19 +71,23 @@ export class Shares {
       if (!page && n.hasAttribute('data-page')) { const pace = paceOf(n, ['transform', 'translate', 'scale', 'opacity', 'all']); if (pace) page = [n, pace] }
       if (n === surface) break
     }
-    const look = Object.fromEntries(LOOK.map(k => [k, s[k]])) as Look, flight = this.#flights.get(e)
-    let box = boxIn(e, surface), fast: [number, number] = [0, 0]
+    const flight = this.#flights.get(e)
+    let look = lookOf(s, 1), at = seatOf(e, surface, s), fast: Seen['fast'] = [0, 0, 0]
     if (flight) {
-      const at = (): Box => { const p = surface.getBoundingClientRect(), r = flight.picture.getBoundingClientRect(); return { x: r.x - p.x - surface.clientLeft, y: r.y - p.y - surface.clientTop, width: r.width, height: r.height } }
-      box = at()
+      const f = getComputedStyle(flight.picture), seen = (): Seat => {
+        const p = surface.getBoundingClientRect(), r = flight.picture.getBoundingClientRect(), k = numbers(f.scale, [1, 1])?.[0] ?? 1
+        return { x: r.x + r.width / 2 - p.x - surface.clientLeft, y: r.y + r.height / 2 - p.y - surface.clientTop, width: parseFloat(f.width) * k, height: parseFloat(f.height) * k, turn: numbers(f.rotate, [1, 1])?.[0] ?? 0 }
+      }
+      at = seen()
+      look = lookOf(f, numbers(f.scale, [1, 1])?.[0] ?? 1)
       // How fast it is: where was it a moment ago?
       const plays = flight.picture.getAnimations(), back = 8
       for (const a of plays) a.currentTime = Number(a.currentTime ?? 0) - back
-      const was = at()
+      const was = seen()
       for (const a of plays) a.currentTime = Number(a.currentTime ?? 0) + back
-      fast = [(box.x - was.x) / back * 1000, (box.y - was.y) / back * 1000]
+      fast = [(at.x - was.x) / back * 1000, (at.y - was.y) / back * 1000, (at.width - was.width) / back * 1000]
     }
-    return { name, uid, e, spec, surface, box, look, around, fast, page }
+    return { name, uid, e, spec, surface, at, look, around, fast, page }
   }
 
   /** The document is as it is to be. What flies does not glide besides. */
@@ -100,9 +121,10 @@ export class Shares {
     // Of two pages the one that comes or goes says how, and the thing itself before that.
     const own = paceOf(e, ['left', 'top', 'all']), page = now.page && old.page ? now.page[0] === old.page[0] ? null : now.page : now.page ?? old.page
     const pace = own ?? page?.[1] ?? settle(e)
-    const [dx, dy] = [old.box.x - now.box.x, old.box.y - now.box.y], by = now.box.width ? old.box.width / now.box.width : 1
+    // A picture is as large as the thing is laid out, and turns and grows from its corner.
+    const laid = boxIn(e, now.surface), from = cornered(old.at, laid), to = cornered(now.at, laid), [dx, dy] = [from.x - to.x, from.y - to.y]
     const looks = LOOK.filter(k => old.look[k] !== now.look[k])
-    const goes = Math.abs(dx) >= 1 || Math.abs(dy) >= 1 || Math.abs(old.box.width - now.box.width) >= 1 || Math.abs(old.box.height - now.box.height) >= 1
+    const goes = Math.abs(old.at.x - now.at.x) >= 1 || Math.abs(old.at.y - now.at.y) >= 1 || Math.abs(old.at.width - now.at.width) >= 1 || Math.abs(old.at.height - now.at.height) >= 1 || Math.abs(from.turn - to.turn) >= 1
     if (!goes) { if (looks.length) e.animate([Object.fromEntries(looks.map(k => [k, old.look[k]])), {}], pace); return }
 
     let within: Element = this.#root
@@ -114,16 +136,25 @@ export class Shares {
     if (place.dark !== null) picture.setAttribute('data-tone', place.dark ? 'dark' : 'light')
     picture.setAttribute(FLIGHT, '')
     picture.inert = true
-    Object.assign(picture.style, { position: 'absolute', inset: 'auto', left: here.x + 'px', top: here.y + 'px', width: here.width + 'px', height: here.height + 'px', minWidth: '0', minHeight: '0', maxWidth: 'none', maxHeight: 'none', margin: '0', boxSizing: 'border-box', gridArea: 'auto', transformOrigin: '0 0', zIndex: '2147483647', pointerEvents: 'none' })
+    Object.assign(picture.style, { position: 'absolute', inset: 'auto', left: here.x + 'px', top: here.y + 'px', width: here.width + 'px', height: here.height + 'px', minWidth: '0', minHeight: '0', maxWidth: 'none', maxHeight: 'none', margin: '0', boxSizing: 'border-box', gridArea: 'auto', transformOrigin: '0 0', zIndex: '2147483647', pointerEvents: 'none', transition: 'none', translate: `${to.x}px ${to.y}px`, scale: String(to.by), rotate: to.turn + 'deg' })
     within.append(picture)
     const hidden: Element[] = [e, ...(stays && old.e !== e && old.e.isConnected ? [old.e] : [])]
     for (const x of hidden) x.setAttribute(HIDDEN, '')
     this.#flights.set(e, { picture, hidden, within })
 
-    // What is in it is laid out for the end, and is seen as much larger or smaller as the box is.
-    const plays = [picture.animate([{ scale: String(by), height: old.box.height / by + 'px', ...Object.fromEntries(looks.map(k => [k, times(old.look[k], k === 'boxShadow' ? 1 : 1 / by)])) }, { scale: '1', height: here.height + 'px' }], { ...pace, fill: 'backwards' })]
-    const thrown = Math.hypot(...old.fast) > STILL ? this.#style.thrown(place, own ? text(spec.node!.props.class) : '', [dx, dy], old.fast) : null
-    plays.push(thrown ? picture.animate(thrown.way.map(([x, y]) => ({ translate: `${x}px ${y}px` })), { duration: thrown.ms }) : picture.animate([{ translate: `${dx}px ${dy}px` }, { translate: '0px 0px' }], { ...pace, fill: 'backwards' }))
+    // What is in it is laid out for the end, and is seen as much larger or smaller as the box is. Each on its own: the browser plays all but the height and the looks beside the page.
+    const plays: Animation[] = [], timing = { ...pace, fill: 'backwards' as const }, turned = Math.hypot(...old.fast) > STILL
+    const go = (was: Keyframe, end: Keyframe) => plays.push(picture.animate([was, end], timing))
+    if (Math.abs(from.by - to.by) * laid.width >= 0.5) {
+      if (turned && !pace.delay) plays.push(picture.animate(taking([from.by], [to.by], [old.fast[2] / 1000 / (laid.width || 1)], pace.duration, pace.easing).map(([by]) => ({ scale: String(by) })), pace.duration))
+      else go({ scale: String(from.by) }, { scale: String(to.by) })
+    }
+    if (Math.abs(from.height - to.height) >= 1) go({ height: from.height + 'px' }, { height: to.height + 'px' })
+    if (Math.abs(from.turn - to.turn) >= 1) go({ rotate: from.turn + 'deg' }, { rotate: to.turn + 'deg' })
+    if (looks.length) go(Object.fromEntries(looks.map(k => [k, times(old.look[k], k === 'boxShadow' ? 1 : 1 / (from.by || 1))])), Object.fromEntries(looks.map(k => [k, now.look[k]])))
+    const thrown = turned ? this.#style.thrown(place, own ? text(spec.node!.props.class) : '', [dx, dy], [old.fast[0], old.fast[1]]) : null
+    if (thrown) plays.push(picture.animate(thrown.way.map(([x, y]) => ({ translate: `${to.x + x}px ${to.y + y}px` })), { duration: thrown.ms }))
+    else go({ translate: `${from.x}px ${from.y}px` }, { translate: `${to.x}px ${to.y}px` })
     void Promise.allSettled(plays.map(a => a.finished)).then(() => { if (this.#flights.get(e)?.picture === picture) this.#land(e) })
   }
 
