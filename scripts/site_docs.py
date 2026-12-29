@@ -129,9 +129,12 @@ def head_end(bare, at):
 def split_top(text, bare=None):
     """At its commas, but not within brackets."""
     bare = bare or blanked(text)
-    out, depth, was = [], 0, 0
+    out, depth, was, bar = [], 0, 0, False
     for k, c in enumerate(bare):
-        if c in '([{':
+        if c == '|' and (bar or bare[:k].rstrip()[-1:] in ':(<,='):
+            # What a closure takes.
+            bar = not bar
+        elif c in '([{':
             depth += 1
         elif c in ')]}':
             depth -= 1
@@ -139,7 +142,7 @@ def split_top(text, bare=None):
             depth += 1
         elif c == '>' and bare[k - 1] not in '-=' and depth:
             depth -= 1
-        elif c == ',' and depth == 0:
+        elif c == ',' and depth == 0 and not bar:
             out.append(text[was:k])
             was = k + 1
     out.append(text[was:])
