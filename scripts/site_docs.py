@@ -4,13 +4,17 @@
     scripts/site_docs.py FOLDER         writes FOLDER/text: a page of Markdown for each, contents.json and search.txt. scripts/web.py pages verx-website does it
     scripts/site_docs.py examples       checks every example of the guides that says it is whole, with blood
     scripts/site_docs.py hub            writes apps/verx-website/components/shown.blood, which knows the examples of /docs/components: after one is added there
+    scripts/site_docs.py uncommented    writes scripts/site_docs_uncommented.tsv, how many public names of each package have no comment, after you wrote some
     scripts/site_docs.py check          the tests of this file, that no link of a page leads nowhere, and that every symbol is what blood says it is, for some of them
 
 A fence `blood live NAME` in a guide has nothing in it: there runs apps/verx-website/pieces/NAME.blood, with its own source below it. A new one is named in pieces.blood there too.
 The pages of /docs/components are made by scripts/site_components.py.
 
+A package with many names is divided by scripts/site_docs_groups.txt, or by its files.
 The reference is read from the sources: "///" and "pub". blood show knows the same, but takes minutes for the first symbol, and there are thousands.
 """
+import collections
+import functools
 import glob
 import json
 import os
@@ -153,9 +157,43 @@ def shaped(sig):
         return sig
     end = closed(bare, at)
     parts = split_top(sig[at + 1:end - 1])
-    if len(parts) < 2:
-        return sig
-    return sig[:at + 1] + '\n' + ''.join(f'    {p},\n' for p in parts) + ')' + sig[end:]
+    before, tail = sig[:at], sig[end:]
+    if len(before) > 92 and before.endswith('>') and '<' in before:
+        begin = before.index('<')
+        before = before[:begin + 1] + '\n' + ''.join(f'    {p},\n' for p in split_top(before[begin + 1:-1])) + '>'
+    if len(tail) > 90 or not parts:
+        plain, cuts = blanked(tail), []
+        for m in re.finditer(r' (?:needs|fails) \{', plain):
+            if sum(plain[:m.start()].count(c) for c in '([{') == sum(plain[:m.start()].count(c) for c in ')]}'):
+                cuts.append(m.start())
+        for c in reversed(cuts):
+            tail = tail[:c] + '\n   ' + tail[c:]
+    return before + ('(\n' + ''.join(f'    {p},\n' for p in parts) + ')' if parts else '()') + tail
+
+
+def readable(sig):
+    """No line of a type that is longer than a page is wide, where a break helps: functions with a line for each parameter, and variants with a line for each."""
+    out = []
+    for line in sig.split('\n'):
+        pad = line[:len(line) - len(line.lstrip())]
+        one = re.match(r'(pub enum [\w.<>:, ]+?) \{ (.*) \}$', line)
+        if len(line) > 92 and one:
+            out += [one[1] + ' {', *(f'    {p},' for p in split_top(one[2])), '}']
+        elif len(line) > 92 and re.match(r'(?:pub )?fn ', line.lstrip()):
+            out += [pad + l for l in shaped(line).split('\n')]
+        elif len(line) > 92 and line.startswith('    pub ') and len(parts := split_top(line.strip())) > 1 and all(p.startswith('pub ') for p in parts):
+            out += [f'{pad}{p},' for p in parts]
+        elif len(line) > 92 and re.match(r'    [A-Z]\w*[(,]', line) and len(parts := split_top(line.strip())) > 1:
+            row = pad
+            for p in parts:
+                if len(row) + len(p) > 92 and row.strip():
+                    out.append(row.rstrip())
+                    row = pad
+                row += p + ', '
+            out.append(row.rstrip())
+        else:
+            out.append(line)
+    return '\n'.join(out)
 
 
 def members(body, public):
@@ -173,7 +211,7 @@ def members(body, public):
                 if not line.strip().startswith('//') or line.strip().startswith('///'):
                     docs.append(line)
                 continue
-            if public and not line.strip().startswith('pub '):
+            if line.strip().startswith('priv ') or public and not line.strip().startswith('pub '):
                 # Several may be in one line.
                 left, keeps, docs = True, False, []
             else:
@@ -251,11 +289,11 @@ def symbols(path, text):
                 else:
                     end = closed(bare, brace)
                     inner, left = members(text[brace + 1:end - 1], kind == 'struct')
-                    if kind == 'trait':
+                    if kind in ('trait', 'service'):
                         inner = cut_bodies(inner)
                     head = re.sub(r'\s+', ' ', text[begin:brace]).strip()
-                    if left:
-                        inner = outer(inner) + ['    // and what is its own business']
+                    if left and kind == 'struct':
+                        inner = outer(inner) + ['    // private fields']
                     else:
                         inner = outer(inner)
                     got['sig'] = f'{head} {{\n' + '\n'.join(inner) + '\n}' if inner else head
@@ -263,7 +301,7 @@ def symbols(path, text):
                         got['sig'] = f'{head} {text[brace:end]}'
             if derives:
                 got['sig'] = '\n'.join(re.sub(r'\s+', ' ', d) for d in derives) + '\n' + got['sig']
-            got['sig'] = rewrapped(got['sig'])
+            got['sig'] = readable(rewrapped(got['sig']))
             out.append(got)
             docs, marks = [], []
             while i + 1 < len(lines) and starts[i + 1] < end:
@@ -344,6 +382,10 @@ def package(folder):
         # What derived code calls is for nobody else.
         if all_ and not space.endswith('.internal'):
             spaces.setdefault(space or name, []).append((path, told, all_))
+    for space, files in spaces.items():
+        # First the file that has the name of the whole: what it says of itself is about the namespace.
+        stems = {space.rsplit('.', 1)[-1], os.path.basename(folder)}
+        files.sort(key=lambda f: os.path.basename(f[0])[:-6] not in stems)
     return {'name': name, 'folder': folder, 'about': about, 'caps': [c.strip() for c in caps[1].split(',') if c.strip()] if caps else [], 'deps': re.findall(r'name:\s*"([\w-]+)"', deps), 'ffi': 'ffi:' in text, 'spaces': spaces}
 
 
@@ -418,19 +460,75 @@ def section_title(path):
     return stem[:1].upper() + stem[1:]
 
 
+def tasks():
+    """scripts/site_docs_groups.txt: {namespace: ('names' or 'files', [(title, about, [names])])}."""
+    out = {}
+    with open(ROOT + '/scripts/site_docs_groups.txt', encoding='utf-8') as f:
+        for line in f:
+            line = line.strip()
+            if line.startswith('## '):
+                title, _, about = line[3:].partition(' | ')
+                parts.append((title, about, []))
+            elif line and not line.startswith('#') and re.fullmatch(r'[\w.]+ (names|files)', line):
+                space, how = line.split()
+                parts = []
+                out[space] = (how, parts)
+            elif line and not line.startswith('#'):
+                parts[-1][2].extend(line.split())
+    return out
+
+
+@functools.cache
+def uses():
+    """How often the apps and the guides use each name: {(namespace, name): count}."""
+    count = collections.Counter()
+    for path in glob.glob(ROOT + '/apps/**/*.blood', recursive=True) + glob.glob(CONTENT + '/**/*.md', recursive=True):
+        if not path.endswith('/package.blood'):
+            with open(path, encoding='utf-8') as f:
+                count.update(NAMED.findall(f.read()))
+    return count
+
+
+NAMED = re.compile(r'(?<![\w.])([a-z]\w*(?:\.[a-z]\w*)*)\.([A-Za-z]\w*)')
+
+
+def sections(space, files):
+    """The parts of a page as (title, about, symbols, group): the tasks of scripts/site_docs_groups.txt, or the files, those that are used most first."""
+    how, parts = tasks().get(space, ('', []))
+    if how == 'names':
+        every = {s['name']: s for _, _, all_ in files for s in all_}
+        out = [(title, about, [{**every[n], 'flat': True} for n in names if n in every], '') for title, about, names in parts]
+        listed = {n for _, _, names in parts for n in names}
+        more = [{**s, 'flat': True} for n, s in every.items() if n not in listed]
+        return out + ([('More', '', more, '')] if more else [])
+    if how == 'files':
+        by = {os.path.basename(f[0])[:-6]: f for f in files}
+        out = [(section_title(by[n][0]), *by[n][1:], title) for title, _, names in parts for n in names if n in by]
+        listed = {n for _, _, names in parts for n in names}
+        return out + [(section_title(path), about, all_, 'More') for path, about, all_ in files if os.path.basename(path)[:-6] not in listed]
+    used = uses()
+    rest = sorted(files[1:], key=lambda f: -sum(used[space, s['name']] for s in f[2] if '.' not in s['name']))
+    return [(section_title(path), about, all_, '') for path, about, all_ in files[:1] + rest]
+
+
 def listing(files):
-    """The symbols of these files in the order of the page, as (how deep, title, symbol or words): methods with their type, and services before other types."""
+    """The symbols of these parts in the order of the page, as (how deep, title, symbol or words): methods with their type, and services before other types."""
     out = []
-    for path, about, all_ in files:
+    for heading, about, all_, _ in files:
         level = 3 if len(files) > 1 else 2
         if len(files) > 1:
-            out.append((2, section_title(path), about))
+            out.append((2, heading, about))
+        if all_ and all_[0].get('flat'):
+            out += [(level, s['name'], s) for s in all_]
+            continue
         types = [s for s in all_ if s['kind'] in ('struct', 'enum', 'service', 'trait', 'type', 'bundle')]
         names = [s['name'] for s in types]
 
         def of(s):
             return s['name'].split('.')[0] if '.' in s['name'] else None
-        for t in sorted(types, key=lambda s: s['kind'] not in ('service', 'trait')):
+        # The type that a function answers with is only there to be named: after the functions.
+        behind = [s for s in types if re.match(r'Implements `', s['doc'])]
+        for t in sorted((s for s in types if s not in behind), key=lambda s: s['kind'] not in ('service', 'trait')):
             out.append((level, t['name'], t))
             out += [(level + 1, s['name'], s) for s in all_ if of(s) == t['name']]
         # What this file adds to a type of another one.
@@ -441,6 +539,9 @@ def listing(files):
                 out.append((level, f'More of {t}', ''))
             out += [(level + apart, s['name'], s) for s in all_ if of(s) == t]
         out += [(level, s['name'], s) for s in all_ if of(s) is None and s['kind'] in ('fn', 'layer')]
+        for t in behind:
+            out.append((level, t['name'], t))
+            out += [(level + 1, s['name'], s) for s in all_ if of(s) == t['name']]
         consts = [s for s in all_ if of(s) is None and s['kind'] == 'const']
         bare = [s for s in consts if not s['doc']]
         # Those nobody says anything about are one list: a chapter for each of 400 is long and tells no more.
@@ -452,7 +553,25 @@ def listing(files):
     return out
 
 
-def body_of(files):
+def names_in(sig, space, own):
+    """The types and services that a signature names, as they are called in full."""
+    bare = re.sub(r'//[^\n]*|^@.*', '', blanked(sig), flags=re.M)
+    out = [n if '.' in n else f'{space}.{n}' for n in re.findall(r'(?<![\w.@])((?:[a-z]\w*\.)*[A-Z]\w*)', bare)]
+    # Every component takes a Ui, and every method its own type.
+    return [n for n in dict.fromkeys(out) if n not in ('ui.Ui', f'{space}.{own.split(".")[0]}')]
+
+
+def linked(text, space, own, places):
+    """The names in the words of a comment, as links to where they are described."""
+    out = []
+    for part in re.split(r'(`{3}[\s\S]*?`{3}|\[[^\]]*\]\([^)]*\)|`[^`\n]*`)', text):
+        m = re.fullmatch(r'`([\w.]+?)(?:\(\))?`', part)
+        at = None if not m or m[1] == own else places.get(m[1]) if '.' in m[1] and not m[1][0].isupper() else places.get(f'{space}.{m[1]}')
+        out.append(f'[{part}]({at})' if at else part)
+    return ''.join(out)
+
+
+def body_of(files, space):
     out = []
     for level, title, s in listing(files):
         out += [f'{"#" * level} {title}', '']
@@ -460,39 +579,104 @@ def body_of(files):
             out += [told(s), ''] if s else []
             continue
         out += ['```blood', s['sig'], '```', '']
-        out += [told(s['doc']), ''] if s['doc'] else []
-        out += [source(s['path'], s['line']), '']
+        out += [f'{MARK}says {space} {s["name"]}\n{told(s["doc"])}{MARK}', ''] if s['doc'] else []
+        types = names_in(s['sig'], space, s['name']) if 'all' not in s else []
+        out += [f'{source(s["path"], s["line"])}{MARK}types {" ".join(types)}{MARK}{MARK}used {space}.{s["name"]}{MARK}', '']
     return '\n'.join(out)
+
+
+# What is only known when every page is there stands between two of these until `filled`.
+MARK = '\x01'
+MOST = 3
+
+
+def filled(pages, places):
+    """The pages of the reference with their links: the names in comments and signatures, and the guides and components that use a name or a package."""
+    guides = {}
+    for name, text in pages.items():
+        if not name.startswith('docs/'):
+            continue
+        title = text.split('\n', 1)[0][2:]
+        count = collections.Counter(('ui', 'Ui.' + n) if space == 'u' else (space, n) for space, n in NAMED.findall(text))
+        for (space, n), times in count.items():
+            guides.setdefault(f'{space}.{n}', {})[name] = (times, title)
+    about = {}
+    for name, text in pages.items():
+        if name.startswith('docs/components/'):
+            for at in re.findall(r'\]\((/api/[^)]*)\)', text.split('\n## ', 1)[0]):
+                about.setdefault(at, []).append((name, text.split('\n', 1)[0][2:]))
+
+    def links(those):
+        return ', '.join(f'[{title}](/{name})' for name, title in those)
+
+    def one(m):
+        what, _, rest = m[1].partition(' ')
+        if what == 'says':
+            head, _, text = rest.partition('\n')
+            return linked(text, *head.split(' '), places)
+        if what == 'types':
+            known = [n for n in rest.split() if n in places]
+            return ' · Types: ' + ', '.join(f'[`{n.rsplit(".", 1)[-1] if n.rsplit(".", 1)[0] == here[0] else n}`]({places[n]})' for n in known) if known else ''
+        if what == 'used':
+            first_ = about.get(places.get(rest), [])
+            more = guides.get(rest, {})
+            # What nearly every page uses, such as a row, says nothing about any of them.
+            others = sorted(((n, x) for n, x in more.items() if (n, x[1]) not in first_), key=lambda i: (-i[1][0], i[0])) if len(more) <= 12 else []
+            those = (first_ + [(n, x[1]) for n, x in others])[:MOST]
+            return ' · Used in: ' + links(those) if those else ''
+        count, titles = collections.Counter(), {}
+        for name_, by in guides.items():
+            if name_.rsplit('.', 1)[0] == rest or rest == 'ui' and name_.startswith('ui.Ui.'):
+                for n, (times, title) in by.items():
+                    count[n] += times
+                    titles[n] = title
+        those = sorted(count, key=lambda n: (-count[n], n))
+        parts = [('Guides', [n for n in those if '/components/' not in n][:6]), ('Components', [n for n in those if '/components/' in n][:6])]
+        return '\n\n'.join(f'{title} that use it: {links((n, titles[n]) for n in ns)}.' for title, ns in parts if ns)
+    here = ['']
+    for name, text in pages.items():
+        if MARK in text:
+            here[0] = re.search(MARK + r'space ([^' + MARK + ']*)' + MARK, text)[1]
+            text = re.sub(MARK + r'space [^' + MARK + ']*' + MARK + r'\n*', '', text)
+            pages[name] = re.sub(r'\n{3,}', '\n\n', re.sub(MARK + r'([^' + MARK + r']*)' + MARK, one, text))
 
 
 def reference(p, space, files, name, others, found, pages):
     """The pages of one namespace, and what is to be found on them. Answers with the parts it was divided into."""
     whole = space == p['name'] or len(p['spaces']) == 1
     about = p['about'] if whole else files[0][1] or f'A part of the package `{p["name"]}`.'
-    out = [f'# {space}', '', told(about) or f'The package `{p["name"]}`.', '']
+    main = os.path.basename(files[0][0])[:-6] in (space.rsplit('.', 1)[-1], os.path.basename(p['folder']))
+    if main and files[0][1] and files[0][1] != about:
+        # The file with the name of the whole goes on where the package begins.
+        about = f'{about}\n\n{files[0][1]}'.strip()
+        files = [(files[0][0], '', files[0][2]), *files[1:]]
+    out = [f'# {space}', '', f'{MARK}space {space}{MARK}', f'{MARK}says {space} -\n{told(about)}{MARK}' if about else f'The package `{p["name"]}`.', '']
     caps = f', caps: [{", ".join(p["caps"])}]' if p['caps'] else ''
     out += ['```blood', '// package.blood', f'Dep {{ name: "{p["name"]}"{caps}{", allow_ffi: true" if p["ffi"] else ""} }}', '```', '', source(p['folder'] + '/package.blood'), '']
     near = [f'[{d}](/api/{others[d]})' for d in p['deps'] if d in others and others[d] != name]
     if near:
-        out += ['Built on ' + ', '.join(near) + '.', '']
+        out += ['Depends on ' + ', '.join(near) + '.', '']
+    out += [f'{MARK}pack {space}{MARK}', '']
     top = '\n'.join(out)
-    files = [(path, '' if a == about else a, all_) for path, a, all_ in files]
-    text = body_of(files)
+    files = sections(space, [(path, '' if a == about else a, all_) for path, a, all_ in files])
+    text = body_of(files, space)
     parts = []
     if len(top) + len(text) > LONG and len(files) > 1:
-        out = [top]
-        for path, a, all_ in files:
-            title = section_title(path)
+        out, last = [top], ''
+        for title, a, all_, group in files:
+            if group != last:
+                out += [f'## {group}', '']
+                last = group
             at = f'{name}-{slug(title)}'
             parts.append({'slug': at, 'title': title, 'about': first(a, 110)})
-            page = f'# {title}\n\n{told(a) or f"What `{path}` has for others."}\n\nPart of [{space}](/api/{name}).\n\n{body_of([(path, "", all_)])}'
+            page = f'# {title}\n\n{told(a) or f"Public names of `{space}`."}\n\nPart of [{space}](/api/{name}).\n\n{MARK}space {space}{MARK}\n\n{body_of([(title, "", all_, "")], space)}'
             pages[f'api/{at}'] = page
-            seen(page, [s for _, _, s in listing([(path, '', all_)])], space, at, found)
-            out += [f'## {title}', '', f'{told(a)}\n' if a else '', '| | |', '| --- | --- |']
+            seen(page, [s for _, _, s in listing([(title, '', all_, '')])], space, at, found)
+            out += [f'{"###" if group else "##"} {title}', '', f'{told(a)}\n' if a else '', '| | |', '| --- | --- |']
             headings = anchors(page)
-            for (_, name_, h), (_, _, s) in zip(headings, listing([(path, '', all_)])):
+            for (_, name_, h), (_, _, s) in zip(headings, listing([(title, '', all_, '')])):
                 if not isinstance(s, str):
-                    words = f'{len(s["all"])} of them' if 'all' in s else told(first(s['doc'], 110)).replace('|', chr(92) + '|')
+                    words = f'{len(s["all"])} constants' if 'all' in s else told(first(s['doc'], 110)).replace('|', chr(92) + '|')
                     out.append(f'| [{name_}](/api/{at}?at={h}) | {words} |')
             out.append('')
         pages[f'api/{name}'] = '\n'.join(out).rstrip() + '\n'
@@ -514,8 +698,8 @@ def seen(page, all_, space, name, found):
 
 
 def hosts_page(found):
-    out = ['# Hosts', '', 'What Verx is made of on each system. An app does not call these: its main program provides them, and the services of the reference are answered by them.', '',
-           'Each folder below `hosts/` has the interface of one system, `ui`, and a real layer for each service that the system has.', '']
+    out = ['# Hosts', '', 'The packages that implement Verx on each system. The main program of your app provides them. The rest of your app uses only the services in the reference.', '',
+           'Each folder below `hosts/` contains the user interface for one system, and an implementation of each service that the system supports.', '']
     names = {'apple': 'Apple', 'linux': 'Linux', 'windows': 'Windows', 'android': 'Android', 'web': 'Web'}
     count = 0
     for system, title in names.items():
@@ -530,7 +714,7 @@ def hosts_page(found):
 
 
 def bindings_page():
-    out = ['# Bindings', '', 'The interfaces of the systems as Blood types and functions. A generator for each system reads what its maker publishes and writes the packages, so names and types are those of the system.', '',
+    out = ['# Bindings', '', 'The APIs of the operating systems as Blood types and functions. They are generated from the files that Apple, Microsoft, Google and the GNOME project publish, so names and types are those of the system.', '',
            '| System | Packages | Types | Functions | Read from |', '| --- | ---: | ---: | ---: | --- |']
     read = {'apple': 'the headers of Xcode’s SDK', 'linux': 'GObject introspection files', 'windows': 'Microsoft’s metadata', 'android': 'android.jar and the SDK’s sources'}
     all_ = {}
@@ -550,7 +734,7 @@ def bindings_page():
         all_[system] = rows
         out.append(f'| {title} | {len(folders):,} | {types:,} | {functions:,} | {read[system]} |')
     out += ['', 'These numbers were counted in the sources when this page was made.', '',
-            '> [!NOTE]', '> Most apps never need a binding. Use one for what only one system has, in the folder of that system: `cmd/ios`, `cmd/windows` and so on.', '']
+            '> [!NOTE]', '> Most apps never need a binding. Use one for a feature that only one system has, in the folder of that system: `cmd/ios`, `cmd/windows` and so on.', '']
     for system, title in SYSTEMS:
         out += [f'## {title}', '', '| Package | Types | Functions |', '| --- | ---: | ---: |']
         out += [f'| [{at}]({REPO}/{at}) | {t:,} | {f:,} |' for at, t, f in sorted(all_[system], key=lambda r: -r[2])]
@@ -669,9 +853,10 @@ def contents():
     import site_components
     kit, components = site_components.pages(symbols_, found)
     pages.update(kit)
+    filled(pages, places)
     pages['api/hosts'], hosts = hosts_page(found)
     pages['api/bindings'] = bindings_page()
-    api.append({'title': 'Systems', 'items': [{'slug': 'hosts', 'title': 'Hosts', 'parts': [], 'about': f'The {hosts} packages that answer the services on each system'}, {'slug': 'bindings', 'title': 'Bindings', 'parts': [], 'about': 'The interfaces of Apple’s systems, Linux, Windows and Android'}]})
+    api.append({'title': 'Systems', 'items': [{'slug': 'hosts', 'title': 'Hosts', 'parts': [], 'about': f'The {hosts} packages that implement the services on each system'}, {'slug': 'bindings', 'title': 'Bindings', 'parts': [], 'about': 'The APIs of Apple’s systems, Linux, Windows and Android'}]})
     return pages, {'guides': guides, 'components': components, 'api': api, 'blog': posts['blog'], 'changelog': posts['changelog'], 'symbols': count}, found
 
 
@@ -789,7 +974,7 @@ def sample():
     assert [(s['kind'], s['name'], s['line']) for s in got] == [('struct', 'Box', 9), ('fn', 'Box.open', 20), ('service', 'Boxes', 22), ('enum', 'Side', 25), ('layer', 'Boxes.None', 26), ('const', 'MOST', 27)], got
     assert by['Box.open']['sig'] == 'pub fn Box.open(\n    mut b: Box,\n    how: |str| -> (),\n    name: str = "}",\n) -> bool needs { std.sys.Fs } fails { Shut }', by['Box.open']['sig']
     assert by['Box.open']['doc'].startswith('Opens it.') and 'Box.open(b)' in by['Box.open']['doc']
-    assert 'secret' not in by['Box']['sig'] and 'its own business' in by['Box']['sig'] and '@derive(Eq)' in by['Box']['sig']
+    assert 'secret' not in by['Box']['sig'] and 'private fields' in by['Box']['sig'] and '@derive(Eq)' in by['Box']['sig']
     assert by['Boxes.None']['sig'] == 'pub layer Boxes.None: Boxes'
     page = '# box\n\n## Box\n\n```\n## not one\n```\n\n### Box.open\n\n## Box\n'
     assert anchors(page) == [(2, 'Box', 'box'), (3, 'Box.open', 'box-open'), (2, 'Box', 'box-2')]
@@ -798,15 +983,15 @@ def sample():
 def sample_consts():
     """Constants without a word are one chapter, and each of them is found there."""
     _, _, got = symbols('box/n.blood', 'namespace box\n\n/// Told.\npub const A: u64 = 1\npub const B: u64 = 2\npub const C: u64 = 3\npub const D: u64 = 4\n')
-    files, found = [('box/n.blood', '', got)], []
-    page = '# box\n\n' + body_of(files)
+    files, found = [('N', '', got, '')], []
+    page = '# box\n\n' + body_of(files, 'box')
     assert [t for _, t, _ in anchors(page)] == ['A', 'More constants'] and page.count('```blood') == 2, page
     seen(page, [s for _, _, s in listing(files)], 'box', 'box', found)
     assert [(f[1], f[3]) for f in found] == [('A', '/api/box?at=a')] + [(x, '/api/box?at=more-constants') for x in 'BCD'], found
 
 
 def bare_sig(sig):
-    return re.sub(r'\s|,(?=\s*[)\]}])|@derive\([^)]*\)|^pub |///.*', '', sig, flags=re.M)
+    return re.sub(r'\s|,(?=\s*[)\]}>])|@derive\([^)]*\)|^pub |///.*', '', sig, flags=re.M)
 
 
 def told_by_blood(names):
@@ -830,6 +1015,42 @@ def told_by_blood(names):
 SOME = ['ui_nav.show_with', 'ui_kit.copy_button', 'ui_site.write_done', 'routes.Nav.go', 'fx.store.shelf', 'ui.Ui.linked_text']
 
 
+UNCOMMENTED = ROOT + '/scripts/site_docs_uncommented.tsv'
+
+
+def uncommented():
+    """{package: [public names without a comment]}: what the reference shows with nothing but a signature."""
+    out = {}
+    for _, all_ in grouped():
+        for p in all_:
+            names = [f'{space}.{s["name"]}' for space, files in p['spaces'].items() for _, _, some in files for s in some if not s['doc']]
+            if names:
+                out[p['name']] = names
+    return out
+
+
+def undescribed():
+    """The packages that have more names without a comment than UNCOMMENTED allows, those that say nothing of themselves, and what the list of groups names that is gone."""
+    with open(UNCOMMENTED, encoding='utf-8') as f:
+        allowed = {name: int(n) for name, n in (l.rstrip('\n').split('\t') for l in f if '\t' in l)}
+    now = uncommented()
+    out = [f'{p}: {len(names)} public names have no comment, and {allowed.get(p, 0)} were allowed. Write a line above the new ones: {", ".join(names[:12])}{" …" if len(names) > 12 else ""}' for p, names in now.items() if len(names) > allowed.get(p, 0)]
+    if any(len(now.get(p, [])) < n for p, n in allowed.items()):
+        print('site_docs: fewer names than before have no comment: scripts/site_docs.py uncommented keeps it so')
+    spaces = {}
+    for _, all_ in grouped():
+        for p in all_:
+            if not p['about']:
+                out.append(f'{p["name"]}: write what it is above `Package {{` in {p["folder"]}/package.blood')
+            for space, files in p['spaces'].items():
+                spaces[space] = files
+    for space, (how, parts) in tasks().items():
+        known = {s['name'] for _, _, some in spaces[space] for s in some} if how == 'names' else {os.path.basename(path)[:-6] for path, _, _ in spaces[space]}
+        named = [n for _, _, names in parts for n in names]
+        out += [f'scripts/site_docs_groups.txt: {space}: {n} {"is not there any more" if n not in known else "is named twice"}' for n in sorted(set(named)) if n not in known or named.count(n) > 1]
+    return out
+
+
 def check():
     sample()
     sample_consts()
@@ -843,6 +1064,7 @@ def check():
             wrong.append(f'the search leads nowhere: {title}: {at}')
     files = [name.replace('/', '-') for name in pages]
     wrong += [f'two pages have one file: {name}' for name in {f for f in files if files.count(f) > 1}]
+    wrong += undescribed()
     wrong += told_by_blood(SOME)
     print('\n'.join(wrong) or f'site_docs: {len(pages)} pages, and nothing leads nowhere')
     return 1 if wrong else 0
@@ -856,6 +1078,11 @@ if __name__ == '__main__':
         with open(site_components.HUB, 'w', encoding='utf-8') as hub:
             hub.write(site_components.hub(site_components.Code()))
         sys.exit()
+    if sys.argv[1:] == ['uncommented']:
+        rows = uncommented()
+        with open(UNCOMMENTED, 'w', encoding='utf-8') as f:
+            f.write(''.join(f'{name}\t{len(rows[name])}\n' for name in sorted(rows)))
+        sys.exit(print(f'site_docs: {sum(map(len, rows.values()))} public names of {len(rows)} packages have no comment'))
     if sys.argv[1:] == ['check']:
         sys.exit(check())
     if sys.argv[1:2] == ['examples']:
