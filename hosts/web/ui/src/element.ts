@@ -105,6 +105,7 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   if (tag === 'textarea') { a.value = text(p.value); a.placeholder = text(p.placeholder); a.rows = num(number(p.__rows) || 3); if (p.disabled) a.disabled = '' }
   if (tag === 'progress' && !p.indeterminate) { a.value = num(number(p.num_value)); a.max = num(number(p.max) || 1) }
   if (n.kind === 'menu_button') a['aria-haspopup'] = 'menu'
+  if (n.kind === 'segmented') { a.role ??= 'radiogroup'; spec.kids = segments(n); return [spec] }
   if (tag === 'img') {
     const own = p.photo === undefined ? c.asset(text(p.image_source)) : null
     if (own) {
@@ -277,6 +278,15 @@ function input(n: Node, a: Record<string, string>) {
   if (capitals) a.autocapitalize = capitals
   if (corrects) { a.autocorrect = corrects; a.spellcheck = String(corrects === 'on') }
   a.autocomplete = fills || 'off'
+}
+
+/** One of a few. Tab stops at the one that is chosen, and the arrows go on from there: `Events`. */
+function segments(n: Node): Spec[] {
+  const all = items(n.props.items), on = Math.max(all.findIndex(([id]) => id === text(n.props.selected)), 0)
+  return all.map(([id, label], i) => ({
+    tag: 'button', kids: [], text: label,
+    attrs: { type: 'button', role: 'radio', 'aria-checked': String(id === text(n.props.selected)), 'data-choice': id, tabindex: i === on ? '0' : '-1', ...(n.props.disabled ? { disabled: '' } : {}) },
+  }))
 }
 
 /** What html may have within a paragraph. */

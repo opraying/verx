@@ -1,6 +1,7 @@
 // Dragging, by the rules of ui/engine/host/drag.blood: who is dragged, from when on, and what scrolls along. What a browser would do with the same movement, as to select text,
 // to carry a picture away or to scroll the page, it does not do meanwhile.
 import type { Page } from './page.ts'
+import { jump } from './jumps.ts'
 import type { Spec } from './element.ts'
 import { type Node, number } from './tree.ts'
 import type { UiCorePanGesture } from './wire.gen.ts'
@@ -250,7 +251,7 @@ export class Drags {
       p.then = now
       for (const b of p.belts) {
         const by = b.view.isConnected ? this.#speed(p, b) * ms : 0
-        if (by) { b.view.scrollBy({ [b.across ? 'left' : 'top']: by, behavior: 'instant' }); went = true }
+        if (by) { jump(b.view, () => b.view.scrollBy({ [b.across ? 'left' : 'top']: by, behavior: 'instant' })); went = true }
       }
       if (went) { this.#tell(p, 'Move'); if (this.#pan === p) p.frame = requestAnimationFrame(step) }
     }
