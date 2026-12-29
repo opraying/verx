@@ -1,25 +1,22 @@
 #!/usr/bin/env python3
-"""What somebody new does, in a repository of their own: the framework lies in framework/, and nothing of this one is around it.
+"""What somebody new does: one command makes a repository of their own with a new app and the framework in it, and that app is checked, tested and built.
 
-    scripts/newcomer.py                 lays the repository in .scratch/newcomer, makes a new app there and checks, tests and builds it
-    scripts/newcomer.py --verx PROGRAM  with this verx; without it one is built from toolchain/verx
-    scripts/newcomer.py -t TARGET ...   builds for these (default: the Mac and the simulator of an iPhone)
-    scripts/newcomer.py --keep          leaves the repository there, to look at
+    scripts/newcomer.py                   in .scratch/newcomer, with this checkout as it is now, what is not committed too
+    scripts/newcomer.py --verx PROGRAM    with this verx; without it one is built from toolchain/verx
+    scripts/newcomer.py --from ADDRESS    with the framework from there, as it was given out
+    scripts/newcomer.py -t TARGET ...     builds for these (default: the Mac and the simulator of an iPhone)
+    scripts/newcomer.py --keep            leaves the repository there, to look at
 
 An app in apps/ proves nothing of the kind: it is a member of our own workspace.
 """
 import argparse
-import json
 import os
-import re
 import shutil
 import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME = os.path.join(ROOT, ".scratch", "newcomer")
-# What is there for those who work on the framework, and must not be missed by those who use it.
-OURS = ("apps/", "e2e/", "probes/", "gen/", "scripts/", "toolchain/", "docs/", "workspace.blood", "package.lock", "AGENTS.md")
 
 
 def run(*command, cwd=HOME):
@@ -28,42 +25,49 @@ def run(*command, cwd=HOME):
         sys.exit("newcomer.py: that went wrong, and somebody new would stand there")
 
 
-def lay():
-    """The repository of somebody else, with what git has of the framework as it is now."""
-    shutil.rmtree(HOME, ignore_errors=True)
-    os.makedirs(HOME)
-    said = subprocess.run(["git", "ls-files", "-z", "--cached", "--others", "--exclude-standard"], cwd=ROOT, capture_output=True, text=True, check=True).stdout
-    names = [n for n in said.split("\0") if n and not n.startswith(OURS) and os.path.exists(os.path.join(ROOT, n))]
-    subprocess.run(["rsync", "-a", "--files-from=-", "--from0", ROOT + "/", HOME + "/framework/"], input="\0".join(names), text=True, check=True)
-    with open(os.path.join(ROOT, "framework.json")) as f:
-        about = json.load(f)
-    with open(os.path.join(ROOT, "workspace.blood")) as f:
-        toolchain = re.search(r'toolchain: "([^"]+)"', f.read())[1]
-    members = ", ".join('"framework/%s"' % m for m in about["members"])
-    grants = "".join("        Grant { via: %s, caps: [%s] }\n" % (json.dumps(g["via"]), ", ".join("." + c for c in g["caps"])) for g in about["grants"])
-    with open(os.path.join(HOME, "workspace.blood"), "w") as f:
-        f.write('Workspace {\n    members: [\n        %s\n    ]\n    toolchain: "%s"\n    grants: [\n%s    ]\n}\n' % (members, toolchain, grants))
+def git(*words, **more):
+    return subprocess.run(["git", *words], cwd=ROOT, check=True, capture_output=True, text=True, **more).stdout.strip()
+
+
+def given_out():
+    """This checkout as git would give it out, with what is not committed. Neither the branch nor what is staged is touched."""
+    env = dict(os.environ, GIT_INDEX_FILE=os.path.join(HOME, "index"))
+    git("add", "-A", env=env)
+    commit = git("commit-tree", git("write-tree", env=env), "-m", "as it is now")
+    there = os.path.join(HOME, "framework.git")
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", there], check=True)
+    git("push", "-q", there, commit + ":refs/heads/main")
+    return "file://" + there
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--verx")
+    p.add_argument("--from", dest="source")
     p.add_argument("-t", "--target", action="append")
     p.add_argument("--keep", action="store_true")
     o = p.parse_args()
     os.environ["PATH"] = os.path.expanduser("~/.blood/bin:") + os.environ["PATH"]
     verx = os.path.abspath(o.verx) if o.verx else os.path.join(ROOT, ".scratch", "newcomer-verx")
-    lay()
     if not o.verx:
         run("blood", "build", "verx.main", "-o", verx, cwd=ROOT)
-    run(verx, "new", "hello")
-    run("blood", "pkg", "lock")
-    run("blood", "pkg", "fetch")
-    run("blood", "check")
-    run("blood", "test", "hello/app")
-    run(verx, "check", "-C", "hello")
+    shutil.rmtree(HOME, ignore_errors=True)
+    os.makedirs(HOME)
+    # This checkout is a workspace above it. With --framework verx makes one of its own all the same.
+    os.makedirs(os.path.join(HOME, "home"))
+    run(verx, "new", "hello", "--framework", o.source or given_out(), cwd=os.path.join(HOME, "home"))
+    app = os.path.join(HOME, "home", "hello")
+    run("blood", "check", cwd=app)
+    run("blood", "test", "app", cwd=app)
+    run(verx, "check", cwd=app)
     for t in o.target or ["macos-arm64", "ios-sim-arm64"]:
-        run(verx, "build", "-C", "hello", "-t", t)
+        run(verx, "build", "-t", t, cwd=app)
+    # What they commit is their app and which framework it goes with, not the framework.
+    run("git", "add", "-A", cwd=app)
+    mine = subprocess.run(["git", "diff", "--cached", "--name-only"], cwd=app, capture_output=True, text=True, check=True).stdout.split()
+    if "framework" not in mine or any(n.startswith("framework/") for n in mine):
+        sys.exit("newcomer.py: the framework is no submodule of the new repository")
+    print("newcomer.py: they commit " + " ".join(mine))
     if not o.keep:
         shutil.rmtree(HOME)
     print("newcomer.py: a new app in a repository of its own is well")
