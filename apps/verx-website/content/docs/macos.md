@@ -33,7 +33,7 @@ verx run -t macos-x64          # the Intel version, under Rosetta
 - Alerts, file panels, menus and popovers in windows of their own
 - VoiceOver, through the accessibility API of AppKit
 
-Buttons, lists and most other components are drawn by Verx. The theme `apple-hig` follows the look of macOS, and [ui_macos](/api/ui_macos) has more controls in that style.
+The components of `ui_kit`, such as buttons and lists, are not controls of AppKit: Verx builds them from views and layers, in the style of the [theme](/docs/themes). [Native controls](/docs/native-controls) shows how to use those of the system. The theme `apple-hig` follows the look of macOS, and [ui_macos](/api/ui_macos) has more controls in that style.
 
 ## Use what only a Mac has
 

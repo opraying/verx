@@ -16,14 +16,12 @@ On an iPhone and iPad, a Verx app is a UIKit app: `UINavigationController`, shee
 
 ## Run it in the simulator
 
-Start a simulator from Xcode or with `xcrun simctl boot "iPhone 17"`, then:
-
 ```sh
 verx devices                          # lists simulators and attached devices
 verx dev -t ios-sim-arm64
 ```
 
-With several running, choose one with `-d` and its name or id.
+`verx` uses the simulator that is running, or starts one for an iPhone. To choose another, name it with `-d`, such as `-d "iPad Air"`.
 
 ## Run it on a device
 
@@ -47,7 +45,7 @@ VERX_APPLE_SIGN_IDENTITY=auto verx run -t ios-arm64 -d "My iPhone"
 - Scrolling, menus, alerts, the share sheet
 - VoiceOver, and the settings for text size and motion
 
-Components of `ui_kit` are drawn by Verx. The theme `apple-hig` follows the look of iOS, and [ui_ios](/api/ui_ios) has page headers and lists in that style.
+The components of `ui_kit` are not controls of UIKit: Verx builds them from views and layers, in the style of the [theme](/docs/themes). [Native controls](/docs/native-controls) shows how to use those of the system. The theme `apple-hig` follows the look of iOS, and [ui_ios](/api/ui_ios) has page headers and lists in that style.
 
 ## Design for a phone
 

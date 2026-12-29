@@ -89,21 +89,9 @@ Names of packages are unique in the workspace and need not be those of the folde
 
 ## Add another system
 
-The entry packages for Linux, Windows and Android are there already. Name them in `verx.jsonc` if they are not:
+`verx new` has written an entry package for every system, and `entry` in `verx.jsonc` names them. `verx doctor -t android-arm64` says what is missing on your computer to build for Android, and `verx build -t android-arm64` does it.
 
-```json
-"entry": {
-  "macos": "cmd/macos",
-  "ios": "cmd/ios",
-  "android": "cmd/android",
-  "linux": "cmd/linux",
-  "windows": "cmd/windows"
-}
-```
-
-They are not in `workspace.blood`, because they only compile with the bindings of their system. `verx` adds these when it builds, so `blood check` on a Mac does not look at `cmd/windows`; `verx build -t windows-x64` does.
-
-Then ask what is missing on your computer: `verx doctor -t android-arm64`.
+The packages for Linux, Windows and Android are not in `workspace.blood`, because they only compile with the bindings of their system. `verx` adds these when it builds. So `blood check` does not look at `cmd/windows`; `verx build -t windows-x64` does.
 
 ## Images
 

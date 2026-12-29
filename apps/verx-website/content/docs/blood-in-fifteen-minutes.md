@@ -242,7 +242,7 @@ impl ui.Component<Msg, ()> for Model { … }
 blood check                # types and ownership, in the whole workspace
 blood test app             # the tests of a package; -k WORD for some of them
 blood show ui_kit.button   # signature, documentation and source of a symbol
-blood lint --fix           # style and dead code
+blood lint app             # style and dead code; --fix repairs some of it
 blood guide language       # the reference; also ownership, effects, testing, traps…
 ```
 

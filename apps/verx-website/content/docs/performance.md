@@ -72,7 +72,7 @@ Avoid sorting or filtering a large list in every render. Do it in `update` when 
 
 ## Keep work off the main thread
 
-`update` and `view` run on the main thread. If they take longer than a frame, the app stutters. Parsing a large file, reading from a database and network requests belong into `wants` or `todo.work`, which run in the background. See the [app model](/docs/app-model).
+`update` and `view` run on the main thread. If they take longer than a frame, the app stutters. Parsing a large file, reading from a database and network requests belong in `wants` or `todo.work`, which run in the background. See the [app model](/docs/app-model).
 
 ## Keep animations smooth
 

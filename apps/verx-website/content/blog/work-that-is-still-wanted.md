@@ -2,6 +2,8 @@
 title: Describe background work, do not manage it
 date: 2026-12-29
 order: 4
+topic: Interface
+figure: cancelled-searches
 description: In Verx, a component lists the background work it needs for its current state. Starting, cancelling and restarting follow from that.
 ---
 A search field sends a request for each letter, and the answers come back in any order. The answer for "blo" arrives after the one for "blood" and replaces it. Everybody who has written a search field has seen this bug.

@@ -2,6 +2,8 @@
 title: One interpreter loop, generated twice
 date: 2026-12-29
 order: 7
+topic: Runtime
+figure: two-loops
 description: iOS does not let apps compile code at run time, so we wrote an interpreter for WebAssembly. Its inner loop exists in C and in Blood, both generated from one table.
 ---
 In Verx, a part of an app can be a [guest](/docs/guests): a WebAssembly module that is replaced without a new release. iOS does not allow an app to compile code at run time, so there an interpreter has to run it. We wrote one for exactly one kind of module, those that the Blood compiler produces.

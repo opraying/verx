@@ -71,7 +71,7 @@ Without `-t`, the target is the system you are on: `verx dev` and `verx run` wor
 
 ```sh
 verx devices                              # simulators, emulators and phones you can use
-verx dev -C hello -t ios-sim-arm64        # the iPhone simulator that is running
+verx dev -C hello -t ios-sim-arm64        # an iPhone simulator, on a Mac
 ```
 
 ## Change it
@@ -81,7 +81,7 @@ Open `app/app.blood`. The app is a struct with its state, an enum with everythin
 ```blood whole
 namespace hello
 
-pub const TITLE: str = "Hello"
+pub const TITLE: str = "hello"
 
 pub struct Model { count: i64 = 0 }
 
@@ -150,7 +150,7 @@ blood test app
 verx pack -C hello --release
 ```
 
-The result is in `hello/dist`: a `.app` on a Mac, a `.tar.gz` on Linux, a `.zip` on Windows. `-f` chooses another format, such as `dmg` or `msix`. [Packaging](/docs/packaging) covers signing, icons and the other systems.
+The result is in `hello/dist`, in a folder named after the target: a `.app` on a Mac, a `.tar.gz` on Linux, a `.zip` on Windows. `-f` chooses another format, such as `dmg` or `msix`. [Packaging](/docs/packaging) covers signing, icons and the other systems.
 
 ## If something goes wrong
 

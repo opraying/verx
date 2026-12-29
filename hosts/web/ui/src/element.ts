@@ -139,7 +139,8 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   // Html ends a paragraph where a block begins, so there is none in the boxes of a text.
   const boxes = boxed.length ? boxed.flatMap(k => elements(k, { ...c, inText: true, boxes: undefined }, within)) : undefined
   if (boxes) c = { ...c, boxes }
-  for (const k of n.kids) if (!boxes || k.props.in_text === undefined) spec.kids.push(...elements(k, c, within))
+  // The words of a link have the focus themselves here.
+  for (const k of n.kids) if (k.props.in_link === undefined && (!boxes || k.props.in_text === undefined)) spec.kids.push(...elements(k, c, within))
   if (boxes?.length) c.skipped('a box that its text has no room for')
   if (n.props.marks === undefined) carried(n, a)
   const mark = n.kids.find(k => k.props.marks !== undefined)
@@ -315,6 +316,8 @@ function runs(n: Node, c: Context): Spec[] {
     const attrs: Record<string, string> = { class: c.worn(c.place, classes) }
     if (to !== undefined) attrs['data-link'] = to
     if (href) { attrs.href = c.href(href); attrs.rel = 'noopener noreferrer' }
+    // Without an address it is no link to a browser.
+    else if (to !== undefined) { attrs.role = 'link'; attrs.tabindex = '0' }
     return [{ tag: to === undefined ? 'span' : 'a', attrs, kids: [], text: words }]
   })
 }

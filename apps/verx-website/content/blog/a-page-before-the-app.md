@@ -2,6 +2,8 @@
 title: How this website loads before its app
 date: 2026-12-29
 order: 1
+topic: Web
+figure: page-and-app
 description: Every page is prerendered by the app itself. In the browser, the app repeats the same steps and takes over the page without changing an element.
 ---
 This website is a Verx app: written in Blood, compiled to WebAssembly, with the same components and router as an app on a phone. The module is about a megabyte when compressed. Nobody should have to wait for that to read an article, so every page exists as HTML before the app arrives.

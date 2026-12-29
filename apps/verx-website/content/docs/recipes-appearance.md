@@ -6,6 +6,8 @@ description: Let the user choose light or dark, translate your app, format numbe
 ---
 Short solutions for how an app looks and speaks.
 
+Besides `ui`, `ui_host` and `ui_kit`, the examples use the package `formats`. Add it to the `deps` in `app/package.blood`, as [project structure](/docs/project-structure?at=add-a-dependency) shows. The test also needs `ui_steps` under `test_deps`.
+
 ## Let the user choose light or dark
 
 By default, an app follows the system. To offer a choice, use `todo.tone`. You do not have to keep the current state in the model:
