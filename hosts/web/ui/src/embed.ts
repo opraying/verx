@@ -8,14 +8,10 @@
 import { again, type Early, keep } from './early.ts'
 import { type Inside, inside } from './ground.ts'
 import { memory } from './history.ts'
-import { type Marks, UNMARKED } from './marks.ts'
+import { listed } from './marks.ts'
 import { ended, type Page } from './page.ts'
 import { start } from './start.ts'
 
-/** Whether the app has a server that writes its pages: scripts/web.py says it. */
-declare const SERVED: boolean
-/** Of the files beside this script, which has no page of its own to say them. */
-declare const MARKS: Marks
 const PART = 'application/vnd.blood.part'
 /** Longer than anybody has something to say, either way. */
 const MOST = 1 << 20
@@ -59,9 +55,12 @@ class BloodApp extends HTMLElement {
     if (Object.hasOwn(this, 'data')) { const early = this.data; delete (this as { data?: unknown }).data; this.data = early }
     const ends = this.#ends = new AbortController(), ground = inside(this, ends.signal, json => this.#said(json)), files = new URL((this.getAttribute('src') ?? '.').replace(/\/?$/, '/'), this.hasAttribute('src') ? document.baseURI : import.meta.url)
     const at = this.getAttribute('at') ?? '/', asks = new AbortController()
-    if (SERVED && !ground.late) void this.#ask(new URL(at.replace(/^\/+/, ''), files), ground, AbortSignal.any([asks.signal, ends.signal]))
-    // Once the app is there it shows itself sooner than any server.
-    start(() => { asks.abort(); return ground }, files, this.getAttribute('app') ?? 'app.wasm', memory(at, here => this.dispatchEvent(new CustomEvent('here', { detail: here, bubbles: true }))), '/', this.hasAttribute('src') ? UNMARKED : MARKS).then(({ page }) => {
+    listed(files).then(({ marks, served }) => {
+      ends.signal.throwIfAborted()
+      if (served && !ground.late) void this.#ask(new URL(at.replace(/^\/+/, ''), files), ground, AbortSignal.any([asks.signal, ends.signal]))
+      // Once the app is there it shows itself sooner than any server.
+      return start(() => { asks.abort(); return ground }, files, this.getAttribute('app') ?? 'app.wasm', memory(at, here => this.dispatchEvent(new CustomEvent('here', { detail: here, bubbles: true }))), '/', marks)
+    }).then(({ page }) => {
       this.page = page
       void page.styled.then(() => ground.taken())
       const now = this.getAttribute('at')

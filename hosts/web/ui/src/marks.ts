@@ -25,3 +25,17 @@ export function folderOf(script: string): { files: URL, apart: boolean } {
   const url = new URL(script), apart = /\/f\/[0-9a-f]{16}\/[^/]*$/.test(url.pathname)
   return { files: new URL(apart ? '../../' : '.', url), apart }
 }
+
+/** What `scripts/web.py build` says of an app in `f/marks.json`, for who has no page that says it: the marks of its files, and whether a server writes its pages. */
+export interface Listed { readonly marks: Marks, readonly served: boolean }
+const lists = new Map<string, Promise<Listed>>()
+/** Asked for once a page. An app without such a list has files without marks, and nobody who writes its pages. */
+export function listed(files: URL): Promise<Listed> {
+  const had = lists.get(files.href) ?? fetch(new URL('f/marks.json', files), { cache: 'no-cache' }).then(async got => {
+    if (!got.ok) throw new Error(String(got.status))
+    const { apart, served, files: all } = await got.json() as { apart: unknown, served: unknown, files: { name: string, mark: string }[] }
+    return { marks: { of: Object.fromEntries(all.filter(f => MARK.test(f.mark)).map(f => [f.name, f.mark])), apart: apart === true }, served: served === true }
+  }).catch(() => { lists.delete(files.href); return { marks: UNMARKED, served: false } })
+  lists.set(files.href, had)
+  return had
+}
