@@ -9,8 +9,8 @@ export class Later extends Error {
   constructor(part: number) { super('a part of the app is not loaded'); this.part = part }
 }
 
-/** `parts`: the address each is for, null for the one with the rest. `marks`: what is in the file of each, as in marks.ts. `groups`: the parts that a function is in. */
-interface Told { id: string, parts: Array<string | null>, marks?: string[], groups: number[][] }
+/** `parts`: the address each is for, or all of those that share it, null for the one with the rest. `marks`: what is in the file of each, as in marks.ts. `groups`: the parts that a function is in. */
+interface Told { id: string, parts: Array<string | string[] | null>, marks?: string[], groups: number[][] }
 class Part {
   module: WebAssembly.Module | null = null
   readonly there: Promise<WebAssembly.Module>
@@ -77,9 +77,11 @@ export class Rest {
   #fits(i: number): number {
     const cut = (s: string) => s.replace(/[?#].*/, '').split('/').slice(1), of = this.#told.parts[i]
     if (of === null || of === undefined) return 0
-    if (of === this.goal) return 1000
-    const a = cut(of), b = cut(this.goal), same = a.filter((s, n) => s === b[n]).length
-    return a.length !== b.length ? 0 : same === a.length ? 500 : same
+    return Math.max(...(typeof of === 'string' ? [of] : of).map(one => {
+      if (one === this.goal) return 1000
+      const a = cut(one), b = cut(this.goal), same = a.filter((s, n) => s === b[n]).length
+      return a.length !== b.length ? 0 : same === a.length ? 500 : same
+    }))
   }
   #best(of: number[]): number { return of.reduce((a, b) => this.#fits(b) > this.#fits(a) ? b : a) }
   /** The one with a function that somebody stands for: that of the page if it is in there. */

@@ -180,8 +180,19 @@ def too_heavy(app, out):
 
 # What writes the texts that an app's pages are made of.
 TEXTS = {'verx-website': 'scripts/site_docs.py'}
-# By which pages an app is divided when `pages APP --first` names none: one of each kind that somebody opens directly, and each guide that has a piece running in it.
-FIRST = {'verx-website': ['/', '/features', '/resources', '/studio-cloud', '/pricing', '/about', '/blog', '/docs', '/api', '/api/ui_kit', '/docs/components/button', '/docs/components/select', *(f'/docs/{g}' for g in ('getting-started', 'app-model', 'layout', 'components', 'using-components', 'themes', 'motion', 'input', 'navigation', 'gpu', 'data'))]}
+# By which pages an app is divided when `pages APP --first` names none: one of each kind that somebody opens directly, and each guide that has a piece running in it. The pages of components
+# have one file for each of their groups.
+FIRST = {'verx-website': lambda: ['/', '/features', '/resources', '/studio-cloud', '/pricing', '/about', '/blog', '/docs', '/api', '/api/ui_kit', *(f'/docs/{g}' for g in ('getting-started', 'app-model', 'layout', 'components', 'using-components', 'themes', 'motion', 'input', 'navigation', 'gpu', 'data')), *of_components()]}
+
+
+def of_components():
+    """`/docs/components/a,/docs/components/b` for each `group:` in the heads of those pages."""
+    folder, groups = f'{ROOT}/apps/verx-website/content/components', {}
+    for name in sorted(os.listdir(folder)):
+        with open(f'{folder}/{name}', encoding='utf-8') as f:
+            group = next(line for line in f if line.startswith('group:'))
+        groups.setdefault(group, []).append(f'/docs/components/{name[:-3]}')
+    return [','.join(g) for g in groups.values()]
 
 
 def pages(app, out):
@@ -308,7 +319,7 @@ def test(half=None):
     tried('node', 'scripts/web/reader_served.mjs', fills, server_of('reader'), out, f'{ROOT}/.scratch/web/test')
     for app, script in (('gallery', 'gallery'), ('web', 'trial'), ('own_controls', 'own'), ('verx-website', 'site')):
         # The one that is large is divided, and every one of its pages has to go all the same.
-        out = build(app, ['/', '/charts', '/motion', '/agent-fleet', '/data-table', '/list', '/image'] if app == 'gallery' else ())
+        out = build(app, ['/', '/charts', '/motion', '/agent-fleet', '/data-table,/list,/tree', '/image'] if app == 'gallery' else ())
         failed += too_heavy(app, out)
         # Before anything is opened: those of the last time are of another app by now.
         written = pages(app, out) if app in ('gallery', 'verx-website') else []
@@ -375,7 +386,7 @@ def main():
         c = commands.add_parser(name)
         c.add_argument('app')
         c.add_argument('--release', action='store_true', help='pack it as small as can be, which takes longer')
-        c.add_argument('--first', nargs='+', default=[], metavar='/ADDRESS', help='divide the Wasm: what these pages need is loaded first, the rest after it (needs Chrome)')
+        c.add_argument('--first', nargs='+', default=[], metavar='/ADDRESS', help='divide the Wasm: what these pages need is loaded first, the rest after it (needs Chrome); /A,/B have one file together')
         if name == 'serve':
             c.add_argument('--port', type=int, default=4180)
     c = commands.add_parser('pages')
@@ -394,7 +405,7 @@ def main():
         elif a.command == 'types':
             print('written' if types(a.package) else 'as it was')
         elif a.command == 'pages':
-            print(f"{len(pages(a.app, build(a.app, FIRST.get(a.app, []) if a.first == [] else a.first or [], a.release)))} pages")
+            print(f"{len(pages(a.app, build(a.app, FIRST.get(a.app, list)() if a.first == [] else a.first or [], a.release)))} pages")
         else:
             out = build(a.app, a.first, a.release)
             if a.command == 'serve' and writes_pages(a.app):
