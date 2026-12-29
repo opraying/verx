@@ -158,9 +158,11 @@ export function resumes(was: HTMLElement, now: HTMLElement, all: Going[]) {
     if (e) seen.push([effect, (a as CSSTransition).transitionProperty, getComputedStyle(e).getPropertyValue((a as CSSTransition).transitionProperty), a as CSSTransition, e])
   }
   for (const [effect, what, from, a, e] of seen) {
-    effect.setKeyframes([{ [what]: from }, { [what]: String(effect.getKeyframes().at(-1)![what]) }])
+    // Keyframes write their names in one word.
+    const name = what.replace(/-(.)/g, (_, c: string) => c.toUpperCase())
+    effect.setKeyframes([{ [name]: from }, { [name]: String(effect.getKeyframes().at(-1)![name]) }])
     const g = all.find(g => g.e === e && g.what === what), fast = g && speed(g, sizeOf(e))
     if (g && fast) carry(a, g.what, null, fast, sizeOf(effect.target as HTMLElement))
   }
 }
-const RESUMES = new Set<string>(['opacity', ...TURNS])
+const RESUMES = new Set<string>(['opacity', 'background-color', ...TURNS])

@@ -64,6 +64,14 @@ const tests = {
       await right([how], [[0, press(opens)], [90, escape]])
     }
   },
+  async 'what lies behind a sheet is as dark when that is called back as it was'() {
+    await go('sheet'); const opens = button('From the right'); await see(opens); await tap(b, opens); await sleep(1100)
+    const dark = "Math.max(0, ...[...document.querySelectorAll('#app *')].filter(e => e.offsetWidth >= innerWidth && e.offsetHeight >= innerHeight).map(e => /^rgba\\(0, 0, 0, ([\\d.]+)\\)$/.exec(getComputedStyle(e).backgroundColor)).map(m => m ? Number(m[1]) : 0))"
+    let was, now
+    await film(b, '#none', [[0, escape], [60, async () => { was = await js(dark); await js(opens + '.click()'); await js('new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))'); now = await js(dark) }]])
+    assert(was > 0.05, `it is gone already: ${was}`); assert(Math.abs(was - now) < 0.03, `it was ${was}, and is ${now}`)
+    await escape(); await sleep(900)
+  },
   async 'springs take the speed along that they are given'() {
     await go('animations')
     await right(['translate'], [[0, press(button('Go'))], [120, press(button('Go'))]], { bounces: true, skips: name => name.includes('To the ') })
