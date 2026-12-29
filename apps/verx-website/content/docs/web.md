@@ -54,7 +54,7 @@ In a test build, `window.ui_web.page.dom.differs` lists the differences. It shou
 ## Describe a page for search and sharing
 
 ```blood
-u.about(ui_host.About { text: story.summary.clone(), picture: "/harbour.webp", picture_says: "The harbour in the morning", kind: .Article })
+u.about(ui_host.About { text: story.summary.clone(), picture: "/harbor.webp", picture_says: "The harbor in the morning", kind: .Article })
 ```
 
 This becomes the description, the Open Graph tags and the canonical address. The title comes from `page_head` of [navigation](/docs/navigation). When there is nothing at an address, call `u.nowhere()`: the server answers 404, and search engines skip the page.

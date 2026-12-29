@@ -4,7 +4,7 @@ category: Recipes
 order: 4
 description: Send notifications, open your app from a link, save before the app is closed, and keep working in the background.
 ---
-Short solutions that involve the operating system. Each uses a service from [platform services](/docs/platform-services), which you provide in `cmd/`.
+Short solutions that involve the operating system. Each uses a service from [platform services](/docs/platform-services), which you provide in `cmd/`. Add the package of the service, such as `notices`, to the `deps` in `app/package.blood`, and that of its implementation, such as `notices_apple`, to those of the entry package.
 
 ## Send a notification
 

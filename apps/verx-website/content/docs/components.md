@@ -4,7 +4,7 @@ category: Interface
 order: 2
 description: Buttons, fields, lists, menus and dialogs, and how one is put together from smaller parts.
 ---
-[ui_kit](/api/ui_kit) has the components that most apps need. They look as the [theme](/docs/themes) says, can be used with the keyboard, are read aloud, and answer in the place where they are declared.
+[ui_kit](/api/ui_kit) has the components that most apps need. They look as the [theme](/docs/themes) says, work with the keyboard and with screen readers, and answer in the place where they are declared.
 
 ```blood whole
 namespace settings
