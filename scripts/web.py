@@ -388,6 +388,7 @@ def test(half=None):
         if app == 'gallery':
             tried('node', 'scripts/web/drags.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/moors.mjs', url, f'{ROOT}/.scratch/web/test')
+            tried('node', 'scripts/web/motion.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/inks.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/toll.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('env', 'WITHOUT=new', 'node', 'scripts/web/gallery.mjs', url, f'{ROOT}/.scratch/web/test')

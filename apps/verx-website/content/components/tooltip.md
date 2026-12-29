@@ -7,7 +7,7 @@ symbol: ui_kit.tooltip
 options: ui_kit.tooltip
 related: hover-card, popover, toolbar
 ---
-```blood play tooltip_play side:Side=Bottom|Top|Left|Right
+```blood play tooltip_play text='Undo_the_last_change&side:Side=Bottom|Top|Left|Right&~enter:Motion
 ```
 
 The tooltip appears after the pointer has rested for a moment.

@@ -7,7 +7,7 @@ symbol: ui_kit.stat_card, ui_kit.stat_cards
 options: ui_kit.StatCard
 related: charts, number-roller, meter, badge
 ---
-```blood play stat_card_play +change&+trend&loading
+```blood play stat_card_play +change&+trend&loading&~card:Corners=0..32_px
 ```
 
 The digits roll to a new value.

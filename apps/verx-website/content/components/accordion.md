@@ -7,7 +7,7 @@ symbol: ui_kit.accordion_of, ui_kit.collapsible
 options: ui_kit.Accordion, ui_kit.Section, ui_kit.Fold
 related: tabs, tree, facts
 ---
-```blood play accordion_play several&+empties&icons
+```blood play accordion_play several&+empties&icons&~settle:Motion
 ```
 
 `several` allows more than one open section. Without `empties` one section always stays open.

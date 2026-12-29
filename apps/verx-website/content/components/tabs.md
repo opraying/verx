@@ -7,7 +7,7 @@ symbol: ui_kit.tabs_of, ui_kit.tabs
 options: ui_kit.Tabs, ui_kit.Tab, ui_kit.TabLook, ui_kit.TabDid
 related: segments, sidebar, accordion, dock
 ---
-```blood play tabs_play look=Ground|Line|Pill&upright&count
+```blood play tabs_play look=Ground|Line|Pill&upright&count&~move:Motion
 ```
 
 Put the content into `tab_panel`, with the label of the chosen tab.

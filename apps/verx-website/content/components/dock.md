@@ -7,7 +7,7 @@ symbol: ui_kit.dock_area
 options: ui_kit.Dock, ui_kit.Docked, ui_kit.Panels, ui_kit.Panel, ui_kit.DockSide
 related: split-view, tabs, sidebar
 ---
-```blood play dock_play tall
+```blood play dock_play height=200..480@300/20_px
 ```
 
 `Dock` describes the layout. You draw each panel by its name. The answer is the new layout when the user drags a line or chooses a tab, so you can save it.

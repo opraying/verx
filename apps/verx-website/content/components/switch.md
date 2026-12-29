@@ -7,7 +7,7 @@ symbol: ui_kit.switch
 options: ui_kit.switch, ui_kit.BoxSize
 related: checkbox, toggles, list
 ---
-```blood play switch_play box:Size=Sm|*Md|Lg&disabled
+```blood play switch_play box:Size=Sm|*Md|Lg&disabled&~primary:Color&~move:Motion
 ```
 
 The user can press the switch or drag its thumb. The label you pass is the accessible name only. Write the visible text beside it yourself.

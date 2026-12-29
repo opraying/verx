@@ -29,7 +29,7 @@ verx --version
 verx doctor
 ```
 
-`verx doctor` lists what is installed for each target and tells you how to get what is missing. You only need the tools of the systems you build for:
+`verx doctor` says what is missing on your computer and how to get it. You only need the tools of the systems you build for:
 
 | You develop on | You need |
 | --- | --- |

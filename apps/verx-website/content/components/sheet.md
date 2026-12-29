@@ -7,7 +7,7 @@ symbol: ui_kit.sheet
 options: ui_kit.sheet, ui_kit.Edge
 related: dialog, popover, sidebar
 ---
-```blood play sheet_play edge:Edge=Right|Left|Bottom|Top
+```blood play sheet_play title='Filters&edge:Edge=Right|Left|Bottom|Top&~settle:Motion
 ```
 
 The answer is `true` when the user is done. Change `open` in your state then.

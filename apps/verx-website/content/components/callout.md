@@ -7,7 +7,7 @@ symbol: ui_kit.callout
 options: ui_kit.callout, ui_kit.Tone
 related: toast, badge, empty-state
 ---
-```blood play callout_play tone=Accent|Neutral|Info|Success|Warning|Danger
+```blood play callout_play title='Your_trial_ends_on_Friday&tone=Accent|Neutral|Info|Success|Warning|Danger&~panel:Corners=0..32_px
 ```
 
 ## Tones

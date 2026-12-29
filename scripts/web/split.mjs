@@ -116,10 +116,11 @@ export function split(data, ran, together = [...ran.keys()].map(a => [a])) {
   const m = read(data), host = m.imports.length, found = m.codes.map(calls), type = f => f < host ? m.imports[f].type : m.own[f - host], size = f => m.codes[f - host].length
   const all = m.codes.map((_, i) => i + host), kb = l => l.reduce((n, f) => n + size(f), 0) >> 10
 
-  // Which go where. What a tenth of the pages needs, all get.
-  const times = new Map(), stays = new Set()
-  for (const l of ran.values()) for (const i of l) times.set(i + host, (times.get(i + host) ?? 0) + 1)
-  for (const [f, n] of times) if (n >= Math.max(ran.size > 1 ? 2 : 1, ran.size / 10)) stays.add(f)
+  // Which go where. What a tenth of the pages needs, all get. The pages of groups do not count if there are enough others: what only they need is in the file of each group,
+  // or somebody who opens the first page of a site would load what a hundred pages of its documentation have in common.
+  const times = new Map(), stays = new Set(), alone = together.filter(g => g.length === 1).map(g => g[0]), counted = alone.length > 1 ? new Set(alone) : new Set(ran.keys()), often = new Map()
+  for (const [a, l] of ran) for (const i of l) { times.set(i + host, (times.get(i + host) ?? 0) + 1); if (counted.has(a)) often.set(i + host, (often.get(i + host) ?? 0) + 1) }
+  for (const [f, n] of often) if (n >= Math.max(counted.size > 1 ? 2 : 1, counted.size / 10) && times.get(f) >= ran.size / 10) stays.add(f)
   for (const e of m.exports) if (e.kind === 0) stays.add(e.index)
   found.forEach((c, i) => { if (c.fixed) stays.add(i + host) })
   const here = f => f < host || stays.has(f), own = l => [...l].map(i => i + host).filter(f => !here(f)).sort((a, b) => a - b)

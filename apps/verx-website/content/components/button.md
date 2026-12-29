@@ -7,7 +7,7 @@ symbol: ui_kit.button
 options: ui_kit.Button, ui_kit.Kind, ui_kit.Size
 related: button-group, split-button, copy-button, hold-button, link
 ---
-```blood play button_play kind=Primary|Secondary|Outline|Ghost|Danger|Success|Warning|Info&size=Sm|*Md|Lg&icon&loading&disabled
+```blood play button_play label!='Save_changes&kind=Primary|Secondary|Outline|Ghost|Danger|Success|Warning|Info&size=Sm|*Md|Lg&icon&loading&disabled&~control:Corners=0..24_px&~primary:Color
 ```
 
 `ui_kit.button` returns `true` in the render in which it was pressed. Turn that into a message, or change local state as the example does.

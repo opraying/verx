@@ -7,7 +7,7 @@ symbol: ui_kit.number_roller
 options: ui_kit.NumberRoller
 related: stat-card, number-input
 ---
-```blood play number_roller_play +grouped&prefix&large
+```blood play number_roller_play +grouped&prefix&size:Letters=14..64@22/2_px&line:Line_height=18..80@28/2_px&~move:Motion
 ```
 
 ## A live value

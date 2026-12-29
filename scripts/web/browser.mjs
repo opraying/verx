@@ -71,12 +71,13 @@ export async function open(url, scratch, { width = 1200, height = 800, touch = f
       chrome.stderr.on('data', d => { said += d; const m = /ws:\/\/\S+/.exec(said); if (m) found(m[0]) })
       setTimeout(() => not(new Error('Chrome does not start: ' + said)), 20000).unref()
     })
-    const line = new WebSocket(address), logs = []
+    const line = new WebSocket(address), logs = [], hears = new Map()
     await new Promise((done, not) => { line.onopen = done; line.onerror = () => not(new Error('Chrome does not answer')) })
     let last = 0
     line.onmessage = m => {
       const d = JSON.parse(m.data)
       if (d.id) { if (!waiting.has(d.id)) return; const [well, badly] = waiting.get(d.id); waiting.delete(d.id); d.error ? badly(new Error(d.error.message)) : well(d.result) }
+      else if (hears.has(d.method)) hears.get(d.method)(d.params)
       else if (d.method === 'Runtime.consoleAPICalled' && ['error', 'warning'].includes(d.params.type)) logs.push(d.params.args.map(a => a.value ?? a.description).join(' '))
       else if (d.method === 'Runtime.exceptionThrown') logs.push(d.params.exceptionDetails.exception?.description ?? d.params.exceptionDetails.text)
       else if (d.method === 'Inspector.targetCrashed') logs.push('the page crashed')
@@ -131,7 +132,9 @@ export async function open(url, scratch, { width = 1200, height = 800, touch = f
         await until('!window.before_reload', 'the page once more')
       }
       await tell('Page.navigate', { url })
-      return { js, until, shot, press, reload, mouse, tell, logs, close, tab, leave: () => ask(undefined, 'Target.closeTarget', { targetId }) }
+      /** `f` gets what the browser says by itself with that name, until it is told null. */
+      const hear = (method, f) => { if (f) hears.set(method, f); else hears.delete(method) }
+      return { js, until, shot, press, reload, mouse, tell, hear, logs, close, tab, leave: () => ask(undefined, 'Target.closeTarget', { targetId }) }
     }
     return await tab(url)
   } catch (e) { await close(); throw e }

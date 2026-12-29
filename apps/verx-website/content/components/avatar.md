@@ -7,7 +7,7 @@ symbol: ui_kit.avatar_of, ui_kit.avatar_group
 options: ui_kit.Avatar, ui_kit.AvatarSize, ui_kit.AvatarShape, ui_kit.Status
 related: user-menu, badge, hover-card, comments
 ---
-```blood play avatar_play avatar_size:Size=Sm|*Md|Lg|Xl&status:Status=None|Online|Away|Busy|Offline&tone=Accent|Neutral|Info|Success|Warning|Danger&square&loading
+```blood play avatar_play name!='Ada_Lovelace&avatar_size:Size=Sm|*Md|Lg|Xl&status:Status=None|Online|Away|Busy|Offline&tone=Accent|Neutral|Info|Success|Warning|Danger&square&loading
 ```
 
 The initials come from `name`. A `picture` lies over them once it is loaded, so there is never an empty circle.

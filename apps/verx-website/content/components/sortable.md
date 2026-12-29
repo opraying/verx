@@ -7,7 +7,7 @@ symbol: ui_kit.sortable, ui_kit.put_at
 options: ui_kit.Sortable
 related: list, kanban, table, tabs
 ---
-```blood play sortable_play first_stays
+```blood play sortable_play row!:Row_height=28..64@40/2_px&gap=0..20@6_px&first_stays&~move:Motion
 ```
 
 The answer is the old and the new index. `ui_kit.put_at` returns the list in the new order.

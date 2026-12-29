@@ -7,7 +7,7 @@ symbol: ui_kit.code_input
 options: ui_kit.Code
 related: input, password, form
 ---
-```blood play code_input_play places!=Six|Four&letters
+```blood play code_input_play places=3..8@6&letters
 ```
 
 You can paste the whole code. Characters that do not belong in it, such as spaces, are left out.

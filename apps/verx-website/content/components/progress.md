@@ -7,7 +7,7 @@ symbol: ui_kit.progress, ui_kit.progress_ring, ui_kit.progress_busy
 options: ui_kit.progress, ui_kit.progress_ring, ui_kit.progress_busy
 related: spinner, meter, steps, skeleton
 ---
-```blood play progress_play ring!&tone=Accent|Neutral|Info|Success|Warning|Danger
+```blood play progress_play ring!&size:Ring_size=24..120@56/4_px&tone=Accent|Neutral|Info|Success|Warning|Danger&~move:Motion
 ```
 
 The value goes from 0 to 1.

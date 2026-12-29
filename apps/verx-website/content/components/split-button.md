@@ -7,7 +7,7 @@ symbol: ui_kit.split_button
 options: ui_kit.split_button, ui_kit.Button, ui_kit.MenuItem
 related: button, menu, button-group
 ---
-```blood play split_button_play kind=Primary|Secondary|Outline|Danger|Success&size=Sm|*Md|Lg&disabled
+```blood play split_button_play label!='Send&kind=Primary|Secondary|Outline|Danger|Success&size=Sm|*Md|Lg&disabled&~control:Corners=0..24_px
 ```
 
 The answer is `.Main` for the large part and `.Item(id)` for a row of the menu.

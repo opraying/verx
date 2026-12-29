@@ -7,7 +7,7 @@ symbol: ui_kit.pagination
 options: ui_kit.pagination
 related: table, carousel, steps
 ---
-```blood play pagination_play many
+```blood play pagination_play pages=1..60@6&~control:Corners=0..24_px&~move:Motion
 ```
 
 Pages are counted from 1. In a narrow container there are fewer numbers: the first page, the current one and the last. In a still narrower one there is only "6 / 40".

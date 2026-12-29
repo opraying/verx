@@ -7,7 +7,7 @@ symbol: ui_kit.popover, ui_kit.flyout
 options: ui_kit.popover, ui_kit.Flyout, ui_host.Placement
 related: menu, tooltip, hover-card, dialog
 ---
-```blood play popover_play side:Side=Bottom|Top|Left|Right&align:Align=Start|Center|End
+```blood play popover_play side:Side=Bottom|Top|Left|Right&align:Align=Start|Center|End&~panel:Corners=0..32_px&~enter:Motion
 ```
 
 Declare the popover right after the button. If there is no room on the chosen side, it opens on the opposite one. The answer is `true` when the user presses outside or Escape.

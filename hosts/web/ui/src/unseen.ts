@@ -6,7 +6,7 @@ import { calm, comeInTurn } from './moves.ts'
 import { boxIn } from './shares.ts'
 import { text } from './tree.ts'
 
-const UNSEEN = 'data-unseen'
+export const UNSEEN = 'data-unseen'
 /** So far into the window it is seen. */
 const COMES_IN = 0.875
 
