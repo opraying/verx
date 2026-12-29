@@ -12,9 +12,9 @@ import { eased, Glides, type Going, going, later, type Leg, moments, resumes, tu
 export type Box = { x: number, y: number, width: number, height: number }
 type Way = { e: Element, was: Box, now: Box, pace: Pace, grows: boolean }
 /** A box on its way to another size: its own animation, those that keep what is in it as it is to be, and where it goes. */
-type Sizing = { plays: Animation, pins: Animation[], legs: Leg[], to: Box, pace: Pace }
+type Sizing = { plays: Animation, pins: Animation[], legs: Leg[], to: Box, pace: Pace, /** The class says so of place and size. */ styled: boolean }
 /** A box that is to be as large as `now`, and what it lacks of that on the way. */
-type Size = { e: HTMLElement, now: Box, pace: Pace, legs: Leg[] }
+type Size = { e: HTMLElement, now: Box, pace: Pace, legs: Leg[], styled: boolean }
 export type Pace = { duration: number, delay: number, easing: string }
 
 const LEAVING = 'data-leaving'
@@ -296,6 +296,8 @@ export class Moves {
     this.#sizes.clear()
     // What is let go glides home from the hand, and not as the style sheet has it, which knows no speed.
     for (const e of this.#held) for (const a of e.getAnimations()) if (a instanceof CSSTransition && WAYS.has(a.transitionProperty)) a.cancel()
+    // What the style sheet would send elsewhere and make larger at once is laid out in each frame, and forgets how fast it was when it is turned round.
+    const both = this.#resized || calm() ? [] : [...this.#boxes.keys()].filter(e => this.#sized(e, paused.get(e)?.styled ?? false))
     // First everything is read and then everything is started, so the page is laid out only once more, for where things begin.
     const come: { e: Element, now: Box }[] = [], placed: Element[] = []
     for (const e of at.values()) {
@@ -321,6 +323,8 @@ export class Moves {
         continue
       }
       // A place that is written down moves by the style sheet, if that is not to be had better.
+      const how = both.includes(e) ? placePace(e) : null
+      if (how) { moved.push({ e, was, now, pace: how, grows: true }); continue }
       if (loose && s?.glides && !this.#resized && !calm()) placed.push(e)
       if (loose && (s?.glides || !all)) continue
       const pace = all ?? placePace(e)
@@ -334,10 +338,10 @@ export class Moves {
     for (const [e, on] of paused) {
       if (!e.isConnected) continue
       const way = goes.get(e), now = way?.now ?? boxOf(e), turns = way?.grows && other(on.to, now)
-      sizes.push({ e: e as HTMLElement, now, pace: turns ? way.pace : on.pace, legs: turns ? [...on.legs, leg(on.to, now, way.pace)] : on.legs })
+      sizes.push({ e: e as HTMLElement, now, pace: turns ? way.pace : on.pace, legs: turns ? [...on.legs, leg(on.to, now, way.pace)] : on.legs, styled: on.styled })
     }
     const on = new Set<Element>(sizes.map(s => s.e))
-    for (const { e, was, now, pace, grows } of moved) if (grows && !on.has(e) && other(was, now)) sizes.push({ e: e as HTMLElement, now, pace, legs: [leg(was, now, pace)] })
+    for (const { e, was, now, pace, grows } of moved) if (grows && !on.has(e) && other(was, now)) sizes.push({ e: e as HTMLElement, now, pace, legs: [leg(was, now, pace)], styled: both.includes(e) })
     this.#grow(sizes)
 
     // A box that is not as large yet has what is in its middle or at its end elsewhere. So everything goes from where it was seen to where it is in the page as that begins.
@@ -362,6 +366,15 @@ export class Moves {
   }
   /** The places are whole points here, so one of them may be no more than that. */
   #shift(e: Element, dx: number, dy: number, pace: Pace) { if (Math.abs(dx) > 1 || Math.abs(dy) > 1) this.#glides.go(e, dx, dy, pace) }
+  /** Whether the style sheet has just begun to change place and size of `e`, which nobody else moves. Then it does so no longer. */
+  #sized(e: Element, already: boolean): boolean {
+    const goes = e.getAnimations().filter((a): a is CSSTransition => a instanceof CSSTransition && (PLACES.has(a.transitionProperty) || SIZES.has(a.transitionProperty)))
+    // While we play its size the browser begins nothing of that.
+    if (already) { for (const a of goes) a.cancel(); return true }
+    if (!goes.some(a => SIZES.has(a.transitionProperty)) || !goes.some(a => PLACES.has(a.transitionProperty)) || !['absolute', 'fixed'].includes(getComputedStyle(e).position) || !this.#glides.alone(e)) return false
+    for (const a of goes) a.cancel()
+    return true
+  }
   /** What the style sheet would move by `left` and `top`, laying out the page in each frame, glides there as everything else does. */
   #place(all: Element[]) {
     // One that gets another size besides is laid out in each frame anyway.
@@ -377,7 +390,7 @@ export class Moves {
   #grow(all: Size[]) {
     const growing = new Set<Element>(all.map(a => a.e))
     // Read first: with the first animation the page is another one.
-    const read = all.map(({ e, now, pace, legs }) => {
+    const read = all.map(({ e, now, pace, legs, styled }) => {
       const s = getComputedStyle(e), flows = s.position !== 'absolute' && s.position !== 'fixed', border = s.boxSizing === 'border-box'
       // One that has begun nothing yet is played as its pace says it. What is on several ways at once is drawn.
       const ms = Math.max(0, ...legs.map(l => l.ms)), times = legs.length === 1 && legs[0]!.pace ? [0, ms] : moments(ms)
@@ -411,12 +424,12 @@ export class Moves {
         // Its lines fill it in the end, so what it is higher by on the way is not shared out among them.
         else if (e.clientHeight - parseFloat(s.paddingBottom) - ends < 1.5) same.alignContent = 'flex-start'
       }
-      return { e, now, pace, legs, ms, way: way.map(({ by, ...k }) => ({ ...k as Keyframe, ...same })), kids }
+      return { e, now, pace, legs, styled, ms, way: way.map(({ by, ...k }) => ({ ...k as Keyframe, ...same })), kids }
     })
-    for (const { e, now, pace, legs, ms, way, kids } of read) {
+    for (const { e, now, pace, legs, styled, ms, way, kids } of read) {
       const timing = way.length === 2 && legs[0]?.pace ? { ...legs[0].pace, fill: 'backwards' as const } : { duration: ms }
       const plays = e.animate(way, timing), pins = kids.map(([k, as]) => k.animate([as, as], timing))
-      this.#sizes.set(e, { plays, pins, legs, to: now, pace })
+      this.#sizes.set(e, { plays, pins, legs, to: now, pace, styled })
       plays.onfinish = () => { if (this.#sizes.get(e)?.plays === plays) this.#sizes.delete(e) }
     }
   }

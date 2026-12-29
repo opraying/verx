@@ -16,6 +16,8 @@ interface Seen { name: string, uid: bigint, e: HTMLElement, spec: Spec, surface:
 interface Seat { x: number, y: number, width: number, height: number, turn: number }
 
 const HIDDEN = 'data-flying'
+/** No thicker than this, and with nothing in it, it is a line. */
+const LINE = 4
 /** Slower than this, in points a second, is no throw. */
 const STILL = 20
 
@@ -75,8 +77,8 @@ export class Shares {
     let look = lookOf(s, 1), at = seatOf(e, surface, s), fast: Seen['fast'] = [0, 0, 0]
     if (flight) {
       const f = getComputedStyle(flight.picture), seen = (): Seat => {
-        const p = surface.getBoundingClientRect(), r = flight.picture.getBoundingClientRect(), k = numbers(f.scale, [1, 1])?.[0] ?? 1
-        return { x: r.x + r.width / 2 - p.x - surface.clientLeft, y: r.y + r.height / 2 - p.y - surface.clientTop, width: parseFloat(f.width) * k, height: parseFloat(f.height) * k, turn: numbers(f.rotate, [1, 1])?.[0] ?? 0 }
+        const p = surface.getBoundingClientRect(), r = flight.picture.getBoundingClientRect(), [k = 1, down = k] = numbers(f.scale, [1, 1]) ?? []
+        return { x: r.x + r.width / 2 - p.x - surface.clientLeft, y: r.y + r.height / 2 - p.y - surface.clientTop, width: parseFloat(f.width) * k, height: parseFloat(f.height) * down, turn: numbers(f.rotate, [1, 1])?.[0] ?? 0 }
       }
       at = seen()
       look = lookOf(f, numbers(f.scale, [1, 1])?.[0] ?? 1)
@@ -123,6 +125,8 @@ export class Shares {
     const pace = own ?? page?.[1] ?? settle(e)
     // A picture is as large as the thing is laid out, and turns and grows from its corner.
     const laid = boxIn(e, now.surface), from = cornered(old.at, laid), to = cornered(now.at, laid), [dx, dy] = [from.x - to.x, from.y - to.y]
+    // A line has nothing in it that could be stretched, so that its other side needs no layout.
+    const line = !e.childNodes.length && Math.min(laid.width, laid.height) <= LINE, down = (at: Seat, by: number) => line && laid.height ? at.height / laid.height : by, [high, low] = [down(old.at, from.by), down(now.at, to.by)]
     const looks = LOOK.filter(k => old.look[k] !== now.look[k])
     const goes = Math.abs(old.at.x - now.at.x) >= 1 || Math.abs(old.at.y - now.at.y) >= 1 || Math.abs(old.at.width - now.at.width) >= 1 || Math.abs(old.at.height - now.at.height) >= 1 || Math.abs(from.turn - to.turn) >= 1
     if (!goes) { if (looks.length) e.animate([Object.fromEntries(looks.map(k => [k, old.look[k]])), {}], pace); return }
@@ -136,7 +140,7 @@ export class Shares {
     if (place.dark !== null) picture.setAttribute('data-tone', place.dark ? 'dark' : 'light')
     picture.setAttribute(FLIGHT, '')
     picture.inert = true
-    Object.assign(picture.style, { position: 'absolute', inset: 'auto', left: here.x + 'px', top: here.y + 'px', width: here.width + 'px', height: here.height + 'px', minWidth: '0', minHeight: '0', maxWidth: 'none', maxHeight: 'none', margin: '0', boxSizing: 'border-box', gridArea: 'auto', transformOrigin: '0 0', zIndex: '2147483647', pointerEvents: 'none', transition: 'none', translate: `${to.x}px ${to.y}px`, scale: String(to.by), rotate: to.turn + 'deg' })
+    Object.assign(picture.style, { position: 'absolute', inset: 'auto', left: here.x + 'px', top: here.y + 'px', width: here.width + 'px', height: here.height + 'px', minWidth: '0', minHeight: '0', maxWidth: 'none', maxHeight: 'none', margin: '0', boxSizing: 'border-box', gridArea: 'auto', transformOrigin: '0 0', zIndex: '2147483647', pointerEvents: 'none', transition: 'none', translate: `${to.x}px ${to.y}px`, scale: `${to.by} ${low}`, rotate: to.turn + 'deg' })
     within.append(picture)
     const hidden: Element[] = [e, ...(stays && old.e !== e && old.e.isConnected ? [old.e] : [])]
     for (const x of hidden) x.setAttribute(HIDDEN, '')
@@ -145,11 +149,11 @@ export class Shares {
     // What is in it is laid out for the end, and is seen as much larger or smaller as the box is. Each on its own: the browser plays all but the height and the looks beside the page.
     const plays: Animation[] = [], timing = { ...pace, fill: 'backwards' as const }, turned = Math.hypot(...old.fast) > STILL
     const go = (was: Keyframe, end: Keyframe) => plays.push(picture.animate([was, end], timing))
-    if (Math.abs(from.by - to.by) * laid.width >= 0.5) {
-      if (turned && !pace.delay) plays.push(picture.animate(taking([from.by], [to.by], [old.fast[2] / 1000 / (laid.width || 1)], pace.duration, pace.easing).map(([by]) => ({ scale: String(by) })), pace.duration))
-      else go({ scale: String(from.by) }, { scale: String(to.by) })
+    if (Math.abs(from.by - to.by) * laid.width >= 0.5 || line && Math.abs(high - low) * laid.height >= 0.5) {
+      if (turned && !pace.delay) plays.push(picture.animate(taking([from.by, high], [to.by, low], Array(2).fill(old.fast[2] / 1000 / (laid.width || 1)), pace.duration, pace.easing).map(([x, y]) => ({ scale: `${x} ${y}` })), pace.duration))
+      else go({ scale: `${from.by} ${high}` }, { scale: `${to.by} ${low}` })
     }
-    if (Math.abs(from.height - to.height) >= 1) go({ height: from.height + 'px' }, { height: to.height + 'px' })
+    if (!line && Math.abs(from.height - to.height) >= 1) go({ height: from.height + 'px' }, { height: to.height + 'px' })
     if (Math.abs(from.turn - to.turn) >= 1) go({ rotate: from.turn + 'deg' }, { rotate: to.turn + 'deg' })
     if (looks.length) go(Object.fromEntries(looks.map(k => [k, times(old.look[k], k === 'boxShadow' ? 1 : 1 / (from.by || 1))])), Object.fromEntries(looks.map(k => [k, now.look[k]])))
     const thrown = turned ? this.#style.thrown(place, own ? text(spec.node!.props.class) : '', [dx, dy], [old.fast[0], old.fast[1]]) : null

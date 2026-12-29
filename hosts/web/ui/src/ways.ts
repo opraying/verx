@@ -1,6 +1,7 @@
 // Ways on which something goes: how far along it is at a moment, how fast, and how one that is turned round there goes on.
 // The browser plays them by itself, beside the page, only if nothing else plays on the same property and nothing is added to another. So what goes on besides is reckoned into one way.
 import { type Pace, paceOf } from './moves.ts'
+import { UNSEEN } from './unseen.ts'
 
 const RULER = 1000
 let ruler: Animation | null = null
@@ -149,6 +150,8 @@ export function turned(all: Going[]) {
 export function resumes(was: HTMLElement, now: HTMLElement, all: Going[]) {
   const same = new Map<string, HTMLElement>(), seen: [KeyframeEffect, string, string, CSSTransition, HTMLElement][] = []
   for (const e of [was, ...was.querySelectorAll<HTMLElement>('[data-u]')]) same.set(e.dataset.u!, e)
+  // What was in sight already does not come into it again.
+  for (const e of [now, ...now.querySelectorAll<HTMLElement>(`[${UNSEEN}]`)]) if (same.has(e.dataset.u ?? '') && !same.get(e.dataset.u!)!.hasAttribute(UNSEEN)) e.removeAttribute(UNSEEN)
   // All is read before anything is changed.
   for (const a of now.getAnimations({ subtree: true })) {
     const effect = a.effect as KeyframeEffect, e = a instanceof CSSTransition && RESUMES.has(a.transitionProperty) && effect.target instanceof HTMLElement ? same.get(effect.target.dataset.u ?? '') : undefined
