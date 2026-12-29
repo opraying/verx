@@ -2,6 +2,8 @@
 title: Splitting a WebAssembly module by page
 date: 2026-12-29
 order: 6
+topic: Web
+figure: split-module
 description: The first page should not load the code of all the others. We record which functions a page really runs, and divide the module by that.
 ---
 JavaScript bundlers split code at `import()`: you decide which part loads later. A WebAssembly module is one file. All functions of all pages are in it, and the browser needs the whole file before it can run any of them.

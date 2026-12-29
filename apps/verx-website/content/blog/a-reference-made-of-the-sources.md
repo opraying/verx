@@ -2,6 +2,8 @@
 title: An API reference generated from the source
 date: 2026-12-29
 order: 9
+topic: Tools
+figure: comments-to-page
 description: The reference on this website is read from the source code at every build. How a script finds the public symbols, and what makes the pages easy to read.
 ---
 Nobody writes the [API reference](/api) of this website. A script reads it from the source code whenever the site is built, so it always describes the current version.

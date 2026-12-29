@@ -2,6 +2,8 @@
 title: Why we generate every binding
 date: 2026-12-29
 order: 8
+topic: Tools
+figure: header-to-bindings
 description: Verx calls AppKit, GTK, WinUI and Android directly from Blood. The declarations come from the headers and metadata of each system, not from us.
 ---
 A native host needs thousands of system functions. AppKit alone has 14,515 methods and functions in our bindings, UIKit 11,050. There are two common ways to reach them: write glue code in Objective-C, Java or C++ for the ones you need, or declare them by hand. Both grow with the app, and both contain mistakes that the compiler cannot see. A wrong type in a declaration compiles, and crashes later.

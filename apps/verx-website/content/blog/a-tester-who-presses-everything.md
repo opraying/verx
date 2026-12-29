@@ -2,6 +2,8 @@
 title: A tester that presses everything
 date: 2026-12-29
 order: 3
+topic: Tools
+figure: shortest-path
 description: ui_wander uses an app at random, checks it after every step, and shortens a failure to the few steps that cause it.
 ---
 Most tests check what the author thought of. Many bugs are in what nobody thought of: open a menu, make the window narrow, press the same button twice. `ui_wander` tries such things. It is a function that you call from a test:
