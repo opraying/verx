@@ -1,20 +1,21 @@
-/// Work that gets done even if the program stops in between: a queue of jobs in the `fx.store.Store`.
+/// Background jobs that survive a restart of the program, stored in the `fx.store.Store`.
 ///
-/// A job is written down before `add` returns, and counted as tried before the work begins. One that fails is tried again
-/// later, and given up after some tries. So each job is done at least once; one whose program stopped at the very end of the
-/// work is done again, which the work has to bear.
+/// `add` saves a job before it returns. A failed job is tried again later, and given up after a number of tries. Each
+/// job runs at least once: if the program stops at the very end of a job, the job runs again, so your code has to
+/// tolerate that.
 ///
-///     let mail = fx.jobs.open<Mail>("mail")?
-///     let _ = mail.add(Mail { to: "ann" }, New { id: "welcome-ann" })?
-///     mail.try_run({ m, _job => send(m) })?          // until the scope around it is cancelled
+/// let mail = fx.jobs.open<Mail>("mail")? let _ = mail.add(Mail { to: "ann" }, New { id: "welcome-ann" })?
+/// mail.try_run({ m, _job => send(m) })?          // until the scope around it is cancelled
 ///
-/// One program at a time may have a queue open, once: the threads of it share that one.
+/// Only one program can open a queue at a time, and only once. Its threads share it.
 namespace fx.jobs
 
+/// Options of a queue.
 pub struct Config {
-    /// A job that failed this often is given up. It stays, as `failed` tells, until `remove`, `retry` or `tidy`.
+    /// The number of tries before a job is given up. It then stays in `failed` until you call `remove`, `retry` or
+    /// `tidy`.
     pub most_tries: u64 = 10
-    /// How long to wait after the first try that failed. After each one more it is twice as long, up to `longest_wait`.
+    /// The delay after the first failed try. It doubles with each further one, up to `longest_wait`.
     pub wait: std.time.Duration = std.time.Duration { ns: 1000000000 }
     pub longest_wait: std.time.Duration = std.time.Duration { ns: 300000000000 }
 }
@@ -24,63 +25,68 @@ priv fn pause(c: Config, tries: u64) -> std.time.Duration {
     std.time.Duration { ns: std.num.min<i64>(ns, c.longest_wait.ns) }
 }
 
-/// How a job is put in.
+/// Options of a new job.
 pub struct New {
-    /// While there is a job of this id, done ones too, another is not taken. Empty for one of its own.
+    /// A job is not added if there is already one with this id, even if it is done. If empty, an id is created.
     pub id: str = ""
-    /// Not before that much time has passed.
+    /// The delay before the job can start.
     pub after: std.time.Duration = std.time.Duration { ns: 0 }
-    /// Forgets the id as soon as the job is done, so that it can be put in again.
+    /// Remove the id as soon as the job is done, so that it can be used again.
     pub reuse_id: bool = false
 }
-/// What the work is told beside the value.
+/// Information about the running job.
 @derive(Eq, Show)
 pub struct Job {
     pub id: str
-    /// The first one is 1. One during which the program stopped counts too.
+    /// The number of this try, starting with 1. A try that was interrupted by the end of the program counts too.
     pub tries: u64
 }
+/// The number of jobs in each state.
 @derive(Eq, Copy, Show)
 pub struct Counts { pub waiting: u64 = 0, pub running: u64 = 0, pub done: u64 = 0, pub failed: u64 = 0 }
-/// A job that was given up.
+/// A job that was given up, with the reason and the time.
 @derive(Eq, Show)
 pub struct GivenUp { pub id: str, pub tries: u64, pub why: str, pub at: std.time.Timestamp }
 
-/// A queue of `T`. Each thread has its own handle, from `share`, and gives it back with `release`. A `fork` can also borrow one.
+/// A queue of jobs with data of the type `T`. Each thread has its own handle, created with `share`. A `fork` can also
+/// borrow one.
 pub struct Jobs<T> { priv book: fx.lock.Lock<Book>, priv room: str, priv config: Config }
 
-/// Reads what is there. A job that was under way when the program stopped waits to be tried again.
+/// Opens the queue with this name, or creates it. Jobs that were running when the program stopped are tried again.
 pub fn open<T: fx.schema.Schema>(name: str, config: Config = Config {}) -> Jobs<T> needs { fx.store.Store } fails { fx.store.StoreError } {
     // Without `/`, so no two queues share a place. `std.url` could write that too, but once not in a test on simulated threads (docs/blood_issues/028).
     let room = "jobs/${name.replace("%", "%25").replace("/", "%2F")}/"
     Jobs { book: fx.lock.new<Book>(read_book(room, config)?), room, config: config.clone() }
 }
+/// Creates a handle for another thread. Each handle has to be given back with `release`.
 pub fn Jobs.share<T: fx.schema.Schema>(j: Jobs<T>) -> Jobs<T> { Jobs { book: j.book.share(), room: "${j.room}", config: j.config.clone() } }
+/// Gives this handle back.
 pub fn Jobs.release<T: fx.schema.Schema>(move j: Jobs<T>) { let Jobs { book, .. } = move j; if book.release() is .Some(b) { closed(move b) } }
 
-/// Writes a job down and gives its id. If there is one of that id, it stays as it is and nothing is written.
+/// Saves a new job and returns its id. If there is already a job with this id, nothing changes.
 pub fn Jobs.add<T: fx.schema.Schema>(j: Jobs<T>, x: T, how: New = New {}) -> str needs { fx.store.Store, std.sys.Clock } fails { fx.store.StoreError, fx.schema.SchemaError } {
     let value = fx.schema.encode<T>(x)?
     added(j.book, j.room, value, how)?
 }
 
-/// A job that is written down but not begun, for a store that is part of a larger transaction: then the job is there exactly
-/// if the rest is. Nobody does it before `start`, which comes after the transaction. If the program stops in between, `open`
-/// finds it the next time. `add` inside of one would be wrong: the others hear of the job before it is there.
+/// Saves a job without starting it, as part of a larger database transaction, so that the job exists only if the
+/// transaction succeeds. Call `start` after the transaction. If the program stops in between, `open` finds the job the
+/// next time. Do not use `add` inside of a transaction: the job could start before it is committed.
 ///
-///     let job = sql.tx_write { mut t => … provide { database.Within(t.id()), Store.Table("app") } { mail.prepare(m)? } }?
-///     mail.start(job)
+/// let job = sql.tx_write { mut t => … provide { database.Within(t.id()), Store.Table("app") } { mail.prepare(m)? } }?
+/// mail.start(job)
 pub fn Jobs.prepare<T: fx.schema.Schema>(j: Jobs<T>, x: T, how: New = New {}) -> Prepared needs { fx.store.Store, std.sys.Clock } fails { fx.store.StoreError, fx.schema.SchemaError } {
     let value = fx.schema.encode<T>(x)?
     prepared(j.room, value, how)?
 }
-/// Lets a job begin that `prepare` wrote down, once that is certain to stay. Gives its id.
+/// Starts a job that `prepare` saved. Returns its id.
 pub fn Jobs.start<T: fx.schema.Schema>(j: Jobs<T>, p: Prepared) -> str { started(j.book, p); p.id.clone() }
 
-/// Waits for a job and does it. What the work answers is given back, also when it fails; the job is tried again then.
+/// Waits for the next job and runs `work` with it. Returns the result of `work`; if it is an error, the job is tried
+/// again later.
 ///
-/// Fails when the scope around it is cancelled. If the work gave up because of that, the try doesn't count and the job is
-/// free at once. A value that doesn't fit `T` any more is given up, and the next one is taken.
+/// Fails with `Cancelled` if the surrounding scope is cancelled. This try then does not count. A job whose data no
+/// longer matches `T` is given up, and the next one is taken.
 pub fn Jobs.try_take<T: fx.schema.Schema, R, E: std.Show>(j: Jobs<T>, work: |T, Job| -> Result<R, E>) -> Result<R, E> needs { fx.store.Store, std.sys.Clock, std.tasks.Tasks } fails { fx.store.StoreError, std.tasks.Cancelled } {
     loop {
         if fx.lock.cancelled() { fail std.tasks.Cancelled {} }
@@ -90,7 +96,7 @@ pub fn Jobs.try_take<T: fx.schema.Schema, R, E: std.Show>(j: Jobs<T>, work: |T, 
         }
     }
 }
-/// The same without waiting: None if no job is due. A program with a loop of its own can call it now and then.
+/// Like `try_take`, but returns `.None` at once if no job is due. Use it in a program with its own loop.
 pub fn Jobs.try_take_now<T: fx.schema.Schema, R, E: std.Show>(j: Jobs<T>, work: |T, Job| -> Result<R, E>) -> Option<Result<R, E>> needs { fx.store.Store, std.sys.Clock, std.tasks.Tasks } fails { fx.store.StoreError, std.tasks.Cancelled } {
     loop {
         if fx.lock.cancelled() { fail std.tasks.Cancelled {} }
@@ -100,7 +106,8 @@ pub fn Jobs.try_take_now<T: fx.schema.Schema, R, E: std.Show>(j: Jobs<T>, work: 
         }
     }
 }
-/// Does one job after the other until the scope around it is cancelled. For more at a time, `fork` it more than once.
+/// Runs jobs one after another until the surrounding scope is cancelled. To run several at the same time, `fork` it
+/// several times.
 pub fn Jobs.try_run<T: fx.schema.Schema, E: std.Show>(j: Jobs<T>, work: |T, Job| -> Result<(), E>) needs { fx.store.Store, std.sys.Clock, std.tasks.Tasks } fails { fx.store.StoreError, std.tasks.Cancelled } {
     while true { let _ = j.try_take(work)? }
 }
@@ -119,18 +126,19 @@ priv fn Jobs.attempt<T: fx.schema.Schema, R, E: std.Show>(j: Jobs<T>, job: Job, 
     .Some(r)
 }
 
+/// Returns the number of jobs in each state.
 pub fn Jobs.counts<T: fx.schema.Schema>(j: Jobs<T>) -> Counts { counted(j.book) }
-/// The jobs that were given up, in the order they were put in.
+/// Returns the jobs that were given up, in the order they were added.
 pub fn Jobs.failed<T: fx.schema.Schema>(j: Jobs<T>) -> Vec<GivenUp> { given_up(j.book) }
-/// The value of a job that isn't done yet, or was given up.
+/// Returns the data of a job that is not done or was given up. `.None` if there is no such job.
 pub fn Jobs.read<T: fx.schema.Schema>(j: Jobs<T>, id: str) -> Option<T> needs { fx.store.Store } fails { fx.store.StoreError, fx.schema.SchemaError } {
     let .Some(r) = record_of(j.room, id)? else { return .None }
     if r.stage is .Done { .None } else { .Some(fx.schema.decode<T>(r.value)?) }
 }
-/// Puts a job that was given up back in, as if it was new. False if there is no such job.
+/// Tries a job again that was given up, as if it were new. Returns false if there is no such job.
 pub fn Jobs.retry<T: fx.schema.Schema>(j: Jobs<T>, id: str) -> bool needs { fx.store.Store, std.sys.Clock } fails { fx.store.StoreError } { put_back(j.book, j.room, id)? }
-/// Forgets a job, whether done, given up or still waiting. False if there is none, or if it is just being done.
+/// Removes a job. Returns false if it does not exist or is running.
 pub fn Jobs.remove<T: fx.schema.Schema>(j: Jobs<T>, id: str) -> bool needs { fx.store.Store } fails { fx.store.StoreError } { removed(j.book, j.room, id)? }
-/// Forgets the jobs that are done for as long as `done_for`, and their ids with them. Those given up only go if `failed_for`
-/// says after how long. Tells how many that were.
+/// Removes jobs, and their ids, that were done at least `done_for` ago, and, if `failed_for` is set, those given up at
+/// least that long ago. Returns their number.
 pub fn Jobs.tidy<T: fx.schema.Schema>(j: Jobs<T>, done_for: std.time.Duration, failed_for: Option<std.time.Duration> = .None) -> u64 needs { fx.store.Store, std.sys.Clock } fails { fx.store.StoreError } { tidied(j.book, j.room, done_for, failed_for)? }
