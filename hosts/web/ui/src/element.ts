@@ -105,6 +105,7 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   if (tag === 'textarea') { a.value = text(p.value); a.placeholder = text(p.placeholder); a.rows = num(number(p.__rows) || 3); if (p.disabled) a.disabled = '' }
   if (tag === 'progress' && !p.indeterminate) { a.value = num(number(p.num_value)); a.max = num(number(p.max) || 1) }
   if (n.kind === 'menu_button') a['aria-haspopup'] = 'menu'
+  if (n.kind === 'segmented') { a.role ??= 'radiogroup'; spec.kids = segments(n); return [spec] }
   if (tag === 'img') {
     const own = p.photo === undefined ? c.asset(text(p.image_source)) : null
     if (own) {
@@ -138,7 +139,8 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   // Html ends a paragraph where a block begins, so there is none in the boxes of a text.
   const boxes = boxed.length ? boxed.flatMap(k => elements(k, { ...c, inText: true, boxes: undefined }, within)) : undefined
   if (boxes) c = { ...c, boxes }
-  for (const k of n.kids) if (!boxes || k.props.in_text === undefined) spec.kids.push(...elements(k, c, within))
+  // The words of a link have the focus themselves here.
+  for (const k of n.kids) if (k.props.in_link === undefined && (!boxes || k.props.in_text === undefined)) spec.kids.push(...elements(k, c, within))
   if (boxes?.length) c.skipped('a box that its text has no room for')
   if (n.props.marks === undefined) carried(n, a)
   const mark = n.kids.find(k => k.props.marks !== undefined)
@@ -254,7 +256,6 @@ function common(n: Node, a: Record<string, string>, tag: string) {
   if (p.selected) a['data-selected'] = ''
   if (p.disabled && tag !== 'button') a['aria-disabled'] = 'true'
   if (p.__modal) a['aria-modal'] = 'true'
-  if (p.__announce) a['aria-live'] = 'polite'
   const place = text(p.__place).split(' ')
   if (place.length === 3 && place[2] === '0') a['aria-rowindex'] = place[0]!
   else if (place.length >= 2) { a['aria-posinset'] = num(Number(place[0])); a['aria-setsize'] = num(Number(place[1])) }
@@ -277,6 +278,15 @@ function input(n: Node, a: Record<string, string>) {
   if (capitals) a.autocapitalize = capitals
   if (corrects) { a.autocorrect = corrects; a.spellcheck = String(corrects === 'on') }
   a.autocomplete = fills || 'off'
+}
+
+/** One of a few. Tab stops at the one that is chosen, and the arrows go on from there: `Events`. */
+function segments(n: Node): Spec[] {
+  const all = items(n.props.items), on = Math.max(all.findIndex(([id]) => id === text(n.props.selected)), 0)
+  return all.map(([id, label], i) => ({
+    tag: 'button', kids: [], text: label,
+    attrs: { type: 'button', role: 'radio', 'aria-checked': String(id === text(n.props.selected)), 'data-choice': id, tabindex: i === on ? '0' : '-1', ...(n.props.disabled ? { disabled: '' } : {}) },
+  }))
 }
 
 /** What html may have within a paragraph. */
@@ -306,6 +316,8 @@ function runs(n: Node, c: Context): Spec[] {
     const attrs: Record<string, string> = { class: c.worn(c.place, classes) }
     if (to !== undefined) attrs['data-link'] = to
     if (href) { attrs.href = c.href(href); attrs.rel = 'noopener noreferrer' }
+    // Without an address it is no link to a browser.
+    else if (to !== undefined) { attrs.role = 'link'; attrs.tabindex = '0' }
     return [{ tag: to === undefined ? 'span' : 'a', attrs, kids: [], text: words }]
   })
 }

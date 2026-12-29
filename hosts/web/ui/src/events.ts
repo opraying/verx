@@ -1,13 +1,16 @@
 // What the user does, as the events of ui/engine/host/protocol.blood. One listener for each sort, on the document.
 import type { Spec } from './element.ts'
 import { focusIn } from './ground.ts'
+import { jumped } from './jumps.ts'
 import { isField } from './layers.ts'
 import { calm } from './moves.ts'
 import { Owns } from './own.ts'
 import { CONTEXT_MENU, NOBODY, type Page } from './page.ts'
 import type { UiCoreHostEvent, UiHostHeld } from './wire.gen.ts'
 
-const PRESS = 1, KEY = 2, POINTER = 16, HOVER = 32, SCROLL = 64, FOCUS = 128
+const PRESS = 1, KEY = 2, POINTER = 16, HOVER = 32, SCROLL = 64, FOCUS = 128, SCROLLING = 8192
+/** So long nothing is heard of a scroll until it stands still, in milliseconds: `QUIET` of ui/engine/host/snapping.blood. A browser has `scrollend` for it, but not every one. */
+const QUIET = 150
 const SIGNS: Record<string, string> = { BracketLeft: '[', BracketRight: ']', Comma: ',', Period: '.', Slash: '/', Backslash: '\\', Semicolon: ';', Quote: "'", Minus: '-', Equal: '=', Backquote: '`' }
 /** The key of a shortcut on a keyboard with other letters than the Latin ones, by its place: there `key` is "с" where a shortcut says "c". One with Latin letters goes by its own, wherever they
  *  are. The digits are always those of their row, which a French keyboard gives with Shift only. `ui_host.shortcut_key` is the same for a window of ours. */
@@ -53,7 +56,10 @@ export class Events {
     root.addEventListener('pointermove', e => this.#move(e))
     root.addEventListener('pointerup', e => this.#up(e, false))
     root.addEventListener('pointercancel', e => this.#up(e, true))
-    root.addEventListener('scroll', e => this.#scroll(e), { capture: true, passive: true })
+    root.addEventListener('scroll', e => { this.#goes(e); this.#scroll(e) }, { capture: true, passive: true })
+    // Of a finger that scrolls, a browser has no `pointerup`.
+    for (const name of ['touchstart', 'touchend', 'touchcancel'] as const) root.addEventListener(name, e => { this.#fingers = e.touches.length; if (!this.#fingers) for (const x of this.#going.keys()) this.#rests(x) }, { capture: true, passive: true })
+    signal.addEventListener('abort', () => { for (const wait of this.#going.values()) clearTimeout(wait) })
     let asked = false
     const look = () => { if (!asked) { asked = true; requestAnimationFrame(() => { asked = false; page.poke() }) } }
     const sizes = new ResizeObserver(look)
@@ -91,6 +97,11 @@ export class Events {
     if (isField(e.target)) return
     const own = this.#page.nodes(s.uid!)[0]
     if (own?.kind === 'menu_button') { this.#page.menus.button(own); return }
+    if (own?.kind === 'segmented') {
+      const id = e.target instanceof Element ? e.target.closest('[data-choice]')?.getAttribute('data-choice') : null
+      if (typeof id === 'string' && id !== own.props.selected) this.#page.tell(own.uid, { is: 'ChangeStr', 0: id })
+      return
+    }
     const did = this.#hears(s, PRESS) && this.#send(s, { is: 'Press' }, e, e.detail, this.#in(s, e))
     this.#lead(e.target instanceof Element ? e.target.closest('a[href]') : null, e, did)
   }
@@ -119,8 +130,19 @@ export class Events {
     const page = this.#page, layers = page.layers
     layers.keyed = true
     if (!e.metaKey && Owns.wantsKeys(page, focusIn(page.dom.root))) return
-    if (this.#keyed(e)) e.preventDefault()
-    else if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLElement && e.target.localName !== 'button' && e.target.role && !isField(e.target) && this.#at(e) && e.target.localName !== 'a') { e.preventDefault(); e.target.click() }
+    if (this.#chooses(e) || this.#keyed(e)) e.preventDefault()
+    else if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLElement && e.target.localName !== 'button' && e.target.role && !isField(e.target) && this.#at(e) && !(e.target.localName === 'a' && e.target.hasAttribute('href'))) { e.preventDefault(); e.target.click() }
+  }
+  /** The arrows in one of a few: the next one is chosen, and has the focus. */
+  #chooses(e: KeyboardEvent): boolean {
+    const at = focusIn(this.#page.dom.root), all = at?.parentElement
+    if (!(at instanceof HTMLElement) || !at.hasAttribute('data-choice') || !all || e.metaKey || e.ctrlKey || e.altKey) return false
+    const on = getComputedStyle(at).direction === 'rtl' ? -1 : 1, by = { ArrowRight: on, ArrowLeft: -on, ArrowDown: 1, ArrowUp: -1 }[e.key]
+    if (!by) return false
+    const to = all.children[([...all.children].indexOf(at) + by + all.children.length) % all.children.length] as HTMLElement
+    to.focus()
+    to.click()
+    return true
   }
   #keyed(e: KeyboardEvent): boolean {
     const page = this.#page, layers = page.layers, plain = !(e.metaKey || e.ctrlKey || e.altKey), field = isField(focusIn(page.dom.root))
@@ -173,7 +195,7 @@ export class Events {
   #keepFocus(e: MouseEvent) {
     if (isField(e.target)) return
     const s = this.#at(e)
-    const button = s && this.#page.nodes(s.uid!).find(n => n.kind === 'button' || n.kind === 'row_button')
+    const button = s && this.#page.nodes(s.uid!).find(n => n.kind === 'button' || n.kind === 'row_button' || n.kind === 'segmented')
     if (button && button.props.focus_on_press !== true) e.preventDefault()
   }
   #focus(e: FocusEvent, on: boolean) {
@@ -224,6 +246,38 @@ export class Events {
   #up(e: PointerEvent, cancelled: boolean) {
     if (this.#page.drags.up(e, cancelled) && !cancelled) this.#dragged = true
     if (e.pointerType === 'touch' && e.isPrimary) this.#point(null, e)
+  }
+  /** What moves, and what waits for it to stand still. */
+  readonly #going = new Map<Element, ReturnType<typeof setTimeout>>()
+  /** Where each was last. */
+  readonly #lay = new WeakMap<Element, [x: number, y: number]>()
+  #fingers = 0
+  /** The first of a movement is told with where it came from, before anything else of it: `tell_begin` of ui/engine/host/snapping.blood. */
+  #goes(e: Event) {
+    const t = e.target
+    if (!(t instanceof Element)) return
+    const [x, y] = this.#lay.get(t) ?? [0, 0], leapt = jumped(t)
+    this.#lay.set(t, [t.scrollLeft, t.scrollTop])
+    if (!this.#going.has(t)) {
+      // Neither is it one when there is less in it than before and it has to come up.
+      if (leapt || t.scrollHeight - t.clientHeight < y - 1 || !this.#tells(t, true, x, y)) return
+    }
+    this.#rests(t)
+  }
+  #rests(t: Element) {
+    clearTimeout(this.#going.get(t))
+    this.#going.set(t, setTimeout(() => {
+      // Fingers that hold it are not the end of it.
+      if (this.#fingers && t.isConnected) return
+      this.#going.delete(t)
+      this.#tells(t, false, t.scrollLeft, t.scrollTop)
+    }, QUIET))
+  }
+  #tells(t: Element, going: boolean, x: number, y: number): boolean {
+    const s = this.#page.dom.spec(t), own = s && this.#page.way(s.uid!).slice(0, 1)
+    if (!own?.length || !(own[0]!.hears & SCROLLING)) return false
+    this.#page.poke({ is: 'Event', path: own, event: { is: 'Custom', 0: 'scrolling', 1: [going ? 1 : 0, x, y].map(n => ({ is: 'Num' as const, 0: n })) }, held: NOBODY, lands: false })
+    return true
   }
   #scrolls = 0
   #scroll(e: Event) {

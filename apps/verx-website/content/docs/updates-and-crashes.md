@@ -1,59 +1,131 @@
 ---
-title: Updates and crashes
+title: Updates and crash reports
 category: Shipping
-order: 3
-description: New versions for apps that are out, and what is known when one of them stops.
+order: 5
+description: Ship new versions to installed apps, and find out why a release crashed.
 ---
-## Two kinds of update
+An installed app can check your server for a new version, download it, and start it the next time. When it crashes, it writes a report that you can read with the names of your functions. Neither needs a service from us: you host the files, and you decide what happens to the reports.
 
-| | What is replaced | Where |
+## Choose what to update
+
+| | What is replaced | Available on |
 | --- | --- | --- |
-| The guest | The part of the app that is WebAssembly | Wherever an app has a [guest](/docs/guests) |
-| The whole app | The program itself | macOS and Windows, outside their stores |
+| The whole app | The installed program | macOS and Windows, outside their stores |
+| A guest | The part of the app that is WebAssembly | Every system, for apps with a [guest](/docs/guests) |
 
-Both are signed with a key of yours (Ed25519), and an app takes nothing else. The key never leaves the machine that signs; the app has only its public half.
-
-```sh
-verx key keys/notes.key                                 # once. Not into the repository
-verx release --number 8 --key-file keys/notes.key       # builds, signs, writes dist/updates
-```
-
-Put the files on any server for static files, over https. There is no service of ours that you need.
-
-## How a new version comes in
-
-1. The app reads the announcement and checks the signature, the id, the version it needs and the number.
-2. It loads the new version, checks its size and its hash, and puts it beside the old one. What runs is not touched.
-3. At the next start the new one runs, on trial.
-4. When its first page has come and it has lived for 20 seconds, it counts as good.
-5. If it does not get there twice in a row, the version before it is taken again. No network is needed for that.
-
-A number only goes up, so an old version cannot be put in the place of a newer one. To take something back, give out its old content under a higher number.
+On other systems, publish a new version in the store or the package repository.
 
 > [!IMPORTANT]
-> The stores have rules on what an app may replace by itself. Read those of the store you use before you connect this.
+> App stores have rules about code that an app downloads. Read those of your store before you ship guest updates.
 
-## When it crashes
+## Create a signing key
 
-A small report is written by the dying program itself, and read at the next start. What becomes of it is the decision of the app: show it, ask, send it, throw it away. Nothing is sent by itself.
+Updates are signed, and the app accepts nothing else. Create the key once:
+
+```sh
+verx key ~/keys/tasks.key
+```
+
+This writes the private key to the file and adds the public key to `updates.keys` beside your `verx.jsonc`. Commit `updates.keys`. Keep the private key outside the repository and make a backup: without it you cannot update the installed apps. To replace a key, `verx key NEW --key-file OLD` creates a new one that installed apps trust because the old one announced it.
+
+## Update the whole app
+
+**1. Name the public key and the address** in `verx.jsonc`:
+
+```json
+"app": { "updates": { "key": "…", "url": "https://example.org/tasks/tasks.release" } }
+```
+
+The key is the last line of `updates.keys`.
+
+**2. Make a release.** Raise `app.version`, and pass a higher number than the last time:
+
+```sh
+verx release --app -t macos-arm64,macos-x64 --number 8 --key-file ~/keys/tasks.key --notes "Search is faster."
+```
+
+**3. Upload** the files from `dist/updates` to your server. Upload the packages first and the `.release` file last, because installed apps look at that one.
+
+**4. In the app**, call [app_updates](/api/app_updates) at the start and at the end of `main`:
+
+```blood
+fn run_app(folder: str) -> u8 needs { app_updates.System, http.Client, std.sys.Clock, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    // Before anything else: this program may have been started only to look after a new version.
+    let now = app_updates.begin(folder)
+    if now.leave is .Some(code) { return code }
+    let restart = scope {
+        let looks = fork { now.trial.serve(now.place, app_updates.ALIVE_MS) }
+        let news = fork { now.place.follow(app_updates.Source {}, { _ => () }) }
+        let restart = window(now)                 // your window; call now.trial.shown() when it is visible
+        now.trial.leaves(now.place)
+        std.tasks.Task.cancel(move looks)
+        std.tasks.Task.cancel(move news)
+        restart
+    }
+    // At the very end: everything is saved, and no window is open.
+    if now.place.ready() is .Some(_) { let _ = try now.place.renew(restart) }
+    0
+}
+```
+
+`folder` is a folder that only the updater uses, such as `~/Library/Application Support/org.example.tasks/updates`. If you leave out `shown()`, every new version is taken back, because it seems not to work.
+
+On a Mac, sign every release with the same Developer ID, since the app checks who signed the new version.
+
+## Update a guest
+
+The same key works. Put it under `guest.updates` instead, and leave out `--app`:
+
+```sh
+verx release --number 8 --key-file ~/keys/tasks.key
+```
+
+## What happens on the user's computer
+
+1. The app reads the announcement and checks the signature, the app id, the number, and whether it is new enough for this version.
+2. It downloads the new version beside the current one and checks its size and hash.
+3. At the next start, the new version runs on trial.
+4. When its first page has appeared and it has run for 20 seconds, it is accepted.
+5. If that fails twice in a row, the previous version is used again. This needs no network.
+
+A lower number is never accepted, so nobody can bring back an old version with a known problem. To withdraw a release, publish the old content under a higher number.
+
+## Collect crash reports
+
+Crash reports work on macOS and iOS. Call these once at the start, before the window opens:
 
 ```blood
 for r in crashes.left(folder) { if send(r.text) { r.forget() } }
 let _ = crashes_apple.watch(folder)
 ```
 
-In it are the version, the system and the model, how it died, the addresses of the thread, and the last twenty steps that the app has noted with `crashes.Crashes.step("opened settings")`. No memory, no number of the device, and nothing that a user wrote as long as you put nothing of theirs into a step.
+`send` is your own function. Verx never sends a report by itself. Ask the user, or show the report first, if your privacy policy requires it.
 
-Reports exist on macOS and on iPhone and iPad so far. They were tried on Macs and in the simulator.
+A report contains the version, the system and device model, the kind of crash, the stack, and the last 20 steps that you recorded:
 
-## Names in place of addresses
-
-```sh
-verx symbolize report.txt -C apps/notes
+```blood
+crashes.Crashes.step("opened settings")
 ```
 
-A release has no names in it. `verx` keeps them in `.verx/symbols` when it builds. That folder is not in git: put away the symbols of every version that you give out, for without them its reports cannot be read.
+It contains no memory and no device identifier. Do not put anything the user wrote into a step.
 
-## What cannot be reported
+## Read a report
 
-Some ends leave no time to write: the system stops an app that takes too much memory, starts too slowly or hangs, and the user can stop one too. The [guide in the repository](https://github.com/opraying/verx/blob/main/docs/CRASHES.md) lists them.
+```sh
+verx symbolize report.txt -C app
+```
+
+Release builds contain no function names. `verx` saves them in `.verx/symbols` when it builds. **Archive this folder with every release**; it is not in git, and without it the reports show only addresses.
+
+## Limits
+
+- The implementation of the signature (Ed25519) has not been audited by a third party.
+- A release is always for all users. There are no staged rollouts, and no updates that contain only the differences.
+- An app in `Program Files` cannot update itself, since that needs administrator rights.
+- When the system stops an app, for instance because it uses too much memory or does not respond, there is no report.
+- Crash reports have been tested on Macs and in the iOS simulator, not on an iPhone.
+
+## Where to go next
+
+- [Packaging](/docs/packaging).
+- [Debugging and developer tools](/docs/debugging) for crashes during development.

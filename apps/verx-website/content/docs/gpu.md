@@ -2,11 +2,11 @@
 title: GPU and shaders
 category: Interface
 order: 8
-description: WebGPU on every system and in browsers that have it, and shaders that the compiler checks.
+description: Draw with WebGPU on every system, with WGSL shaders that are checked when you build.
 ---
-There is one API for the GPU, that of WebGPU, and shaders are WGSL. It is Metal on the systems of Apple, Direct3D 12 on Windows, Vulkan on Linux and Android, and in a browser its own WebGPU.
+Verx has one API for the GPU: WebGPU, with shaders in WGSL. It runs on Metal on Apple platforms, on Direct3D 12 on Windows, on Vulkan on Linux and Android, and on the browser's own WebGPU. Use it for effects, visualizations and compute; for charts and simple drawings, `u.canvas` is easier.
 
-## A view
+## Draw a shader
 
 ```blood whole
 namespace waves
@@ -29,9 +29,9 @@ pub fn wave(mut u: ui.Ui) {
 }
 ```
 
-`u.gpu` is a view like any other: classes give it its size and corners, and others lie over it. It is declared anew each time, and only what is different is done. `animate` draws it with each frame of the display, without a turn of the app.
+`u.gpu` is an element like any other: classes give it a size and corners, and you can put text over it. `g.animate()` draws it with every frame of the display without running your view.
 
-What the shader is told is a struct. The WGSL for it is written from that, and the shader is read by the compiler together with it. A name or a type that does not fit is a mistake when you build, with the line of the shader:
+The struct is the uniform buffer. Verx generates the WGSL declaration for it, and the compiler checks the shader against it. A mistake is a compile error with the line in the shader:
 
 ```text
 error: invalid field accessor `sped`
@@ -39,36 +39,57 @@ error: invalid field accessor `sped`
   │                                       ^^^^ invalid accessor
 ```
 
-## More than one color for each point
+## Turn it on for an app
 
-`wgsl.Program` is for vertices and for computing. Each field is in the code under its own name; nobody writes a binding, a layout or an offset.
-
-| Field | In the shader |
-| --- | --- |
-| `Uniform<T>` | `var<uniform> name: T` |
-| `Reads<T>`, `Writes<T>` | `var<storage> name: array<T>` |
-| `Vertices<T>`, `Instances<T>` | The function for the vertices takes a `T` |
-| `Picture`, `webgpu.Sampler` | `texture_2d<f32>`, `sampler` |
-
-The page *Particles* of the gallery uses all of it: twenty thousand of them, moved and drawn by the GPU.
-
-## Without a view
-
-`webgpu.Device` works without a window, to compute. It writes down what is asked of it and hands all of it over at once, when it is told to or when something is read.
-
-## In an app
-
-The library that talks to the GPU makes a program about 6.7 MB larger, so an app that does not want it does not get it. One that does provides it where it starts:
+The library that talks to the GPU makes a native app about 6.7 MB larger, so it is not included unless you provide it in `cmd/`:
 
 ```blood
 provide { ui_appkit.AppKit, std.Log.Null, webgpu_bgpu.Kit, webgpu_bgpu.Native, ui_webgpu.Painted } { … }
 ```
 
-## Where it works
+In a browser nothing has to be added.
 
-macOS, iOS, Android, Windows and Linux, and browsers that have WebGPU: the planet at the foot of this page is drawn that way. `u.has_gpu()` says whether there is one, so that something else can stand in its place. On Linux each picture is copied from the GPU to the window, since GTK has no place for a picture of somebody else.
+## Use vertex and compute shaders
 
-For charts and drawings that need no shader there is `u.canvas`, which draws lines, shapes and text on every system, also in a browser. This line is one, and `u.going` takes it from one shape to the next:
+`wgsl.Program` describes a pipeline as a struct. Each field appears in the shader under its own name, so there are no binding numbers, layouts or offsets to keep in sync:
+
+| Field | In the shader |
+| --- | --- |
+| `Uniform<T>` | `var<uniform> name: T` |
+| `Reads<T>`, `Writes<T>` | `var<storage> name: array<T>` |
+| `Vertices<T>`, `Instances<T>` | The vertex function has a parameter of type `T` |
+| `Picture`, `webgpu.Sampler` | `texture_2d<f32>`, `sampler` |
+
+The page *Particles* of the [gallery](/resources) is a complete example: 20,000 particles, moved by a compute shader and drawn with instancing.
+
+## Compute without a view
+
+`webgpu.Device` also works without a window. It records commands and submits them together when you tell it to, or when you read a result.
+
+## Draw lines, shapes and text without a shader
+
+`u.canvas` draws on every system, without the GPU library. This chart uses it, and `u.going` animates it from one shape to the next:
 
 ```blood live wave
 ```
+
+## What differs between systems
+
+| System | |
+| --- | --- |
+| macOS, iOS, Windows, Android | The GPU draws directly to the screen |
+| Linux | Each frame is copied into the window, because GTK 4 has no surface for other renderers |
+| Browsers | Only those with WebGPU |
+
+`u.has_gpu()` returns `false` if there is none. Always show something else in that case, as the example does.
+
+## Pitfalls
+
+- **An animation costs energy as long as it is visible.** Leave out `g.animate()` if the picture does not change, and check `u.calm()` for users who want less motion.
+- **WGSL is strict about types**: `1` is an integer, `1.0` a float.
+
+## Where to go next
+
+- [Performance](/docs/performance), if frames are late.
+- [Motion](/docs/motion): most animations need no shader.
+- The packages [webgpu](/api/webgpu) and [wgsl](/api/wgsl) in the reference.

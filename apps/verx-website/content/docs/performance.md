@@ -1,0 +1,99 @@
+---
+title: Performance
+category: Shipping
+order: 3
+description: Find out what is slow, avoid unnecessary work in the view, and keep long lists and animations smooth.
+---
+Most apps need no tuning: the view runs only when something happened, and only differences reach the system. This page is for the cases where that is not enough. Always measure a release build, since development builds are not optimized.
+
+```sh
+verx run --release
+```
+
+## Measure first
+
+`u.stats()` tells you what the last render took. Show it in a corner while you work:
+
+```blood whole
+namespace counts_ops
+
+pub fn meter(mut u: ui.Ui) {
+    let s = u.stats()
+    u.text("${s.views} renders, ${s.last_ops} changes, ${s.nodes} elements", "text-xs text-muted-foreground tabular-nums")
+}
+```
+
+| Number | What to look for |
+| --- | --- |
+| `views` | Goes up while nothing happens: something sends messages all the time |
+| `last_ops` | High after a small change: rows have no keys, or a value changes that nobody sees |
+| `nodes` | Thousands: a long list is not virtualized |
+
+The profiler of your system works as well: Instruments on a Mac, Android Studio's profiler, or the performance panel of a browser.
+
+## Virtualize long lists
+
+`u.list` creates only the rows that are visible. Use it instead of a loop in `u.scroll` when there can be more than a few hundred rows. [Layout](/docs/layout) has an example, including rows with different heights.
+
+## Give rows a key
+
+```blood
+for t in m.tasks { u.item("${t.id}") { mut u => row(t, mut u) } }
+```
+
+Without `u.item`, rows are matched by position. After an insertion at the top, every row then changes, and the state inside them moves to the wrong one.
+
+## Skip parts that did not change
+
+`u.unless_same` keeps a part of the view as long as a value is equal:
+
+```blood whole
+namespace skips
+
+@derive(bind.Pack)
+pub struct Task { id: u64, title: str, done: bool = false }
+
+pub fn rows(mut u: ui.Ui, tasks: [Task]) {
+    for t in tasks {
+        u.item("${t.id}") { mut u =>
+            u.unless_same(t) { mut u => u.text(t.title, if t.done { "line-through" } else { "" }) }
+        }
+    }
+}
+```
+
+Everything the part reads must be in that value. If a row also shows whether it is selected, include the selection. Verx checks this from time to time and reports a part that should have changed. The type of the value needs `@derive(bind.Pack)`.
+
+Do not use it everywhere: comparing costs something too. It helps for many similar rows, and for parts with a lot of content.
+
+## Compute once
+
+Avoid sorting or filtering a large list in every render. Do it in `update` when the data changes and keep the result in the model, or use `u.kept`, which computes a value again only when its key changes.
+
+## Keep work off the main thread
+
+`update` and `view` run on the main thread. If they take longer than a frame, the app stutters. Parsing a large file, reading from a database and network requests belong in `wants` or `todo.work`, which run in the background. See the [app model](/docs/app-model).
+
+## Keep animations smooth
+
+- On Apple platforms and in browsers, transitions and springs of transforms and opacity are played by the system, so they stay smooth while the app is busy.
+- Animate `translate`, `scale` and `opacity` rather than width and height, which need a new layout for each frame.
+- Do not send a message for every step of a drag if only one element moves. Keep the position in `u.with_state` beside the element.
+
+[Motion](/docs/motion) explains how to do this.
+
+## Load images at the right size
+
+Provide `@2x` and `@3x` versions, and Verx loads the one that fits the screen. For photos from the network, ask your server for the size you show.
+
+## Make the app smaller
+
+| | |
+| --- | --- |
+| Native | `--release` optimizes and removes the names. They are kept in `.verx/symbols` for crash reports |
+| Web | `--first` splits the module by page. See [the web](/docs/web) |
+
+## Where to go next
+
+- [Debugging and developer tools](/docs/debugging).
+- [Architecture](/docs/architecture-overview): what happens between a message and a frame.

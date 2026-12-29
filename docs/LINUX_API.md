@@ -316,6 +316,10 @@ scripts/linux.py --on debian-12 verify                        # built as always,
 gen/linux/generate.sh                                         # write the bindings again
 ```
 
+`verx` also links an app for Linux where there is no GTK, on a Mac, on Windows or for another processor: it reads the names of the functions out of the package files and the C of the packages, and makes libraries of
+nothing but names. It knows the libraries by a table, `verx_toolchain/stubs.blood` in verx-toolchain. **Whoever adds a library to `libs` of a package in `bindings/linux` or `hosts/linux` adds a line there**, or the app links on Linux alone.
+A number that a library exports, such as `glib_minor_version`, needs a line there as well.
+
 The packages are not in `workspace.blood`. They cannot run on a Mac, and every command there would read them.
 The script makes a workspace of `std`, these packages and the program.
 

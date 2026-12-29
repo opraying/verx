@@ -176,8 +176,9 @@ target one that sends the call to the host. So a guest is one more target, and t
 
 ### To pack an app
 
+An app is packed by `verx`, with what `"guest"` in its `verx.jsonc` says: which package becomes which file, and the program that is asked whether they fit (`"check"`). It looks for the same mistakes as `scripts/pack.py`, which this section is about. That one is the older of the two, reads an `app.json`, and is still there for the programs in `e2e/`; no app has an `app.json` any more.
+
     scripts/pack.py build e2e/notes/cmd/native                     # the guests, and the app with them in it: .scratch/pack/notes_native
-    scripts/pack.py build apps/gallery/cmd/ios --release --device --profile FILE
     scripts/there.py linux --get .scratch/pack/notes_native scripts/pack.py build e2e/notes/cmd/native --on linux
     scripts/there.py windows --get .scratch/pack/notes_native python scripts/pack.py build e2e/notes/cmd/native --on windows
     scripts/pack.py build e2e/field/cmd/plain --on android --release --run --there   # NAME.apk, started on the emulator of the machine that WINDOWS_SSH names

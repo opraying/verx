@@ -51,7 +51,11 @@ def every_page():
 def shots(o):
     if not o.pages and not o.all:
         return FEW
-    pages = every_page() if o.all else o.pages.split(',')
+    known = every_page()
+    pages = known if o.all else o.pages.split(',')
+    # The gallery shows its first page for a name it does not have.
+    if none := [x for x in pages if x not in known]:
+        sys.exit(f'the gallery has no page {", ".join(none)}: the names are the ids in apps/gallery/app/catalog.blood')
     return [f'{p}.{look}.{skin}.{language}.{width}' for p in pages for look in o.looks.split(',') for skin in o.skins.split(',')
             for language in o.languages.split(',') for width in o.widths.split(',')]
 
@@ -102,6 +106,7 @@ def main():
     p.add_argument('--of')
     p.add_argument('--kept')
     o = p.parse_args()
+    shots(o)
     at = f'{ROOT}/tmp/screens/{o.on}'
     kept = os.path.abspath(o.kept or at + '/kept')
     if o.what == 'keep':

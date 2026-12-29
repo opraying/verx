@@ -3,9 +3,11 @@
 
     scripts/site_docs.py FOLDER         writes FOLDER/text: a page of Markdown for each, contents.json and search.txt. scripts/web.py pages verx-website does it
     scripts/site_docs.py examples       checks every example of the guides that says it is whole, with blood
+    scripts/site_docs.py hub            writes apps/verx-website/components/shown.blood, which knows the examples of /docs/components: after one is added there
     scripts/site_docs.py check          the tests of this file, that no link of a page leads nowhere, and that every symbol is what blood says it is, for some of them
 
 A fence `blood live NAME` in a guide has nothing in it: there runs apps/verx-website/pieces/NAME.blood, with its own source below it. A new one is named in pieces.blood there too.
+The pages of /docs/components are made by scripts/site_components.py.
 
 The reference is read from the sources: "///" and "pub". blood show knows the same, but takes minutes for the first symbol, and there are thousands.
 """
@@ -583,7 +585,7 @@ def pieces_wrong():
     with open(PIECES + '/pieces.blood', encoding='utf-8') as f:
         known = re.findall(r'"(\w+)"', re.search(r'const NAMES[^=]*= \[(.*?)\]', f.read(), re.S)[1])
     shown, out = [], []
-    for path in sorted(glob.glob(CONTENT + '/*/*.md')):
+    for path in sorted(p for p in glob.glob(CONTENT + '/*/*.md') if '/components/' not in p):
         text = head(path)[1]
         here = LIVE.findall(text)
         shown += here
@@ -613,7 +615,7 @@ def minutes(text):
 def contents():
     """All pages: {address: Markdown}, what contents.json says, and the lines of search.txt."""
     pages, found = {}, []
-    guides, order = [], ['Start', 'Interface', 'Systems', 'Data and servers', 'Web', 'Shipping', 'Inside']
+    guides, order = [], ['Start', 'Tutorial', 'Interface', 'Systems', 'Data and servers', 'Recipes', 'Shipping', 'Reference', 'Inside']
     read = [(os.path.basename(p)[:-3], *head(p)) for p in glob.glob(CONTENT + '/docs/*.md')]
     for c in sorted({h['category'] for _, h, _ in read}, key=lambda c: (order.index(c) if c in order else 99, c)):
         items = sorted((x for x in read if x[1]['category'] == c), key=lambda x: int(x[1]['order']))
@@ -628,7 +630,7 @@ def contents():
         for p in sorted(glob.glob(f'{CONTENT}/{what}/*.md'), key=lambda p: (head(p)[0]['date'], -int(head(p)[0].get('order', 0))), reverse=True):
             h, body = head(p)
             s = os.path.basename(p)[:-3]
-            posts[what].append({'slug': s, 'title': h['title'], 'about': h['description'], 'date': h['date'], 'note': h.get('version') or f'{minutes(body)} min'})
+            posts[what].append({'slug': s, 'title': h['title'], 'about': h['description'], 'date': h['date'], 'note': h.get('version') or f'{minutes(body)} min', 'topic': h.get('topic', ''), 'figure': h.get('figure', '')})
             pages[f'{what}/{s}'] = f'# {h["title"]}\n\n{h["description"]}\n\n{body}\n'
             found.append(('post' if what == 'blog' else 'release', h['title'], h['date'], f'/{what}/{s}', first(h['description'], 110)))
     groups, api, count = grouped(), [], 0
@@ -658,15 +660,22 @@ def contents():
                 found.append(('package', shown, title, f'/api/{name}', first(about, 110)))
                 count += sum(len(all_) for _, _, all_ in files)
         api.append({'title': title, 'items': items})
+    # Where each public name is described, for the pages of the components.
+    places = {f'{space}.{title}': at for _, title, space, at, _ in found if at.startswith('/api/') and '?at=' in at}
+    symbols_ = {f'{space}.{s["name"]}': {**s, 'at': places.get(f'{space}.{s["name"]}', '/api')} for _, all_ in groups for p in all_ for space, files in p['spaces'].items() for _, _, l in files for s in l}
+    import site_components
+    kit, components = site_components.pages(symbols_, found)
+    pages.update(kit)
     pages['api/hosts'], hosts = hosts_page(found)
     pages['api/bindings'] = bindings_page()
     api.append({'title': 'Systems', 'items': [{'slug': 'hosts', 'title': 'Hosts', 'parts': [], 'about': f'The {hosts} packages that answer the services on each system'}, {'slug': 'bindings', 'title': 'Bindings', 'parts': [], 'about': 'The interfaces of Apple’s systems, Linux, Windows and Android'}]})
-    return pages, {'guides': guides, 'api': api, 'blog': posts['blog'], 'changelog': posts['changelog'], 'symbols': count}, found
+    return pages, {'guides': guides, 'components': components, 'api': api, 'blog': posts['blog'], 'changelog': posts['changelog'], 'symbols': count}, found
 
 
 def sources_of(said):
     """What each page is made of, as folders and files from the root: {address: path}."""
     out = {f'/docs/{e["slug"]}': f'apps/verx-website/content/docs/{e["slug"]}.md' for g in said['guides'] for e in g['items']}
+    out |= {f'/docs/components/{e["slug"]}': f'apps/verx-website/content/components/{e["slug"]}.md' for g in said['components'] for e in g['items']}
     out |= {f'/{what}/{p["slug"]}': f'apps/verx-website/content/{what}/{p["slug"]}.md' for what in ('blog', 'changelog') for p in said[what]}
     folders = {}
     for _, all_ in grouped():
@@ -704,6 +713,7 @@ def for_models(pages, said):
     out = ['# Verx', '', f'> {ABOUT_VERX}', '', f'Every link leads to a page of {SITE} as Markdown. All guides in one file: {SITE}/llms-full.txt', '']
     for g in said['guides']:
         out += [f'## {g["title"]}', '', *(line('docs', e) for e in g['items']), '']
+    out += ['## Components', '', *(line('docs/components', e) for g in said['components'] for e in g['items']), '']
     for what, title in (('changelog', 'Changelog'), ('blog', 'Blog')):
         out += [f'## {title}', '', *(line(what, p) for p in said[what]), '']
     out += ['## Optional', '', *(line('api', e) for g in said['api'] for e in g['items']), '']
@@ -786,7 +796,7 @@ def examples(words):
 def lost(pages):
     """The links of our own pages that lead nowhere, and what a table of the search names that is not there."""
     own = {'/' + name: {at for _, _, at in anchors(text)} for name, text in pages.items()}
-    known = {'/', '/docs', '/api', '/blog', '/changelog', '/features', '/pricing', '/about', '/resources', '/studio-cloud', *own}
+    known = {'/', '/docs', '/docs/components', '/api', '/blog', '/changelog', '/features', '/pricing', '/about', '/resources', '/studio-cloud', *own}
     out = []
     for name, text in pages.items():
         for to in re.findall(r'\]\((/[^)\s]*)\)', text):
@@ -878,8 +888,9 @@ SOME = ['ui_nav.show_with', 'ui_kit.copy_button', 'ui_site.write_done', 'routes.
 def check():
     sample()
     sample_consts()
+    import site_components
     pages, said, found = contents()
-    wrong = [f'leads nowhere: {x}' for x in lost(pages)] + pieces_wrong()
+    wrong = [f'leads nowhere: {x}' for x in lost(pages)] + pieces_wrong() + site_components.wrong()
     own = {name: {at for _, _, at in anchors(text)} for name, text in pages.items()}
     for kind, title, _, at, _ in found:
         place, _, place_in = at[1:].partition('?at=')
@@ -895,6 +906,13 @@ def check():
 
 
 if __name__ == '__main__':
+    # What it is called here is its own name for site_components.
+    sys.modules['site_docs'] = sys.modules['__main__']
+    if sys.argv[1:] == ['hub']:
+        import site_components
+        with open(site_components.HUB, 'w', encoding='utf-8') as hub:
+            hub.write(site_components.hub(site_components.Code()))
+        sys.exit()
     if sys.argv[1:] == ['check']:
         sys.exit(check())
     if sys.argv[1:2] == ['examples']:

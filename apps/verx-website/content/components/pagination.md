@@ -1,0 +1,35 @@
+---
+title: Pagination
+group: Navigation
+order: 3
+description: Leads through numbered pages.
+symbol: ui_kit.pagination
+options: ui_kit.pagination
+related: table, carousel, steps
+---
+```blood play pagination_play many
+```
+
+Pages are counted from 1. In a narrow container only the current page is shown, such as "6 / 40".
+
+## With a list
+
+`near` sets how many page numbers are visible.
+
+```blood live pagination_list
+```
+
+A [Table](/docs/components/table) has its own pages.
+
+## Keyboard and accessibility
+
+| Key | What it does |
+| --- | --- |
+| `Tab` | Moves to the next button. |
+| `Enter`, `Space` | Goes to that page. |
+
+The buttons are in an element with the role `navigation`.
+
+## Platform differences
+
+None in behavior. The kit draws this component itself, so it behaves the same on every system.

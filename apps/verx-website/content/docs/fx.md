@@ -1,14 +1,14 @@
 ---
-title: fx
+title: fx: schemas, streams and jobs
 category: Data and servers
 order: 2
-description: Schemas, streams, queues, caches and jobs that outlive the program, in the manner of Effect.
+description: Validate data, process streams, store settings and run jobs that survive a restart.
 ---
-`fx` is our common library on top of the standard library of Blood, with the ideas of [Effect](https://effect.website). It asks for no rights, so any package can use it: what touches the system says so with `needs`.
+`fx` is a library for the parts of an app that are not interface: validation, streams, queues, caches and background jobs. Its ideas come from [Effect](https://effect.website) for TypeScript. You can use it in apps, in servers and in command line tools. It uses the system only where a type says so with [`needs`](/docs/blood-in-fifteen-minutes?at=services-needs-and-provide).
 
-## Schemas
+## Validate data with a schema
 
-One description of a type reads it, checks it, writes it, and explains it to others.
+A schema is derived from a struct. It parses JSON, checks the rules, and reports what is wrong:
 
 ```blood whole
 namespace people
@@ -35,9 +35,15 @@ test "a person is read and checked" {
 }
 ```
 
-`fx.schema.json_schema<Person>()` gives a JSON Schema for tools and other languages. The rules and their messages are those of Effect.
+- `rename_all: "camelCase"` maps `full_name` to `fullName`.
+- A field with a default value may be missing.
+- `fx.schema.json_schema<Person>()` generates a JSON Schema for other languages and tools.
 
-## Streams
+For data without rules, `@derive(std.Json)` of the standard library is enough.
+
+## Process a stream
+
+A stream is lazy: nothing runs until you collect it.
 
 ```blood whole
 namespace flows
@@ -55,17 +61,19 @@ test "nothing runs before somebody asks for it" {
 }
 ```
 
-There are steps that need the time (`debounce`, `group_within`, `throttle`) and some that work on other threads (`par_each`). A stream that uses time has no plain `collect`: the compiler refuses it, and you take one of the ends that wait.
+There are steps that use time (`debounce`, `throttle`, `group_within`) and steps that run on several threads (`par_each`). For those, the compiler makes you choose a way to collect that can wait.
 
-## Passing values around
+## Choose a channel
 
-| You want | On one thread | Between threads |
+| You need | Within a thread | Between threads |
 | --- | --- | --- |
-| One puts in, one takes out | `fx.queue.Queue` | `std.sync.Channel` |
-| Everybody hears everything | `fx.pubsub.PubSub` | `fx.pubsub.SharedPubSub` |
-| One value, and to know when it changes | `SubscriptionRef` | `SharedSubscriptionRef` |
+| Each item goes to one consumer | `fx.queue.Queue` | `std.sync.Channel` |
+| Each item goes to all subscribers | `fx.pubsub.PubSub` | `fx.pubsub.SharedPubSub` |
+| A value, and a signal when it changes | `SubscriptionRef` | `SharedSubscriptionRef` |
 
-## Kept on disk
+## Store settings
+
+`fx.store` is a key-value store with typed values:
 
 ```blood whole
 namespace editor
@@ -81,6 +89,8 @@ pub fn grow() -> i64 needs { fx.store.Store } fails { fx.store.StoreError, fx.sc
 }
 ```
 
+In a test it lives in memory:
+
 ```blood whole
 namespace editor
 
@@ -92,12 +102,26 @@ test "it is there the next time" {
 }
 ```
 
-- **fx.store** has values under names: in memory, in files, or in a table of the app's own database.
-- **fx.persist** is a cache that outlives the program, with a time for which a value is good.
-- **fx.jobs** is work that gets done even if the program stops in between. Mail to send, files to upload: what was put in is done at least once, and tried again when it fails.
+In an app, [provide](/docs/platform-services) a store in files or in a table of your database.
 
-A test kills a program at every point of its writes and starts it anew on the same files, to see that no job is lost.
+## Run jobs that survive a restart
 
-## And
+`fx.jobs` is a queue on disk, for work that must be done even if the app is closed in between: uploading a file, sending a message. A job runs *at least* once and is retried if it fails. Because it can run twice, make it safe to repeat, for instance with an id that the server recognizes.
 
-`fx.history` undoes and redoes and knows what is saved. `fx.loader` loads what is asked for by several at once only one time. `fx.fresh` knows which data has changed since it was read. In `fx_sys` are time zones, cron, and schedules for trying again. The [reference](/api/fx) lists all of it.
+The tests of the framework stop a program at every single write and start it again, to check that no job is lost.
+
+## What else is there
+
+| Module | Use it for |
+| --- | --- |
+| `fx.persist` | A cache on disk with an expiry time |
+| `fx.history` | Undo and redo, and whether there are unsaved changes |
+| `fx.loader` | Combine simultaneous requests for the same thing into one |
+| `fx.fresh` | Know which data has changed since you read it |
+| `fx_sys` | Time zones, cron expressions, retry schedules |
+
+## Where to go next
+
+- [Data and queries](/docs/data): cached answers from servers and databases, in the interface.
+- [Recipes for data](/docs/recipes-data): search, paging and optimistic updates.
+- The reference of [fx](/api/fx) and of [fx_sys](/api/fx_sys).
