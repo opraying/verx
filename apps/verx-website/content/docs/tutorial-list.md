@@ -1,6 +1,6 @@
 ---
 title: Tutorial 1: a list and a form
-category: Start
+category: Tutorial
 order: 2
 description: Create a task app, write its state, and show a form and a list that work.
 ---

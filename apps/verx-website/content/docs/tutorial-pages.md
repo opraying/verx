@@ -1,6 +1,6 @@
 ---
 title: Tutorial 2: pages and navigation
-category: Start
+category: Tutorial
 order: 3
 description: Give each task a page of its own, with a back button, a confirmation, and a split view in wide windows.
 ---

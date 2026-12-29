@@ -1,6 +1,6 @@
 ---
 title: Tutorial 3: storage in SQLite
-category: Start
+category: Tutorial
 order: 4
 description: Keep the tasks in a SQLite database, and do that work on a thread of its own.
 ---

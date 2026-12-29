@@ -1,6 +1,6 @@
 ---
 title: Tutorial 4: tests
-category: Start
+category: Tutorial
 order: 5
 description: Test the app as a user does, with a real database in memory and no screen.
 ---

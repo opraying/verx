@@ -1,6 +1,6 @@
 ---
 title: Tutorial 5: an icon and a release
-category: Start
+category: Tutorial
 order: 6
 description: Give the app an icon and an id, and package it for macOS and iOS.
 ---
