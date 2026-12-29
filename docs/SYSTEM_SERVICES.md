@@ -362,7 +362,7 @@ Windows 也一样：WinUI 的事件都到 `ui_winui` 的循环里。别的包把
   "when":  { "microphone": { "apple": { "usage": { "NSMicrophoneUsageDescription": "microphone" } } } } }
 ```
 
-- `usage` 的值是 `capabilities.reasons` 里的词，词表在 `toolchain/verx_config/needs.blood`。应用没写这句话就不打包，也不填默认的；应用自己在 `info_plist` 里写了这个键就用它的。
+- `usage` 的值是 `capabilities.reasons` 里的词，词表在 verx-toolchain 的 `verx_config/needs.blood`。应用没写这句话就不打包，也不填默认的；应用自己在 `info_plist` 里写了这个键就用它的。
 - `apple` 是苹果各系统都要，`macos`、`ios` 只给一个。另有 `background`（`UIBackgroundModes`）和 `privacy`（为什么调用苹果要求说明的函数，只收苹果列出的编号）。
 - `when` 里的只在应用写了那个词时才算：只放声音不录音的应用，不必说麦克风做什么。
 - 隐私清单默认写“不跟踪、不收集”。应用把数据发出去的，自己在 `apple.privacy` 里照苹果的键写。`verx` 还在编好的 iPhone 程序里找这类函数，没有包说明的会提醒。

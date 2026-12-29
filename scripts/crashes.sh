@@ -9,7 +9,7 @@ out=.scratch/crashes
 app=e2e/crashes
 mkdir -p "$out"
 rm -rf "$app/.verx"
-blood build verx.main -o "$out/verx"
+verx="$(sh scripts/verx.sh)"
 
 if [ "${1-}" = simulator ]; then
   echo "-- in the simulator"
@@ -20,13 +20,13 @@ if [ "${1-}" = simulator ]; then
   xcrun dsymutil "$out/sim" -o "$out/sim.dSYM"
   strip -S -x "$out/sim"
   codesign --force --sign - "$out/sim"
-  xcrun simctl spawn booted "$PWD/$out/sim" "$PWD/$out/verx" "$PWD/$out/sim.dSYM"
+  xcrun simctl spawn booted "$PWD/$out/sim" "$verx" "$PWD/$out/sim.dSYM"
   exit
 fi
 
 echo "-- as a program"
-"$out/verx" build -C "$app" --release
-"$app/.verx/macos-arm64-release/crashes-trial" "$out/verx" "$app"
+"$verx" build -C "$app" --release
+"$app/.verx/macos-arm64-release/crashes-trial" "$verx" "$app"
 
 echo "-- as a library"
 blood build crashes_trial.main --release --symbols --emit staticlib -o "$out/lib.a"
@@ -34,10 +34,10 @@ printf 'extern int app_main(void);\nint main(void) { return app_main(); }\n' > "
 xcrun clang "$out/main.c" "$out/lib.a" -o "$out/library" -lobjc -framework Foundation -Wl,-dead_strip -Wl,-dead_strip_dylibs
 xcrun dsymutil "$out/library" -o "$out/library.dSYM"
 strip -S -x "$out/library"
-"$out/library" "$out/verx" "$out/library.dSYM"
+"$out/library" "$verx" "$out/library.dSYM"
 
 echo "-- for iPhone"
-"$out/verx" build -C "$app" -t ios-arm64 --release
+"$verx" build -C "$app" -t ios-arm64 --release
 phone="$app/.verx/ios-arm64-release/crashes-trial"
 id=$(xcrun dwarfdump --uuid "$phone" | awk '{ print tolower($2) }')
 # Its names lie under its UUID, and it takes our functions instead of those of the system.

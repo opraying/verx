@@ -291,7 +291,6 @@ def reload():
         sys.exit('there are no stories to show: scripts/guest.py reader')
     shutil.rmtree(here, ignore_errors=True)
     os.makedirs(here)
-    blood('build', 'verx.main', '-o', here + '/verx')
     shutil.copy(OUT + '/reader/first.db', here + '/live.db')
     # The app that has none of the guest's code in it, or each change would build the app again.
     with open(apps + '/verx.jsonc') as f, open(here + '/verx.jsonc', 'w') as to:
@@ -314,7 +313,7 @@ def reload():
             before[name] = f.read()
     signal.signal(signal.SIGTERM, lambda *_: sys.exit('stopped'))
     guest = f'{apps}/.verx/dev/macos-arm64/Reader.app/Contents/Resources/reader.wasm'
-    p = subprocess.Popen([here + '/verx', 'dev', '-m', here + '/verx.jsonc', '-C', apps, '--', guest, here + '/live.db'], cwd=WORKSPACE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    p = subprocess.Popen([places.verx(ROOT), 'dev', '-m', here + '/verx.jsonc', '-C', apps, '--', guest, here + '/live.db'], cwd=WORKSPACE, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     lines = []
 
     def read():
@@ -553,9 +552,8 @@ def app(profile_file):
 def mac():
     for g in GUESTS:
         packed(g)
-    verx = OUT + '/verx'
+    verx = places.verx(ROOT)
     env = dict(os.environ, BLOOD_CALLS='off')
-    subprocess.run(['blood', 'build', 'toolchain/verx/', '-o', verx], cwd=WORKSPACE, env=env, check=True)
     subprocess.run([verx, 'pack', '-C', WORKSPACE + '/apps/gallery', '-t', 'macos-arm64', '-f', 'app', '--release', '-o', OUT], env=env, check=True)
     made = OUT + '/macos-arm64/Gallery.app'
     # The guests are files of this trial, not of the app, so they come in afterwards.

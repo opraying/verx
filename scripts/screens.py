@@ -78,7 +78,7 @@ def check(o, kept, new, diff):
         lines += [f'{n}: was kept, and is not there any more' for n in before if n not in after and n.split('.', 1)[1] in asked]
     other = [n for n in after if n in before and not filecmp.cmp(f'{kept}/{n}.png', f'{new}/{n}.png', shallow=False)]
     if other:
-        done = blood('toolchain/picture_diff', '--', kept, new, diff, 'loose' if o.of else 'exact', *other)
+        done = blood('vendor/picture_diff', '--', kept, new, diff, 'loose' if o.of else 'exact', *other)
         if done.returncode not in (0, 1):
             sys.exit(done.stdout + 'the pictures could not be compared')
         found = [line.split('\t') for line in done.stdout.splitlines()]

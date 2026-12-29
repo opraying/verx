@@ -97,7 +97,7 @@ scripts/screens.py check    # 改之后：有差别就按多少排好报出来
 每处差别在 `tmp/screens/mac/diff/` 里有一张三联图：原来、现在、标红的不同处。`--pages` 自己挑页面，`--all` 拍全部。
 
 原来的图只留在本机，不进 git：一套很大，系统升级后字形也会变。别处拍的图（模拟器、iPad、Linux）放进一个文件夹，用 `--on 名字 --of 文件夹` 存和比；那些不是在停住的时钟下拍的，
-只报看得出来的差别。比较用 `toolchain/picture_diff`，它自己不碰任何系统。
+只报看得出来的差别。比较用 `vendor/picture_diff`，它自己不碰任何系统。
 
 ## MBT 的代码怎么处理
 

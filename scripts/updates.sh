@@ -16,12 +16,12 @@ trap end EXIT
 rm -rf "$dir" "$out"
 mkdir -p "$out" "$dir/server"
 
-blood build verx.main -o "$out/verx"
-"$out/verx" pack -C "$app" --variant one --release -f app -o "$out/one"
+verx="$(sh scripts/verx.sh)"
+"$verx" pack -C "$app" --variant one --release -f app -o "$out/one"
 for n in 2:two 3:three 4:four; do
-  "$out/verx" release --app -C "$app" --variant "${n#*:}" -t macos-arm64 --number "${n%:*}" --key-env UPDATES_TRIAL_KEY -o "$out/${n%:*}"
+  "$verx" release --app -C "$app" --variant "${n#*:}" -t macos-arm64 --number "${n%:*}" --key-env UPDATES_TRIAL_KEY -o "$out/${n%:*}"
 done
-if "$out/verx" release --app -C "$app" --variant two --number 2 --key-env UPDATES_TRIAL_KEY -o "$out/2" 2>"$out/said"; then echo "WRONG: a number was given out twice"; exit 1; fi
+if "$verx" release --app -C "$app" --variant two --number 2 --key-env UPDATES_TRIAL_KEY -o "$out/2" 2>"$out/said"; then echo "WRONG: a number was given out twice"; exit 1; fi
 grep -q "not higher than 2" "$out/said"
 cp -R "$out/one/macos-arm64/Updates Trial.app" "$place"
 

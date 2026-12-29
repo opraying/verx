@@ -2,7 +2,6 @@
 """What somebody new does: one command makes a repository of their own with a new app and the framework in it, and that app is checked, tested and built.
 
     scripts/newcomer.py                   in .scratch/newcomer, with this checkout as it is now, what is not committed too
-    scripts/newcomer.py --verx PROGRAM    with this verx; without it one is built from toolchain/verx
     scripts/newcomer.py --from ADDRESS    with the framework from there, as it was given out
     scripts/newcomer.py -t TARGET ...     builds for these (default: the Mac and the simulator of an iPhone)
     scripts/newcomer.py --keep            leaves the repository there, to look at
@@ -14,6 +13,8 @@ import os
 import shutil
 import subprocess
 import sys
+
+import places
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOME = os.path.join(ROOT, ".scratch", "newcomer")
@@ -42,15 +43,12 @@ def given_out():
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--verx")
     p.add_argument("--from", dest="source")
     p.add_argument("-t", "--target", action="append")
     p.add_argument("--keep", action="store_true")
     o = p.parse_args()
     os.environ["PATH"] = os.path.expanduser("~/.blood/bin:") + os.environ["PATH"]
-    verx = os.path.abspath(o.verx) if o.verx else os.path.join(ROOT, ".scratch", "newcomer-verx")
-    if not o.verx:
-        run("blood", "build", "verx.main", "-o", verx, cwd=ROOT)
+    verx = places.verx(ROOT)
     shutil.rmtree(HOME, ignore_errors=True)
     os.makedirs(HOME)
     # This checkout is a workspace above it. With --framework verx makes one of its own all the same.

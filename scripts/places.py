@@ -9,6 +9,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import sys
 
 #: The folders with apps, and what one may use of them. The entries in cmd/ are for one system each, and nothing uses them but by its place.
@@ -189,6 +190,14 @@ def check(root):
     return wrong
 
 
+def verx(root):
+    """The program verx that scripts use: scripts/verx.sh says which."""
+    said = subprocess.run(["sh", os.path.join(root, "scripts", "verx.sh")], capture_output=True, text=True)
+    if said.returncode:
+        sys.exit(said.stderr.strip())
+    return said.stdout.strip()
+
+
 def framework(root):
     """What framework.json tells the workspaces of others has to be what is here."""
     with open(os.path.join(root, "framework.json")) as f:
@@ -199,7 +208,7 @@ def framework(root):
     if f'toolchain: "{said["blood"]}"' not in text:
         wrong.append(f'framework.json says Blood {said["blood"]}, and workspace.blood another')
     # What is only for those who work here.
-    ours = ("apps/", "e2e/", "probes/", "gen/", "toolchain/", "vendor/pixelmatch")
+    ours = ("apps/", "e2e/", "probes/", "gen/", "vendor/pixelmatch", "vendor/picture_diff")
     here = [m for m in re.findall(r'"([^"]+)"', re.sub(r"//.*", "", re.search(r"(?s)members: \[(.*?)\]", text)[1])) if not m.startswith(ours)]
     wrong += [f"framework.json does not name {m}, which is in workspace.blood" for m in here if m not in said["members"]]
     wrong += [f"framework.json names {m}, which is not in workspace.blood" for m in said["members"] if m not in here]
