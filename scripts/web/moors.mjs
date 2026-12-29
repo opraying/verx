@@ -14,16 +14,25 @@ const both = `(() => {
   CSS.supports = (...a) => !String(a[0]).includes('position-area') && can.apply(CSS, a)
   page.moors.look(page.dom.at, specs)
   still()
+  /** Of a popover: whether it fits on the side it asks for, whether it is there, and whether there is more room on the other. */
+  const chose = (e, [x, y, w, h]) => {
+    const s = specs(e).attrs.style, side = /position-area:(\\w+)/.exec(s)?.[1], to = document.querySelector('[data-u="' + /position-anchor:--a(\\w+)/.exec(s)?.[1] + '"]')
+    if (!e.hasAttribute('popover') || !to) return null
+    const a = to.getBoundingClientRect(), gap = parseFloat(/margin-\\w+:(-?[\\d.]+)px/.exec(s)?.[1] ?? '0'), room = { top: a.top, bottom: innerHeight - a.bottom, left: a.left, right: innerWidth - a.right }, other = { top: 'bottom', bottom: 'top', left: 'right', right: 'left' }[side]
+    return { fits: room[side] - gap >= (side === 'top' || side === 'bottom' ? h : w), there: { top: y + h <= a.top + 1, bottom: y >= a.bottom - 1, left: x + w <= a.left + 1, right: x >= a.right - 1 }[side], more: room[other] > room[side] }
+  }
   const ours = all.map(lies), by = all.map(e => /^-?[\\d.]+px$/.test(e.style.left + e.style.top) || (/^-?[\\d.]+px$/.test(e.style.left) && /^-?[\\d.]+px$/.test(e.style.top)))
   CSS.supports = can
   all.forEach((e, i) => e.setAttribute('style', was[i]))
   page.moors.look(page.dom.at, specs)
-  return all.map((e, i) => ({ what: specs(e).attrs.style.slice(0, 160), theirs: theirs[i], ours: ours[i], by: by[i], popover: e.hasAttribute('popover') }))
+  return all.map((e, i) => ({ what: specs(e).attrs.style.slice(0, 160), theirs: theirs[i], ours: ours[i], by: by[i], popover: e.hasAttribute('popover'), chose: chose(e, theirs[i]) }))
 })()`
+let asked = 0
 const same = all => {
   for (const x of all) assert.ok(x.by, 'not placed by us: ' + x.what)
   const bad = all.filter(x => x.theirs.some((n, i) => Math.abs(n - x.ours[i]) > 1.5))
   assert.equal(bad.length, 0, JSON.stringify(bad.slice(0, 4)))
+  for (const { what, chose } of all) if (chose?.fits) { assert.ok(chose.there, 'not on the side it asks for, though it fits: ' + what); if (chose.more) asked++ }
   return all.filter(x => x.popover).length
 }
 const to = async path => { await b.tell('Page.navigate', { url: new URL(path, url).href }); await b.until('window.ui_web?.page.tree', path); await sleep(500) }
@@ -54,7 +63,8 @@ for (const path of pages) tests[`${path}: each is where the browser has it`] = a
   assert.ok(seen > 2, `only ${seen} opened`)
   console.log(`     ${seen} popovers`)
 }
-tests['it goes along when what it belongs to is scrolled, and to the other side where there is more room'] = async () => {
+tests['it is on the side it asks for, though there is more room on the other'] = async () => { assert.ok(asked > 0, 'no such place was seen'); console.log(`     ${asked} of them`) }
+tests['it goes along when what it belongs to is scrolled, and to the other side where it does not fit'] = async () => {
   await b.tell('Emulation.setDeviceMetricsOverride', { width: 1200, height: 500, deviceScaleFactor: 2, mobile: false })
   await to('menu')
   await b.js("window.can = CSS.supports; CSS.supports = (...a) => !String(a[0]).includes('position-area') && can.apply(CSS, a); 0")
