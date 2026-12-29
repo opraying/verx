@@ -1,0 +1,64 @@
+// The pages of a site, written beforehand: each is taken over as it is, however one came to it, and one is there at a time: `scripts/web.py test`.
+// Arguments: the address and a folder for pictures.
+import assert from 'node:assert/strict'
+import { helpers, near, open, run, sleep } from './browser.mjs'
+
+const [url, folder] = process.argv.slice(2)
+const b = await open(url + 'about', folder, { width: 1440, height: 900 })
+const { js, until } = b, { key } = helpers(b)
+/** How many pages there are: each has the bar of the site. */
+const pages = () => js("document.querySelectorAll('#app [role=banner]').length")
+const at = async (where, what = where) => { await until(`window.ui_web?.page.tree && location.pathname === '${where}' && !document.querySelector('#app [data-leaving]')`, what); await sleep(200) }
+const same = async what => assert.deepEqual(await js('window.ui_web.page.dom.differs'), [], what)
+const scroll = "[...document.querySelectorAll('#app *')].find(e => !e.closest('[data-leaving]') && e.scrollHeight > e.clientHeight + 200 && /auto|scroll/.test(getComputedStyle(e).overflowY))"
+const top = () => js(`Math.round(${scroll}.scrollTop)`)
+const goes = async to => { await b.press(`[...document.querySelectorAll('#app [role=banner] a[href$="${to}"]')].at(-1)`); await at(to) }
+
+await run(b, {
+  'every page is taken over as it was written, opened by itself': async () => {
+    for (const to of ['pricing', 'features', 'about', 'resources', 'studio-cloud', 'docs']) { await b.tell('Page.navigate', { url: url + to }); await at('/' + to); await same(to) }
+  },
+  'loaded again after other pages it is taken over too, and on the way back and forward': async () => {
+    await goes('/features'); await goes('/pricing')
+    await b.reload(); await at('/pricing', 'again'); await same('again')
+    await js('history.back()'); await at('/features'); await same('back')
+    await b.reload(); await at('/features', 'back again'); await same('back again')
+    await js('history.forward()'); await at('/pricing'); await same('forward')
+  },
+  'a link leaves the page, and a link to where one came from is not the way back': async () => {
+    const was = await js('history.length')
+    await goes('/features'); await goes('/pricing')
+    assert.equal(await pages(), 1)
+    assert.equal(await js('history.length'), was + 2)
+    assert.match(await js('document.title'), /^Pricing/)
+  },
+  'a new page begins at its top, and one that is come back to is where it was': async () => {
+    await goes('/resources')
+    await js(`${scroll}.scrollTo({ top: 700, behavior: 'instant' })`); await sleep(400)
+    await goes('/pricing')
+    assert.equal(await top(), 0)
+    await js('history.back()'); await at('/resources'); near(await top(), 700)
+    await b.reload(); await at('/resources', 'again'); near(await top(), 700); await same('scrolled')
+  },
+  'the next Tab after a link leads to the first thing of the new page, and the page is said': async () => {
+    await goes('/pricing')
+    assert.equal(await js('document.activeElement === document.body'), true)
+    await key('Tab', 9)
+    assert.equal(await js("document.activeElement === document.querySelector('#app a, #app button') && !document.activeElement.closest('[data-leaving]')"), true)
+    assert.match(await js("[...document.querySelectorAll('[aria-live]')].map(e => e.textContent).join()"), /Pricing/)
+  },
+  'dark or light is as the system says until somebody chooses, and what they chose is there before anything is seen': async () => {
+    const dark = () => js("document.documentElement.classList.contains('dark')"), system = to => b.tell('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: to }] })
+    // Every tone there was since the first thing of the page was in the document.
+    await b.tell('Page.addScriptToEvaluateOnNewDocument', { source: "self.tones = []; new MutationObserver(() => { if (document.getElementById('app')) { const d = document.documentElement.classList.contains('dark'); if (self.tones.at(-1) !== d) self.tones.push(d) } }).observe(document, { subtree: true, childList: true, attributes: true })" })
+    const button = "document.querySelector('#app button[aria-label^=\"Switch between\"]')"
+    await system('dark'); await sleep(100); assert.equal(await dark(), true)
+    await b.reload(); await at('/pricing'); assert.deepEqual(await js('tones'), [true]); await same('dark')
+    await b.press(button); await sleep(300); assert.equal(await dark(), false)
+    await b.reload(); await at('/pricing'); assert.deepEqual(await js('tones'), [false]); await same('light')
+    await b.press(button); await system('light'); await sleep(300); assert.equal(await dark(), true)
+    await b.tell('Page.navigate', { url: url + 'about' }); await at('/about'); assert.deepEqual(await js('tones'), [true]); await same('kept')
+    await js("localStorage.removeItem('ui_tone')"); await b.reload(); await at('/about'); assert.deepEqual(await js('tones'), [false])
+    await b.tell('Emulation.setEmulatedMedia', { features: [] })
+  },
+}, folder)

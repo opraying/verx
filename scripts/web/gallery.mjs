@@ -61,6 +61,8 @@ const tests = {
     await js(`${ledge('Alba', 1)}.scrollTop = 0`); await sleep(200)
     assert.deepEqual(await js(look('Juno', 1)).then(l => [l.seen, l.waits]), [1, false])
     assert.deepEqual(await js('window.ui_web.page.dom.differs'), [])
+    // A box that only cuts off is none that scrolls: the browser moves what is in one by itself.
+    if (await js('!!window.ViewTimeline')) assert(await js("[...document.querySelectorAll('#app *')].some(e => getComputedStyle(e).overflowY === 'clip' && getComputedStyle(e).borderTopLeftRadius !== '0px' && e.getAnimations({ subtree: true }).some(a => a.timeline instanceof ViewTimeline && a.timeline.source.classList.contains('scroll')))"))
   },
   async 'a menu is beside its button, hears the arrows and goes with Escape'() {
     await go('Menu')
@@ -95,6 +97,9 @@ const tests = {
   },
   async 'a slider follows the pointer'() {
     await go('Slider')
+    const said = await js("[...document.querySelectorAll('[role=slider]')].map(e => ['min', 'max', 'now', 'text'].map(n => e.getAttribute('aria-value' + n)))")
+    for (const [low, high, now] of said) assert(low !== null && Number(low) <= Number(now) && Number(now) <= Number(high), JSON.stringify(said))
+    assert(said.some(s => s[3]), JSON.stringify(said))
     const of = "document.querySelector('[role=slider]')", was = await js(of + '.parentElement.parentElement.textContent'), at = await box(of)
     const [x, y] = [at.x + at.width / 2, at.y + at.height / 2]
     await b.mouse('mousePressed', x, y)

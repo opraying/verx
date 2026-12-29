@@ -292,6 +292,20 @@ let app = ui.window(ui_rewind.watch(Model.start()), 390.0, 800.0, 3.0)
 - **留多少条：** `watch(model, 200)`，更早的忘掉。`app.app.model.written()` 给出全部消息的文字，可以放进错误报告。
 - **看不准的地方：** `Show` 写文字不带引号，所以文字里自己有括号或逗号时，拆出来的位置会错；主题（`themes`）不跟着回看。系统自己的弹层会盖在面板上面。
 
+## 读屏听到什么
+
+- 这一块是什么用 `u.role("…")`，写 ARIA 的名字；叫什么用 `u.label("…")`。页面的几大块（`banner`、`navigation`、`main`、`complementary`、`contentinfo`、`search`、`form`、`region`）写上，读屏的人能在它们之间跳。
+- **只是好看的**（底纹、再写一遍的大字、会动的背景）写 `u.decoration()`：它和里面的一切都不念。里面不要有能按的。网页、GTK、Windows、安卓、iOS 和 Mac 都认。
+- **代表一个数的**用 `u.range(值, 低, 高, 步)`。数后面有单位，或者数说不清楚时，再写 `u.value_said("40 %")`：读屏念它，不念数。`ui_kit.slider` 写了 `unit`、`places` 或 `says` 就自己带上。Windows 的读屏先念数，再念它。
+- 自己起名字的属性（`u.prop`）网页不认识：`ui_site.write` 照样写出页面，`Written.skipped` 说是哪几个。
+
+## 深色和浅色
+
+- `Themes.window` 和 `window_as` 的 `dark` 写 `.None`，就跟着系统。应用写了 `.Some`，就由应用定，别的都不算。
+- **给用户一个按钮**：`todo.tone(.Other)`，换成眼前没有的那一种；菜单里分三项就写 `.System`、`.Light`、`.Dark`。模型里不用记，两种画面不同的地方写 `dark:`（月亮写 `dark:hidden`，太阳写 `hidden dark:flex`）。
+- **网页**由浏览器记住，同一个地址下所有的页都算，别的标签页也跟着换。重新打开时，画出第一笔以前就已经对了，预先写好的页也一样。嵌在别人网页里的（`<blood-app>`）只管到那一页关上。
+- **自己的窗口里**只管到应用退出。要一直记着，就和别的设置一起存，启动时再说一次。
+
 ## 一起发送的几个字段
 
 `ui_kit.Form` 只记用户做过什么（离开过哪个字段、发送过没有），**不记哪里错了**：错误每次都从值算出来，所以两个字段互相比较的规则不会慢一拍。

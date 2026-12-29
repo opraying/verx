@@ -169,7 +169,7 @@ export class Page {
     new Events(this)
     new Files(this)
     style.complete = () => this.#draw()
-    this.history.begin()
+    this.history.begin(this.#written)
     this.poke({ is: 'Look' })
   }
 
@@ -260,7 +260,7 @@ export class Page {
         this.turns.push(performance.now() - began)
       }
     } catch (e) { this.#end(e) } finally { this.#busy = waits }
-    if (!waits) { this.history.follow(); this.history.shown() }
+    if (!waits) { if (this.#taken) this.history.taken(); this.history.follow(); this.history.shown() }
     return heard
   }
   /** A turn in which the app may wait for the browser, to have the clipboard read for example. The page stays as it is until then, and what happens meanwhile comes after it. */
@@ -429,6 +429,7 @@ export class Page {
       else if (w.is === 'SizeLines') { const all = sizes(this.ground.top, w[1]); queueMicrotask(() => this.poke({ is: 'Heard', 0: { is: 'Sized', 0: w[0], 1: all } })) }
       else if (w.is === 'HaulTo') this.hauls.goTo(w[0], w[1], w[2])
       else if (w.is === 'Tell') this.ground.tell(w[0])
+      else if (w.is === 'Tone') this.#style.want(w[0])
       else if (w.is === 'ToFront') window.focus()
       else if (w.is === 'Feel') { if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(8) }
       else this.skipped.add(`the wish ${w.is}`)

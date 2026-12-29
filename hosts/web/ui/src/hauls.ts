@@ -181,7 +181,7 @@ export class Hauls {
       const own = goes.get(e) ?? goes.set(e, new Map()).get(e)!
       if (was?.said === said && (was.of.timeline as unknown as { subject: Element }).subject === subject) { own.set(t.what, was); continue }
       const timeline = new ViewTimeline({ subject, axis })
-      // It takes the nearest box that cuts off for one that scrolls.
+      // It takes a box for one that scrolls that is so with `overflow-x-hidden` or on some screens only: `overflow-hidden` alone only cuts off.
       if (timeline.source !== scroll) continue
       const frames = [0, ...t.stops.map(s => s[0]).filter(at => at > 0 && at < 1), 1].map(offset => ({ ...FRAMES[t.what](along(t.stops, offset)), offset }))
       own.set(t.what, { said, of: e.animate(frames, { id: STANDS, fill: 'both', composite: t.what === 'follow_opacity' ? 'replace' : 'add', timeline, rangeStart: `${by.range} 0%`, rangeEnd: `${by.range} 100%` } as KeyframeAnimationOptions) })

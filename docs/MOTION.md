@@ -99,7 +99,7 @@ u.col("transition-[transform,opacity] duration-700 ease-out unseen:opacity-0 uns
 - **一个东西在两处**（`u.shared`，`shares.ts`）：飞的是它的一张活的副本，放在两处共同所在的盒子的最上面，所以不会被滚动框裁掉；本体留在原位，只是这段时间看不见。半路折返从看见的位置和速度接着走。
 - **从方块里出来的页面**（`u.zooms_to`、`u.zooms_from`）：从那个方块的位置、宽度和圆角开始放大，返回时缩回去。方块滚出去看不见时，照 class 自己写的方式走。规则同 `ui/engine/host/zoom.blood`。
 - **第一次看见**（`unseen:`，`unseen.ts`）：选择器是 `[data-unseen]`，这个属性只由脚本加。服务器写好的 HTML 里没有它，所以没有脚本、搜索引擎来读，全都看得见；接管时已经在眼前的也不会闪一下。打印前全部显示。不用 `IntersectionObserver`：它按变形之后的位置算，等着的东西自己就挪开了。
-- **跟着位置走**（`u.follow_view`，`hauls.ts`）：有 `ViewTimeline` 的浏览器由它自己播；没有的（Firefox、Safari 26 以前）滚动时由脚本算，结果相同。中间隔着 `overflow-hidden` 的盒子时也走脚本，因为浏览器会把那个盒子当成滚动框。
+- **跟着位置走**（`u.follow_view`，`hauls.ts`）：有 `ViewTimeline` 的浏览器由它自己播；没有的（Firefox、Safari 26 以前）滚动时由脚本算，结果相同。中间隔着 `overflow-hidden` 的盒子也一样：网页里它写成 `overflow: clip`，只裁切，不算滚动框（`ui/html/worn.blood`）。只写了一个方向的，或只在某些宽度才有的，仍是 `hidden`，那时走脚本。
 - **松手**（`u.carried`）：从手里的位置回去。CSS 没有初速度，所以带速度的路线由 `web_kit` 用 `ui_motion` 算成一串位置。
 - 有自己主题的部分（`u.theme`）用自己的动作。同名的 `@keyframes` 只有一份，以整页的为准。
 

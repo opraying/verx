@@ -2,11 +2,14 @@
 import type { Ground } from './ground.ts'
 import type { Guest } from './guest.ts'
 import { Later } from './rest.ts'
-import type { GuestUiDress } from './wire.gen.ts'
+import type { GuestUiDress, UiHostTone } from './wire.gen.ts'
 
 /** Where on the page something is: in a part with a design of its own, by its number, and dark or light if a part says so. */
 export interface Place { part: number, dark: boolean | null }
 export const PAGE: Place = { part: 0, dark: null }
+/** Where a browser keeps what the user wants of dark and light. `ui/html/document.blood` reads it too, before anything is seen. */
+const TONE = 'ui_tone'
+const kept = (): boolean | null => { try { const t = localStorage.getItem(TONE); return t ? t === 'dark' : null } catch { return null } }
 const key = (at: Place, list: string) => `${at.part} ${at.dark} ${list}`
 
 /** Instead of a class whose rules are still missing. An element that has another keeps that until then: see `Dom`. */
@@ -47,6 +50,11 @@ export class Style {
   constructor(kit: Guest, ground: Ground) {
     this.#kit = kit
     this.#ground = ground
+    if (ground.whole) {
+      this.#wanted = kept()
+      // From another tab.
+      addEventListener('storage', e => { if (e.key === TONE || e.key === null) { this.#wanted = kept(); if (this.dressed) this.tone() } }, { signal: ground.ends })
+    }
     ground.tree.adoptedStyleSheets.push(this.#base, this.#rules)
   }
 
@@ -69,11 +77,19 @@ export class Style {
   }
   /** What the app says, or null: as the system. */
   #dark: boolean | null = null
+  /** What the user says, which counts if the app says nothing. */
+  #wanted: boolean | null = null
   /** Dark or light, also when the system changes while the page is open: the app says nothing new then. */
   tone() {
-    const root = this.#ground.top, dark = this.#dark ?? matchMedia('(prefers-color-scheme: dark)').matches
+    const root = this.#ground.top, dark = this.#dark ?? this.#wanted ?? matchMedia('(prefers-color-scheme: dark)').matches
     root.classList.toggle('dark', dark)
     root.dataset.theme = root.style.colorScheme = dark ? 'dark' : 'light'
+  }
+  /** `Todo.tone`. In somebody else's page it is for as long as that is open. */
+  want(to: UiHostTone) {
+    this.#wanted = to === 'System' ? null : to === 'Other' ? !this.#ground.top.classList.contains('dark') : to === 'Dark'
+    if (this.#ground.whole) try { if (this.#wanted === null) localStorage.removeItem(TONE); else localStorage.setItem(TONE, this.#wanted ? 'dark' : 'light') } catch { /* A browser may keep nothing. */ }
+    this.tone()
   }
 
   /** Asks for all that are new at once. */
