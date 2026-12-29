@@ -162,6 +162,7 @@ pub fn lead(mut u: ui.Ui, to: str, class: str, body: |mut ui.Ui| -> ()) {
 | iOS | Button in the bar, swipe from the edge | `UINavigationController`, sheets of the system |
 | Android | Back button or gesture | Pages by Verx, with the predictive back animation from Android 14 |
 | macOS | Button in the toolbar, swipe on the trackpad | Pages in the window, bar in the toolbar |
+| Windows | Button in the title bar | Title bar of WinUI |
 | Linux | Button in the header bar | Header bar of libadwaita |
 | Web | Back button of the browser | The address bar follows the position |
 

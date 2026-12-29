@@ -10,7 +10,7 @@ On Android, a Verx app is a native library with a thin activity. Everything it d
 
 | | |
 | --- | --- |
-| To develop | A Mac, Linux or Windows, and a JDK |
+| To develop | A Mac, a Linux or a Windows computer, and a JDK |
 | The Android SDK and NDK | `verx sdk install android --accept-license` gets both |
 | Your users need | Android 9 (API 28) or newer, on arm64 |
 
@@ -22,7 +22,7 @@ verx doctor -t android-arm64
 
 ## Add Android to your app
 
-`verx new` creates `cmd/android`. Name it in `verx.jsonc` if it is not there:
+`verx new` creates `cmd/android` and names it in `verx.jsonc`. For an app that does not have it, copy the folder from a new app and add the entry:
 
 ```json
 "entry": { "macos": "cmd/macos", "ios": "cmd/ios", "android": "cmd/android" }
@@ -30,7 +30,7 @@ verx doctor -t android-arm64
 
 ## Run it
 
-Attach a phone with USB debugging turned on, or start an emulator with an arm64 image:
+Attach a phone with USB debugging turned on, or start an emulator. The emulator needs an arm64 image, which runs on a Mac with Apple Silicon but not on an x64 computer; use a phone there.
 
 ```sh
 verx devices
@@ -38,7 +38,7 @@ verx dev -t android-arm64
 verx run -t android-arm64 -d SERIAL      # if there are several
 ```
 
-`verx run` shows what the app writes, and the stack trace if it crashes. On a Mac with Apple Silicon, use an emulator with an arm64 image. On an x64 computer, use a phone.
+`verx run` shows what the app writes, and the stack trace if it crashes.
 
 ## What is native
 
@@ -47,7 +47,7 @@ verx run -t android-arm64 -d SERIAL      # if there are several
 - Notifications, the share sheet, the file picker, media controls
 - TalkBack, through Android's accessibility API
 
-Components are drawn by Verx. The theme `material3` follows Material 3, and [ui_material](/api/ui_material) has the page headers and controls of Material.
+The components of `ui_kit` are not controls of Android: Verx builds them from views, in the style of the [theme](/docs/themes). The theme `material3` follows Material 3, and [ui_material](/api/ui_material) has the page headers and controls of Material.
 
 ## Keep the network off the main thread
 

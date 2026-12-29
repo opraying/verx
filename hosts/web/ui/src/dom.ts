@@ -151,7 +151,8 @@ export class Dom {
     const was = this.#was.get(e)?.attrs ?? Object.fromEntries([...e.attributes].map(a => [a.name, a.value]))
     // Its rules are not there yet. It looks as it did, by those of the server for example, rather than like nothing.
     if (was.class && s.attrs.class?.split(' ').at(-1) === LACKS) s = { ...s, attrs: { ...s.attrs, class: was.class } }
-    for (const k in was) if (!(k in s.attrs)) { e.removeAttribute(k); this.#note(e, `${k} is too much`) }
+    // When a picture is asked for is up to whoever wrote the page: `ui/html/element.blood`.
+    for (const k in was) if (!(k in s.attrs) && k !== 'loading') { e.removeAttribute(k); this.#note(e, `${k} is too much`) }
     for (const k in s.attrs) if (was[k] !== s.attrs[k]) { if (!s.attrs[k]!.startsWith('blob:')) this.#note(e, `${k} is ${was[k] ?? 'missing'}, and here ${s.attrs[k]}`); e.setAttribute(k, s.attrs[k]!) }
     this.#was.set(e, s)
   }

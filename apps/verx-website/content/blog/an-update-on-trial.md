@@ -2,6 +2,8 @@
 title: An update that has to prove itself
 date: 2026-12-29
 order: 5
+topic: Runtime
+figure: two-versions
 description: A broken update must not leave users with an app that does not start. How Verx tests a new version on the device and goes back without a network.
 ---
 If a website breaks, you deploy the previous version. If an app update breaks at launch, the app cannot download the fix, because it does not start. So Verx never replaces a working version before the new one has shown that it runs.

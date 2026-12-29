@@ -192,9 +192,9 @@ fn list_page(m: Model, mut at: ui_nav.At, mut u: ui.Ui) -> Option<Msg> {
 }
 ```
 
-## Step 5: Open the database on macOS
+## Step 5: Open the database
 
-`app/` now needs a database, and the entry package of each system provides one. This tutorial does it for macOS and iOS. The packages `cmd/linux`, `cmd/windows` and `cmd/android` do not compile until they provide a database too. Until then, take their lines out of `entry` in `verx.jsonc`.
+`app/` now needs a database, and the entry package of each system provides one. An entry package that does not provide it no longer compiles. This step shows macOS and explains the parts; step 6 has the code for iOS, Linux, Windows and Android.
 
 Replace `cmd/macos/main.blood`:
 
@@ -257,15 +257,28 @@ Package {
 }
 ```
 
-Run `verx dev`, add some tasks, close the window and run it again. They are still there. You can look at the file with any SQLite tool:
+Run `verx dev`, add some tasks, close the window and run it again. They are still there. On a Mac, you can look at the file with the tool of SQLite:
 
 ```sh
 sqlite3 ~/Library/Application\ Support/Tasks/tasks.db "select * from tasks"
 ```
 
-## Step 6: The same on iOS
+## Step 6: The other systems
 
-`cmd/ios/main.blood` differs in how the window opens: UIKit starts the app and calls a function when it has a window.
+The other entry packages have the same parts. They differ in how the window opens and where the file lies:
+
+| System | The window | The file |
+| --- | --- | --- |
+| iOS | UIKit starts the app and calls a function when it has a window | In the folder of the app on the device |
+| Linux | As on a Mac | `~/.local/share/tasks` |
+| Windows | As on a Mac, but opening it can fail | `%LOCALAPPDATA%\Tasks` |
+| Android | The system calls `app_main`. The size of the window is that of the screen | In the private folder of the app |
+
+You only need those you build for.
+
+### iOS
+
+`cmd/ios/main.blood`:
 
 ```blood
 /// The same on an iPhone and an iPad. UIKit calls `opens` when it has a window for the app.
@@ -304,6 +317,8 @@ fn place() -> str needs { std.sys.Env, std.sys.Fs } {
 }
 ```
 
+`cmd/ios/package.blood`:
+
 ```blood
 /// The app on an iPhone and an iPad.
 Package {
@@ -320,6 +335,187 @@ Package {
     ]
     caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
     ffi: Ffi { symbols: ["app_main", "app_opens"] }
+}
+```
+
+### Linux
+
+`cmd/linux/main.blood`:
+
+```blood
+/// The window on Linux, the file of the database, and a thread that works on it.
+namespace tasks_linux
+
+pub fn main() -> u8 {
+    provide { std.Unsafe, std.sys.Host, std.tasks.PoolTasks, ui_gtk.Kit, ui_gtk.WakeSys, database_sqlite.Engine } {
+        adw.init()
+        try {
+            provide { database_sqlite.File(place(), database_sqlite.Options {}), ui_gtk.NoPages, ui_gtk.GTK } {
+                tasks.begin()?
+                let app = ui.window(tasks.start(), 480.0, 600.0, 1.0)
+                let line: ui_work.Line<tasks.Work, tasks.Msg> = ui_work.Line.new()
+                scope {
+                    // One at a time, so that what was written last is what stays.
+                    let crew = fork { line.serve(1, { w => tasks.work(w) }, { => ui_gtk.wake() }) }
+                    let desk = line.desk()
+                    ui_gtk.run_with(mut app, ui_host.Shell { title: tasks.TITLE, id: "org.example.tasks", least_width: 320.0, least_height: 400.0 }, mut desk) { _ => .None }
+                    if desk.leave(ui_work.Patience {}) != .All { std.sys.Process.exit(1) }
+                    crew.join_ok()
+                }
+                line.close()
+            }
+            0
+        } catch { e => { std.sys.Stdio.eprintln("tasks: the database does not open: $e"); 1 } }
+    }
+}
+
+/// Where a desktop keeps what an app writes for itself, usually `~/.local/share`.
+fn place() -> str needs { ui_gtk.Kit, std.sys.Fs } {
+    let folder = "${glib.user_data_dir()}/tasks"
+    std.sys.Fs.make_dir_all(folder) ?? ()
+    "$folder/tasks.db"
+}
+```
+
+`cmd/linux/package.blood`:
+
+```blood
+/// The app on Linux, with GTK.
+Package {
+    name: "tasks_linux"
+    version: "0.1.0"
+    entry: "tasks_linux.main"
+    deps: [
+        Dep { name: "adw", allow_ffi: true }
+        Dep { name: "database_sqlite", allow_ffi: true, caps: [.Clock] }
+        Dep { name: "glib", allow_ffi: true }
+        Dep { name: "tasks", allow_ffi: true, caps: [.Clock] }
+        Dep { name: "ui" }
+        Dep { name: "ui_gtk", allow_ffi: true }
+        Dep { name: "ui_host" }
+        Dep { name: "ui_work" }
+    ]
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: [] }
+}
+```
+
+### Windows
+
+`cmd/windows/main.blood`:
+
+```blood
+/// The window on Windows, the file of the database, and a thread that works on it.
+namespace tasks_windows
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } { provide { std.sys.Host, std.tasks.PoolTasks, ui_winui.Kit, database_sqlite.Engine } {
+        try {
+            provide { database_sqlite.File(place(), database_sqlite.Options {}), ui_winui.WinUi3 } { tasks.begin()?; show() }
+        } catch { e => { std.sys.Stdio.eprintln("tasks: the database does not open: $e"); 1 } }
+    } }
+}
+
+fn show() -> u8 needs { ui_winui.Kit, ui_winui.Views, ui_host.Platform, database.Database, std.Unsafe, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let app = ui.window(tasks.start(), 480.0, 600.0, 1.0)
+    let line: ui_work.Line<tasks.Work, tasks.Msg> = ui_work.Line.new()
+    let ended = scope {
+        // One at a time, so that what was written last is what stays.
+        let crew = fork { line.serve(1, { w => tasks.work(w) }, { => ui_winui.wake() }) }
+        let desk = line.desk()
+        let ended = try ui_winui.run_with(mut app, ui_host.Shell { title: tasks.TITLE, id: "org.example.tasks", least_width: 320.0, least_height: 400.0 }, mut desk) { _ => .None }
+        if desk.leave(ui_work.Patience {}) != .All { std.sys.Process.exit(1) }
+        crew.join_ok()
+        ended
+    }
+    line.close()
+    if ended is .Err(e) { std.sys.Stdio.eprintln(e.message()); 1 } else { 0 }
+}
+
+/// Where Windows keeps what an app writes for one user of this computer.
+fn place() -> str needs { std.sys.Env, std.sys.Fs } {
+    let folder = "${std.sys.Env.var("LOCALAPPDATA") ?? "."}\\Tasks"
+    std.sys.Fs.make_dir_all(folder) ?? ()
+    "$folder\\tasks.db"
+}
+```
+
+`cmd/windows/package.blood`:
+
+```blood
+/// The app on Windows, with WinUI.
+Package {
+    name: "tasks_windows"
+    version: "0.1.0"
+    entry: "tasks_windows.main"
+    deps: [
+        Dep { name: "database", caps: [.Clock] }
+        Dep { name: "database_sqlite", allow_ffi: true, caps: [.Clock] }
+        Dep { name: "tasks", allow_ffi: true, caps: [.Clock] }
+        Dep { name: "ui" }
+        Dep { name: "ui_host" }
+        Dep { name: "ui_winui", allow_ffi: true }
+        Dep { name: "ui_work" }
+    ]
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: [] }
+}
+```
+
+### Android
+
+`cmd/android/main.blood`:
+
+```blood
+/// The app on Android, the file of the database, and a thread that works on it.
+namespace tasks_android
+
+@export("app_main")
+pub fn app_main() -> i32 {
+    provide { std.sys.Host, std.tasks.PoolTasks, ui_android.Kit, database_sqlite.Engine } {
+        try {
+            // The folder is there from the start, and goes when the app is removed.
+            provide { database_sqlite.File("${ui_android.own_folder()}/tasks.db", database_sqlite.Options {}), ui_android.Android } { tasks.begin()?; show() }
+        } catch { e => { std.sys.Stdio.eprintln("tasks: the database does not open: $e"); 1 } }
+    }
+}
+
+fn show() -> i32 needs { ui_android.Kit, ui_android.Views, ui_host.Platform, database.Database, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    let app = ui.window(tasks.start(), 0.0, 0.0, 1.0)
+    let line: ui_work.Line<tasks.Work, tasks.Msg> = ui_work.Line.new()
+    let ended = scope {
+        // One at a time, so that what was written last is what stays.
+        let crew = fork { line.serve(1, { w => tasks.work(w) }, { => ui_android.wake() }) }
+        let desk = line.desk()
+        let ended = try ui_android.run_with(mut app, mut desk) { _ => .None }
+        if desk.leave(ui_work.Patience {}) != .All { std.sys.Process.exit(1) }
+        crew.join_ok()
+        ended
+    }
+    line.close()
+    if ended is .Err(jni.Thrown { what }) { std.sys.Stdio.eprintln("tasks: $what"); 1 } else { 0 }
+}
+```
+
+`cmd/android/package.blood`:
+
+```blood
+/// The app on Android.
+Package {
+    name: "tasks_android"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "database", caps: [.Clock] }
+        Dep { name: "database_sqlite", allow_ffi: true, caps: [.Clock] }
+        Dep { name: "jni", allow_ffi: true }
+        Dep { name: "tasks", allow_ffi: true, caps: [.Clock] }
+        Dep { name: "ui" }
+        Dep { name: "ui_android", allow_ffi: true }
+        Dep { name: "ui_host" }
+        Dep { name: "ui_work" }
+    ]
+    caps: [.Clock, .Env, .Fs, .Process, .Scheduler, .Stdio]
+    ffi: Ffi { symbols: ["app_main"] }
 }
 ```
 

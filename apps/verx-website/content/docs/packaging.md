@@ -28,7 +28,7 @@ verx pack -t macos-arm64 --release           # dist/macos-arm64/tasks-1.0.0-maco
 | `ios-arm64`, `ios-sim-arm64` | `app`, `ipa` | macOS; Linux with Apple's SDKs |
 | `android-arm64` | `apk`, `aab` | macOS, Linux, Windows |
 | `windows-x64`, `windows-arm64` | `zip`, `msix`, `exe` | Windows; macOS and Linux with Microsoft's SDK |
-| `linux-x64`, `linux-arm64` | `deb`, `rpm`, `appimage`, `tar.gz` | macOS, Linux |
+| `linux-x64`, `linux-arm64` | `deb`, `rpm`, `appimage`, `tar.gz` | macOS, Linux, Windows |
 | `server`, `server-linux-x64` and others | `tar.gz` | See [servers](/docs/servers) |
 
 Several targets are separated with a comma: `-t macos-arm64,android-arm64`. `-f` chooses formats for one run. `verx doctor -t TARGET` lists what is missing on your computer.
@@ -44,15 +44,9 @@ Several targets are separated with a comma: `-t macos-arm64,android-arm64`. `-f`
 
 `app.icon` is a square PNG of at least 1024 × 1024 pixels. `verx` makes the sizes and formats for each system from it.
 
-## Add images and fonts
+## Add files
 
-```json
-"app": { "resources": "resources" }
-```
-
-`verx` generates a name for each image and font in this folder, and you use it in the code: `u.asset(tasks_assets.harbour, "w-24")`. If a file is missing, the app does not compile. `harbour@2x.png` and `harbour@3x.png` belong to the same image.
-
-For other files that the app reads at run time, list them under `app.assets`.
+Images and fonts go into the folder that `app.resources` names, and the code uses them by name: see [project structure](/docs/project-structure?at=images). Other files that the app reads at run time are listed under `app.assets`.
 
 ## Sign your app
 
@@ -74,7 +68,7 @@ Keep keys out of the repository. All of them are read from environment variables
 verx inspect dist/macos-arm64/tasks-1.0.0-macos-arm64.dmg
 ```
 
-This shows the id, the version, the permissions, and who signed it. It works for packages of every system, on every system.
+This shows the id, the version, the permissions, and who signed it. It works on every system, for the formats that [`verx inspect`](/docs/verx-commands?at=verx-inspect) lists; `.apk` and `.aab` are not among them yet.
 
 ## Make a beta that installs beside the release
 

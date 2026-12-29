@@ -62,7 +62,7 @@ Call services from the function that handles your commands (`todo.cmds`, on the 
 | [playing](/api/playing) | Now playing, media keys | |
 | [emblem](/api/emblem) | Number and progress on the app icon | Android |
 | [formats](/api/formats) | Numbers, money and dates for the user's region | |
-| [images](/api/images) | Decode and encode images | macOS and iOS use `hosts/apple/pictures` |
+| [images](/api/images) | Decode and encode images | macOS and iOS have it in the package `pictures` |
 | [pads](/api/pads) | Game controllers | |
 | [around](/api/around) | Devices and services in the local network (Bonjour) | |
 | [lasting](/api/lasting) | WebSockets and server-sent events, reconnected automatically | |

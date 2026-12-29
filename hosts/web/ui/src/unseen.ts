@@ -25,6 +25,15 @@ function inSight(e: Element, comesIn: number): boolean {
   return true
 }
 
+/** For `Ui.comes_near`, as `Scene.is_near` has it: in sight of what it scrolls in, or within half of that beside it. What does not scroll always is. */
+export function isNear(e: Element): boolean {
+  if (!e.checkVisibility()) return false
+  const s = scrollAround(e)
+  if (!s) return true
+  const { x, y, width, height } = boxIn(e, s), top = y - s.scrollTop, left = x - s.scrollLeft, w = s.clientWidth, h = s.clientHeight
+  return w > 0 && h > 0 && top <= h * 1.5 && top + height >= h * -0.5 && left <= w * 1.5 && left + width >= w * -0.5
+}
+
 const uidOf = (e: Element) => e.getAttribute('data-u') ?? ''
 /** The outermost list that `e` is in a row of. */
 function listAround(e: Element): Element | null {

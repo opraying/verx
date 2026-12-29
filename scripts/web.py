@@ -206,7 +206,23 @@ def pages(app, out):
     if app in TEXTS:
         run(sys.executable, '-B', TEXTS[app], out)
     run('blood', 'run', part(app, 'pages') or f'{app}/cmd/pages', '--', out)
+    if os.path.exists(out + '/cards.html'):
+        shared(app, out)
     return sorted(os.path.basename(p)[:-5] for p in glob.glob(out + '/*.html') if os.path.basename(p) != 'index.html')
+
+
+def shared(app, out):
+    """The pictures that are shown with its addresses. They take a browser and some seconds, so those of the same cards stay."""
+    kept = f'{ROOT}/.scratch/web/work/{app}.cards'
+    said = '\n'.join(mark(p) for p in (out + '/cards.html', out + '/cards.json', ROOT + '/scripts/web/cards.mjs'))
+    if os.path.isdir(out + '/cards') and os.path.exists(kept) and open(kept).read() == said:
+        for name in ('cards.html', 'cards.json'):
+            os.remove(f'{out}/{name}')
+        return
+    run('node', 'scripts/web/cards.mjs', out, f'{ROOT}/.scratch/web/test')
+    os.makedirs(os.path.dirname(kept), exist_ok=True)
+    with open(kept, 'w') as f:
+        f.write(said)
 
 
 def types(package):
@@ -261,10 +277,11 @@ class Files(http.server.SimpleHTTPRequestHandler):
     extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, '.wasm': 'application/wasm', '.js': 'text/javascript'}
 
     def send_head(self):
-        # An address in the app: the page is the same for all of them.
+        # An address in the app: the page that was written for it, that for what is not there, or the one that is the same for all.
         path = self.path.split('?')[0]
-        if '.' not in path.split('/')[-1] and not os.path.exists(self.translate_path(path)):
-            self.path = path + '.html' if os.path.exists(self.translate_path(path) + '.html') else '/'
+        if '.' not in path.split('/')[-1] and (path == '/' or not os.path.exists(self.translate_path(path))):
+            names = ((path.strip('/') or 'home').replace('/', '-'), path.strip('/'), '404')
+            self.path = next((f'/{n}.html' for n in names if n and os.path.exists(f'{self.directory}/{n}.html')), '/')
         return super().send_head()
 
     def end_headers(self):

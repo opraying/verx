@@ -1,12 +1,12 @@
-/// A cache that loads what it hasn't got, for several threads: those who ask for the same key at the same
-/// time share one load.
+/// A cache for several threads that loads missing values. Threads that request the same key at the same time share one
+/// load.
 ///
-/// It keeps its values in pkg `cache`. Within one thread take that directly: `Cache.get_or_insert_at`
-/// loads and keeps too, and has no locks.
+/// It uses the package `cache`. Within a single thread, use that directly: `Cache.get_or_insert_at` does the same
+/// without locks.
 namespace fx.loader
 
-/// Each thread has its own handle, from `share`, and gives it back with `release`. A `fork` can also borrow one.
-/// `X` is how a load can fail; for one that can't, it is `std.tasks.NoError`.
+/// A cache with keys `K`, values `V` and load errors `X`. If loading cannot fail, `X` is `std.tasks.NoError`. Each
+/// thread has its own handle, created with `share`. A `fork` can also borrow one.
 pub struct Loader<K, V, X> { priv inside: fx.lock.Lock<Inside<K, V, X>> }
 /// `fresh`: how long a value is as good as new, in ns; 0 for as long as it is kept. `turn` goes up when all of them are out of date.
 priv struct Inside<K, V, X> { kept: cache.Cache<K, Dated<V>>, fresh: u64, turn: u64, loading: Vec<Loading<K, V, X>>, gathering: Vec<Gathering<K, V, X>>, count: u64 }
@@ -21,14 +21,18 @@ priv struct Gathering<K, V, X> { id: u64, items: Vec<Loading<K, V, X>>, full: fx
 /// `Nothing`: it had no value for this key. `Lost`: whoever loaded was cancelled, which says nothing about the key.
 priv enum Loaded<V, X> { Got { result: Result<V, X> }, Nothing, Lost }
 
-/// How much it holds, and how long, is pkg `cache`'s `Config`: `cache.Config { max_entries: 500, ttl_ns: 60000000000 }`.
-/// With `fresh` a value is old after that time, and is still kept until `ttl_ns`: `try_show` gives it out while it loads a new one, and
-/// the others load as if there were none.
+/// Creates a cache. `config` sets its size and how long values are kept, such as `cache.Config { max_entries: 500,
+/// ttl_ns: 60000000000 }`.
+///
+/// After the time `fresh`, a value is out of date, but still kept until `ttl_ns`: `try_show` returns it while it loads
+/// a new one, and the other functions load it again.
 pub fn new<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(config: cache.Config, fresh: Option<std.time.Duration> = .None) -> Loader<K, V, X> fails { cache.Error } {
     let kept = cache.Cache.new<K, Dated<V>>(config)?
     Loader { inside: fx.lock.new<Inside<K, V, X>>(Inside { kept, fresh: match fresh { .Some(d) => std.num.max(d.ns, 1).to_u64(), .None => 0 }, turn: 0, loading: Vec.new_linear<Loading<K, V, X>>(), gathering: Vec.new_linear<Gathering<K, V, X>>(), count: 0 }) }
 }
+/// Creates a handle for another thread. Each handle has to be given back with `release`.
 pub fn Loader.share<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>) -> Loader<K, V, X> { Loader { inside: l.inside.share() } }
+/// Gives this handle back.
 pub fn Loader.release<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(move l: Loader<K, V, X>) {
     let Loader { inside } = move l
     match inside.release() {
@@ -39,11 +43,10 @@ pub fn Loader.release<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Stor
 priv fn over<K: std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(move x: Loading<K, V, X>) { let Loading { result, .. } = move x; result.release() }
 priv fn dissolve<K: std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(move g: Gathering<K, V, X>) { let Gathering { items, full, .. } = move g; full.release(); Vec.drain_with(move items) { move x => over<K, V, X>(move x) } }
 
-/// The value for `k`: kept, or else from `load`. A failure is not kept, but all who waited for that load get it.
-/// `load` runs outside of the lock. It must not ask this loader for the same key: that would wait forever.
+/// Returns the cached value for `k`, or loads it with `load`. An error is not cached, but all threads that waited for
+/// this load receive it. `load` must not request the same key from this loader, because it would wait forever.
 ///
-/// Fails when the scope around it is cancelled, while it waits or because `load` gave up for that. That is not a failure
-/// of the load: the others who waited for it load for themselves.
+/// Fails with `Cancelled` if the surrounding scope is cancelled. Other waiting threads then load the value themselves.
 pub fn Loader.try_get<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K, load: |K| -> Result<V, X>) -> Result<V, X> needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
     loop {
         let held = l.inside.take()
@@ -70,12 +73,12 @@ pub fn Loader.try_get<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Stor
         }
     }
 }
-/// Like `try_get`, when loading can't fail.
+/// Like `try_get`, for a `load` that cannot fail.
 pub fn Loader.get<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, std.tasks.NoError>, k: K, load: |K| -> V) -> V needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
     loop { if l.try_get(k, |x: K| -> Result<V, std.tasks.NoError> { .Ok(load(x)) })? is .Ok(v) { break v } }
 }
-/// The values for `keys`, in their order. `load` runs once, with those that are neither kept nor under way, each
-/// of them once, and gives what it found in any order. A key it has nothing for is None, and isn't kept.
+/// Returns the values for several keys, in the same order. `load` is called once with the missing keys and returns
+/// pairs in any order. A key without a result is `.None` and is not cached.
 pub fn Loader.try_get_all<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, keys: [K], load: |[K]| -> Result<Vec<(K, V)>, X>) -> Result<Vec<Option<V>>, X> needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
     let found: Map<K, V> = Map.new()
     let missing: Vec<K> = []
@@ -133,9 +136,9 @@ pub fn Loader.try_get_all<K: std.Eq + std.Hash + std.Clone + std.Portable + std.
     .Ok(out)
 }
 
-/// Like `try_get`, for a `load` that is as fast for many keys as for one, such as a query: waits `gather` for others who
-/// ask for other keys, and then loads them all at once, at most `most` at a time. The `load` of whoever came first is
-/// the one that runs. None: it had nothing for this key, and that isn't kept.
+/// Like `try_get`, but collects requests for different keys and loads them together, for example with one database
+/// query. It waits for the time `gather`, and loads at most `most` keys at once. Returns `.None` if `load` has no value
+/// for the key.
 ///
 /// `users.try_get_together(7, |ids: [i64]| -> Result<Vec<(i64, User)>, DbError> { find_users(ids) })`
 pub fn Loader.try_get_together<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K, load: |[K]| -> Result<Vec<(K, V)>, X>, gather: std.time.Duration = std.time.millis(2), most: u64 = 100) -> Result<Option<V>, X> needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
@@ -248,10 +251,10 @@ priv fn Loader.finish<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Stor
     l.inside.put(move held)
 }
 
-/// A value and how good it is. `old`: it is out of date. `wrong`: why there is no newer one, if that was tried just now.
+/// A cached value. `old` is set if it is out of date, and `wrong` has the error if loading a newer one just failed.
 pub struct Held<V, X> { pub value: V, pub old: bool = false, pub wrong: Option<X> = .None }
 
-/// What is kept for `k`, old or not. It loads nothing.
+/// Returns the cached value for `k`, even if it is out of date. It does not load.
 pub fn Loader.at_hand<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K) -> Option<Held<V, X>> needs { std.sys.Clock } {
     let held = l.inside.take()
     let now = std.sys.Clock.now()
@@ -259,9 +262,9 @@ pub fn Loader.at_hand<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Stor
     l.inside.put(move held)
     out
 }
-/// Like `try_get`, for who would rather see an old value than none: `shows` gets it at once, and then a new one is loaded and
-/// given back. All who ask for `k` at the same time get to see the old one, and share one load. If that fails, the old value is given
-/// back with why, and stays. Fails like `try_get` when there was none.
+/// Like `try_get`, but shows an outdated value while a new one is loading: `shows` receives the old one at once, and
+/// the new one is returned. If loading fails, the old value is returned with the error. Without an old value, it fails
+/// like `try_get`.
 ///
 /// ```blood
 /// let h = users.try_show(7, { id => find_user(id) }) { old => line.post(Msg.User(old, true), { => wake() }) }?   // in `work`
@@ -274,14 +277,14 @@ pub fn Loader.try_show<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Sto
         .Err(e) => match l.at_hand(k) { .Some(h) => .Ok(Held { value: h.value.clone(), old: h.old, wrong: if h.old { .Some(e) } else { .None } }), .None => .Err(e) }
     }
 }
-/// What is kept for `k` is old from now on, but not gone. A load under way was too early, and its value is not kept.
+/// Marks the value for `k` as out of date, but keeps it. The result of a running load is not cached.
 pub fn Loader.outdate<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K) needs { std.sys.Clock } {
     let held = l.inside.take()
     held.value.drop_loads(.Some(k.clone()))
     let _ = held.value.kept.with_get_mut_at(k, std.sys.Clock.now(), |mut d: Dated<V>| { d.old = true })
     l.inside.put(move held)
 }
-/// The same for all of them, as when the user comes back to the app.
+/// Marks all values as out of date, for example when the user returns to the app.
 pub fn Loader.outdate_all<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>) {
     let held = l.inside.take()
     held.value.drop_loads(.None)
@@ -289,34 +292,36 @@ pub fn Loader.outdate_all<K: std.Eq + std.Hash + std.Clone + std.Portable + std.
     l.inside.put(move held)
 }
 
-/// The value for `k` if it is kept and not old.
+/// Returns the value for `k` if it is cached and up to date.
 pub fn Loader.peek<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K) -> Option<V> needs { std.sys.Clock } {
     let held = l.inside.take()
     let v = held.value.good(k, std.sys.Clock.now())
     l.inside.put(move held)
     v
 }
-/// Keeps a value that you have from elsewhere. A load under way for `k` won't replace it.
+/// Caches a value. A running load for `k` does not replace it.
 pub fn Loader.set<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K, move v: V) needs { std.sys.Clock } {
     let held = l.inside.take()
     held.value.drop_loads(.Some(k.clone()))
     held.value.keep(k.clone(), move v, std.sys.Clock.now())
     l.inside.put(move held)
 }
-/// The next one who asks for `k` loads it again. Those who wait for a load under way still get its value.
+/// Removes the value for `k`, so that the next request loads it again. Threads that wait for a running load still
+/// receive its value.
 pub fn Loader.forget<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>, k: K) needs { std.sys.Clock } {
     let held = l.inside.take()
     held.value.drop_loads(.Some(k.clone()))
     let _ = held.value.kept.remove_at(k, std.sys.Clock.now())
     l.inside.put(move held)
 }
+/// Removes all values.
 pub fn Loader.forget_all<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>) {
     let held = l.inside.take()
     held.value.drop_loads(.None)
     held.value.kept.clear()
     l.inside.put(move held)
 }
-/// How many it holds, and how often it had what was asked for.
+/// Returns the number of entries, hits and misses.
 pub fn Loader.stats<K: std.Eq + std.Hash + std.Clone + std.Portable + std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(l: Loader<K, V, X>) -> cache.Stats { let held = l.inside.take(); let s = held.value.kept.stats(); l.inside.put(move held); s }
 priv fn Inside.is_old<K: std.Storable, V: std.Clone + std.Portable + std.Storable, X: std.Clone + std.Portable + std.Storable>(s: Inside<K, V, X>, d: Dated<V>, now: u64) -> bool { d.old || d.turn != s.turn || s.fresh > 0 && now >= d.at && now - d.at >= s.fresh }
 /// The value, unless it is old.

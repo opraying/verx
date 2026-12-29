@@ -90,4 +90,6 @@ The page *Particles* of the [gallery](/resources) is a complete example: 20,000 
 
 ## Where to go next
 
-The packages [webgpu](/api/webgpu) and [wgsl](/api/wgsl) in the reference.
+- [Performance](/docs/performance), if frames are late.
+- [Motion](/docs/motion): most animations need no shader.
+- The packages [webgpu](/api/webgpu) and [wgsl](/api/wgsl) in the reference.

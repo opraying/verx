@@ -2,25 +2,18 @@
 title: Tutorial 5: an icon and a release
 category: Tutorial
 order: 6
-description: Give the app an icon and an id, and package it for macOS and iOS.
+description: Give the app an icon, package it for each system, and sign it.
 ---
-In the last part the [task app](/docs/tutorial-tests) becomes something you can give to others: it gets an icon, an id of its own, and a disk image.
+In the last part the [task app](/docs/tutorial-tests) becomes something you can give to others: it gets an icon, and a package for each system.
 
 ## Step 1: Add an icon
 
-Put a square PNG of 1024 × 1024 pixels at `assets/icon.png`. Verx makes the sizes and formats of each system from it.
-
-Then name it in `verx.jsonc`, and use an id that belongs to you. The usual form is a domain you own, backwards:
+Put a square PNG of 1024 × 1024 pixels at `assets/icon.png`. Verx makes the sizes and formats of each system from it. Name it in the `app` part of `verx.jsonc`, and leave the rest of the file as it is:
 
 ```json
-{
-  "$schema": "https://github.com/opraying/verx-toolchain/releases/latest/download/verx.schema.json",
-  "schema_version": 1,
-  "app": {
-    "name": "Tasks", "slug": "tasks", "id": "org.example.tasks",
-    "version": "0.1.0", "build_number": 1, "icon": "assets/icon.png"
-  },
-  "entry": { "macos": "cmd/macos", "ios": "cmd/ios" }
+"app": {
+  "name": "Tasks", "slug": "tasks", "id": "org.example.tasks",
+  "version": "0.1.0", "build_number": 1, "icon": "assets/icon.png"
 }
 ```
 
@@ -28,23 +21,35 @@ Then name it in `verx.jsonc`, and use an id that belongs to you. The usual form 
 | --- | --- |
 | `name` | What people see below the icon |
 | `slug` | File names, such as `tasks-0.1.0-macos-arm64.dmg` |
-| `id` | How the system tells your app from others. Do not change it after the first release: to the system, that would be another app |
+| `id` | How the system tells your app from others. Do not change it after the first release: to the system, that would be another app. The entry packages for Linux and Windows contain it too |
 | `version` | What people see as the version |
 | `build_number` | Stores want a higher one with each upload |
 
-Thanks to `$schema`, an editor that knows JSON Schema completes the names of the fields and shows their descriptions. Check the file without building:
+Check the file without building:
 
 ```sh
 verx check
 ```
 
-## Step 2: Make a disk image
+## Step 2: Make a package
+
+On a Mac, make a disk image:
 
 ```sh
 verx pack -f dmg --release
 ```
 
 `--release` optimizes the code and removes debug symbols. The result is `dist/macos-arm64/tasks-0.1.0-macos-arm64.dmg`. Open it and drag the app to your Applications folder. It has your icon now.
+
+For the other systems, name the target:
+
+| System | Command | Result, in `dist/` |
+| --- | --- | --- |
+| Linux | `verx pack -t linux-x64 -f tar.gz --release` | `linux-x64/tasks-0.1.0-linux-x64.tar.gz` |
+| Windows | `verx pack -t windows-x64 -f zip --release` | `windows-x64/tasks-0.1.0-windows-x64.zip` |
+| Android | `verx pack -t android-arm64 -f apk --release` | `android-arm64/tasks-0.1.0-android-arm64.apk` |
+
+Most of them can be made on any computer; `verx doctor -t TARGET` says what yours is missing. [Packaging](/docs/packaging) lists all formats.
 
 See what is inside, who signed it, and what the app asks for:
 
@@ -53,6 +58,8 @@ verx inspect dist/macos-arm64/tasks-0.1.0-macos-arm64.dmg
 ```
 
 ## Step 3: Sign it
+
+Each system has its own rules for apps from the internet. This step is about macOS; the pages about [Windows](/docs/windows), [Android](/docs/android) and [iOS](/docs/ios) describe theirs, and Linux needs nothing.
 
 Without a certificate, the app is signed *ad hoc*: it runs on your Mac, and Gatekeeper blocks it on others. To distribute it, you need a membership in the Apple Developer Program and a certificate of the kind "Developer ID Application". With the certificate in your keychain, name it in an environment variable:
 
@@ -92,11 +99,10 @@ git tag v0.1.0
 
 ## What you have built
 
-An app with two pages, a database, tests, an icon and a package, in about 300 lines of Blood. The finished version is [`apps/tasks`](https://github.com/opraying/verx/tree/main/apps/tasks) in the repository of the framework, where it is compiled and tested with every change.
+An app with two pages, a database, tests, an icon and a package. The finished version is [`apps/tasks`](https://github.com/opraying/verx/tree/main/apps/tasks) in the repository of the framework, where it is compiled and tested with every change.
 
 Some things to try next:
 
 - **Search**: a second input that filters the list. [Recipes for data](/docs/recipes-data) shows how to debounce it.
 - **Sort by dragging**: `ui_kit.sortable`. See [recipes for input](/docs/recipes-input).
-- **Another system**: `verx new` has written an entry for Windows, Linux and Android too. The pages about [Windows](/docs/windows), [Linux](/docs/linux) and [Android](/docs/android) say what each needs.
 - **Your own colors**: [themes](/docs/themes).

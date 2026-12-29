@@ -6,19 +6,21 @@ description: Create a task app, write its state, and show a form and a list that
 ---
 In this tutorial you build **Tasks**, a small app with a list, a page for each task, storage in SQLite, tests, an icon and a packaged release. It has five parts, and each ends with an app that runs. You need [Verx installed](/docs/getting-started) and nothing else; Blood is explained as it comes up.
 
-Parts 1 and 2 work on macOS, Linux and Windows. From part 3 on, the entry packages are shown for macOS and iOS.
+It works on macOS, Linux and Windows. Where something differs between the systems, the text says so.
 
 The finished app is in the repository of the framework, in [`apps/tasks`](https://github.com/opraying/verx/tree/main/apps/tasks).
 
 ## Step 1: Create the project
 
 ```sh
-verx new tasks
+verx new tasks --name Tasks --id org.example.tasks
 cd tasks
 verx dev
 ```
 
-A window with a counter opens. Leave `verx dev` running: it rebuilds the app each time you save.
+A window with a counter opens. `--id` is how a system tells your app from others; for an app of your own, use a domain that belongs to you, written backwards.
+
+Leave `verx dev` running: it rebuilds the app each time you save.
 
 You will replace the counter, so empty `app/app_tests.blood` for now. Only its first line, `namespace tasks`, stays. Every file of a package begins with the same namespace, and files of one package see each other without imports.
 
@@ -114,7 +116,7 @@ namespace tasks
 fn list_page(m: Model, mut u: ui.Ui) -> Option<Msg> {
     let msg: Option<Msg> = .None
     u.scroll("size-full bg-background text-foreground") { mut u =>
-        u.col("w-full p-4 gap-4 pb-safe") { mut u =>
+        u.col("w-full p-4 gap-4 pt-safe pb-safe") { mut u =>
             if form(m.typed, mut u) is .Some(x) { msg = .Some(x) }
             if m.tasks.is_empty() {
                 let _ = ui_kit.empty_state(mut u, ui_kit.Empty { title: "Nothing to do", detail: "What you add is listed here.", icon: "check" })
@@ -148,13 +150,13 @@ fn row(t: Task, mut u: ui.Ui) -> Option<Msg> {
 
 - `u.item(key)` gives each row an identity, like `key` in React. When the list changes, a row keeps its focus and its state.
 - `Task { done, ..t.clone() }` is a copy of the task with another `done`.
-- `size-full`, `p-4`, `gap-4` and the rest are utility classes. `bg-background` and `border-line` are colors of the theme, which are different in light and dark mode. `pb-safe` leaves room for the home indicator of an iPhone.
+- `size-full`, `p-4`, `gap-4` and the rest are utility classes. `bg-background` and `border-line` are colors of the theme, which are different in light and dark mode. `pt-safe` and `pb-safe` keep clear of what covers the edges of a screen, such as the status bar and the home indicator of an iPhone.
 
 Save, and the window has the form with an empty list below it. Type "Water the plants" and press Return: the task appears. Check it off.
 
 ## Step 5: See it in the simulator
 
-Stop `verx dev` with Ctrl-C and start it for iOS. A simulator has to be running; `verx devices` lists them.
+On a Mac, stop `verx dev` with Ctrl-C and start it for iOS. It uses the simulator that is running, or starts one.
 
 ```sh
 verx dev -t ios-sim-arm64
@@ -166,6 +168,6 @@ The same code now runs in UIKit, with the keyboard of the iPhone. Nothing in `ap
 
 - A model, messages and an `update` that is the only place where state changes
 - A form and a list from [components](/docs/components) of `ui_kit`
-- An app that runs on a Mac and in the simulator
+- An app that runs on your computer, and on a Mac also in the simulator
 
 The tasks are gone when you close the window; that changes in part 3. First, each task gets a page of its own: [part 2, pages and navigation](/docs/tutorial-pages).
