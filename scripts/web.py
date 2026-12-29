@@ -3,7 +3,7 @@
 
     scripts/web.py build APP            the guest in cmd/web, or else in cmd/guest, of an app in apps/ or e2e/, what the page needs of ours, and index.html: .scratch/web/APP
     scripts/web.py serve APP [--port N] the same, and shows it on this machine only; by its own server if cmd/server writes pages
-    scripts/web.py pages APP            all its pages as html beside that, written by cmd/pages: a browser shows them before the app is there
+    scripts/web.py pages APP            all its pages as html beside that, written by cmd/pages: a browser shows them before the app is there. With --first divided, see docs/WEB_SIZE.md
     scripts/web.py types PACKAGE        writes kinds.gen.ts of a package that makes a control for the browser, by its main: docs/WEB_CONTROLS.md
     scripts/web.py test [--half with]   uses the gallery, stories, e2e/web and e2e/own_controls in a Chrome without a window; the other half,
                                         --half without, does so where it lacks what not every browser has
@@ -187,6 +187,8 @@ def too_heavy(app, out):
 
 # What writes the texts that an app's pages are made of.
 TEXTS = {'verx-website': 'scripts/site_docs.py'}
+# By which pages an app is divided when `pages APP --first` names none: one of each kind that somebody opens directly, and each guide that has a piece running in it.
+FIRST = {'verx-website': ['/', '/features', '/resources', '/studio-cloud', '/pricing', '/about', '/blog', '/api/ui_kit', *(f'/docs/{g}' for g in ('getting-started', 'app-model', 'layout', 'components', 'themes', 'motion', 'input', 'navigation', 'gpu', 'data'))]}
 
 
 def pages(app, out):
@@ -381,7 +383,9 @@ def main():
         c.add_argument('--first', nargs='+', default=[], metavar='/ADDRESS', help='divide the Wasm: what these pages need is loaded first, the rest after it (needs Chrome)')
         if name == 'serve':
             c.add_argument('--port', type=int, default=4180)
-    commands.add_parser('pages').add_argument('app')
+    c = commands.add_parser('pages')
+    c.add_argument('app')
+    c.add_argument('--first', nargs='*', metavar='/ADDRESS', help='as with build; without an address by those that this script knows for the app')
     commands.add_parser('types').add_argument('package')
     commands.add_parser('test').add_argument('--half', choices=('with', 'without'), help='only in a browser that has all it needs, or only in one that lacks what is new')
     commands.add_parser('check')
@@ -394,7 +398,7 @@ def main():
         elif a.command == 'types':
             print('written' if types(a.package) else 'as it was')
         elif a.command == 'pages':
-            print(f"{len(pages(a.app, build(a.app)))} pages")
+            print(f"{len(pages(a.app, build(a.app, FIRST.get(a.app, []) if a.first == [] else a.first or [])))} pages")
         else:
             out = build(a.app, a.first, a.release)
             if a.command == 'serve' and writes_pages(a.app):

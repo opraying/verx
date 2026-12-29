@@ -6,14 +6,7 @@ description: Say how something moves once, in its classes, and each system plays
 ---
 Motion is said where the look is said. A box that has `transition` goes from its old look to the new one; nobody starts an animation or stops it.
 
-```blood whole
-namespace switchy
-
-pub fn switchy(mut u: ui.Ui, on: bool) -> bool {
-    u.pressable("w-14 h-8 p-1 rounded-full transition-colors duration-200 ${if on { "bg-primary" } else { "bg-panel" }}") { mut u =>
-        u.col("w-6 h-6 rounded-full bg-white shadow transition-transform duration-200 ease-out ${if on { "translate-x-6" } else { "" }}") { _u => () }
-    }
-}
+```blood live switchy
 ```
 
 If it is pressed again on the way, it turns round where it is. A spring keeps the speed it had.
@@ -22,10 +15,7 @@ If it is pressed again on the way, it turns round where it is. A spring keeps th
 
 `starting:` is where a thing begins when it appears, `leaving:` where it ends when it is no longer declared. The framework keeps it on the screen until it is through. Until then it takes no room, and cannot be pressed.
 
-```blood
-if m.open {
-    u.col("transition-[opacity,transform] duration-200 ease-out starting:opacity-0 starting:translate-y-2 leaving:opacity-0") { mut u => … }
-}
+```blood live coming
 ```
 
 What appears together can come in one after the other. Say it of the box around it:
@@ -40,11 +30,19 @@ What appears together can come in one after the other. Say it of the box around 
 
 ## One thing in two places
 
+Press a cover, and press it again:
+
+```blood live twice
+```
+
 `u.shared("cover 7")` gives a thing a name. When it is gone in one place and declared in another, it flies there: a picture from a list into its page. `u.zooms_to` and `u.zooms_from` do that with a whole page, out of the tile it was opened from.
 
 ## By hand
 
-A gesture has no duration: what is in the hand is where the hand is. When it lets go, `u.carried` hands its speed over to the motion that follows.
+A gesture has no duration: what is in the hand is where the hand is. When it lets go, `u.carried` hands its speed over to the motion that follows. Throw it:
+
+```blood live spring
+```
 
 `u.follow_scroll` ties a look to how far something is scrolled, for headers that shrink. The system does that by itself, without a turn of the app for each frame.
 

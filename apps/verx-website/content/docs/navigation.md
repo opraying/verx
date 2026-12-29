@@ -59,6 +59,11 @@ test "a link opens its page, with a way back" {
 }
 ```
 
+A smaller one, that runs here in a part of this page:
+
+```blood live mail
+```
+
 Three things are apart from each other: the pages, which are an enum; where the user is, a value named `Nav` in the model; and how it is shown, which `ui_nav` decides for the system it is on.
 
 ## Pages

@@ -5,6 +5,8 @@
     scripts/site_docs.py examples       checks every example of the guides that says it is whole, with blood
     scripts/site_docs.py check          the tests of this file, that no link of a page leads nowhere, and that every symbol is what blood says it is, for some of them
 
+A fence `blood live NAME` in a guide has nothing in it: there runs apps/verx-website/pieces/NAME.blood, with its own source below it. A new one is named in pieces.blood there too.
+
 The reference is read from the sources: "///" and "pub". blood show knows the same, but takes minutes for the first symbol, and there are thousands.
 """
 import glob
@@ -551,6 +553,49 @@ def bindings_page():
     return '\n'.join(out)
 
 
+PIECES = ROOT + '/apps/verx-website/pieces'
+WIDE = 104
+
+
+def piece(name):
+    """The code of a piece that runs in a guide, as the reader sees it: its file without the lines about it and its namespace. What is shown is what runs, for there is only one."""
+    path = f'{PIECES}/{name}.blood'
+    if not os.path.exists(path):
+        sys.exit(f'site_docs: there is no piece {name}: {os.path.relpath(path, ROOT)}')
+    with open(path, encoding='utf-8') as f:
+        text = f.read()
+    m = re.match(r'(?:///.*\n)+namespace verx_website_pieces\.' + name + r'\n+', text)
+    if not m or '```' in text:
+        sys.exit(f'site_docs: {os.path.relpath(path, ROOT)}: a piece begins with a comment and `namespace verx_website_pieces.{name}`, and has no fence of Markdown in it')
+    return text[m.end():].rstrip()
+
+
+LIVE = re.compile(r'^```blood live (\w+)\n```$', re.M)
+
+
+def with_pieces(text):
+    """`blood live NAME` with its code, under the word that the app knows it by: `LIVE` in apps/verx-website/app/markdown_view.blood."""
+    return LIVE.sub(lambda m: f'```blood:{m[1]}\n{piece(m[1])}\n```', text)
+
+
+def pieces_wrong():
+    """A piece that no guide shows, one that the app does not know, one that is shown twice: its state would be one for both."""
+    with open(PIECES + '/pieces.blood', encoding='utf-8') as f:
+        known = re.findall(r'"(\w+)"', re.search(r'const NAMES[^=]*= \[(.*?)\]', f.read(), re.S)[1])
+    shown, out = [], []
+    for path in sorted(glob.glob(CONTENT + '/*/*.md')):
+        text = head(path)[1]
+        here = LIVE.findall(text)
+        shown += here
+        if len(here) != text.count('```blood live'):
+            out.append(f'{path}: a fence `blood live NAME` has nothing in it: the code comes from the piece')
+    # So much is seen without scrolling sideways.
+    out += [f'the piece {n}: a line has more than {WIDE} signs: {l.strip()}' for n in sorted(set(shown)) for l in piece(n).split('\n') if len(l) > WIDE]
+    files = [os.path.basename(p)[:-6] for p in glob.glob(PIECES + '/*.blood') if not p.endswith(('_tests.blood', '/pieces.blood', '/package.blood'))]
+    out += [f'the piece {n}: {why}' for n in sorted({*known, *files, *shown}) for why, bad in (('NAMES in pieces.blood does not have it', n not in known), ('it has no file', n not in files), ('no guide shows it', n not in shown), ('it is shown twice', shown.count(n) > 1)) if bad]
+    return out
+
+
 def head(path):
     """The head of a file of content, and what is below it."""
     with open(path, encoding='utf-8') as f:
@@ -574,7 +619,7 @@ def contents():
         items = sorted((x for x in read if x[1]['category'] == c), key=lambda x: int(x[1]['order']))
         guides.append({'title': c, 'items': [{'slug': s, 'title': h['title'], 'about': h['description'], 'parts': []} for s, h, _ in items]})
         for s, h, body in items:
-            pages[f'docs/{s}'] = f'# {h["title"]}\n\n{h["description"]}\n\n{re.sub(r"^```blood whole.*$", "```blood", body, flags=re.M)}\n'
+            pages[f'docs/{s}'] = f'# {h["title"]}\n\n{h["description"]}\n\n{with_pieces(re.sub(r"^```blood whole.*$", "```blood", body, flags=re.M))}\n'
             found.append(('guide', h['title'], c, f'/docs/{s}', first(h['description'], 110)))
             found += [('heading', text, h['title'], f'/docs/{s}?at={at}', '') for _, text, at in anchors(pages[f'docs/{s}'])]
     posts = {}
@@ -778,7 +823,7 @@ def check():
     sample()
     sample_consts()
     pages, said, found = contents()
-    wrong = [f'leads nowhere: {x}' for x in lost(pages)]
+    wrong = [f'leads nowhere: {x}' for x in lost(pages)] + pieces_wrong()
     own = {name: {at for _, _, at in anchors(text)} for name, text in pages.items()}
     for kind, title, _, at, _ in found:
         place, _, place_in = at[1:].partition('?at=')

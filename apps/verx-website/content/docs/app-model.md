@@ -13,6 +13,11 @@ An app is a value that can draw itself. It says what is on the screen for the st
 | `view` | The model as an interface. It answers with at most one message |
 | `update` | The model after a message, and what is to be done |
 
+All four, in an app that is one number. It runs here, and the code below it is the code that runs.
+
+```blood live counter
+```
+
 ## View
 
 `view` runs again whenever the model has changed. It declares the whole interface each time, and the framework finds what is different and hands only that to the system. So there is nothing to keep in step by hand: no node to look up, no listener to take away.
@@ -82,36 +87,10 @@ It lives as long as the component is declared. What must outlive the screen, or 
 
 A search that is running, a page that is loading: the model says that it is wanted, and as long as it says so, the work goes on.
 
-```blood whole
-namespace finder
-
-@derive(crossing.Wire)
-pub enum Work { Find(str) }
-pub enum Msg { Type(str), Found(Vec<str>) }
-pub struct Model { query: str = "", found: Vec<str> = [] }
-
-impl ui.Component<Msg, (), Work> for Model {
-    fn view(m: Model, mut u: ui.Ui) -> Option<Msg> {
-        let msg: Option<Msg> = .None
-        u.col("p-6 gap-3") { mut u =>
-            if ui_kit.input(mut u, m.query, ui_kit.Input { label: "Search" }) is .Some(text) { msg = .Some(.Type(text)) }
-            for line in m.found { u.text(line, "text-sm") }
-        }
-        msg
-    }
-
-    fn update(mut m: Model, move msg: Msg, mut _todo: ui_host.Todo<(), Work>) {
-        match move msg { .Type(text) => m.query = text, .Found(all) => m.found = all }
-    }
-
-    fn wants(m: Model) -> Vec<ui_work.Job<Work>> {
-        if m.query.is_empty() { return [] }
-        [ui_work.Job { key: "find ${m.query}", cmd: Work.Find(m.query.clone()) }]
-    }
-}
+```blood live finder
 ```
 
-After each turn the keys are compared. A new key begins, a key that is gone is stopped. So when somebody types on, the search for the old words stops by itself, and its answer cannot come late and take the place of the new one.
+The answer comes when nobody has typed for 400 milliseconds. After each turn the keys are compared. A new key begins, a key that is gone is stopped. So when somebody types on, the search for the old words stops by itself, and its answer cannot come late and take the place of the new one.
 
 ## Who does the work
 

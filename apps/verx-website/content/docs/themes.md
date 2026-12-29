@@ -44,6 +44,9 @@ The second word of `t.window` is whether it is dark; `.None` leaves it to the sy
 | `adwaita` | GNOME |
 | `8bit`, `cartridge`, `tokyo90s` | Games and screens of long ago |
 
+```blood live skins
+```
+
 Those that look like a system, and the default one, take the accent color that the user has chosen in the settings of the system. `following(.No)` turns that off, for an app with a color of its own.
 
 ## Tokens

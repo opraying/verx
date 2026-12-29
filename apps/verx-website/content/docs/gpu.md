@@ -68,4 +68,7 @@ provide { ui_appkit.AppKit, std.Log.Null, webgpu_bgpu.Kit, webgpu_bgpu.Native, u
 
 macOS, iOS, Android, Windows and Linux. Not in a browser yet: `u.has_gpu()` is false there. On Linux each picture is copied from the GPU to the window, since GTK has no place for a picture of somebody else.
 
-For charts and drawings that need no shader there is `u.canvas`, which draws lines, shapes and text on every system, also in a browser.
+For charts and drawings that need no shader there is `u.canvas`, which draws lines, shapes and text on every system, also in a browser. This line is one, and `u.going` takes it from one shape to the next:
+
+```blood live wave
+```
