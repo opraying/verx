@@ -8,7 +8,7 @@
 import { again, type Early, keep } from './early.ts'
 import { type Inside, inside } from './ground.ts'
 import { memory } from './history.ts'
-import type { Marks } from './marks.ts'
+import { type Marks, UNMARKED } from './marks.ts'
 import { ended, type Page } from './page.ts'
 import { start } from './start.ts'
 
@@ -61,7 +61,7 @@ class BloodApp extends HTMLElement {
     const at = this.getAttribute('at') ?? '/', asks = new AbortController()
     if (SERVED && !ground.late) void this.#ask(new URL(at.replace(/^\/+/, ''), files), ground, AbortSignal.any([asks.signal, ends.signal]))
     // Once the app is there it shows itself sooner than any server.
-    start(() => { asks.abort(); return ground }, files, this.getAttribute('app') ?? 'app.wasm', memory(at, here => this.dispatchEvent(new CustomEvent('here', { detail: here, bubbles: true }))), '/', this.hasAttribute('src') ? {} : MARKS).then(({ page }) => {
+    start(() => { asks.abort(); return ground }, files, this.getAttribute('app') ?? 'app.wasm', memory(at, here => this.dispatchEvent(new CustomEvent('here', { detail: here, bubbles: true }))), '/', this.hasAttribute('src') ? UNMARKED : MARKS).then(({ page }) => {
       this.page = page
       void page.styled.then(() => ground.taken())
       const now = this.getAttribute('at')

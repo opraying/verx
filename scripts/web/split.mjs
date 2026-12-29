@@ -251,14 +251,18 @@ if (process.argv[1].endsWith('split.mjs')) {
   const [, , folder, scratch, program, ...asked] = process.argv, groups = asked.map(a => a.split(',')), addresses = groups.flat(), files = ['app.wasm', 'web_kit.wasm'], whole = Object.fromEntries(files.map(n => [n, readFileSync(folder + '/' + n)]))
   if (!addresses.length) { for (const n of files) writeFileSync(folder + '/' + n, named(whole[n])); process.exit() }
   const lists = await ran(folder, scratch, addresses, Object.fromEntries(files.map(n => [n, telling(whole[n])])), program === '-' ? null : program)
+  // For the pages that are written beforehand: each asks for its part from the beginning.
+  const parts = {}
   for (const n of files) {
     const { first, files: others, addresses, stands } = split(whole[n], lists[n], groups)
     // A browser makes no larger one at once on the thread of the page, and that has to be possible if something of it is wanted before it is there.
     if (others.some(o => o.length > 8 << 20)) throw new Error(`${n}: one of its parts is larger than 8 MB`)
     writeFileSync(folder + '/' + n, first)
     others.forEach((o, i) => writeFileSync(`${folder}/${n.replace('.wasm', '')}.${i}.wasm`, o))
+    parts[n] = others.map((o, i) => ({ pages: [addresses[i] ?? []].flat(), mark: markOf(o) }))
     const own = others.filter((_, i) => addresses[i] !== null).map(o => o.length >> 10).sort((a, b) => a - b)
     console.log(`${n}: ${first.length >> 10} KB for all, with ${stands} that stand for others; ${own.length ? `for ${own.length} pages or groups of them from ${own[0]} to ${own.at(-1)} KB, most of them under ${own[Math.floor(own.length * 0.8)] + 1}; ` : ''}the rest ${addresses.at(-1) === null ? others.at(-1).length >> 10 : 0} KB`)
   }
+  writeFileSync(folder + '/parts.json', JSON.stringify(parts))
   process.exit()
 }
