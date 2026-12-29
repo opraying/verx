@@ -4,6 +4,7 @@
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [Text.Encoding]::UTF8
 $out = "out\updates"
+$verx = if ($env:VERX) { $env:VERX } else { "$PSScriptRoot\verx.exe" }
 # A path as people have them, and not below TEMP: that is where the Explorer runs what is still in a zip.
 $dir = Join-Path $PSScriptRoot ("updates trial " + [char]0xE9 + [char]0x6F22)
 $place = "$dir\Updates Trial"
@@ -19,7 +20,7 @@ function Runs { @(Get-Process | Where-Object { $_.Path -and $_.Path.StartsWith($
 function Forget { $k = Get-Item $list -ErrorAction SilentlyContinue; if ($k) { foreach ($n in $k.GetValueNames()) { if ($n.StartsWith("Finish the update by ") -and $n.Contains("updates trial")) { Remove-ItemProperty -LiteralPath $list -Name $n } } } }
 function End-All { Runs | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep 1; Forget; Remove-Item -Recurse -Force -LiteralPath $dir -ErrorAction SilentlyContinue }
 function Reminder { $k = Get-Item $list -ErrorAction SilentlyContinue; if ($k) { foreach ($n in $k.GetValueNames()) { if ($n.StartsWith("Finish the update by ") -and $n.Contains("updates trial")) { $k.GetValue($n) } } } }
-function Verx($words) { & "$out\verx.exe" @words; if ($LASTEXITCODE) { Wrong "verx $words" } }
+function Verx($words) { & $verx @words; if ($LASTEXITCODE) { Wrong "verx $words" } }
 function Serve($number) { Remove-Item "$dir\server\*"; Copy-Item "$out\$number\*" "$dir\server" }
 # Starts the app, and waits until its log says so many times that a version ends by itself, and nobody runs any more.
 function Open-App($ends, $word = "") {
@@ -41,8 +42,6 @@ function Number { (Get-Content -Raw -LiteralPath "$place\updates.json" | Convert
 End-All
 if (Test-Path $out) { Remove-Item -Recurse -Force $out }
 New-Item -ItemType Directory -Force $out, "$dir\server" | Out-Null
-& blood build verx.main -o "$out\verx.exe"
-if ($LASTEXITCODE) { Wrong "verx is not built" }
 Verx @("pack", "-C", "e2e/updates", "--variant", "one", "--release", "-t", "windows-x64", "-f", "exe", "-o", "$out/one")
 foreach ($n in @(2, "two"), @(3, "three"), @(4, "four"), @(5, "five")) {
     Verx @("release", "--app", "-C", "e2e/updates", "--variant", $n[1], "-t", "windows-x64", "--number", $n[0], "--key-env", "UPDATES_TRIAL_KEY", "-o", "$out/$($n[0])")

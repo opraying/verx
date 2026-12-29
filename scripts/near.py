@@ -6,7 +6,7 @@
     scripts/near.py --list                             the packages that are there
 
 Blood reads the whole workspace again after many changes, whatever is asked for, and more than a third of ours is bindings, which nothing
-in core, ui, guest and toolchain leads to. The copy is in .scratch/near and is brought up to date each time; what Blood has built for it
+in core, ui and guest leads to. The copy is in .scratch/near and is brought up to date each time; what Blood has built for it
 stays. Names of packages that are not there are refused: those are for `blood` itself, in the checkout.
 """
 import fcntl, glob, os, re, shutil, subprocess, sys

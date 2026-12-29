@@ -244,7 +244,7 @@ BINDINGS = os.path.join(ROOT, "bindings", "windows")
 UPPER = os.path.join(ROOT, "hosts", "windows")
 SHARED = [places.place(ROOT, n) for n in ("colors", "platform", "fabric", "reactive", "reconciler", "taffy", "tailwind", "ui_core", "pixels", "ui_motion", "ui_work", "clipboard", "file_panel", "notices", "outward", "playing", "emblem", "webgpu", "device", "formats", "images", "identity", "location", "permissions", "sounds", "spoken", "pads", "around", "ui", "ui_host", "ui_pictures", "ui_windows", "canvas_trial", "http_trial", "lasting_trial", "updates", "app_updates")]
 # What is brought over there, and replaced each time.
-FOLDERS = ["apps", "e2e", "probes", "bindings", "caps", "core", "data", "fx", "fx_sys", "graphics", "guest", "hosts", "programs", "server", "ui", "vendor", "gen", "toolchain"]
+FOLDERS = ["apps", "e2e", "probes", "bindings", "caps", "core", "data", "fx", "fx_sys", "graphics", "guest", "hosts", "programs", "server", "ui", "vendor", "gen"]
 
 
 def twin():
@@ -471,22 +471,28 @@ def fetch_back(name, to):
     subprocess.run(["scp", "-q", "-r", "-o", "BatchMode=yes", host() + ":" + THERE.replace("\\", "/") + "/" + name, to], check=True)
 
 
+def verx_there():
+    """verx for Windows: the program that VERX_WINDOWS names, or that of the newest release of verx-toolchain."""
+    if os.environ.get("VERX_WINDOWS"):
+        return os.environ["VERX_WINDOWS"]
+    to = os.path.join(WORK, "verx")
+    shutil.rmtree(to, ignore_errors=True)
+    os.makedirs(to)
+    subprocess.run(["gh", "release", "download", "--repo", "opraying/verx-toolchain", "--pattern", "verx-windows-x64.tar.gz", "--dir", to], check=True)
+    subprocess.run(["tar", "-xzf", os.path.join(to, "verx-windows-x64.tar.gz"), "-C", to, "verx.exe"], check=True)
+    return os.path.join(to, "verx.exe")
+
+
 def updates():
     """verx over there makes the versions of e2e/updates, and scripts/windows/updates.ps1 has the app go through them."""
-    known, verx, open_ = near.packages(), [], ["verx"]
-    while open_:
-        name = open_.pop()
-        if name in known and known[name][0] not in verx:
-            verx.append(known[name][0])
-            open_ += known[name][1]
-    trial = "e2e/updates"
-    sync(more=[p for p in verx if p not in SHARED] + [trial + "/app", trial + "/cmd/windows"])
+    trial, verx = "e2e/updates", verx_there()
+    sync(more=[trial + "/app", trial + "/cmd/windows"])
     # verx looks whether all that verx.jsonc names is there, and packs only what it is asked for.
     os.makedirs(os.path.join(COPY, trial, "cmd", "macos"), exist_ok=True)
     for name in ("verx.jsonc", "updates.keys", "cmd/macos/package.blood"):
         shutil.copy(os.path.join(ROOT, trial, name), os.path.join(COPY, trial, name))
     send_all()
-    send(os.path.join(ROOT, "scripts", "windows", "updates.ps1"))
+    send(os.path.join(ROOT, "scripts", "windows", "updates.ps1"), verx)
     return there(FETCH + f"powershell -NoProfile -ExecutionPolicy Bypass -File {THERE}\\updates.ps1")
 
 

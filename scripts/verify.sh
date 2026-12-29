@@ -43,9 +43,9 @@ done
 # What verx.jsonc of an app says, and what verx wrote from it: pictures, fonts, services for guests.
 echo "== apps"
 mkdir -p .scratch
-blood build verx.main -o .scratch/verify-verx
+verx="$(sh "$root/scripts/verx.sh")"
 for m in apps/*/verx.jsonc probes/*/verx.jsonc; do
-  .scratch/verify-verx check -m "$m" > .scratch/verify-verx.txt || { echo "$m"; cat .scratch/verify-verx.txt; exit 1; }
+  "$verx" check -m "$m" > .scratch/verify-verx.txt || { echo "$m"; cat .scratch/verify-verx.txt; exit 1; }
 done
 
 # What is only for Android is not in workspace.blood, so nothing above has seen it. This needs no device.
