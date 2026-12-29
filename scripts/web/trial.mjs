@@ -404,6 +404,17 @@ const tests = {
     await js(`(e => { const d = new DataTransfer(); d.items.add(new File([], 'Docs')); const r = e.getBoundingClientRect(); e.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, composed: true, dataTransfer: d, clientX: r.x + 5, clientY: r.y + 5 })) })(${named('Place')})`)
     await until(said + ".includes('A.txt:1 b.txt:2 Old/.')")
   },
+  async 'more is asked for when the end comes near, once for each end'() {
+    await load(url + 'near'); await at('/near', 'Near')
+    const list = "[...document.querySelectorAll('#app [aria-label=\"Rows\"]')].at(-1)", rows = () => js(`${list}.textContent.match(/Row/g).length`), to = y => js(`${list}.scrollTo({ top: ${y}, behavior: 'instant' })`)
+    assert.equal(await rows(), 20); await to(80); await sleep(200); assert.equal(await rows(), 20)
+    await to(130); await until(`${list}.textContent.includes('Row 39')`); await sleep(200); assert.equal(await rows(), 40)
+  },
+  async 'with one popover open a press on the button of another opens that one'() {
+    await press(button('Left')); await until("document.querySelector('#app [popover]')?.textContent === 'It is Left'"); await sleep(300)
+    await press(button('Right')); await until("[...document.querySelectorAll('#app [popover]:not([data-leaving])')].map(e => e.textContent).join() === 'It is Right'"); await sleep(300)
+    await press(button('Right')); await until("!document.querySelector('#app [popover]:not([data-leaving])')")
+  },
   async 'what lies beside something without a box of its own is beside what is in it, or around it'() {
     await load(url + 'boxes'); await at('/boxes', 'Boxes')
     const of = name => box(`document.querySelector('#app [aria-label="${name}"]')`)
