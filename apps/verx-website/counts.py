@@ -12,7 +12,8 @@ def lines(*command):
 def found(pattern, *where): return len(lines('grep', '-hE', pattern, '--', *where))
 
 # The examples of docs/blood_issues and what the generators are made of are no part of the framework.
-packages = [p for p in lines('ls-files', '*/package.blood') if not p.startswith(('docs/', 'gen/', 'vendor/'))]
+APART = ('docs/', 'gen/', 'vendor/')
+packages = [p for p in lines('ls-files', '*/package.blood') if not p.startswith(APART)]
 bindings = [p for p in packages if p.startswith('bindings/')]
 systems = ['apple', 'windows', 'linux', 'android']
 bound = {s: found('^pub fn ', f'bindings/{s}') for s in systems}
@@ -22,7 +23,7 @@ namespace verx_website
 
 const PACKAGES: i64 = {len(packages) - len(bindings)}
 const BINDINGS: i64 = {len(bindings)}
-const TESTS: i64 = {found('^test "', '.')}
+const TESTS: i64 = {found('^test "', '*.blood', *(f':!{x}' for x in APART))}
 const ICONS: i64 = {icons}
 /// The functions of the bindings, for each of the systems.
 const BOUND: [(str, i64); 4] = [{', '.join(f'("{n}", {bound[s]})' for n, s in [('Apple', 'apple'), ('Windows', 'windows'), ('Android', 'android'), ('Linux', 'linux')])}]
