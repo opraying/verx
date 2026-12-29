@@ -1,9 +1,7 @@
-# blood-objc workspace rules
+# verx workspace rules
 
-Independent Blood-side Objective-C binding workspace. This directory is a standalone
-project — it is not part of `mbt-platforms` (no scratchpad/proofs contract here) and
-must not modify `mbt-objc2` or `mbt-platforms`: both are frozen, only for reference, and
-nothing here reads from them.
+Apps in Blood for every system: the UI, the bindings, the interpreter for guests and the tools. It stands alone: nothing here reads from another
+repository. The MoonBit versions (`mbt-*`) are given up; do not port from them or change them.
 
 ## Layout invariants
 
