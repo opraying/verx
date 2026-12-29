@@ -152,7 +152,7 @@ export class Dom {
     // Its rules are not there yet. It looks as it did, by those of the server for example, rather than like nothing.
     if (was.class && s.attrs.class?.split(' ').at(-1) === LACKS) s = { ...s, attrs: { ...s.attrs, class: was.class } }
     // When a picture is asked for is up to whoever wrote the page: `ui/html/element.blood`.
-    for (const k in was) if (!(k in s.attrs) && k !== 'loading') { e.removeAttribute(k); this.#note(e, `${k} is too much`) }
+    for (const k in was) if (!(k in s.attrs) && k !== 'loading' && k !== 'fetchpriority') { e.removeAttribute(k); this.#note(e, `${k} is too much`) }
     for (const k in s.attrs) if (was[k] !== s.attrs[k]) { if (!s.attrs[k]!.startsWith('blob:')) this.#note(e, `${k} is ${was[k] ?? 'missing'}, and here ${s.attrs[k]}`); e.setAttribute(k, s.attrs[k]!) }
     this.#was.set(e, s)
   }
