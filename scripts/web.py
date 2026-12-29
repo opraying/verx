@@ -185,11 +185,17 @@ def too_heavy(app, out):
     return [f'{app}: {what}: {n:.0f} KB, and scripts/web/sizes.tsv allows {m}' for what, n, m in zip(('before a page goes', 'in all'), now, most) if n > m]
 
 
+# What writes the texts that an app's pages are made of.
+TEXTS = {'verx-website': 'scripts/site_docs.py'}
+
+
 def pages(app, out):
     """Its pages as html beside it, and their names."""
     for old in glob.glob(out + '/*.html'):
         if os.path.basename(old) != 'index.html':
             os.remove(old)
+    if app in TEXTS:
+        run(sys.executable, '-B', TEXTS[app], out)
     run('blood', 'run', part(app, 'pages') or f'{app}/cmd/pages', '--', out)
     return sorted(os.path.basename(p)[:-5] for p in glob.glob(out + '/*.html') if os.path.basename(p) != 'index.html')
 
