@@ -11,6 +11,7 @@ import { at, type Marks } from './marks.ts'
 import { Page, type Told } from './page.ts'
 import { Rest } from './rest.ts'
 import { Style } from './style.ts'
+import { filed } from './late.ts'
 import { type Languages, NONE, prefers } from './languages.ts'
 import { Thread } from './thread.ts'
 
@@ -40,6 +41,7 @@ export async function start(where: () => Ground | Promise<Ground>, files: URL, a
   await Promise.all([rest?.page(), restOfKit?.page()])
   for (const r of [rest, restOfKit]) if (r && !r.loading) r.loads(new Thread(work))
   const ground = await where()
+  await filed(ground.late)
   // After the page is read: a server may have said them.
   fonts(assets.fonts)
   const turn: Turn = { waits: false, ring() {}, ends: ground.ends }

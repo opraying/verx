@@ -194,6 +194,9 @@ def pages(app, out):
     for old in glob.glob(out + '/*.html'):
         if os.path.basename(old) != 'index.html':
             os.remove(old)
+    # The answers that pages carry beside them: ui_site.write_done.
+    shutil.rmtree(out + '/said', ignore_errors=True)
+    os.makedirs(out + '/said')
     if app in TEXTS:
         run(sys.executable, '-B', TEXTS[app], out)
     run('blood', 'run', part(app, 'pages') or f'{app}/cmd/pages', '--', out)
@@ -344,6 +347,7 @@ def check():
     run('tsc', '-p', HOST)
     run('node', 'scripts/web/torn.mjs')
     run('node', 'scripts/web/languages.mjs')
+    run('node', 'scripts/web/filed.mjs')
     run('node', 'scripts/web/toil.mjs')
     run('node', 'scripts/web/pads.mjs')
     # What runs a server that is Wasm, and the entries of one, for Node, Bun and Cloudflare.

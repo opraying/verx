@@ -1,7 +1,7 @@
 // What a server says after a page that it sent: how the jobs of the page came out. The script that hears it, and changes the page until the app is here, is in
 // ui/html/document.blood.
 
-export interface Said { key: string, now: number, here: boolean, answer: string | null, more: string[] }
+export interface Said { key: string, now: number, here: boolean, answer: string | null, more: string[], /** Where the bytes of the answer are, if they are not in the page. */ file?: string | null, bytes?: Uint8Array }
 export interface Heard { keys: string[], said: Said[], over: boolean, taken: boolean, hear: (() => void) | null }
 
 export class Late {
@@ -33,4 +33,16 @@ export class Late {
     return said < 0 ? !!from?.keys.includes(key) && !this.over : said >= this.#at
   }
 }
-export const bytes = (s: Said): Uint8Array | null => s.answer === null ? null : Uint8Array.from(atob(s.answer), c => c.charCodeAt(0))
+export const bytes = (s: Said): Uint8Array | null => s.bytes ?? (s.answer === null ? null : Uint8Array.from(atob(s.answer), c => c.charCodeAt(0)))
+
+/** Reads the answers that lie beside the page. One that does not come is as if nobody had known it: the app asks for it by itself. */
+export async function filed(from: Heard | undefined): Promise<void> {
+  if (!from) return
+  const gone = new Set<Said>()
+  await Promise.all(from.said.map(async s => {
+    if (!s.file) return
+    const got = await fetch(s.file).catch(() => null)
+    if (got?.ok) s.bytes = new Uint8Array(await got.arrayBuffer()); else gone.add(s)
+  }))
+  if (gone.size) from.said = from.said.filter(s => !gone.has(s))
+}

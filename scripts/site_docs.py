@@ -48,7 +48,7 @@ ABOUT = {
     'guest_vm': 'Runs an app that was compiled to WebAssembly: an interpreter for native apps.',
 }
 # A page of the reference with more than so many letters is divided: a page for each file, and one that lists them.
-LONG = 60_000
+LONG = 30_000
 SYSTEMS = [('apple', 'macOS, iOS, tvOS, watchOS and visionOS'), ('linux', 'Linux'), ('windows', 'Windows'), ('android', 'Android')]
 
 
@@ -434,7 +434,14 @@ def listing(files):
                 out.append((level, f'More of {t}', ''))
             out += [(level + apart, s['name'], s) for s in all_ if of(s) == t]
         out += [(level, s['name'], s) for s in all_ if of(s) is None and s['kind'] in ('fn', 'layer')]
-        out += [(level, s['name'], s) for s in all_ if of(s) is None and s['kind'] == 'const']
+        consts = [s for s in all_ if of(s) is None and s['kind'] == 'const']
+        bare = [s for s in consts if not s['doc']]
+        # Those nobody says anything about are one list: a chapter for each of 400 is long and tells no more.
+        if len(bare) > 2:
+            consts = [s for s in consts if s['doc']]
+        out += [(level, s['name'], s) for s in consts]
+        if len(bare) > 2:
+            out.append((level, 'Constants' if not consts else 'More constants', {**bare[0], 'kind': 'consts', 'sig': '\n'.join(s['sig'] for s in bare), 'all': bare}))
     return out
 
 
@@ -478,7 +485,8 @@ def reference(p, space, files, name, others, found, pages):
             headings = anchors(page)
             for (_, name_, h), (_, _, s) in zip(headings, listing([(path, '', all_)])):
                 if not isinstance(s, str):
-                    out.append(f'| [{name_}](/api/{at}?at={h}) | {told(first(s["doc"], 110)).replace("|", chr(92) + "|")} |')
+                    words = f'{len(s["all"])} of them' if 'all' in s else told(first(s['doc'], 110)).replace('|', chr(92) + '|')
+                    out.append(f'| [{name_}](/api/{at}?at={h}) | {words} |')
             out.append('')
         pages[f'api/{name}'] = '\n'.join(out).rstrip() + '\n'
     else:
@@ -492,8 +500,10 @@ def seen(page, all_, space, name, found):
     headings = anchors(page)
     assert len(headings) == len(all_), name
     for (_, title, at), s in zip(headings, all_):
-        if not isinstance(s, str):
-            found.append((s['kind'], title, space, f'/api/{name}?at={at}', first(s['doc'], 110)))
+        if isinstance(s, str):
+            continue
+        for one in s.get('all', [s]):
+            found.append((one['kind'], one['name'] if 'all' in s else title, space, f'/api/{name}?at={at}', first(one['doc'], 110)))
 
 
 def hosts_page(found):
@@ -729,6 +739,16 @@ def sample():
     assert anchors(page) == [(2, 'Box', 'box'), (3, 'Box.open', 'box-open'), (2, 'Box', 'box-2')]
 
 
+def sample_consts():
+    """Constants without a word are one chapter, and each of them is found there."""
+    _, _, got = symbols('box/n.blood', 'namespace box\n\n/// Told.\npub const A: u64 = 1\npub const B: u64 = 2\npub const C: u64 = 3\npub const D: u64 = 4\n')
+    files, found = [('box/n.blood', '', got)], []
+    page = '# box\n\n' + body_of(files)
+    assert [t for _, t, _ in anchors(page)] == ['A', 'More constants'] and page.count('```blood') == 2, page
+    seen(page, [s for _, _, s in listing(files)], 'box', 'box', found)
+    assert [(f[1], f[3]) for f in found] == [('A', '/api/box?at=a')] + [(x, '/api/box?at=more-constants') for x in 'BCD'], found
+
+
 def bare_sig(sig):
     return re.sub(r'\s|,(?=\s*[)\]}])|@derive\([^)]*\)|^pub |///.*', '', sig, flags=re.M)
 
@@ -756,6 +776,7 @@ SOME = ['ui_nav.show_with', 'ui_kit.copy_button', 'ui_site.write_done', 'routes.
 
 def check():
     sample()
+    sample_consts()
     pages, said, found = contents()
     wrong = [f'leads nowhere: {x}' for x in lost(pages)]
     own = {name: {at for _, _, at in anchors(text)} for name, text in pages.items()}

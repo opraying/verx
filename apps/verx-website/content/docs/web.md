@@ -24,7 +24,7 @@ In the last two the reader sees the page before the app is there.
 let made = ui_site.write<Model, Msg, Act, Work>(Model.start(), "/pricing", ui_site.Visitor {}, "/", { _act => .None })
 ```
 
-`ui_site.write_done` also does the work that the page wants, such as reading a file, and puts the answers into the page. The browser then asks for none of them again. The page you are reading was made that way: its text is not in the module, and when you go on, only the next text is fetched.
+`ui_site.write_done` also does the work that the page wants, such as reading a file, and puts the answers into the page. The browser then asks for none of them again. With `apart: true` the answers are files beside the page, one for all pages that need the same. The page you are reading was made that way: its text is not in the module, and when you go on, only the next text is fetched.
 
 `ui_html.site_map` and `ui_html.robots` write the two files that search engines look for.
 
