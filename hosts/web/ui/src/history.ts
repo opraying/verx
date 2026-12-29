@@ -2,6 +2,7 @@
 // (`Ui.here`, `Ui.resumes`); going there gives the app that back, or the address where it can do nothing with it.
 import { Scrolls, type Tops } from './scrolls.ts'
 import type { Dom } from './dom.ts'
+import { focusIn } from './ground.ts'
 import { before, type Languages, NONE, saysLanguage } from './languages.ts'
 import type { GuestUiHeard, GuestUiPoke, UiHostOutside } from './wire.gen.ts'
 
@@ -84,12 +85,14 @@ export class History {
   #telling = false
   readonly #scrolls: Scrolls
   readonly #entries: Entries
+  readonly #dom: Dom
 
   readonly #languages: Languages
 
   constructor(entries: Entries, base: string, dom: Dom, ends: AbortSignal, poke: (...all: GuestUiPoke[]) => boolean, languages: Languages = NONE) {
     this.#languages = languages
     this.#entries = entries
+    this.#dom = dom
     this.#scrolls = new Scrolls(dom, ends, () => { if (!this.#going) this.#keep() })
     this.#base = base
     this.#poke = poke
@@ -97,18 +100,32 @@ export class History {
     entries.popped(state => this.#popped(state))
   }
 
-  /** Brings the app to where the address says, before it is shown for the first time. */
-  begin() {
+  /** Brings the app to where the address says, before it is shown for the first time. Whoever wrote the page beforehand knew only its address: where it is
+      `written` the app is brought to that alone, and hears what it came over once it has taken the page as it is. */
+  begin(written = false) {
     const { url, resume, tops } = this.#now
     this.#telling = true
-    if (resume !== null) this.#poke(heard({ is: 'Resumed', 0: resume }))
+    if (resume !== null && !written) this.#poke(heard({ is: 'Resumed', 0: resume }))
     if (this.#said?.url !== url && url !== '/') this.#poke(heard({ is: 'Opened', 0: url }))
     this.#telling = false
+    if (written) this.#later = this.#now
     // An address without a page: it says where the app is instead.
-    if (this.#said) this.#replace(this.#said)
+    else if (this.#said) this.#replace(this.#said)
     this.#first = tops
   }
   #first: Tops | undefined
+  #later: Kept | null = null
+  /** The page is the app's now. */
+  taken() {
+    const was = this.#later
+    if (!was) return
+    this.#later = null
+    this.#telling = true
+    if (was.resume !== null) this.#poke(heard({ is: 'Resumed', 0: was.resume }))
+    if (this.#said && this.#said.url !== was.url) this.#poke(heard({ is: 'Opened', 0: was.url }))
+    this.#telling = false
+    if (this.#said) this.#replace(this.#said)
+  }
   /** After each frame. */
   shown() { if (this.#first) { const tops = this.#first; this.#first = undefined; this.#scrolls.back(tops, this.#scrolls.moved()) } else this.#scrolls.shown() }
 
@@ -138,8 +155,19 @@ export class History {
       this.#scrolls.leave()
       this.#now = { ...said, at: now.at + 1, before: { url: now.url, resume: now.resume } }
       this.#entries.push({ blood: this.#now }, this.#href(said.url))
+      this.#start()
     }
     this.#wanted = null
+  }
+
+  /** A browser begins at the top of another page: the next Tab leads to the first thing in it. Not where something has the focus, which stayed or was given it. */
+  #start() {
+    const root = this.#dom.root, focus = focusIn(root)
+    if (focus && focus !== document.body && root.contains(focus)) return
+    root.tabIndex = -1
+    root.focus({ preventScroll: true })
+    root.blur()
+    root.removeAttribute('tabindex')
   }
 
   /** Goes to an address of the app. False if it has no such page. */

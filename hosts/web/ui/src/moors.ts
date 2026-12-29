@@ -53,7 +53,7 @@ export class Moors {
   }
   #to(s: Spec): HTMLElement | null { return this.#root.querySelector<HTMLElement>(`[data-u="${anchorOf(s).slice(3)}"]`) }
 
-  /** As `position-area`, `flip-block` or `flip-inline` and `most-height` have it. */
+  /** As `position-area` and `flip-block` or `flip-inline` have it: the other side only where it does not fit on the one asked for. */
   #popover(e: HTMLElement, s: Spec) {
     const style = s.attrs.style!, area = /position-area:(\w+) ([\w-]+)/.exec(style), to = this.#to(s)
     if (!area || !to) return
@@ -76,7 +76,7 @@ export class Moors {
       return { from, width: exact(e.offsetWidth, r.width), height: exact(e.offsetHeight, r.height) }
     }
     const other = { top: 'bottom', bottom: 'top', left: 'right', right: 'left' }[area[1]!]!, space = (side: string) => ({ top: a.top, bottom: high - a.bottom, left: a.left, right: wide - a.right })[side]! - gap
-    const sides = down && space(other) > space(area[1]!) ? [other, area[1]!] : [area[1]!, other]
+    const sides = [area[1]!, other]
     let side = sides[0]!, it = size(side)
     if ((down ? it.height : it.width) > space(side)) { const two = size(sides[1]!); if ((down ? two.height : two.width) <= space(sides[1]!)) { side = sides[1]!; it = two } else it = size(side) }
     const lies = (start: number, long: number, own: number, all: number) => Math.max(0, Math.min(along === 'left' ? start : along === 'right' ? start + long - own : start + (long - own) / 2, all - own))

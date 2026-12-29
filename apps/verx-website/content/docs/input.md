@@ -1,0 +1,101 @@
+---
+title: Input and gestures
+category: Interface
+order: 5
+description: Handle presses, keys, drags, pinches and dropped files, and control the focus.
+---
+You ask for input directly after the element it concerns. The call returns what happened in this pass, or nothing. Drag the box, or focus it and use the arrow keys:
+
+```blood live board
+```
+
+| Call | Returns |
+| --- | --- |
+| `u.pressed()`, `u.double_pressed()`, `u.press_spot()` | A press, a double press, and where it was |
+| `u.hover()`, `u.rested(300)` | The pointer entered or left, or stayed for 300 ms |
+| `u.key()` | A key, for the focused element and those around it |
+| `u.shortcut("cmd+shift+p")` | A shortcut, wherever the focus is |
+| `u.drag(grip)`, `u.swipe()` | A drag, or a swipe on a trackpad: distance, speed, and whether it began or ended |
+| `u.zoom()` | A pinch, or the wheel with Command held: the factor and its center |
+| `u.files_dropped()` | Files that were dropped on the element |
+| `u.context_menu(entries)` | The entry chosen in the menu of a right click or long press |
+| `u.held()` | Modifier keys during the event, and the pressure of a pen |
+
+## Make something pressable
+
+Use `ui_kit.button` if it is a button. For a card or a row, use `u.pressable`, which can hold any content and works with the keyboard and screen readers:
+
+```blood whole
+namespace tiles
+
+pub fn tile(mut u: ui.Ui, title: str, detail: str) -> bool {
+    u.pressable("w-full p-4 gap-1 rounded-lg border border-line hover:bg-muted active:bg-muted focus-visible:ring-2") { mut u =>
+        u.text(title, "font-medium")
+        u.text(detail, "text-sm text-muted-foreground")
+    }
+}
+```
+
+## Add keyboard shortcuts
+
+```blood whole
+namespace editor
+
+pub struct Model { saved: u64 = 0, finds: bool = false }
+pub enum Msg { Save, Find }
+
+pub fn keys(mut u: ui.Ui) -> Option<Msg> {
+    if u.shortcut("cmd+s") { return .Some(.Save) }
+    if u.shortcut("cmd+f") { return .Some(.Find) }
+    .None
+}
+```
+
+`cmd` is Command on Apple platforms and Control elsewhere. A shortcut without Command, Control or Option works only while no text field has the focus.
+
+If two elements declare the same shortcut, the one declared last wins, so a dialog overrides the page below it. For a list of commands with a palette and a cheat sheet see [recipes for input](/docs/recipes-input).
+
+## Drag inside a scrolling page
+
+A finger may want to drag or to scroll. `Grip` decides:
+
+| `ui_host.Grip` | Use it for |
+| --- | --- |
+| `{ axis: .Horizontal }` | Sliders, swipe actions. Vertical movement still scrolls the page |
+| `{ rests: true }` | Rows that can be sorted. Hold first, then drag; a quick stroke scrolls |
+| `{}` | A canvas, which takes both directions |
+
+With a mouse, the drag begins at once in all three cases.
+
+## Control the focus
+
+- **Tab** visits the controls in the order in which they are declared.
+- `u.autofocus(true)` focuses an element when it appears. When a dialog closes, the focus returns to where it was.
+- `u.walks("both")` makes a group a single tab stop with arrow keys inside, as a toolbar needs.
+- `u.disabled_within(true) { … }` disables everything inside.
+
+Arrow keys, Page Up, Page Down, Space, Home and End scroll the page. A key that your app handles does not scroll.
+
+## Choose the keyboard for a field
+
+`ui_kit.input` is the native text field, so autocorrection, input methods for Chinese or Japanese, dictation and the context menu work as the user knows them. `u.typing` after a field tells the system what will be typed, such as an email address, a number or a search, and phones show the right keyboard.
+
+## Which element gets the event
+
+The innermost element that handles it. An event is handled when it leads to a message or changes local state; otherwise it goes on to the parent. `u.take()` marks an event as handled without doing anything.
+
+Buttons smaller than 44 points still react to a finger that lands just beside them. You do not need to enlarge them.
+
+## What differs between systems
+
+| | |
+| --- | --- |
+| Hover | Only with a mouse or trackpad. `u.by_touch()` tells you. Do not hide actions behind hover alone |
+| Pen pressure and tilt | `u.held().pen` is `.None` where the system does not report a pen |
+| Global shortcuts (`u.hotkey`) | On macOS only |
+| Files from other apps | Where the system has drag and drop between apps |
+
+## Where to go next
+
+- [Accessibility](/docs/accessibility): roles, labels and testing with a screen reader.
+- [Recipes for input](/docs/recipes-input): files, drag and drop, shortcuts.

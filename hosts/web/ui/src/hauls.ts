@@ -2,6 +2,8 @@
 // It moves what is shown and lays nothing out: an animation that stands still, on top of what the class says.
 import { calm } from './moves.ts'
 import type { Page } from './page.ts'
+import { boxIn } from './shares.ts'
+import { scrollAround } from './unseen.ts'
 import { type Node, number, text } from './tree.ts'
 import type { UiCorePanGesture, UiHostBerth, UiHostHaul, UiHostRail } from './wire.gen.ts'
 
@@ -99,7 +101,7 @@ export class Axis {
 }
 
 interface Sledge { x: Axis | null, y: Axis | null, step: number | null, handle: boolean, goes: boolean, moved: number }
-const TRAILS = ['follow_opacity', 'follow_scale', 'follow_x', 'follow_y'] as const
+const TRAILS = ['follow_opacity', 'follow_scale', 'follow_scale_x', 'follow_scale_y', 'follow_x', 'follow_y'] as const
 interface Trail { what: typeof TRAILS[number], lead: string, of: string, stops: [number, number][] }
 export function readTrail(what: Trail['what'], words: string): Trail {
   const [head = '', ...lines] = words.split('\n')
@@ -120,6 +122,15 @@ export function nameHash(id: string): bigint {
   return h
 }
 
+/** `Passing` of follow.blood: what CSS calls it, and where it is for somebody who wants less motion. */
+const PASSING: Record<string, { range: string, still: number | null }> = { v: { range: 'cover', still: 0.5 }, e: { range: 'entry', still: 1 }, l: { range: 'exit', still: 0 }, c: { range: 'contain', still: null } }
+/** Not every browser has them (hosts/web/README.md). TypeScript neither. */
+type Timeline = AnimationTimeline & { source: Element | null }
+const ViewTimeline = (globalThis as { ViewTimeline?: new (of: { subject: Element, axis: 'x' | 'y' }) => Timeline }).ViewTimeline
+const FRAMES: Record<Trail['what'], (v: number) => Keyframe> = { follow_opacity: v => ({ opacity: v }), follow_scale: v => ({ scale: String(v) }), follow_scale_x: v => ({ scale: `${v} 1` }), follow_scale_y: v => ({ scale: `1 ${v}` }), follow_x: v => ({ translate: `${v}px 0px` }), follow_y: v => ({ translate: `0px ${v}px` }) }
+/** Which way `s` scrolls, or null if all of it is in sight. */
+const axisOf = (s: Element) => s.scrollHeight > s.clientHeight ? 'y' : s.scrollWidth > s.clientWidth ? 'x' : null
+
 export class Hauls {
   readonly #page: Page
   readonly #sledges = new Map<bigint, Sledge>()
@@ -129,9 +140,12 @@ export class Hauls {
   /** What moves each element. */
   readonly #shown = new WeakMap<Element, { of: Animation, clear: Animation | null, said: string }>()
   #frame = 0
+  /** What the browser moves by itself as something comes through what is in sight, for each element by what of it. */
+  readonly #plays = new Map<Element, Map<string, { of: Animation, said: string }>>()
 
   constructor(page: Page) {
     this.#page = page
+    addEventListener('resize', () => { this.#play(); this.#follow() }, { signal: page.ground.ends })
     page.dom.root.addEventListener('scroll', () => this.#follow(), { capture: true, passive: true })
   }
 
@@ -154,7 +168,39 @@ export class Hauls {
     for (const uid of this.#sledges.keys()) if (!there.has(uid)) this.#sledges.delete(uid)
     this.#trails = trails
     for (const uid of gone) { const e = this.#page.dom.at.get(uid), s = e && this.#shown.get(e); if (s) { s.of.cancel(); s.clear?.cancel(); this.#shown.delete(e) } }
+    this.#play()
     this.#follow()
+  }
+  /** Gives the browser what it can do without us, which goes on while a page works. */
+  #play() {
+    const goes = new Map<Element, Map<string, { of: Animation, said: string }>>()
+    if (ViewTimeline) for (const [uid, all] of this.#trails) for (const t of all) {
+      const by = calm() && PASSING[t.lead]?.still !== null ? undefined : PASSING[t.lead], e = this.#page.dom.at.get(uid), subject = by && this.#subject(uid, t), scroll = subject && scrollAround(subject), axis = scroll && axisOf(scroll)
+      if (!by || !e || !subject || !axis) continue
+      const said = `${axis} ${t.lead} ${t.stops}`, was = this.#plays.get(e)?.get(t.what)
+      const own = goes.get(e) ?? goes.set(e, new Map()).get(e)!
+      if (was?.said === said && (was.of.timeline as unknown as { subject: Element }).subject === subject) { own.set(t.what, was); continue }
+      const timeline = new ViewTimeline({ subject, axis })
+      // It takes a box for one that scrolls that is so with `overflow-x-hidden` or on some screens only: `overflow-hidden` alone only cuts off.
+      if (timeline.source !== scroll) continue
+      const frames = [0, ...t.stops.map(s => s[0]).filter(at => at > 0 && at < 1), 1].map(offset => ({ ...FRAMES[t.what](along(t.stops, offset)), offset }))
+      own.set(t.what, { said, of: e.animate(frames, { id: STANDS, fill: 'both', composite: t.what === 'follow_opacity' ? 'replace' : 'add', timeline, rangeStart: `${by.range} 0%`, rangeEnd: `${by.range} 100%` } as KeyframeAnimationOptions) })
+    }
+    for (const [e, all] of this.#plays) for (const [what, { of }] of all) if (goes.get(e)?.get(what)?.of !== of) of.cancel()
+    this.#plays.clear()
+    for (const [e, all] of goes) if (all.size) this.#plays.set(e, all)
+  }
+  /** Whose way it is. */
+  #subject(uid: bigint, t: Trail) { return this.#page.dom.at.get(t.of ? this.#names.get(t.of) ?? -1n : uid) }
+  /** How far that has come, as `Scene.passed` has it. Null where the browser sees to it, and where nothing scrolls. */
+  #passed(uid: bigint, t: Trail): number | null {
+    const by = PASSING[t.lead]!, e = this.#page.dom.at.get(uid), subject = this.#subject(uid, t), scroll = subject && scrollAround(subject)
+    if (calm() && by.still !== null) return by.still
+    if (!e || !subject || !scroll || this.#plays.get(e)?.has(t.what)) return null
+    const axis = axisOf(scroll), box = boxIn(subject, scroll)
+    if (!axis) return null
+    const [at, size, room] = axis === 'y' ? [box.y - scroll.scrollTop, box.height, scroll.clientHeight] : [box.x - scroll.scrollLeft, box.width, scroll.clientWidth], own = Math.max(Math.min(size, room), 1)
+    return clamp(t.lead === 'v' ? (room - at) / Math.max(room + size, 1) : t.lead === 'e' ? (room - at) / own : t.lead === 'l' ? 1 - (at + size) / own : stays(at, size, room), 0, 1)
   }
   #take(uid: bigint, h: UiHostHaul) {
     const had = this.#sledges.get(uid)
@@ -233,14 +279,16 @@ export class Hauls {
     for (const uid of new Set([...this.#sledges.keys(), ...this.#trails.keys()])) {
       const e = this.#page.dom.at.get(uid), s = this.#sledges.get(uid)
       if (!e) continue
-      let x = s && !s.handle ? s.x?.value ?? 0 : 0, y = s && !s.handle ? s.y?.value ?? 0 : 0, scale = 1, opacity: number | null = null
+      let x = s && !s.handle ? s.x?.value ?? 0 : 0, y = s && !s.handle ? s.y?.value ?? 0 : 0, scale = 1, wide = 1, high = 1, opacity: number | null = null
       for (const t of this.#trails.get(uid) ?? []) {
-        const v = along(t.stops, this.#lead(uid, t))
-        if (t.what === 'follow_x') x += v; else if (t.what === 'follow_y') y += v; else if (t.what === 'follow_scale') scale = v; else opacity = v
+        const far = t.lead in PASSING ? this.#passed(uid, t) : this.#lead(uid, t)
+        if (far === null) continue
+        const v = along(t.stops, far)
+        if (t.what === 'follow_x') x += v; else if (t.what === 'follow_y') y += v; else if (t.what === 'follow_scale') scale = v; else if (t.what === 'follow_scale_x') wide = v; else if (t.what === 'follow_scale_y') high = v; else opacity = v
       }
-      const said = `${x} ${y} ${scale} ${opacity}`, was = this.#shown.get(e)
-      if (was?.said === said || !was && said === '0 0 1 null') continue
-      const frame = { translate: `${x}px ${y}px`, scale: String(scale), composite: 'add' as const }, frames = [frame, frame]
+      const said = `${x} ${y} ${scale * wide} ${scale * high} ${opacity}`, was = this.#shown.get(e)
+      if (was?.said === said || !was && said === '0 0 1 1 null') continue
+      const frame = { translate: `${x}px ${y}px`, scale: `${scale * wide} ${scale * high}`, composite: 'add' as const }, frames = [frame, frame]
       const now = was ?? { of: stand(e, frames), clear: null, said }
       if (was) (now.of.effect as KeyframeEffect).setKeyframes(frames)
       if (opacity === null) { now.clear?.cancel(); now.clear = null }
@@ -250,6 +298,8 @@ export class Hauls {
     }
   }
 }
+/** As `stays` of follow.blood. */
+const stays = (at: number, size: number, room: number) => Math.abs(size - room) < 0.5 ? (at > 0.5 ? 0 : 1) : size > room ? -at / (size - room) : (room - at - size) / (room - size)
 /** Shown for as long as nobody takes it back. */
 function stand(e: Element, frames: Keyframe[]): Animation { const a = e.animate(frames, { id: STANDS, duration: 1, fill: 'both' }); a.pause(); return a }
 /** The name of what stands still, for those who wait until everything has come to an end. */

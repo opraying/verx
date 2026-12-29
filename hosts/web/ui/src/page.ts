@@ -1,5 +1,7 @@
 // The turns of an app: what happened goes in, and what it declares comes out and is shown.
 import { Dom } from './dom.ts'
+import { jump } from './jumps.ts'
+import { Aloud } from './aloud.ts'
 import { Asks } from './asks.ts'
 import { type Context, page, type UiHostPixels, inLine } from './element.ts'
 import { Drags } from './drags.ts'
@@ -21,10 +23,12 @@ import { Later, type Rest } from './rest.ts'
 import type { Turn } from './given.ts'
 import { type Entries, History } from './history.ts'
 import { PAGE, type Place, type Style } from './style.ts'
+import { Inks, readInks, Selections } from './inks.ts'
 import { Layers } from './layers.ts'
 import { hasOwn, Owns } from './own.ts'
 import { Moves } from './moves.ts'
 import { Moors } from './moors.ts'
+import { isNear, Unseen } from './unseen.ts'
 import { bytes, Late, type Said } from './late.ts'
 import { file, render, sizes } from './picture.ts'
 import { items, type Node, readTree, text } from './tree.ts'
@@ -96,12 +100,16 @@ export class Page {
   #jobs = new Map<string, number>()
   #holds = false
   readonly #asks: Asks
+  readonly #aloud: Aloud
   readonly #moves: Moves
+  readonly #waits: Unseen
   readonly ground: Ground
   readonly layers: Layers
   readonly hauls: Hauls
   readonly drags: Drags
   readonly menus: Menus
+  readonly inks: Inks
+  readonly #selections: Selections
   readonly #keyboard: Keyboard
   readonly history: History
   chords: UiHostChord[] = []
@@ -137,6 +145,9 @@ export class Page {
     this.#late = new Late(ground.late)
     this.#moves = new Moves(ground, () => this.layers.keyed, style)
     this.dom = new Dom(ground.root, (e, s) => this.#moves.leave(e, s))
+    this.#waits = new Unseen(this.dom, ground)
+    this.inks = new Inks(() => this.dom.composing)
+    this.#selections = new Selections(ground.root)
     this.moors = new Moors(ground.root, ground.ends)
     this.#boxes = new Boxes(ground.ends)
     this.#written = this.#late.is || this.dom.root.firstElementChild !== null
@@ -154,6 +165,7 @@ export class Page {
     worker.failed = why => this.#failed(`work.js: ${why}`)
     if (!('popover' in HTMLElement.prototype) || !CSS.supports('color', 'color-mix(in oklab, red, blue)')) told(this.#over, OLD)
     this.#asks = new Asks(this)
+    this.#aloud = new Aloud(ground)
     this.#embeds = new Embeds(this)
     this.#owns = new Owns(this, this.#belongings)
     this.layers = new Layers(this)
@@ -166,7 +178,7 @@ export class Page {
     new Events(this)
     new Files(this)
     style.complete = () => this.#draw()
-    this.history.begin()
+    this.history.begin(this.#written)
     this.poke({ is: 'Look' })
   }
 
@@ -204,6 +216,14 @@ export class Page {
     if (own.props.context_items) return this.menus.at(own, x, y)
     this.tell(uid, { is: 'Custom', 0: 'contextmenu', 1: [x - box.left, y - box.top].map(n => ({ is: 'Num', 0: n })) }, held)
     return true
+  }
+  readonly #id = (uid: bigint) => text(this.#up.get(uid)?.node.props.id)
+  /** Somebody is in this field from now on. */
+  enters(e: Element, uid: bigint) { this.#selections.enter(e, uid) }
+  /** The caret or the selection may be elsewhere, and nothing was typed. */
+  selects() {
+    const s = this.#selections.moved(this.#id)
+    if (s) this.tell(s.uid, { is: 'Custom', 0: 'selection', 1: [s.from, s.to, 1].map(n => ({ is: 'Num', 0: n })) })
   }
   /** Something that is moved about is elsewhere now, which is in what the app sees. */
   berthed() { this.poke() }
@@ -257,7 +277,7 @@ export class Page {
         this.turns.push(performance.now() - began)
       }
     } catch (e) { this.#end(e) } finally { this.#busy = waits }
-    if (!waits) { this.history.follow(); this.history.shown() }
+    if (!waits) { if (this.#taken) this.history.taken(); this.history.follow(); this.history.shown() }
     return heard
   }
   /** A turn in which the app may wait for the browser, to have the clipboard read for example. The page stays as it is until then, and what happens meanwhile comes after it. */
@@ -370,21 +390,26 @@ export class Page {
       lists.push([at, text(n.props.class)])
       if (n.props.__zoom_to) gates.push(text(n.props.__zoom_to))
       if (n.props.runs !== undefined) for (const [classes] of items(n.props.runs)) lists.push([at, inLine(classes)])
+      if (n.props.stretches) for (const look of new Set(readInks(text(n.props.value), text(n.props.stretches)).flatMap(l => l.looks.map(k => k[2])))) lists.push([at, look])
       for (const k of n.kids) gather(k, at)
     }
     gather(this.tree, PAGE)
     this.#gates = gates
     this.#style.prepare(lists)
     const clamped: bigint[] = []
-    const context: Context = { clamped: uid => clamped.push(uid), drawings: this.#drawings, photo: n => this.#photos.get(n) ?? null, asset: s => this.assets.of(s), pixels: m => this.#pixelsAt(m), href: to => hrefIn(this.#languages, to), place: PAGE, within: (at, names) => this.#style.within(at, names), worn: (at, c) => this.#style.worn(at, c), leaves: (at, c) => this.#style.leaves(at, c), glides: (at, c) => this.#style.glides(at, c), skipped: what => this.skipped.add(what) }
+    const context: Context = { clamped: uid => clamped.push(uid), drawings: this.#drawings, photo: n => this.#photos.get(n) ?? null, asset: s => this.assets.of(s), pixels: m => this.#pixelsAt(m), href: to => hrefIn(this.#languages, to), place: PAGE, within: (at, names) => this.#style.within(at, names), worn: (at, c) => this.#style.worn(at, c), leaves: (at, c) => this.#style.leaves(at, c), glides: (at, c) => this.#style.glides(at, c), waits: (at, c) => this.#style.waits(at, c), skipped: what => this.skipped.add(what) }
     const had = this.layers.focused
     const specs = (e: Element) => this.dom.specOf(e)
     this.#moves.before(this.tree, this.dom.at, specs)
     this.dom.show(page(this.tree, context))
+    this.#waits.take()
     this.moors.look(this.dom.at, specs)
+    this.inks.look(this.dom.at, specs, (at, look) => this.#style.worn(at, look))
     this.#boxes.look(clamped.flatMap(uid => this.dom.at.get(uid) ?? []))
     this.#moves.after(this.dom.at, specs)
+    this.#waits.look()
     this.layers.look(this.tree, had, this.#asks.look(this.tree))
+    this.#aloud.look(this.tree, this.dom.taken)
     this.#embeds.look(this.tree)
     this.#owns.look(this.tree)
     this.hauls.look(this.tree, this.#courses)
@@ -417,13 +442,14 @@ export class Page {
       else if (w.is === 'ScrollTo') this.#asks.scrollTo(w[0], w[1], w[2])
       else if (w.is === 'ScrollToRow') this.#toRow(w[0], w[1], f.lists)
       else if (w.is === 'Select') this.#asks.select(w[0], Number(w[1]), Number(w[2]))
-      else if (w.is === 'Scroll') this.dom.at.get(w[0])?.scrollTo({ top: w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })
+      else if (w.is === 'Scroll') { const e = this.dom.at.get(w[0]); if (e) jump(e, () => e.scrollTo({ top: w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })) }
       else if (w.is === 'Browse') this.#embeds.browse(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Film') this.#embeds.film(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Render') void render(this.ground.top, w[1], w[2], w[3], w[4]).then(got => this.poke({ is: 'Heard', 0: { is: 'Rendered', 0: w[0], 1: got } }))
       else if (w.is === 'SizeLines') { const all = sizes(this.ground.top, w[1]); queueMicrotask(() => this.poke({ is: 'Heard', 0: { is: 'Sized', 0: w[0], 1: all } })) }
       else if (w.is === 'HaulTo') this.hauls.goTo(w[0], w[1], w[2])
       else if (w.is === 'Tell') this.ground.tell(w[0])
+      else if (w.is === 'Tone') this.#style.want(w[0])
       else if (w.is === 'ToFront') window.focus()
       else if (w.is === 'Feel') { if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(8) }
       else this.skipped.add(`the wish ${w.is}`)
@@ -439,7 +465,7 @@ export class Page {
     const uid = this.#asks.named(id), e = uid === undefined ? undefined : this.dom.at.get(uid)
     if (uid === undefined || !e) console.warn(`nothing has the id "${id}" to scroll`)
     else if (lists.includes(uid)) this.poke({ is: 'Rows', 0: uid, 1: to })
-    else if (to.is === 'End') e.scrollTo({ top: e.scrollHeight, behavior: 'auto' })
+    else if (to.is === 'End') jump(e, () => e.scrollTo({ top: e.scrollHeight, behavior: 'auto' }))
     else console.warn(`"${id}" is no list, so it has no rows to scroll to`)
   }
 
@@ -466,10 +492,10 @@ export class Page {
       const inner = e.clientHeight, offset = e.scrollTop
       // Without what a transform does to it, as the app reckons.
       const { width, height } = e instanceof HTMLElement ? sizeOf(e) : e.getBoundingClientRect()
-      return [{ uid, width, height, inner, offset, goal: null, smooth: false, end: offset + inner >= e.scrollHeight - 1, near: false }]
+      return [{ uid, width, height, inner, offset, goal: null, smooth: false, end: offset + inner >= e.scrollHeight - 1, near: isNear(e) }]
     })
     const focus = this.dom.spec(focusIn(this.dom.root))?.uid
-    return { around: this.#around(), holds_boxes: true, seen, berths: this.hauls.berths(), selections: [], gateways: this.#taken ? this.#gates : [], focus: focus ? this.way(focus).map(h => h.uid) : [], grip: this.drags.grip === null ? [] : this.way(this.drags.grip).map(h => h.uid),
+    return { around: this.#around(), holds_boxes: true, seen, berths: this.hauls.berths(), selections: this.#selections.now(this.#id), gateways: this.#taken ? this.#gates : [], focus: focus ? this.way(focus).map(h => h.uid) : [], grip: this.drags.grip === null ? [] : this.way(this.drags.grip).map(h => h.uid),
       // Where it was written there was none, and the app is as it was there until it has done the same.
       knows_gpu: this.#gpu.known || this.#written && !this.#gpu.here, gpu: this.#taken ? this.#gpu.here : null,
       // A server knows of none, so neither does the app until it has done what was done there.

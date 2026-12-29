@@ -1,11 +1,14 @@
 // Makes a part of the document what the elements say, and touches nothing that is so already. What a server wrote is taken over the same way.
 import { focusIn } from './ground.ts'
 import type { Spec } from './element.ts'
+import { INKS } from './inks.ts'
 import { isLeaving } from './moves.ts'
 import { LACKS } from './style.ts'
 
 const SVG = 'http://www.w3.org/2000/svg'
 type Drawn = HTMLElement | SVGElement
+/** What lies in the document and is not declared. */
+const apart = (e: Element) => isLeaving(e) || e.hasAttribute(INKS)
 
 /** Puts a text in a field. The caret stays with its words, as in a window of ours: only what differs is another. */
 function says(e: HTMLInputElement | HTMLTextAreaElement, next: string) {
@@ -14,12 +17,20 @@ function says(e: HTMLInputElement | HTMLTextAreaElement, next: string) {
   if (was === next) return
   // Some kinds of fields have no caret that a page may ask for.
   const from = e.selectionStart, to = e.selectionEnd, way = e.selectionDirection
-  e.value = next
-  if (from === null || to === null || focusIn(e.getRootNode() as Document | ShadowRoot) !== e) return
+  if (from === null || to === null || focusIn(e.getRootNode() as Document | ShadowRoot) !== e) { e.value = next; return }
   let start = 0, end = 0
   while (start < was.length && start < next.length && was[start] === next[start]) start++
   while (end < was.length - start && end < next.length - start && was.at(-1 - end) === next.at(-1 - end)) end++
   const moved = (at: number) => at <= start ? at : at >= was.length - end ? at + next.length - was.length : next.length - end
+  // Another value makes the browser forget what there is to undo; what is put in as if it were typed is one step of it. The app knows of it, so nobody is told.
+  if (e instanceof HTMLTextAreaElement) {
+    const deaf = (x: Event) => x.stopPropagation(), more = next.slice(start, next.length - end)
+    e.addEventListener('input', deaf)
+    e.setSelectionRange(start, was.length - end)
+    document.execCommand(more ? 'insertText' : 'delete', false, more)
+    e.removeEventListener('input', deaf)
+  }
+  if (e.value !== next) e.value = next
   e.setSelectionRange(moved(from), moved(to), way ?? undefined)
 }
 
@@ -34,6 +45,9 @@ export class Dom {
   /** What a server wrote otherwise than it is declared here: that was seen, and then it was another. */
   readonly differs: string[] = []
   #taking: boolean
+  /** What came with the last `show`, and whether a server wrote it, so that it may have been seen. */
+  fresh: [Drawn, Spec][] = []
+  taken = false
   /** What each element was made to be. One without is from a server, and its attributes are read. */
   readonly #was = new WeakMap<Element, Spec>()
   /** The element of a node, and the other way round. */
@@ -49,6 +63,8 @@ export class Dom {
 
   show(all: Spec[]) {
     this.#held.clear()
+    this.fresh = []
+    this.taken = this.#taking
     const moves: boolean = 'moveBefore' in Element.prototype
     if (!moves) for (let n: Node | null = focusIn(this.root); n && n !== this.root; n = n.parentNode) this.#held.add(n)
     this.at.clear(); this.#kids(this.root, all, undefined, false); this.#taking = false
@@ -67,11 +83,11 @@ export class Dom {
 
   #kids(parent: Element, all: Spec[], text: string | undefined, svg: boolean) {
     const keep = new Set<ChildNode>()
-    const on = (n: ChildNode | null) => { while (n instanceof Element && isLeaving(n)) n = n.nextSibling; return n }
+    const on = (n: ChildNode | null) => { while (n instanceof Element && apart(n)) n = n.nextSibling; return n }
     const named = new Map<string, Element>(), loose: Element[] = [], wanted = new Set(all.map(s => s.attrs['data-u']))
     for (const e of [...parent.children]) {
       const u = e.getAttribute('data-u')
-      if (isLeaving(e)) continue
+      if (apart(e)) continue
       if (!u) loose.push(e)
       else if (wanted.has(u)) named.set(u, e)
       else { if (!this.#stays(e, this.#node.get(e))) e.remove(); this.#note(e, 'too much') }
@@ -85,8 +101,10 @@ export class Dom {
     }
     for (const s of all) {
       const u = s.attrs['data-u'], inSvg = svg || s.tag === 'svg'
+      let made = false
       let e = u ? named.get(u) : loose.shift()
       if (e && (e.localName !== s.tag || keep.has(e) || s.tag === 'iframe' && ['src', 'srcdoc', 'sandbox'].some(k => (this.#was.has(e!) ? this.#was.get(e!)!.attrs[k] : e!.getAttribute(k)) != s.attrs[k]))) e = undefined
+      if (!e || this.#taking) made = true
       if (!e) { e = inSvg ? document.createElementNS(SVG, s.tag) : document.createElement(s.tag); this.#note(parent, `<${s.tag}> is missing`) }
       keep.add(e)
       this.#attrs(e, s)
@@ -101,8 +119,9 @@ export class Dom {
       this.#after(e, s)
       this.#node.set(e, s)
       if (s.uid) this.at.set(s.uid, e as Drawn)
+      if (made && s.waits) this.fresh.push([e as Drawn, s])
     }
-    for (let e = parent.firstChild; e;) { const after: ChildNode | null = e.nextSibling; if (!keep.has(e) && !(e instanceof Element && isLeaving(e))) { e.remove(); this.#note(e, `${e.textContent?.slice(0, 40)} is too much`) }; e = after }
+    for (let e = parent.firstChild; e;) { const after: ChildNode | null = e.nextSibling; if (!keep.has(e) && !(e instanceof Element && apart(e))) { e.remove(); this.#note(e, `${e.textContent?.slice(0, 40)} is too much`) }; e = after }
   }
 
   /** Somebody changed what a field shows, and the app knows. If it says the same as before, no frame tells of it, and the field shows that again. */
@@ -132,7 +151,8 @@ export class Dom {
     const was = this.#was.get(e)?.attrs ?? Object.fromEntries([...e.attributes].map(a => [a.name, a.value]))
     // Its rules are not there yet. It looks as it did, by those of the server for example, rather than like nothing.
     if (was.class && s.attrs.class?.split(' ').at(-1) === LACKS) s = { ...s, attrs: { ...s.attrs, class: was.class } }
-    for (const k in was) if (!(k in s.attrs)) { e.removeAttribute(k); this.#note(e, `${k} is too much`) }
+    // When a picture is asked for is up to whoever wrote the page: `ui/html/element.blood`.
+    for (const k in was) if (!(k in s.attrs) && k !== 'loading') { e.removeAttribute(k); this.#note(e, `${k} is too much`) }
     for (const k in s.attrs) if (was[k] !== s.attrs[k]) { if (!s.attrs[k]!.startsWith('blob:')) this.#note(e, `${k} is ${was[k] ?? 'missing'}, and here ${s.attrs[k]}`); e.setAttribute(k, s.attrs[k]!) }
     this.#was.set(e, s)
   }

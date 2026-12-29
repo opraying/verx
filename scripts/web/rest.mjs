@@ -37,11 +37,12 @@ const here = "document.querySelector('h1')?.textContent", go = at => `setTimeout
 const told = "(document.querySelector('#told')?.textContent ?? '')", said = "(document.querySelector('#ended')?.textContent ?? '')"
 
 await test('the first page stands without the other parts', 'late', async b => { await sleep(300); assert.equal(await b.js(said), '') })
-await test('a page that is opened by its address loads its own part and no other before it stands', 'late', async b => {
+// The tree shares a part with other pages.
+for (const [at, title] of [['charts', 'Charts'], ['tree', 'Tree']]) await test(`a page that is opened by its address loads its own part and no other before it stands: ${at}`, 'late', async b => {
   for (let i = 0; i < 100 && !asked.length; i++) await sleep(50)
   await sleep(1000); assert.equal(asked.length, 1, `${asked}`); half = 'there'; held.splice(0).forEach(f => f())
-  await b.until(here + " === 'Charts'"); await b.until('ui_web.page.whole')
-}, 'charts')
+  await b.until(`${here} === '${title}'`); await b.until('ui_web.page.whole')
+}, at)
 await test('what needs it waits for it, and then goes on', 'late', async b => {
   await b.js(go('/charts')); await sleep(600)
   half = 'there'; held.splice(0).forEach(f => f())

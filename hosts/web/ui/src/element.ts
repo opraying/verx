@@ -10,7 +10,7 @@ import type { UiHostDrawing, UiHostMark } from './wire.gen.ts'
 
 export type UiHostPixels = Extract<UiHostMark, { is: 'Pixels' }>
 
-export interface Spec { tag: string, attrs: Record<string, string>, kids: Spec[], text?: string | undefined, uid?: bigint, node?: Node, /** Its class says how it goes. */ leaves?: boolean, /** It glides when it gets another place. */ glides?: boolean, /** What is in it is not from here. */ foreign?: boolean, /** Lifted out of the page, as a dialog is. */ over?: boolean, place?: Place, /** Popovers in it that lie beside what is outside of it, as nothing here has a box. */ adrift?: Spec[] }
+export interface Spec { tag: string, attrs: Record<string, string>, kids: Spec[], text?: string | undefined, uid?: bigint, node?: Node, /** Its class says how it goes. */ leaves?: boolean, /** It glides when it gets another place. */ glides?: boolean, /** It looks otherwise until it has been in sight. */ waits?: boolean, /** What is in it is not from here. */ foreign?: boolean, /** Lifted out of the page, as a dialog is. */ over?: boolean, place?: Place, /** Popovers in it that lie beside what is outside of it, as nothing here has a box. */ adrift?: Spec[] }
 
 export interface Context {
   drawings: Map<bigint, UiHostDrawing>
@@ -29,6 +29,7 @@ export interface Context {
   worn(at: Place, classes: string): string
   leaves(at: Place, classes: string): boolean
   glides(at: Place, classes: string): boolean
+  waits(at: Place, classes: string): boolean
   lift?(all: Spec[]): void
   /** It is within a paragraph, where html allows no blocks. */
   inText?: boolean
@@ -46,7 +47,9 @@ const TAGS: Record<string, string> = {
   'heading:1': 'h1', 'heading:2': 'h2', 'heading:3': 'h3', 'heading:4': 'h4', 'heading:5': 'h5', 'heading:6': 'h6',
   'landmark:main': 'main', 'landmark:nav': 'nav', 'landmark:header': 'header', 'landmark:footer': 'footer', 'landmark:aside': 'aside', 'landmark:section': 'section', 'landmark:article': 'article', 'landmark:search': 'search',
 }
-const ROLES = new Set('alert alertdialog application article cell checkbox columnheader combobox dialog feed figure form grid gridcell group heading img link list listbox listitem log main menu menubar menuitem menuitemcheckbox menuitemradio meter navigation none note option presentation progressbar radio radiogroup region row rowgroup rowheader scrollbar search searchbox separator slider spinbutton status switch tab table tablist tabpanel term textbox timer toolbar tooltip tree treegrid treeitem'.split(' '))
+const ROLES = new Set('alert alertdialog application article banner cell checkbox columnheader combobox complementary contentinfo dialog feed figure form grid gridcell group heading img link list listbox listitem log main menu menubar menuitem menuitemcheckbox menuitemradio meter navigation none note option presentation progressbar radio radiogroup region row rowgroup rowheader scrollbar search searchbox separator slider spinbutton status switch tab table tablist tabpanel term textbox timer toolbar tooltip tree treegrid treeitem'.split(' '))
+/** What stands for a number. */
+const RANGES = new Set(['slider', 'spinbutton', 'meter', 'progressbar', 'scrollbar', 'separator'])
 /** What a button may hold in html: no blocks, and nothing that is pressed itself. */
 const PHRASE = new Set(['span', 'svg', 'img', 'progress', 'video', 'canvas'])
 
@@ -81,6 +84,7 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   if (p.theme !== undefined && c.place.part) { a['data-part'] = String(c.place.part); if (c.place.dark !== null) a['data-tone'] = c.place.dark ? 'dark' : 'light' }
   if (c.leaves(c.place, text(p.class))) spec.leaves = true
   if (c.glides(c.place, text(p.class))) spec.glides = true
+  if (c.waits(c.place, text(p.class))) spec.waits = true
   if (n.kind === 'canvas') { drawing(n, c, spec); return [spec] }
   if (isOwn(n.kind)) spec.foreign = true
   else if (!TAGS[n.kind]) c.skipped(`a ${n.kind}`)
@@ -101,6 +105,7 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   if (tag === 'textarea') { a.value = text(p.value); a.placeholder = text(p.placeholder); a.rows = num(number(p.__rows) || 3); if (p.disabled) a.disabled = '' }
   if (tag === 'progress' && !p.indeterminate) { a.value = num(number(p.num_value)); a.max = num(number(p.max) || 1) }
   if (n.kind === 'menu_button') a['aria-haspopup'] = 'menu'
+  if (n.kind === 'segmented') { a.role ??= 'radiogroup'; spec.kids = segments(n); return [spec] }
   if (tag === 'img') {
     const own = p.photo === undefined ? c.asset(text(p.image_source)) : null
     if (own) {
@@ -134,7 +139,8 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   // Html ends a paragraph where a block begins, so there is none in the boxes of a text.
   const boxes = boxed.length ? boxed.flatMap(k => elements(k, { ...c, inText: true, boxes: undefined }, within)) : undefined
   if (boxes) c = { ...c, boxes }
-  for (const k of n.kids) if (!boxes || k.props.in_text === undefined) spec.kids.push(...elements(k, c, within))
+  // The words of a link have the focus themselves here.
+  for (const k of n.kids) if (k.props.in_link === undefined && (!boxes || k.props.in_text === undefined)) spec.kids.push(...elements(k, c, within))
   if (boxes?.length) c.skipped('a box that its text has no room for')
   if (n.props.marks === undefined) carried(n, a)
   const mark = n.kids.find(k => k.props.marks !== undefined)
@@ -236,6 +242,11 @@ function common(n: Node, a: Record<string, string>, tag: string) {
   if (ROLES.has(role)) a.role = role
   if (role === 'radio' || role === 'checkbox' || role === 'switch' || role === 'menuitemradio' || role === 'menuitemcheckbox') a['aria-checked'] = p.indeterminate ? 'mixed' : String(p.checked === true)
   if (role === 'tab' || role === 'option' || role === 'treeitem' || role === 'row' || role === 'gridcell') a['aria-selected'] = String(p.selected === true || p.checked === true || p.chosen === true)
+  if (RANGES.has(role) && p.num_value !== undefined && tag !== 'input' && tag !== 'progress') {
+    a['aria-valuemin'] = num(number(p.min)); a['aria-valuemax'] = num(number(p.max)); a['aria-valuenow'] = num(number(p.num_value))
+    if (p.__value_said) a['aria-valuetext'] = text(p.__value_said)
+  }
+  if (p.__unheard) a['aria-hidden'] = 'true'
   if (typeof p.__expanded === 'boolean') a['aria-expanded'] = String(p.__expanded)
   if (typeof p.__pressed === 'boolean') a['aria-pressed'] = String(p.__pressed)
   if (p.__wrong) { a['aria-invalid'] = 'true'; a['aria-description'] = text(p.__wrong) }
@@ -245,7 +256,6 @@ function common(n: Node, a: Record<string, string>, tag: string) {
   if (p.selected) a['data-selected'] = ''
   if (p.disabled && tag !== 'button') a['aria-disabled'] = 'true'
   if (p.__modal) a['aria-modal'] = 'true'
-  if (p.__announce) a['aria-live'] = 'polite'
   const place = text(p.__place).split(' ')
   if (place.length === 3 && place[2] === '0') a['aria-rowindex'] = place[0]!
   else if (place.length >= 2) { a['aria-posinset'] = num(Number(place[0])); a['aria-setsize'] = num(Number(place[1])) }
@@ -268,6 +278,15 @@ function input(n: Node, a: Record<string, string>) {
   if (capitals) a.autocapitalize = capitals
   if (corrects) { a.autocorrect = corrects; a.spellcheck = String(corrects === 'on') }
   a.autocomplete = fills || 'off'
+}
+
+/** One of a few. Tab stops at the one that is chosen, and the arrows go on from there: `Events`. */
+function segments(n: Node): Spec[] {
+  const all = items(n.props.items), on = Math.max(all.findIndex(([id]) => id === text(n.props.selected)), 0)
+  return all.map(([id, label], i) => ({
+    tag: 'button', kids: [], text: label,
+    attrs: { type: 'button', role: 'radio', 'aria-checked': String(id === text(n.props.selected)), 'data-choice': id, tabindex: i === on ? '0' : '-1', ...(n.props.disabled ? { disabled: '' } : {}) },
+  }))
 }
 
 /** What html may have within a paragraph. */
@@ -297,12 +316,14 @@ function runs(n: Node, c: Context): Spec[] {
     const attrs: Record<string, string> = { class: c.worn(c.place, classes) }
     if (to !== undefined) attrs['data-link'] = to
     if (href) { attrs.href = c.href(href); attrs.rel = 'noopener noreferrer' }
+    // Without an address it is no link to a browser.
+    else if (to !== undefined) { attrs.role = 'link'; attrs.tabindex = '0' }
     return [{ tag: to === undefined ? 'span' : 'a', attrs, kids: [], text: words }]
   })
 }
 
 const SIDES = [['bottom', 'x'], ['top', 'x'], ['left', 'y'], ['right', 'y']] as const
-/** The browser puts it beside what it belongs to, and on the other side where there is more room. */
+/** The browser puts it beside what it belongs to, and on the other side only where it does not fit. */
 function popover(n: Node, a: Record<string, string>) {
   const packed = number(n.props.placement), [side, along] = SIDES[Math.floor(packed / 3)] ?? SIDES[0], align = packed % 3
   const spans = along === 'x' ? ['span-self-x-end', 'center', 'span-self-x-start'] : ['span-bottom', 'center', 'span-top']

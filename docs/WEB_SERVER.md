@@ -36,9 +36,11 @@ u.about(ui_host.About { text: story.summary.clone(), picture: my_assets.harbour.
 | `counts_as` | `canonical` 改指这里。同一份东西有几个地址时才写，如换了排序的列表指 `"/stories"` |
 
 - **网站的地址由部署的人写**：`Options.address`，或 `ui_site.write` 的 `address`，如 `https://news.example`。没写就没有 `canonical`、`og:url` 和分享图，`ui_server` 启动时说一次。不从请求的 `Host` 猜，那是访客能随便写的。
+- **事先写的页面也要取数据**时用 `ui_site.write_done`，比 `write` 多一个 `work`：应用在 `wants` 里说要的，写页面的程序当场做完，答案放在页面里，浏览器接手时不再取。`after` 大于 0 的和 `work` 答不出的留给浏览器。它还收 `icon`，没写就是空的。答案长、或者许多页都一样时传 `apart: true`：答案不进页面，而在 `Written.answers` 里，每个是一个 `said/…txt`，名字由内容算出，写的程序把它们存在应用的文件旁边；页面预先要它们，浏览器读完才接手，读不到的当作没答过，由应用自己再取。`/said/` 不要写进 robots.txt 的 Disallow，运行页面的搜索引擎也要读。例子：`apps/verx-website/cmd/pages`。
 - `canonical` 是网站的地址加应用自己说的那个，请求里多带的（`?utm_…`）不在里面。
 - 用 `ui_nav` 时只听最前面那一页的，压在下面的列表说什么不算；`u.nowhere()` 也是。写在导航外面的是没有自己写的页用的。
 - 写了 `u.nowhere()` 的页只有 `noindex`，别的都没有。
+- **给机器读的**：`ui_site.write_done` 的 `tells` 收一份 `ui_html.Tells`：`site` 是 `og:site_name`；`facts` 写成 JSON-LD（`.Site`、`.Software`、`.Article`、`.Way` 是面包屑），只写页面上看得到的事实；`others` 是同一内容的别的样子（`<link rel="alternate">`），如 Markdown 原文和 feed。没有 `address` 时要网址的都不写。`ui_html.feed` 写 Atom。例子：`apps/verx-website/cmd/pages/tells.blood`。按请求写的（`ui_server`）还没有这一项。
 - **要分享的页，标题和说明用的数据要在 `hold`（30 毫秒）之内到。** 晚到的说明由脚本补进页面，会执行脚本的搜索引擎看得到；分享时来抓页面的程序多半不执行脚本，只看到第一段，那里没有说明和图。做法：说明和图要用的那一份单独成一件工作，不要和评论这类慢的合在一起；从自己的数据库或内存里答；还是赶不上就把 `hold` 调大，代价是凡有数据没到的页面都晚这么久才出第一段。不按 `User-Agent` 认机器人。
 - 浏览器里换页时，跟着改的只有 `description` 和 `canonical`；`og:` 不改，分享抓的是服务器写的那份。网站的地址服务器写在 `<html data-site>`，浏览器只读那一处；没写的（没有 `address`，或者只有 `index.html`）用浏览器打开的那个。
 - 别的系统不用它，收到就丢。
@@ -101,6 +103,7 @@ ui_server.Options { languages: ["en", "ja", "zh-Hans"], address: "https://news.e
 
 - `scripts/web.py build APP` 看 `apps/APP/verx.jsonc` 里有没有 `app.resources`，有就让 `verx assets` 把图片和 `assets.json` 写进应用文件夹的 `assets/`；没有就写一份空清单。
 - 页面和 `ui_server` 读的是同一份 `assets.json`。各个倍数都写进 `srcset`，由浏览器挑，因为服务器不知道访客的屏幕。
+- 写好的页面里，应用自带的图前 4 张马上要，后面的写 `loading="lazy"`：快看到时、或不再隐藏时才下载。应用接手时不改它；应用自己后来画的图和以前一样，出现就下载。
 - 图片没下载时就占好位置，页面不会跳。只写一边的大小，另一边按比例；什么都不写就是 1 倍的大小。
 - 用 `ui_site.write` 事先写页面的程序，要把 `ui_host.Assets` 作为最后一个参数给它；不给的话，图片要等应用起来才出现，也没有预留位置。
 - 网址后面带着文件内容的标记（`logo.png?v=…`，`assets.json` 里 SHA-256 的前 16 位）。`ui_server` 看标记和手上的文件对得上，才让浏览器存一年、不再来问；对不上或者没有标记，照旧每次都问。图变了，网址就变了。文件放在别的服务器上时，可以对 `/assets/` 下带 `v=` 的请求做同样的设置；不设也对，只是慢一点。

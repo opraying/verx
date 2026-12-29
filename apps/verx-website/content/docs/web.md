@@ -1,0 +1,92 @@
+---
+title: The web
+category: Systems
+order: 7
+description: Run your app in the browser, with pages that are readable before the app has loaded.
+---
+In a browser, a Verx app is a WebAssembly module that produces ordinary HTML and CSS. Text can be selected and searched, links are links, and screen readers work as on any other page. This website is a Verx app.
+
+> [!NOTE]
+> `verx build -t web` is in preparation. Until it is there, web builds are made with `scripts/web.py` in the repository of Verx, for an app that lies in its folder `apps/`. The commands below use the examples from there.
+
+## Choose how to serve it
+
+| Way | Use it for | What the server needs |
+| --- | --- | --- |
+| Client only | Apps behind a login | Any host for static files |
+| Prerendered pages | Websites and documentation, where the pages are the same for everybody | Any host for static files |
+| Server-side rendering | Pages that depend on the user or on data that changes | A [server](/docs/servers) written in Blood |
+
+With the last two, visitors and search engines get readable HTML before the module has loaded.
+
+```sh
+python3 scripts/web.py serve stories          # build, and open on this machine
+python3 scripts/web.py pages verx-website     # prerender every page
+```
+
+## Prerender pages
+
+`ui_site.write` runs the app for one address and returns the HTML. Call it for each page in `cmd/pages`:
+
+```blood
+let made = ui_site.write<Model, Msg, Act, Work>(Model.start(), "/pricing", ui_site.Visitor {}, "/", { _act => .None })
+```
+
+If a page loads data, use `ui_site.write_done`. It runs the work that the page asks for in `wants` and puts the answers into the HTML, so the browser does not load them again.
+
+`ui_html.site_map` and `ui_html.robots` write `sitemap.xml` and `robots.txt`.
+
+## Render on a server
+
+`ui_server.serve` renders each request. It waits up to 30 milliseconds for data, sends what it has, and streams the rest into the same response as it arrives. [`apps/stories`](https://github.com/opraying/verx/tree/main/apps/stories) is a complete example.
+
+## How hydration works
+
+When the module has loaded, it repeats the steps the server took, with the same data, and arrives at the same tree. It then uses the existing elements instead of replacing them. What the visitor clicked or typed before is kept and handled afterwards.
+
+For that to work, the first render must be the same in both places:
+
+- Do not use the current time or a random number in `view`. Put them into the model.
+- The size of the window and the preference for dark mode are not known on the server. Use breakpoints such as `md:` and `dark:`, which become CSS.
+
+In a test build, `window.ui_web.page.dom.differs` lists the differences. It should be empty.
+
+## Describe a page for search and sharing
+
+```blood
+u.about(ui_host.About { text: story.summary.clone(), picture: "/harbor.webp", picture_says: "The harbor in the morning", kind: .Article })
+```
+
+This becomes the description, the Open Graph tags and the canonical address. The title comes from `page_head` of [navigation](/docs/navigation). When there is nothing at an address, call `u.nowhere()`: the server answers 404, and search engines skip the page.
+
+## Reduce the download
+
+Split the module by page. Name one address for each kind of page that visitors open directly:
+
+```sh
+python3 scripts/web.py build stories --first / /story/3 --release
+```
+
+The script opens these pages in Chrome, records which functions run, and puts them first. The rest loads after the page has appeared.
+
+## Embed the app in another page
+
+```html
+<script type="module" src="https://app.example/blood_app.js"></script>
+<blood-app at="/story/3" style="height: 600px"></blood-app>
+```
+
+The element uses a shadow root, so the styles of the page and those of the app do not affect each other. Set the property `data` to pass a value to the app, and listen for the event `said` to receive one. In the app, these are `u.from_page()` and `todo.to_page(…)`.
+
+## Limits
+
+- The app has one thread. Background work runs in a worker.
+- [GPU content](/docs/gpu) needs a browser with WebGPU.
+- A file panel can only open directly after a press, and notifications need permission and have no buttons.
+- Only the [services](/docs/platform-services) that browsers offer are available.
+- Values that the app stores belong to the website it is embedded in.
+
+## Where to go next
+
+- [Servers](/docs/servers): routes, sessions and deployment.
+- [Accessibility](/docs/accessibility).

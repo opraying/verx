@@ -9,6 +9,8 @@
 | 现在用手指还是鼠标 | `u.by_touch()` | 用平台猜：平板接了鼠标、电脑有触摸屏 |
 | 东西该做多大 | `pointer-coarse:`、`pointer-fine:`：设备主要用手指还是鼠标，和 CSS 一样，不会变来变去 | 用 `u.by_touch()`：手指一碰页面就挪位 |
 
+预先写好的网页不知道谁来打开它，写的时候 `u.by_touch()` 是假的。只为大小而问的，改用 `pointer-coarse:`；只给鼠标的拖动写 `u.drag(ui_host.Grip { mouse: true })`，手指碰到时照样滚动页面。这样写好的那一页对两种人都对。
+
 ## 容器
 
 组件按自己所在的地方有多宽来排，放在侧栏、面板、手机上都对。
@@ -40,7 +42,7 @@ let gap = p.select(platform.Choice { or: 8.0f64, ios: .Some(20.0), tablet: .Some
 - `kind`：手机、平板、桌面、电视、手表、头显。`version` 是人们说的那个数：安卓 14、Windows 11；API 级别和 Windows 的构建号在 `build`。Linux 的桌面在 `desk`。
 - `select` 的先后：系统，设备（`phone`、`tablet`），`apple`，`desktop` 或 `mobile`，最后 `or`。
 - 类名：`ios:`、`apple:`、`mobile:`、`desktop:`、`tablet:`、`ios-26:`、`macos-26.1:`、`liquid-glass:`、`mica:`，都可以加 `not-`。说得越细越优先，和书写顺序无关。iOS 26 以前写 `ios:not-ios-26:`。
-- 安全区：`pt-safe` 一类，或 `u.safe_area()`。
+- 安全区：`pt-safe` 一类，或 `u.safe_area()`。`p-4 pt-safe` 是两者相加，和先后无关；网页上按行首行尾写的 `ps-safe`、`pe-safe` 例外，那里后写的算。
 - 视图以外（文件、网络）用服务 `platform.Here`；入口给 `platform.Here.On(ui_appkit.here())`，测试随便给一个。
 - 要调新系统才有的接口，照旧由编译器把关：`needs { objc.Os26 }`、`provide { objc.Os26.Checked } { … }`。
 - 应用能用哪些系统能力（通知、分享等）还不能这样问，等系统能力那一轮一起做。

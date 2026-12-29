@@ -1,9 +1,9 @@
-/// The retained UI between the reconciler and a platform.
+/// `Scene` keeps the nodes of an app with their style, layout and state, and sends the changes to the platform.
 namespace ui_host
 
 const ALL_DEPS: u32 = 0xFFFFFFFFu32
 /// Context a node does not pass on to its children.
-const OWN_DEPS: u32 = tailwind.TW_DEP_STATE | tailwind.TW_DEP_POSITION | tailwind.TW_DEP_PEER | tailwind.TW_DEP_STARTING | tailwind.TW_DEP_LEAVING
+const OWN_DEPS: u32 = tailwind.TW_DEP_STATE | tailwind.TW_DEP_POSITION | tailwind.TW_DEP_PEER | tailwind.TW_DEP_STARTING | tailwind.TW_DEP_LEAVING | tailwind.TW_DEP_UNSEEN
 
 /// The value a control was told to show, and the one it shows after the user touched it.
 struct Control { name: Option<reconciler.Prop>, declared: reconciler.PropVal, shown: reconciler.PropVal }
@@ -78,6 +78,8 @@ struct SceneNode {
     /// Which of them lead where, where their lines are, and how large it was when the platform said so.
     links: Vec<(u64, str)> = [],
     link_lines: Vec<LinkLine> = [],
+    /// It is the link of this part of the text beside it.
+    link_of: Option<u64> = .None,
     links_in: Option<(f64, f64)> = .None,
     tones: Vec<Run> = [],
     stretches: Vec<Stretch> = [],
@@ -117,6 +119,11 @@ struct SceneNode {
     trails: Vec<Trail> = [],
     followed: Followed = Followed {},
     sledge: Option<Sledge> = .None,
+    /// It does not wait to be seen, or no longer; and it is just being seen, so that it comes as something that appears.
+    was_seen: bool = false,
+    /// A row of a list, which is made anew each time it comes back.
+    row: bool = false,
+    arises: bool = false,
     floated: Option<Floated> = .None,
     hint: bool = false,
     /// This popover takes the place of the keyboard.
@@ -323,6 +330,8 @@ pub struct Scene {
     unstacked: Vec<u32> = [],
     /// What follows a scroll.
     trailing: Vec<u32> = [],
+    /// What is `unseen:`, until it has been in sight.
+    unseen: Vec<u32> = [],
     /// What is an `@container`.
     containers: Vec<u32> = [],
     /// What can be led, and the page that is, so far from 0 to 1.
@@ -366,6 +375,8 @@ pub struct Scene {
     fonts: u32,
     /// The node that was declared last with each uid.
     places: std.Map<u64, u32>,
+    /// What was seen in the rows of a list, by its uid, with that of the list: see unseen.blood.
+    met: std.Map<u64, u64>,
     /// Everything goes, and nothing waits.
     closing: bool,
     /// The window changed size: views follow it at once.
@@ -417,7 +428,7 @@ pub fn Scene.new(width: f64, height: f64, scale: f64) -> Scene {
     let _ = layout.new_leaf(taffy.LayoutStyle.flex_col())
     Scene {
         layout, nodes: [blank_node(.Root)], styles: fabric.StyleEngine.new(), themes: Themes { os: .Some(env.platform.os) }, env, drawings: [],
-        images: ui_core.ImageBytesStore.new(), names: Names.new(), problems: [], ops: [], touched: [], focused: .None, started: .None, walkers: [], opening: .None, asking: .None, wanting: .None, reveals: [], early: [], returns: [], modals: [], opened: [], lately: .None, floats: [], retired: [], coming: [], fonts: 0u32, places: std.Map.new(), closing: false, resized: false, scale, restyled: 0,
+        images: ui_core.ImageBytesStore.new(), names: Names.new(), problems: [], ops: [], touched: [], focused: .None, started: .None, walkers: [], opening: .None, asking: .None, wanting: .None, reveals: [], early: [], returns: [], modals: [], opened: [], lately: .None, floats: [], retired: [], coming: [], fonts: 0u32, places: std.Map.new(), met: std.Map.new(), closing: false, resized: false, scale, restyled: 0,
     }
 }
 
@@ -549,6 +560,7 @@ pub fn Scene.find(s: Scene, uid: u64) -> Option<u32> {
 /// `node` goes, or is declared as another one.
 fn Scene.forget_place(mut s: Scene, node: u32) {
     let uid = s.nodes[node.to_u64()].uid
+    if s.nodes[node.to_u64()].kind is .Scroll { s.forgets_rows(uid) }
     if (s.places.get(uid) ?? ROOT) == node { let _ = s.places.remove(uid) }
 }
 
@@ -740,7 +752,7 @@ pub fn Scene.set_focus(mut s: Scene, node: Option<u32>, visible: bool) {
         s.walked_to(next)
         s.set_state(next, tailwind.TW_STATE_FOCUSED, true)
         s.set_state(next, tailwind.TW_STATE_FOCUS_VISIBLE, visible)
-        for n in s.path(next) { s.set_state(n, tailwind.TW_STATE_FOCUS_WITHIN, true) }
+        for n in s.path(next) { s.set_state(n, tailwind.TW_STATE_FOCUS_WITHIN, true); if s.waits_to_be_seen(n) { s.sees(n) } }
     }
 }
 
@@ -781,7 +793,7 @@ fn Scene.shows(mut s: Scene, node: u32, move value: reconciler.PropVal) {
 
 /// Change the environment classes depend on: window size, dark mode, direction, ...
 pub fn Scene.set_env(mut s: Scene, move env: tailwind.TwContext) {
-    env.dark = s.themes.dark ?? env.dark
+    env.dark = s.themes.dark ?? s.themes.tone ?? env.dark
     let dirty = tailwind.TwContext.diff_deps(s.env, env)
     let other_text = s.env.text_scale != env.text_scale
     if s.themes.strong != env.high_contrast {
@@ -942,7 +954,7 @@ fn one_of(name: reconciler.Prop, names: [reconciler.Prop]) -> bool {
 /// Props whose value decides how large the platform draws the leaf.
 fn Scene.affects_size(s: Scene, name: reconciler.Prop) -> bool {
     one_of(name, [TEXT, TITLE, VALUE, PLACEHOLDER, SYMBOL, IMAGE_SOURCE, VARIANT, ITEMS, SELECTED, FONT_SIZE, TEXT_ROLE, ROWS, MOST_ROWS, VERTICAL])
-        || (name.raw >= CUSTOM && s.names.name(name).starts_with("__"))
+        || (name.raw >= OWN_PROPS && s.names.name(name).starts_with("__"))
 }
 
 /// The prop that holds a control's value.
@@ -1046,6 +1058,8 @@ fn Scene.store_prop(mut s: Scene, node: u32, name: reconciler.Prop, value: recon
                 if changed && !s.env.reduce_motion { s.moving = .Some(if number_in(ms) is .Some(n) { .Timing { duration: n / 1000.0, ease: .Out, delay: 0.0 } } else { s.motion_at(node, "settle") }) }
                 s.nodes[at].layout_state = .Some(state)
                 send = false
+            } else if name == PLACE {
+                s.nodes[at].row = v.contains(" ")
             } else if name == ROLE {
                 s.nodes[at].ticks = v == "checkbox" || v == "switch"
             } else if name == WALKS {
@@ -1054,6 +1068,9 @@ fn Scene.store_prop(mut s: Scene, node: u32, name: reconciler.Prop, value: recon
                 send = false
             } else if name == MARKS || name == SHARED {
                 s.set_marking(node, name, v)
+                send = false
+            } else if name == IN_LINK {
+                s.nodes[at].link_of = try { .Some(std.num.parse_u64(v)?) } catch { _ => .None }
                 send = false
             } else if name == IN_TEXT {
                 s.nodes[at].in_text = true
@@ -1289,6 +1306,7 @@ impl reconciler.Host for Scene {
         if name == MARKS || name == SHARED { s.set_marking(node, name, ""); return }
         if name == CARRIED { s.set_hand(node, .Off); return }
         if name == IN_TEXT { s.nodes[node.to_u64()].in_text = false; s.nodes[node.to_u64()].unseated = false; s.nodes[node.to_u64()].seat = .None; s.invalidate(node, ALL_DEPS); return }
+        if name == IN_LINK { s.nodes[node.to_u64()].link_of = .None; s.nodes[node.to_u64()].unseated = false; s.invalidate(node, ALL_DEPS); return }
         if name == OWN_KEYS { s.nodes[node.to_u64()].own_keys = false; return }
         if name == ROLE { s.nodes[node.to_u64()].ticks = false }
         if name == WALKS { s.nodes[node.to_u64()].walks = ""; s.walkers = [n for n in s.walkers if n != node]; return }
@@ -1571,6 +1589,8 @@ fn Scene.now_ns(s: Scene) -> u64 { if s.timed { std.perf.now_ns() } else { 0u64 
 pub fn Scene.commit(mut s: Scene) needs { Platform } {
     let began = s.now_ns()
     s.commit_now()
+    // Only now it is known where things are, and what is in sight is not to wait for the next time.
+    if s.look_out() { s.commit_now() }
     s.took.all += s.now_ns() - began
     s.took.commits += 1
 }
@@ -1663,7 +1683,7 @@ fn Scene.commit_now(mut s: Scene) needs { Platform } {
     s.run_errands()
     s.flush()
     s.paint_all()
-    s.find_links()
+    if s.find_links() { s.place_all(); s.flush() }
     s.resized = false
     s.closing = false
 }
@@ -1837,6 +1857,7 @@ fn Scene.place(mut s: Scene, node: u32, parent_width: f64, shift: f64, boxes: [t
         if s.nodes[at].placed { frame.x += shown.x - was.x; frame.y += shown.y - was.y }
     } else { s.nodes[at].natural = frame }
     if s.nodes[at].in_text { frame = s.seat_frame(node, frame) }
+    if s.nodes[at].link_of is .Some(part) { frame = s.link_frame(node, part, frame) }
     let hand = s.nodes[at].hand
     if hand is .At(x, y) { frame.x += x; frame.y += y }
     // A box has to know its own only where something ends at its padding.
@@ -1981,6 +2002,10 @@ fn Scene.style_own(mut s: Scene, node: u32, mut ctx: tailwind.TwContext, mask: u
     ctx.current_color = inherited.color ?? 0x000000FFu32
     if mask == ALL_DEPS { s.read_marks(node) }
     let next = s.styles.resolve_within(s.nodes[at].class, ctx, style_base(s.nodes[at]), inherited, 0, .None)
+    if (next.deps & tailwind.TW_DEP_UNSEEN) != 0u32 && s.begins_unseen(node) {
+        ctx.states = ctx.states | tailwind.TW_STATE_UNSEEN
+        next = s.styles.resolve_within(s.nodes[at].class, ctx, style_base(s.nodes[at]), inherited, 0, .None)
+    }
     // Nothing of it is to be seen, focused or read aloud.
     if next.layout.display == .DisplayNone { next.visuals.hidden = true }
     let bare = next.layout.display == .Contents && s.may_lose_box(node)
@@ -2010,7 +2035,9 @@ fn Scene.style_own(mut s: Scene, node: u32, mut ctx: tailwind.TwContext, mask: u
         if seen {
             keep_filters(t, s.nodes[at].visuals, mut next.visuals)
             keep_shadows(t, s.nodes[at].visuals, mut next.visuals)
-        } else if (next.deps & tailwind.TW_DEP_STARTING) != 0u32 {
+            // As one that appears, so that it takes its turn among those seen with it.
+            if s.nodes[at].arises { came = .Some(s.nodes[at].visuals.clone()) }
+        } else if (next.deps & tailwind.TW_DEP_STARTING) != 0u32 && !s.waits_to_be_seen(node) {
             let states = ctx.states
             ctx.states = states | tailwind.TW_STATE_STARTING
             let from = s.styles.resolve_within(s.nodes[at].class, ctx, style_base(s.nodes[at]), inherited, 0, .None)
@@ -2021,6 +2048,7 @@ fn Scene.style_own(mut s: Scene, node: u32, mut ctx: tailwind.TwContext, mask: u
             came = .Some(from.visuals)
         }
     }
+    s.nodes[at].arises = false
     // Begins again when it is shown, as in CSS.
     if next.visuals.hidden && next.layout.display == .DisplayNone { next.animations = [] }
     keep_steps(next.animations, mut next.visuals)
@@ -2068,6 +2096,7 @@ fn Scene.style_own(mut s: Scene, node: u32, mut ctx: tailwind.TwContext, mask: u
         if !s.has_place(node) { s.nodes[at].unseated = true; s.report(UNPAIRED.clone()) }
         if s.nodes[at].unseated { next.visuals.hidden = true }
     }
+    if s.nodes[at].link_of is .Some(_) && s.nodes[at].unseated { next.visuals.hidden = true }
     let z = next.layout.z_index
     let kept = s.keeps_layers(node)
     s.nodes[at].in_flow = !next.layout.position.is_out_of_flow()
@@ -2081,7 +2110,7 @@ fn Scene.style_own(mut s: Scene, node: u32, mut ctx: tailwind.TwContext, mask: u
         if fades_ink(next.transition) { next.transition.clone() } else if next.text.color == inherited.color { s.handed_fade(node) } else { .None }
     } else { .None }
     if seen {
-        let changes = if next.transition is .Some(t) { s.calmly(visual_changes(t, s.nodes[at].visuals, next.visuals, s.nodes[at].frame)) } else { [] }
+        let changes = if next.transition is .Some(t) && came is .None { s.calmly(visual_changes(t, s.nodes[at].visuals, next.visuals, s.nodes[at].frame)) } else { [] }
         if ink_change(fades, s.nodes[at].visuals.text_color, next.visuals.text_color) is .Some(c) { changes.push(c) }
         if next.visuals.stage.keeps { for c in changes { if c.channel == .Transform { s.turned.push((node, s.nodes[at].visuals.transform.clone(), c.curve)) } } }
         if !changes.is_empty() { s.ops.push(.Animate { node, changes }) }

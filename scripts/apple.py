@@ -606,4 +606,5 @@ def main():
         test(options.on, options.packages)
 
 
-main()
+if __name__ == '__main__':
+    main()

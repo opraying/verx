@@ -87,8 +87,12 @@ const playing = (e: Element) => e.getAnimations().filter(a => a instanceof CSSTr
 function takeTurns(turns: Turns, begins: string, all: Animation[][]) {
   const some = all.filter(plays => plays.length)
   const waits = waitsOf(turns, begins, some.map(plays => Math.max(...plays.map(a => Number(a.effect?.getComputedTiming().endTime ?? 0)))))
-  some.forEach((plays, i) => { if (waits[i]) for (const a of plays) a.effect?.updateTiming({ delay: (a.effect.getTiming().delay ?? 0) + waits[i]! }) })
+  // One that is under way began with the page that the server wrote, before the app was there. Held back now it would go out of sight and come once more.
+  some.forEach((plays, i) => { if (waits[i]) for (const a of plays) if (!(Number(a.currentTime) > 0)) a.effect?.updateTiming({ delay: (a.effect.getTiming().delay ?? 0) + waits[i]! }) })
 }
+
+/** These are seen just now, side by side in `box`: they come in their turn, if that says so. */
+export function comeInTurn(how: string, who: Element[]) { const turns = readTurns(how); if (turns) takeTurns(turns, turns.begins, who.map(playing)) }
 
 export class Moves {
   readonly #shares: Shares

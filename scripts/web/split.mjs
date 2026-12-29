@@ -1,6 +1,6 @@
 // Divides the Wasm of an app, and that of web_kit, by the pages of the app: what most pages run, for each page what only it and a few others run, and the rest, which ran nowhere. The page
 // starts with the first, takes the one for its address, and loads the others after it. Which functions run where a browser tells: they are built once so that each one says it.
-// `node split.mjs FOLDER SCRATCH SERVER|- /address…`, called by scripts/web.py. Without an address it divides nothing and only names the globals.
+// `node split.mjs FOLDER SCRATCH SERVER|- /address…`, called by scripts/web.py. `/a,/b,/c` is a group of pages with one file, for where each has little of its own but they are many. Without an address it divides nothing and only names the globals.
 //
 // All work on one memory, one table and the same globals, and only the first has state of its own: a function may be in several of the others. Where something is called that is not in the same
 // file or in the first, a small function of the first stands for it. It has a place in the table, which is empty until a file with the function comes; until then it asks for one (`host_rest`).
@@ -111,8 +111,8 @@ function telling(data) {
   return Buffer.concat(out)
 }
 
-/** `ran`: for each address the numbers of the functions that ran there, without those of the host. */
-export function split(data, ran) {
+/** `ran`: for each address the numbers of the functions that ran there, without those of the host. `groups`: the addresses that have one file, by `ran` each its own. */
+export function split(data, ran, together = [...ran.keys()].map(a => [a])) {
   const m = read(data), host = m.imports.length, found = m.codes.map(calls), type = f => f < host ? m.imports[f].type : m.own[f - host], size = f => m.codes[f - host].length
   const all = m.codes.map((_, i) => i + host), kb = l => l.reduce((n, f) => n + size(f), 0) >> 10
 
@@ -125,8 +125,10 @@ export function split(data, ran) {
   const here = f => f < host || stays.has(f), own = l => [...l].map(i => i + host).filter(f => !here(f)).sort((a, b) => a - b)
   // To ask for a small one takes longer than to load it with the first, but all of them together are not small.
   let room = 64
-  for (const l of [...ran.values()].sort((a, b) => kb(own(a)) - kb(own(b)))) { const more = own(l), n = kb(more); if (n > room) break; room -= n; more.forEach(f => stays.add(f)) }
-  const parts = [...ran].map(([address, l]) => ({ address, all: own(l) })).filter(p => p.all.length), first = all.filter(here)
+  // A group with a single page is called as that is.
+  const lists = together.map(g => [g.length > 1 ? g : g[0], new Set(g.flatMap(a => [...ran.get(a)]))])
+  for (const l of lists.map(l => l[1]).sort((a, b) => kb(own(a)) - kb(own(b)))) { const more = own(l), n = kb(more); if (n > room) break; room -= n; more.forEach(f => stays.add(f)) }
+  const parts = lists.map(([address, l]) => ({ address, all: own(l) })).filter(p => p.all.length), first = all.filter(here)
   const rest = all.filter(f => !here(f) && !times.has(f))
   if (rest.length) parts.push({ address: null, all: rest })
   const homes = new Map(), groups = []
@@ -204,7 +206,8 @@ async function ran(folder, scratch, addresses, told, program) {
   }
   let alone = true
   const server = createServer(async (q, a) => {
-    const n = q.url.split('?')[0].split('/').pop(), page = q.headers['sec-fetch-dest'] === 'document'
+    // Wherever a page is, its files are asked for from the root; what the app asks for may lie in a folder.
+    const path = q.url.split('?')[0].slice(1), n = path.includes('.') && existsSync(folder + '/' + path) ? path : path.split('/').pop(), page = q.headers['sec-fetch-dest'] === 'document'
     const name = n.includes('.') ? n : of && !(page && alone) ? null : 'index.html', data = name && (told[name] ?? (existsSync(folder + '/' + name) ? readFileSync(folder + '/' + name) : null))
     if (name || !of) { a.writeHead(data ? 200 : 404, { 'Content-Type': TYPES[name.split('.').pop()] ?? 'application/octet-stream' }); return a.end(data ?? '') }
     // Without its rules for scripts: ours are not among them.
@@ -245,17 +248,17 @@ async function ran(folder, scratch, addresses, told, program) {
 }
 
 if (process.argv[1].endsWith('split.mjs')) {
-  const [, , folder, scratch, program, ...addresses] = process.argv, files = ['app.wasm', 'web_kit.wasm'], whole = Object.fromEntries(files.map(n => [n, readFileSync(folder + '/' + n)]))
+  const [, , folder, scratch, program, ...asked] = process.argv, groups = asked.map(a => a.split(',')), addresses = groups.flat(), files = ['app.wasm', 'web_kit.wasm'], whole = Object.fromEntries(files.map(n => [n, readFileSync(folder + '/' + n)]))
   if (!addresses.length) { for (const n of files) writeFileSync(folder + '/' + n, named(whole[n])); process.exit() }
   const lists = await ran(folder, scratch, addresses, Object.fromEntries(files.map(n => [n, telling(whole[n])])), program === '-' ? null : program)
   for (const n of files) {
-    const { first, files: others, addresses, stands } = split(whole[n], lists[n])
+    const { first, files: others, addresses, stands } = split(whole[n], lists[n], groups)
     // A browser makes no larger one at once on the thread of the page, and that has to be possible if something of it is wanted before it is there.
     if (others.some(o => o.length > 8 << 20)) throw new Error(`${n}: one of its parts is larger than 8 MB`)
     writeFileSync(folder + '/' + n, first)
     others.forEach((o, i) => writeFileSync(`${folder}/${n.replace('.wasm', '')}.${i}.wasm`, o))
     const own = others.filter((_, i) => addresses[i] !== null).map(o => o.length >> 10).sort((a, b) => a - b)
-    console.log(`${n}: ${first.length >> 10} KB for all, with ${stands} that stand for others; ${own.length ? `for ${own.length} pages from ${own[0]} to ${own.at(-1)} KB, most of them under ${own[Math.floor(own.length * 0.8)] + 1}; ` : ''}the rest ${addresses.at(-1) === null ? others.at(-1).length >> 10 : 0} KB`)
+    console.log(`${n}: ${first.length >> 10} KB for all, with ${stands} that stand for others; ${own.length ? `for ${own.length} pages or groups of them from ${own[0]} to ${own.at(-1)} KB, most of them under ${own[Math.floor(own.length * 0.8)] + 1}; ` : ''}the rest ${addresses.at(-1) === null ? others.at(-1).length >> 10 : 0} KB`)
   }
   process.exit()
 }

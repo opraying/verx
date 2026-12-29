@@ -396,6 +396,52 @@ const tests = {
     // A text that is not as its boxes are: none too many is shown, and nothing breaks.
     assert.deepEqual(await js('[...ui_web.page.skipped].filter(s => /box/.test(s))'), [])
   },
+  async 'one of a few is chosen by the pointer and by the arrows, and the app has the last word'() {
+    await load(url + 'told'); await at('/told', 'Told')
+    const one = name => `[...document.querySelectorAll('#app [role=radiogroup] > [role=radio]')].find(e => e.textContent === '${name}')`, on = "document.querySelector('#app [role=radio][aria-checked=true]')?.textContent ?? ''"
+    assert.equal(await js(on), '')
+    await press(one('Week')); await until(on + " === 'Week'")
+    await js(one('Week') + '.focus()')
+    await key('ArrowRight', 39); await until(on + " === 'Month'"); await key('ArrowDown', 40); await until(on + " === 'Day'"); await key('ArrowLeft', 37); await until(on + " === 'Month'")
+    assert.deepEqual(await js("[document.activeElement.textContent, [...document.querySelectorAll('#app [role=radio]')].map(e => e.tabIndex)]"), ['Month', [-1, -1, 0]])
+    await b.shot(folder + '/told.png')
+  },
+  async 'what stands where a thing was that flew away is seen'() {
+    const seen = "[...document.querySelectorAll('#app [role=switch]')].map(e => !!e.closest('[data-flying]'))"
+    for (let i = 0; i < 2; i++) {
+      const flew = await during(still, async () => { await press(button('Short')); await sleep(80); assert.deepEqual(await js(seen), [false, false]) })
+      assert(flew.some(n => n > 0) && flew.at(-1) === 0, 'the mark flies')
+    }
+  },
+  async 'what lies in a scroll is as large as it is, also if it cuts off what is outside of it'() { assert.equal((await box(named('Band'))).height, 60) },
+  async 'a movement is told as it begins, with where it was, and once it stands still, and a jump is none'() {
+    const said = "document.querySelector('#app [aria-label=\"Heard\"]').textContent", long = named('Long'), r = await box(long)
+    await press(button('Bring')); await sleep(400); assert.equal(await js(said), '')
+    const from = await js(long + '.scrollTop'); assert(from > 500, `${from}`)
+    const wheel = by => b.tell('Input.dispatchMouseEvent', { type: 'mouseWheel', x: r.x + 40, y: r.y + 40, deltaX: 0, deltaY: by })
+    await wheel(-60); await sleep(60); await wheel(-60); await until(said + ".includes('rests')")
+    const to = await js(long + '.scrollTop'); assert(to < from - 60)
+    assert.equal(await js(said), `goes ${Math.trunc(from)}.rests ${Math.trunc(to)}.`)
+    // The page that is made anew has another place, and nobody moved.
+    await js(long + ".scrollTo({ top: 0, behavior: 'smooth' })"); await until(said + ".endsWith('rests 0.')")
+    assert.equal(await js(said), `goes ${Math.trunc(from)}.rests ${Math.trunc(to)}.goes ${Math.trunc(to)}.rests 0.`)
+  },
+  async 'a line says how much was read'() {
+    const line = named('Read') + '.firstElementChild', wide = async () => Math.round((await box(line)).width), go = y => js(`${named('Long')}.scrollTo({ top: ${y}, behavior: 'instant' })`)
+    // 40 lines of 24 in a window of 120.
+    const seen = []; for (const y of [0, 420, 840, 900]) { await go(y); await sleep(120); seen.push(await wide()) }
+    assert.deepEqual(seen, [0, 150, 300, 300]); assert.equal((await box(line)).x, (await box(named('Read'))).x)
+    await go(0); await sleep(300)
+  },
+  async 'a row that was seen does not come in again'() {
+    const rows = named('Rows'), go = y => js(`${rows}.scrollTo({ top: ${y}, behavior: 'instant' })`), waits = () => js(`[...${rows}.querySelectorAll('[data-unseen]')].map(e => e.textContent)`)
+    const plays = () => js(`[...${rows}.querySelectorAll('span')].filter(e => ['Row 0', 'Row 1', 'Row 2'].includes(e.textContent)).map(e => getComputedStyle(e).opacity).join()`)
+    await sleep(400); assert.equal(await plays(), '1,1,1'); assert((await waits()).length > 0)
+    await go(4000); await until(`${rows}.textContent.includes('Row 100')`); await sleep(100); assert.equal(await plays(), '')
+    // As soon as they are there.
+    await js(`{ window.met = []; const e = ${rows}, f = () => { const s = [...e.querySelectorAll('span')].find(x => x.textContent === 'Row 1'); if (s) met.push(getComputedStyle(s).opacity); if (met.length < 5) requestAnimationFrame(f) }; f() } 0`)
+    await go(0); await until('met.length === 5'); assert.deepEqual(await js('[...new Set(met)]'), ['1'])
+  },
   async 'a folder that is let go is listed'() {
     await load(url + 'given'); await at('/given', 'Given')
     const said = "document.querySelector('#app [aria-label=\"Heard\"]').textContent"
@@ -403,6 +449,17 @@ const tests = {
       DataTransferItem.prototype.webkitGetAsEntry = () => folder('Docs', file('b.txt', 'bb'), folder('Old', file('x.txt', 'x')), file('A.txt', 'a')) } 0`)
     await js(`(e => { const d = new DataTransfer(); d.items.add(new File([], 'Docs')); const r = e.getBoundingClientRect(); e.dispatchEvent(new DragEvent('drop', { bubbles: true, cancelable: true, composed: true, dataTransfer: d, clientX: r.x + 5, clientY: r.y + 5 })) })(${named('Place')})`)
     await until(said + ".includes('A.txt:1 b.txt:2 Old/.')")
+  },
+  async 'more is asked for when the end comes near, once for each end'() {
+    await load(url + 'near'); await at('/near', 'Near')
+    const list = "[...document.querySelectorAll('#app [aria-label=\"Rows\"]')].at(-1)", rows = () => js(`${list}.textContent.match(/Row/g).length`), to = y => js(`${list}.scrollTo({ top: ${y}, behavior: 'instant' })`)
+    assert.equal(await rows(), 20); await to(80); await sleep(200); assert.equal(await rows(), 20)
+    await to(130); await until(`${list}.textContent.includes('Row 39')`); await sleep(200); assert.equal(await rows(), 40)
+  },
+  async 'with one popover open a press on the button of another opens that one'() {
+    await press(button('Left')); await until("document.querySelector('#app [popover]')?.textContent === 'It is Left'"); await sleep(300)
+    await press(button('Right')); await until("[...document.querySelectorAll('#app [popover]:not([data-leaving])')].map(e => e.textContent).join() === 'It is Right'"); await sleep(300)
+    await press(button('Right')); await until("!document.querySelector('#app [popover]:not([data-leaving])')")
   },
   async 'what lies beside something without a box of its own is beside what is in it, or around it'() {
     await load(url + 'boxes'); await at('/boxes', 'Boxes')

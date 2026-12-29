@@ -12,7 +12,7 @@
 - 各处都要读、谁也不改的值不用一层层传：外面 `u.give(Shop { currency: "EUR" }) { mut u => … }`，里面哪一层都能 `u.given<Shop>()`。按类型找，最里面的一个算；`unless_same` 会把它算进去。值要小，每问一次就读一次。只有一个组件要的还是写成参数。
 - 整块停用用 `u.disabled_within(m.sending) { mut u => … }`，相当于浏览器的 `fieldset disabled`：里面的按钮、输入框、菜单、滑块都停用，自己说 `disabled(false)` 也没用。画法不同的控件用 `u.is_disabled_here()` 问。
 - 一页要等几样东西时，各部分自己说没到：`fail ui_kit.NotYet {}`，外面 `u.whole` 接住，换成 `ui_kit.waits(mut u) { … 占位 … }`；占位过一会儿才出现。只等一样东西时 `ui_kit.loading` 更短。
-- 一个应用能做的事写成一份 `Vec<ui_kit.Command>`：`command_keys` 让里面的快捷键生效，`command_menu` 按 id 挑出菜单的行，`command_palette` 搜它，`shortcut_sheet` 列出所有快捷键。停用、改名、改键都只改一处。
+- 一个应用能做的事写成一份 `Vec<ui_kit.Command>`：`command_keys` 让里面的快捷键生效，`command_menu` 按 id 挑出菜单的行，`command_palette` 搜它（几百条以内；几千条、或由应用自己去找的，用 `command_search`：输入交给应用，只画看得见的行），`shortcut_sheet` 列出所有快捷键。停用、改名、改键都只改一处。
 - 随应用带的图片放在应用的 `assets/` 里，写 `u.asset(reader_assets.logo, "w-24")`。名字由 `verx` 生成，写错编译不过。
   - 大小按点数声明，文件没读到之前就占好位置；用哪个倍数的文件由屏幕决定，换屏幕会跟着换。
   - 应用在窗口上说文件在哪里：`app.scene.assets = ui_host.Assets.read(文件夹, assets.json 的内容)?`。没有的名字不显示，`u.arrived()` 得到 `.Failed`，`Scene.problems` 记一句。
@@ -36,7 +36,7 @@
 | 错误 | 什么时候发现 |
 |---|---|
 | 控件回答了按下、输入或切换，但没有消息，状态也没变 | 用到那个控件时。确实不需要处理就调用 `u.take()` |
-| 控件包自己发现的错（`u.mistake`） | 显示时 |
+| 控件包自己发现的错（`u.mistake`），例如没有这个名字的图标 | 显示时 |
 | 显示时状态变了 | 第一次显示 |
 | 显示时发了消息（消息会被丢掉） | 第一次显示 |
 | 快捷键读不懂 | 第一次显示 |
@@ -48,7 +48,7 @@
 
 ## 让不认识应用的人乱点一通
 
-测试照用户的步骤走，用 `ui_steps`（只给测试用）：一行一步，按“角色 + 读屏念的名字 + 在谁里面”找，点击走真的命中。重名、禁用、被挡住、滚出去了都报错。每步之后等应用停稳，最多 5 秒。写法在 `ui/testing/steps/step.blood` 开头。
+测试照用户的步骤走，用 `ui_steps`（只给测试用）：一行一步，按“角色 + 读屏念的名字 + 在谁里面”找，点击走真的命中。重名、禁用、被挡住、滚出去了都报错。每步之后等应用停稳，最多 5 秒。拖动写两头：`drag row "Bread" above row "Milk"`，还有 `below` 和放到正中的 `to`；没有东西跟着指针走时报错。写法在 `ui/testing/steps/step.blood` 开头。
 
 ```blood
 assert ui_steps.run(mut w, "steps 1\npress button \"Delete\" in row \"Milk\"\ngone row \"Milk\"") == ""
@@ -155,7 +155,7 @@ if u.linked_text([("继续即表示同意", "", ""), ("使用条款", "text-prim
 
 - 去处是应用自己的字符串，框架不打开它；网址用 `Outward.open` 交给系统。`ui_editor.markdown_view` 也这样回答，只会是 `https`、`http`、`mailto`。
 - 链接断成几行时每行都能按；鼠标在上面是手形；手指可以偏出 12 点。能选中的文字拖过链接是选中，不是按。按在链接旁边算按在外面那一层。
-- **还没有的：** 用 Tab 走到链接、读屏把它读成链接。
+- Tab 走到每个链接，回车跟着去；读屏在文字之后把它们一个个读成链接。文字外面因此多一个盒子，`class` 在盒子上；每个链接是盒子里一个指针穿过去的节点，盖在它的第一行上。放不下、被截掉的链接不会得到焦点。浏览器里就是 `<a>`。
 
 ## 文字里的图标、标签和按钮
 
@@ -190,6 +190,8 @@ if u.scrolling() is .Some(s) { if s.going { … } else { msg = .Some(.KeepPlace(
 ```
 
 `u.scrolling()` 说的是整个一段：从动之前的位置开始，到停下为止，手指、滚轮、按键、`scroll-smooth` 都算。手指按住不动、松手后的惯性、滑去吸附点、半路又被手指接住，都还是同一段；0.15 秒没有动静才算停。应用直接跳过去的（没有 `scroll-smooth` 的 `scroll_to`）没有开始和停下，只有 `u.scrolled()` 会说。整个滚动区没了，就不会再说停下。
+
+**直接放在 `u.scroll` 里的东西不会被压扁**，该多高就多高，不用写 `shrink-0`；放不下就滚动。窗口里和网页里一样。
 
 **滚动时视图不一定重跑。** 只有视图问过的东西变了才重跑：列表要露新行，`u.at_end()`、`u.near_end()`、`u.top_header()`（带组头的列表停在哪一组）变了，或者写了 `u.scrolled()`。所以别指望靠滚动顺带更新视图里直接读的时钟、随机数；要按时更新的，写 `u.every()`。
 
@@ -291,6 +293,22 @@ let app = ui.window(ui_rewind.watch(Model.start()), 390.0, 800.0, 3.0)
 - **回看时：** 应用照常运行，后台来的消息照收，只是看不见；在旧界面上点什么都不算数。界面里的计时（`u.after`、`u.every`）跟着显示出来的那个界面走，不跟着应用。
 - **留多少条：** `watch(model, 200)`，更早的忘掉。`app.app.model.written()` 给出全部消息的文字，可以放进错误报告。
 - **看不准的地方：** `Show` 写文字不带引号，所以文字里自己有括号或逗号时，拆出来的位置会错；主题（`themes`）不跟着回看。系统自己的弹层会盖在面板上面。
+
+## 读屏听到什么
+
+- 这一块是什么用 `u.role("…")`，写 ARIA 的名字；叫什么用 `u.label("…")`。页面的几大块（`banner`、`navigation`、`main`、`complementary`、`contentinfo`、`search`、`form`、`region`）写上，读屏的人能在它们之间跳。
+- **只是好看的**（底纹、再写一遍的大字、会动的背景）写 `u.decoration()`：它和里面的一切都不念。里面不要有能按的。网页、GTK、Windows、安卓、iOS 和 Mac 都认。
+- **代表一个数的**用 `u.range(值, 低, 高, 步)`。数后面有单位，或者数说不清楚时，再写 `u.value_said("40 %")`：读屏念它，不念数。`ui_kit.slider` 写了 `unit`、`places` 或 `says` 就自己带上。Windows 的读屏先念数，再念它。
+- **不等人问就念的**（存好了、出错了、到了哪一页）写 `u.announces("Saved")`。网页上它在应用旁边一个看不见的地方，只念这一句；写它的那一块里别的东西变了不念。
+- 自己起名字的属性（`u.prop`）网页不认识：`ui_site.write` 照样写出页面，`Written.skipped` 说是哪几个。
+
+## 深色和浅色
+
+- `Themes.window` 和 `window_as` 的 `dark` 写 `.None`，就跟着系统。应用写了 `.Some`，就由应用定，别的都不算。
+- **给用户一个按钮**：`todo.tone(.Other)`，换成眼前没有的那一种；菜单里分三项就写 `.System`、`.Light`、`.Dark`。模型里不用记，两种画面不同的地方写 `dark:`（月亮写 `dark:hidden`，太阳写 `hidden dark:flex`）。
+- **网页**由浏览器记住，同一个地址下所有的页都算，别的标签页也跟着换。重新打开时，画出第一笔以前就已经对了，预先写好的页也一样。嵌在别人网页里的（`<blood-app>`）只管到那一页关上。
+- **图表**：颜色写 `ui_charts.Colors.here(u)`：是图所在那一处的设计（`u.theme` 里面就是那一个），深浅由系统或浏览器定时两种都画好，看见合适的那一种，和 `dark:` 一样；`ui_o11y` 的图也是。每套外观有 `chart-1` 到 `chart-8` 八个颜色，也能写成类 `bg-chart-2`；要自己的颜色照样写数字。自己在画布上画的，用 `u.design()` 问是哪一套、是不是深色。
+- **自己的窗口里**只管到应用退出。要一直记着，就和别的设置一起存，启动时再说一次。
 
 ## 一起发送的几个字段
 

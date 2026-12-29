@@ -1,13 +1,17 @@
 // What the user does, as the events of ui/engine/host/protocol.blood. One listener for each sort, on the document.
 import type { Spec } from './element.ts'
 import { focusIn } from './ground.ts'
+import { jumped } from './jumps.ts'
 import { isField } from './layers.ts'
 import { calm } from './moves.ts'
 import { Owns } from './own.ts'
 import { CONTEXT_MENU, NOBODY, type Page } from './page.ts'
-import type { UiCoreHostEvent, UiHostHeld } from './wire.gen.ts'
+import { text } from './tree.ts'
+import type { UiCoreHostEvent, UiHostChord, UiHostHeld } from './wire.gen.ts'
 
-const PRESS = 1, KEY = 2, POINTER = 16, HOVER = 32, SCROLL = 64, FOCUS = 128
+const PRESS = 1, KEY = 2, POINTER = 16, HOVER = 32, SCROLL = 64, FOCUS = 128, SCROLLING = 8192
+/** So long nothing is heard of a scroll until it stands still, in milliseconds: `QUIET` of ui/engine/host/snapping.blood. A browser has `scrollend` for it, but not every one. */
+const QUIET = 150
 const SIGNS: Record<string, string> = { BracketLeft: '[', BracketRight: ']', Comma: ',', Period: '.', Slash: '/', Backslash: '\\', Semicolon: ';', Quote: "'", Minus: '-', Equal: '=', Backquote: '`' }
 /** The key of a shortcut on a keyboard with other letters than the Latin ones, by its place: there `key` is "с" where a shortcut says "c". One with Latin letters goes by its own, wherever they
  *  are. The digits are always those of their row, which a French keyboard gives with Shift only. `ui_host.shortcut_key` is the same for a window of ours. */
@@ -19,6 +23,12 @@ function underneath(e: KeyboardEvent): string | undefined {
 type Keys = Pick<MouseEvent, 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'>
 const held = (e: Keys, clicks = 0): UiHostHeld => ({ ...NOBODY, cmd: e.metaKey, ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, clicks: BigInt(clicks) })
 const NAMES: Record<string, string> = { ' ': 'Space' }
+const same = (a: UiHostChord, b: UiHostChord) => a.key === b.key && a.cmd === b.cmd && a.ctrl === b.ctrl && a.alt === b.alt && a.shift === b.shift
+/** `Chord.parse`. */
+function chordOf(name: string): UiHostChord {
+  const [, before, key] = /^((?:\w+\+)*)(.+)$/.exec(name.toLowerCase())!, all = before!.split('+')
+  return { cmd: all.includes('cmd') || all.includes('mod'), ctrl: all.includes('ctrl'), alt: all.includes('alt'), shift: all.includes('shift'), key: key! }
+}
 
 export class Events {
   readonly #page: Page
@@ -35,8 +45,10 @@ export class Events {
     root.addEventListener('contextmenu', e => { const s = this.#at(e); if (s && page.menu(s.uid!, e.clientX, e.clientY, held(e))) e.preventDefault() })
     root.addEventListener('input', e => this.#input(e))
     // A word of an input method is told when it is there, and until then the app does not touch the field.
-    root.addEventListener('compositionstart', e => { page.dom.composing = e.target as Element })
+    root.addEventListener('compositionstart', e => { page.dom.composing = e.target as Element; page.inks.typed(e.target) })
     root.addEventListener('compositionend', e => { page.dom.composing = null; this.#input(e) })
+    // Where it is told depends on the browser: at the document, or at the field.
+    for (const on of new Set([document, page.ground.tree])) on.addEventListener('selectionchange', () => { if (!page.dom.composing) page.selects() }, { signal })
     keys.addEventListener('keydown', e => this.#key(e as KeyboardEvent))
     root.addEventListener('mousedown', e => this.#keepFocus(e))
     addEventListener('blur', () => page.layers.closeAll(), { signal })
@@ -53,7 +65,10 @@ export class Events {
     root.addEventListener('pointermove', e => this.#move(e))
     root.addEventListener('pointerup', e => this.#up(e, false))
     root.addEventListener('pointercancel', e => this.#up(e, true))
-    root.addEventListener('scroll', e => this.#scroll(e), { capture: true, passive: true })
+    root.addEventListener('scroll', e => { this.#goes(e); this.#scroll(e) }, { capture: true, passive: true })
+    // Of a finger that scrolls, a browser has no `pointerup`.
+    for (const name of ['touchstart', 'touchend', 'touchcancel'] as const) root.addEventListener(name, e => { this.#fingers = e.touches.length; if (!this.#fingers) for (const x of this.#going.keys()) this.#rests(x) }, { capture: true, passive: true })
+    signal.addEventListener('abort', () => { for (const wait of this.#going.values()) clearTimeout(wait) })
     let asked = false
     const look = () => { if (!asked) { asked = true; requestAnimationFrame(() => { asked = false; page.poke() }) } }
     const sizes = new ResizeObserver(look)
@@ -91,6 +106,11 @@ export class Events {
     if (isField(e.target)) return
     const own = this.#page.nodes(s.uid!)[0]
     if (own?.kind === 'menu_button') { this.#page.menus.button(own); return }
+    if (own?.kind === 'segmented') {
+      const id = e.target instanceof Element ? e.target.closest('[data-choice]')?.getAttribute('data-choice') : null
+      if (typeof id === 'string' && id !== own.props.selected) this.#page.tell(own.uid, { is: 'ChangeStr', 0: id })
+      return
+    }
     const did = this.#hears(s, PRESS) && this.#send(s, { is: 'Press' }, e, e.detail, this.#in(s, e))
     this.#lead(e.target instanceof Element ? e.target.closest('a[href]') : null, e, did)
   }
@@ -111,6 +131,7 @@ export class Events {
     else if (t instanceof HTMLInputElement || t instanceof HTMLTextAreaElement) this.#send(s, { is: 'Edit', 0: t.value })
     // While a part of the app is on its way it knows nothing of it yet.
     if (!this.#page.stands) this.#page.dom.settle(t as Element)
+    this.#page.inks.typed(t)
   }
   /** In the order of a window of ours: Escape, a shortcut, the popover that listens, what has the focus, the arrows of a group, and then the browser. */
   #key(e: KeyboardEvent) {
@@ -119,11 +140,23 @@ export class Events {
     const page = this.#page, layers = page.layers
     layers.keyed = true
     if (!e.metaKey && Owns.wantsKeys(page, focusIn(page.dom.root))) return
-    if (this.#keyed(e)) e.preventDefault()
-    else if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLElement && e.target.localName !== 'button' && e.target.role && !isField(e.target) && this.#at(e) && e.target.localName !== 'a') { e.preventDefault(); e.target.click() }
+    if (this.#chooses(e) || this.#keyed(e)) e.preventDefault()
+    else if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLElement && e.target.localName !== 'button' && e.target.role && !isField(e.target) && this.#at(e) && !(e.target.localName === 'a' && e.target.hasAttribute('href'))) { e.preventDefault(); e.target.click() }
+  }
+  /** The arrows in one of a few: the next one is chosen, and has the focus. */
+  #chooses(e: KeyboardEvent): boolean {
+    const at = focusIn(this.#page.dom.root), all = at?.parentElement
+    if (!(at instanceof HTMLElement) || !at.hasAttribute('data-choice') || !all || e.metaKey || e.ctrlKey || e.altKey) return false
+    const on = getComputedStyle(at).direction === 'rtl' ? -1 : 1, by = { ArrowRight: on, ArrowLeft: -on, ArrowDown: 1, ArrowUp: -1 }[e.key]
+    if (!by) return false
+    const to = all.children[([...all.children].indexOf(at) + by + all.children.length) % all.children.length] as HTMLElement
+    to.focus()
+    to.click()
+    return true
   }
   #keyed(e: KeyboardEvent): boolean {
     const page = this.#page, layers = page.layers, plain = !(e.metaKey || e.ctrlKey || e.altKey), field = isField(focusIn(page.dom.root))
+    if (field && this.#takes(e, layers.focused)) return true
     if (plain && e.key === 'Escape' && (this.#cancel() || layers.close())) return true
     const own = layers.listening(), focus = layers.focused
     // The key for the menu of what has the focus. Elsewhere than on a Mac the browser has one, and says so.
@@ -153,15 +186,26 @@ export class Events {
     on.scrollBy({ top: far, behavior: calm() ? 'instant' : 'smooth' })
     return true
   }
+  /** A key that the field wants for itself, by `Ui.text_key`: `Window.text_key`. */
+  #takes(e: KeyboardEvent, focus: bigint | null): boolean {
+    const node = focus === null ? undefined : this.#page.nodes(focus)[0], asked = this.#typed(e)
+    const name = text(node?.props.text_keys).split(' ').find(n => n && asked.some(t => same(t, chordOf(n))))
+    if (!node || !name) return false
+    this.#page.tell(node.uid, { is: 'Custom', 0: 'text_key', 1: [{ is: 'Str', 0: name }] }, held(e))
+    return true
+  }
   #chord(e: KeyboardEvent): boolean {
+    const found = this.#typed(e).find(t => this.#page.chords.some(c => same(c, t)))
+    if (found) this.#page.poke({ is: 'Chord', 0: found })
+    return found !== undefined
+  }
+  /** What was typed; where Control is Command, as itself too. */
+  #typed(e: KeyboardEvent): UiHostChord[] {
     const mac = /Mac|iPhone|iPad/.test(navigator.userAgent)
     // With Alt a Mac types another sign.
     const key = (e.altKey && /^(Key|Digit)/.test(e.code) ? e.code.replace(/^(Key|Digit)/, '') : (e.metaKey || e.ctrlKey) && underneath(e) || (NAMES[e.key] ?? e.key)).toLowerCase()
     const typed = { cmd: mac ? e.metaKey : e.ctrlKey, ctrl: mac && e.ctrlKey, alt: e.altKey, shift: e.shiftKey, key }
-    const asked = [typed, ...(!mac && e.ctrlKey ? [{ ...typed, cmd: false, ctrl: true }] : [])]
-    const found = asked.find(t => this.#page.chords.some(c => c.key === t.key && c.cmd === t.cmd && c.ctrl === t.ctrl && c.alt === t.alt && c.shift === t.shift))
-    if (found) this.#page.poke({ is: 'Chord', 0: found })
-    return found !== undefined
+    return [typed, ...(!mac && e.ctrlKey ? [{ ...typed, cmd: false, ctrl: true }] : [])]
   }
   /** Takes back a drag that is going on. */
   #cancel(): boolean {
@@ -173,13 +217,13 @@ export class Events {
   #keepFocus(e: MouseEvent) {
     if (isField(e.target)) return
     const s = this.#at(e)
-    const button = s && this.#page.nodes(s.uid!).find(n => n.kind === 'button' || n.kind === 'row_button')
+    const button = s && this.#page.nodes(s.uid!).find(n => n.kind === 'button' || n.kind === 'row_button' || n.kind === 'segmented')
     if (button && button.props.focus_on_press !== true) e.preventDefault()
   }
   #focus(e: FocusEvent, on: boolean) {
     const s = this.#at(e)
     if (!s) return
-    if (on) this.#page.layers.went(s.uid!)
+    if (on) { this.#page.layers.went(s.uid!); this.#page.enters(e.target as Element, s.uid!) }
     if (this.#hears(s, FOCUS)) this.#send(s, { is: 'Focus', 0: on })
   }
 
@@ -224,6 +268,38 @@ export class Events {
   #up(e: PointerEvent, cancelled: boolean) {
     if (this.#page.drags.up(e, cancelled) && !cancelled) this.#dragged = true
     if (e.pointerType === 'touch' && e.isPrimary) this.#point(null, e)
+  }
+  /** What moves, and what waits for it to stand still. */
+  readonly #going = new Map<Element, ReturnType<typeof setTimeout>>()
+  /** Where each was last. */
+  readonly #lay = new WeakMap<Element, [x: number, y: number]>()
+  #fingers = 0
+  /** The first of a movement is told with where it came from, before anything else of it: `tell_begin` of ui/engine/host/snapping.blood. */
+  #goes(e: Event) {
+    const t = e.target
+    if (!(t instanceof Element)) return
+    const [x, y] = this.#lay.get(t) ?? [0, 0], leapt = jumped(t)
+    this.#lay.set(t, [t.scrollLeft, t.scrollTop])
+    if (!this.#going.has(t)) {
+      // Neither is it one when there is less in it than before and it has to come up.
+      if (leapt || t.scrollHeight - t.clientHeight < y - 1 || !this.#tells(t, true, x, y)) return
+    }
+    this.#rests(t)
+  }
+  #rests(t: Element) {
+    clearTimeout(this.#going.get(t))
+    this.#going.set(t, setTimeout(() => {
+      // Fingers that hold it are not the end of it.
+      if (this.#fingers && t.isConnected) return
+      this.#going.delete(t)
+      this.#tells(t, false, t.scrollLeft, t.scrollTop)
+    }, QUIET))
+  }
+  #tells(t: Element, going: boolean, x: number, y: number): boolean {
+    const s = this.#page.dom.spec(t), own = s && this.#page.way(s.uid!).slice(0, 1)
+    if (!own?.length || !(own[0]!.hears & SCROLLING)) return false
+    this.#page.poke({ is: 'Event', path: own, event: { is: 'Custom', 0: 'scrolling', 1: [going ? 1 : 0, x, y].map(n => ({ is: 'Num' as const, 0: n })) }, held: NOBODY, lands: false })
+    return true
   }
   #scrolls = 0
   #scroll(e: Event) {

@@ -3,7 +3,7 @@
 
     scripts/web.py build APP            the guest in cmd/web, or else in cmd/guest, of an app in apps/ or e2e/, what the page needs of ours, and index.html: .scratch/web/APP
     scripts/web.py serve APP [--port N] the same, and shows it on this machine only; by its own server if cmd/server writes pages
-    scripts/web.py pages APP            all its pages as html beside that, written by cmd/pages: a browser shows them before the app is there
+    scripts/web.py pages APP            all its pages as html beside that, written by cmd/pages: a browser shows them before the app is there. With --first divided, see docs/WEB_SIZE.md
     scripts/web.py types PACKAGE        writes kinds.gen.ts of a package that makes a control for the browser, by its main: docs/WEB_CONTROLS.md
     scripts/web.py test [--half with]   uses the gallery, stories, e2e/web and e2e/own_controls in a Chrome without a window; the other half,
                                         --half without, does so where it lacks what not every browser has
@@ -117,6 +117,9 @@ def build(app, first=(), release=False):
     for old in glob.glob(out + '/app.*.wasm*') + glob.glob(out + '/web_kit.*.wasm*'):
         os.remove(old)
     if first:
+        if app in TEXTS:
+            # Its pages ask for them.
+            run(sys.executable, '-B', TEXTS[app], out)
         run('node', 'scripts/web/split.mjs', out, f'{ROOT}/.scratch/web/test', server_of(app) if writes_pages(app) else '-', *first)
     else:
         run('node', 'scripts/web/split.mjs', out, '-', '-')
@@ -175,13 +178,51 @@ def too_heavy(app, out):
     return [f'{app}: {what}: {n:.0f} KB, and scripts/web/sizes.tsv allows {m}' for what, n, m in zip(('before a page goes', 'in all'), now, most) if n > m]
 
 
+# What writes the texts that an app's pages are made of.
+TEXTS = {'verx-website': 'scripts/site_docs.py'}
+# By which pages an app is divided when `pages APP --first` names none: one of each kind that somebody opens directly, and each guide that has a piece running in it. The pages of components
+# have one file for each of their groups.
+FIRST = {'verx-website': lambda: ['/', '/features', '/resources', '/studio-cloud', '/pricing', '/about', '/blog', '/docs', '/api', '/api/ui_kit', *(f'/docs/{g}' for g in ('getting-started', 'app-model', 'layout', 'components', 'using-components', 'themes', 'motion', 'input', 'navigation', 'gpu', 'data')), *of_components()]}
+
+
+def of_components():
+    """`/docs/components/a,/docs/components/b` for each `group:` in the heads of those pages."""
+    folder, groups = f'{ROOT}/apps/verx-website/content/components', {}
+    for name in sorted(os.listdir(folder)):
+        with open(f'{folder}/{name}', encoding='utf-8') as f:
+            group = next(line for line in f if line.startswith('group:'))
+        groups.setdefault(group, []).append(f'/docs/components/{name[:-3]}')
+    return [','.join(g) for g in groups.values()]
+
+
 def pages(app, out):
     """Its pages as html beside it, and their names."""
     for old in glob.glob(out + '/*.html'):
         if os.path.basename(old) != 'index.html':
             os.remove(old)
+    # The answers that pages carry beside them: ui_site.write_done.
+    shutil.rmtree(out + '/said', ignore_errors=True)
+    os.makedirs(out + '/said')
+    if app in TEXTS:
+        run(sys.executable, '-B', TEXTS[app], out)
     run('blood', 'run', part(app, 'pages') or f'{app}/cmd/pages', '--', out)
+    if os.path.exists(out + '/cards.html'):
+        shared(app, out)
     return sorted(os.path.basename(p)[:-5] for p in glob.glob(out + '/*.html') if os.path.basename(p) != 'index.html')
+
+
+def shared(app, out):
+    """The pictures that are shown with its addresses. They take a browser and some seconds, so those of the same cards stay."""
+    kept = f'{ROOT}/.scratch/web/work/{app}.cards'
+    said = '\n'.join(mark(p) for p in (out + '/cards.html', out + '/cards.json', ROOT + '/scripts/web/cards.mjs'))
+    if os.path.isdir(out + '/cards') and os.path.exists(kept) and open(kept).read() == said:
+        for name in ('cards.html', 'cards.json'):
+            os.remove(f'{out}/{name}')
+        return
+    run('node', 'scripts/web/cards.mjs', out, f'{ROOT}/.scratch/web/test')
+    os.makedirs(os.path.dirname(kept), exist_ok=True)
+    with open(kept, 'w') as f:
+        f.write(said)
 
 
 def types(package):
@@ -236,10 +277,11 @@ class Files(http.server.SimpleHTTPRequestHandler):
     extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, '.wasm': 'application/wasm', '.js': 'text/javascript'}
 
     def send_head(self):
-        # An address in the app: the page is the same for all of them.
+        # An address in the app: the page that was written for it, that for what is not there, or the one that is the same for all.
         path = self.path.split('?')[0]
-        if '.' not in path.split('/')[-1] and not os.path.exists(self.translate_path(path)):
-            self.path = path + '.html' if os.path.exists(self.translate_path(path) + '.html') else '/'
+        if '.' not in path.split('/')[-1] and (path == '/' or not os.path.exists(self.translate_path(path))):
+            names = ((path.strip('/') or 'home').replace('/', '-'), path.strip('/'), '404')
+            self.path = next((f'/{n}.html' for n in names if n and os.path.exists(f'{self.directory}/{n}.html')), '/')
         return super().send_head()
 
     def end_headers(self):
@@ -292,12 +334,12 @@ def test(half=None):
     fills = f'{ROOT}/.scratch/web/reader_fills'
     run('blood', 'build', 'reader_hosts_trial.main', '-o', fills)
     tried('node', 'scripts/web/reader_served.mjs', fills, server_of('reader'), out, f'{ROOT}/.scratch/web/test')
-    for app, script in (('gallery', 'gallery'), ('web', 'trial'), ('own_controls', 'own')):
+    for app, script in (('gallery', 'gallery'), ('web', 'trial'), ('own_controls', 'own'), ('verx-website', 'site')):
         # The one that is large is divided, and every one of its pages has to go all the same.
-        out = build(app, ['/', '/charts', '/motion', '/agent-fleet', '/data-table', '/list', '/image'] if app == 'gallery' else ())
+        out = build(app, ['/', '/charts', '/motion', '/agent-fleet', '/data-table,/list,/tree', '/image'] if app == 'gallery' else ())
         failed += too_heavy(app, out)
         # Before anything is opened: those of the last time are of another app by now.
-        written = pages(app, out) if app == 'gallery' else []
+        written = pages(app, out) if app in ('gallery', 'verx-website') else []
         server = Server(('127.0.0.1', 0), functools.partial(Files, directory=out))
         threading.Thread(target=server.serve_forever, daemon=True).start()
         url = f'http://localhost:{server.server_port}/'
@@ -312,6 +354,7 @@ def test(half=None):
         if app == 'gallery':
             tried('node', 'scripts/web/drags.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/moors.mjs', url, f'{ROOT}/.scratch/web/test')
+            tried('node', 'scripts/web/inks.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('env', 'WITHOUT=new', 'node', 'scripts/web/gallery.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/rest.mjs', out, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/pages.mjs', url, f'{ROOT}/.scratch/web/test', *written)
@@ -328,8 +371,10 @@ def check():
     run('tsc', '-p', HOST)
     run('node', 'scripts/web/torn.mjs')
     run('node', 'scripts/web/languages.mjs')
+    run('node', 'scripts/web/filed.mjs')
     run('node', 'scripts/web/toil.mjs')
     run('node', 'scripts/web/pads.mjs')
+    run('node', 'scripts/web/inks.mjs')
     # What runs a server that is Wasm, and the entries of one, for Node, Bun and Cloudflare.
     run('tsc', '-p', ROOT + '/e2e/hosts/hosts')
     for package in ('gen/web', 'ui/html'):
@@ -358,10 +403,13 @@ def main():
         c = commands.add_parser(name)
         c.add_argument('app')
         c.add_argument('--release', action='store_true', help='pack it as small as can be, which takes longer')
-        c.add_argument('--first', nargs='+', default=[], metavar='/ADDRESS', help='divide the Wasm: what these pages need is loaded first, the rest after it (needs Chrome)')
+        c.add_argument('--first', nargs='+', default=[], metavar='/ADDRESS', help='divide the Wasm: what these pages need is loaded first, the rest after it (needs Chrome); /A,/B have one file together')
         if name == 'serve':
             c.add_argument('--port', type=int, default=4180)
-    commands.add_parser('pages').add_argument('app')
+    c = commands.add_parser('pages')
+    c.add_argument('app')
+    c.add_argument('--first', nargs='*', metavar='/ADDRESS', help='as with build; without an address by those that this script knows for the app')
+    c.add_argument('--release', action='store_true', help='pack it as small as can be, which takes longer')
     commands.add_parser('types').add_argument('package')
     commands.add_parser('test').add_argument('--half', choices=('with', 'without'), help='only in a browser that has all it needs, or only in one that lacks what is new')
     commands.add_parser('check')
@@ -374,7 +422,7 @@ def main():
         elif a.command == 'types':
             print('written' if types(a.package) else 'as it was')
         elif a.command == 'pages':
-            print(f"{len(pages(a.app, build(a.app)))} pages")
+            print(f"{len(pages(a.app, build(a.app, FIRST.get(a.app, list)() if a.first == [] else a.first or [], a.release)))} pages")
         else:
             out = build(a.app, a.first, a.release)
             if a.command == 'serve' and writes_pages(a.app):
