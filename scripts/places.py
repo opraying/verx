@@ -5,6 +5,7 @@
 In apps/, e2e/ and probes/ a folder is called by what it is for, such as app or cmd/linux, so a package is found by the name it gives itself."""
 import functools
 import glob
+import json
 import os
 import re
 import shutil
@@ -188,9 +189,29 @@ def check(root):
     return wrong
 
 
+def framework(root):
+    """What framework.json tells the workspaces of others has to be what is here."""
+    with open(os.path.join(root, "framework.json")) as f:
+        said = json.load(f)
+    with open(os.path.join(root, "workspace.blood")) as f:
+        text = f.read()
+    wrong = []
+    if f'toolchain: "{said["blood"]}"' not in text:
+        wrong.append(f'framework.json says Blood {said["blood"]}, and workspace.blood another')
+    # What is only for those who work here.
+    ours = ("apps/", "e2e/", "probes/", "gen/", "toolchain/", "vendor/pixelmatch")
+    here = [m for m in re.findall(r'"([^"]+)"', re.sub(r"//.*", "", re.search(r"(?s)members: \[(.*?)\]", text)[1])) if not m.startswith(ours)]
+    wrong += [f"framework.json does not name {m}, which is in workspace.blood" for m in here if m not in said["members"]]
+    wrong += [f"framework.json names {m}, which is not in workspace.blood" for m in said["members"] if m not in here]
+    with open(os.path.join(root, "gen", "apple", "frameworks.tsv")) as f:
+        bound = [r[0] for r in (line.strip().split("\t") for line in f) if len(r) == 2 and "ios" in r[1].split(",")]
+    return wrong + [f"framework.json lacks {n} in ios_frameworks" for n in bound if n not in said["ios_frameworks"]]
+
+
 if __name__ == "__main__":
     if sys.argv[1:] != ["check"]:
         sys.exit(__doc__.strip())
-    said = check(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    said = check(root) + framework(root)
     print("\n".join(said) or "places: all of them are where they belong")
     sys.exit(1 if said else 0)
