@@ -48,7 +48,7 @@
 
 ## 让不认识应用的人乱点一通
 
-测试照用户的步骤走，用 `ui_steps`（只给测试用）：一行一步，按“角色 + 读屏念的名字 + 在谁里面”找，点击走真的命中。重名、禁用、被挡住、滚出去了都报错。每步之后等应用停稳，最多 5 秒。写法在 `ui/testing/steps/step.blood` 开头。
+测试照用户的步骤走，用 `ui_steps`（只给测试用）：一行一步，按“角色 + 读屏念的名字 + 在谁里面”找，点击走真的命中。重名、禁用、被挡住、滚出去了都报错。每步之后等应用停稳，最多 5 秒。拖动写两头：`drag row "Bread" above row "Milk"`，还有 `below` 和放到正中的 `to`；没有东西跟着指针走时报错。写法在 `ui/testing/steps/step.blood` 开头。
 
 ```blood
 assert ui_steps.run(mut w, "steps 1\npress button \"Delete\" in row \"Milk\"\ngone row \"Milk\"") == ""
@@ -307,7 +307,7 @@ let app = ui.window(ui_rewind.watch(Model.start()), 390.0, 800.0, 3.0)
 - `Themes.window` 和 `window_as` 的 `dark` 写 `.None`，就跟着系统。应用写了 `.Some`，就由应用定，别的都不算。
 - **给用户一个按钮**：`todo.tone(.Other)`，换成眼前没有的那一种；菜单里分三项就写 `.System`、`.Light`、`.Dark`。模型里不用记，两种画面不同的地方写 `dark:`（月亮写 `dark:hidden`，太阳写 `hidden dark:flex`）。
 - **网页**由浏览器记住，同一个地址下所有的页都算，别的标签页也跟着换。重新打开时，画出第一笔以前就已经对了，预先写好的页也一样。嵌在别人网页里的（`<blood-app>`）只管到那一页关上。
-- **图表**：应用不知道是深是浅时用 `ui_charts.Colors.either(设计)`，两种都画好，看见合适的那一种，和 `dark:` 一样；知道的写 `Colors.of(设计, dark)`，只画一次。`ui_o11y` 的图还要由应用说。
+- **图表**：颜色写 `ui_charts.Colors.here(u)`：是图所在那一处的设计（`u.theme` 里面就是那一个），深浅由系统或浏览器定时两种都画好，看见合适的那一种，和 `dark:` 一样；`ui_o11y` 的图也是。每套外观有 `chart-1` 到 `chart-8` 八个颜色，也能写成类 `bg-chart-2`；要自己的颜色照样写数字。自己在画布上画的，用 `u.design()` 问是哪一套、是不是深色。
 - **自己的窗口里**只管到应用退出。要一直记着，就和别的设置一起存，启动时再说一次。
 
 ## 一起发送的几个字段

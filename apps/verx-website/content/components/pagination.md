@@ -10,7 +10,7 @@ related: table, carousel, steps
 ```blood play pagination_play many
 ```
 
-Pages are counted from 1. In a narrow container only the current page is shown, such as "6 / 40".
+Pages are counted from 1. In a narrow container there are fewer numbers: the first page, the current one and the last. In a still narrower one there is only "6 / 40".
 
 ## With a list
 

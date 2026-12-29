@@ -23,6 +23,15 @@ A developer who has built an app before, with React, SwiftUI, Flutter or somethi
 - Studio Cloud and the prices of Pro and Enterprise are planned, and their pages say so.
 - Every piece of code compiles, or is copied from something that does. `scripts/site_docs.py check` looks at the links.
 
+## Comments in the sources
+
+The reference is made from the comments above public names, so they follow these rules too.
+
+- The first sentence says what the name does or is: "Returns whether…", "Options of a `x`.", "Scrolls to…". It is also what lists and the search show, so it has 110 characters at most.
+- Then what the signature does not say: parameters whose meaning is not plain, units, what is returned when nothing is found, what happens on failure, and which systems do not support it.
+- An example in a fence where it is shorter than an explanation. Say why, not how, in comments inside of functions.
+- `scripts/site_docs.py check` refuses new public names without a comment. `scripts/site_docs_groups.txt` has the order of the names of `ui` and `ui_kit`: add new ones there.
+
 ## The shape of a guide
 
 1. What it is for, in two or three sentences, and a small example that runs.

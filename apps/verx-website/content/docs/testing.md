@@ -68,9 +68,11 @@ test "nothing breaks, whatever one does" (seed: u64) {
 Each line of a script is one step. The first line is `steps 1`, the version of the format.
 
 ```blood
-let trouble = ui_steps.run(mut w, "steps 1\nput Buy bread into field \"New task\"\nkey return\nsee \"Buy bread\"")
+let trouble = ui_steps.run(mut w, "steps 1\ntype \"Buy bread\" into textbox \"New task\"\nkey \"Enter\"\nsee button \"Done with Buy bread\"")
 assert trouble == ""
 ```
+
+The steps are `press`, `type`, `drag`, `key`, `scroll to`, `see`, `gone` and `wait`. A drag names both ends: `drag row "Bread" above row "Milk"`, or `below`, or `to` for the middle.
 
 `run` returns an empty text when all steps worked, and otherwise the line that failed and what was on the screen. The [tutorial](/docs/tutorial-tests) goes through a longer one.
 

@@ -323,7 +323,7 @@ function runs(n: Node, c: Context): Spec[] {
 }
 
 const SIDES = [['bottom', 'x'], ['top', 'x'], ['left', 'y'], ['right', 'y']] as const
-/** The browser puts it beside what it belongs to, and on the other side where there is more room. */
+/** The browser puts it beside what it belongs to, and on the other side only where it does not fit. */
 function popover(n: Node, a: Record<string, string>) {
   const packed = number(n.props.placement), [side, along] = SIDES[Math.floor(packed / 3)] ?? SIDES[0], align = packed % 3
   const spans = along === 'x' ? ['span-self-x-end', 'center', 'span-self-x-start'] : ['span-bottom', 'center', 'span-top']

@@ -1,23 +1,24 @@
+/// Shares resources by key between threads.
 namespace fx.rc_map
 
-/// An `RcMap` for several threads. A resource is made once, while whoever else asks for the same key waits, and others
-/// go on. It is borrowed for the length of a closure, by any number of threads at once, so `T`
-/// must allow that: what is marked `linear` doesn't, but a struct with a part that must be given back, such as a `Channel`, does.
+/// An `RcMap` for several threads. While a resource is created, other requests for the same key wait. Several threads
+/// can use a resource at the same time, so `T` has to allow that; a `linear` type does not.
 ///
-/// Each thread has its own handle, from `share`, and gives it back with `release`. A `fork` can also borrow one.
+/// Each thread has its own handle, created with `share`. A `fork` can also borrow one.
 pub struct SharedRcMap<K, T> { priv inside: fx.lock.Lock<Inside<K, T>> }
 priv struct Inside<K, T> { map: RcMap<K, std.sync.Shared<T>>, making: Vec<Making<K>> }
 /// Somebody makes the resource for this key.
 priv struct Making<K> { key: K, done: fx.deferred.Deferred<bool> }
 priv enum Turn<T> { Ready { lease: Lease, value: std.sync.Shared<T> }, Wait { done: fx.deferred.Deferred<bool> }, Make { done: fx.deferred.Deferred<bool> } }
 
-/// `idle` is as for `new`. There is no thread that waits for the time to be over: what is due is closed by the next one who
-/// uses any resource, or by `expire`.
+/// Creates an empty map. `idle` works as in `new`. Expired resources are closed on the next use of any resource, or by
+/// `expire`; there is no timer.
 pub fn shared<K: std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(idle: Option<std.time.Duration> = .Some(std.time.nanos(0))) -> SharedRcMap<K, T> {
     SharedRcMap { inside: fx.lock.new<Inside<K, T>>(Inside { map: new<K, std.sync.Shared<T>>(idle), making: Vec.new_linear<Making<K>>() }) }
 }
+/// Creates a handle for another thread. Each handle has to be given back with `release`.
 pub fn SharedRcMap.share<K: std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(m: SharedRcMap<K, T>) -> SharedRcMap<K, T> { SharedRcMap { inside: m.inside.share() } }
-/// Gives the handle back. The last one gets all that is left, to close it.
+/// Gives this handle back. The last one returns the remaining resources, for you to close.
 pub fn SharedRcMap.release<K: std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(move m: SharedRcMap<K, T>) -> Vec<T> {
     let SharedRcMap { inside } = move m
     match inside.release() {
@@ -47,9 +48,9 @@ priv fn shut<T: ?Discard + std.Portable + std.Shareable>(move all: Vec<T>, close
 }
 priv fn undone<T: ?Discard>(move x: T) { unused(false); undone<T>(move x) }
 
-/// Runs `body` with the resource for `k`, from `make` if there is none. Afterwards `close` gets those that nobody has any more.
-/// All three run outside of the lock. `make` must not ask for the same key: that would wait forever.
-/// If `make` fails, whoever waited for it tries for itself. Fails when the scope around it is cancelled while it waits.
+/// Calls `body` with the resource for `k`, and creates it with `make` if needed. Then `close` is called for resources
+/// that are no longer used. `make` must not request the same key, because it would wait forever. If it fails, other
+/// waiting threads try it themselves. Fails with `Cancelled` if the surrounding scope is cancelled while waiting.
 ///
 /// `files.try_use(path, open, close) { f => f.read_all() }`
 pub fn SharedRcMap.try_use<K: std.Eq + std.Clone + std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable, X, R>(m: SharedRcMap<K, T>, k: K, make: |K| -> Result<T, X>, close: |move T| -> () from {}, body: |T| -> R from {}) -> Result<R, X> needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
@@ -76,7 +77,7 @@ pub fn SharedRcMap.try_use<K: std.Eq + std.Clone + std.Portable + std.Storable, 
         }
     }
 }
-/// Like `try_use`, when making it can't fail.
+/// Like `try_use`, for a `make` that cannot fail.
 pub fn SharedRcMap.use_<K: std.Eq + std.Clone + std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable, R>(m: SharedRcMap<K, T>, k: K, make: |K| -> T, close: |move T| -> () from {}, body: |T| -> R from {}) -> R needs { std.sys.Clock, std.tasks.Tasks } fails { std.tasks.Cancelled } {
     loop { match m.try_use(k, |x: K| -> Result<T, std.tasks.NoError> { .Ok(make(x)) }, close, body)? { .Ok(r) => break r, .Err(_) => () } }
 }
@@ -122,7 +123,7 @@ priv fn SharedRcMap.back<K: std.Portable + std.Storable, T: ?Discard + std.Porta
     m.inside.put(move held)
     match move last { .Some(x) => close(alone<T>(move x)), .None => () }
 }
-/// Closes those that nobody has had for as long as they are kept.
+/// Closes resources whose idle time is over.
 pub fn SharedRcMap.expire<K: std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(m: SharedRcMap<K, T>, close: |move T| -> () from {}) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     let held = m.inside.take()
@@ -130,11 +131,13 @@ pub fn SharedRcMap.expire<K: std.Portable + std.Storable, T: ?Discard + std.Port
     m.inside.put(move held)
     shut<T>(owned<T>(move due), close)
 }
-/// The next one who asks for `k` gets a new resource. The old one is closed when nobody has it any more.
+/// Removes the resource for `k`, so that the next request creates a new one. The old one is closed when nobody uses it
+/// any more.
 pub fn SharedRcMap.forget<K: std.Eq + std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(m: SharedRcMap<K, T>, k: K, close: |move T| -> () from {}) {
     let held = m.inside.take()
     let old = held.value.map.forget(k)
     m.inside.put(move held)
     match move old { .Some(x) => close(alone<T>(move x)), .None => () }
 }
+/// Returns whether there is a resource for `k`.
 pub fn SharedRcMap.has<K: std.Eq + std.Portable + std.Storable, T: ?Discard + std.Portable + std.Shareable>(m: SharedRcMap<K, T>, k: K) -> bool { let held = m.inside.take(); let r = held.value.map.has(k); m.inside.put(move held); r }
