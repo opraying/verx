@@ -25,6 +25,8 @@ repository. The MoonBit versions (`mbt-*`) are given up; do not port from them o
 - For Linux, `gen/linux/bindgen` reads GObject introspection files and writes `sdk/`, `package.blood` and
   `skipped.tsv` of `bindings/linux/*`; `gen/linux/libraries.txt` lists the libraries. These packages
   are not in `workspace.blood`: `scripts/linux.py` runs them on Linux, in a workspace of their own.
+  Who adds a library to `libs` of a package in `bindings/linux` or `hosts/linux` adds it to the table in `verx_toolchain/stubs.blood` of verx-toolchain too: without it
+  the app links on Linux with GTK alone, and not from a Mac, from Windows or for another processor. `docs/LINUX_API.md`, "Running it".
 - For Windows, `gen/windows/bindgen` reads Microsoft's metadata and writes the same three of `bindings/windows/*`;
   `gen/windows/packages.tsv` lists the packages of Win32 and COM, `gen/windows/winrt.tsv` those of the Windows Runtime and WinUI.
   `answered.txt` there names more interfaces that programs may implement, `optional.txt` what may be missing. They are not in `workspace.blood`: `scripts/windows.py`
