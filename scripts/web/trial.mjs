@@ -413,6 +413,7 @@ const tests = {
       assert(flew.some(n => n > 0) && flew.at(-1) === 0, 'the mark flies')
     }
   },
+  async 'what lies in a scroll is as large as it is, also if it cuts off what is outside of it'() { assert.equal((await box(named('Band'))).height, 60) },
   async 'a movement is told as it begins, with where it was, and once it stands still, and a jump is none'() {
     const said = "document.querySelector('#app [aria-label=\"Heard\"]').textContent", long = named('Long'), r = await box(long)
     await press(button('Bring')); await sleep(400); assert.equal(await js(said), '')
