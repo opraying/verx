@@ -292,6 +292,13 @@ let app = ui.window(ui_rewind.watch(Model.start()), 390.0, 800.0, 3.0)
 - **留多少条：** `watch(model, 200)`，更早的忘掉。`app.app.model.written()` 给出全部消息的文字，可以放进错误报告。
 - **看不准的地方：** `Show` 写文字不带引号，所以文字里自己有括号或逗号时，拆出来的位置会错；主题（`themes`）不跟着回看。系统自己的弹层会盖在面板上面。
 
+## 读屏听到什么
+
+- 这一块是什么用 `u.role("…")`，写 ARIA 的名字；叫什么用 `u.label("…")`。页面的几大块（`banner`、`navigation`、`main`、`complementary`、`contentinfo`、`search`、`form`、`region`）写上，读屏的人能在它们之间跳。
+- **只是好看的**（底纹、再写一遍的大字、会动的背景）写 `u.decoration()`：它和里面的一切都不念。里面不要有能按的。网页、GTK、Windows、安卓、iOS 和 Mac 都认。
+- **代表一个数的**用 `u.range(值, 低, 高, 步)`。数后面有单位，或者数说不清楚时，再写 `u.value_said("40 %")`：读屏念它，不念数。`ui_kit.slider` 写了 `unit`、`places` 或 `says` 就自己带上。Windows 的读屏先念数，再念它。
+- 自己起名字的属性（`u.prop`）网页不认识：`ui_site.write` 照样写出页面，`Written.skipped` 说是哪几个。
+
 ## 一起发送的几个字段
 
 `ui_kit.Form` 只记用户做过什么（离开过哪个字段、发送过没有），**不记哪里错了**：错误每次都从值算出来，所以两个字段互相比较的规则不会慢一拍。

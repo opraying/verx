@@ -48,6 +48,8 @@ const TAGS: Record<string, string> = {
   'landmark:main': 'main', 'landmark:nav': 'nav', 'landmark:header': 'header', 'landmark:footer': 'footer', 'landmark:aside': 'aside', 'landmark:section': 'section', 'landmark:article': 'article', 'landmark:search': 'search',
 }
 const ROLES = new Set('alert alertdialog application article banner cell checkbox columnheader combobox complementary contentinfo dialog feed figure form grid gridcell group heading img link list listbox listitem log main menu menubar menuitem menuitemcheckbox menuitemradio meter navigation none note option presentation progressbar radio radiogroup region row rowgroup rowheader scrollbar search searchbox separator slider spinbutton status switch tab table tablist tabpanel term textbox timer toolbar tooltip tree treegrid treeitem'.split(' '))
+/** What stands for a number. */
+const RANGES = new Set(['slider', 'spinbutton', 'meter', 'progressbar', 'scrollbar', 'separator'])
 /** What a button may hold in html: no blocks, and nothing that is pressed itself. */
 const PHRASE = new Set(['span', 'svg', 'img', 'progress', 'video', 'canvas'])
 
@@ -238,6 +240,11 @@ function common(n: Node, a: Record<string, string>, tag: string) {
   if (ROLES.has(role)) a.role = role
   if (role === 'radio' || role === 'checkbox' || role === 'switch' || role === 'menuitemradio' || role === 'menuitemcheckbox') a['aria-checked'] = p.indeterminate ? 'mixed' : String(p.checked === true)
   if (role === 'tab' || role === 'option' || role === 'treeitem' || role === 'row' || role === 'gridcell') a['aria-selected'] = String(p.selected === true || p.checked === true || p.chosen === true)
+  if (RANGES.has(role) && p.num_value !== undefined && tag !== 'input' && tag !== 'progress') {
+    a['aria-valuemin'] = num(number(p.min)); a['aria-valuemax'] = num(number(p.max)); a['aria-valuenow'] = num(number(p.num_value))
+    if (p.__value_said) a['aria-valuetext'] = text(p.__value_said)
+  }
+  if (p.__unheard) a['aria-hidden'] = 'true'
   if (typeof p.__expanded === 'boolean') a['aria-expanded'] = String(p.__expanded)
   if (typeof p.__pressed === 'boolean') a['aria-pressed'] = String(p.__pressed)
   if (p.__wrong) { a['aria-invalid'] = 'true'; a['aria-description'] = text(p.__wrong) }

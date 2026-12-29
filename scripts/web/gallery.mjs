@@ -95,6 +95,9 @@ const tests = {
   },
   async 'a slider follows the pointer'() {
     await go('Slider')
+    const said = await js("[...document.querySelectorAll('[role=slider]')].map(e => ['min', 'max', 'now', 'text'].map(n => e.getAttribute('aria-value' + n)))")
+    for (const [low, high, now] of said) assert(low !== null && Number(low) <= Number(now) && Number(now) <= Number(high), JSON.stringify(said))
+    assert(said.some(s => s[3]), JSON.stringify(said))
     const of = "document.querySelector('[role=slider]')", was = await js(of + '.parentElement.parentElement.textContent'), at = await box(of)
     const [x, y] = [at.x + at.width / 2, at.y + at.height / 2]
     await b.mouse('mousePressed', x, y)
