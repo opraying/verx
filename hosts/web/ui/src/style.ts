@@ -82,9 +82,15 @@ export class Style {
   /** Dark or light, also when the system changes while the page is open: the app says nothing new then. */
   tone() {
     const root = this.#ground.top, dark = this.#dark ?? this.#wanted ?? matchMedia('(prefers-color-scheme: dark)').matches
+    if (this.#toned === dark) return
+    // The page itself is another one at once. What says that its colors change slowly, for the pointer, would stay behind: light buttons on dark ground.
+    const tree = this.#ground.tree, goes = this.#toned === null ? null : new Set(tree.getAnimations())
+    this.#toned = dark
     root.classList.toggle('dark', dark)
     root.dataset.theme = root.style.colorScheme = dark ? 'dark' : 'light'
+    if (goes) for (const a of tree.getAnimations()) if (a instanceof CSSTransition && !goes.has(a)) a.finish()
   }
+  #toned: boolean | null = null
   /** `Todo.tone`. In somebody else's page it is for as long as that is open. */
   want(to: UiHostTone) {
     this.#wanted = to === 'System' ? null : to === 'Other' ? !this.#ground.top.classList.contains('dark') : to === 'Dark'
