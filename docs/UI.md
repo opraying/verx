@@ -48,7 +48,7 @@
 
 ## 让不认识应用的人乱点一通
 
-测试照用户的步骤走，用 `ui_steps`（只给测试用）：一行一步，按“角色 + 读屏念的名字 + 在谁里面”找，点击走真的命中。重名、禁用、被挡住、滚出去了都报错。每步之后等应用停稳，最多 5 秒。写法在 `ui/testing/steps/step.blood` 开头。
+测试照用户的步骤走，用 `ui_steps`（只给测试用）：一行一步，按“角色 + 读屏念的名字 + 在谁里面”找，点击走真的命中。重名、禁用、被挡住、滚出去了都报错。每步之后等应用停稳，最多 5 秒。拖动写两头：`drag row "Bread" above row "Milk"`，还有 `below` 和放到正中的 `to`；没有东西跟着指针走时报错。写法在 `ui/testing/steps/step.blood` 开头。
 
 ```blood
 assert ui_steps.run(mut w, "steps 1\npress button \"Delete\" in row \"Milk\"\ngone row \"Milk\"") == ""
