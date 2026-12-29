@@ -396,6 +396,35 @@ const tests = {
     // A text that is not as its boxes are: none too many is shown, and nothing breaks.
     assert.deepEqual(await js('[...ui_web.page.skipped].filter(s => /box/.test(s))'), [])
   },
+  async 'one of a few is chosen by the pointer and by the arrows, and the app has the last word'() {
+    await load(url + 'told'); await at('/told', 'Told')
+    const one = name => `[...document.querySelectorAll('#app [role=radiogroup] > [role=radio]')].find(e => e.textContent === '${name}')`, on = "document.querySelector('#app [role=radio][aria-checked=true]')?.textContent ?? ''"
+    assert.equal(await js(on), '')
+    await press(one('Week')); await until(on + " === 'Week'")
+    await js(one('Week') + '.focus()')
+    await key('ArrowRight', 39); await until(on + " === 'Month'"); await key('ArrowDown', 40); await until(on + " === 'Day'"); await key('ArrowLeft', 37); await until(on + " === 'Month'")
+    assert.deepEqual(await js("[document.activeElement.textContent, [...document.querySelectorAll('#app [role=radio]')].map(e => e.tabIndex)]"), ['Month', [-1, -1, 0]])
+    await b.shot(folder + '/told.png')
+  },
+  async 'what stands where a thing was that flew away is seen'() {
+    const seen = "[...document.querySelectorAll('#app [role=switch]')].map(e => !!e.closest('[data-flying]'))"
+    for (let i = 0; i < 2; i++) {
+      const flew = await during(still, async () => { await press(button('Short')); await sleep(80); assert.deepEqual(await js(seen), [false, false]) })
+      assert(flew.some(n => n > 0) && flew.at(-1) === 0, 'the mark flies')
+    }
+  },
+  async 'a movement is told as it begins, with where it was, and once it stands still, and a jump is none'() {
+    const said = "document.querySelector('#app [aria-label=\"Heard\"]').textContent", long = named('Long'), r = await box(long)
+    await press(button('Bring')); await sleep(400); assert.equal(await js(said), '')
+    const from = await js(long + '.scrollTop'); assert(from > 500, `${from}`)
+    const wheel = by => b.tell('Input.dispatchMouseEvent', { type: 'mouseWheel', x: r.x + 40, y: r.y + 40, deltaX: 0, deltaY: by })
+    await wheel(-60); await sleep(60); await wheel(-60); await until(said + ".includes('rests')")
+    const to = await js(long + '.scrollTop'); assert(to < from - 60)
+    assert.equal(await js(said), `goes ${Math.trunc(from)}.rests ${Math.trunc(to)}.`)
+    // The page that is made anew has another place, and nobody moved.
+    await js(long + ".scrollTo({ top: 0, behavior: 'smooth' })"); await until(said + ".endsWith('rests 0.')")
+    assert.equal(await js(said), `goes ${Math.trunc(from)}.rests ${Math.trunc(to)}.goes ${Math.trunc(to)}.rests 0.`)
+  },
   async 'a folder that is let go is listed'() {
     await load(url + 'given'); await at('/given', 'Given')
     const said = "document.querySelector('#app [aria-label=\"Heard\"]').textContent"
