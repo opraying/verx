@@ -33,7 +33,7 @@ scripts/blood_issues.py --blood 0.0.23   # 换一个装好的版本
 | [005](005-mut-taken-for-read.md) | 泛型函数的循环里，`mut` 参数被当成只读的 | 拒绝对的代码 | 0.0.25（0.0.23 没有） | 还在 | `answers/book.blood` 的 `show`、`put_on`、`take_off_all_but` |
 | [006](006-function-holder-moved.md) | 闭包改过一个带函数的结构以后，这个结构就算已经移走 | 拒绝对的代码 | 0.0.22、0.0.23、0.0.25 | 还在 | 调用闭包的函数加 `@inline`，见 `fx/stream/sources.blood` 的 `open` |
 | [007](007-sibling-field-in-closure.md) | 改一个字段的同时，闭包不能读旁边的字段 | 拒绝对的代码 | 0.0.23、0.0.25 | 还在 | `ui_host/scene.blood` 的 `lay_out` 先用 `std.mem.take` 取出 `nodes` |
-| [008](008-mut-place-empty.md) | `mut_place_empty` 指在一行没有错的代码上 | 报错不对或误导 | 0.0.22、0.0.23、0.0.25 | 还在 | `verx_guest` 的测试写 `.clone()` |
+| [008](008-mut-place-empty.md) | `mut_place_empty` 指在一行没有错的代码上 | 报错不对或误导 | 0.0.22、0.0.23、0.0.25 | 还在 | 往循环里找没写 `.clone()` 就取出来的元素；`verx-website` 的 `icons` |
 | [009](009-layer-needs-message.md) | 函数里提供一个层，报错说错了要持有的服务 | 报错不对或误导 | 0.0.22、0.0.23、0.0.25 | 还在 | 照层的 `needs` 写，不照报错写 |
 | [010](010-missing-allow-ffi.md) | 漏写 `allow_ffi` 的包通过，被它用的包却被拒绝 | 报错不对或误导 | 0.0.23、0.0.25 | 还在 | 凡是通到 C 的包，每一处 `Dep` 都写 `allow_ffi: true` |
 | [011](011-source-named-package.md) | 名叫 `package.blood` 的源文件不声不响地被漏掉（子目录里的 `workspace.blood` 在 0.0.25 上照常读入） | 报错不对或误导 | 0.0.21、0.0.23、0.0.25 | 还在 | 生成器改名：`gen/windows/bindgen/writer.blood`，`package_kind.blood` |
@@ -55,6 +55,7 @@ scripts/blood_issues.py --blood 0.0.23   # 换一个装好的版本
 | [034](034-two-payloads-atomic.md) | 枚举值里有两样东西、其中一样带 `Atomic` 时，不能同时取出 | 拒绝对的代码 | 0.0.23、0.0.25 | 还在 | `app_updates` 的 `Began` 是结构，不是枚举 |
 | [035](035-assert-without-values.md) | `assert` 比较列表、`Option` 或结构时，失败了不说两边是什么 | 报错不对或误导 | 0.0.23、0.0.25 | 还在 | 比较文字：`assert "$v" == "[]"` |
 | [036](036-objc-block-holds-text.md) | 交给 Objective-C 的块里用了外面的 `str`：`invalid BIR: rule 4` | 检查通过，编译或测试拒绝 | 0.0.25 | 还在 | 块里只用数、`bool` 和 `objc.Ref`，见 `ui_uikit/field_tests.blood` 的 `change` |
+| [037](037-calls-itself-in-closure.md) | 函数在自己交出去的闭包里调用自己：`bad_callback` | 检查通过，编译或测试拒绝 | 0.0.25 | 还在 | `ui/kit/menu.blood` 的 `deeper`：中间隔一个函数 |
 
 ## 可以去掉的绕法
 
