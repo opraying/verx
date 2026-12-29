@@ -10,7 +10,7 @@ On Android, a Verx app is a native library with a thin activity. Everything it d
 
 | | |
 | --- | --- |
-| To develop | A Mac or a Linux computer, and a JDK. Windows has not been tested yet |
+| To develop | A Mac, a Linux or a Windows computer, and a JDK |
 | The Android SDK and NDK | `verx sdk install android --accept-license` gets both |
 | Your users need | Android 9 (API 28) or newer, on arm64 |
 

@@ -26,7 +26,7 @@ verx pack -t macos-arm64 --release           # dist/macos-arm64/tasks-1.0.0-maco
 | --- | --- | --- |
 | `macos-arm64`, `macos-x64` | `app`, `dmg`, `pkg` | macOS; Linux with Apple's SDKs |
 | `ios-arm64`, `ios-sim-arm64` | `app`, `ipa` | macOS; Linux with Apple's SDKs |
-| `android-arm64` | `apk`, `aab` | macOS, Linux. Windows has not been tested yet |
+| `android-arm64` | `apk`, `aab` | macOS, Linux, Windows |
 | `windows-x64`, `windows-arm64` | `zip`, `msix`, `exe` | Windows; macOS and Linux with Microsoft's SDK |
 | `linux-x64`, `linux-arm64` | `deb`, `rpm`, `appimage`, `tar.gz` | macOS, Linux, Windows |
 | `server`, `server-linux-x64` and others | `tar.gz` | See [servers](/docs/servers) |

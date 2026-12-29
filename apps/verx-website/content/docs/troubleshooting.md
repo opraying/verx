@@ -150,7 +150,7 @@ C libraries, yes: declare the functions as an `extern service`. For the systems 
 
 ### Can I develop on Windows or Linux?
 
-Yes. `verx dev` and `verx run` work there with apps for the same system. On Linux you can also build for Windows and Android, and on Windows for Linux. Apple's systems need a Mac, or Apple's SDKs on Linux.
+Yes. `verx dev` and `verx run` work there with apps for the same system. On Linux you can also build for Windows and Android, and on Windows for Linux and Android. Apple's systems need a Mac, or Apple's SDKs on Linux.
 
 ### What does it cost?
 
