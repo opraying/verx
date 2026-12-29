@@ -40,9 +40,11 @@ const tests = {
   async 'the files of the app are asked for by what is in them, so that a browser may keep them'() {
     const all = await js(`Promise.all([...new Set(performance.getEntriesByType('resource').map(e => e.name))].filter(u => /\\.(wasm|js)(\\?|$)/.test(u) && u.startsWith(location.origin)).map(async u => {
       const sum = new Uint8Array(await crypto.subtle.digest('SHA-256', await (await fetch(u)).arrayBuffer()))
-      return [u.replace(/.*\\//, ''), [...sum].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 16)] }))`)
-    assert.ok(['app.wasm', 'web_kit.wasm', 'ui_web.js', 'work.js'].every(n => all.some(([u]) => u.startsWith(n))), JSON.stringify(all))
-    for (const [u, sum] of all) assert.equal(new URLSearchParams(u.split('?')[1]).get('v'), sum, u)
+      return [new URL(u).pathname, [...sum].map(b => b.toString(16).padStart(2, '0')).join('').slice(0, 16)] }))`)
+    assert.ok(['app.wasm', 'web_kit.wasm', 'ui_web.js', 'work.js'].every(n => all.some(([u]) => u.endsWith('/' + n))), JSON.stringify(all))
+    // In a folder of its own, for this is a site of plain files: another mark is no file, and not the one there is.
+    for (const [u, sum] of all) assert.equal(u.split('/').slice(1, 3).join('/'), 'f/' + sum, u)
+    assert.equal((await fetch(new URL('/f/0123456789abcdef/app.wasm', process.argv[2]))).status, 404)
   },
   async 'each page has an address, and the browser goes back and forward through them'() {
     await press(front('Notes')); await at('/notes', 'Notes')

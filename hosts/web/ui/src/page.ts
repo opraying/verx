@@ -31,9 +31,12 @@ import { Moors } from './moors.ts'
 import { isNear, Unseen } from './unseen.ts'
 import { bytes, Late, type Said } from './late.ts'
 import { file, render, sizes } from './picture.ts'
-import { items, type Node, readTree, text } from './tree.ts'
-import { Writer } from './bytes.ts'
-import { type UiCoreHostEvent, putGuestUiSight, type GuestUiCall, type GuestUiFrame, type GuestUiHop, type GuestUiPoke, type GuestUiSight, type UiHostChord, type UiHostDrawing, type UiHostHaul, type UiHostHeld, type UiHostRowGoal, type UiHostSurroundings } from './wire.gen.ts'
+import { items, type Node, putIn, readTree, text } from './tree.ts'
+import { Reader, Writer } from './bytes.ts'
+import type { Scout, Scouted, Scouts } from './scout.ts'
+import { breath } from './breath.ts'
+import type { Spec } from './element.ts'
+import { type UiCoreHostEvent, putGuestUiCall, putGuestUiSight, takeGuestUiSaid, type GuestUiCall, type GuestUiDress, type GuestUiFrame, type GuestUiHop, type GuestUiPoke, type GuestUiSight, type UiHostChord, type UiHostDrawing, type UiHostHaul, type UiHostHeld, type UiHostRowGoal, type UiHostSurroundings } from './wire.gen.ts'
 
 export const NOBODY: UiHostHeld = { cmd: false, ctrl: false, alt: false, shift: false, clicks: 0n, pen: null }
 /** So often the app is asked again because what it showed has another size than before. */
@@ -49,6 +52,9 @@ const LOADS = 2000
 /** The browser asks whether to leave, in its own words. */
 const hold = (e: BeforeUnloadEvent) => e.preventDefault()
 
+/** What an app has that says nothing of its looks. */
+const PLAIN: GuestUiDress = { design: null, dark: null, mirrored: false, parts: [], motions: [] }
+
 export class Page {
   readonly moors: Moors
   readonly dom: Dom
@@ -56,6 +62,9 @@ export class Page {
   /** What is not shown yet: for the one who works on this. */
   readonly skipped = new Set<string>()
   readonly turns: number[] = []
+  /** What went to the app and back: `Guest.did`. */
+  get did() { return this.#guest.did }
+  get size() { return this.#guest.size }
 
   readonly #guest: Guest
   readonly #style: Style
@@ -120,6 +129,9 @@ export class Page {
   /** Once it was drawn for the first time. Until then a page of a server is as that left it, and hears nothing. */
   readonly drawn: Promise<void>
   #isDrawn!: () => void
+  /** The same, or that something is missing for it: `stands`. */
+  readonly begun: Promise<void>
+  #hasBegun!: () => void
   /** Once it was drawn with all of its own styles: those of a server are needed until then. */
   readonly styled: Promise<void>
   #isStyled!: () => void
@@ -129,15 +141,21 @@ export class Page {
   readonly assets: Assets
   readonly #languages: Languages
   readonly #boxes: Boxes
+  /** Who begins with the app elsewhere, as long as it is there: `#begins`. */
+  readonly scouts: Scouts | null
+  #scouted: Record<'app' | 'kit', Scout> | null
   /** Whether everything of the app is loaded. */
   get whole(): boolean { return this.#guest.rest === null }
   get #over(): HTMLElement { return this.ground.whole ? document.body : this.ground.top }
 
-  constructor(guest: Guest, ground: Ground, style: Style, worker: Thread<Told>, entries: Entries, base: string, turn: Turn, assets = Assets.none, languages: Languages = NONE) {
+  constructor(guest: Guest, ground: Ground, style: Style, worker: Thread<Told>, entries: Entries, base: string, turn: Turn, assets = Assets.none, languages: Languages = NONE, scouts: Scouts | null = null, scouted: Record<'app' | 'kit', Scout> | null = null) {
     this.ground = ground
+    this.scouts = scouts
+    this.#scouted = scouted
     this.assets = assets
     this.#languages = languages
-    this.drawn = new Promise(done => { this.#isDrawn = done })
+    this.begun = new Promise(done => { this.#hasBegun = done })
+    this.drawn = new Promise(done => { this.#isDrawn = () => { done(); this.#hasBegun() } })
     this.styled = new Promise(done => { this.#isStyled = done })
     this.#turn = turn
     turn.ring = bell => { this.poke({ is: 'Heard', 0: { is: 'Rang', 0: bell } }) }
@@ -158,11 +176,12 @@ export class Page {
     this.#work = worker
     worker.heard = m => {
       if ('keeps' in m) navigator.storage?.persist?.().catch(() => {})
-      else if ('wants' in m) void this.#bring(m.wants)
+      else if ('scouted' in m) scouts?.heard(m)
+      else if ('wants' in m) void this.#bring(m.wants, m.kit)
       else this.#worked(m)
     }
     // It could not be loaded, or this browser does not understand it.
-    worker.failed = why => this.#failed(`work.js: ${why}`)
+    worker.failed = why => { scouts?.failed(why); this.#failed(`work.js: ${why}`) }
     if (!('popover' in HTMLElement.prototype) || !CSS.supports('color', 'color-mix(in oklab, red, blue)')) told(this.#over, OLD)
     this.#asks = new Asks(this)
     this.#aloud = new Aloud(ground)
@@ -241,19 +260,15 @@ export class Page {
     for (const p of pokes) if (this.#guest.rest && p.is === 'Heard' && p[0].is === 'Opened') this.#guest.rest.goal = p[0][0]
     if (this.#busy || this.stands) return false
     this.#busy = true
+    if (this.#scouted) { void this.#begins(this.#scouted); return false }
     let heard = false, waits = false
     try {
       for (let round = 0; round < ROUNDS; round++) {
-        const sight = this.#sight(), bytes = this.#bytes(sight)
-        const same = this.#seen !== null && bytes.length === this.#seen.length && bytes.every((b, i) => b === this.#seen![i])
-        if (!this.#pokes.length && same) break
-        this.#seen = bytes
-        const now = this.#pokes.length ? this.#pokes : [{ is: 'Look' } as const]
-        this.#pokes = []
-        const began = performance.now()
+        const what = this.#next()
+        if (!what) break
+        const now = what.turn.pokes, began = performance.now()
         // What somebody does has to be answered at once. A clock, or a picture that came, can wait.
         this.#guest.patient = this.#taken && now.every(p => p.is === 'Tick' || p.is === 'Look' || p.is === 'Worked')
-        const what = { is: 'Turn', page: this.#number, turn: { now: this.#now(), sight: same ? null : sight, pokes: now, drawn: 0n, holds: null, compares: 0n } } as const
         if (this.#reads && this.#taken && now.some(isWish) && navigator.userActivation?.isActive) { heard = waits = true; void this.#await(what, began); break }
         let said
         try { said = this.#guest.call(what) } catch (e) { if (!(e instanceof Later)) throw e; this.#repeat(what, e); break }
@@ -266,10 +281,7 @@ export class Page {
           this.#wishes.push(...f.wishes)
           this.#follow({ ...f, wishes: [] })
           if (this.#again()) { round = -1; continue }
-          this.#taken = true
-          this.#late.take(() => this.#heard())
-          this.#draw()
-          this.#follow({ ...f, once: [], wishes: this.#wishes })
+          this.#take(f)
         } else {
           if (stale) this.#draw()
           this.#follow(f)
@@ -279,6 +291,78 @@ export class Page {
     } catch (e) { this.#end(e) } finally { this.#busy = waits }
     if (!waits) { if (this.#taken) this.history.taken(); this.history.follow(); this.history.shown() }
     return heard
+  }
+  /** The number of the tree that is here, by which the app may say only what is new in it. */
+  #tree_is = 0n
+  /** What to say to the app now, if there is anything new. */
+  #next(): GuestUiCall & { is: 'Turn' } | null {
+    const sight = this.#sight(), bytes = this.#bytes(sight), same = this.#seen !== null && bytes.length === this.#seen.length && bytes.every((b, i) => b === this.#seen![i])
+    if (!this.#pokes.length && same) return null
+    this.#seen = bytes
+    const now = this.#pokes.length ? this.#pokes : [{ is: 'Look' } as const]
+    this.#pokes = []
+    return { is: 'Turn', page: this.#number, turn: { now: this.#now(), sight: same ? null : sight, pokes: now, drawn: 0n, holds: this.#tree_is, compares: 0n } }
+  }
+  /** The page is the app's from now on. */
+  #take(f: GuestUiFrame, made?: { all: Spec[], clamped: bigint[] }) {
+    this.#taken = true
+    this.#late.take(() => this.#heard())
+    this.#draw(made)
+    this.#follow({ ...f, once: [], wishes: this.#wishes })
+  }
+  /** The first turns of a page that somebody wrote beforehand, up to where the app takes it over: what works for that is elsewhere, and here it is only waited for. */
+  async #begins({ app, kit }: Record<'app' | 'kit', Scout>) {
+    let what: GuestUiCall & { is: 'Turn' } | null = null
+    try {
+      // All that there is to say at the beginning is said at once.
+      await null
+      for (let f: GuestUiFrame | null = null; ;) {
+        const began = performance.now()
+        what = this.#next()
+        if (what) {
+          const w = new Writer()
+          putGuestUiCall(w, what)
+          const r = new Reader(await app.call(w.done())), said = takeGuestUiSaid(r)
+          r.done()
+          if (this.ground.ends.aborted) return
+          if (said.is !== 'Frame') throw new Ended('it did not show its page')
+          const now = said[0]
+          f = now
+          if (now.themes || !this.#style.dressed) await this.#style.dressBy(kit, now.themes ?? PLAIN)
+          this.#absorb(now, true)
+          this.#wishes.push(...now.wishes)
+          this.#follow({ ...now, wishes: [] })
+          this.turns.push(performance.now() - began)
+        }
+        if (this.#again()) continue
+        if (app.away || kit.away) {
+          await breath()
+          await this.#style.prepareBy(kit, this.#lists().all)
+          await Promise.all([app.home(), kit.home()])
+          if (this.ground.ends.aborted) return
+          await breath()
+          // The server may have said more meanwhile.
+          if (this.#again()) continue
+        }
+        const made = this.#made()
+        await breath()
+        if (this.#again()) continue
+        this.#scouted = null
+        this.#style.took()
+        this.#take(f!, made)
+        break
+      }
+    } catch (e) {
+      this.#scouted = null
+      if (this.ground.ends.aborted) return
+      if (e instanceof Later && what) { this.#busy = false; this.#repeat(what, e) } else this.#end(e)
+      return
+    }
+    this.history.taken(); this.history.follow(); this.history.shown()
+    // What came meanwhile, and what is another size now that all of it is here.
+    await breath()
+    this.#busy = false
+    this.poke()
   }
   /** A turn in which the app may wait for the browser, to have the clipboard read for example. The page stays as it is until then, and what happens meanwhile comes after it. */
   async #await(what: GuestUiCall & { is: 'Turn' }, began: number) {
@@ -297,11 +381,14 @@ export class Page {
   #repeat(what: GuestUiCall & { is: 'Turn' }, e: Later) { this.#pokes = [...what.turn.pokes, ...this.#pokes]; this.#seen = null; this.#stand(e.part) }
 
   /** A part for the work, which waits for it. */
-  async #bring(i: number) {
-    const part = this.#rest!.parts[i]!
-    void this.#rest!.load(i, 'high')
+  async #bring(i: number, kit = false) {
+    const rest = kit ? this.#style.rest! : this.#rest!, part = rest.parts[i]!
+    void rest.load(i, 'high')
     await part.tried
     const lacks = !part.module
+    // The page does without them then, and shows what it can.
+    if (lacks) this.scouts?.failed('a part does not come')
+    if (kit) { this.#work.tell({ part: i, of: await part.there, kit }); return }
     if (lacks) { this.#lacks++; if (!this.stands) told(this.#over, AWAY) }
     this.#work.tell({ part: i, of: await part.there })
     if (lacks && !--this.#lacks && !this.stands) told(this.#over, null)
@@ -309,6 +396,7 @@ export class Page {
   /** The page stays as it is, and goes on with the same when what is missing is there. */
   #stand(part: number) {
     this.stands = true
+    this.#hasBegun()
     const on = this.#over, rest = this.#guest.rest
     void rest?.load(part, 'high')
     // Nobody needs to read of what takes a moment only.
@@ -347,18 +435,29 @@ export class Page {
   #bytes(s: GuestUiSight): Uint8Array { const w = new Writer(); putGuestUiSight(w, s); return w.done() }
 
   /** Whether the page is to be shown anew. */
-  #absorb(f: GuestUiFrame): boolean {
+  #absorb(f: GuestUiFrame, dressed = false): boolean {
+    if (f.page !== this.#number) this.#tree_is = 0n
     this.#number = f.page
+    let parts = f.parts.length > 0
     if (f.names) this.#names = f.names
-    if (f.tree_2) {
-      this.tree = readTree(f.tree_2, ...this.#names)
+    if (f.tree_2) this.tree = readTree(f.tree_2, ...this.#names)
+    // Only a part of it is another, as the rows of a list that is scrolled.
+    else if (f.parts.length) {
+      let tree = f.on === this.#tree_is ? this.tree : null
+      for (const [, bytes] of f.parts) tree = tree && putIn(tree, readTree(bytes, ...this.#names))
+      // It says all of it the next time.
+      if (!tree) { this.#tree_is = 0n; this.#pokes.push({ is: 'Look' }); parts = false } else this.tree = tree
+    }
+    if (this.tree && (f.tree_2 || parts)) {
+      this.#tree_is = f.number
       this.#up.clear()
       const walk = (n: Node, up: Node | null) => { if (n.uid) this.#up.set(n.uid, { node: n, up }); for (const k of n.kids) walk(k, n.uid ? n : up) }
       walk(this.tree, null)
     }
-    if (f.themes) this.#style.dress(f.themes)
+    if (dressed) { /* `#begins` did it. */ }
+    else if (f.themes) this.#style.dress(f.themes)
     // An app that says nothing of its looks has those everybody begins with.
-    else if (!this.#style.dressed) this.#style.dress({ design: null, dark: null, mirrored: false, parts: [], motions: [] })
+    else if (!this.#style.dressed) this.#style.dress(PLAIN)
     for (const [n, d] of f.drawings) this.#drawings.set(n, d)
     for (const [n, bytes] of f.belongings) this.#belongings.set(n, bytes)
     for (const [n, h] of f.courses) this.#courses.set(n, h)
@@ -373,17 +472,10 @@ export class Page {
     const marks = new Set([...this.#drawings.values()].flatMap(d => d.marks.filter(m => m.is === 'Pixels')))
     for (const [m, url] of this.#pixels) if (!marks.has(m)) { setTimeout(() => URL.revokeObjectURL(url), LOADS); this.#pixels.delete(m) }
     this.#watched = [...new Set([...f.watch, ...f.lists])]
-    return !!(f.tree_2 || f.themes || f.drawings.length || f.photos.length)
+    return !!(f.tree_2 || parts || f.themes || f.drawings.length || f.photos.length)
   }
-  #draw() {
-    if (!this.tree) return
-    // Whether there is a GPU is known in a moment. What an app shows without one would be seen just for that long.
-    if (this.#gpu.asked && !this.#written) {
-      if (!this.#unseen) { this.#unseen = performance.now(); setTimeout(() => { if (this.#unseen) this.#draw() }, PATIENCE) }
-      if (performance.now() - this.#unseen < PATIENCE - 1) return
-    }
-    this.#unseen = 0
-
+  /** The lists of classes in the tree with where each is, and what boxes lead to. */
+  #lists(): { all: [Place, string][], gates: string[] } {
     const lists: [Place, string][] = [], gates: string[] = []
     const gather = (n: Node, at: Place) => {
       if (n.props.theme !== undefined) at = this.#style.within(at, text(n.props.theme))
@@ -393,20 +485,41 @@ export class Page {
       if (n.props.stretches) for (const look of new Set(readInks(text(n.props.value), text(n.props.stretches)).flatMap(l => l.looks.map(k => k[2])))) lists.push([at, look])
       for (const k of n.kids) gather(k, at)
     }
-    gather(this.tree, PAGE)
-    this.#gates = gates
-    this.#style.prepare(lists)
+    gather(this.tree!, PAGE)
+    return { all: lists, gates }
+  }
+  /** The elements that the tree is to be, and the texts in it that may have only so many lines. */
+  #made(): { all: Spec[], clamped: bigint[] } {
     const clamped: bigint[] = []
     const context: Context = { clamped: uid => clamped.push(uid), drawings: this.#drawings, photo: n => this.#photos.get(n) ?? null, asset: s => this.assets.of(s), pixels: m => this.#pixelsAt(m), href: to => hrefIn(this.#languages, to), place: PAGE, within: (at, names) => this.#style.within(at, names), worn: (at, c) => this.#style.worn(at, c), leaves: (at, c) => this.#style.leaves(at, c), glides: (at, c) => this.#style.glides(at, c), waits: (at, c) => this.#style.waits(at, c), skipped: what => this.skipped.add(what) }
+    return { all: page(this.tree!, context), clamped }
+  }
+  /** `made`: what `#made` said just before. */
+  #draw(made?: { all: Spec[], clamped: bigint[] }) {
+    if (!this.tree) return
+    // Whether there is a GPU is known in a moment. What an app shows without one would be seen just for that long.
+    if (this.#gpu.asked && !this.#written) {
+      if (!this.#unseen) { this.#unseen = performance.now(); setTimeout(() => { if (this.#unseen) this.#draw() }, PATIENCE) }
+      if (performance.now() - this.#unseen < PATIENCE - 1) return
+    }
+    this.#unseen = 0
+
+    const { all: lists, gates } = this.#lists()
+    this.#gates = gates
+    this.#style.prepare(lists)
+    const { all, clamped } = made ?? this.#made()
     const had = this.layers.focused
     const specs = (e: Element) => this.dom.specOf(e)
+    this.#style.put(true)
+    // It reads how the page is, and what changes before that the browser would reckon twice.
     this.#moves.before(this.tree, this.dom.at, specs)
-    this.dom.show(page(this.tree, context))
+    this.#style.put()
+    this.dom.show(all)
     this.#waits.take()
     this.moors.look(this.dom.at, specs)
     this.inks.look(this.dom.at, specs, (at, look) => this.#style.worn(at, look))
     this.#boxes.look(clamped.flatMap(uid => this.dom.at.get(uid) ?? []))
-    this.#moves.after(this.dom.at, specs)
+    this.#moves.after(this.dom.at, specs, this.dom.taken)
     this.#waits.look()
     this.layers.look(this.tree, had, this.#asks.look(this.tree))
     this.#aloud.look(this.tree, this.dom.taken)
@@ -514,12 +627,13 @@ export class Page {
   #end(e: unknown) {
     console.error(e)
     clearTimeout(this.#timer)
+    this.#isDrawn()
     ended(e instanceof Error ? e.message : String(e), this.ground.whole ? document.body : this.ground.top)
   }
 }
 
 /** What work.ts says. */
-export type Told = { id: number, answer?: Uint8Array | null, failed?: string } | { keeps: true } | { wants: number }
+export type Told = { id: number, answer?: Uint8Array | null, failed?: string } | { keeps: true } | { wants: number, kit?: boolean } | Scouted
 
 const FAILED = 'Something this page was doing has failed and does not go on. Load the page again.'
 const OLD = 'This browser is too old for this page: some of it may be missing or look wrong. It takes Safari 18, Chrome 116, Edge 116, Firefox 128 or a later one.'

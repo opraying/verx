@@ -5,6 +5,7 @@
     scripts/web.py serve APP [--port N] the same, and shows it on this machine only; by its own server if cmd/server writes pages
     scripts/web.py pages APP            all its pages as html beside that, written by cmd/pages: a browser shows them before the app is there. With --first divided, see docs/WEB_SIZE.md
     scripts/web.py types PACKAGE        writes kinds.gen.ts of a package that makes a control for the browser, by its main: docs/WEB_CONTROLS.md
+    scripts/web.py scripts              writes hosts/web/ui/built: the three scripts of every app, for who packs one without bun
     scripts/web.py test [--half with]   uses the gallery, stories, e2e/web and e2e/own_controls in a Chrome without a window; the other half,
                                         --half without, does so where it lacks what not every browser has
     scripts/web.py check                that gen/web writes what is there, the TypeScript, and our packages for the web
@@ -36,10 +37,10 @@ PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>%s</title>
 <link rel="icon" href="data:,">
-<link rel="preload" as="fetch" crossorigin href="/app.wasm%s">
-<link rel="preload" as="fetch" crossorigin href="/web_kit.wasm%s">
+<link rel="preload" as="fetch" crossorigin href="%s">
+<link rel="preload" as="fetch" crossorigin href="%s">
 <div id="app"></div>
-<script type="module" src="/ui_web.js%s" data-app="app.wasm" data-marks='%s'></script>
+<script type="module" src="%s" data-app="app.wasm" data-marks='%s'></script>
 </html>
 """
 
@@ -113,8 +114,9 @@ def build(app, first=(), release=False):
             f.write(data)
         print(f'{name}: {len(data) / 1024:.0f} KB, {len(gzip.compress(data)) / 1024:.0f} KB on the way{"" if fresh else ", as it was"}', flush=True)
     bundle(out, app)
-    front(out, app, {})
-    for old in glob.glob(out + '/app.*.wasm*') + glob.glob(out + '/web_kit.*.wasm*'):
+    front(out, app, {}, False)
+    shutil.rmtree(out + '/f', ignore_errors=True)
+    for old in glob.glob(out + '/app.*.wasm*') + glob.glob(out + '/web_kit.*.wasm*') + glob.glob(out + '/parts.json'):
         os.remove(old)
     if first:
         if app in TEXTS:
@@ -123,10 +125,15 @@ def build(app, first=(), release=False):
         run('node', 'scripts/web/split.mjs', out, f'{ROOT}/.scratch/web/test', server_of(app) if writes_pages(app) else '-', *first)
     else:
         run('node', 'scripts/web/split.mjs', out, '-', '-')
-    # Only now they are as they stay. The page says of each file what is in it, and the script for the pages of others has nobody else to say it.
+    # Only now they are as they stay. The page says of each file what is in it, and to the script for the pages of others f/marks.json does.
     marks = {name: mark(f'{out}/{name}') for name in ('app.wasm', 'web_kit.wasm', 'work.js')}
-    bundle(out, app, marks, ('embed',))
-    front(out, app, marks)
+    # A server gives a file under a mark only if that is in it. A host of plain files cannot: there each lies in a folder of its own.
+    apart = not part(app, 'server')
+    front(out, app, marks, apart)
+    marks['ui_web.js'] = mark(out + '/ui_web.js')
+    if apart:
+        put_apart(out, marks)
+    say(out, marks, apart, writes_pages(app))
     packed(out, 11 if release else 9)
     return out
 
@@ -181,8 +188,9 @@ def too_heavy(app, out):
 # What writes the texts that an app's pages are made of.
 TEXTS = {'verx-website': 'scripts/site_docs.py'}
 # By which pages an app is divided when `pages APP --first` names none: one of each kind that somebody opens directly, and each guide that has a piece running in it. The pages of components
-# have one file for each of their groups.
-FIRST = {'verx-website': lambda: ['/', '/features', '/resources', '/studio-cloud', '/pricing', '/about', '/blog', '/docs', '/api', '/api/ui_kit', *(f'/docs/{g}' for g in ('getting-started', 'app-model', 'layout', 'components', 'using-components', 'themes', 'motion', 'input', 'navigation', 'gpu', 'data')), *of_components()]}
+# have one file for each of their groups. A page that is not named takes the file of the first one that is like it, so those that stand for all others of a kind come before the rest of it, with
+# each thing in them that only some have. `divided` says which pages lack something.
+FIRST = {'verx-website': lambda: ['/', '/features', '/resources', '/studio-cloud', '/pricing', '/about', '/blog', '/blog/corners-that-fit,/blog/bindings-are-generated,/blog/one-loop-written-twice,/changelog,/changelog/0-13-0', '/docs', '/docs/ios,/docs/packaging,/docs/web,/docs/troubleshooting,/docs/coming-from-swiftui,/docs/coming-from-react,/docs/project-structure,/docs/tutorial-storage', '/api', '/api/ui_kit,/api/ui,/api/ui_motion,/api/colors,/api/colors-blend,/api/fx-schema,/api/fx-history,/api/markdown,/api/reactive,/api/tailwind,/api/ui_host,/api/webgpu-types', *(f'/docs/{g}' for g in ('getting-started', 'app-model', 'layout', 'components', 'using-components', 'themes', 'motion', 'input', 'navigation', 'gpu', 'data')), *of_components()]}
 
 
 def of_components():
@@ -208,7 +216,19 @@ def pages(app, out):
     run('blood', 'run', part(app, 'pages') or f'{app}/cmd/pages', '--', out)
     if os.path.exists(out + '/cards.html'):
         shared(app, out)
+    if app in TEXTS and os.path.exists(out + '/parts.json'):
+        divided(out)
     return sorted(os.path.basename(p)[:-5] for p in glob.glob(out + '/*.html') if os.path.basename(p) != 'index.html')
+
+
+def divided(out):
+    """That every kind of page of a divided site finds all it begins with in its part: what is missing the browser loads while everything stands still."""
+    server = Server(('127.0.0.1', 0), functools.partial(Files, directory=out))
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        run('node', 'scripts/web/parts.mjs', f'http://localhost:{server.server_port}', f'{ROOT}/.scratch/web/test', out)
+    finally:
+        server.shutdown()
 
 
 def shared(app, out):
@@ -248,29 +268,80 @@ def mark(path):
         return hashlib.sha256(f.read()).hexdigest()[:16]
 
 
-def front(out, app, marks):
+def put_apart(out, marks):
+    """Each file of the app in f/MARK, and the parts of a Wasm beside it: their marks are in it. What is there is never another, so a host may have browsers keep all of f for good."""
+    for name, sum_ in marks.items():
+        folder = f'{out}/f/{sum_}'
+        os.makedirs(folder)
+        for path in (f'{out}/{name}', *glob.glob(f'{glob.escape(out)}/{name[:-5]}.[0-9]*.wasm' if name.endswith('.wasm') else '')):
+            shutil.copyfile(path, f'{folder}/{os.path.basename(path)}')
+
+
+def say(out, marks, apart, served):
+    """For whoever writes the pages, ui_html.Files, and for blood_app.js, which is the same for every app. `apart`: they lie in f/MARK. `served`: a server writes the pages."""
+    parts = {}
+    if os.path.exists(out + '/parts.json'):
+        with open(out + '/parts.json', encoding='utf-8') as f:
+            parts = json.load(f)
+    os.makedirs(out + '/f', exist_ok=True)
+    with open(out + '/f/marks.json', 'w') as f:
+        json.dump({'apart': apart, 'served': served, 'files': [{'name': name, 'mark': sum_, 'parts': parts.get(name, [])} for name, sum_ in marks.items()]}, f)
+
+
+def front(out, app, marks, apart):
     """The page that the browser fills. It is asked for each time, so what it names is always what is there now."""
     all_ = {**marks, 'ui_web.js': mark(out + '/ui_web.js')} if marks else {}
-    v = [f'?v={all_[name]}' if all_ else '' for name in ('app.wasm', 'web_kit.wasm', 'ui_web.js')]
+    at = [f'/f/{all_[name]}/{name}' if apart else f'/{name}' + (f'?v={all_[name]}' if all_ else '') for name in ('app.wasm', 'web_kit.wasm', 'ui_web.js')]
     with open(out + '/index.html', 'w') as f:
-        f.write(PAGE % (app, *v, json.dumps(marks)))
+        f.write(PAGE % (app, *at, json.dumps(marks)))
 
 
-def bundle(out, app, marks={}, only=('main', 'embed', 'work')):
+SCRIPTS = (('main', 'ui_web.js'), ('embed', 'blood_app.js'), ('work', 'work.js'))
+BUILT = HOST + '/built'
+
+
+def bundle(out, app=None):
+    """The three scripts. They are the same for every app but one with controls of its own."""
     if not shutil.which('bun'):
         raise pack.Wrong('needs bun to make one file of the TypeScript')
     # What makes the controls that the app brings itself is there before the app begins.
-    own = f'{ROOT}/{part(app, "guest")}/own.ts'
-    for entry, name in (('main', 'ui_web.js'), ('embed', 'blood_app.js'), ('work', 'work.js')):
-        if entry not in only:
-            continue
+    own = f'{ROOT}/{part(app, "guest")}/own.ts' if app else ''
+    for entry, name in SCRIPTS:
         path = f'{HOST}/src/{entry}.ts'
         if entry != 'work' and os.path.exists(own):
             path = f'{out}/{entry}.own.ts'
             with open(path, 'w') as f:
                 f.write(f"import '{own}'\nimport '{HOST}/src/{entry}.ts'\n")
-        served = 'true' if writes_pages(app) else 'false'
-        run('bun', 'build', path, '--minify', '--target=browser', '--define', f'SERVED={served}', '--define', f'MARKS={json.dumps(marks)}', f'--outfile={out}/{name}')
+        run('bun', 'build', path, '--minify', '--target=browser', f'--outfile={out}/{name}')
+
+
+def scripts():
+    """Writes the scripts to hosts/web/ui/built, for who packs an app without bun. Returns whether something was not as the sources give it."""
+    def read(path):
+        if not os.path.exists(path):
+            return b''
+        with open(path, 'rb') as f:
+            return f.read()
+    sum_ = hashlib.sha256()
+    for path in sorted(glob.glob(HOST + '/src/*.ts')):
+        sum_.update(os.path.basename(path).encode() + b'\0' + read(path) + b'\0')
+    bun = subprocess.run(['bun', '--version'], capture_output=True, text=True, check=True).stdout.strip()
+    said = json.loads(read(BUILT + '/made.json') or '{}')
+    # Another bun writes the same program in other words.
+    if said.get('sources') == sum_.hexdigest() and said.get('bun') != bun:
+        return False
+    work = ROOT + '/.scratch/web/built'
+    os.makedirs(work, exist_ok=True)
+    os.makedirs(BUILT, exist_ok=True)
+    bundle(work)
+    with open(work + '/made.json', 'w') as f:
+        f.write(json.dumps({'bun': bun, 'sources': sum_.hexdigest()}, indent=2) + '\n')
+    changed = False
+    for name in (*(name for _, name in SCRIPTS), 'made.json'):
+        if read(f'{work}/{name}') != read(f'{BUILT}/{name}'):
+            changed = True
+            shutil.copyfile(f'{work}/{name}', f'{BUILT}/{name}')
+    return changed
 
 
 class Files(http.server.SimpleHTTPRequestHandler):
@@ -356,6 +427,7 @@ def test(half=None):
             tried('node', 'scripts/web/moors.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/motion.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/inks.mjs', url, f'{ROOT}/.scratch/web/test')
+            tried('node', 'scripts/web/toll.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('env', 'WITHOUT=new', 'node', 'scripts/web/gallery.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/rest.mjs', out, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/pages.mjs', url, f'{ROOT}/.scratch/web/test', *written)
@@ -370,6 +442,8 @@ def check():
     if open(HOST + '/src/wire.gen.ts').read() != was:
         raise pack.Wrong('wire.gen.ts was not as gen/web writes it; now it is')
     run('tsc', '-p', HOST)
+    if scripts():
+        raise pack.Wrong('hosts/web/ui/built was not as its sources give it; now it is')
     run('node', 'scripts/web/torn.mjs')
     run('node', 'scripts/web/languages.mjs')
     run('node', 'scripts/web/filed.mjs')
@@ -412,6 +486,7 @@ def main():
     c.add_argument('--first', nargs='*', metavar='/ADDRESS', help='as with build; without an address by those that this script knows for the app')
     c.add_argument('--release', action='store_true', help='pack it as small as can be, which takes longer')
     commands.add_parser('types').add_argument('package')
+    commands.add_parser('scripts')
     commands.add_parser('test').add_argument('--half', choices=('with', 'without'), help='only in a browser that has all it needs, or only in one that lacks what is new')
     commands.add_parser('check')
     a = p.parse_args()
@@ -420,6 +495,8 @@ def main():
             check()
         elif a.command == 'test':
             test(a.half)
+        elif a.command == 'scripts':
+            print('written' if scripts() else 'as they were')
         elif a.command == 'types':
             print('written' if types(a.package) else 'as it was')
         elif a.command == 'pages':

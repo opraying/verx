@@ -26,10 +26,16 @@ class Part {
     this.tried = new Promise(done => { this.missed = done; void this.there.then(() => done()) })
   }
 }
-export async function brought(url: string, priority: 'high' | 'low'): Promise<WebAssembly.Module> {
-  const got = await fetch(url, { priority })
-  if (!got.ok) throw new Error(String(got.status))
-  return WebAssembly.compileStreaming(got)
+export async function brought(url: string, priority: 'high' | 'low', tries = 2): Promise<WebAssembly.Module> {
+  try {
+    const got = await fetch(url, { priority })
+    if (!got.ok) throw new Error(String(got.status))
+    return await WebAssembly.compileStreaming(got)
+  } catch (e) {
+    // It fails now and then where the page before was left while it loaded the same file, and does not a second time.
+    if (tries === 1) throw e
+    return brought(url, priority, tries - 1)
+  }
 }
 /** What a thread that loads says. */
 interface Loaded { brought: string, of: WebAssembly.Module | null }
@@ -137,12 +143,15 @@ export class Rest {
   }
 }
 
+/** `scripts/web/split.mjs` gives them these names, in an app that is not divided as well. The place in its stack is one of them. */
+export function globalsOf(exports: WebAssembly.Exports): [string, WebAssembly.Global][] {
+  if (!('rest.g0' in exports)) throw new Error('this app was built for another ui_web.js: build it again')
+  return Object.entries(exports).filter(([name]) => /^rest\.g\d+$/.test(name)).map(([name, g]) => [name, g as WebAssembly.Global])
+}
 /** All that a call changes in a guest. The table only changes when a part comes. */
 export function kept(exports: WebAssembly.Exports): () => void {
-  // The place in its stack is one of them. `scripts/web/split.mjs` gives them these names, in an app that is not divided as well.
-  if (!('rest.g0' in exports)) throw new Error('this app was built for another ui_web.js: build it again')
   const memory = exports.memory as WebAssembly.Memory, was = new Uint8Array(memory.buffer).slice()
-  const globals = Object.entries(exports).filter(([name]) => /^rest\.g\d+$/.test(name)).map(([, g]) => [g as WebAssembly.Global, (g as WebAssembly.Global).value] as const)
+  const globals = globalsOf(exports).map(([, g]) => [g, g.value] as const)
   return () => {
     // It may have grown, and cannot shrink. What is new is as empty as the guest finds it when it asks for more.
     const now = new Uint8Array(memory.buffer)

@@ -19,11 +19,14 @@ export class Thread<Heard extends object> {
   #told: unknown[] | null = []
   #worker!: Worker
   #tried = 0
+  #isReady!: () => void
+  /** Once it hears. */
+  readonly ready = new Promise<void>(done => { this.#isReady = done })
   #over = false
   constructor(url: URL) { this.#url = url; this.#start() }
   #start() {
     const w = this.#worker = made(this.#url)
-    w.onmessage = (e: MessageEvent<Heard | { ready: true }>) => { if ('ready' in e.data) this.#told = null; else this.heard(e.data) }
+    w.onmessage = (e: MessageEvent<Heard | { ready: true }>) => { if ('ready' in e.data) { this.#told = null; this.#isReady() } else this.heard(e.data) }
     w.onerror = e => {
       // One that ran and failed says why, and would do so again.
       if (!this.#told || e.message || ++this.#tried === TRIES) { this.failed(e.message || 'it does not start'); return }

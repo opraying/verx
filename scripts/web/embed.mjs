@@ -50,6 +50,10 @@ const tests = {
     // Those that the server wrote came with their answers, unless the app was there sooner.
     assert(asked <= 3)
   },
+  async 'the script learns from the app what its files are called, and asks for them so'() {
+    const all = await b.js("performance.getEntriesByType('resource').map(e => e.name).filter(u => /\\/(app|web_kit)\\.wasm|\\/work\\.js/.test(u))")
+    assert(all.length >= 2 && all.every(u => /\?v=[0-9a-f]{16}$/.test(u)), all.join())
+  },
   async 'they look as they do alone'() {
     const look = `(() => { const h = [...${into('one')}.querySelectorAll('h1')].at(-1), s = getComputedStyle(h), a = ${into('one')}.querySelector('#app'); return [s.fontFamily.startsWith('system-ui'), s.backgroundColor, s.letterSpacing, s.fontSize, s.paddingTop, s.color !== 'rgb(200, 0, 0)', a.clientWidth, a.clientHeight] })()`
     assert.deepEqual(await b.js(look), [true, 'rgba(0, 0, 0, 0)', 'normal', '24px', '0px', true, 500, 420])

@@ -85,7 +85,7 @@ export async function open(url, scratch, { width = 1200, height = 800, touch = f
     }
     const ask = (sessionId, method, params = {}) => new Promise((well, badly) => { if (chrome.exitCode !== null || chrome.signalCode !== null) return badly(new Error('the browser is gone')); const id = ++last
       // One that hangs would hold up all that waits for its turn on this machine.
-      const late = setTimeout(() => { if (waiting.delete(id)) badly(new Error(`no answer to ${method} in ${PATIENCE / 1000} s`)) }, PATIENCE), ends = f => x => { clearTimeout(late); f(x) }
+      const late = setTimeout(() => { if (waiting.delete(id)) badly(Object.assign(new Error(`no answer to ${method} in ${PATIENCE / 1000} s`), { hangs: true })) }, PATIENCE), ends = f => x => { clearTimeout(late); f(x) }
       waiting.set(id, [ends(well), ends(badly)]); line.send(JSON.stringify({ id, method, params, sessionId })) })
     /** Another page in the same browser, which has the same files. `logs` are those of all of them. */
     const tab = async url => {
@@ -106,7 +106,7 @@ export async function open(url, scratch, { width = 1200, height = 800, touch = f
       const until = async (words, what = words) => {
         let why = ''
         // While one page makes way for another there is nobody to ask.
-        for (let i = 0; i < 200; i++) { try { if (await js(`(async () => !!await (${words}))()`)) return; why = '' } catch (e) { why = e.message }; await sleep(50) }
+        for (let i = 0; i < 200; i++) { try { if (await js(`(async () => !!await (${words}))()`)) return; why = '' } catch (e) { if (e.hangs) throw e; why = e.message }; await sleep(50) }
         throw new Error(`never: ${what} ${why}\n${logs.join('\n')}`)
       }
       const shot = async file => writeFileSync(file, Buffer.from((await tell('Page.captureScreenshot')).data, 'base64'))

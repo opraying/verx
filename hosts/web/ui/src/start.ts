@@ -10,6 +10,7 @@ import type { Entries } from './history.ts'
 import { at, type Marks } from './marks.ts'
 import { Page, type Told } from './page.ts'
 import { Rest } from './rest.ts'
+import { Scout, Scouts } from './scout.ts'
 import { Style } from './style.ts'
 import { filed } from './late.ts'
 import { type Languages, NONE, prefers } from './languages.ts'
@@ -45,12 +46,20 @@ export async function start(where: () => Ground | Promise<Ground>, files: URL, a
   // After the page is read: a server may have said them.
   fonts(assets.fonts)
   const turn: Turn = { waits: false, ring() {}, ends: ground.ends }
-  const [guest, style] = await Promise.all([Guest.start(module, rest, answers(turn)), Guest.start(kit, restOfKit, []).then(k => new Style(k, ground))])
+  const [guest, dresser] = await Promise.all([Guest.start(module, rest, answers(turn)), Guest.start(kit, restOfKit, [])]), style = new Style(dresser, ground)
   ground.ends.throwIfAborted()
   const worker = new Thread<Told>(work)
   ground.ends.addEventListener('abort', () => worker.end())
   worker.tell({ module, url: urls[0].href, goal, reads: prefers() })
-  const page = new Page(guest, ground, style, worker, entries, base, turn, assets, languages)
+  // What somebody wrote beforehand is seen already, and may be scrolled and read while the app comes to know it elsewhere. Where nothing is seen, nothing is faster than to begin here.
+  let scouts: Scouts | null = null
+  if (ground.root.firstElementChild) {
+    rest?.parts.forEach((part, i) => { if (part.module) worker.tell({ part: i, of: part.module }) })
+    scouts = new Scouts(worker, kit, urls[1].href)
+    restOfKit?.parts.forEach((part, i) => { if (part.module) worker.tell({ part: i, of: part.module, kit: true }) })
+  }
+  const page = new Page(guest, ground, style, worker, entries, base, turn, assets, languages, scouts, scouts && { app: new Scout(scouts, 'app', guest), kit: new Scout(scouts, 'kit', dresser) })
+  if (scouts) await page.begun
   // The first page stands by now.
   void restOfKit?.all().then(() => rest?.all())
   if (!restOfKit) void rest?.all()
