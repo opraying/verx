@@ -118,10 +118,12 @@ verx check --strict
 
 ## verx doctor
 
-Show which tools and SDKs are installed, and how to get the missing ones.
+Show what is missing on your computer, and how to get it.
 
 ```sh
-verx doctor -t android-arm64
+verx doctor
+verx doctor -t android-arm64    # for one target
+verx doctor --all               # also what is installed
 ```
 
 ## verx sdk
