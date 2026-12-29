@@ -12,7 +12,7 @@
     scripts/there.py linux --get desk.png scripts/linux_ui.py run probes/tour/cmd/linux --picture desk.png
 
 WINDOWS_SSH says how to reach the machine, as ssh has it: user@host. The folders there are as here: this one goes to
-D:/Workspace/blood-objc, a worktree in .scratch/NAME to .scratch/NAME in it, so two that work at once do not write over each
+D:/Workspace/verx, a worktree in .scratch/NAME to .scratch/NAME in it, so two that work at once do not write over each
 other. What was deleted here is deleted there too, but nothing that git ignores is touched on either side. What was sent is
 written down there, in .scratch/sent.tsv: rsync needs 10 ms for each file of Windows it looks at, and there are more than 10,000.
 """
@@ -37,12 +37,12 @@ def host():
 
 
 def place():
-    """Where this checkout is there, as D:/Workspace/blood-objc/.scratch/linux."""
+    """Where this checkout is there, as D:/Workspace/verx/.scratch/linux."""
     common = subprocess.run(["git", "-C", ROOT, "rev-parse", "--path-format=absolute", "--git-common-dir"], check=True, capture_output=True, text=True).stdout.strip()
     inside = os.path.relpath(ROOT, os.path.dirname(common))
     if inside.startswith(".."):
         sys.exit("a worktree has to be in .scratch of the first checkout, so that it has a place there")
-    return "D:/Workspace/blood-objc" + ("" if inside == "." else "/" + inside)
+    return "D:/Workspace/verx" + ("" if inside == "." else "/" + inside)
 
 
 def as_unix(path, before=""):

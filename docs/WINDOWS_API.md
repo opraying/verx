@@ -260,7 +260,7 @@ A Mac cannot link a program for Windows without the libraries of Microsoft, see 
 These packages are not in `workspace.blood`, and
 `scripts/windows.py` checks them in a workspace of their own, on a machine with Windows that is reached by SSH. Without one a Mac can
 still check them, but not run tests or programs. `scripts/windows.py -h` says what has to be there. Each checkout has a folder of its
-own on that machine, laid out as here: `D:\Workspace\blood-objc` for the main one, and `.scratch\NAME` in it for a worktree in
+own on that machine, laid out as here: `D:\Workspace\verx` for the main one, and `.scratch\NAME` in it for a worktree in
 `.scratch/NAME`. The script writes only to `.scratch\windows` in that folder.
 
 ```sh
