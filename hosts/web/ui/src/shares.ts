@@ -16,7 +16,12 @@ const HIDDEN = 'data-flying'
 const STILL = 20
 
 /** Where `e` is in `within`, scrolled as it is and without what transforms do. */
-function boxIn(e: HTMLElement, within: Element): Box {
+export function boxIn(e: Element, within: Element): Box {
+  // A drawing says nothing of where it lies, but what it is in does.
+  if (!(e instanceof HTMLElement)) {
+    const up = e.parentElement!, r = e.getBoundingClientRect(), p = up.getBoundingClientRect(), at = up === within ? { x: up.scrollLeft, y: up.scrollTop } : boxIn(up, within)
+    return { x: at.x + r.x - p.x, y: at.y + r.y - p.y, width: r.width, height: r.height }
+  }
   let x = 0, y = 0
   for (let n: HTMLElement | null = e; n && n !== within;) {
     x += n.offsetLeft

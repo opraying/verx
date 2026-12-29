@@ -10,7 +10,7 @@ import type { UiHostDrawing, UiHostMark } from './wire.gen.ts'
 
 export type UiHostPixels = Extract<UiHostMark, { is: 'Pixels' }>
 
-export interface Spec { tag: string, attrs: Record<string, string>, kids: Spec[], text?: string | undefined, uid?: bigint, node?: Node, /** Its class says how it goes. */ leaves?: boolean, /** It glides when it gets another place. */ glides?: boolean, /** What is in it is not from here. */ foreign?: boolean, /** Lifted out of the page, as a dialog is. */ over?: boolean, place?: Place, /** Popovers in it that lie beside what is outside of it, as nothing here has a box. */ adrift?: Spec[] }
+export interface Spec { tag: string, attrs: Record<string, string>, kids: Spec[], text?: string | undefined, uid?: bigint, node?: Node, /** Its class says how it goes. */ leaves?: boolean, /** It glides when it gets another place. */ glides?: boolean, /** It looks otherwise until it has been in sight. */ waits?: boolean, /** What is in it is not from here. */ foreign?: boolean, /** Lifted out of the page, as a dialog is. */ over?: boolean, place?: Place, /** Popovers in it that lie beside what is outside of it, as nothing here has a box. */ adrift?: Spec[] }
 
 export interface Context {
   drawings: Map<bigint, UiHostDrawing>
@@ -29,6 +29,7 @@ export interface Context {
   worn(at: Place, classes: string): string
   leaves(at: Place, classes: string): boolean
   glides(at: Place, classes: string): boolean
+  waits(at: Place, classes: string): boolean
   lift?(all: Spec[]): void
   /** It is within a paragraph, where html allows no blocks. */
   inText?: boolean
@@ -81,6 +82,7 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   if (p.theme !== undefined && c.place.part) { a['data-part'] = String(c.place.part); if (c.place.dark !== null) a['data-tone'] = c.place.dark ? 'dark' : 'light' }
   if (c.leaves(c.place, text(p.class))) spec.leaves = true
   if (c.glides(c.place, text(p.class))) spec.glides = true
+  if (c.waits(c.place, text(p.class))) spec.waits = true
   if (n.kind === 'canvas') { drawing(n, c, spec); return [spec] }
   if (isOwn(n.kind)) spec.foreign = true
   else if (!TAGS[n.kind]) c.skipped(`a ${n.kind}`)
