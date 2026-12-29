@@ -10,7 +10,7 @@ On an iPhone and iPad, a Verx app is a UIKit app: `UINavigationController`, shee
 
 | | |
 | --- | --- |
-| To develop | A Mac with Apple Silicon, and Xcode with an iOS simulator |
+| To develop | A Mac with Apple Silicon, and Xcode 26 or later with an iOS simulator |
 | To run on a device | A certificate and a provisioning profile from your Apple Developer account |
 | Your users need | iOS 18 or newer. `apple.ios.min_os` changes it |
 

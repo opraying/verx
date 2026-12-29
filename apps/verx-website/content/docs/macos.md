@@ -10,7 +10,7 @@ On a Mac, a Verx app is an AppKit app: `NSWindow`, the menu bar, text fields and
 
 | | |
 | --- | --- |
-| To develop | A Mac with Apple Silicon, and Xcode |
+| To develop | A Mac with Apple Silicon, and Xcode 26 or later |
 | To distribute outside the store | A membership in the Apple Developer Program |
 | Your users need | macOS 15 or newer. `apple.macos.min_os` changes it |
 

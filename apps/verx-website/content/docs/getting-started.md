@@ -33,9 +33,9 @@ verx doctor
 
 | You develop on | You need |
 | --- | --- |
-| A Mac with Apple Silicon | Xcode, for apps for macOS and iOS |
+| A Mac with Apple Silicon | Xcode 26 or later, for apps for macOS and iOS |
 | Linux, x64 or arm64 | GTK 4 and libadwaita, which most desktops have, and `verx sdk install linux` |
-| Windows, x64 | The C++ build tools of Visual Studio, and `verx sdk install winappsdk --accept-license` |
+| Windows, x64 | The C++ build tools of Visual Studio, and `verx sdk install winappsdk --accept-license`, which accepts the license of Microsoft's Windows App SDK |
 
 > [!NOTE]
 > There is no version of `verx` for Macs with an Intel processor. You can still build apps for them: `macos-x64` is one of the targets.

@@ -47,7 +47,7 @@ Not every system has every part yet; the guides say where something is missing.
 
 ## Try it
 
-You need a Mac with Apple Silicon and Xcode.
+You need a Mac with Apple Silicon and Xcode 26 or later.
 
 ```sh
 curl -fsSL https://verx.app/install.sh | sh     # the tool, and Blood if you have none
