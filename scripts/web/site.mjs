@@ -5,7 +5,7 @@ import { helpers, near, open, run, sleep } from './browser.mjs'
 
 const [url, folder] = process.argv.slice(2)
 const b = await open(url + 'about', folder, { width: 1440, height: 900 })
-const { js, until } = b, { key } = helpers(b)
+const { js, until } = b, { key, box } = helpers(b)
 /** How many pages there are: each has the bar of the site. */
 const pages = () => js("document.querySelectorAll('#app [role=banner]').length")
 const at = async (where, what = where) => { await until(`window.ui_web?.page.tree && location.pathname === '${where}' && !document.querySelector('#app [data-leaving]')`, what); await sleep(200) }
@@ -65,5 +65,50 @@ await run(b, {
     await b.tell('Page.navigate', { url: url + 'about' }); await at('/about'); assert.deepEqual(await js('tones'), [true]); await same('kept')
     await js("localStorage.removeItem('ui_tone')"); await b.reload(); await at('/about'); assert.deepEqual(await js('tones'), [false])
     await b.tell('Emulation.setEmulatedMedia', { features: [] })
+  },
+  'the menus of the bar open under the pointer, one press leads from one to the other, and their links are in the page before that': async () => {
+    await b.tell('Page.navigate', { url: url + 'pricing' }); await at('/pricing')
+    const head = name => `[...document.querySelectorAll('#app [role=banner] button')].find(e => (e.ariaLabel ?? e.textContent).trim() === '${name}')`, open = name => `${head(name)}.ariaExpanded === 'true'`
+    const over = async name => { const r = await box(head(name)); await b.mouse('mouseMoved', r.x + r.width / 2, r.y + r.height / 2, { button: 'none', clickCount: 0 }) }
+    const links = "[...document.querySelectorAll('#app [role=banner] a[href$=\"/resources\"], #app [role=banner] a[href$=\"/docs/packaging\"]')].filter(e => !e.closest('[role=contentinfo]'))"
+    assert(await js(`${links}.length >= 2 && ${links}.every(e => !e.checkVisibility())`), 'the links of closed menus')
+    await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await sleep(400)
+    await over('Product'); await until(open('Product')); await over('Docs'); await until(open('Docs')); assert(!await js(open('Product')))
+    await b.mouse('mouseMoved', 700, 800, { button: 'none', clickCount: 0 }); await until(`!(${open('Docs')})`)
+    await b.press(head('Product')); await until(open('Product')); await sleep(700); await b.press(head('Docs')); await until(open('Docs'))
+    await key('Escape', 27); await until(`!(${open('Docs')})`)
+    await js(head('Docs') + '.focus()'); await key('ArrowDown', 40); await until(`${open('Docs')} && document.activeElement.localName === 'a'`, 'the first link by a key')
+    await key('Escape', 27); await until(`!(${open('Docs')}) && document.activeElement === ${head('Docs')}`, 'back at its button')
+    await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await sleep(400)
+  },
+  'what is written beforehand comes in once, though the app takes it over meanwhile': async () => {
+    const { identifier } = await b.tell('Page.addScriptToEvaluateOnNewDocument', { source: `self.fell = []; { const most = new Map(), look = () => { for (const e of document.querySelectorAll('#app h1, #app h1 ~ *')) { const o = +getComputedStyle(e).opacity, k = e.dataset.u, was = most.get(k) ?? 0; if (o < was - 0.05) fell.push([e.textContent.slice(0, 20), was, o]); most.set(k, Math.max(was, o)) }; requestAnimationFrame(look) }; requestAnimationFrame(look) }` })
+    await b.tell('Emulation.setCPUThrottlingRate', { rate: 4 })
+    try { for (const to of ['pricing', 'features', 'blog']) { await b.tell('Page.navigate', { url: url + to }); await at('/' + to); await sleep(900); assert.deepEqual(await js('fell'), [], to) } }
+    finally { await b.tell('Emulation.setCPUThrottlingRate', { rate: 1 }); await b.tell('Page.removeScriptToEvaluateOnNewDocument', { identifier }) }
+  },
+  'what a page is for others: its picture, its facts, its text as Markdown, and the feed': async () => {
+    const read = to => js(`fetch('${to}').then(async r => ({ status: r.status, text: await r.text() }))`)
+    const doc = to => js(`fetch('${to}').then(r => r.text()).then(t => { const d = new DOMParser().parseFromString(t, 'text/html'), one = (s, a) => d.querySelector(s)?.getAttribute(a) ?? null
+      return { is: one('link[rel=canonical]', 'href'), picture: one('meta[property="og:image"]', 'content'), facts: [...d.querySelectorAll('script[type="application/ld+json"]')].flatMap(e => JSON.parse(e.textContent)['@graph'].map(g => g['@type'])), others: [...d.querySelectorAll('link[rel=alternate]')].map(e => new URL(e.href).pathname) } })`)
+    const own = to => new URL(to).pathname
+    for (const [to, facts, others] of [['/', ['WebSite', 'SoftwareApplication'], ['/feed.xml']], ['/docs/fx', ['TechArticle', 'BreadcrumbList'], ['/text/docs/fx.md']], ['/api/ui_kit', ['BreadcrumbList'], ['/text/api/ui_kit.md']]]) {
+      const page = await doc(to)
+      assert.equal(own(page.is), to); assert.deepEqual([page.facts, page.others], [facts, others])
+      for (const at of [own(page.picture), ...others]) assert.equal((await read(at)).status, 200, at)
+      const size = await js(`new Promise((done, not) => { const i = new Image(); i.onload = () => done([i.naturalWidth, i.naturalHeight]); i.onerror = not; i.src = '${own(page.picture)}' })`)
+      assert.deepEqual(size, [1200, 630])
+    }
+    const xml = async to => js(`fetch('${to}').then(r => r.text()).then(t => { const d = new DOMParser().parseFromString(t, 'text/xml'); return { bad: !!d.querySelector('parsererror'), all: [...d.querySelectorAll('entry > id, url > loc')].map(e => new URL(e.textContent).pathname), days: d.querySelectorAll('lastmod').length } })`)
+    const feed = await xml('/feed.xml'), map = await xml('/sitemap.xml')
+    assert(!feed.bad && feed.all.length > 1 && feed.all.every(a => map.all.includes(a)), JSON.stringify(feed))
+    assert(!map.bad && map.all.length > 500 && !map.all.includes('/404') && map.days > 100, String(map.all.length))
+    for (const [, to] of (await read('/llms.txt')).text.matchAll(/\]\(https:\/\/[^/]*(\/text\/docs\/[^)]*)\)/g)) assert.equal((await read(to)).status, 200, to)
+  },
+  'an address without a page has the page for that, also one of a guide that is not there, and the closest name': async () => {
+    for (const to of ['404', 'nothing-here', 'docs/navigaton']) { await b.tell('Page.navigate', { url: url + to }); await at('/' + to); await same(to); assert.match(await js('document.title'), /^Page Not Found/) }
+    await until("[...document.querySelectorAll('#app a')].find(e => /^Navigation and addresses/.test(e.textContent.trim()))", 'the closest')
+    await b.press("[...document.querySelectorAll('#app a')].find(e => /^Navigation and addresses/.test(e.textContent.trim()))"); await at('/docs/navigation')
+    assert.equal(await js("document.querySelector('meta[name=robots]')"), null)
   },
 }, folder)

@@ -266,10 +266,11 @@ class Files(http.server.SimpleHTTPRequestHandler):
     extensions_map = {**http.server.SimpleHTTPRequestHandler.extensions_map, '.wasm': 'application/wasm', '.js': 'text/javascript'}
 
     def send_head(self):
-        # An address in the app: the page is the same for all of them.
+        # An address in the app: the page that was written for it, that for what is not there, or the one that is the same for all.
         path = self.path.split('?')[0]
-        if '.' not in path.split('/')[-1] and not os.path.exists(self.translate_path(path)):
-            self.path = path + '.html' if os.path.exists(self.translate_path(path) + '.html') else '/'
+        if '.' not in path.split('/')[-1] and (path == '/' or not os.path.exists(self.translate_path(path))):
+            names = ((path.strip('/') or 'home').replace('/', '-'), path.strip('/'), '404')
+            self.path = next((f'/{n}.html' for n in names if n and os.path.exists(f'{self.directory}/{n}.html')), '/')
         return super().send_head()
 
     def end_headers(self):
