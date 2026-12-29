@@ -12,7 +12,12 @@ const at = async (where, what = where) => { await until(`window.ui_web?.page.tre
 const same = async what => assert.deepEqual(await js('window.ui_web.page.dom.differs'), [], what)
 const scroll = "[...document.querySelectorAll('#app *')].find(e => !e.closest('[data-leaving]') && e.scrollHeight > e.clientHeight + 200 && /auto|scroll/.test(getComputedStyle(e).overflowY))"
 const top = () => js(`Math.round(${scroll}.scrollTop)`)
-const goes = async to => { await b.press(`[...document.querySelectorAll('#app [role=banner] a[href$="${to}"]')].at(-1)`); await at(to) }
+/** The pages of the product are in a menu of the bar. */
+const goes = async to => {
+  await b.press("[...document.querySelectorAll('#app [role=banner] button')].find(e => /^Product/.test(e.textContent) || e.ariaLabel === 'Product')")
+  const link = `[...document.querySelectorAll('a[href$="${to}"]')].find(e => !e.closest('[role=contentinfo]') && !e.closest('[data-leaving]') && e.checkVisibility())`
+  await until(link, 'the menu'); await sleep(250); await b.press(link); await at(to)
+}
 
 await run(b, {
   'every page is taken over as it was written, opened by itself': async () => {
