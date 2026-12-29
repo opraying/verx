@@ -3,7 +3,7 @@
 
     scripts/web.py build APP            the guest in cmd/web, or else in cmd/guest, of an app in apps/ or e2e/, what the page needs of ours, and index.html: .scratch/web/APP
     scripts/web.py serve APP [--port N] the same, and shows it on this machine only; by its own server if cmd/server writes pages
-    scripts/web.py pages APP            all its pages as html beside that, written by cmd/pages: a browser shows them before the app is there
+    scripts/web.py pages APP            all its pages as html beside that, written by cmd/pages: a browser shows them before the app is there. With --first divided, see docs/WEB_SIZE.md
     scripts/web.py types PACKAGE        writes kinds.gen.ts of a package that makes a control for the browser, by its main: docs/WEB_CONTROLS.md
     scripts/web.py test [--half with]   uses the gallery, stories, e2e/web and e2e/own_controls in a Chrome without a window; the other half,
                                         --half without, does so where it lacks what not every browser has
@@ -190,6 +190,8 @@ def too_heavy(app, out):
 
 # What writes the texts that an app's pages are made of.
 TEXTS = {'verx-website': 'scripts/site_docs.py'}
+# By which pages an app is divided when `pages APP --first` names none: one of each kind that somebody opens directly, and each guide that has a piece running in it.
+FIRST = {'verx-website': ['/', '/features', '/resources', '/studio-cloud', '/pricing', '/about', '/blog', '/api/ui_kit', *(f'/docs/{g}' for g in ('getting-started', 'app-model', 'layout', 'components', 'themes', 'motion', 'input', 'navigation', 'gpu', 'data'))]}
 
 
 def pages(app, out):
@@ -197,6 +199,9 @@ def pages(app, out):
     for old in glob.glob(out + '/*.html'):
         if os.path.basename(old) != 'index.html':
             os.remove(old)
+    # The answers that pages carry beside them: ui_site.write_done.
+    shutil.rmtree(out + '/said', ignore_errors=True)
+    os.makedirs(out + '/said')
     if app in TEXTS:
         run(sys.executable, '-B', TEXTS[app], out)
     run('blood', 'run', part(app, 'pages') or f'{app}/cmd/pages', '--', out)
@@ -347,6 +352,7 @@ def check():
     run('tsc', '-p', HOST)
     run('node', 'scripts/web/torn.mjs')
     run('node', 'scripts/web/languages.mjs')
+    run('node', 'scripts/web/filed.mjs')
     run('node', 'scripts/web/toil.mjs')
     run('node', 'scripts/web/pads.mjs')
     # What runs a server that is Wasm, and the entries of one, for Node, Bun and Cloudflare.
@@ -373,13 +379,17 @@ def check():
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = p.add_subparsers(dest='command', required=True)
-    for name in ('build', 'serve', 'pages'):
+    for name in ('build', 'serve'):
         c = commands.add_parser(name)
         c.add_argument('app')
         c.add_argument('--release', action='store_true', help='pack it as small as can be, which takes longer')
         c.add_argument('--first', nargs='+', default=[], metavar='/ADDRESS', help='divide the Wasm: what these pages need is loaded first, the rest after it (needs Chrome)')
         if name == 'serve':
             c.add_argument('--port', type=int, default=4180)
+    c = commands.add_parser('pages')
+    c.add_argument('app')
+    c.add_argument('--first', nargs='*', metavar='/ADDRESS', help='as with build; without an address by those that this script knows for the app')
+    c.add_argument('--release', action='store_true', help='pack it as small as can be, which takes longer')
     commands.add_parser('types').add_argument('package')
     commands.add_parser('test').add_argument('--half', choices=('with', 'without'), help='only in a browser that has all it needs, or only in one that lacks what is new')
     commands.add_parser('check')
@@ -392,7 +402,7 @@ def main():
         elif a.command == 'types':
             print('written' if types(a.package) else 'as it was')
         elif a.command == 'pages':
-            print(f"{len(pages(a.app, build(a.app, a.first, a.release)))} pages")
+            print(f"{len(pages(a.app, build(a.app, FIRST.get(a.app, []) if a.first == [] else a.first or [], a.release)))} pages")
         else:
             out = build(a.app, a.first, a.release)
             if a.command == 'serve' and writes_pages(a.app):

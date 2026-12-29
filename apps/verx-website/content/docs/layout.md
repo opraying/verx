@@ -48,10 +48,9 @@ A class that nobody knows is not passed over in silence: it is written down in `
 
 A component should know how wide the place is that it stands in, and not on what device.
 
-```blood
-u.col("@container w-full") { mut u =>
-    u.row("flex-col @md:flex-row gap-2") { mut u => … }
-}
+Make the room narrower, and the button goes below the words:
+
+```blood live room
 ```
 
 `@md:` asks the nearest `@container` around it. In a sidebar, a sheet or on a phone the same component arranges itself for the room it has. Without a container it asks the window, as `md:` does.

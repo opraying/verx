@@ -5,6 +5,8 @@
     scripts/site_docs.py examples       checks every example of the guides that says it is whole, with blood
     scripts/site_docs.py check          the tests of this file, that no link of a page leads nowhere, and that every symbol is what blood says it is, for some of them
 
+A fence `blood live NAME` in a guide has nothing in it: there runs apps/verx-website/pieces/NAME.blood, with its own source below it. A new one is named in pieces.blood there too.
+
 The reference is read from the sources: "///" and "pub". blood show knows the same, but takes minutes for the first symbol, and there are thousands.
 """
 import glob
@@ -48,7 +50,7 @@ ABOUT = {
     'guest_vm': 'Runs an app that was compiled to WebAssembly: an interpreter for native apps.',
 }
 # A page of the reference with more than so many letters is divided: a page for each file, and one that lists them.
-LONG = 60_000
+LONG = 30_000
 SYSTEMS = [('apple', 'macOS, iOS, tvOS, watchOS and visionOS'), ('linux', 'Linux'), ('windows', 'Windows'), ('android', 'Android')]
 
 
@@ -434,7 +436,14 @@ def listing(files):
                 out.append((level, f'More of {t}', ''))
             out += [(level + apart, s['name'], s) for s in all_ if of(s) == t]
         out += [(level, s['name'], s) for s in all_ if of(s) is None and s['kind'] in ('fn', 'layer')]
-        out += [(level, s['name'], s) for s in all_ if of(s) is None and s['kind'] == 'const']
+        consts = [s for s in all_ if of(s) is None and s['kind'] == 'const']
+        bare = [s for s in consts if not s['doc']]
+        # Those nobody says anything about are one list: a chapter for each of 400 is long and tells no more.
+        if len(bare) > 2:
+            consts = [s for s in consts if s['doc']]
+        out += [(level, s['name'], s) for s in consts]
+        if len(bare) > 2:
+            out.append((level, 'Constants' if not consts else 'More constants', {**bare[0], 'kind': 'consts', 'sig': '\n'.join(s['sig'] for s in bare), 'all': bare}))
     return out
 
 
@@ -478,7 +487,8 @@ def reference(p, space, files, name, others, found, pages):
             headings = anchors(page)
             for (_, name_, h), (_, _, s) in zip(headings, listing([(path, '', all_)])):
                 if not isinstance(s, str):
-                    out.append(f'| [{name_}](/api/{at}?at={h}) | {told(first(s["doc"], 110)).replace("|", chr(92) + "|")} |')
+                    words = f'{len(s["all"])} of them' if 'all' in s else told(first(s['doc'], 110)).replace('|', chr(92) + '|')
+                    out.append(f'| [{name_}](/api/{at}?at={h}) | {words} |')
             out.append('')
         pages[f'api/{name}'] = '\n'.join(out).rstrip() + '\n'
     else:
@@ -492,8 +502,10 @@ def seen(page, all_, space, name, found):
     headings = anchors(page)
     assert len(headings) == len(all_), name
     for (_, title, at), s in zip(headings, all_):
-        if not isinstance(s, str):
-            found.append((s['kind'], title, space, f'/api/{name}?at={at}', first(s['doc'], 110)))
+        if isinstance(s, str):
+            continue
+        for one in s.get('all', [s]):
+            found.append((one['kind'], one['name'] if 'all' in s else title, space, f'/api/{name}?at={at}', first(one['doc'], 110)))
 
 
 def hosts_page(found):
@@ -541,6 +553,49 @@ def bindings_page():
     return '\n'.join(out)
 
 
+PIECES = ROOT + '/apps/verx-website/pieces'
+WIDE = 104
+
+
+def piece(name):
+    """The code of a piece that runs in a guide, as the reader sees it: its file without the lines about it and its namespace. What is shown is what runs, for there is only one."""
+    path = f'{PIECES}/{name}.blood'
+    if not os.path.exists(path):
+        sys.exit(f'site_docs: there is no piece {name}: {os.path.relpath(path, ROOT)}')
+    with open(path, encoding='utf-8') as f:
+        text = f.read()
+    m = re.match(r'(?:///.*\n)+namespace verx_website_pieces\.' + name + r'\n+', text)
+    if not m or '```' in text:
+        sys.exit(f'site_docs: {os.path.relpath(path, ROOT)}: a piece begins with a comment and `namespace verx_website_pieces.{name}`, and has no fence of Markdown in it')
+    return text[m.end():].rstrip()
+
+
+LIVE = re.compile(r'^```blood live (\w+)\n```$', re.M)
+
+
+def with_pieces(text):
+    """`blood live NAME` with its code, under the word that the app knows it by: `LIVE` in apps/verx-website/app/markdown_view.blood."""
+    return LIVE.sub(lambda m: f'```blood:{m[1]}\n{piece(m[1])}\n```', text)
+
+
+def pieces_wrong():
+    """A piece that no guide shows, one that the app does not know, one that is shown twice: its state would be one for both."""
+    with open(PIECES + '/pieces.blood', encoding='utf-8') as f:
+        known = re.findall(r'"(\w+)"', re.search(r'const NAMES[^=]*= \[(.*?)\]', f.read(), re.S)[1])
+    shown, out = [], []
+    for path in sorted(glob.glob(CONTENT + '/*/*.md')):
+        text = head(path)[1]
+        here = LIVE.findall(text)
+        shown += here
+        if len(here) != text.count('```blood live'):
+            out.append(f'{path}: a fence `blood live NAME` has nothing in it: the code comes from the piece')
+    # So much is seen without scrolling sideways.
+    out += [f'the piece {n}: a line has more than {WIDE} signs: {l.strip()}' for n in sorted(set(shown)) for l in piece(n).split('\n') if len(l) > WIDE]
+    files = [os.path.basename(p)[:-6] for p in glob.glob(PIECES + '/*.blood') if not p.endswith(('_tests.blood', '/pieces.blood', '/package.blood'))]
+    out += [f'the piece {n}: {why}' for n in sorted({*known, *files, *shown}) for why, bad in (('NAMES in pieces.blood does not have it', n not in known), ('it has no file', n not in files), ('no guide shows it', n not in shown), ('it is shown twice', shown.count(n) > 1)) if bad]
+    return out
+
+
 def head(path):
     """The head of a file of content, and what is below it."""
     with open(path, encoding='utf-8') as f:
@@ -564,7 +619,7 @@ def contents():
         items = sorted((x for x in read if x[1]['category'] == c), key=lambda x: int(x[1]['order']))
         guides.append({'title': c, 'items': [{'slug': s, 'title': h['title'], 'about': h['description'], 'parts': []} for s, h, _ in items]})
         for s, h, body in items:
-            pages[f'docs/{s}'] = f'# {h["title"]}\n\n{h["description"]}\n\n{re.sub(r"^```blood whole.*$", "```blood", body, flags=re.M)}\n'
+            pages[f'docs/{s}'] = f'# {h["title"]}\n\n{h["description"]}\n\n{with_pieces(re.sub(r"^```blood whole.*$", "```blood", body, flags=re.M))}\n'
             found.append(('guide', h['title'], c, f'/docs/{s}', first(h['description'], 110)))
             found += [('heading', text, h['title'], f'/docs/{s}?at={at}', '') for _, text, at in anchors(pages[f'docs/{s}'])]
     posts = {}
@@ -729,6 +784,16 @@ def sample():
     assert anchors(page) == [(2, 'Box', 'box'), (3, 'Box.open', 'box-open'), (2, 'Box', 'box-2')]
 
 
+def sample_consts():
+    """Constants without a word are one chapter, and each of them is found there."""
+    _, _, got = symbols('box/n.blood', 'namespace box\n\n/// Told.\npub const A: u64 = 1\npub const B: u64 = 2\npub const C: u64 = 3\npub const D: u64 = 4\n')
+    files, found = [('box/n.blood', '', got)], []
+    page = '# box\n\n' + body_of(files)
+    assert [t for _, t, _ in anchors(page)] == ['A', 'More constants'] and page.count('```blood') == 2, page
+    seen(page, [s for _, _, s in listing(files)], 'box', 'box', found)
+    assert [(f[1], f[3]) for f in found] == [('A', '/api/box?at=a')] + [(x, '/api/box?at=more-constants') for x in 'BCD'], found
+
+
 def bare_sig(sig):
     return re.sub(r'\s|,(?=\s*[)\]}])|@derive\([^)]*\)|^pub |///.*', '', sig, flags=re.M)
 
@@ -756,8 +821,9 @@ SOME = ['ui_nav.show_with', 'ui_kit.copy_button', 'ui_site.write_done', 'routes.
 
 def check():
     sample()
+    sample_consts()
     pages, said, found = contents()
-    wrong = [f'leads nowhere: {x}' for x in lost(pages)]
+    wrong = [f'leads nowhere: {x}' for x in lost(pages)] + pieces_wrong()
     own = {name: {at for _, _, at in anchors(text)} for name, text in pages.items()}
     for kind, title, _, at, _ in found:
         place, _, place_in = at[1:].partition('?at=')

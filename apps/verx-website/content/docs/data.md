@@ -81,6 +81,13 @@ m.texts.value(name), m.texts.wrong(name)         // in view
 
 `apps/inbox` and `apps/stars` are whole examples, one with files and one with a server.
 
+## Tried again
+
+Work that failed is wanted again under another key, and may begin later than the first time. The server here is out twice:
+
+```blood live tries
+```
+
 ## Small things
 
 For settings and drafts a database is much. `fx.store` keeps values under names, in files or in a table: see [fx](/docs/fx).

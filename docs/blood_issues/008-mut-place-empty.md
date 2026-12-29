@@ -7,24 +7,29 @@
 ## 现象
 
 ```
-[access] rejected mut_place_empty: a `mut` argument names an empty or missing place: pass a place that holds a value (a local, a field, `v[i]`), and fill it first (c:c.f) at c.blood:6:5
+[access] rejected mut_place_empty: a `mut` argument names an empty or missing place: pass a place that holds a value (a local, a field, `v[i]`), and fill it first (c:c.f) at c.blood:7:5
 ```
 
-指的是 `out.push("end")`。错的其实是上一行：它把只读参数里元组的一个字段移进了列表。没有元组（`items[i]`）时说得对：`moved_read_param`，位置也对。
+错的其实是：循环里把只读参数的一个元素（或它的一部分）移走了。报错却说 `mut` 参数，指的是 `for` 那一行，或者循环后面第一行用到 `mut` 的代码；函数里一个 `mut` 也没有时照样这么说。
+
+要紧的只有循环。移进列表、元组还是结构都一样，在不在闭包里也一样；去掉循环，它就说得对：`moved_read_param`，位置也对。以前这一页说是元组引起的，不对。
+
+真的代码里离得很远：`let (a, on) = (all[i], i == at)` 写在两层闭包的循环里，报错指在循环前面最外面那个 `u.scroll` 上。
 
 ## 最小的例子
 
-`cases/008/c.blood`：
+`cases/008/loop/c.blood`：
 
 ```blood
-namespace c
+struct Row { id: str }
 
-fn f(mut out: Vec<str>, items: Vec<(i64, str)>) {
-    // Wrong is this line: it moves a text out of what is only read.
-    for i in 0u64..2 { let l: Vec<str> = [items[i].1] }
-    out.push("end")
+/// It moves a row out of what is only read. Nothing here is `mut`.
+fn f(all: [Row]) {
+    for i in 0..all.len { let t = [all[i]] }
 }
 ```
+
+`cases/008/once` 只差一个循环，报错是对的。
 
 ## 怎么跑
 
@@ -32,12 +37,12 @@ fn f(mut out: Vec<str>, items: Vec<(i64, str)>) {
 scripts/blood_issues.py --show 008
 ```
 
-它跑的是 `blood check`。
+它在两个文件夹里各跑一次 `blood check`。
 
 ## 应该怎样
 
-拒绝是对的（第 1 条：不能从只读的参数里移走），但应该在第 5 行说 `moved_read_param`。
+拒绝是对的（第 1 条：不能从只读的参数里移走），但应该在移走的那一行说 `moved_read_param`。
 
 ## 我们怎么办
 
-给那个字段写 `.clone()`，或用 `push_bytes` 接上去，见 `verx_guest` 的测试。看到这句话，就往前找从参数里取出来的字段。
+看到这句话，不看它指的那一行，往前后的循环里找从只读的东西里取出来、又没有 `.clone()` 的元素。只是要读的话，写 `let a = all[i]`，不要和别的值一起放进元组，见 `apps/verx-website/app/examples.blood` 的 `icons`。

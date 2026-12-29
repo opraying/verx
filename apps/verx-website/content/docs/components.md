@@ -84,21 +84,7 @@ let sent = f.send(mut u, ui_kit.Button { label: "Create account" })
 
 A component is a function that takes `mut u: ui.Ui`. There is nothing to register.
 
-```blood whole
-namespace stepper
-
-/// A number with a button at each side. Answers with the new one.
-pub fn stepper(mut u: ui.Ui, value: i64, label: str) -> Option<i64> {
-    let got: Option<i64> = .None
-    u.row("items-center gap-1 rounded-lg border border-line p-1") { mut u =>
-        if ui_kit.small_button(mut u, "minus", "Less", false) { got = .Some(value - 1) }
-        u.text("${value}", "min-w-10 text-center tabular-nums text-foreground")
-        if ui_kit.small_button(mut u, "plus", "More", false) { got = .Some(value + 1) }
-    }
-    u.role("group")
-    u.label(label)
-    got
-}
+```blood live stepper
 ```
 
 What is said after a node belongs to it: `u.role` and `u.label` here are those of the row.

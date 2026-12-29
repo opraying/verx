@@ -4,23 +4,9 @@ category: Interface
 order: 5
 description: Presses, keys, drags, pinches and drops, and who gets them when several could.
 ---
-What a user does is asked for right after the node it is about.
+What a user does is asked for right after the node it is about. Drag the box, or give it the focus and use the arrows.
 
-```blood whole
-namespace board
-
-pub enum Msg { Move(f64, f64), Close, Save }
-
-pub fn board(mut u: ui.Ui, at: (f64, f64)) -> Option<Msg> {
-    let msg: Option<Msg> = .None
-    u.col("relative w-full h-80 bg-panel") { mut u =>
-        u.col("absolute w-24 h-24 rounded-xl bg-primary cursor-grab left-[${at.0}px] top-[${at.1}px]") { _u => () }
-        if u.drag(ui_host.Grip {}) is .Some(d) { msg = .Some(.Move(d.gesture.dx, d.gesture.dy)) }
-    }
-    if u.key() is .Some("Escape") { msg = .Some(.Close) }
-    if u.shortcut("cmd+s") { msg = .Some(.Save) }
-    msg
-}
+```blood live board
 ```
 
 | Ask | You get |
