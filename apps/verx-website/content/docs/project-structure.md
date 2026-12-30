@@ -105,14 +105,14 @@ Verx generates a name for each image in that folder, so a typo is a compile erro
 
 ```sh
 cd framework
-git fetch --tags
-git checkout v0.13.0        # the release you want
+git fetch
+git checkout origin/main    # or the commit you want
 cd ..
 blood pkg update
 blood check
 ```
 
-Read the [changelog](/changelog) first: before version 1.0, a release can change interfaces. `toolchain` in `workspace.blood` has to be the version of Blood that the framework names in `framework/framework.json`. Commit the submodule and `package.lock` together.
+Read the [changelog](/changelog) first: before version 1.0, a new version can change interfaces. `toolchain` in `workspace.blood` has to be the version of Blood that the framework names in `framework/framework.json`. Commit the submodule and `package.lock` together.
 
 If the framework needs a newer `verx`, the tool says so. Run the [install script](/docs/getting-started) again to update it.
 

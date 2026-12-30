@@ -4,7 +4,7 @@ Build apps for macOS, iOS, Android, Windows, Linux and the web from one source, 
 
 You write what your app shows and does once. On each system it is a real program that uses what that system has: its windows, its text input, its animations, its controls where you want them.
 
-> **Early days.** verx is in active development and interfaces still change. The first release of the tool is not out yet, so the installer below does not work until then. Guides, components and the API reference are at [verx.app](https://verx.app), a website made with verx: its source is [`apps/verx-website`](apps/verx-website).
+> **Early days.** verx is in active development and interfaces still change. Guides, components and the API reference are at [verx.app](https://verx.app), a website made with verx: its source is [`apps/verx-website`](apps/verx-website).
 
 ## What it looks like
 
