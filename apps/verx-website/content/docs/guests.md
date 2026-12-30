@@ -62,6 +62,17 @@ iOS does not allow an app to compile code at run time. There, an interpreter run
 
 The host app decides how much memory a guest may use, how long one call may take, and how much it may store. If a guest crashes, the host app continues and can start the previous version.
 
+A guest that uses `guest_http.Requests` can reach every address that the host app can reach. To limit it, put `guest_http.Only` around the client of the system in the host app, and give the same list to the pictures:
+
+```blood
+const HOSTS: [str; 1] = ["api.example.com"]
+
+// Around the guest. Redirects go outside of the list, so that every step is checked.
+provide { http_apple.Forgetting } { provide { guest_http.Only(HOSTS.to_vec()) } { provide { http.Client.Redirects(http.RedirectConfig {}) } { run() } } }
+// Where you set up its window:
+w.scene.rights = ui_host.Rights { picture_hosts: HOSTS.to_vec() }
+```
+
 ## Pitfalls
 
 - A guest is slower than native code where it is interpreted. Keep heavy work, such as decoding images, in a service of the host app.
