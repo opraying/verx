@@ -27,6 +27,7 @@
   - 图到之前不知道大小，最好写明宽高，免得到了以后把旁边的内容挤开。到没到用 `u.arrived()` 问。
   - 服务器允许时会存在磁盘上，断网也能看到存过的；`ui_web_pictures.clear()` 全部删掉。一张最大 32 MB。
   - guest 默认不能显示网上的图片，应用在 `Rights.picture_hosts` 里写明哪些主机可以。浏览器里不查这一项。
+  - 图的地址来自别人写的内容时，写明只能从哪些主机取：`u.image(地址, 类名, .Some(["images.example.com"]))`；服务器转向别的主机也不取，得到 `.Failed`。浏览器里只查第一个地址，转向要靠网页的 `img-src`。`ui_editor.markdown_page` 的 `pictures` 也是这样，不写就不显示图。
   - 大小按点数声明，文件没读到之前就占好位置；用哪个倍数的文件由屏幕决定，换屏幕会跟着换。
   - 应用在窗口上说文件在哪里：`app.scene.assets = ui_host.Assets.read(文件夹, assets.json 的内容)?`。没有的名字不显示，`u.arrived()` 得到 `.Failed`，`Scene.problems` 记一句。
   - guest 只有名字，看不到路径；`Rights.none()` 的 guest 也能用。
