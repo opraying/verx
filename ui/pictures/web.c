@@ -35,6 +35,9 @@ typedef struct want {
     uint32_t id;
     // Somebody fetches it; nothing more will come of it; something came that has not been taken.
     int given, over, news;
+    // How many bytes there are so far and in all, 0 if nobody knows, and whether that was told since it was asked for last.
+    int stride;
+    uint64_t so_far, all;
     double away;
     // What came last: 0 for nothing, 1 for the path of a file, 2 for the picture itself.
     int kind;
@@ -159,11 +162,33 @@ void blood_loads_web_give(uint32_t id, int32_t kind, const uint8_t *got, size_t 
         w->kind = copy ? kind : 0;
         w->over = last;
         w->news = 1;
+        w->stride = 0;
         copy = 0;
     }
     UNLOCK();
     free(copy);
     if (heard) blood_loads_call();
+}
+
+// So much of it is there.
+void blood_loads_web_tell(uint32_t id, uint64_t so_far, uint64_t all) {
+    LOCK();
+    want *w = of(id);
+    const int heard = w != 0;
+    if (w) { w->so_far = so_far; w->all = all; w->stride = 1; }
+    UNLOCK();
+    if (heard) blood_loads_call();
+}
+
+// One of which more has come since the last call, or 0.
+uint32_t blood_loads_web_stride(uint64_t *so_far, uint64_t *all) {
+    LOCK();
+    want *w = wants;
+    while (w && !w->stride) w = w->next;
+    const uint32_t id = w ? w->id : 0;
+    if (w) { w->stride = 0; *so_far = w->so_far; *all = w->all; }
+    UNLOCK();
+    return id;
 }
 
 // From now on they are fetched, or no longer: then nobody is left waiting for the next one, and what was begun may be asked for again.
