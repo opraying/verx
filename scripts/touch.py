@@ -10,10 +10,12 @@ The app has to be installed, as `scripts/apple.py app … --on ios --run` does. 
     double X Y           pinch FACTOR NAME (two fingers on what VoiceOver calls so)
     swipe X1 Y1 X2 Y2    find NAME (tap what VoiceOver calls so)
     answer NAME (press that button of a question of the system, before any other step: those say no to it)
+    notice TEXT (tap the notification that says so, once it is there)     unfold TEXT (press it long, for its buttons; then answer NAME)
+    stop (end the app)
     type TEXT (\\n is Return)     key cmd+k, shift+tab, down (of a keyboard with keys)
     hold cmd|ctrl|alt|shift SECONDS (such a key by itself)
     wait SECONDS     home     back (to the app)     turn left|up
-    shot FILE (a picture)         tree FILE (what VoiceOver sees)
+    shot FILE (a picture)         tree FILE (what VoiceOver sees)     desk FILE (the same of the home screen)
 """
 import argparse, json, os, pathlib, subprocess, sys
 
@@ -43,7 +45,7 @@ def main():
 
     def absolute(step):
         word, _, rest = step.partition(" ")
-        return f"{word} {pathlib.Path(rest).resolve()}" if word in ("shot", "tree") else step
+        return f"{word} {pathlib.Path(rest).resolve()}" if word in ("shot", "tree", "desk") else step
 
     (work / "steps.txt").write_text("\n".join(absolute(s) for s in steps) + "\n")
     env = dict(os.environ, TEST_RUNNER_STEPS=str(work / "steps.txt"), TEST_RUNNER_APP=a.app, TEST_RUNNER_FRESH="1" if a.fresh else "0")

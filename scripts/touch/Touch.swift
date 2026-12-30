@@ -23,6 +23,12 @@ final class Touch: XCTestCase {
             case "find": app.descendants(matching: .any)[rest].firstMatch.tap()
             // The questions of the system belong to another program. Any other step would say no to them first.
             case "answer": XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons[rest].firstMatch.tap()
+            // The banner of a notification, and with a long press its buttons. Then `answer` presses one of them.
+            case "notice", "unfold":
+                let banner = XCUIApplication(bundleIdentifier: "com.apple.springboard").descendants(matching: .any).matching(NSPredicate(format: "identifier == 'NotificationShortLookView' AND label CONTAINS %@", rest)).firstMatch
+                XCTAssertTrue(banner.waitForExistence(timeout: 30), "no notification says \(rest)")
+                if w[0] == "notice" { banner.tap() } else { banner.press(forDuration: 1.5) }
+            case "stop": app.terminate()
             case "type": app.typeText(rest.replacingOccurrences(of: "\\n", with: "\n"))
             case "key":
                 let parts = w[1].components(separatedBy: "+")
@@ -39,6 +45,7 @@ final class Touch: XCTestCase {
             case "back": app.activate()
             case "turn": XCUIDevice.shared.orientation = w[1] == "left" ? .landscapeLeft : .portrait
             case "shot": try XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: w[1]))
+            case "desk": try XCUIApplication(bundleIdentifier: "com.apple.springboard").debugDescription.write(toFile: w[1], atomically: true, encoding: .utf8)
             case "tree": try app.debugDescription.write(toFile: w[1], atomically: true, encoding: .utf8)
             default: XCTFail("unknown: \(line)")
             }

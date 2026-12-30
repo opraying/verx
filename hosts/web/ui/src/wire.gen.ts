@@ -2210,6 +2210,30 @@ export function putNoticesNews(w: Writer, x: NoticesNews) {
   }
 }
 
+// notices.When
+export type NoticesWhen =
+  | { is: 'After', seconds: bigint }
+  | { is: 'At', unix: bigint }
+  | { is: 'Daily', hour: number, minute: number }
+  | { is: 'Weekly', day: number, hour: number, minute: number }
+export function takeNoticesWhen(r: Reader): NoticesWhen {
+  switch (r.tag()) {
+    case 0: return { is: 'After', seconds: r.u64() }
+    case 1: return { is: 'At', unix: r.i64() }
+    case 2: return { is: 'Daily', hour: r.u8(), minute: r.u8() }
+    case 3: return { is: 'Weekly', day: r.u8(), hour: r.u8(), minute: r.u8() }
+    default: return r.wrong('notices.When')
+  }
+}
+export function putNoticesWhen(w: Writer, x: NoticesWhen) {
+  switch (x.is) {
+    case 'After': w.tag(0); w.u64(x.seconds); break
+    case 'At': w.tag(1); w.i64(x.unix); break
+    case 'Daily': w.tag(2); w.u8(x.hour); w.u8(x.minute); break
+    case 'Weekly': w.tag(3); w.u8(x.day); w.u8(x.hour); w.u8(x.minute); break
+  }
+}
+
 // location.Spot
 export interface LocationSpot { north: number, east: number, within: number }
 export function takeLocationSpot(r: Reader): LocationSpot { return { north: r.f64(), east: r.f64(), within: r.f64() } }
@@ -2710,6 +2734,8 @@ export interface NoticesNotices {
   news(): Array<NoticesNews> | Promise<Array<NoticesNews>>
   remove(id: string): void | Promise<void>
   remove_all(): void | Promise<void>
+  plan(n: NoticesNotice, when: NoticesWhen): void | Promise<void>
+  planned(): Array<string> | Promise<Array<string>>
 }
 export function answersNoticesNotices(s: NoticesNotices): Array<Answers> {
   return [
@@ -2717,6 +2743,8 @@ export function answersNoticesNotices(s: NoticesNotices): Array<Answers> {
     { id: 0xea61c30cd2951999n, name: 'notices.Notices.news', answer: (r, beside) => { const a = [] as const; return told(() => s.news(...a), (w, x) => w.many(x, x => putNoticesNews(w, x))) } },
     { id: 0x255f8c67fda1763en, name: 'notices.Notices.remove', answer: (r, beside) => { const a = [r.str()] as const; return told(() => s.remove(...a), (w, x) => undefined) } },
     { id: 0x03e6591393905e29n, name: 'notices.Notices.remove_all', answer: (r, beside) => { const a = [] as const; return told(() => s.remove_all(...a), (w, x) => undefined) } },
+    { id: 0x338834c25cd01126n, name: 'notices.Notices.plan', answer: (r, beside) => { const a = [takeNoticesNotice(r), takeNoticesWhen(r)] as const; return told(() => s.plan(...a), (w, x) => undefined) } },
+    { id: 0xa3c4482456a0c9b9n, name: 'notices.Notices.planned', answer: (r, beside) => { const a = [] as const; return told(() => s.planned(...a), (w, x) => w.many(x, x => w.str(x))) } },
   ]
 }
 

@@ -44,7 +44,10 @@ export function notices(turn: Turn): NoticesNotices {
     news() { const now = all; all = []; return now },
     remove,
     remove_all() { for (const id of [...there.keys()]) remove(id); all = [] },
+    // A page that is closed shows nothing, and the browser plans nothing for it.
+    plan(n) { void later().then(() => not(n.id, 'Missing', 'A browser cannot plan messages')) },
+    planned: () => [],
   }
 }
 /** Only the page has them. */
-export const noticesElsewhere = (): NoticesNotices => { const no = (): never => { throw new Error('messages are for the page and not for work') }; return { post: no, news: no, remove: no, remove_all: no } }
+export const noticesElsewhere = (): NoticesNotices => { const no = (): never => { throw new Error('messages are for the page and not for work') }; return { post: no, news: no, remove: no, remove_all: no, plan: no, planned: no } }

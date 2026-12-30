@@ -70,6 +70,10 @@ provide { std.sys.MemFs, clipboard.Clipboard.Memory, file_panel.FilePanels.Scrip
 - `Notices.post` 发出去就回来，结果之后在 `news()` 里：显示了、点了、按了哪个按钮、关掉、没显示和原因。铃 `notices.NEWS` 响就去取；
   有的系统要几步才显示得出来，下一步就在取的时候走，所以铃响了一定要取。
 - 同一个 `id` 再发一次就是替换。点了通知，应用的窗口会到前面来。
+- `Notices.plan(n, when)` 以后再显示，应用没开着也一样：`After` 过多少秒，`At` 某个时刻，`Daily` 和 `Weekly` 每天每周，按用户当地的钟，换时区、换夏令时都跟着钟走。`planned()` 是还没到的那些。
+  `remove` 和 `remove_all` 也取消它们。时间不对或已经过了，`news()` 里是 `.Not`，不会替你改。现在只有苹果的系统做得到，别处一律答 `.Not`，原因是 `Missing`。
+- 苹果：iPhone 最多留 64 条没到的，再多答 `.Not`。应用没开着时到的，下次打开不一定有 `Shown`；点击和按钮不会丢，在第一次 `news()` 里。iPhone 上按通知的按钮，应用在后台启动，
+  当场就能在 `news()` 里看到，用户看不见它的窗口。层要在开窗口以前就提供，见 `notices_apple.Un`。`scripts/notices.py` 在 iPhone 模拟器里用真的触摸试这些。Mac 上没开着时点击还没有试过。
 - Windows 走 `Windows.UI.Notifications`，层写成 `notices_toast.Toasts("Tea")`，这个名字是用户看到的。没有安装过的程序要在注册表
   `HKCU\Software\Classes\AppUserModelId\程序名` 里报上名字，层会写，连同程序在哪。程序退出以后留在通知中心里的，点消息或按钮会重新启动它，`news()` 里照样有 `Opened` 或 `Chosen`；
   卸载前调用 `notices_toast.forget_us()` 把登记撤掉。显示、替换、撤回在真机上试过；点击是照系统的做法直接调用激活接口试的，开着和没开都到了，没有用鼠标点过真的横幅（测试机上横幅不弹）。
