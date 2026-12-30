@@ -183,6 +183,9 @@ await run(b, {
     await over('Product'); await until(open('Product')); const { x, y, width, height } = await box(head('Product')), on = [x + width / 2, y + height / 2]
     await b.mouse('mousePressed', ...on); await sleep(120); await b.mouse('mouseReleased', ...on); await sleep(400); assert(await js(open('Product')), 'pressed right after it opened')
     await b.mouse('mousePressed', ...on); await sleep(120); await b.mouse('mouseReleased', ...on); await until(`!(${open('Product')})`, 'closed by the next press')
+    // Escape is no such press.
+    await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await sleep(400)
+    await over('Product'); await until(open('Product')); await key('Escape', 27); await sleep(100); assert(!await js(open('Product')), 'closed by Escape at once')
     await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await sleep(400)
   },
   'what is written beforehand comes in once, though the app takes it over meanwhile': async () => {
@@ -215,6 +218,21 @@ await run(b, {
     for (const type of ['rawKeyDown', 'keyUp']) await b.tell('Input.dispatchKeyEvent', { type, key: 'k', code: 'KeyK', windowsVirtualKeyCode: 75, modifiers: await js("/Mac/.test(navigator.userAgent) ? 4 : 2") })
     await js('let_go()'); await b.tell('Page.removeScriptToEvaluateOnNewDocument', { identifier })
     await until("document.querySelector('[role=dialog] input, [popover] input')", 'the search'); await key('Escape', 27); await sleep(400)
+  },
+  'a GPU that is lost again and again is asked for a few times, and the page goes on without': async () => {
+    // One of ours, that a machine without one can lose too: it takes every word, and is gone after a moment.
+    const { identifier } = await b.tell('Page.addScriptToEvaluateOnNewDocument', { source: `{ self.asked = []
+      const some = new Proxy(function () {}, { get: (_, k) => k === 'then' || k === Symbol.toPrimitive ? undefined : some, apply: () => some })
+      const device = () => { const own = { lost: new Promise(done => setTimeout(() => done({ reason: 'unknown', message: 'of the test' }), 100)), limits: { maxTextureDimension2D: 8192 }, popErrorScope: async () => null, createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }) }; return new Proxy(own, { get: (o, k) => k in o ? o[k] : k === 'then' ? undefined : some }) }
+      Object.defineProperty(navigator, 'gpu', { value: { getPreferredCanvasFormat: () => 'bgra8unorm', requestAdapter: async () => { asked.push(performance.now()); return { requestDevice: async () => device() } } } }) }` })
+    const before = b.logs.length
+    try {
+      await b.tell('Page.navigate', { url: url + 'about' }); await at('/about'); await until('asked.length === 3', 'twice more'); await until('asked.length === 4', 'three times more'); await sleep(1500)
+      const all = await js('asked'); assert.equal(all.length, 4)
+      for (const [i, least] of [500, 2000, 8000].entries()) assert(all[i + 1] - all[i] >= least, all.join())
+      const said = b.logs.splice(before); assert.deepEqual(said.filter(l => /GPU/.test(l)), ['no GPU any more: it was lost 4 times. of the test']); b.logs.push(...said.filter(l => !/GPU/.test(l)))
+      await goes('/pricing')
+    } finally { await b.tell('Page.removeScriptToEvaluateOnNewDocument', { identifier }) }
   },
   'an address without a page has the page for that, also one of a guide that is not there, and the closest name': async () => {
     for (const to of ['404', 'nothing-here', 'docs/navigaton']) { await b.tell('Page.navigate', { url: url + to }); await at('/' + to); await same(to); assert.match(await js('document.title'), /^Page Not Found/) }
