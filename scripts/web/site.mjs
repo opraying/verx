@@ -9,13 +9,10 @@ const { js, until } = b, { key, box } = helpers(b)
 /** How many pages there are: each has the bar of the site. */
 const pages = () => js("document.querySelectorAll('#app [role=banner]').length")
 const at = async (where, what = where) => { await until(`window.ui_web?.page.tree && location.pathname === '${where}' && !document.querySelector('#app [data-leaving]')`, what); await sleep(200) }
-/** The pages are written as a Mac shows them. Elsewhere the one shortcut that is in a text is called otherwise, and nothing else may be: this very button on this very page. */
 const mac = await js('/Mac/.test(navigator.userAgent)')
 const no_gpu = await js('navigator.gpu?.requestAdapter().then(a => a === null)')
-const written = where => mac || where !== '/features' ? [] : ['<button class="row-button">: aria-label is Shortcut: Shift Command K, and here Shortcut: Ctrl+Shift+K', '<span class="label">: ⇧ is Ctrl', '<span class="label">: ⌘ is Shift']
 const plain = "l => l.replace(/ data-u=\"\\w+\"/g, '')", differs = `window.ui_web.page.dom.differs.map(${plain})`
-/** What it was at the beginning is what counts, so the page is the one that was loaded, wherever its links led since. */
-const same = async what => assert.deepEqual(await js(differs), written(await js("new URL(performance.getEntriesByType('navigation')[0].name).pathname")), what)
+const same = async what => assert.deepEqual(await js(differs), [], what)
 const scroll = "[...document.querySelectorAll('#app *')].find(e => !e.closest('[data-leaving]') && e.scrollHeight > e.clientHeight + 200 && /auto|scroll/.test(getComputedStyle(e).overflowY))"
 /** The names of the headings, from the list beside the page, and how far one is from where a page begins. */
 const contents = "[...document.querySelectorAll('#app a[href*=\"#\"]:not([aria-label])')].filter(e => e.pathname === location.pathname).map(e => e.hash.slice(1))"
@@ -31,13 +28,16 @@ const goes = async to => {
 await run(b, {
   'every page is taken over as it was written, opened by itself': async () => {
     for (const to of ['pricing', 'features', 'about', 'resources', 'studio-cloud', 'docs']) { await b.tell('Page.navigate', { url: url + to }); await at('/' + to); await same(to) }
+    // The keys in a text have the names of this system as soon as the app has the page.
+    await b.tell('Page.navigate', { url: url + 'features' }); await until(`document.querySelector('#app button[aria-label="Shortcut: ${mac ? 'Shift Command K' : 'Ctrl+Shift+K'}"]')`, 'the name of the keys')
+    await b.tell('Page.navigate', { url: url + 'docs' }); await at('/docs')
   },
   'on a screen for fingers a page is as it was written too': async () => {
     const f = await open('about:blank', folder, { width: 420, height: 860, touch: true })
     try {
       for (const to of ['', 'features', 'pricing', 'docs', 'resources', 'studio-cloud']) {
         await f.tell('Page.navigate', { url: url + to }); await f.until(`location.pathname === '/${to}' && window.ui_web?.page.tree`, to); await sleep(200)
-        assert.deepEqual([await f.js("matchMedia('(pointer: coarse)').matches"), ...await f.js(differs)], [true, ...written('/' + to)], to)
+        assert.deepEqual([await f.js("matchMedia('(pointer: coarse)').matches"), ...await f.js(differs)], [true], to)
       }
     } finally { await f.close() }
   },
@@ -242,4 +242,4 @@ await run(b, {
   },
 }, folder, ['/404', '/nothing-here', '/docs/navigaton', '/text/docs/navigaton.md'],
 // The page says so itself, in these words. And a browser on a machine without a GPU says that whenever a page asks for one.
-l => no_gpu && /^Failed to create WebGPU Context Provider( |$)/.test(l) || !mac && l.replace(/ data-u="\w+"/g, '') === ['the server wrote 3 things otherwise at /features:', ...written('/features')].join('\n'))
+l => no_gpu && /^Failed to create WebGPU Context Provider( |$)/.test(l))
