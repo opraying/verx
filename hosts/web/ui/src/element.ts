@@ -149,8 +149,8 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   spec.kids.forEach((s, i) => {
     const head = spec.kids[i - 1]
     if (!s.node?.props.__headed || !s.uid || !head?.uid) return
-    head.attrs.id = `h${head.uid.toString(36)}`
-    head.attrs['aria-controls'] = s.attrs.id = `h${s.uid.toString(36)}`
+    head.attrs.id ??= `h${head.uid.toString(36)}`
+    head.attrs['aria-controls'] = s.attrs.id ??= `h${s.uid.toString(36)}`
     s.attrs['aria-labelledby'] = head.attrs.id
   })
   // A popover belongs to the last thing before it, or to what it is in.
@@ -225,9 +225,16 @@ function lead(mark: Node, to: Node | undefined, among: Spec[]) {
   if (h) style(m.attrs, 'transition-property:none')
 }
 
+/** Names that the page itself has for elements of its own. */
+const OURS = ['app', 'whole', 'told', 'ended']
+/** Whether a name is one that `#name` in an address can lead to: `is_place` in ui/html/element.blood. */
+const isPlace = (id: string): boolean => id !== '' && !/\s/.test(id) && !OURS.includes(id)
+
 function common(n: Node, a: Record<string, string>, tag: string) {
   const p = n.props
   if (n.uid) a['data-u'] = n.uid.toString(36)
+  const id = text(p.id)
+  if (isPlace(id)) a.id = id
   if (p['aria-label']) a['aria-label'] = text(p['aria-label'])
   const grip = gripOf(n)
   if (grip) a['data-drag'] = dragged(grip)

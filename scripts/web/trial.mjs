@@ -416,6 +416,19 @@ const tests = {
     }
   },
   async 'what lies in a scroll is as large as it is, also if it cuts off what is outside of it'() { assert.equal((await box(named('Band'))).height, 60) },
+  async 'an address that ends in a name leads to what has it, and stays so'() {
+    const top = n => js(`document.getElementById('line-${n}').getBoundingClientRect().top - ${named('Long')}.getBoundingClientRect().top`)
+    const there = async n => { await until(`location.hash === '#line-${n}'`, n); await sleep(150); near(await top(n), 0) }
+    await load(url + 'told#line-20'); await at('/told', 'Told'); await there(20)
+    await b.reload(); await at('/told', 'Told'); await there(20)
+    const before = await js('history.length')
+    await js("ui_web.page.history.open(document.baseURI.replace(/[^/]*$/, '') + 'told#line-5')"); await there(5)
+    assert.equal(await js('history.length'), before + 1)
+    await js('history.back()'); await there(20)
+    // Nothing has this name: the page is where it was.
+    await js("ui_web.page.history.open(document.baseURI.replace(/[^/]*$/, '') + 'told#nobody')"); await until("location.hash === '#nobody'"); near(await top(20), 0)
+    await load(url + 'told'); await at('/told', 'Told')
+  },
   async 'a movement is told as it begins, with where it was, and once it stands still, and a jump is none'() {
     const said = "document.querySelector('#app [aria-label=\"Heard\"]').textContent", long = named('Long'), r = await box(long)
     await press(button('Bring')); await sleep(400); assert.equal(await js(said), '')

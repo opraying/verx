@@ -28,7 +28,22 @@ export class Scrolls {
     }, { capture: true, passive: true })
     addEventListener('pagehide', keep, { signal })
     // Who scrolls by hand by then wants to be elsewhere.
-    for (const kind of ['wheel', 'pointerdown', 'keydown']) addEventListener(kind, () => { this.#wanted = null }, { capture: true, passive: true, signal })
+    for (const kind of ['wheel', 'pointerdown', 'keydown']) addEventListener(kind, () => { this.#wanted = this.#goal = null }, { capture: true, passive: true, signal })
+  }
+
+  /** The name of what is to be seen, and how long that is waited for. */
+  #goal: { id: string, until: number } | null = null
+  goal(id: string) { this.#goal = id ? { id, until: performance.now() + WAITS } : null }
+  /** After each frame: once it is there, it is brought to the top. */
+  arrive(find: (id: string) => Element | undefined) {
+    const g = this.#goal, e = g && find(g.id)
+    if (!g) return
+    if (performance.now() > g.until) { this.#goal = null; return }
+    if (!e?.isConnected) return
+    this.#goal = null
+    const around = e.closest('.scroll')
+    if (around) jump(around, () => e.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'instant' }))
+    else e.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'instant' })
   }
 
   get tops(): Tops { return Object.fromEntries(this.#tops) }

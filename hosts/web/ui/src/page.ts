@@ -169,7 +169,7 @@ export class Page {
     this.moors = new Moors(ground.root, ground.ends)
     this.#boxes = new Boxes(ground.ends)
     this.#written = this.#late.is || this.dom.root.firstElementChild !== null
-    this.history = new History(entries, base, this.dom, ground.ends, (...all) => this.poke(...all), languages)
+    this.history = new History(entries, base, this.dom, ground.ends, (...all) => this.poke(...all), id => { const uid = this.#asks.named(id); return uid === undefined ? undefined : this.dom.at.get(uid) }, languages)
     this.#style = style
     this.#guest = guest
     this.#rest = guest.rest

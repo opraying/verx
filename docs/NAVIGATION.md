@@ -159,6 +159,7 @@ fn thread(m: Model, id: i64, mut at: ui_nav.At, mut u: ui.Ui) {
 - 三种节点（`ui_host/bars.blood`）：`PAGE_STACK` 是一叠页面，`PAGE_TABS` 是并列的几处，`PAGE` 是其中一页，直接放在前两者里面，顺序就是上下或左右的顺序。应用里写作 `u.page_stack`、`u.page_tabs`、`u.page`；平常不用自己写，`ui_nav` 会用。
 - 页面的样子是属性 `PAGE_LOOK`，用 `PageLook.read` 读出来：`bar`（没有就是没有页头）、`closes`（要一个关闭按钮）、`aside`（放在旁边那一栏，不在叠里）、`icon`（标签的图标，是线条，用 `outline_read` 读）。`BarItem.icon` 到这里也已经是线条。`PAGE_TABS` 现在在哪一处是属性 `PAGES_NOW`。
 - 宿主报告三件事：页头的按钮 `PAGE_HIT`（带 `id`，关闭按钮是 `PAGE_CLOSES`），`PAGES_SHOWN`（一叠里还剩几页，或选了第几处）。
+- **`#名字`**：应用不知道它，页面之外的事由浏览器的宿主管。`u.id("set-up")` 在网页里就是 HTML 的 `id`（没有空格的才是），所以地址 `/guide#set-up` 在事先写好的页面里、应用还没到时就已经滚到那里；到了以后地址照旧，刷新、点同一页里的 `#名字`、后退也都对。`?query` 不同：应用自己读，事先写好的页面不知道，接管之后才变。
 - 宿主**不改状态**。用户按了返回、换了标签，系统可以先动，但要报告；应用不同意时，下一次显示又照应用说的摆好。手指拖着时不动，松手后定了才报告。
 - 栏盖住页面多少，用 `Scene.keep_page_clear` 告诉场景，页面里的 `pt-safe` 等就按它算。页面本身铺到栏的下面。
 - 内容要滚到栏的后面，写 `Bar.behind = true`，页面自己在滚动框里用 `pt-safe`、`pb-safe` 让开；不写时 `ui_nav` 替整页让开。谁让开过了，就用 `u.edges_done("tb")` 说明，它里面的 `pt-safe` 等从此是 0，不会让两次。`Look.edges` 表示这些页面到窗口的边。

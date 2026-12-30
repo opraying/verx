@@ -54,6 +54,17 @@ await run(b, {
     await js('history.back()'); await at('/resources'); near(await top(), 700)
     await b.reload(); await at('/resources', 'again'); near(await top(), 700); await same('scrolled')
   },
+  'an address that ends in the name of a heading is there before the app, and stays there': async () => {
+    await b.tell('Page.navigate', { url: url + 'docs/fx' }); await at('/docs/fx')
+    const id = await js("[...document.querySelectorAll('#app [id*="?at="]')][3].id"), top = `document.getElementById(${JSON.stringify(id)}).getBoundingClientRect().top`
+    const { identifier } = await b.tell('Page.addScriptToEvaluateOnNewDocument', { source: 'const get = fetch; const wait = new Promise(done => { window.let_go = done }); window.fetch = (...a) => wait.then(() => get(...a))' })
+    await b.tell('Page.navigate', { url: 'about:blank' }); await b.tell('Page.navigate', { url: `${url}docs/fx#${encodeURIComponent(id)}` })
+    await until(`location.pathname === '/docs/fx' && document.getElementById(${JSON.stringify(id)}) && !window.ui_web`); await sleep(300)
+    const before = await js(top); assert(before >= 0 && before < 200, `${before}`)
+    await js('let_go()'); await b.tell('Page.removeScriptToEvaluateOnNewDocument', { identifier })
+    await at('/docs/fx'); await same('with a name')
+    near(await js(top), before); assert.equal(await js('decodeURIComponent(location.hash)'), '#' + id)
+  },
   'the next Tab after a link leads to the first thing of the new page, and the page is said': async () => {
     await goes('/pricing')
     assert.equal(await js('document.activeElement === document.body'), true)
