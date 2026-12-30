@@ -10,7 +10,7 @@
 |---|---|---|---|---|---|---|---|
 | `data/database` | `Memory`（真的 SQLite，在内存里） | `data/database_sqlite` | 同左 | 同左 | 同左 | 同左 | 各平台同一份，见 `DATABASE.md` |
 | `caps/clipboard` | `Clipboard.Memory` | `hosts/apple/clipboard_appkit` | `hosts/apple/clipboard_uikit` | `hosts/linux/clipboard` | `hosts/android/clipboard` | `hosts/windows/clipboard` | |
-| `caps/file_panel` | `FilePanels.Scripted([…])` | `hosts/apple/file_panel_appkit` | `hosts/apple/file_panel_uikit` | `hosts/linux/file_panel` | `hosts/android/file_panel` | `hosts/windows/file_panel` | 读文件另用 `Files`，路径能用的平台给 `Files.ByPath`，安卓给 `file_panel_android.ByAddress` |
+| `caps/file_panel` | `FilePanels.Scripted([…])` | `hosts/apple/file_panel_appkit` | `hosts/apple/file_panel_uikit` | `hosts/linux/file_panel` | `hosts/android/file_panel` | `hosts/windows/file_panel` | 读文件另用 `Files`，路径能用的平台给 `Files.ByPath`，安卓给 `file_panel_android.ByAddress`；重开以后再打开、写回原件用 `Originals` 和 `Kept`，见下 |
 | `caps/photo_panel` | `PhotoPanels.Scripted([…])`，`PhotoPanels.Without(为什么)` | `hosts/apple/photo_panel_appkit` | `hosts/apple/photo_panel_uikit` | | | | 从照片库里选，用相机拍一张；读用 `Files` |
 | `caps/notices` | `Notices.Memory`，`Notices.Without(为什么)` | `hosts/apple/notices` | 同左 | `hosts/linux/notices` | `hosts/android/notices` | `hosts/windows/notices` | 通知：发、撤回，和每一条后来怎样了 |
 | `caps/outward` | `Outward.Quiet` | `hosts/apple/outward_appkit` | `hosts/apple/outward_uikit` | `hosts/linux/outward` | `hosts/android/outward` | `hosts/windows/outward` | 交给系统：打开地址，在文件管理器里显示，分享菜单，别熄屏 |
@@ -49,7 +49,12 @@ provide { std.sys.MemFs, clipboard.Clipboard.Memory, file_panel.FilePanels.Scrip
 - 选中的是 `File { name, address }`。只有 `has_paths` 时 `address` 才是路径，所以读要用 `Files.read`，它可以在别的线程上做。
 - 文件可能很大时用 `Files.first(f, 最多多少字节)`；选中的是文件夹时用 `Files.list(文件夹)`，得到 `Item { file, folder, bytes }`，按名字排好，文件夹里的文件夹再列一次。
   两个都会等磁盘，请放到后台：`apps/gallery/abilities` 的 `reading.blood` 是例子。
-- 地址只在这次运行里有效。“最近打开”在 iOS、安卓和 macOS 的沙盒里要另外申请，还没有做。
+- 地址只在这次运行里有效。“最近打开”和写回原件用 `Originals` 和 `Kept`，现在只有 Mac、iPhone 和 iPad 有（`hosts/apple/file_kept` 的 `Mac`、`Phone`）：
+  - `Originals.pick` 和 `choose` 是同一个面板，答案也从 `FilePanels.answer` 来，但给的是原件；iPhone 上 `choose` 给的是副本，留下它或写回它答 `Refused`。别的平台的面板本来就给原件，用 `Originals.OfPanels`。
+  - `Kept.keep` 得到一段文字，存起来；下次启动用 `Kept.again` 打开，文件改了名、搬了家也找得到。返回里有 `renewed` 就换掉旧的那段。文字只在这台机器、这个应用里有用，不要给别人。
+  - `Kept.write` 先写好新文件再替换，失败时原件不变；只读的答 `Refused`。别的程序在这期间改过文件，它不会发现。
+  - `pick` 在主线程；`Kept` 会等磁盘和 iCloud，放到后台。两个都不给 guest。
+  - `scripts/files.py` 在 iPhone 模拟器里用真的触摸试。真机没有试过；模拟器的权限比真机松，所以它不能说明权限在真机上留得住。
 - 几方都要开面板时（应用自己和各个 guest），每一方套一层 `FilePanels.For(编号, owners)`，互相看不到也关不掉；通知同样有 `Notices.For`。见 `GUEST_INTERPRETER.md`。
 - **`Files.ByPath` 不限制路径**：应用能读的任何文件，拿到这个服务的 guest 都能读，不只是用户选的那些。现在没有加限制，所以只给自己写的 guest 用。
 - iPhone、iPad 上，旧面板还在收起、或应用还没到前面时，UIKit 会丢掉新面板；层会等到能显示再显示。第一次打开要几秒。
