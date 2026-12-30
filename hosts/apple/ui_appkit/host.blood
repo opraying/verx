@@ -79,7 +79,13 @@ pub layer AppKit: ui_host.Platform, Views, ui_craft.Place needs { Kit, std.Unsaf
     defer close_host(host)
 
     fn apply(ops: [ui_host.HostOp]) {
-        host.with(|mut h: AppKitHost| -> () { h.see_last(ops); for op in ops { h.apply_one(op) }; h.settle(); h.show_bars() })
+        host.with(|mut h: AppKitHost| -> () { h.see_last(ops); for op in ops { h.apply_one(op) }; h.flights.go_on(h.player); h.settle(); h.show_bars() })
+        // AppKit puts the layers of new views in place when it draws, and may ask for something from in there: not while the host is held.
+        let windows = host.with(|mut h: AppKitHost| -> Vec<objc.Ref> { let out: Vec<objc.Ref> = []; for n in h.flights.waiting() { if kept_some(h.views[n.to_u64()].top.to<appkit.NsView>().window()) is .Some(w) { if !out.contains(w.handle()) { out.push(w.handle()) } } }; out })
+        if !windows.is_empty() {
+            for w in windows { w.to<appkit.NsWindow>().display_if_needed() }
+            host.with(|mut h: AppKitHost| -> () { h.flights.go_on(h.player) })
+        }
         if ops.len() > 0 && (ops[ops.len() - 1] is .Menu(_) || ops[ops.len() - 1] is .ContextMenu { .. }) {
             let opened = host.with(|mut h: AppKitHost| -> Option<Opened> { h.opened })
             if opened is .Some(o) { pop_up(o) }
@@ -304,6 +310,7 @@ struct AppKitHost {
     doors: Vec<u32> = [],
     abroad: Abroad = Abroad {},
     player: ui_motion_ca.Player,
+    flights: ui_motion_ca.Flights = ui_motion_ca.Flights {},
     /// Wakes the loop with the frames of the display.
     pulse: Option<objc.Ref> = .None,
     beaten: f64 = 0.0,
@@ -438,6 +445,7 @@ fn AppKitHost.drop_ns_colors(mut h: AppKitHost) needs { Kit } {
 
 /// Release every view and the event target.
 fn AppKitHost.close(mut h: AppKitHost) needs { Kit } {
+    h.flights.land_all()
     // It keeps its target.
     if h.pulse is .Some(p) { p.to<quartzcore.CaDisplayLink>().invalidate(); objc.Objects.release(p) }
     h.pulse = .None
@@ -918,11 +926,13 @@ fn AppKitHost.apply_one(mut h: AppKitHost, op: ui_host.HostOp) needs { Kit, std.
             if kept_some(v.superview()) is .Some(p) { p.add_subview(v) }
         }
         .Detach(node) => {
+            h.flights.forget(node)
             h.orphan(node)
             h.hide(node)
             h.views[node.to_u64()].top.to<appkit.NsView>().remove_from_superview()
         }
         .Destroy(node) => {
+            h.flights.forget(node)
             if h.bar_words.any({ b => b.0 == node }) { h.say_bar(node, "") }
             let v = h.views[node.to_u64()]
             // Its number goes to another node, which may get the focus at once: that is news then.
@@ -985,6 +995,7 @@ fn AppKitHost.apply_one(mut h: AppKitHost, op: ui_host.HostOp) needs { Kit, std.
             h.show_drawing(node)
             h.clip(node)
             h.decorate(node)
+            h.flights.touch(node)
         }
         .ContentSize { node, width, height } => {
             let v = h.views[node.to_u64()]
@@ -1006,8 +1017,7 @@ fn AppKitHost.apply_one(mut h: AppKitHost, op: ui_host.HostOp) needs { Kit, std.
         .Quit => h.end(h.system_waits())
         .Feel(what) => feel_it(what)
         .Cycle { node, cycles } => h.set_cycles(node, cycles)
-        // Not lifted yet: it flies where it is.
-        .Lift { .. } => {}
+        .Lift { node, over, from, .. } => h.take_off(node, over, from)
         .Follow { node, now } => {
             h.views[node.to_u64()].followed = now
             // Its class may say nothing of how it looks.
@@ -1030,8 +1040,9 @@ fn AppKitHost.apply_one(mut h: AppKitHost, op: ui_host.HostOp) needs { Kit, std.
             h.arrange(node)
         }
         .Draw { node, drawing } => h.set_drawing(node, drawing)
-        .Animate { node, changes } => h.play(node, changes, false)
+        .Animate { node, changes } => { h.play(node, changes, false); h.flights.touch(node) }
         .Retire { node, changes } => {
+            h.flights.land_in(layer_of(h.views[node.to_u64()].top).handle())
             h.orphan(node)
             h.let_pane_go(node)
             h.play(node, changes, true)
@@ -1352,9 +1363,8 @@ fn in_key_window(view: objc.Ref) -> bool needs { appkit.AppKit } {
 fn AppKitHost.next_due(h: AppKitHost) -> Option<f64> needs { Kit } {
     // A shortcut that was refused is known at once.
     if !h.news.is_empty() || !h.told.is_empty() || !h.arrivals.is_empty() || h.queue.to<foundation.NsArray>().count() > 0 { return .Some(0.0) }
-    let film = h.film_due()
-    let soon: Option<f64> = match h.player.next_gone() { .Some(s) => .Some(s.min(film ?? s)), .None => film }
-    match h.answer_due() { .Some(s) => .Some(s.min(soon ?? s)), .None => soon }
+    let soon = sooner(h.film_due(), h.flights.next_due(h.player))
+    sooner(h.answer_due(), sooner(h.player.next_gone(), soon))
 }
 
 /// What the controls reported since the last call.
@@ -1364,6 +1374,7 @@ fn AppKitHost.take_events(mut h: AppKitHost) -> Vec<(u32, ui_core.HostEvent)> ne
     h.land_pictures()
     let _ = h.find_front()
     h.clear_sheets(false)
+    h.flights.go_on(h.player)
     for node in h.player.take_gone() { out.push((node, .Retired)) }
     h.hear_windows(mut out)
     let count = h.queue.to<foundation.NsArray>().count()
@@ -1453,3 +1464,5 @@ fn bring_page(v: appkit.NsView) needs { Kit } {
         at = out
     }
 }
+
+fn sooner(a: Option<f64>, b: Option<f64>) -> Option<f64> { match (a, b) { (.Some(x), .Some(y)) => .Some(x.min(y)), (.Some(x), .None) => .Some(x), _ => b } }
