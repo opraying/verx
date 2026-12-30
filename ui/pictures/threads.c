@@ -43,6 +43,7 @@ typedef struct job {
     struct job *next;
     uint32_t id;
     int state, dropped, system, p3;
+    uint32_t lacks;
     // What the system draws, if it reads this one or takes our pixels.
     void *made;
     // How far it is from what is in sight.
@@ -53,6 +54,10 @@ typedef struct job {
     // How many pixels to read, and how many there are.
     uint64_t wide, high, own;
 } job;
+
+// A drawing that has more in it than was drawn, until somebody asks.
+typedef struct fault { struct fault *next; uint32_t lacks; char path[]; } fault;
+static fault *faults;
 
 // Oldest first.
 static job *jobs;
@@ -220,7 +225,8 @@ static int read_job(job *j, const char *path) {
     // Where the system makes an image of the pixels, they may have the colors of a wide screen.
     int ok = j->dots && j->file ? read_shared(j) : 0;
     if (ok < 0) ok = blood_loads_work(j->file, j->size, j->wide, j->high, blood_loads_system_wraps, j->dots, j->room);
-    j->p3 = ok == 2;
+    j->p3 = (ok & 255) == 2;
+    j->lacks = (uint32_t)ok >> 8;
     // HEIC and AVIF have more kinds than we read. The system may know this one.
     const int film = !ok && j->file && j->size > 8 && !memcmp(j->file + 4, "ftyp", 4);
     if (path) { free(j->file); j->file = 0; }
@@ -287,6 +293,11 @@ static void serve(void *none) {
         const int much = untidy > MUCH;
         if (much) untidy = 0;
         reads++;
+        if (ok && j->lacks) {
+            const size_t n = j->path ? strlen(j->path) + 1 : 1;
+            fault *f = malloc(sizeof *f + n);
+            if (f) { f->next = faults; f->lacks = j->lacks; memcpy(f->path, j->path ? j->path : "", n); faults = f; }
+        }
         free(j->file);
         j->file = 0;
         j->state = ok ? DONE : FAILED;
@@ -408,6 +419,19 @@ void blood_loads_drop(uint32_t id) {
     while (j && j->id != id) j = j->next;
     if (j && j->state == RUNS) j->dropped = 1; else if (j) { unlink_job(j); let_go(j); }
     UNLOCK();
+}
+
+// What was not drawn of one, and its path, cut off if there is no room. 0 if there is none left.
+uint32_t blood_loads_fault(char *path, size_t room) {
+    LOCK();
+    fault *f = faults;
+    if (f) faults = f->next;
+    UNLOCK();
+    if (!f) return 0;
+    if (room) { strncpy(path, f->path, room - 1); path[room - 1] = 0; }
+    const uint32_t lacks = f->lacks;
+    free(f);
+    return lacks;
 }
 
 // How far it is from what is in sight, in points: the nearest is read first.
