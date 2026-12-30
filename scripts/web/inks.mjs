@@ -90,6 +90,8 @@ if (url) {
     },
     'suggestions lie beside the letter they began with, and a screen reader hears from the field which one it is': async () => {
       await at('/input')
+      // With room for the longer list below it, whatever letters the system has.
+      await b.js(`${field('Message')}.scrollIntoView({ block: 'center' }), 0`)
       const list = () => b.js(`(() => { const e = ${field('Message')}, l = document.getElementById(e.getAttribute('aria-controls')), r = e.getBoundingClientRect(), s = l?.getBoundingClientRect(); return { value: e.value, role: l?.role, by: s && [s.x - r.x, s.y - r.y], high: r.height, lit: document.getElementById(e.getAttribute('aria-activedescendant'))?.textContent } })()`)
       await put('Message', '', 0)
       await b.tell('Input.insertText', { text: '@' })

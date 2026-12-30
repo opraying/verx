@@ -1,5 +1,5 @@
 // What a node is in html: a tag, attributes, a text or children. The names of tags and attributes are only those written here. What the app says becomes a value.
-import type { Asset } from './assets.ts'
+import type { Asset, Medium } from './assets.ts'
 import { num, svg } from './drawing.ts'
 import { dragged, gripOf } from './drags.ts'
 import { filmed, framed } from './embeds.ts'
@@ -18,6 +18,8 @@ export interface Context {
   photo(number: bigint): string | null
   /** One that came with the app, by its source. */
   asset(source: string): Asset | null
+  /** The film that came with the app, by the source of its node. */
+  film(source: string): Medium | null
   /** The address of pixels in a drawing. */
   pixels(mark: UiHostPixels): string
   /** Where a link to it leads from this page. */
@@ -126,9 +128,12 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   }
   if (tag === 'iframe') { Object.assign(a, framed(text(p.source))); a.title = text(p['aria-label']); return [spec] }
   if (tag === 'video') {
-    const from = filmed(text(p.source))
+    const own = c.film(text(p.source)), from = own ? own.src : filmed(text(p.source))
     if (from) a.src = from
-    a.playsinline = ''; a.preload = 'metadata'
+    else if (text(p.source).startsWith('aasset:')) c.skipped(`the film ${text(p.source).slice(1, 60)}`)
+    if (own) { a['data-asset'] = ''; style(a, `--asset-w:${num(own.width)};--asset-h:${num(own.height)}`) }
+    // How large and how long one of the app is stands in its list, so nothing of it is fetched before somebody plays it.
+    a.playsinline = ''; a.preload = own ? 'none' : 'metadata'
     if (p.__muted === true) a.muted = ''
     if (p.__looping === true) a.loop = ''
     return [spec]

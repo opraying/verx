@@ -343,14 +343,17 @@ const tests = {
   },
   async 'a shortcut goes by the place of its key where the letters are not Latin, and by the letter where they are'() {
     const said = await js(`(() => {
+      // Command is Control where there is no Mac.
+      const command = /Mac/.test(navigator.userAgent) ? { metaKey: true } : { ctrlKey: true }
       const page = ui_web.page, had = page.chords, was = page.poke, out = []
       page.chords = ['c', '1', ']'].map(key => ({ cmd: true, ctrl: false, alt: false, shift: false, key }))
       page.poke = (...all) => { out.push(...all.filter(p => p.is === 'Chord').map(p => p[0].key)); return true }
       // Russian, twice; French, whose digits need Shift; Dvorak, whose c is where others have i; and Dvorak's j, which is where others have c.
-      for (const [key, code] of [['с', 'KeyC'], ['ъ', 'BracketRight'], ['&', 'Digit1'], ['c', 'KeyI'], ['j', 'KeyC']]) { out.push(key + '?'); document.body.dispatchEvent(new KeyboardEvent('keydown', { key, code, bubbles: true, metaKey: true })) }
+      for (const [key, code] of [['с', 'KeyC'], ['ъ', 'BracketRight'], ['&', 'Digit1'], ['c', 'KeyI'], ['j', 'KeyC']]) { out.push(key + '?'); document.body.dispatchEvent(new KeyboardEvent('keydown', { key, code, bubbles: true, ...command })) }
       page.chords = had; page.poke = was; return out })()`)
     assert.deepEqual(said, ['с?', 'c', 'ъ?', ']', '&?', '1', 'c?', 'c', 'j?'])
   },
   async 'dark'() { await press(button('Dark')); await until("document.documentElement.classList.contains('dark')") },
 }
-await run(b, tests, folder)
+// The page in a page is sent to an address that is not there.
+await run(b, tests, folder, ['/missing.html'])

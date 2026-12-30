@@ -4,6 +4,9 @@
 import { again } from './again.ts'
 import { rules, type Room } from './fonts.ts'
 
+/** A film or a sound. A sound has no size. */
+export interface Medium { film: boolean, src: string, width: number, height: number, seconds: number }
+
 /** In points, and its files, each with how many of its dots make a point. */
 export interface Asset { width: number, height: number, src: string, srcset: string | null }
 
@@ -23,11 +26,12 @@ function room(x: { ascent?: unknown, descent?: unknown, gap?: unknown, width?: u
 
 export class Assets {
   readonly #all = new Map<string, Asset>()
+  readonly #media = new Map<string, Medium>()
   /** What the page has to say of the fonts, a rule in each line. */
   readonly fonts: string
   /** `list` is what assets.json says, `folder` the address where that lies, with a slash at its end. */
   constructor(list: unknown, folder: string) {
-    const l = list as { format?: unknown, files?: { name: string, kind?: string, width: unknown, height: unknown, scales?: { scale: unknown, path: unknown, sha256?: unknown }[], faces?: { path: unknown, weight: unknown, heaviest: unknown, italic: unknown, sha256?: unknown, ascent?: unknown, descent?: unknown, gap?: unknown, width?: unknown }[] }[] }
+    const l = list as { format?: unknown, files?: { name: string, kind?: string, width: unknown, height: unknown, seconds?: unknown, path?: unknown, sha256?: unknown, scales?: { scale: unknown, path: unknown, sha256?: unknown }[], faces?: { path: unknown, weight: unknown, heaviest: unknown, italic: unknown, sha256?: unknown, ascent?: unknown, descent?: unknown, gap?: unknown, width?: unknown }[] }[] }
     if (l?.format !== 1) throw new Error(`the list of the pictures is of format ${String(l?.format)}, and this page reads 1`)
     const fonts: string[] = []
     for (const f of l.files ?? []) {
@@ -35,6 +39,11 @@ export class Assets {
         const { weight, heaviest } = x
         if (!f.name || /["<\\\x00-\x1f\x7f]/.test(f.name) || !inside(x.path) || !size(weight) || !size(heaviest) || weight > heaviest || heaviest > 1000) throw new Error(`the font ${f.name} is not as a font is listed`)
         fonts.push(...rules({ family: f.name, src: folder + address(x.path) + mark(x.sha256), weight, heaviest, italic: x.italic === true, room: room(x) }))
+      }
+      if (f.kind === 'film' || f.kind === 'sound') {
+        const { width, height, seconds } = f, film = f.kind === 'film'
+        if (!inside(f.path) || film && !(size(width) && size(height))) throw new Error(`the ${f.kind} ${f.name} has no size or no file`)
+        this.#media.set(f.name, { film, src: folder + address(f.path) + mark(f.sha256), width: film ? width as number : 0, height: film ? height as number : 0, seconds: size(seconds) ? seconds : 0 })
       }
       if (f.kind !== 'image') continue
       const scales = f.scales ?? []
@@ -46,6 +55,10 @@ export class Assets {
   }
   static readonly none = new Assets({ format: 1 }, '')
   of(source: string): Asset | null { return source.startsWith('asset:') ? this.#all.get(source.slice(6)) ?? null : null }
+  /** A film or a sound, by its source. */
+  medium(source: string): Medium | null { return source.startsWith('asset:') ? this.#media.get(source.slice(6)) ?? null : null }
+  /** The film that a node shows, by what it says of its source. */
+  film(source: string): Medium | null { const m = source.startsWith('a') ? this.medium(source.slice(1)) : null; return m?.film ? m : null }
 
   /** An app without them has no list, and shows all the rest without them too. */
   static async from(files: URL): Promise<Assets> {

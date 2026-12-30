@@ -42,7 +42,9 @@ export class Asks {
       }
       if (e && p.__tail) {
         tails.add(n.uid)
-        if (this.#tails.get(n.uid) ?? p.__tail === 'opens') jump(e, () => { e.scrollTop = e.scrollHeight })
+        const was = this.#tails.get(n.uid)
+        // What appears is there at once, also with `scroll-smooth`, as `Scene.goes_smoothly` has it.
+        if (was ?? p.__tail === 'opens') jump(e, () => e.scrollTo({ top: e.scrollHeight, behavior: was === undefined ? 'instant' : 'auto' }))
         this.#tails.set(n.uid, atEnd(e))
       }
       // One without a file, and one that a server wrote and that was there before the app.
