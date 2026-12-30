@@ -12,14 +12,14 @@ In a browser, a Verx app is a WebAssembly module that produces ordinary HTML and
 verx pack -t web --release
 ```
 
-This writes the folder `dist/web/NAME`, which any host for static files can serve. An app from `verx new` has the package it needs in `cmd/web`; for an older app, copy it from a new one and add `"web": "cmd/web"` under `entry` in `verx.jsonc`.
+This writes the folder `dist/web/NAME`, which any host for static files can serve. An app made with `verx new` 0.14 or later needs nothing else. For an older app, see [below](/docs/web?at=add-the-web-to-an-older-app).
 
 The linker `wasm-ld` has to be on your computer:
 
 | System | How to get it |
 | --- | --- |
 | macOS | `brew install lld` |
-| Linux | `clang` and `lld`, version 20 or later |
+| Linux | `clang` and `lld`, version 20 or later. On Ubuntu 24.04: `sudo apt install clang-20 lld-20` |
 | Windows | `winget install LLVM.LLVM`, version 23 or later |
 
 ## Put it online
@@ -32,7 +32,15 @@ For Cloudflare, `verx` writes these rules for you:
 verx pack -t web --release --for cloudflare
 ```
 
-Then run `npx wrangler deploy` in the folder.
+In the folder, `npx wrangler dev` then shows the app on your computer as Cloudflare would serve it, and `npx wrangler deploy` puts it online.
+
+## Add the web to an older app
+
+1. [Update the framework](/docs/project-structure?at=update-the-framework) to v0.14.0 or later.
+2. Make a new app beside yours with `verx new`, and copy its folder `cmd/web`. Replace the name of the new app in it with the name of yours.
+3. In `verx.jsonc`, add `"web": "cmd/web"` under `entry`.
+4. In `workspace.blood`, add `"cmd/web"` to `members`.
+5. In `app/package.blood`, add `Dep { name: "crossing" }` to `deps`, and in the app put `@derive(crossing.Wire)` above `Msg`. If the app has a type of its own for its work, that needs it too.
 
 ## Choose how to serve it
 
