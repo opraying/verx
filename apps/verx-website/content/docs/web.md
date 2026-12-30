@@ -29,7 +29,16 @@ The host has to answer every address without a file of its own with `index.html`
 An address in `f/` that has no file has to be answered with 404 and not with `index.html`.
 
 > [!WARNING]
-> Do not put a folder online that `verx` 0.14.0 made with `--for cloudflare`. Once `wrangler` has run in it, its folder `.wrangler` is uploaded too, and with it a file that can have the name and the id of your Cloudflare account. If you have done so, delete `.wrangler`, add a line with `.*` to `.assetsignore`, and deploy again. A repaired version is being prepared.
+> Do not put a folder online that `verx` 0.14.0 made with `--for cloudflare`. Once `wrangler` has run in it, its folder `.wrangler` is uploaded too, and with it a file that can have the name and the id of your Cloudflare account. A repaired version is being prepared.
+
+If you have put such a folder online, take the file off again:
+
+1. Add a line with `.*` to `.assetsignore`.
+2. Add `"preview_urls": false` to `wrangler.jsonc`. Without it, the addresses of earlier versions still give out the file.
+3. Run `npx wrangler deploy`.
+4. Open `/.wrangler/cache/wrangler-account.json` on your site. You should see your app or an error, and no JSON.
+
+`verx pack` writes the folder anew, so with 0.14.0 repeat the first two steps after each time. Keep the preview addresses off: turned on again, they may give out the earlier versions.
 
 ## Add the web to an older app
 
