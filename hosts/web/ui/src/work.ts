@@ -1,5 +1,5 @@
 // The work of an app, on another thread: in guests of their own, so that one piece may wait for an answer while others go on.
-import { Guest } from './guest.ts'
+import { Anew, Guest } from './guest.ts'
 import { brought, Rest } from './rest.ts'
 import { formats } from './formats.ts'
 import { prefer } from './languages.ts'
@@ -21,6 +21,9 @@ interface Says { to: (msg: Uint8Array) => Promise<boolean> }
 interface Worker { guest: Guest, asks: ReturnType<typeof requests>, says: Says }
 /** As many as a native host has threads for it, and as many of those that last. What does not fit waits, in order. */
 const MOST = 4
+/** Work that lasts, in a browser where Wasm cannot stand still: after so many answers, or bytes of them, it begins anew from what the app has. Ten times as many if it said nothing yet, for then it
+ *  may not have come to it. */
+const MOST_HEARD = 1000, MOST_HEARD_BYTES = 1 << 22
 interface Lane { going: number, waiting: Array<{ id: number, work: Uint8Array }> }
 const usual: Lane = { going: 0, waiting: [] }, lasting: Lane = { going: 0, waiting: [] }
 let module: WebAssembly.Module, rest: Rest | null = null
@@ -48,15 +51,15 @@ async function start(): Promise<Worker> {
 
 async function perform(id: number, work: Uint8Array, lane: Lane) {
   lane.going++
-  let stopped = false, asks: Worker['asks'] | undefined
+  let stopped = false, told = false, asks: Worker['asks'] | undefined
   const stop = new Promise<never>((_, not) => busy.set(id, { stop: () => { stopped = true; heard(id, false); asks?.end(); not(new Error('stopped')) } }))
   stop.catch(() => {})
   try {
     const w = idle.pop() ?? await start()
     asks = w.asks
     if (stopped) { idle.push(w); return }
-    w.says.to = msg => stopped ? Promise.resolve(false) : new Promise(done => { said.set(id, done); self.postMessage({ id, said: msg }) })
-    const answer = await Promise.race([w.guest.work(work), stop])
+    w.says.to = msg => stopped ? Promise.resolve(false) : new Promise(done => { said.set(id, has => { told ||= has; done(has) }); self.postMessage({ id, said: msg }) })
+    const answer = await Promise.race([w.guest.work(work, lane === lasting ? (n, size) => Math.max(n / MOST_HEARD, size / MOST_HEARD_BYTES) >= (told ? 1 : 10) : undefined), stop])
     // What it left open is closed.
     asks.end()
     idle.push(w)
@@ -64,7 +67,7 @@ async function perform(id: number, work: Uint8Array, lane: Lane) {
   } catch (e) {
     // It is not used again, and the next piece of work gets a new one.
     asks?.end()
-    if (!stopped) self.postMessage({ id, failed: String(e) })
+    if (!stopped) self.postMessage(e instanceof Anew ? { id, again: true } : { id, failed: String(e) })
   } finally { busy.delete(id); lane.going--; next() }
 }
 function next() { for (const lane of [usual, lasting]) while (lane.going < MOST && lane.waiting.length) { const { id, work } = lane.waiting.shift()!; void perform(id, work, lane) } }

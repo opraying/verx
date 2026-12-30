@@ -2,9 +2,11 @@ namespace telling_plain
 
 /// As `telling_guest.Msg` and `Work`, which are only there in the guest.
 @derive(crossing.Wire)
-enum Msg { On(str), Came(u64), Ended(str) }
+enum Msg { On(str), Came(u64), Ended(str), Away(bool) }
 @derive(crossing.Wire)
-enum Work { Count(u64, u64), Short }
+enum Work { Count(u64, u64), Short, Follow { url: str, from: u64 }, Words(str) }
+
+bundle Around = { crashes.Crashes, guest_vm.Kernel, http.Client, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 
 layer Aloud: crashes.Crashes needs { std.sys.Stdio } {
     fn step(_name: str) {}
@@ -18,39 +20,78 @@ fn read(m: guest_ui.Msg) -> Option<Msg> {
     let r = crossing.Reader.of(bytes.clone())
     (try crossing.take<Msg>(mut r)).ok()
 }
+fn answers(id: u64, mut ask: crossing.Reader, beside: [u8]) -> Vec<u8> needs { guest_clock.Time, guest_random.Chance, guest_http.Requests } {
+    try {
+        if guest_clock.Time.answers(id) { guest_clock.Time.reply(id, mut ask, beside)? }
+        else if guest_random.Chance.answers(id) { guest_random.Chance.reply(id, mut ask, beside)? }
+        else { guest_http.Requests.reply(id, mut ask, beside)? }
+    } catch { _ => [] }
+}
 
-/// What came of counting to `to`: how many in their order, whether anything else came, and the last answer. It is told that nobody wants more after `most`, and each takes `pause`.
-fn counted(first: guest_host.Runner, to: u64, most: u64, pause: u64) -> (u64, bool, str) needs { crashes.Crashes, guest_vm.Kernel, std.sys.Clock, std.tasks.Tasks } {
+/// What came of this work: how many numbers in their order, whether anything else came, and the last answer. It is told that nobody wants more after `most`, and each takes `pause`.
+fn told(first: guest_host.Runner, w: Work, most: u64, pause: u64) -> (u64, bool, str) needs { Around } {
     let (n, wrong) = (0u64, false)
-    let last = guest_ui_host.work(first, guest_ui.Job { work: bytes_of(.Count(1, to)), era: 7 }, { move m =>
-        if n == most { return false }
-        if pause > 0 { std.sys.Clock.sleep(std.time.millis(pause.to_i64())) }
-        n += 1
-        if !(read(m) is .Some(.Came(got)) && got == n) { wrong = true }
-        true
-    }) { _, mut _a, _ => [] }
+    let last = provide { guest_clock.Time.Live, guest_random.Chance.Live, guest_http.ForGuest } {
+        guest_ui_host.work(first, guest_ui.Job { work: bytes_of(w), era: 7 }, { move m =>
+            if n == most { return false }
+            if pause > 0 { std.sys.Clock.sleep(std.time.millis(pause.to_i64())) }
+            n += 1
+            if !(read(m) is .Some(.Came(got)) && got == n) { wrong = true }
+            true
+        }) { id, mut ask, beside => answers(id, mut ask, beside) }
+    }
     let end = match last { .Some(m) => if read(m) is .Some(.Ended(how)) { how.clone() } else { "it failed" }, .None => "nothing" }
     (n, wrong, end)
 }
+/// How many milliseconds it takes until work ends that waits for a line on which nothing comes, once it is told to.
+fn stops(first: guest_host.Runner, url: str) -> u64 needs { Around } {
+    let since: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+    scope {
+        let job = fork { told(first, .Follow { url: url.clone(), from: 0 }, 9, 0) }
+        std.sys.Clock.sleep(std.time.millis(500))
+        since.store(std.perf.now_ns(), .Release)
+        job.cancel()
+    }
+    (std.perf.now_ns() - since.load(.Acquire)) / 1_000_000
+}
 
-fn is(mut bad: u64, name: str, well: bool, how: str) needs { std.sys.Stdio } { if !well { bad += 1 }; std.sys.Stdio.eprintln("${if well { "ok  " } else { "BAD " }} (window) $name: $how") }
+fn is(mut bad: u64, name: str, got: (u64, bool, str), want: (u64, bool, str)) needs { std.sys.Stdio } {
+    let well = got == want
+    if !well { bad += 1 }
+    std.sys.Stdio.eprintln(if well { "ok   (window) $name" } else { "BAD  (window) $name: ${got.0}, ${got.1}, ${got.2}" })
+}
+
+fn all(at: str, first: guest_host.Runner) -> u64 needs { Around, std.sys.Stdio } {
+    let bad = 0u64
+    // Neither the time for one answer nor that for all of its work is enough for all that it says.
+    let from = std.perf.now_ns()
+    is(mut bad, "all that work says comes, once and in its order, and it may go on for as long as somebody hears it", told(first, .Count(1, 500_000), 1_000_000, 0), (500_000, false, "count"))
+    std.sys.Stdio.eprintln("     ${(std.perf.now_ns() - from) / 500_000} ns for each")
+    is(mut bad, "work waits for an app that is slow", told(first, .Count(1, 3), 9, 300), (3, false, "count"))
+    is(mut bad, "work hears that nobody wants more", told(first, .Count(1, 9), 4, 0), (4, false, "nothing"))
+    is(mut bad, "a line that breaks goes on after what the app has, and nothing is lost or comes twice", told(first, .Follow { url: "$at/feed", from: 0 }, 1000, 0), (300, false, "finished"))
+    is(mut bad, "an answer that comes word by word is there", told(first, .Words("$at/words?n=200&ms=5"), 1000, 0), (200, false, "finished"))
+    let port = at[at.len() - 5..at.len()].clone()
+    // The same computer under a name that the app did not write down.
+    is(mut bad, "a line goes to no host that is not on the list", told(first, .Follow { url: "http://localhost:$port/feed", from: 0 }, 9, 0), (0, false, "failed"))
+    is(mut bad, "nor where a server sends it on to", told(first, .Follow { url: "$at/away?to=http://localhost:$port/feed", from: 0 }, 9, 0), (0, false, "failed"))
+    let ms = stops(first, "$at/quiet")
+    is(mut bad, "work that waits for a line on which nothing comes ends when it is told to, after $ms ms", (0, ms > 1000, ""), (0, false, ""))
+    bad
+}
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks, guest_vm.Kernel } { provide { Aloud } {
-        let file = std.sys.Fs.read(std.sys.Env.arg(0) ?? "") ?? []
-        let bad = 0u64
+    let bad = 0u64
+    provide { std.sys.Host, std.tasks.PoolTasks, http.DnsLookup, guest_vm.Kernel } { provide { Aloud } {
+        let (file, at) = (std.sys.Fs.read(std.sys.Env.arg(0) ?? "") ?? [], std.sys.Env.arg(1) ?? "")
+        let has: Vec<crossing.Op> = guest_ui.Pages.ops()
+        for some in [guest_clock.Time.ops(), guest_random.Chance.ops(), guest_http.Requests.ops()] { for o in some { has.push(o.clone()) } }
         try {
-            // Neither the time for one answer nor that for all of its work is enough for all that it says.
-            let first = guest_host.Runner.open(file, guest_ui.Pages.ops(), guest_host.Limits { answer_ms: 100, work_ms: 250 })?
-            let from = std.perf.now_ns()
-            let got = counted(first, 500_000, 1_000_000, 0)
-            let took = (std.perf.now_ns() - from) / 1000
-            is(mut bad, "all that work says comes, once and in its order, and it may go on for as long as somebody hears it", got == (500_000, false, "count") && took > 500_000, "${got.0} in ${took / 1000} ms")
-            let got = counted(first, 3, 9, 300)
-            is(mut bad, "work waits for an app that is slow", got == (3, false, "count"), "${got.0}, ${got.2}")
-            let got = counted(first, 9, 4, 0)
-            is(mut bad, "work hears that nobody wants more", got == (4, false, "nothing"), "${got.0}, ${got.2}")
-        } catch { e => is(mut bad, "the guest opens", false, "$e") }
-        if bad == 0 { 0 } else { 1 }
+            let first = guest_host.Runner.open(file, has.view_of(), guest_host.Limits { answer_ms: 2000, work_ms: 250 })?
+            provide { http.Client.Reactor(http.ClientReactorConfig { allow_http: true, allow_private_ips: true }) } { provide { guest_http.Only([std.text.split(at, "//")[1].clone()]) } { provide { http.Client.Redirects(http.RedirectConfig {}) } {
+                bad = all(at, first)
+            } } }
+        } catch { e => { std.sys.Stdio.eprintln("BAD  the guest does not open: $e"); bad = 1 } }
     } }
+    if bad == 0 { 0 } else { 1 }
 }

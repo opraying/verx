@@ -267,7 +267,7 @@ safe.Safe.names()?                                           // 只有自己的
 
 ```blood
 // 都在后台的工作里用，不要在窗口的线程上：它们会等。
-let over = lasting.follow(http.ClientRequest.get("https://example.com/news")) { n => …; true }
+let over = lasting.follow(http.ClientRequest.get("https://example.com/news")) { n => …; true }   // 编成 Wasm 的应用和网页也能用，见 e2e/telling
 let over = lasting.keep(lasting.Call { url: "wss://example.com/room" }) { t => …; true }
 ```
 
@@ -278,8 +278,8 @@ let over = lasting.keep(lasting.Call { url: "wss://example.com/room" }) { t => �
 - `keep` 断开时没送到的话两边都没了，每次 `.Open` 后要自己把该说的再说一遍。30 秒没动静会问一声对方还在不在。
   对方用 1000 挂断是 `.Finished`；1002、1003、1007 到 1010 和 3000 以上是 `.Refused`，不再连；其余的会再连。
 - 别的线程可以拿 `.Open` 给的 `Line` 用 `Sockets.say` 说话，它不等。`close` 最多等一秒：iOS 和 macOS 26 只有在这条连接的回答里才肯说再见，所以要先问一声。
-- **试过什么：** Mac 上对着自己写的服务器：两种内容、子协议、对方带号码挂断、突然断、401、503 后再连、不回答 ping，macOS 26 和 27 都过。推送用假的 `http.Client` 试过断开后续接。
-  **没有试过：** `wss://` 对真的服务器、iPhone、切换网络和睡眠醒来、断线时推送走真的网络。
+- **试过什么：** Mac 上对着自己写的服务器：两种内容、子协议、对方带号码挂断、突然断、401、503 后再连、不回答 ping，macOS 26 和 27 都过。推送对着自己写的服务器试过一次次断开（一半断在一条的中间）后续接，不少也不重：官方的 `http`，和 Node 里网页用的那份代码（`scripts/web.py work`）。
+  **没有试过：** `wss://` 对真的服务器、iPhone、切换网络和睡眠醒来、推送在真的浏览器里。
 - **安卓：** 系统没有现成的，协议用官方 `http.WsClient`，连接、证书和清单里的规定用系统的；`ws://` 要清单允许，`wss://` 的证书名字不符就连不上。在窗口的线程上也能 `say`，最多晚二十分之一秒发出。
 - **Windows、Linux 的 WebSocket** 用 `lasting.Sockets.Live`（2026-12-29），下面是官方 `http` 的 `WsConn`，不用系统的接口。几个协议只报第一个；TLS 只有 1.3，没有按系统的代理走。在 Mac 上对自己的服务器试过，Linux、Windows 上和真的 `wss` 还没有试。
 - 每个系统的 WebSocket 都跑同一套 `caps/lasting_trial`：来回说话、怎么断的、一边听一边说、断了再接。

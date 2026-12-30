@@ -608,12 +608,14 @@ export class Page {
   }
   /** The app waits for an answer that does not come any more, and does not know: so the user has to. */
   #failed(why: string) { console.error(why); told(this.#over, FAILED) }
-  #worked(m: { id: number, said?: Uint8Array, answer?: Uint8Array | null, failed?: string }) {
+  #worked(m: { id: number, said?: Uint8Array, again?: boolean, answer?: Uint8Array | null, failed?: string }) {
     // It was stopped, and answered before it heard that.
     if (!this.#waiting.has(m.id)) return
     if (m.said) { this.#saying.push(m.id); this.poke({ is: 'Worked', 0: m.said }); return }
     const key = this.#waiting.get(m.id)
     this.#waiting.delete(m.id)
+    // The app is asked what it wants now: the same from where it is by this time.
+    if (m.again) { if (typeof key === 'string') this.#jobs.delete(key); this.poke({ is: 'Look' }); return }
     if (m.failed) this.#failed(`work ${key ?? ''}: ${m.failed}`)
     // Nobody wants the answer of a job that is no longer declared.
     else if (m.answer && (key === null || this.#jobs.has(key!))) this.poke({ is: 'Worked', 0: m.answer })
@@ -660,7 +662,7 @@ export class Page {
 }
 
 /** What work.ts says. */
-export type Told = { id: number, said?: Uint8Array, answer?: Uint8Array | null, failed?: string } | { keeps: true } | { wants: number, kit?: boolean } | Scouted
+export type Told = { id: number, said?: Uint8Array, again?: boolean, answer?: Uint8Array | null, failed?: string } | { keeps: true } | { wants: number, kit?: boolean } | Scouted
 
 const FAILED = 'Something this page was doing has failed and does not go on. Load the page again.'
 const OLD = 'This browser is too old for this page: some of it may be missing or look wrong. It takes Safari 18, Chrome 116, Edge 116, Firefox 128 or a later one.'

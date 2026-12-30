@@ -477,8 +477,7 @@ def work():
     run('node', 'scripts/web/split.mjs', out, '-', '-')
     plain = f'{ROOT}/.scratch/web/telling_plain'
     run('blood', 'build', 'telling_plain.main', '-o', plain)
-    run(plain, out + '/app.wasm')
-    for how in ([], ['old']):
+    for how in (['window', plain], [], ['old']):
         run('node', 'scripts/web/telling.mjs', out + '/app.wasm', *how)
 
 

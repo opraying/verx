@@ -86,7 +86,7 @@ Blood UI 在浏览器里的那一半：`ui/`（TypeScript，跑在浏览器里�
 
 | 能力 | 包 | 浏览器有没有 |
 |---|---|---|
-| 一直开着的连接（SSE、WebSocket） | `lasting` | 有。后台工作已经能边做边说（`guest_ui.serve_saying`），SSE 可以用 `http` 自己读；`lasting` 这个包还没有接 |
+| 一直开着的连接（SSE、WebSocket） | `lasting` | SSE 能用：`lasting.follow` 加 `guest_ui.serve_saying`，例子是 `e2e/telling`。每个标签页各连各的，浏览器用 HTTP/1.1 时同一个网站只给大约 6 条，前面的代理要开 HTTP/2。没有接的是 WebSocket（`lasting.keep`）：往上发的用普通请求 |
 | 应用图标上的数字 | `emblem` | 只有装到桌面的网页有 |
 | 密码、令牌 | `safe` | 没有对等的：页面里存的，页面里的脚本都读得到 |
 | 是不是本人 | `identity` | 只有通行密钥，要服务器一起做 |
