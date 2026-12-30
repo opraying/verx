@@ -33,6 +33,20 @@ final class Touch: XCTestCase {
                 // An iPad unfolds it when it is drawn down.
                 else if UIDevice.current.userInterfaceIdiom == .pad { banner.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).press(forDuration: 0.1, thenDragTo: banner.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).withOffset(CGVector(dx: 0, dy: 300))) }
                 else { banner.press(forDuration: 1.5) }
+            // Another keyboard on the screen, until its Return key says so.
+            case "keys":
+                // The first time the system tells about it, over the keys.
+                let told = app.buttons["Continue"].firstMatch
+                if told.exists { told.tap() }
+                // After a while the button leads back to the one before. Pressed several times at once it leads on.
+                var tries = 0
+                while !app.keyboards.buttons[rest].firstMatch.waitForExistence(timeout: 2) {
+                    tries += 1
+                    if tries > 6 { XCTFail("no keyboard whose Return says \(rest)"); return }
+                    let next = app.buttons["Next keyboard"].firstMatch.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                    for _ in 0..<tries { next.tap() }
+                }
+            case "spell": for c in rest { app.keyboards.keys[String(c)].firstMatch.tap() }
             case "stop": app.terminate()
             case "type": app.typeText(rest.replacingOccurrences(of: "\\n", with: "\n"))
             case "key":

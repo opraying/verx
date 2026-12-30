@@ -13,6 +13,7 @@ The app has to be installed, as `scripts/apple.py app … --on ios --run` does. 
     answer NAME (press that button of a question of the system, before any other step: those say no to it)
     notice TEXT (tap the notification that says so, once it is there)     unfold TEXT (press it long, for its buttons; then answer NAME)
     stop (end the app)
+    keys NAME (another keyboard on the screen, whose Return says so)     spell LETTERS (its keys, one after the other)
     type TEXT (\\n is Return)     key cmd+k, shift+tab, down (of a keyboard with keys)
     hold cmd|ctrl|alt|shift SECONDS (such a key by itself)
     wait SECONDS     home     back (to the app)     turn left|up
