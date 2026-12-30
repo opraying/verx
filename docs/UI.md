@@ -14,7 +14,7 @@
 - 不能改、但要能选中和复制的字段，写在输入框后面：`u.read_only(true)`。它不变淡，Tab 仍会停。不认它的平台上改为停用，开发时会说一次（`Scene.problems`；`Platform.reads_only`）。
 - 一页要等几样东西时，各部分自己说没到：`fail ui_kit.NotYet {}`，外面 `u.whole` 接住，换成 `ui_kit.waits(mut u) { … 占位 … }`；占位过一会儿才出现。只等一样东西时 `ui_kit.loading` 更短。
 - 一个应用能做的事写成一份 `Vec<ui_kit.Command>`：`command_keys` 让里面的快捷键生效，`command_menu` 按 id 挑出菜单的行，`command_palette` 搜它（几百条以内；几千条、或由应用自己去找的，用 `command_search`：输入交给应用，只画看得见的行），`shortcut_sheet` 列出所有快捷键。停用、改名、改键都只改一处。
-- 随应用带的图片放在应用的 `assets/` 里，写 `u.asset(reader_assets.logo, "w-24")`。名字由 `verx` 生成，写错编译不过。
+- 随应用带的图片放在应用的 `assets/` 里，写 `u.asset(reader_assets.logo, "w-24")`。名字由 `verx` 生成，写错编译不过。影片（MP4）和声音（M4A、MP3、WAV）放在同一处，写 `u.film(reader_assets.intro.source(), …)`、`Sounds.open(reader_assets.ding.source(), .Signal)`，目前苹果和网页能用；别的系统上影片是空的，`Scene.problems` 会说一次。
 - `u.image(路径, "w-24")` 也收 SVG，按显示的大小画，放大不发虚。虚线、`clipPath`、`mask`、滤镜和文字画不出来，苹果系统上运行时会在终端说缺了什么。`<style>` 里只认标签、类名和 id（`path`、`.a`、`#b`、`path.a`，可以用逗号并列），别的选择器和 `@media` 会跳过，靠它们上色的会变黑。`assets/` 还不收 SVG。
 - 网上的图片也写 `u.image("https://…", "w-24 h-24 bg-muted")`，目前在 Mac、iPhone、iPad 和浏览器里能用。Mac、iPhone 和 iPad 上要在 `main` 的事件循环旁边开一个任务去取，照 `apps/gallery/cmd/macos/main.blood` 写；没开的话几秒后终端会提醒：
 

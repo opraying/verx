@@ -47,7 +47,7 @@ Several targets are separated with a comma: `-t macos-arm64,android-arm64`. `-f`
 
 ## Add files
 
-Images and fonts go into the folder that `app.resources` names, and the code uses them by name: see [project structure](/docs/project-structure#images). Other files that the app reads at run time are listed under `app.assets`.
+Images, fonts, videos and sounds go into the folder that `app.resources` names, and the code uses them by name: see [project structure](/docs/project-structure#images). Other files that the app reads at run time are listed under `app.assets`.
 
 ## Sign your app
 

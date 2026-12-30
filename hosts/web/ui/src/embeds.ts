@@ -100,8 +100,10 @@ export class Embeds {
   #film(e: HTMLVideoElement, always: boolean) {
     const uid = this.#page.dom.specOf(e)?.uid
     if (uid === undefined || !this.#hears(uid, e)) return
-    const state: typeof STATES[number] = e.error ? 'Failed' : e.readyState < 1 ? 'Loading' : e.ended ? 'Ended' : !e.paused ? 'Playing' : e.played.length || e.currentTime ? 'Paused' : 'Ready'
-    this.#tell(uid, e, 'played', [STATES.indexOf(state), e.currentTime, Number.isFinite(e.duration) ? e.duration : 0, e.error ? e.error.message || 'it cannot be played' : ''], always)
+    // One of the app is not fetched before it plays, and could.
+    const own = e.readyState < 1 && e.paused ? this.#page.assets.film(text(this.#page.dom.specOf(e)?.node?.props.source)) : null
+    const state: typeof STATES[number] = e.error ? 'Failed' : own ? 'Ready' : e.readyState < 1 ? 'Loading' : e.ended ? 'Ended' : !e.paused ? 'Playing' : e.played.length || e.currentTime ? 'Paused' : 'Ready'
+    this.#tell(uid, e, 'played', [STATES.indexOf(state), e.currentTime, own ? own.seconds : Number.isFinite(e.duration) ? e.duration : 0, e.error ? e.error.message || 'it cannot be played' : ''], always)
     if (state === 'Playing' && !this.#ticks) this.#ticks = window.setInterval(() => this.#tick(), TELLS)
   }
   #tick() {

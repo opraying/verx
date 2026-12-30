@@ -478,6 +478,7 @@ def check():
     run('node', 'scripts/web/torn.mjs')
     run('node', 'scripts/web/languages.mjs')
     run('node', 'scripts/web/filed.mjs')
+    run('node', 'scripts/web/films.mjs')
     run('node', 'scripts/web/toil.mjs')
     run('node', 'scripts/web/pads.mjs')
     run('node', 'scripts/web/inks.mjs')

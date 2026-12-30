@@ -500,7 +500,7 @@ export class Page {
   /** The elements that the tree is to be, and the texts in it that may have only so many lines. */
   #made(): { all: Spec[], clamped: bigint[] } {
     const clamped: bigint[] = []
-    const context: Context = { clamped: uid => clamped.push(uid), drawings: this.#drawings, photo: n => this.#photos.get(n) ?? null, asset: s => this.assets.of(s), pixels: m => this.#pixelsAt(m), href: to => hrefIn(this.#languages, to), place: PAGE, within: (at, names) => this.#style.within(at, names), worn: (at, c) => this.#style.worn(at, c), leaves: (at, c) => this.#style.leaves(at, c), glides: (at, c) => this.#style.glides(at, c), cuts: (at, c) => this.#style.cuts(at, c), waits: (at, c) => this.#style.waits(at, c), skipped: what => this.skipped.add(what) }
+    const context: Context = { clamped: uid => clamped.push(uid), drawings: this.#drawings, photo: n => this.#photos.get(n) ?? null, asset: s => this.assets.of(s), film: s => this.assets.film(s), pixels: m => this.#pixelsAt(m), href: to => hrefIn(this.#languages, to), place: PAGE, within: (at, names) => this.#style.within(at, names), worn: (at, c) => this.#style.worn(at, c), leaves: (at, c) => this.#style.leaves(at, c), glides: (at, c) => this.#style.glides(at, c), cuts: (at, c) => this.#style.cuts(at, c), waits: (at, c) => this.#style.waits(at, c), skipped: what => this.skipped.add(what) }
     return { all: page(this.tree!, context), clamped }
   }
   /** `made`: what `#made` said just before. */
