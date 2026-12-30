@@ -67,6 +67,10 @@ scripts/web.py build stories --release            # 发布时加上：brotli 用
 
 代码：`hosts/web/ui/src/scout.ts`、`work.ts`、`page.ts` 的 `#begins`、`early.ts`；测试 `scripts/web/pages.mjs`、`rest.mjs`。
 
+## 每页自带的样式
+
+事先写好的页面把用到的样式都写在自己里面。各页相同的有 32 KB，压缩后 5 KB。2026-12-30 试过挪到一个共用的文件：慢 4G 上第一次打开，看到内容从 0.30–0.37 秒变成 0.60–0.68 秒，快 4G 上从 0.14 秒变成 0.41 秒，因为浏览器要多问一次；第二次整页打开只在慢 4G 上快 0.04 秒左右。在应用里换页本来就不取新的 HTML。所以留在页面里。
+
 ## 按一下要花多少
 
 `scripts/web/toll.mjs` 在画廊里开菜单、打字、切标签、换深色、换页、滚列表，数页面和 Wasm 来回几次、过去多少 KB、文档改了几处、有几处改成原来的样子。这些数和机器忙不忙无关，超过 `scripts/web/toll.tsv` 就算失败。毫秒只打印出来看。`SLOW=4` 用四分之一的处理器速度跑，那时不比上限。
