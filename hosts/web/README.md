@@ -33,7 +33,7 @@ Blood UI 在浏览器里的那一半：`ui/`（TypeScript，跑在浏览器里�
 | 极限：16.4 / 111 / 128 | 97.7 | 98.1 | 98.2 | 97.8 | 98.6 | 97.7 | 95.7 | 97 |
 
 定下的 18 / 116 / 128 比上面 17.4 那一行略低一点，iPhone、iPad 里约 94%。
-不补弹层定位的话要 Safari 26，每四台 iPhone、iPad 就有一台进不来，所以用 JS 补上了。
+不补弹层定位的话要 Safari 26.2，每四台 iPhone、iPad 就有一台进不来，所以用 JS 补上了。
 
 这些数的不足：各国 iPhone 的版本比例是数据方按全球推算的，所以各国几乎一样；安卓上的 Chrome 和 Firefox 只算作最新版，旧的看不出来。有了自己的访问数据以后，以自己的为准。
 
@@ -42,7 +42,7 @@ Blood UI 在浏览器里的那一半：`ui/`（TypeScript，跑在浏览器里�
 | 功能 | 做了没有 |
 |---|---|
 | 后台工作原地等答案（JSPI） | 做了：见下表 |
-| 弹层定位、选中标记跟着走（anchor positioning：Safari 26、Chrome 129、Firefox 147） | 做了：`ui/src/moors.ts` 量位置，滚动和改大小时跟着改；先放在要求的一边，放不下才换到另一边 |
+| 弹层定位、选中标记跟着走（anchor positioning：Safari 26.2、Chrome 144、Firefox 147；更早的几版认得这个属性，却不认 `span-self-x-end` 这个词，也当作没有） | 做了：`ui/src/moors.ts` 量位置，滚动和改大小时跟着改；先放在要求的一边，放不下才换到另一边 |
 | 后台写文件（`createWritable`，Safari 26） | 做了：先在旁边写一份，再写进原来的文件；写到一半断掉，两份里总有一份是好的 |
 | 随自己的位置动（`ViewTimeline`，`u.follow_view`；Safari 26、Chrome 115 起，Firefox 没有） | 做了：没有时滚动中由脚本算，样子相同 |
 | 图片遮罩、不让选中文字 | 做了：多写一份带 `-webkit-` 的 |
