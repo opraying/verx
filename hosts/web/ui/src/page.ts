@@ -28,7 +28,8 @@ import { Layers } from './layers.ts'
 import { hasOwn, Owns } from './own.ts'
 import { Moves } from './moves.ts'
 import { Moors } from './moors.ts'
-import { isNear, Unseen } from './unseen.ts'
+import { boxIn } from './shares.ts'
+import { isNear, pageOf, Unseen } from './unseen.ts'
 import { bytes, Late, type Said } from './late.ts'
 import { file, render, sizes } from './picture.ts'
 import { items, type Node, putIn, readTree, text } from './tree.ts'
@@ -84,6 +85,7 @@ export class Page {
   readonly #pixels = new Map<UiHostPixels, string>()
   readonly #embeds: Embeds
   #watched: bigint[] = []
+  #rowed: Set<bigint> = new Set()
   /** What boxes lead to, for pages that come out of them. */
   #gates: string[] = []
   #easels: [bigint, bigint][] = []
@@ -472,6 +474,7 @@ export class Page {
     const marks = new Set([...this.#drawings.values()].flatMap(d => d.marks.filter(m => m.is === 'Pixels')))
     for (const [m, url] of this.#pixels) if (!marks.has(m)) { setTimeout(() => URL.revokeObjectURL(url), LOADS); this.#pixels.delete(m) }
     this.#watched = [...new Set([...f.watch, ...f.lists])]
+    this.#rowed = new Set(f.lists)
     return !!(f.tree_2 || parts || f.themes || f.drawings.length || f.photos.length)
   }
   /** The lists of classes in the tree with where each is, and what boxes lead to. */
@@ -555,7 +558,7 @@ export class Page {
       else if (w.is === 'ScrollTo') this.#asks.scrollTo(w[0], w[1], w[2])
       else if (w.is === 'ScrollToRow') this.#toRow(w[0], w[1], f.lists)
       else if (w.is === 'Select') this.#asks.select(w[0], Number(w[1]), Number(w[2]))
-      else if (w.is === 'Scroll') { const e = this.dom.at.get(w[0]); if (e) jump(e, () => e.scrollTo({ top: w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })) }
+      else if (w.is === 'Scroll') { const at = this.dom.at.get(w[0]), [e, start] = at && pageOf(at) || [at, 0]; if (e && this.#lies(e)) jump(e, () => e.scrollTo({ left: fromStart(e, w[1]), behavior: w[2] === 2 ? 'auto' : 'instant' })); else if (e) jump(e, () => e.scrollTo({ top: start + w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })) }
       else if (w.is === 'Browse') this.#embeds.browse(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Film') this.#embeds.film(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Render') void render(this.ground.top, w[1], w[2], w[3], w[4]).then(got => this.poke({ is: 'Heard', 0: { is: 'Rendered', 0: w[0], 1: got } }))
@@ -598,14 +601,20 @@ export class Page {
     else if (m.answer && (key === null || this.#jobs.has(key!))) this.poke({ is: 'Worked', 0: m.answer })
   }
 
+  /** A list that scrolls sideways: all that is told of its scroll counts from where it begins. */
+  #lies(e: Element): boolean { return this.dom.specOf(e)?.node?.props.horizontal === true }
   #sight(): GuestUiSight {
     const seen = this.#watched.flatMap(uid => {
       const e = this.dom.at.get(uid)
       if (!e) return []
-      const inner = e.clientHeight, offset = e.scrollTop
+      const inner = e.clientHeight, page = this.#rowed.has(uid) && !e.classList.contains('scroll') ? pageOf(e) ?? [this.dom.root, boxIn(e, this.dom.root).y] as const : null
+      const [s, start] = page ?? [e, 0], offset = this.#lies(e) ? fromStart(e, e.scrollLeft) : s.scrollTop - start
       // Without what a transform does to it, as the app reckons.
       const { width, height } = e instanceof HTMLElement ? sizeOf(e) : e.getBoundingClientRect()
-      return [{ uid, width, height, inner, offset, goal: null, smooth: false, end: offset + inner >= e.scrollHeight - 1, near: isNear(e) }]
+      const seen = [{ uid, width, height, inner, offset, goal: null, smooth: false, end: e.scrollTop + inner >= e.scrollHeight - 1, near: isNear(e) }]
+      // What it is seen through: PAGE_OF_LIST in guest/ui/line.blood.
+      if (page) seen.push({ uid, width: -1, height: s.clientHeight, inner: Math.max(0, s.scrollHeight - s.clientHeight) - start, offset: -start, goal: null, smooth: false, end: false, near: false })
+      return seen
     })
     const focus = this.dom.spec(focusIn(this.dom.root))?.uid
     return { around: this.#around(), holds_boxes: true, seen, berths: this.hauls.berths(), selections: this.#selections.now(this.#id), gateways: this.#taken ? this.#gates : [], focus: focus ? this.way(focus).map(h => h.uid) : [], grip: this.drags.grip === null ? [] : this.way(this.drags.grip).map(h => h.uid),
@@ -663,6 +672,8 @@ export function ended(why: string, on: HTMLElement) {
   on.append(said)
 }
 
+/** From right to left a browser counts below 0. */
+const fromStart = (e: Element, x: number) => getComputedStyle(e).direction === 'rtl' ? -x : x
 /** With the parts of a pixel that `offsetWidth` leaves out. */
 function sizeOf(e: HTMLElement): { width: number, height: number } {
   const box = e.getBoundingClientRect()
