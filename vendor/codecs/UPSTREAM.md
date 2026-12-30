@@ -1,4 +1,4 @@
-# Codecs of film and of WebP, taken in
+# Codecs of film and of WebP, and drawings in SVG, taken in
 
 All are pure Blood and MIT, see the `LICENSE` beside each. They are here and not fetched because we change them and leave out most of one.
 `graphics/decoding` uses the decoders, for pictures: AVIF is one picture of AV1, and HEIC one or many of HEVC.
@@ -37,3 +37,13 @@ From the same place and commit, the folders of the same names. `graphics/encodin
 - `media/canvas.blood`: `Decoded.copy_bytes`, a plane straight to where it is wanted, and `Decoded.copy_samples` with all of its bits.
 - `mc/lanes.blood`: `clip`, and the smaller and the larger of two vectors, for the same reason as in `av1dec`.
 - `hevc/decode/colour_planes_tests.blood`: has `write_pps` of the encoder itself.
+
+## `svg`
+
+`https://github.com/anomalyco/blood`, tag `v0.0.25`, commit `427981f4d5a53da52eaa1f70b75170bd23c2de46`, the folder `pkg/svg`. It comes with Blood; `graphics/decoding` draws SVG
+files with this copy.
+
+- `gradient.blood`: `<radialGradient>`, with a focus, percentages, `href` and all three ways to go on. A `LinearGradient` may be one, and `GradShader` too.
+- `raster.blood`: `raster_fill_radial_rows`, which reckons each pixel by itself.
+- `svg.blood`: reads them. Where a gradient goes is taken over with `href` only from one of the same kind.
+- Its tests are left out, but for those of the above. At a new version: copy them too and run them once.

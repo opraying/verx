@@ -15,7 +15,7 @@
 - 一页要等几样东西时，各部分自己说没到：`fail ui_kit.NotYet {}`，外面 `u.whole` 接住，换成 `ui_kit.waits(mut u) { … 占位 … }`；占位过一会儿才出现。只等一样东西时 `ui_kit.loading` 更短。
 - 一个应用能做的事写成一份 `Vec<ui_kit.Command>`：`command_keys` 让里面的快捷键生效，`command_menu` 按 id 挑出菜单的行，`command_palette` 搜它（几百条以内；几千条、或由应用自己去找的，用 `command_search`：输入交给应用，只画看得见的行），`shortcut_sheet` 列出所有快捷键。停用、改名、改键都只改一处。
 - 随应用带的图片放在应用的 `assets/` 里，写 `u.asset(reader_assets.logo, "w-24")`。名字由 `verx` 生成，写错编译不过。
-- `u.image(路径, "w-24")` 也收 SVG，按显示的大小画，放大不发虚。径向渐变、虚线、`clipPath`、`mask`、滤镜、文字和 `<style>` 画不出来，苹果系统上运行时会在终端说缺了什么；颜色要写成属性，靠 `<style>` 上色的会变黑。`assets/` 还不收 SVG。
+- `u.image(路径, "w-24")` 也收 SVG，按显示的大小画，放大不发虚。虚线、`clipPath`、`mask`、滤镜和文字画不出来，苹果系统上运行时会在终端说缺了什么。`<style>` 里只认标签、类名和 id（`path`、`.a`、`#b`、`path.a`，可以用逗号并列），别的选择器和 `@media` 会跳过，靠它们上色的会变黑。`assets/` 还不收 SVG。
 - 网上的图片也写 `u.image("https://…", "w-24 h-24 bg-muted")`，目前在 Mac、iPhone、iPad 和浏览器里能用。Mac、iPhone 和 iPad 上要在 `main` 的事件循环旁边开一个任务去取，照 `apps/gallery/cmd/macos/main.blood` 写；没开的话几秒后终端会提醒：
 
   ```blood
@@ -24,7 +24,8 @@
   std.tasks.Task.cancel(move pictures)
   ```
 
-  - 图到之前不知道大小，最好写明宽高，免得到了以后把旁边的内容挤开。到没到用 `u.arrived()` 问。
+  - 图到之前不知道大小，最好写明宽高，免得到了以后把旁边的内容挤开。到没到用 `u.arrived()` 问；到了多少用 `u.arriving()` 问（`a.part()` 是 0 到 1，服务器没说总长时是 `.None`），浏览器里问不到。
+  - 要占位和淡入就用 `ui_kit.image(mut u, ui_kit.Image { picture, label, class: "w-full h-40 rounded-lg" })`：等久了才出现占位，取不到时画一个图片图标。本地文件也能用；`class` 里要有宽高，或者写 `natural: true`：按图自己的大小，最宽到可用宽度。
   - 服务器允许时会存在磁盘上，断网也能看到存过的；`ui_web_pictures.clear()` 全部删掉。一张最大 32 MB。
   - guest 默认不能显示网上的图片，应用在 `Rights.picture_hosts` 里写明哪些主机可以。浏览器里不查这一项。
   - 图的地址来自别人写的内容时，写明只能从哪些主机取：`u.image(地址, 类名, .Some(["images.example.com"]))`；服务器转向别的主机也不取，得到 `.Failed`。浏览器里只查第一个地址，转向要靠网页的 `img-src`。`ui_editor.markdown_page` 的 `pictures` 也是这样，不写就不显示图。
