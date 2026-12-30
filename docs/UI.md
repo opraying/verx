@@ -15,6 +15,17 @@
 - 一个应用能做的事写成一份 `Vec<ui_kit.Command>`：`command_keys` 让里面的快捷键生效，`command_menu` 按 id 挑出菜单的行，`command_palette` 搜它（几百条以内；几千条、或由应用自己去找的，用 `command_search`：输入交给应用，只画看得见的行），`shortcut_sheet` 列出所有快捷键。停用、改名、改键都只改一处。
 - 随应用带的图片放在应用的 `assets/` 里，写 `u.asset(reader_assets.logo, "w-24")`。名字由 `verx` 生成，写错编译不过。
 - `u.image(路径, "w-24")` 也收 SVG，按显示的大小画，放大不发虚。径向渐变、虚线、`clipPath`、`mask`、滤镜、文字和 `<style>` 画不出来，苹果系统上运行时会在终端说缺了什么；颜色要写成属性，靠 `<style>` 上色的会变黑。`assets/` 还不收 SVG。
+- 网上的图片也写 `u.image("https://…", "w-24 h-24 bg-muted")`，目前在 Mac、iPhone、iPad 和浏览器里能用。Mac、iPhone 和 iPad 上要在 `main` 的事件循环旁边开一个任务去取，照 `apps/gallery/cmd/macos/main.blood` 写；没开的话几秒后终端会提醒：
+
+  ```blood
+  let pictures = fork { provide { http_apple.Forgetting } { ui_web_pictures.serve() } }
+  // …事件循环结束后
+  std.tasks.Task.cancel(move pictures)
+  ```
+
+  - 图到之前不知道大小，最好写明宽高，免得到了以后把旁边的内容挤开。到没到用 `u.arrived()` 问。
+  - 服务器允许时会存在磁盘上，断网也能看到存过的；`ui_web_pictures.clear()` 全部删掉。一张最大 32 MB。
+  - guest 默认不能显示网上的图片，应用在 `Rights.picture_hosts` 里写明哪些主机可以。浏览器里不查这一项。
   - 大小按点数声明，文件没读到之前就占好位置；用哪个倍数的文件由屏幕决定，换屏幕会跟着换。
   - 应用在窗口上说文件在哪里：`app.scene.assets = ui_host.Assets.read(文件夹, assets.json 的内容)?`。没有的名字不显示，`u.arrived()` 得到 `.Failed`，`Scene.problems` 记一句。
   - guest 只有名字，看不到路径；`Rights.none()` 的 guest 也能用。
