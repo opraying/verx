@@ -130,6 +130,7 @@ export class History {
     const was = this.#later
     if (!was) return
     this.#later = null
+    document.querySelector('style[data-still]')?.remove()
     this.#telling = true
     if (was.resume !== null) this.#poke(heard({ is: 'Resumed', 0: was.resume }))
     if (this.#said && this.#said.url !== was.url) this.#poke(heard({ is: 'Opened', 0: was.url }))
