@@ -77,7 +77,7 @@
 - **layer 的 `defer` 只能是一个调用**，写成块报 `layer_step`。
 - **带 `needs { std.tasks.Tasks }` 的函数收到的闭包**算作会在别的线程上跑，里面不能用不是 `shareable` 的服务，哪怕函数里只是等一下。等待换别的办法，见 `reader_macos` 的 `play`。
 - **`o.field ?? ""` 借着 `o`**：`field` 是 `Option<str>` 时，结果存进新的结构就报 `view_escapes`。写一个 `match` 后 `.clone()` 的小函数，见 `ui_reader` 的 `or`。
-- **先 `blood check`，再 `blood test`**：`check` 快得多，说得也清楚；`test` 有一次编译了 14 分钟不结束，见 [021](blood_issues/021-test-never-ends.md)。
+- **先 `blood check`，再 `blood test`**：`check` 快得多，说得也清楚；`test` 为每条够得着错误的测试重算一遍，八十条时半小时处理器时间也没完，见 [021](blood_issues/021-test-never-ends.md)。
 - **`catch` 的分支不能写 `.OutputTooLarge`** 这样省去类型的枚举值，报 `unsupported_pattern`：写全 `std.compress.gzip.Error.OutputTooLarge`。
 - **既 `fails` 又返回 `Option` 的函数**，两样都要往上传时写 `(f(…)?)?`，见 `bundles/undmg.blood`。
 - 测试才用的包写在 `test_deps` 时，测试文件要在标了 `.Test` 的那一批里。
