@@ -23,6 +23,7 @@
 - 定时器错过的次数不补。
 - 长列表用 `u.list(ui.ListOptions {}, 行数, 类名, { i => key }) { mut u, i => … }`，只声明看得见的行和前后各一屏。
 - 列表上面有图、下面还有别的，要一起滚：外面写 `u.scroll`，列表写 `ListOptions { in_page: true }`。一页里可以有几个；组头吸在页面顶端，`reveal` 滚的是页面，`near_end` 说的是这个列表快完了。这时 `follow_end` 和 `inverted` 不起作用。
+- 不要滚动条：滚动区或列表写 `scrollbar-none`，照样能滚。Linux、安卓、Windows 还没有做，写了没有效果。
 - 长列表旁边还有很多别的东西时，把列表那一段写进 `Component.part`，视图里写 `u.part(m, "staff")`。滚动补行时只跑这一段，不跑整个 `view`。
   - 它只拿得到模型和 `u`。外层 `with_state` 里的状态要搬进 part，或放进模型；外面也要看的，用 `give` 传下去。
   - 名字在一个视图里只能有一处，可以带编号：`"staff 12"`。
