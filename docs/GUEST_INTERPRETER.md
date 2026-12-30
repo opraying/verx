@@ -409,7 +409,8 @@ what is kept, all of it without a network too. It is an app of `ui` like any oth
 layout and views are the host's. What a view may ask of the window (`ui_host.Shown`: sizes, scrolling, what is focused) comes along as a `Sight`, only if it changed.
 
 What else a guest may do is in `Scene.rights` (`ui_host.Rights`): from which files its pictures are read, shortcuts of the whole system, items in the menu bar, the menu in the Dock, filling the screen and keeping the window
-open. **Without a word all of it is allowed**; an app takes away what it does not want, `w.scene.rights = ui_host.Rights { full_screen: true, ..ui_host.Rights.none() }`. What is refused does not happen, and `Scene.problems`
+open. **Without a word all of it is allowed**, but for one thing: pictures from the web, whose address could carry away what the guest knows. Those come only from the hosts in `Rights.picture_hosts`, `["a.example", "localhost:8080"]`, or
+`["*"]` for any, and by default from none; every address that a server sends on to is held to the same list. In a browser no scene of ours stands between the guest and the page, so there it is `img-src` in the `Content-Security-Policy`: `serving.POLICY` lets in only the site itself, and the pages of `ui_server` say nothing of pictures. An app takes away what it does not want, `w.scene.rights = ui_host.Rights { full_screen: true, ..ui_host.Rights.none() }`. What is refused does not happen, and `Scene.problems`
 says so once. It holds on every platform, as all of them hear of it from the scene. Not in it yet: copying, coming to the front and quitting.
 
 **Only a part.** Both sides keep the bytes of the whole tree, and its number. A `Turn` says which number the host `holds`. When a list in a `u.part` needs other rows, and nothing else happened, the guest declares that part alone and sends
