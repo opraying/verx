@@ -23,7 +23,7 @@
   std.tasks.Task.cancel(move pictures)
   ```
 
-  - 图到之前不知道大小，最好写明宽高，免得到了以后把旁边的内容挤开。到没到用 `u.arrived()` 问。
+  - 图到之前不知道大小，最好写明宽高，免得到了以后把旁边的内容挤开。到没到用 `u.arrived()` 问；到了多少用 `u.arriving()` 问（`a.part()` 是 0 到 1，服务器没说总长时是 `.None`），浏览器里问不到。
   - 要占位和淡入就用 `ui_kit.image(mut u, ui_kit.Image { picture, label, class: "w-full h-40 rounded-lg" })`：等久了才出现占位，取不到时画一个图片图标。本地文件也能用；`class` 里要有宽高，或者写 `natural: true`：按图自己的大小，最宽到可用宽度。
   - 服务器允许时会存在磁盘上，断网也能看到存过的；`ui_web_pictures.clear()` 全部删掉。一张最大 32 MB。
   - guest 默认不能显示网上的图片，应用在 `Rights.picture_hosts` 里写明哪些主机可以。浏览器里不查这一项。
