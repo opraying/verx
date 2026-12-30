@@ -1,9 +1,10 @@
-// Where a browser cannot place one thing by another (CSS anchor positioning: Safari before 26, Chrome before 129, Firefox before 147), this does: popovers beside what they belong to, and
+// Where a browser cannot place one thing by another (CSS anchor positioning as it is now: Safari before 26.2, Chrome before 143, Firefox before 147), this does: popovers beside what they belong to, and
 // marks on what is chosen. It reads what element.ts wrote into the style for the browsers that can, so nothing else knows of it.
 import type { Spec } from './element.ts'
 
-/** Also asked for by tests, which take it away. */
-export const placesItself = () => CSS.supports('position-area', 'bottom')
+/** Asked with a word that element.ts writes. Chrome and Edge 129 to 142 and Safari 26.0 and 26.1 know the property, but call this `span-x-self-end`, and drop a style with a word they do not know: the popover lay in the corner of
+ *  the window. Chrome 142 also leaves what is beside something partly below the window. Also asked for by tests, which take it away. */
+export const placesItself = () => CSS.supports('position-area', 'bottom span-self-x-end')
 /** The name of what a popover or a mark lies by, as it was written: a browser that does not know the property says nothing of it. */
 export const anchorOf = (s: Spec | undefined) => /(?:^|;)position-anchor:([^;]*)/.exec(s?.attrs.style ?? '')?.[1] ?? ''
 
