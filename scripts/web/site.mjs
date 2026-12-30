@@ -9,7 +9,13 @@ const { js, until } = b, { key, box } = helpers(b)
 /** How many pages there are: each has the bar of the site. */
 const pages = () => js("document.querySelectorAll('#app [role=banner]').length")
 const at = async (where, what = where) => { await until(`window.ui_web?.page.tree && location.pathname === '${where}' && !document.querySelector('#app [data-leaving]')`, what); await sleep(200) }
-const same = async what => assert.deepEqual(await js('window.ui_web.page.dom.differs'), [], what)
+/** The pages are written as a Mac shows them. Elsewhere the one shortcut that is in a text is called otherwise, and nothing else may be: this very button on this very page. */
+const mac = await js('/Mac/.test(navigator.userAgent)')
+const no_gpu = await js('navigator.gpu?.requestAdapter().then(a => a === null)')
+const written = where => mac || where !== '/features' ? [] : ['<button class="row-button">: aria-label is Shortcut: Shift Command K, and here Shortcut: Ctrl+Shift+K', '<span class="label">: ⇧ is Ctrl', '<span class="label">: ⌘ is Shift']
+const plain = "l => l.replace(/ data-u=\"\\w+\"/g, '')", differs = `window.ui_web.page.dom.differs.map(${plain})`
+/** What it was at the beginning is what counts, so the page is the one that was loaded, wherever its links led since. */
+const same = async what => assert.deepEqual(await js(differs), written(await js("new URL(performance.getEntriesByType('navigation')[0].name).pathname")), what)
 const scroll = "[...document.querySelectorAll('#app *')].find(e => !e.closest('[data-leaving]') && e.scrollHeight > e.clientHeight + 200 && /auto|scroll/.test(getComputedStyle(e).overflowY))"
 /** The names of the headings, from the list beside the page, and how far one is from where a page begins. */
 const contents = "[...document.querySelectorAll('#app a[href*=\"#\"]:not([aria-label])')].filter(e => e.pathname === location.pathname).map(e => e.hash.slice(1))"
@@ -31,7 +37,7 @@ await run(b, {
     try {
       for (const to of ['', 'features', 'pricing', 'docs', 'resources', 'studio-cloud']) {
         await f.tell('Page.navigate', { url: url + to }); await f.until(`location.pathname === '/${to}' && window.ui_web?.page.tree`, to); await sleep(200)
-        assert.deepEqual(await f.js("[matchMedia('(pointer: coarse)').matches, ...window.ui_web.page.dom.differs]"), [true], to)
+        assert.deepEqual([await f.js("matchMedia('(pointer: coarse)').matches"), ...await f.js(differs)], [true, ...written('/' + to)], to)
       }
     } finally { await f.close() }
   },
@@ -62,9 +68,16 @@ await run(b, {
     const id = (await js(contents)).at(-4)
     const { identifier } = await b.tell('Page.addScriptToEvaluateOnNewDocument', { source: 'const get = fetch; const wait = new Promise(done => { window.let_go = done }); window.fetch = (...a) => wait.then(() => get(...a))' })
     await b.tell('Page.navigate', { url: 'about:blank' }); await b.tell('Page.navigate', { url: `${url}docs/fx#${id}` })
-    await until(`location.pathname === '/docs/fx' && document.getElementById('${id}') && !window.ui_web`); await sleep(300)
-    const before = await js(place(id)); near(before, 0)
-    await js('let_go()'); await b.tell('Page.removeScriptToEvaluateOnNewDocument', { identifier })
+    let before
+    // Whatever comes of it, the pages after this one get their app.
+    try {
+      await until(`location.pathname === '/docs/fx' && document.getElementById('${id}') && !window.ui_web`)
+      // The browser scrolls there smoothly, as the page asks for: until it stands still.
+      await until(`(async () => { const at = () => ${scroll}.scrollTop, was = at(); await new Promise(done => setTimeout(done, 200)); return was > 0 && at() === was })()`, 'it went there without the app')
+      assert.equal(await js('window.ui_web === undefined'), true)
+      before = await js(place(id)); near(before, 0)
+    } finally { await b.tell('Page.removeScriptToEvaluateOnNewDocument', { identifier }) }
+    await js('let_go()')
     await at('/docs/fx'); await same('with a name')
     near(await js(place(id)), before); assert.equal(await js('location.hash'), '#' + id)
     // Though it was scrolled before the app was there.
@@ -162,8 +175,14 @@ await run(b, {
     await b.mouse('mouseMoved', 700, 800, { button: 'none', clickCount: 0 }); await until(`!(${open('Docs')})`)
     await b.press(head('Product')); await until(open('Product')); await sleep(700); await b.press(head('Docs')); await until(open('Docs'))
     await key('Escape', 27); await until(`!(${open('Docs')})`)
-    await js(head('Docs') + '.focus()'); await key('ArrowDown', 40); await until(`${open('Docs')} && document.activeElement.localName === 'a'`, 'the first link by a key')
+    // Escape left the focus there for a screen reader alone, and what has it already gets none: it is taken away first, so that it comes as by Tab.
+    await js('document.activeElement.blur()'); await js(head('Docs') + '.focus()'); await key('ArrowDown', 40); await until(`${open('Docs')} && document.activeElement.localName === 'a'`, 'the first link by a key')
     await key('Escape', 27); await until(`!(${open('Docs')}) && document.activeElement === ${head('Docs')}`, 'back at its button')
+    await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await sleep(400)
+    // Who points at it and presses right away wants it open, however long the button is down; the next press closes it.
+    await over('Product'); await until(open('Product')); const { x, y, width, height } = await box(head('Product')), on = [x + width / 2, y + height / 2]
+    await b.mouse('mousePressed', ...on); await sleep(120); await b.mouse('mouseReleased', ...on); await sleep(400); assert(await js(open('Product')), 'pressed right after it opened')
+    await b.mouse('mousePressed', ...on); await sleep(120); await b.mouse('mouseReleased', ...on); await until(`!(${open('Product')})`, 'closed by the next press')
     await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await sleep(400)
   },
   'what is written beforehand comes in once, though the app takes it over meanwhile': async () => {
@@ -203,4 +222,6 @@ await run(b, {
     await until(closest, 'the closest'); await b.press(closest); await at('/docs/navigation')
     assert.equal(await js("document.querySelector('meta[name=robots]')"), null)
   },
-}, folder, ['/404', '/nothing-here', '/docs/navigaton', '/text/docs/navigaton.md'])
+}, folder, ['/404', '/nothing-here', '/docs/navigaton', '/text/docs/navigaton.md'],
+// The page says so itself, in these words. And a browser on a machine without a GPU says that whenever a page asks for one.
+l => no_gpu && /^Failed to create WebGPU Context Provider( |$)/.test(l) || !mac && l.replace(/ data-u="\w+"/g, '') === ['the server wrote 3 things otherwise at /features:', ...written('/features')].join('\n'))

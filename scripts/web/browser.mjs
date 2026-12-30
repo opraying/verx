@@ -158,8 +158,8 @@ export function helpers(b) {
   return { button, key, box, during }
 }
 
-/** Runs them one after the other, on one page, and ends with 1 if one is bad or the console said something. `nowhere`: paths that are asked for though nothing is there, where a real host says 404. */
-export async function run(b, tests, folder, nowhere = []) {
+/** Runs them one after the other, on one page, and ends with 1 if one is bad or the console said something. `nowhere`: paths that are asked for though nothing is there, where a real host says 404. `known`: whether a line of the console is one that has to be there. */
+export async function run(b, tests, folder, nowhere = [], known = () => false) {
   let bad = 0
   try {
     await b.until('window.ui_web?.page.tree', 'the first page')
@@ -168,7 +168,7 @@ export async function run(b, tests, folder, nowhere = []) {
         await b.shot(`${folder}/bad-${bad}.png`).catch(e => console.log(`     no picture: ${e.message}`)) }
     }
     const meant = l => { const url = / 404 \(.*\) (\S+)$/.exec(l)?.[1]; return url !== undefined && nowhere.includes(new URL(url).pathname) }
-    const said = new Set(b.logs.filter(l => !meant(l)))
+    const said = new Set(b.logs.filter(l => !meant(l) && !known(l)))
     if (said.size) { bad++; console.log('BAD  the console\n     ' + [...said].slice(0, 5).join('\n     ')) }
   } finally { await b.close() }
   process.exit(bad ? 1 : 0)
