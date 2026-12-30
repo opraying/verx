@@ -340,7 +340,8 @@ value is refused by the compiler.
   a layer of its own, `Events.Of(board)`. The network is told as it is now, not how it got there; a bell once, however often it rang; pushes in order, 100 at most, then the oldest go and `Lost(n)` says how
   many. A guest that does not listen costs the host no memory beyond that.
 - **HTTP.** The app needs `http.Client` as ever; its guest target provides `guest_http.ToHost`, the host `guest_http.ForGuest` around each guest. Bodies are streamed, and only as fast as the guest reads.
-  Those left open (64 at most) are closed with the guest, also when it crashed. A guest reaches whatever the host's client reaches: one from elsewhere wants a layer between that refuses.
+  Those left open (64 at most) are closed with the guest, also when it crashed. A guest reaches whatever the host's client reaches, unless the host puts `guest_http.Only(HOSTS.to_vec())` right around that client, inside of `http.Client.Redirects`:
+  then only the hosts on the list, at every step to another address. Write the list once and give it to `Rights.picture_hosts` too: neither holds for the other's way out. It compares names, not where they lead.
   It adds about 50 KB of code to a guest, more than a quarter of it texts for errors, besides JSON if the app reads that.
 - **Failures with many shapes** are read anew in every operation that has them. Give such a type a `Wire` of its own with `@derive(crossing.Wire)` and a private field, as `guest_http.Failure`: that was 25 KB.
 
