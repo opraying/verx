@@ -49,7 +49,7 @@ These are the times of one update on an Apple M1 Max, in milliseconds: the media
 | The same, scrolled by a whole screen | 2.6 | 0.8 | 0.4 | 1.0 |
 | Markdown that arrives word by word, from the start | 0.1 | 0.0 | 0.0 | 0.0 |
 | The same after 8 KB | 0.4 | 0.2 | 0.0 | 0.1 |
-| The same after 32 KB | 1.7 | 0.8 | 0.0 | 0.3 |
+| The same after 32 KB | 1.9 | 0.9 | 0.1 | 0.4 |
 
 When text arrives in `markdown_page`, only its last part is parsed again. Finding the parts and placing what is on the page still take longer the more text there is, so give each message of a conversation a `markdown_page` of its own. A text that names the target of a link within a list or a quote, as in `> [a]: https://…`, is parsed as a whole.
 
