@@ -8,20 +8,20 @@ description: Every command of the verx tool, with its options and an example.
 
 | Command | What it does |
 | --- | --- |
-| [`new`](/docs/verx-commands?at=verx-new) | Create an app |
-| [`dev`](/docs/verx-commands?at=verx-dev) | Run the app, and rebuild it at each change |
-| [`run`](/docs/verx-commands?at=verx-run) | Build the app and open it once |
-| [`build`](/docs/verx-commands?at=verx-build) | Compile without packaging |
-| [`pack`](/docs/verx-commands?at=verx-pack) | Build and make packages |
-| [`check`](/docs/verx-commands?at=verx-check) | Look for mistakes in `verx.jsonc` |
-| [`doctor`](/docs/verx-commands?at=verx-doctor) | Show which tools are installed and which are missing |
-| [`sdk`](/docs/verx-commands?at=verx-sdk) | List or install SDKs |
-| [`devices`](/docs/verx-commands?at=verx-devices) | List simulators and devices |
-| [`inspect`](/docs/verx-commands?at=verx-inspect) | Show what is in a package |
-| [`sign`](/docs/verx-commands?at=verx-sign) | Sign an existing app again |
-| [`key`](/docs/verx-commands?at=verx-key), [`release`](/docs/verx-commands?at=verx-release) | Sign and publish updates |
-| [`symbolize`](/docs/verx-commands?at=verx-symbolize) | Add function names to a crash report |
-| [`assets`](/docs/verx-commands?at=verx-assets) | Export images and fonts |
+| [`new`](/docs/verx-commands#verx-new) | Create an app |
+| [`dev`](/docs/verx-commands#verx-dev) | Run the app, and rebuild it at each change |
+| [`run`](/docs/verx-commands#verx-run) | Build the app and open it once |
+| [`build`](/docs/verx-commands#verx-build) | Compile without packaging |
+| [`pack`](/docs/verx-commands#verx-pack) | Build and make packages |
+| [`check`](/docs/verx-commands#verx-check) | Look for mistakes in `verx.jsonc` |
+| [`doctor`](/docs/verx-commands#verx-doctor) | Show which tools are installed and which are missing |
+| [`sdk`](/docs/verx-commands#verx-sdk) | List or install SDKs |
+| [`devices`](/docs/verx-commands#verx-devices) | List simulators and devices |
+| [`inspect`](/docs/verx-commands#verx-inspect) | Show what is in a package |
+| [`sign`](/docs/verx-commands#verx-sign) | Sign an existing app again |
+| [`key`](/docs/verx-commands#verx-key), [`release`](/docs/verx-commands#verx-release) | Sign and publish updates |
+| [`symbolize`](/docs/verx-commands#verx-symbolize) | Add function names to a crash report |
+| [`assets`](/docs/verx-commands#verx-assets) | Export images and fonts |
 
 ## Common options
 

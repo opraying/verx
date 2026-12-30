@@ -4,7 +4,7 @@ category: Data and servers
 order: 2
 description: Validate data, process streams, store settings and run jobs that survive a restart.
 ---
-`fx` is a library for the parts of an app that are not interface: validation, streams, queues, caches and background jobs. Its ideas come from [Effect](https://effect.website) for TypeScript. You can use it in apps, in servers and in command line tools. It uses the system only where a type says so with [`needs`](/docs/blood-in-fifteen-minutes?at=services-needs-and-provide).
+`fx` is a library for the parts of an app that are not interface: validation, streams, queues, caches and background jobs. Its ideas come from [Effect](https://effect.website) for TypeScript. You can use it in apps, in servers and in command line tools. It uses the system only where a type says so with [`needs`](/docs/blood-in-fifteen-minutes#services-needs-and-provide).
 
 ## Validate data with a schema
 

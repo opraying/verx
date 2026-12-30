@@ -11,6 +11,9 @@ const pages = () => js("document.querySelectorAll('#app [role=banner]').length")
 const at = async (where, what = where) => { await until(`window.ui_web?.page.tree && location.pathname === '${where}' && !document.querySelector('#app [data-leaving]')`, what); await sleep(200) }
 const same = async what => assert.deepEqual(await js('window.ui_web.page.dom.differs'), [], what)
 const scroll = "[...document.querySelectorAll('#app *')].find(e => !e.closest('[data-leaving]') && e.scrollHeight > e.clientHeight + 200 && /auto|scroll/.test(getComputedStyle(e).overflowY))"
+/** The names of the headings, from the list beside the page, and how far one is from where a page begins. */
+const contents = "[...document.querySelectorAll('#app a[href*=\"#\"]:not([aria-label])')].filter(e => e.pathname === location.pathname).map(e => e.hash.slice(1))"
+const place = id => `(document.getElementById('${id}')?.getBoundingClientRect().top ?? 9999) - ${scroll}.getBoundingClientRect().top`
 const top = () => js(`Math.round(${scroll}.scrollTop)`)
 /** The pages of the product are in a menu of the bar. */
 const goes = async to => {
@@ -56,14 +59,43 @@ await run(b, {
   },
   'an address that ends in the name of a heading is there before the app, and stays there': async () => {
     await b.tell('Page.navigate', { url: url + 'docs/fx' }); await at('/docs/fx')
-    const id = await js(`[...document.querySelectorAll('#app [id*="?at="]')][3].id`), top = `document.getElementById(${JSON.stringify(id)}).getBoundingClientRect().top`
+    const id = (await js(contents)).at(-4)
     const { identifier } = await b.tell('Page.addScriptToEvaluateOnNewDocument', { source: 'const get = fetch; const wait = new Promise(done => { window.let_go = done }); window.fetch = (...a) => wait.then(() => get(...a))' })
-    await b.tell('Page.navigate', { url: 'about:blank' }); await b.tell('Page.navigate', { url: `${url}docs/fx#${encodeURIComponent(id)}` })
-    await until(`location.pathname === '/docs/fx' && document.getElementById(${JSON.stringify(id)}) && !window.ui_web`); await sleep(300)
-    const before = await js(top); assert(before >= 0 && before < 200, `${before}`)
+    await b.tell('Page.navigate', { url: 'about:blank' }); await b.tell('Page.navigate', { url: `${url}docs/fx#${id}` })
+    await until(`location.pathname === '/docs/fx' && document.getElementById('${id}') && !window.ui_web`); await sleep(300)
+    const before = await js(place(id)); near(before, 0)
     await js('let_go()'); await b.tell('Page.removeScriptToEvaluateOnNewDocument', { identifier })
     await at('/docs/fx'); await same('with a name')
-    near(await js(top), before); assert.equal(await js('decodeURIComponent(location.hash)'), '#' + id)
+    near(await js(place(id)), before); assert.equal(await js('location.hash'), '#' + id)
+    // Though it was scrolled before the app was there.
+    await until(`document.querySelector('#app a[aria-current][href$="#${id}"]')`, 'the list beside the page says where one is')
+  },
+  'the contents of a page, the link beside a heading and an old address lead to it, and the browser goes back': async () => {
+    await b.tell('Page.navigate', { url: url + 'docs/fx' }); await at('/docs/fx')
+    const ids = await js(contents), there = async (id, w = '') => { await until(`location.pathname === '/docs/fx' && location.search === '' && location.hash === '#${id}'`, id); await until(`Math.abs(${place(id)}) < 2`, id + ' is at the top ' + w) }
+    const was = await js('history.length')
+    for (const id of ids.slice(1, 3)) { await b.press(`document.querySelector('#app a[href="/docs/fx#${id}"]:not([aria-label])')`); await there(id) }
+    assert.equal(await js('history.length'), was + 2); assert.equal(await js('window.ui_web.page.tree !== undefined'), true)
+    await js('history.back()'); await there(ids[1], 'on the way back'); await js('history.forward()'); await there(ids[2], 'on the way forward')
+    await b.reload(); await at('/docs/fx', 'again'); await there(ids[2], 'once more'); await same('again')
+    await js('history.go(-2)'); await until("location.hash === ''"); await sleep(300); assert.equal(await top(), 0)
+    assert.equal(await js(`document.querySelector('#app a[aria-label][href="/docs/fx#${ids[1]}"]') !== null`), true)
+    // As it was written before there were such.
+    await b.tell('Page.navigate', { url: `${url}docs/fx?at=${ids[2]}` }); await there(ids[2], 'by an old address')
+    // A small window has a bar of its own above the text.
+    await b.tell('Emulation.setDeviceMetricsOverride', { width: 420, height: 860, deviceScaleFactor: 2, mobile: false })
+    try {
+      await b.tell('Page.navigate', { url: `${url}docs/project-structure#images` }); await at('/docs/project-structure')
+      const seen = `(r => document.elementFromPoint(r.x + 5, r.y + r.height / 2)?.textContent)(document.getElementById('images').querySelector('h2').getBoundingClientRect())`
+      await until(`${seen} === 'Images'`, 'the heading is not below the bar')
+    } finally { await b.tell('Emulation.clearDeviceMetricsOverride') }
+  },
+  'the search leads to a heading': async () => {
+    await b.tell('Page.navigate', { url: url + 'pricing' }); await at('/pricing')
+    for (const type of ['rawKeyDown', 'keyUp']) await b.tell('Input.dispatchKeyEvent', { type, key: 'k', code: 'KeyK', windowsVirtualKeyCode: 75, modifiers: await js("/Mac/.test(navigator.userAgent) ? 4 : 2") })
+    await until("document.activeElement?.getAttribute('role') === 'combobox'", 'the search'); await b.tell('Input.insertText', { text: 'run jobs that survive a restart' })
+    await until("document.querySelector('[role=option]')?.textContent.startsWith('Run jobs that survive a restart')", 'found'); await key('Enter', 13)
+    await until("location.pathname + location.hash === '/docs/fx#run-jobs-that-survive-a-restart'", 'there'); await until(`Math.abs(${place('run-jobs-that-survive-a-restart')}) < 2`, 'at the top')
   },
   'the next Tab after a link leads to the first thing of the new page, and the page is said': async () => {
     await goes('/pricing')

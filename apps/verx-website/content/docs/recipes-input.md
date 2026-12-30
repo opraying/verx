@@ -6,7 +6,7 @@ description: Open and save files, accept dropped files, sort by dragging, and ad
 ---
 Short solutions for input. [Input and gestures](/docs/input) explains the calls they use.
 
-Besides `ui`, `ui_host` and `ui_kit`, the examples use the package `file_panel`. Add it to the `deps` in `app/package.blood`, as [project structure](/docs/project-structure?at=add-a-dependency) shows.
+Besides `ui`, `ui_host` and `ui_kit`, the examples use the package `file_panel`. Add it to the `deps` in `app/package.blood`, as [project structure](/docs/project-structure#add-a-dependency) shows.
 
 ## Let the user choose a file
 

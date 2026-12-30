@@ -15,9 +15,10 @@ const one = async t => {
   for (let next = left.shift(); next; next = left.shift()) {
     // On a busy machine a browser may give up a request and make it again: so one that is bad has to be so twice.
     const [at, tried] = next, wrong = []
-    await t.js('window.left = true')
+    // No heading has such a name: what has one is found in `window` by it.
+    await t.js("window['was here'] = true")
     await t.tell('Page.navigate', { url: url + at })
-    try { await t.until('!window.left && window.ui_web?.page.tree', at) } catch (e) { wrong.push(`${at}: ${e.message.slice(0, 200)}`) }
+    try { await t.until("!window['was here'] && window.ui_web?.page.tree", at) } catch (e) { wrong.push(`${at}: ${e.message.slice(0, 200)}`) }
     const stood = await t.js('stood')
     if (stood.length) wrong.push(`${at} waits for ${stood.join(', ')}`)
     // Asked for twice: the head names another address than the script.

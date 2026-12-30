@@ -231,9 +231,9 @@ async function ran(folder, scratch, addresses, told, program) {
         // The first is opened once more, as by somebody who comes back: then there is what the app kept.
         const visit = async address => {
           // The app may lead on to another address, so that does not tell whether it is the new page.
-          await b.js('window.left = true')
+          await b.js("window['was here'] = true")
           await b.tell('Page.navigate', { url: `http://127.0.0.1:${server.address().port}${address}` })
-          await b.until('!window.left && window.ui_web?.page.tree', address)
+          await b.until("!window['was here'] && window.ui_web?.page.tree", address)
           // What begins by itself, like a picture that comes or something that moves, belongs to it.
           await sleep(width === 390 ? 1000 : 600)
           const lists = await b.js('all_ran()')

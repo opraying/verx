@@ -6,7 +6,7 @@ description: Let the user choose light or dark, translate your app, format numbe
 ---
 Short solutions for how an app looks and speaks.
 
-Besides `ui`, `ui_host` and `ui_kit`, the examples use the package `formats`. Add it to the `deps` in `app/package.blood`, as [project structure](/docs/project-structure?at=add-a-dependency) shows. The test also needs `ui_steps` under `test_deps`.
+Besides `ui`, `ui_host` and `ui_kit`, the examples use the package `formats`. Add it to the `deps` in `app/package.blood`, as [project structure](/docs/project-structure#add-a-dependency) shows. The test also needs `ui_steps` under `test_deps`.
 
 ## Let the user choose light or dark
 

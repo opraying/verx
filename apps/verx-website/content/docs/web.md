@@ -12,7 +12,7 @@ In a browser, a Verx app is a WebAssembly module that produces ordinary HTML and
 verx pack -t web --release
 ```
 
-This writes the folder `dist/web/NAME`, which any host for static files can serve. An app made with `verx new` 0.14 or later needs nothing else. For an older app, see [below](/docs/web?at=add-the-web-to-an-older-app).
+This writes the folder `dist/web/NAME`, which any host for static files can serve. An app made with `verx new` 0.14 or later needs nothing else. For an older app, see [below](/docs/web#add-the-web-to-an-older-app).
 
 The linker `wasm-ld` has to be on your computer:
 
@@ -50,7 +50,7 @@ Keep the preview addresses off: turned on again, they may give out the earlier v
 
 ## Add the web to an older app
 
-1. [Update the framework](/docs/project-structure?at=update-the-framework) to v0.14.0 or later.
+1. [Update the framework](/docs/project-structure#update-the-framework) to v0.14.0 or later.
 2. Make a new app beside yours with `verx new`, and copy its folder `cmd/web`. Replace the name of the new app in it with the name of yours.
 3. In `verx.jsonc`, add `"web": "cmd/web"` under `entry`.
 4. In `workspace.blood`, add `"cmd/web"` to `members`.
