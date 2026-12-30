@@ -335,7 +335,7 @@ export class Moves {
       if (loose && s?.glides && !this.#resized && !calm()) placed.push(e)
       if (loose && (s?.glides || !all)) continue
       const pace = all ?? placePace(e)
-      if (pace) moved.push({ e, was, now, pace, grows: all !== null && !loose && e instanceof HTMLElement && s?.text === undefined && !s?.node?.props.runs })
+      if (pace) moved.push({ e, was, now, pace, grows: all !== null && !loose && e instanceof HTMLElement && s?.text === undefined && !s?.cut && !s?.node?.props.runs })
     }
     this.#place(placed)
     // A box that goes where it went goes on. So does one that gets another size meanwhile without a word of moving: what it still lacks is added to that, as the systems do.

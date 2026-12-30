@@ -10,7 +10,7 @@ import type { UiHostDrawing, UiHostMark } from './wire.gen.ts'
 
 export type UiHostPixels = Extract<UiHostMark, { is: 'Pixels' }>
 
-export interface Spec { tag: string, attrs: Record<string, string>, kids: Spec[], text?: string | undefined, uid?: bigint, node?: Node, /** Its class says how it goes. */ leaves?: boolean, /** It glides when it gets another place. */ glides?: boolean, /** It looks otherwise until it has been in sight. */ waits?: boolean, /** What is in it is not from here. */ foreign?: boolean, /** Lifted out of the page, as a dialog is. */ over?: boolean, place?: Place, /** Popovers in it that lie beside what is outside of it, as nothing here has a box. */ adrift?: Spec[] }
+export interface Spec { tag: string, attrs: Record<string, string>, kids: Spec[], text?: string | undefined, uid?: bigint, node?: Node, /** What it says is in an element of its own, to be cut in the middle or at the start. */ cut?: boolean, /** Its class says how it goes. */ leaves?: boolean, /** It glides when it gets another place. */ glides?: boolean, /** It looks otherwise until it has been in sight. */ waits?: boolean, /** What is in it is not from here. */ foreign?: boolean, /** Lifted out of the page, as a dialog is. */ over?: boolean, place?: Place, /** Popovers in it that lie beside what is outside of it, as nothing here has a box. */ adrift?: Spec[] }
 
 export interface Context {
   drawings: Map<bigint, UiHostDrawing>
@@ -29,6 +29,8 @@ export interface Context {
   worn(at: Place, classes: string): string
   leaves(at: Place, classes: string): boolean
   glides(at: Place, classes: string): boolean
+  /** Whether a text with these classes is cut elsewhere than at its end. */
+  cuts(at: Place, classes: string): boolean
   waits(at: Place, classes: string): boolean
   lift?(all: Spec[]): void
   /** It is within a paragraph, where html allows no blocks. */
@@ -133,7 +135,7 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   if (n.kind === 'spacer' && p.num_value !== undefined) a.style = `flex:0 0 ${num(number(p.num_value))}px`
   if (n.kind === 'popover') popover(n, a)
   if (p.runs !== undefined) spec.kids = runs(n, c)
-  else if (p.text !== undefined || p.title !== undefined) spec.text = text(p.text) || text(p.title)
+  else if (p.text !== undefined || p.title !== undefined) { spec.text = text(p.text) || text(p.title); if (c.cuts(c.place, text(p.class))) cut(spec) }
 
   const within = pressed || tag === 'button', boxed = n.kids.filter(k => k.props.in_text !== undefined)
   // Html ends a paragraph where a block begins, so there is none in the boxes of a text.
@@ -165,6 +167,15 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
     if (s.node?.kind !== 'popover' && s.uid && boxOf(s)) before = s
   }
   return [spec]
+}
+
+/** Its text is cut in the middle or at the start: `.cut` in ui/html/sheets.blood. */
+function cut(s: Spec) {
+  const whole = s.text
+  if (!whole) return
+  s.text = undefined
+  s.cut = true
+  s.kids = [{ tag: 'span', attrs: { class: 'cut' }, kids: [{ tag: 'span', attrs: { class: 'cut-text', dir: 'auto', 'data-whole': whole }, kids: [], text: whole }] }]
 }
 
 /** `contents`: only what is in it is laid out. Nothing can lie beside such an element, for it is nowhere. */
@@ -312,6 +323,7 @@ export const inLine = (classes: string): string => classes.startsWith(BOX) ? cla
 function runs(n: Node, c: Context): Spec[] {
   const links = new Map(items(n.props.links))
   if (c.boxes?.length && /(^|[\s:])(line-clamp-|truncate)/.test(text(n.props.class))) c.clamped(n.uid)
+  if (c.cuts(c.place, text(n.props.class))) c.skipped('the middle or the start of a text that has parts: it is cut at its end')
   return items(n.props.runs).flatMap(([classes, words], i) => {
     if (classes.startsWith(BOX)) {
       const box = c.boxes?.shift()

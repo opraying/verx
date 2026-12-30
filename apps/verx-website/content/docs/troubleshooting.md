@@ -94,7 +94,7 @@ Something may lie over the control, or it is disabled. Use the [inspector](/docs
 
 ### Text is cut off or does not wrap
 
-A row gives its children the width they ask for. Add `min-w-0 flex-1` to the element that should shrink, or `truncate` to end the text with an ellipsis.
+A row gives its children the width they ask for. Add `min-w-0 flex-1` to the element that should shrink, or `truncate` to end the text with an ellipsis. For file names and paths, `truncate-middle` keeps both ends and `truncate-start` keeps the end; on the platforms that cannot do this yet, both cut at the end.
 
 ### Data does not load on Android
 

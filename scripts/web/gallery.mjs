@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync } from 'node:fs'
 import { helpers, near, open, run, sleep } from './browser.mjs'
+import { cuts } from './cuts.mjs'
 
 const [url, folder] = process.argv.slice(2)
 mkdirSync(folder, { recursive: true })
@@ -25,6 +26,12 @@ const tests = {
     // What a server wrote has it before the app is there to be pressed.
     await until("window.ui_web?.page.tree && document.querySelector('h1')?.textContent === 'Week calendar'")
     assert.equal(await js('location.pathname'), '/week-calendar')
+  },
+  async 'a text cut in the middle or at the start is copied and read aloud as a whole'() {
+    await go('Text'); await cuts(js)
+    const { nodes } = await b.tell('Accessibility.getFullAXTree'), said = nodes.filter(n => !n.ignored && n.role?.value === 'StaticText').map(n => n.name.value).filter(n => /\.jpg/.test(n))
+    assert.deepEqual(said.sort(), (await js("[...document.querySelectorAll('.label')].map(e => e.textContent).filter(t => /\\.jpg$/.test(t))")).sort())
+    assert.equal(await js("window.find('harbour/pictures/2026')"), true); await js('getSelection().removeAllRanges()')
   },
   async 'a list goes to a row that was not made yet, and to its end'() {
     await go('List')
