@@ -10,7 +10,7 @@ import type { UiHostDrawing, UiHostMark } from './wire.gen.ts'
 
 export type UiHostPixels = Extract<UiHostMark, { is: 'Pixels' }>
 
-export interface Spec { tag: string, attrs: Record<string, string>, kids: Spec[], text?: string | undefined, uid?: bigint, node?: Node, /** What it says is in an element of its own, to be cut in the middle or at the start. */ cut?: boolean, /** Its class says how it goes. */ leaves?: boolean, /** It glides when it gets another place. */ glides?: boolean, /** It looks otherwise until it has been in sight. */ waits?: boolean, /** What is in it is not from here. */ foreign?: boolean, /** Lifted out of the page, as a dialog is. */ over?: boolean, place?: Place, /** Popovers in it that lie beside what is outside of it, as nothing here has a box. */ adrift?: Spec[] }
+export interface Spec { tag: string, attrs: Record<string, string>, kids: Spec[], text?: string | undefined, uid?: bigint, node?: Node, /** What it says is in an element of its own, to be cut in the middle or at the start. */ cut?: boolean, /** Its class says how it goes. */ leaves?: boolean, /** It glides when it gets another place. */ glides?: boolean, /** It looks otherwise until it has been in sight. */ waits?: boolean, /** What is in it is not from here. */ foreign?: boolean, /** Lifted out of the page, as a dialog is. */ over?: boolean, place?: Place, /** The text area it lies beside a letter of: letters.ts. */ letterOf?: bigint, /** Popovers in it that lie beside what is outside of it, as nothing here has a box. */ adrift?: Spec[] }
 
 export interface Context {
   drawings: Map<bigint, UiHostDrawing>
@@ -186,7 +186,20 @@ function boxOf(s: Spec): Spec | undefined {
   for (const k of s.kids) { const found = k.uid && k.node?.kind !== 'popover' ? boxOf(k) : undefined; if (found) return found }
   return undefined
 }
+/** The field keeps the focus while the arrows go through the list, so a screen reader hears from the field which one it is. */
+function leads(list: Spec, field: Spec) {
+  const id = (s: Spec) => s.attrs.id ??= `h${s.uid!.toString(36)}`, lit = litIn(list)
+  field.attrs['aria-autocomplete'] = 'list'
+  field.attrs['aria-controls'] = id(list)
+  if (lit) field.attrs['aria-activedescendant'] = id(lit)
+}
+function litIn(s: Spec): Spec | undefined {
+  for (const k of s.kids) { if (k.uid && k.node?.props.chosen) return k; const found = litIn(k); if (found) return found }
+  return undefined
+}
 function moor(popover: Spec, to: Spec) {
+  // Beside one letter of it, where letters.ts puts something to lie beside.
+  if (popover.node?.props.__at_letter !== undefined && to.tag === 'textarea') { popover.letterOf = to.uid; leads(popover, to); popover.attrs.style = `position-anchor:--l${popover.uid!.toString(36)};${popover.attrs.style}`; return }
   const anchor = `--a${to.uid!.toString(36)}`
   if (!to.attrs.style?.includes(anchor)) name(to.attrs, anchor)
   popover.attrs.style = `position-anchor:${anchor};${popover.attrs.style}`

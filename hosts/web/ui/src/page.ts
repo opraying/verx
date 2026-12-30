@@ -27,6 +27,7 @@ import { Inks, readInks, Selections } from './inks.ts'
 import { Layers } from './layers.ts'
 import { hasOwn, Owns } from './own.ts'
 import { Moves } from './moves.ts'
+import { Letters } from './letters.ts'
 import { Moors } from './moors.ts'
 import { boxIn } from './shares.ts'
 import { isNear, pageOf, Unseen } from './unseen.ts'
@@ -58,6 +59,7 @@ const PLAIN: GuestUiDress = { design: null, dark: null, mirrored: false, parts: 
 
 export class Page {
   readonly moors: Moors
+  readonly #letters: Letters
   readonly dom: Dom
   tree: Node | null = null
   /** What is not shown yet: for the one who works on this. */
@@ -169,6 +171,7 @@ export class Page {
     this.inks = new Inks(() => this.dom.composing)
     this.#selections = new Selections(ground.root)
     this.moors = new Moors(ground.root, ground.ends)
+    this.#letters = new Letters(ground.ends, () => this.moors.again())
     this.#boxes = new Boxes(ground.ends)
     this.#written = this.#late.is || this.dom.root.firstElementChild !== null
     this.history = new History(entries, base, this.dom, ground.ends, (...all) => this.poke(...all), id => { const uid = this.#asks.named(id); return uid === undefined ? undefined : this.dom.at.get(uid) }, languages)
@@ -519,6 +522,7 @@ export class Page {
     this.#style.put()
     this.dom.show(all)
     this.#waits.take()
+    this.#letters.look(this.dom.at, specs)
     this.moors.look(this.dom.at, specs)
     this.inks.look(this.dom.at, specs, (at, look) => this.#style.worn(at, look))
     this.#boxes.look(clamped.flatMap(uid => this.dom.at.get(uid) ?? []))
