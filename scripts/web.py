@@ -430,6 +430,7 @@ def test(half=None):
             for more in ('trial', 'kept', 'requests'):
                 tried('env', 'WITHOUT=new', 'node', f'scripts/web/{more}.mjs', url, f'{ROOT}/.scratch/web/test')
         if app == 'gallery':
+            tried('node', 'scripts/web/focus.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/drags.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/moors.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/motion.mjs', url, f'{ROOT}/.scratch/web/test')

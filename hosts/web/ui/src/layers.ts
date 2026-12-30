@@ -1,4 +1,5 @@
 // Popovers, dialogs and the focus, by the rules of ui/engine/host/focus.blood and popover.blood: a popover leaves the focus where it is, a dialog takes it, and what closes gives it back.
+// A screen reader goes where the focus goes, so there is a focus for it also where the app and the keys know of none. A popover needs none: it comes right behind its button in the page.
 import { focusIn } from './ground.ts'
 import type { Page } from './page.ts'
 import type { Node } from './tree.ts'
@@ -25,6 +26,13 @@ export class Layers {
   readonly #returns = new Map<bigint, bigint | null>()
   #lately: bigint | null = null
   #ringed = new Set<HTMLElement>()
+  /** What gets the focus once one of them has closed that opened when nothing had it: the button that was pressed for it. */
+  readonly #openers = new Map<bigint, bigint>()
+  #button: bigint | null = null
+  /** What has the focus only so that a screen reader is there: a dialog, or the button that opened one by a press. To the app, and for the keys, nothing has it. */
+  #quiet: Element | null = null
+  /** It could not have the focus before. */
+  #lent = false
   /** Where the arrows were last, in each group. */
   readonly #walked = new Map<bigint, bigint>()
   /** The last thing the user did was a key. */
@@ -33,11 +41,39 @@ export class Layers {
   constructor(page: Page) { this.#page = page }
   get #active(): Element | null { return focusIn(this.#page.dom.root) }
 
-  get focused(): bigint | null { return this.#page.dom.spec(this.#active)?.uid ?? null }
+  get focused(): bigint | null { const on = this.#active; return on && on === this.#quiet ? null : this.#page.dom.spec(on)?.uid ?? null }
+  /** Something was clicked, by a pointer or by a screen reader. A press gives a button no focus here, and Safari never does. */
+  clicked(on: EventTarget | null) {
+    const button = on instanceof Element ? on.closest('button,a[href],[tabindex]') : null
+    this.#button = button && !isField(button) ? this.#page.dom.spec(button)?.uid ?? null : null
+  }
+  #lead(e: Element | undefined): boolean {
+    if (!(e instanceof HTMLElement) || !e.isConnected) return false
+    this.#quiet = e
+    this.#lent = e.tabIndex < 0 && !e.hasAttribute('tabindex')
+    if (this.#lent) e.setAttribute('tabindex', '-1')
+    e.focus({ preventScroll: true })
+    if (this.#active === e) return true
+    this.#leave()
+    return false
+  }
+  #leave() {
+    if (this.#lent) this.#quiet?.removeAttribute('tabindex')
+    this.#quiet = null
+    this.#lent = false
+  }
+  /** Whether the focus came to `e`, or left it, for a screen reader alone. */
+  passes(e: EventTarget | null, on: boolean): boolean {
+    if (!e || e !== this.#quiet) return false
+    if (!on) this.#leave()
+    return true
+  }
   #way(uid: bigint): bigint[] { return this.#page.way(uid).map(h => h.uid) }
 
   /** The document shows `tree` now; `had` is what had the focus before. */
   look(tree: Node, had: bigint | null, asked: HTMLElement | undefined) {
+    // What cannot have it any more loses it without a word.
+    if (this.#quiet && this.#active !== this.#quiet) this.#leave()
     const popovers = new Map<bigint, Node>(), dialogs = new Map<bigint, Node>(), groups: Node[] = []
     const walk = (n: Node, group: boolean) => {
       if (n.kind === 'popover') { popovers.set(n.uid, n); group = false }
@@ -50,10 +86,23 @@ export class Layers {
     const fresh = [...dialogs.values()].filter(n => !this.#dialogs.some(d => d.uid === n.uid))
     this.#popovers = order(this.#popovers, popovers)
     this.#dialogs = order(this.#dialogs, dialogs)
-    for (const n of [...popovers.keys(), ...dialogs.keys()]) if (!this.#returns.has(n)) this.#returns.set(n, had)
+    const came = [...popovers.values(), ...dialogs.values()].filter(n => !this.#returns.has(n.uid))
     // Of several that close at once the outermost counts.
-    let back: bigint | null = null
-    for (const [n, before] of [...this.#returns].reverse()) if (!popovers.has(n) && !dialogs.has(n)) { back = before ?? back; this.#returns.delete(n) }
+    let back: bigint | null = null, opener: bigint | null = null, closed = false
+    for (const [n, before] of [...this.#returns].reverse()) if (!popovers.has(n) && !dialogs.has(n)) {
+      closed = true
+      back = before ?? back
+      opener = this.#openers.get(n) ?? opener
+      this.#returns.delete(n)
+      this.#openers.delete(n)
+    }
+    for (const n of came) {
+      // One in the place of another keeps the way back.
+      const gone = had !== null && !this.#page.dom.at.get(had)?.isConnected
+      this.#returns.set(n.uid, gone ? back : had ?? back)
+      const by = opener ?? this.#button
+      if (had === null && by !== null && !n.props.hint && (n.kind !== 'popover' || this.#way(by).includes(this.#anchor(n)))) this.#openers.set(n.uid, by)
+    }
     this.#rove(groups)
 
     const top = this.#dialogs.at(-1), within = top && this.#page.dom.at.get(top.uid)
@@ -62,13 +111,19 @@ export class Layers {
       if (within.contains(this.#active)) return
       const touch = matchMedia('(pointer: coarse)').matches
       const first = touch ? null : within.querySelector<HTMLElement>(FIELDS) ?? (this.keyed ? within.querySelector<HTMLElement>(STOPS) : null)
+      // Without one the dialog itself has it: a screen reader reads on from there, and not in what is behind it. No keyboard comes up, and nothing lights up.
       if (first) enter(first)
-      else { const f = this.#active; if (f instanceof HTMLElement) f.blur() }
+      else if (!this.#lead(within.querySelector('[role=dialog],[role=alertdialog]') ?? within)) { const f = this.#active; if (f instanceof HTMLElement) f.blur() }
       return
     }
     if (back !== null && this.focused === null) {
       const e = this.#page.dom.at.get(back)
       if (e && (!within || within.contains(e))) e.focus({ preventScroll: true })
+    }
+    if (closed && this.focused === null) {
+      const e = opener === null ? undefined : this.#page.dom.at.get(opener)
+      if (e && (!within || within.contains(e)) && this.#lead(e)) return
+      if (within && !within.contains(this.#active)) this.#lead(within.querySelector('[role=dialog],[role=alertdialog]') ?? within)
     }
   }
 

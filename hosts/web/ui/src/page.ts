@@ -16,7 +16,7 @@ import { Menus } from './menus.ts'
 import { Embeds } from './embeds.ts'
 import { Events } from './events.ts'
 import { Ended, type Guest } from './guest.ts'
-import { focusIn, type Ground } from './ground.ts'
+import type { Ground } from './ground.ts'
 import { Gpu } from './gpu.ts'
 import { Hauls } from './hauls.ts'
 import { Later, type Rest } from './rest.ts'
@@ -616,7 +616,7 @@ export class Page {
       if (page) seen.push({ uid, width: -1, height: s.clientHeight, inner: Math.max(0, s.scrollHeight - s.clientHeight) - start, offset: -start, goal: null, smooth: false, end: false, near: false })
       return seen
     })
-    const focus = this.dom.spec(focusIn(this.dom.root))?.uid
+    const focus = this.layers.focused
     return { around: this.#around(), holds_boxes: true, seen, berths: this.hauls.berths(), selections: this.#selections.now(this.#id), gateways: this.#taken ? this.#gates : [], focus: focus ? this.way(focus).map(h => h.uid) : [], grip: this.drags.grip === null ? [] : this.way(this.drags.grip).map(h => h.uid),
       // Where it was written there was none, and the app is as it was there until it has done the same.
       knows_gpu: this.#gpu.known || this.#written && !this.#gpu.here, gpu: this.#taken ? this.#gpu.here : null,
