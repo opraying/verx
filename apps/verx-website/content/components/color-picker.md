@@ -19,6 +19,8 @@ Colors are `0xRRGGBBAA` numbers. The text field accepts any color as CSS writes 
 ```blood live color_picker_field
 ```
 
+`color_picker_dragged` and `color_field_dragged` also say when the user lets go, as in a [Slider](/docs/components/slider).
+
 ## Keyboard and accessibility
 
 | Key | What it does |
