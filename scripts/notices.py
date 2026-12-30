@@ -71,6 +71,8 @@ def trials(on, app):
           lambda s: len(s) == 1 and once(s[0], "Opened { 0: soon }"))
     trial("the 65th is refused and not dropped", "many", ["find Begin", "wait 8"],
           lambda s: sum("keeps no more than 64" in l for l in s[0]) == 6 and s[0][-1] == "planned 64")
+    trial("an app that is not signed for push messages hears that it has no token", "token", ["find Begin", "wait 4"],
+          lambda s: len(s) == 1 and once(s[0], "token Kind.Missing"))
     subprocess.run(["xcrun", "simctl", "uninstall", on, ID], capture_output=True)
     return 1 if wrong else 0
 
