@@ -15,6 +15,12 @@ fn picks_class() -> objc.ObjcClass needs { Kit, std.Unsafe } {
     uikit.UiResponder.on_touches_moved(mut c, uikit.Bodies.of_object_optional(|this, touches, event| touched(this, touches, event, .Move)))
     uikit.UiResponder.on_touches_ended(mut c, uikit.Bodies.of_object_optional(|this, touches, event| touched(this, touches, event, .Up)))
     uikit.UiResponder.on_touches_cancelled(mut c, uikit.Bodies.of_object_optional(|this, touches, event| touched(this, touches, event, .Cancel)))
+    // The window keeps what has the keys, so that shortcuts of the app and Tab go on: `typing_in`.
+    uikit.UiResponder.on_become_first_responder(mut c, uikit.Bodies.to_bool(|this| {
+        let came = uikit.UiResponder.super_become_first_responder(this, uikit.SysT.ui_text_view_class())
+        if came && kept_some(this.to<uikit.UiView>().window()) is .Some(w) { w.handle().set_kept(.Some(this)) }
+        came
+    }))
     c.on(c"copy:", uikit.Bodies.of_optional(|this, _| copy_picked(this, kept(uikit.UiPasteboard.general_pasteboard()))))
     finished(move c, base)
 }
@@ -22,12 +28,67 @@ fn picks_class() -> objc.ObjcClass needs { Kit, std.Unsafe } {
 /// Whether the text view keeps the touch to itself: the second tap on a word chooses it, and one while words are chosen lets go of them.
 /// Without its beginning nothing of a touch is heard.
 fn is_for_words(picks: objc.Ref, touches: objc.Ref) -> bool needs { uikit.UIKit } {
-    if picks.to<uikit.UiTextView>().selected_range().length > 0 { return true }
+    if has_choice(picks) { return true }
     let all = touches.to<foundation.NsSet>().all_objects()
     let again = false
     for i in 0..all.get().count() { if kept(all.get().object_at_index(i)).handle().to<uikit.UiTouch>().tap_count() > 1 { again = true } }
     all.release()
     again
+}
+
+fn is_picks(what: objc.Ref) -> bool needs { uikit.UIKit, objc.Runtime } {
+    objc.Runtime.get_class(c"BloodUiPicks") is .Some(k) && what.to<foundation.NsObject>().is_kind_of_class(k)
+}
+
+/// Whether words are chosen in it and seen so. One that lost the keys still knows its last range.
+fn has_choice(picks: objc.Ref) -> bool needs { uikit.UIKit } {
+    picks.to<uikit.UiResponder>().is_first_responder() && picks.to<uikit.UiTextView>().selected_range().length > 0
+}
+
+/// The text view in which words are chosen.
+fn UIKitHost.chosen_in(h: UIKitHost) -> Option<objc.Ref> needs { Kit } {
+    let picks = h.window_of(h.ahead)?.handle().kept()?
+    if is_picks(picks) && has_choice(picks) { .Some(picks) } else { .None }
+}
+
+/// Let go of the words that are chosen in `picks`. Whether there were any. The system holds back the end of a first tap until it knows of the
+/// second, which may have chosen a word elsewhere by then: that one stays.
+fn UIKitHost.choose_nothing(mut h: UIKitHost, picks: objc.Ref) -> bool needs { Kit } {
+    if h.chosen_in() != .Some(picks) { return false }
+    picks.to<uikit.UiTextView>().set_selected_range(foundation.NsRange { location: 0, length: 0 })
+    h.take_keys()
+    true
+}
+
+/// The text with the chosen words is gone from the window: the keys are for the app again, unless a page or a field has them by now.
+fn UIKitHost.miss_choice(mut h: UIKitHost) needs { Kit } {
+    let .Some(window) = h.window_of(h.ahead) else { return }
+    if window.handle().kept() is .Some(picks) && is_picks(picks) && kept_some(picks.to<uikit.UiView>().window()) is .None && !h.has_typing() { h.take_keys() }
+}
+
+/// A finger that rests on `node` or what is in it opens the menu of the app, so the system does not choose a word there. Two taps still do.
+fn UIKitHost.rest_opens(mut h: UIKitHost, node: u32, menu: bool) needs { Kit } {
+    let .Some(offer) = h.views[node.to_u64()].offer else { return }
+    let .Some(picks) = picks_of(offer) else { return }
+    let .Some(all) = kept_some(picks.to<uikit.UiView>().gesture_recognizers()) else { return }
+    for i in 0..all.count() {
+        let g = kept(all.object_at_index(i)).handle()
+        // The grips have theirs too, which are for what is chosen already.
+        if g.to<foundation.NsObject>().is_kind_of_class(uikit.SysL.ui_long_press_gesture_recognizer_class()) && !has_choice(picks) { g.to<uikit.UiGestureRecognizer>().set_enabled(!menu) }
+    }
+}
+
+/// Whether a finger is on it, as while a grip is led.
+fn is_handled(picks: objc.Ref) -> bool needs { Kit } {
+    let .Some(all) = kept_some(picks.to<uikit.UiView>().gesture_recognizers()) else { return false }
+    for i in 0..all.count() {
+        let g = kept(all.object_at_index(i)).handle()
+        // The pointer of an iPad may rest there for long.
+        if g.to<foundation.NsObject>().is_kind_of_class(uikit.SysH.ui_hover_gesture_recognizer_class()) { continue }
+        let s = g.to<uikit.UiGestureRecognizer>().state()
+        if s == .Began || s == .Changed { return true }
+    }
+    false
 }
 
 /// Whether the letters are equally wide.
@@ -130,6 +191,25 @@ fn put_picks(offer: objc.Ref) needs { Kit, std.Unsafe } {
 
 /// What the offer keeps, in its text view. What is selected stays as long as text only comes after it, as in an answer that is being written.
 fn write_picks(offer: objc.Ref, picks: objc.Ref) needs { Kit } {
+    // New words under a grip that is led would take it out of the hand. The offer has them, so any later time does.
+    if is_handled(picks) {
+        // It keeps the offer until then: one wait is enough, however often the words change.
+        if picks.kept() is .Some(_) { return }
+        picks.set_kept(.Some(offer))
+        foundation.NsTimer.scheduled_timer_with_time_interval_repeats(0.1, true, foundation.Blocks.of_object({ timer =>
+            if is_handled(picks) { return }
+            write_words(offer, picks)
+            timer.to<foundation.NsTimer>().invalidate()
+            picks.set_kept(.None)
+            objc.Objects.release(picks)
+        })).release()
+        objc.Objects.retain(picks)
+        return
+    }
+    write_words(offer, picks)
+}
+
+fn write_words(offer: objc.Ref, picks: objc.Ref) needs { Kit } {
     let .Some(words) = offer.kept() else { return }
     let t = picks.to<uikit.UiTextView>()
     let room = kept(t.text_container())

@@ -17,6 +17,8 @@ Pressing the track moves the nearer end. The two ends cannot pass each other. `u
 ```blood live range_slider_gap
 ```
 
+`range_slider_dragged` also says when the user lets go, as in a [Slider](/docs/components/slider).
+
 ## Keyboard and accessibility
 
 | Key | What it does |
