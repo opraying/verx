@@ -9,6 +9,7 @@ The app has to be installed, as `scripts/apple.py app … --on ios --run` does. 
     tap X Y              press X Y SECONDS         drag X1 Y1 X2 Y2 SECONDS (it rests first)
     double X Y           pinch FACTOR NAME (two fingers on what VoiceOver calls so)
     swipe X1 Y1 X2 Y2    find NAME (tap what VoiceOver calls so)
+    part TEXT (tap the picture whose name for VoiceOver begins so)
     answer NAME (press that button of a question of the system, before any other step: those say no to it)
     notice TEXT (tap the notification that says so, once it is there)     unfold TEXT (press it long, for its buttons; then answer NAME)
     stop (end the app)

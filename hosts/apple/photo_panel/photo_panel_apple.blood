@@ -1,0 +1,154 @@
+/// What the panels for photos of a Mac, an iPhone and an iPad have in common.
+namespace photo_panel_apple
+
+pub bundle Parts = { photosui.PhotosUI, pictures.Pictures, bell.Ringing }
+
+/// The picker of the system. It runs outside of the app, which sees nothing of the library and needs no permission.
+pub fn picker(w: photo_panel.Wanted) -> objc.Owned<photosui.PhPickerViewController> needs { Parts } {
+    let how = photosui.PhPickerConfiguration.new()
+    defer how.release()
+    let only = photosui.PhPickerFilter.images_filter()
+    how.get().set_filter(.Some(only.get()))
+    only.release()
+    how.get().set_selection_limit(w.most.to_i64())
+    // With numbers on them, so that the user sees the order.
+    if w.most > 1 { how.get().set_selection(.Ordered) }
+    // HEIC becomes JPEG.
+    how.get().set_preferred_asset_representation_mode(.Compatible)
+    // They are removed here in any case; so the picker does not tell the user that the app gets them.
+    try { provide { objc.Os27.Checked } { how.get().set_metadata_options(std.Flags.of(photosui.PhPickerMetadataOptions.RemoveLocation).with(.RemoveCaptions)) } } catch { objc.TooOld { .. } => {} }
+    photosui.PhPickerViewController.with_configuration(how.get())
+}
+
+/// The photos of a panel on their way into files.
+pub linear struct Coming { priv folder: str = "", priv parts: Vec<objc.Reply> = [], priv said: Option<photo_panel.Answer> = .None }
+
+/// Where one photo goes. `fill` it once, on any thread.
+@derive(Copy)
+pub struct Place { priv to: objc.ReplyTo, priv path: objc.Ref, priv largest: u32 }
+
+pub fn Coming.new() -> Coming { Coming {} }
+
+/// Begins to load what the picker gave, in its order.
+pub fn Coming.load(mut c: Coming, results: foundation.NsArray, largest: u32) needs { Parts } {
+    let pool = foundation.NsAutoreleasePool.new()
+    for i in 0..results.count() {
+        let one = kept(results.object_at_index(i)).handle().to<photosui.PhPickerResult>()
+        let from = kept(one.item_provider())
+        let place = c.place(largest)
+        // Its progress is not for cancelling: PhotosUI then calls a second time for what has come already.
+        from.load_data_representation_for_type_identifier(ns(kind_of(from)), foundation.Blocks.of_optional_optional({ data, _ => place.fill(data) })).release()
+    }
+    pool.release()
+}
+
+/// What to ask for: as it is if every program can read it, else what the system takes for the picture.
+fn kind_of(from: foundation.NsItemProvider) -> str needs { Parts } {
+    let has = kept(from.registered_type_identifiers()).to_strs()
+    for kind in ["com.compuserve.gif", "public.png", "public.jpeg"] { if has.contains(kind) { return kind.clone() } }
+    "public.image"
+}
+
+/// A place for one more photo.
+pub fn Coming.place(mut c: Coming, largest: u32) -> Place needs { Parts } {
+    if c.folder.is_empty() { c.folder = new_folder() }
+    let reply = objc.Reply.new()
+    let path = foundation.NsString.from_str("${c.folder}/photo-${c.parts.len() + 1}")
+    let place = Place { to: reply.to(), path: path.into_ref(), largest }
+    c.parts.push(reply)
+    place
+}
+
+/// `data`: an `NSData` with the file of the photo, or nothing if it did not come.
+pub fn Place.fill(p: Place, data: Option<objc.Ref>) needs { Parts } {
+    let pool = foundation.NsAutoreleasePool.new()
+    let base = objc.adopted<foundation.NsString>(p.path)
+    let path: Option<str> = if data is .Some(d) { written(d.to<foundation.NsData>().to_vec(), base.get().to_str(), p.largest) } else { .None }
+    base.release()
+    if path is .Some(s) {
+        let text = foundation.NsString.from_str(s)
+        p.to.put(0, .Some(text.get().handle()))
+        text.release()
+    }
+    pool.release()
+    p.to.finish()
+    bell.Bell.named(photo_panel.ANSWERED).ring()
+}
+
+/// Writes what the app may have of the photo, and returns where. Nothing is written once the folder is gone, that is after `end`.
+fn written(file: [u8], base: str, largest: u32) -> Option<str> needs { Parts } {
+    let (bytes, kind) = match photo_panel.step_of(file, largest) {
+        .Done(b, k) => (b, k)
+        .Anew => match try anew(file, largest) { .Ok(it) => it, .Err(_) => return .None }
+    }
+    let path = "$base.${kind.ending()}"
+    if kept(foundation.NsData.from_bytes(bytes)).write_to_file_atomically(ns(path), true) { .Some(path) } else { .None }
+}
+
+fn anew(file: [u8], largest: u32) -> (Vec<u8>, photo_panel.Kind) needs { Parts } fails { pictures.Wrong } {
+    let p = pictures.read(file, largest.to_u64())?
+    if is_clear(p) { (pictures.write(p, .Png)?, .Png) } else { (pictures.write(p, .Jpeg(0.9))?, .Jpeg) }
+}
+
+/// Whether one can see through any of it.
+fn is_clear(p: pixels.Pixels) -> bool {
+    let i = 3u64
+    while i < p.dots.len() { if p.dots[i] != 255u8 { return true }; i += 4 }
+    false
+}
+
+/// `.Waiting` until each has come or failed.
+pub fn Coming.answer(mut c: Coming) -> photo_panel.Answer needs { Parts } {
+    if c.said is .Some(a) { return a.clone() }
+    for p in c.parts { if !is_done(p) { return .Waiting } }
+    let files: Vec<file_panel.File> = []
+    let missed = 0u32
+    for p in c.parts {
+        if move p.take<foundation.NsString>(0) is .Some(s) { files.push(file_panel.File.at(s.get().to_str())); s.release() } else { missed += 1 }
+    }
+    let a = photo_panel.Answer.of(files, missed)
+    c.said = .Some(a.clone())
+    a
+}
+fn is_done(r: objc.Reply) -> bool needs { objc.Replies } { try { r.wait(std.time.millis(0))?; true } catch { objc.NoAnswer { .. } => false } }
+
+/// Deletes the photos. Those that are still on their way are written nowhere.
+pub fn Coming.end(move c: Coming) needs { Parts } {
+    let Coming { folder, parts, .. } = c
+    if !folder.is_empty() { remove(folder) }
+    std.Vec.drain_with(move parts) { move p => p.end() }
+}
+
+const FOLDERS: str = "photo_panel-"
+
+fn new_folder() -> str needs { Parts } {
+    let pool = foundation.NsAutoreleasePool.new()
+    let path = "${temporary()}/$FOLDERS${kept(kept(foundation.NsUuid.uuid()).uuid_string()).to_str()}"
+    // Without it nothing can be written, and each photo says that it did not come.
+    let _ = try kept(foundation.NsFileManager.default_manager()).create_directory_at_path_with_intermediate_directories(ns(path), true, .None)
+    pool.release()
+    path
+}
+fn temporary() -> str needs { Parts } {
+    let base = kept(foundation.ns_temporary_directory()).to_str()
+    if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base }
+}
+fn remove(path: str) needs { Parts } {
+    let pool = foundation.NsAutoreleasePool.new()
+    let _ = try kept(foundation.NsFileManager.default_manager()).remove_item_at_path(ns(path))
+    pool.release()
+}
+
+/// Deletes what is left from when the app was ended by the system, which is how most apps end on a phone. Only where the app has a temporary folder
+/// of its own.
+pub fn forget_old() needs { Parts } {
+    let pool = foundation.NsAutoreleasePool.new()
+    let at = temporary()
+    let names: Vec<str> = try { kept(kept(foundation.NsFileManager.default_manager()).contents_of_directory_at_path(ns(at))?).to_strs() } catch { objc.CocoaError { .. } => [] }
+    for name in names { if name.starts_with(FOLDERS) { remove("$at/$name") } }
+    pool.release()
+}
+
+pub fn kept<T: objc.Object>(move o: objc.Owned<T>) -> T needs { objc.Objects } { o.autorelease().to<T>() }
+pub fn kept_some<T: objc.Object>(move o: Option<objc.Owned<T>>) -> Option<T> needs { objc.Objects } { match move o { .Some(it) => .Some(kept<T>(move it)), .None => .None } }
+fn ns(s: str) -> foundation.NsString needs { Parts } { kept(foundation.NsString.from_str(s)) }

@@ -11,6 +11,7 @@
 | `data/database` | `Memory`（真的 SQLite，在内存里） | `data/database_sqlite` | 同左 | 同左 | 同左 | 同左 | 各平台同一份，见 `DATABASE.md` |
 | `caps/clipboard` | `Clipboard.Memory` | `hosts/apple/clipboard_appkit` | `hosts/apple/clipboard_uikit` | `hosts/linux/clipboard` | `hosts/android/clipboard` | `hosts/windows/clipboard` | |
 | `caps/file_panel` | `FilePanels.Scripted([…])` | `hosts/apple/file_panel_appkit` | `hosts/apple/file_panel_uikit` | `hosts/linux/file_panel` | `hosts/android/file_panel` | `hosts/windows/file_panel` | 读文件另用 `Files`，路径能用的平台给 `Files.ByPath`，安卓给 `file_panel_android.ByAddress` |
+| `caps/photo_panel` | `PhotoPanels.Scripted([…])`，`PhotoPanels.Without(为什么)` | `hosts/apple/photo_panel_appkit` | `hosts/apple/photo_panel_uikit` | | | | 从照片库里选，用相机拍一张；读用 `Files` |
 | `caps/notices` | `Notices.Memory`，`Notices.Without(为什么)` | `hosts/apple/notices` | 同左 | `hosts/linux/notices` | `hosts/android/notices` | `hosts/windows/notices` | 通知：发、撤回，和每一条后来怎样了 |
 | `caps/outward` | `Outward.Quiet` | `hosts/apple/outward_appkit` | `hosts/apple/outward_uikit` | `hosts/linux/outward` | `hosts/android/outward` | `hosts/windows/outward` | 交给系统：打开地址，在文件管理器里显示，分享菜单，别熄屏 |
 | `caps/playing` | `Players.Scripted([…])` | `hosts/apple/playing` | `hosts/apple/playing_uikit` | `hosts/linux/playing` | `hosts/android/playing` | `hosts/windows/playing` | 正在播放什么，和媒体键 |
@@ -56,6 +57,17 @@ provide { std.sys.MemFs, clipboard.Clipboard.Memory, file_panel.FilePanels.Scrip
 - **网页**用浏览器的面板（`hosts/web/ui/src/given.ts`）：只有用户刚按过什么时才打得开，否则失败，种类是 `NotNow`。地址是 `blob:…#/名字`，页面和后台都能读；页面里读会停住，大文件请放到后台。
   拖进来的（`files_dropped`）也是这种地址，用 `File.at` 变成 `File`；文件夹的以 `/` 结尾，可以 `Files.list`。
   没有路径，`place` 答 `Missing`；`button` 和 `from` 不起作用；空文件夹和没选分不出来，都答 `Cancelled`。`save` 在没有保存面板的浏览器里、或在别人的网页里，改成下载，那时浏览器不说写成了没有，直接答 `Saved`。
+
+## 照片
+
+- `PhotoPanels.choose(Wanted { most, largest })` 打开系统的照片库，`take(largest)` 打开相机拍一张。编号、铃（`photo_panel.ANSWERED`）、`answer`、`end`、`PhotoPanels.For` 都和文件面板一样。
+- 选照片不用许可：选择器是系统的，应用只拿到用户选的那几张。相机要许可，还要在 `verx.jsonc` 里写用途（`camera`）；没写、没有相机答 `Missing`，用户不许答 `Refused`。
+- 答案是 `Photos { files, missed }`，照点选的顺序；`missed` 是没取到的张数，例如照片还在 iCloud、又没有网。一张都没取到才答 `Not`。选完到取到之间答 `Waiting`，铃会响好几次。
+- 文件是临时的，`end` 时删掉，应用要留就先拷走。读用 `Files.read`，路径能用的平台给 `Files.ByPath`。
+- 得到的是 JPEG、PNG 或 GIF，HEIC 变成 JPEG。位置、时间、相机型号都去掉，只留方向标记：按它显示就是正的。`largest` 大于 0 而照片更大时重新编码，这时才真的转正；看得透的存成 PNG，会动的 PNG、GIF 不缩。
+- 只有照片，没有影片；实况照片只给静态的那张。
+- Mac 没有拍照的面板，`take` 答 `Missing`，先看 `can_take`。Linux、Windows、安卓还没有真的层，给 `PhotoPanels.Without(trouble.missing(photo_panel.NOT_HERE))`；网页也答 `Missing`。
+- `scripts/photos.py` 在 iPhone 模拟器里用真的触摸试选择、取消和下拉。模拟器没有相机，真的拍还没有试过；Mac 的面板只试过不显示出来的那部分。
 
 ## 剪贴板
 

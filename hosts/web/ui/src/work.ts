@@ -13,8 +13,8 @@ import type { Scouted, Who } from './scout.ts'
 import { requests, requestsElsewhere } from './requests.ts'
 import { store, storeElsewhere } from './store.ts'
 import { folderOf } from './marks.ts'
-import { chance, device, outwardElsewhere, time } from './answers.ts'
-import { answersClipboardClipboard, answersDeviceDevice, answersFilePanelFilePanels, answersFilePanelFiles, answersFormatsFormats, answersFxStoreStore, answersGuestClockTime, answersGuestHttpRequests, answersGuestRandomChance, answersGuestUiPages, answersLocationLocator, answersNoticesNotices, answersOutwardOutward, answersPadsPads, answersPlayingPlayers, answersSoundsMicrophone, answersSoundsSounds, answersSpokenEar, answersSpokenReader } from './wire.gen.ts'
+import { chance, device, outwardElsewhere, photoPanels, time } from './answers.ts'
+import { answersClipboardClipboard, answersDeviceDevice, answersFilePanelFilePanels, answersFilePanelFiles, answersFormatsFormats, answersFxStoreStore, answersGuestClockTime, answersGuestHttpRequests, answersGuestRandomChance, answersGuestUiPages, answersLocationLocator, answersNoticesNotices, answersOutwardOutward, answersPadsPads, answersPhotoPanelPhotoPanels, answersPlayingPlayers, answersSoundsMicrophone, answersSoundsSounds, answersSpokenEar, answersSpokenReader } from './wire.gen.ts'
 
 interface Worker { guest: Guest, asks: ReturnType<typeof requests> }
 /** As many as a native host has threads for it. What does not fit waits, in order. */
@@ -29,7 +29,7 @@ const answers = (asks: Worker['asks']) => [
   // Only a page can ask the browser not to throw it away when the disk gets full.
   ...answersFxStoreStore(store(here.origin === location.origin ? here.pathname : here.href, () => self.postMessage({ keeps: true }))),
   ...answersGuestHttpRequests(asks), ...answersGuestRandomChance(chance), ...answersGuestClockTime(time),
-  ...answersFilePanelFiles(files()), ...answersClipboardClipboard(clipboardElsewhere()), ...answersFilePanelFilePanels(panelsElsewhere()), ...answersNoticesNotices(noticesElsewhere()), ...answersOutwardOutward(outwardElsewhere()), ...answersLocationLocator(locationElsewhere()), ...answersFormatsFormats(formats),
+  ...answersFilePanelFiles(files()), ...answersClipboardClipboard(clipboardElsewhere()), ...answersFilePanelFilePanels(panelsElsewhere()), ...answersPhotoPanelPhotoPanels(photoPanels()), ...answersNoticesNotices(noticesElsewhere()), ...answersOutwardOutward(outwardElsewhere()), ...answersLocationLocator(locationElsewhere()), ...answersFormatsFormats(formats),
   ...answersSoundsSounds(soundsElsewhere()), ...answersSoundsMicrophone(microphone()), ...answersPlayingPlayers(playersElsewhere()), ...answersPadsPads(padsElsewhere()), ...answersSpokenReader(readerElsewhere()), ...answersSpokenEar(earElsewhere()),
   ...answersDeviceDevice(device),
 ]

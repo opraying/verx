@@ -21,6 +21,7 @@ final class Touch: XCTestCase {
             case "drag": at(w[1], w[2]).press(forDuration: Double(w[5])!, thenDragTo: at(w[3], w[4]))
             case "swipe": at(w[1], w[2]).press(forDuration: 0.02, thenDragTo: at(w[3], w[4]), withVelocity: .fast, thenHoldForDuration: 0)
             case "find": app.descendants(matching: .any)[rest].firstMatch.tap()
+            case "part": app.descendants(matching: .image).matching(NSPredicate(format: "label BEGINSWITH %@", rest)).firstMatch.tap()
             // The questions of the system belong to another program. Any other step would say no to them first.
             case "answer": XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons[rest].firstMatch.tap()
             // The banner of a notification, and with a long press its buttons. Then `answer` presses one of them.

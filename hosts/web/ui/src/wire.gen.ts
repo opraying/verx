@@ -2178,6 +2178,35 @@ export interface FilePanelItem { file: FilePanelFile, folder: boolean, bytes: bi
 export function takeFilePanelItem(r: Reader): FilePanelItem { return { file: takeFilePanelFile(r), folder: r.bool(), bytes: r.u64() } }
 export function putFilePanelItem(w: Writer, x: FilePanelItem) { putFilePanelFile(w, x.file); w.bool(x.folder); w.u64(x.bytes) }
 
+// photo_panel.Wanted
+export interface PhotoPanelWanted { most: number, largest: number }
+export function takePhotoPanelWanted(r: Reader): PhotoPanelWanted { return { most: r.u32(), largest: r.u32() } }
+export function putPhotoPanelWanted(w: Writer, x: PhotoPanelWanted) { w.u32(x.most); w.u32(x.largest) }
+
+// photo_panel.Answer
+export type PhotoPanelAnswer =
+  | { is: 'Waiting' }
+  | { is: 'Photos', files: Array<FilePanelFile>, missed: number }
+  | { is: 'Not', 0: TroubleTrouble }
+  | { is: 'Over' }
+export function takePhotoPanelAnswer(r: Reader): PhotoPanelAnswer {
+  switch (r.tag()) {
+    case 0: return { is: 'Waiting' }
+    case 1: return { is: 'Photos', files: r.many(() => takeFilePanelFile(r)), missed: r.u32() }
+    case 2: return { is: 'Not', 0: takeTroubleTrouble(r) }
+    case 3: return { is: 'Over' }
+    default: return r.wrong('photo_panel.Answer')
+  }
+}
+export function putPhotoPanelAnswer(w: Writer, x: PhotoPanelAnswer) {
+  switch (x.is) {
+    case 'Waiting': w.tag(0); break
+    case 'Photos': w.tag(1); w.many(x.files, x => putFilePanelFile(w, x)); w.u32(x.missed); break
+    case 'Not': w.tag(2); putTroubleTrouble(w, x[0]); break
+    case 'Over': w.tag(3); break
+  }
+}
+
 // notices.Notice
 export interface NoticesNotice { id: string, title: string, body: string, sound: boolean, actions: Array<[string, string]> }
 export function takeNoticesNotice(r: Reader): NoticesNotice { return { id: r.str(), title: r.str(), body: r.str(), sound: r.bool(), actions: r.many(() => [r.str(), r.str()] as [string, string]) } }
@@ -2725,6 +2754,24 @@ export function answersFilePanelFiles(s: FilePanelFiles): Array<Answers> {
     { id: 0xedc1876140cadc8an, name: 'file_panel.Files.read', answer: (r, beside) => { const a = [takeFilePanelFile(r)] as const; return told(() => s.read(...a), (w, x) => w.bytes(x), (w, x: FilePanelUnreadable) => putFilePanelUnreadable(w, x)) } },
     { id: 0xfec6c1b6f1de2a07n, name: 'file_panel.Files.first', answer: (r, beside) => { const a = [takeFilePanelFile(r), r.u64()] as const; return told(() => s.first(...a), (w, x) => w.bytes(x), (w, x: FilePanelUnreadable) => putFilePanelUnreadable(w, x)) } },
     { id: 0x914ccf23014b89b2n, name: 'file_panel.Files.list', answer: (r, beside) => { const a = [takeFilePanelFile(r)] as const; return told(() => s.list(...a), (w, x) => w.many(x, x => putFilePanelItem(w, x)), (w, x: FilePanelUnreadable) => putFilePanelUnreadable(w, x)) } },
+  ]
+}
+
+// photo_panel.PhotoPanels. What fails throws `Failed` with the value.
+export interface PhotoPanelPhotoPanels {
+  choose(w_: PhotoPanelWanted): bigint | Promise<bigint>
+  take(largest: number): bigint | Promise<bigint>
+  can_take(): boolean | Promise<boolean>
+  answer(panel: bigint): PhotoPanelAnswer | Promise<PhotoPanelAnswer>
+  end(panel: bigint): void | Promise<void>
+}
+export function answersPhotoPanelPhotoPanels(s: PhotoPanelPhotoPanels): Array<Answers> {
+  return [
+    { id: 0x68c5c458ce246bc7n, name: 'photo_panel.PhotoPanels.choose', answer: (r, beside) => { const a = [takePhotoPanelWanted(r)] as const; return told(() => s.choose(...a), (w, x) => w.u64(x), (w, x: TroubleTrouble) => putTroubleTrouble(w, x)) } },
+    { id: 0x934a5e96b8aba7d0n, name: 'photo_panel.PhotoPanels.take', answer: (r, beside) => { const a = [r.u32()] as const; return told(() => s.take(...a), (w, x) => w.u64(x), (w, x: TroubleTrouble) => putTroubleTrouble(w, x)) } },
+    { id: 0x26a09929141294b0n, name: 'photo_panel.PhotoPanels.can_take', answer: (r, beside) => { const a = [] as const; return told(() => s.can_take(...a), (w, x) => w.bool(x)) } },
+    { id: 0x03524de13912a408n, name: 'photo_panel.PhotoPanels.answer', answer: (r, beside) => { const a = [r.u64()] as const; return told(() => s.answer(...a), (w, x) => putPhotoPanelAnswer(w, x)) } },
+    { id: 0xa376e718d4906a49n, name: 'photo_panel.PhotoPanels.end', answer: (r, beside) => { const a = [r.u64()] as const; return told(() => s.end(...a), (w, x) => undefined) } },
   ]
 }
 

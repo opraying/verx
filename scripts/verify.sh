@@ -20,7 +20,7 @@ for p in bindings/apple/*; do
   blood check "$p"
 done
 # UIKit is not on macOS; its tests run in a simulator.
-for p in bloodobjc foundation coregraphics quartzcore metal avfaudio corevideo coremedia avfoundation avkit security servicemanagement speech usernotifications network webkit uniformtypeidentifiers corelocation corebluetooth localauthentication mediaplayer photos appkit pdfkit; do
+for p in bloodobjc foundation coregraphics quartzcore metal avfaudio corevideo coremedia avfoundation avkit security servicemanagement speech usernotifications network webkit uniformtypeidentifiers corelocation corebluetooth localauthentication mediaplayer photos photosui appkit pdfkit; do
   echo "== $p"
   blood test "bindings/apple/$p"
 done
