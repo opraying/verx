@@ -45,13 +45,15 @@ export class Moors {
     for (const { e, s } of [...this.#popovers, ...this.#marks]) { this.#sizes!.observe(e); const to = this.#to(s); if (to) this.#sizes!.observe(to) }
     this.#place()
   }
+  /** What one of them lies beside is somewhere else. */
+  again() { if (this.#popovers.length) this.#soon() }
   #soon() { cancelAnimationFrame(this.#frame); this.#frame = requestAnimationFrame(() => this.#place()) }
   #place() {
     for (const { e, s } of this.#marks) if (e.isConnected) this.#mark(e, s)
     // One may lie by something in another: the outer ones come first, as in the document.
     for (const { e, s } of this.#popovers) if (e.isConnected && !e.hasAttribute('data-leaving')) this.#popover(e, s)
   }
-  #to(s: Spec): HTMLElement | null { return this.#root.querySelector<HTMLElement>(`[data-u="${anchorOf(s).slice(3)}"]`) }
+  #to(s: Spec): HTMLElement | null { const name = anchorOf(s); return this.#root.querySelector<HTMLElement>(`[${name.startsWith('--l') ? 'data-letter' : 'data-u'}="${name.slice(3)}"]`) }
 
   /** As `position-area` and `flip-block` or `flip-inline` have it: the other side only where it does not fit on the one asked for. */
   #popover(e: HTMLElement, s: Spec) {

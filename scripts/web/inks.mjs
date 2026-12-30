@@ -88,5 +88,26 @@ if (url) {
       const s = await state('Notes')
       assert.deepEqual([s.value, s.from, s.to], ['é **one** two', 4, 7])
     },
+    'suggestions lie beside the letter they began with, and a screen reader hears from the field which one it is': async () => {
+      await at('/input')
+      const list = () => b.js(`(() => { const e = ${field('Message')}, l = document.getElementById(e.getAttribute('aria-controls')), r = e.getBoundingClientRect(), s = l?.getBoundingClientRect(); return { value: e.value, role: l?.role, by: s && [s.x - r.x, s.y - r.y], high: r.height, lit: document.getElementById(e.getAttribute('aria-activedescendant'))?.textContent } })()`)
+      await put('Message', '', 0)
+      await b.tell('Input.insertText', { text: '@' })
+      await sleep(300)
+      const first = await list()
+      assert.ok(first.role === 'listbox' && first.lit === undefined, JSON.stringify(first))
+      await put('Message', '', 0)
+      await b.tell('Input.insertText', { text: 'A long way to @a' })
+      await sleep(300)
+      const later = await list()
+      assert.ok(later.by[0] - first.by[0] > 60 && Math.abs(later.by[1] - first.by[1]) < 2, JSON.stringify([first, later]))
+      assert.equal(later.lit, 'Ada')
+      await key('ArrowDown', 40)
+      await sleep(150)
+      assert.equal((await list()).lit, 'Anton')
+      await key('Enter', 13)
+      await sleep(200)
+      assert.deepEqual([(await list()).value, (await list()).role], ['A long way to @Anton ', undefined])
+    },
   }, folder)
 }

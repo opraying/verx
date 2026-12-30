@@ -191,6 +191,9 @@ export class Events {
     const node = focus === null ? undefined : this.#page.nodes(focus)[0], asked = this.#typed(e)
     const name = text(node?.props.text_keys).split(' ').find(n => n && asked.some(t => same(t, chordOf(n))))
     if (!node || !name) return false
+    // What is open beside the field comes first: `Window.text_key`.
+    const list = this.#page.layers.listening()
+    if (list !== null && ['Enter', 'Tab', 'ArrowDown', 'ArrowUp'].includes(e.key) && !(e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) && this.#page.way(list).some(h => h.hears & KEY) && this.#page.tell(list, { is: 'KeyDown', 0: e.key }, held(e))) return true
     this.#page.tell(node.uid, { is: 'Custom', 0: 'text_key', 1: [{ is: 'Str', 0: name }] }, held(e))
     return true
   }
