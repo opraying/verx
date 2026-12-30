@@ -68,7 +68,7 @@ await run(b, {
     await at('/docs/fx'); await same('with a name')
     near(await js(place(id)), before); assert.equal(await js('location.hash'), '#' + id)
     // Though it was scrolled before the app was there.
-    await until(`document.querySelector('#app a[aria-current][href$="#${id}"]')`, 'the list beside the page says where one is')
+    await until(`document.querySelector('#app a[aria-current=location][href$="#${id}"]')`, 'the list beside the page says where one is')
   },
   'the contents of a page, the link beside a heading and an old address lead to it, and the browser goes back': async () => {
     await b.tell('Page.navigate', { url: url + 'docs/fx' }); await at('/docs/fx')

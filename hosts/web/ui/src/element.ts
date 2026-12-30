@@ -100,7 +100,7 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
 
   if (loose) { a.role ??= 'button'; if (!p.disabled) a.tabindex ??= '0' }
   if (tag === 'button') { a.type = 'button'; if (p.disabled) a.disabled = '' }
-  if (tag === 'a') { const to = safeUrl(text(p.value) || text(p.source)); if (to) { a.href = c.href(to); a.rel = 'noopener noreferrer' } }
+  if (tag === 'a') { const to = safeUrl(text(p.value) || text(p.source)); if (to) { a.href = c.href(to); a.rel = 'noopener noreferrer'; if (p.__current && to.includes('#')) a['aria-current'] = 'location' } }
   if (tag === 'input') input(n, a)
   if (tag === 'textarea') { a.value = text(p.value); a.placeholder = text(p.placeholder); a.rows = num(number(p.__rows) || 3); if (p.disabled) a.disabled = '' }
   if (tag === 'progress' && !p.indeterminate) { a.value = num(number(p.num_value)); a.max = num(number(p.max) || 1) }

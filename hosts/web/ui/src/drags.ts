@@ -54,6 +54,8 @@ interface Pan {
   /** Where it went down, and the corner of the node then. */
   x: number, y: number, left: number, top: number
   at: [number, number], track: Track, on: boolean, belts: Belt[]
+  /** When it went down. */
+  since: number
   /** A finger is on it and did not rest yet, or may be about to scroll what is around. */
   waits: number, asks: boolean
   /** It rested, and whether it went away since. */
@@ -122,7 +124,7 @@ export class Drags {
       }
       const p: Pan = this.#pan = {
         uid: own!.uid!, id: e.pointerId, grip, touch, x: e.clientX, y: e.clientY, left: box.left, top: box.top, at: [e.clientX, e.clientY], track: new Track(e.clientX, e.clientY, e.timeStamp), on: false, belts,
-        waits: 0, asks: touch && !grip.rests && way !== 'Any' && outer.some(v => v.classList.contains('scroll') && /auto|scroll/.test(way === 'Horizontal' ? getComputedStyle(v).overflowY : getComputedStyle(v).overflowX)),
+        since: e.timeStamp, waits: 0, asks: touch && !grip.rests && way !== 'Any' && outer.some(v => v.classList.contains('scroll') && /auto|scroll/.test(way === 'Horizontal' ? getComputedStyle(v).overflowY : getComputedStyle(v).overflowX)),
         lifted: false, went: false, cursor: getComputedStyle(e.target).cursor, frame: 0, then: 0,
       }
       if (touch && grip.rests) p.waits = setTimeout(() => this.#lift(p), RESTS)
@@ -136,7 +138,12 @@ export class Drags {
     const p = this.#pan
     if (!p || p.id !== e.pointerId) return false
     const dx = e.clientX - p.x, dy = e.clientY - p.y, far = Math.max(Math.abs(dx), Math.abs(dy))
-    if (p.waits) { if (far >= TELLS) this.#drop(); return false }
+    if (p.waits) {
+      // The moment it went away, and not the one of the last of all that came at once.
+      const went = [...e.getCoalescedEvents?.() ?? [], e].find(x => Math.max(Math.abs(x.clientX - p.x), Math.abs(x.clientY - p.y)) >= TELLS)
+      if (!went) return false
+      if (!this.#rested(p, went)) { this.#drop(); return false }
+    }
     if (p.asks) {
       if (far < TELLS) return false
       // It goes the other way: that scrolls, and this was never touched.
@@ -162,6 +169,7 @@ export class Drags {
   up(e: PointerEvent, cancelled: boolean): boolean {
     const p = this.#pan
     if (!p || p.id !== e.pointerId) return false
+    if (p.waits && !cancelled) this.#rested(p, e)
     if (p.asks && !cancelled) { p.asks = false; if (p.grip.threshold <= 0 && p.grip.axis === 'Any') this.#start(p) }
     const did = p.on, back = p.lifted && !p.went
     if (did) {
@@ -200,8 +208,15 @@ export class Drags {
     this.grip = null
     this.#page.poke()
   }
+  /** Whether the finger had rested by `e`. On a page that is busy what it did next may be heard before the clock. */
+  #rested(p: Pan, e: Event): boolean {
+    if (e.timeStamp - p.since < RESTS) return false
+    this.#lift(p)
+    return this.#pan === p
+  }
   #lift(p: Pan) {
     if (this.#pan !== p) return
+    clearTimeout(p.waits)
     p.waits = 0
     p.lifted = true
     if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(8)
