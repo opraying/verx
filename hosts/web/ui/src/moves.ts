@@ -139,9 +139,15 @@ export class Moves {
   /** What the style sheet moved as the page changed. */
   #went: Going[] = []
   /** What is on its way out, by node, and whether it goes back into a box. */
-  readonly #left = new Map<bigint, { e: HTMLElement, into: boolean }>()
+  readonly #left = new Map<bigint, { e: HTMLElement, into: boolean, up: bigint | undefined, id: string }>()
+  /** What each node is in, now and in the frame before. */
+  #ups = new Map<bigint, bigint>()
+  #were = new Map<bigint, bigint>()
+  /** Something that was in a node is gone. */
+  readonly #gone: (up: bigint | undefined, id: string) => void
 
-  constructor({ root, tree }: Ground, keyed: () => boolean, style: Style) {
+  constructor({ root, tree }: Ground, keyed: () => boolean, style: Style, gone: (up: bigint | undefined, id: string) => void) {
+    this.#gone = gone
     this.#style = style
     this.#tree = tree
     this.#shares = new Shares(root, style)
@@ -167,8 +173,11 @@ export class Moves {
     this.#gates.clear()
     this.#had = calm() ? new Set(at.keys()) : null
     const here = new Set<bigint>()
-    const walk = (n: Node) => {
+    this.#were = this.#ups
+    this.#ups = new Map()
+    const walk = (n: Node, up?: bigint) => {
       here.add(n.uid)
+      if (n.uid && up) this.#ups.set(n.uid, up)
       if (n.props.__zoom_to) this.#gates.set(text(n.props.__zoom_to), n.uid)
       if (n.props.__zoom_from && !at.has(n.uid)) this.#opens.push({ uid: n.uid, name: text(n.props.__zoom_from) })
       const said = n.props.animate_layout
@@ -180,7 +189,7 @@ export class Moves {
       }
       const turns = n.props.__in_turn === undefined || calm() ? null : readTurns(text(n.props.__in_turn))
       if (turns) this.#turns.push({ turns, who: n.kids.map(k => k.uid).filter(uid => !at.has(uid)), were: turns.leaves ? [...at.get(n.uid)?.children ?? []] : [] })
-      n.kids.forEach(walk)
+      for (const k of n.kids) walk(k, n.uid || up)
     }
     walk(tree)
     for (const uid of this.#states.keys()) if (!here.has(uid)) this.#states.delete(uid)
@@ -227,7 +236,7 @@ export class Moves {
       for (const [k, v] of Object.entries({ position: popover ? 'fixed' : 'absolute', 'position-area': 'none', 'position-try-fallbacks': 'none', inset: 'auto', left: box.x + 'px', top: box.y + 'px', width: box.width + 'px', height: box.height + 'px', margin: '0', 'box-sizing': 'border-box' })) e.style.setProperty(k, v)
     }
     for (const x of who) x.setAttribute(LEAVING, '')
-    this.#left.set(s.uid!, { e, into: !!s.node?.props.__zoom_from })
+    this.#left.set(s.uid!, { e, into: !!s.node?.props.__zoom_from, up: this.#were.get(s.uid!), id: text(s.node?.props.id) })
     this.#going.push({ e, who, fades: popover && !who.length, into: text(s.node?.props.__zoom_from) })
     return true
   }
@@ -252,7 +261,7 @@ export class Moves {
       const plays: Animation[] = fades ? [e.animate({ opacity: 0 }, { duration: FADE, easing: 'ease-out', fill: 'forwards' })] : who.flatMap(x => this.#had ? this.#calmly(x, true) : playing(x))
       if (zooms) plays.push(zooms)
       // One that has nothing to play is gone at once.
-      const gone = () => { e.remove(); for (const [uid, l] of this.#left) if (l.e === e) this.#left.delete(uid) }
+      const gone = () => { e.remove(); for (const [uid, l] of this.#left) if (l.e === e) { this.#left.delete(uid); this.#gone(l.up, l.id) } }
       if (!plays.length) gone()
       else void Promise.allSettled(plays.map(a => a.finished)).then(gone)
     }

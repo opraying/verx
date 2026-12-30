@@ -14,6 +14,7 @@ import { Keyboard } from './keyboard.ts'
 import { Files } from './files.ts'
 import { Menus } from './menus.ts'
 import { Embeds } from './embeds.ts'
+import { Ends } from './ends.ts'
 import { Events } from './events.ts'
 import { Ended, type Guest } from './guest.ts'
 import { focusIn, type Ground } from './ground.ts'
@@ -83,6 +84,7 @@ export class Page {
   /** The addresses of the pixels in drawings. */
   readonly #pixels = new Map<UiHostPixels, string>()
   readonly #embeds: Embeds
+  readonly #ends: Ends
   #watched: bigint[] = []
   /** What boxes lead to, for pages that come out of them. */
   #gates: string[] = []
@@ -161,8 +163,9 @@ export class Page {
     turn.ring = bell => { this.poke({ is: 'Heard', 0: { is: 'Rang', 0: bell } }) }
     this.#reads = guest.wants('clipboard.Clipboard.read') || guest.wants('clipboard.Clipboard.write')
     this.#late = new Late(ground.late)
-    this.#moves = new Moves(ground, () => this.layers.keyed, style)
+    this.#moves = new Moves(ground, () => this.layers.keyed, style, (uid, id) => this.#ends.gone(uid, id))
     this.dom = new Dom(ground.root, (e, s) => this.#moves.leave(e, s))
+    this.#ends = new Ends(this)
     this.#waits = new Unseen(this.dom, ground)
     this.inks = new Inks(() => this.dom.composing)
     this.#selections = new Selections(ground.root)
@@ -520,6 +523,7 @@ export class Page {
     this.inks.look(this.dom.at, specs, (at, look) => this.#style.worn(at, look))
     this.#boxes.look(clamped.flatMap(uid => this.dom.at.get(uid) ?? []))
     this.#moves.after(this.dom.at, specs, this.dom.taken)
+    this.#ends.look()
     this.#waits.look()
     this.layers.look(this.tree, had, this.#asks.look(this.tree))
     this.#aloud.look(this.tree, this.dom.taken)

@@ -78,7 +78,7 @@ const tests = {
   },
   async 'a gradient, a clip path and a mask go to another, and turn round from what is seen'() {
     await go('animations'); const paint = button('Repaint'); await see(paint)
-    const beside = `[...(${paint}).nextElementSibling.children]`
+    const beside = `[...(${paint}).parentElement.nextElementSibling.children]`
     // The clock of what plays is set by hand, and nothing is asked in between.
     const at = part => js(`(() => { for (const a of document.getAnimations()) if (a instanceof CSSTransition) { a.pause(); a.effect.updateTiming({ easing: 'linear' }); a.currentTime = 500 * ${part} }
       return ${beside}.map(e => { const s = getComputedStyle(e); return { image: s.backgroundImage, cut: s.clipPath, mask: s.maskImage } }) })()`)
@@ -91,7 +91,16 @@ const tests = {
     await js(`${paint}.click()`); await sleep(100)
     const back = await at(0)
     assert.deepEqual(back, half, 'it jumps when it turns round')
-    await js('for (const a of document.getAnimations()) if (a instanceof CSSTransition) a.finish(); 0'); await sleep(100)
+    await js('for (const a of document.getAnimations()) if (a instanceof CSSTransition) a.finish(); 0'); await sleep(300)
+    // The first of them says so once, however often it was turned round.
+    assert(await js(`${paint}.parentElement.innerText.includes('Came to rest 1 times')`))
+  },
+  async 'a box hears of each thing in it that is gone, and not of what came back'() {
+    await go('animations'); const away = button('Take them away'); await see(away)
+    const says = n => js(`document.querySelector('#app').innerText.includes('${n} are gone')`)
+    await js(`${away}.click()`); await sleep(60); await js(`${button('Bring them')}.click()`); await sleep(1500)
+    assert(await says(0), 'what came back is not gone')
+    await js(`${away}.click()`); await sleep(1500); assert(await says(9), 'nine are gone')
   },
   async 'the cards make room for the one in the hand'() {
     await go('kanban')

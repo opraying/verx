@@ -80,6 +80,21 @@
 - **macOS、iPhone**：还没有，仍然立刻换（`Scene.moves_paint` 是关的）。
 - 半路又换成色标数不同的第三种渐变时，从正要去的那个样子出发，不是从看见的样子。
 
+## 停下了、走掉了
+
+```blood
+u.col("transition duration-300 …") { mut u => … }
+if u.ended() { msg = .Some(.Settled) }              // 前面那个元素停下了
+u.col("") { mut u => if m.toast { u.text("Saved", "transition leaving:opacity-0"); u.id("toast") } }
+if u.gone() is .Some(id) { msg = .Some(.Gone(id)) }  // 直接在里面的一个走掉了，id 是它的 u.id
+```
+
+- `ended` 在这个元素自己的过渡和进场全部停下时来一次。中途改向，被打断的那几段什么也不说，只有最后一段停下时说。中途被删掉的不说。
+- 鼠标移上去、按下引起的过渡也算。循环的 `animate-*`、里面的东西、手指拖着的不算。
+- 要求减弱动态效果时也会来，只是立刻来，所以不会有人一直等。什么都没变，或者那一样没写 `transition-*`，就没有。
+- `gone` 问的是外面那个盒子，因为走掉的已经不再声明。每走一个来一次；没走完又回来的不算；外面的盒子一起没了，就没人听了；没写 `leaving:` 的立刻就没了，不说。
+- 原生平台由 `Scene` 自己数时间（`ui/engine/host/ends.blood`），可能差一两帧；网页听浏览器的（`hosts/web/ui/src/ends.ts`）。
+
 ## 滚到眼前
 
 2026-12-29。两件事，两种写法；视图都不重跑，也不发消息。
