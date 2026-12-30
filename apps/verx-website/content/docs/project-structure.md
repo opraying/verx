@@ -101,6 +101,19 @@ The packages for Linux, Windows and Android are not in `workspace.blood`, becaus
 
 Verx generates a name for each image in that folder, so a typo is a compile error: `u.asset(hello_assets.harbor, "w-24")`. `harbor@2x.png` and `harbor@3x.png` belong to the same name, and the density of the screen decides which is used. The generated files `package.blood` and `assets.blood` in the folder are written anew by `verx build`.
 
+## Videos and sounds
+
+MP4 videos and M4A, MP3 and WAV sounds in the same folder also get names, together with their length and, for videos, their size:
+
+```blood
+u.film(hello_assets.intro.source(), "w-full aspect-video")
+let bell = sounds.Sounds.open(hello_assets.bell.source(), .Signal)
+```
+
+This works on macOS, iOS and iPadOS and in browsers. On other systems a video stays empty and the app reports a problem; there, list the files under `app.assets` and use their paths.
+
+Use H.264 and AAC, which every system plays; `verx check` warns about others. In a browser nothing of a video is loaded before it plays, so show an image in its place until then.
+
 ## Update the framework
 
 ```sh
