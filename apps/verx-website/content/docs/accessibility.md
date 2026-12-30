@@ -35,6 +35,7 @@ For elements you build yourself, call `u.label("…")` right after the element. 
 | The regions of a page | `u.role("navigation")`, `"main"`, `"search"`, `"complementary"` on the container |
 | An element that opens and closes something | `u.expanded(open)` |
 | A value on a scale | `u.range(value, low, high, step)`, and `u.value_said("40 %")` if the number alone is unclear |
+| Actions that are hidden behind a drag or a menu | `u.reader_acts([.Item("flag", "Flag"), .Destroys("delete", "Delete")])` on the row. It returns the id of the chosen one. VoiceOver and TalkBack list them; other screen readers have no such list, so keep a menu too |
 | Something purely decorative | `u.decoration()`. The element and its content are skipped |
 
 ```blood whole
@@ -68,7 +69,7 @@ Toasts, validation errors in forms and progress from `ui_kit` are announced alre
 
 ## Where a screen reader goes
 
-On iPhone and iPad VoiceOver goes along when the page changes:
+VoiceOver on iPhone and iPad and TalkBack go along when the page changes:
 
 | When | VoiceOver goes to |
 | --- | --- |
@@ -78,7 +79,9 @@ On iPhone and iPad VoiceOver goes along when the page changes:
 | A page of the [navigation](/docs/navigation) opens or closes | Where iOS puts it: the new page, and back |
 | Your app sets the focus, with `u.autofocus(true)` for example | That element. When a dialog opens at the same time, the dialog goes first |
 
-Two fingers that draw a Z close what is open, or go back a page. Every dialog and popover has to handle being closed anyway, so there is nothing to add.
+On a computer and in a browser, a screen reader follows the keyboard focus. It goes into a dialog that opens, and back to the button that was pressed. When a popover opens, it stays where it is.
+
+On iPhone and iPad, two fingers that draw a Z close what is open, or go back a page. Every dialog and popover has to handle being closed anyway, so there is nothing to add.
 
 ## Support the keyboard
 
