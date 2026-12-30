@@ -29,6 +29,7 @@ verx pack -t macos-arm64 --release           # dist/macos-arm64/tasks-1.0.0-maco
 | `android-arm64` | `apk`, `aab` | macOS, Linux, Windows |
 | `windows-x64`, `windows-arm64` | `zip`, `msix`, `exe` | Windows; macOS and Linux with Microsoft's SDK |
 | `linux-x64`, `linux-arm64` | `deb`, `rpm`, `appimage`, `tar.gz` | macOS, Linux, Windows |
+| `web` | A folder of files | macOS, Linux, Windows. See [the web](/docs/web) |
 | `server`, `server-linux-x64` and others | `tar.gz` | See [servers](/docs/servers) |
 
 Several targets are separated with a comma: `-t macos-arm64,android-arm64`. `-f` chooses formats for one run. `verx doctor -t TARGET` lists what is missing on your computer.
@@ -92,7 +93,7 @@ on:
   workflow_dispatch:
 jobs:
   app:
-    uses: opraying/verx-toolchain/.github/workflows/app.yml@v0.13.1
+    uses: opraying/verx-toolchain/.github/workflows/app.yml@v0.14.0
     permissions:
       contents: write
     with:
@@ -107,7 +108,7 @@ For other CI systems, install `verx` with the script from [getting started](/doc
 
 ## Limits
 
-- `verx pack -t web` is in preparation. See [the web](/docs/web).
+- `verx pack -t web` does not prerender pages. See [the web](/docs/web).
 - Verx does not upload to stores.
 - There is no universal binary for macOS and no Flatpak.
 

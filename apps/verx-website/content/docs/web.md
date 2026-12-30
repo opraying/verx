@@ -6,8 +6,33 @@ description: Run your app in the browser, with pages that are readable before th
 ---
 In a browser, a Verx app is a WebAssembly module that produces ordinary HTML and CSS. Text can be selected and searched, links are links, and screen readers work as on any other page. This website is a Verx app.
 
-> [!NOTE]
-> `verx build -t web` is in preparation. Until it is there, web builds are made with `scripts/web.py` in the repository of Verx, for an app that lies in its folder `apps/`. The commands below use the examples from there.
+## Build it
+
+```sh
+verx pack -t web --release
+```
+
+This writes the folder `dist/web/NAME`, which any host for static files can serve. An app from `verx new` has the package it needs in `cmd/web`; for an older app, copy it from a new one and add `"web": "cmd/web"` under `entry` in `verx.jsonc`.
+
+The linker `wasm-ld` has to be on your computer:
+
+| System | How to get it |
+| --- | --- |
+| macOS | `brew install lld` |
+| Linux | `clang` and `lld`, version 20 or later |
+| Windows | `winget install LLVM.LLVM`, version 23 or later |
+
+## Put it online
+
+The host has to answer every address without a file of its own with `index.html`, so that a link to a page inside the app works. Files in `f/` have their content in their address and can be cached forever, except `f/marks.json`.
+
+For Cloudflare, `verx` writes these rules for you:
+
+```sh
+verx pack -t web --release --for cloudflare
+```
+
+Then run `npx wrangler deploy` in the folder.
 
 ## Choose how to serve it
 
@@ -18,6 +43,9 @@ In a browser, a Verx app is a WebAssembly module that produces ordinary HTML and
 | Server-side rendering | Pages that depend on the user or on data that changes | A [server](/docs/servers) written in Blood |
 
 With the last two, visitors and search engines get readable HTML before the module has loaded.
+
+> [!NOTE]
+> `verx pack -t web` makes the first of them. Prerendering and splitting the module by page are done with `scripts/web.py` in the repository of Verx, for an app that lies in its folder `apps/`. The commands below use the examples from there.
 
 ```sh
 python3 scripts/web.py serve stories          # build, and open on this machine

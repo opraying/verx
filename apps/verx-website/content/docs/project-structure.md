@@ -105,8 +105,8 @@ Verx generates a name for each image in that folder, so a typo is a compile erro
 
 ```sh
 cd framework
-git fetch
-git checkout origin/main    # or the commit you want
+git fetch --tags
+git checkout v0.14.0        # the version you want
 cd ..
 blood pkg update
 blood check
