@@ -566,7 +566,7 @@ export class Page {
       else if (w.is === 'ScrollTo') this.#asks.scrollTo(w[0], w[1], w[2])
       else if (w.is === 'ScrollToRow') this.#toRow(w[0], w[1], f.lists)
       else if (w.is === 'Select') this.#asks.select(w[0], Number(w[1]), Number(w[2]))
-      else if (w.is === 'Scroll') { const at = this.dom.at.get(w[0]), [e, start] = at && pageOf(at) || [at, 0]; if (e && this.#lies(e)) jump(e, () => e.scrollTo({ left: fromStart(e, w[1]), behavior: w[2] === 2 ? 'auto' : 'instant' })); else if (e) jump(e, () => e.scrollTo({ top: start + w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })) }
+      else if (w.is === 'Scroll') { const at = this.dom.at.get(w[0]), [e, start] = at && pageOf(at) || [at, 0]; if (e && this.#lies(e)) jump(e, () => e.scrollTo({ left: fromStart(e, w[1]), behavior: w[2] === 2 ? 'auto' : 'instant' })); else if (e) { const was = e.scrollTop; jump(e, () => e.scrollTo({ top: start + w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })); this.#asks.went(w[0], e, w[2] === 2 ? start + w[1] : null, e.scrollTop - was) } }
       else if (w.is === 'Browse') this.#embeds.browse(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Film') this.#embeds.film(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Render') void render(this.ground.top, w[1], w[2], w[3], w[4]).then(got => this.poke({ is: 'Heard', 0: { is: 'Rendered', 0: w[0], 1: got } }))
@@ -589,7 +589,7 @@ export class Page {
     const uid = this.#asks.named(id), e = uid === undefined ? undefined : this.dom.at.get(uid)
     if (uid === undefined || !e) console.warn(`nothing has the id "${id}" to scroll`)
     else if (lists.includes(uid)) this.poke({ is: 'Rows', 0: uid, 1: to })
-    else if (to.is === 'End') jump(e, () => e.scrollTo({ top: e.scrollHeight, behavior: 'auto' }))
+    else if (to.is === 'End') this.#asks.toEnd(e)
     else console.warn(`"${id}" is no list, so it has no rows to scroll to`)
   }
 

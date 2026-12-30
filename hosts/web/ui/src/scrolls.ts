@@ -50,8 +50,13 @@ export class Scrolls {
     this.#goal = null
     const around = e.closest('.scroll')
     // The browser tells of it with the next frame, and by then the page may be left.
-    if (around) { jump(around, () => e.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'instant' })); this.#note(around) }
-    else e.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'instant' })
+    if (around instanceof HTMLElement) {
+      // Chrome 116 goes there smoothly all the same if the style says so, and whatever comes in between ends that on the way.
+      around.style.scrollBehavior = 'auto'
+      jump(around, () => e.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'instant' }))
+      around.style.scrollBehavior = ''
+      this.#note(around)
+    } else e.scrollIntoView({ block: 'start', inline: 'nearest', behavior: 'instant' })
   }
 
   get tops(): Tops { return Object.fromEntries(this.#tops) }
