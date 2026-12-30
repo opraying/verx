@@ -26,6 +26,7 @@
 - 横着滚的一排（封面、照片）：`ListOptions { horizontal: true, estimated: 宽 }`，行并排放，类名里要给高度；界面从右到左时从右边开始。组头、`reveal`、`near_end` 都照样。
 - 不要滚动条：滚动区或列表写 `scrollbar-none`，照样能滚。不会藏的平台上没有效果，会说一次（`Scene.problems`）。
 - 写错的类名没有效果，会说一次，像是打错一个字母的带上猜的那个：`there is no class "truncte", in "flex truncte". Is it "truncate"?`。最多说 50 个。
+- 看每次更新花了多久：`ui_inspect.times(mut u, "bottom-3 end-3")`，只在有人看的时候声明。最近 120 次，按看视图、算样式、排版、摆放、交给平台分开，还有最近三条 `Scene.problems`。这是我们自己占处理器的时间，不含系统把它显示出来的部分，不能当帧率看。不声明就什么也不量。自己画面板时用 `u.rounds()`。
 - 长列表旁边还有很多别的东西时，把列表那一段写进 `Component.part`，视图里写 `u.part(m, "staff")`。滚动补行时只跑这一段，不跑整个 `view`。
   - 它只拿得到模型和 `u`。外层 `with_state` 里的状态要搬进 part，或放进模型；外面也要看的，用 `give` 传下去。
   - 名字在一个视图里只能有一处，可以带编号：`"staff 12"`。
