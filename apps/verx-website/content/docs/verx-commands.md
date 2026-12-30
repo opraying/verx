@@ -63,7 +63,7 @@ verx dev -t ios-sim-arm64
 
 | Option | What it does |
 | --- | --- |
-| `-t`, `--target TARGET` | The system. The default is this computer |
+| `-t`, `--target TARGET` | The system, or `web`. The default is this computer |
 | `-d`, `--device ID` | A simulator or device, by name or id |
 | `--release` | Optimize |
 | `--once` | Build and open once, without waiting for changes |
@@ -104,6 +104,7 @@ verx pack -t macos-arm64 -f dmg --release
 | `-f`, `--format FORMAT` | Only this format |
 | `-o`, `--out DIR` | The output folder. The default is `dist` |
 | `--for cloudflare` | With `-t web`: also write the files that Cloudflare reads |
+| `--after URL` | With `-t web`: keep the files that open pages of the site at this address still need |
 | `--release` | Optimize |
 | `--no-timestamp` | Sign without Apple's time stamp. Such an app cannot be notarized |
 
