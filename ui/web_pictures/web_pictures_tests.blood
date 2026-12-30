@@ -1,0 +1,174 @@
+namespace ui_web_pictures
+
+const A: str = "https://a.example/x.png"
+
+fn heads(all: [(str, str)]) -> http.ClientHeaders { let h = http.ClientHeaders.new(); for (n, v) in all { try { h.append(n, v)? } catch { _ => {} } }; h }
+fn at(url: str, status: u16, all: [(str, str)], body: str) -> http.StubRoute { http.StubRoute.ok(.Get, .Url { url: url.clone() }, status, heads(all), std.bytes.of_str(body)) }
+fn to(url: str) -> http.StubRoute { at(A, 302u16, [("Location", url.clone())], "") }
+fn on(only: Option<Vec<str>>) -> ui_core.Remote { ui_core.Remote { url: A, only: only.clone() } }
+
+/// What the loader is told of one picture, run by itself: whether from a file, its bytes, and whether that is all. A node that asks stands for the window.
+fn told(from: ui_core.Remote) -> Vec<str> needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui_pictures.Threads, ui_pictures.Errands } {
+    let l: ui_pictures.Loader<u64> = ui_pictures.Loader.new()
+    if l.seat(1u32, .Address(from.clone())) == .Nothing { return ["refused"] }
+    let written: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    if ui_pictures.next_errand() is .Some(e) { run(e, written) }
+    let out: Vec<str> = []
+    for a in l.arrived() {
+        out.push(match a.source {
+            .FilePath(path) => { let text = std.sys.Fs.read_text(path) catch { _ => "?" }; "file $text" }
+            .RawBytes(b) => { let text = std.bytes.to_str(b) catch { _ => "?" }; "bytes $text" }
+            _ => "nothing"
+        })
+    }
+    l.close()
+    out
+}
+
+fn anew(name: str) -> str needs { std.sys.Fs, ui_pictures.Threads, ui_pictures.Errands } {
+    let shelf = "tmp/ui_web_pictures_$name"
+    std.sys.Fs.remove_tree("$shelf-web") ?? ()
+    ui_pictures.shelve_in(shelf)
+    ui_pictures.open_errands()
+    "$shelf-web"
+}
+
+test "how long an answer holds is what its server says" {
+    let now: u64 = 1_800_000_000_000
+    let date = ("Date", "Fri, 15 Jan 2027 08:00:00 GMT")
+    let all: Vec<(Vec<(str, str)>, u64, bool)> = [
+        ([("Cache-Control", "public, Max-Age=60")], 60_000u64, true)
+        ([("Cache-Control", "max-age=60"), ("Age", "20")], 40_000, true)
+        ([("Cache-Control", "max-age=60"), ("Age", "90")], 0, true)
+        ([("Cache-Control", "max-age=99999999999999999999")], YEAR, true)
+        ([("Cache-Control", "no-cache, max-age=60")], 0, true)
+        ([("Cache-Control", "max-age=60, no-store")], 0, false)
+        ([date.clone(), ("Expires", "Fri, 15 Jan 2027 08:01:00 GMT")], 60_000, true)
+        ([date.clone(), ("Expires", "0")], 0, true)
+        ([date.clone(), ("Last-Modified", "Fri, 15 Jan 2027 07:50:00 GMT")], 60_000, true)
+        ([date.clone(), ("Last-Modified", "Fri, 15 Jan 2021 07:50:00 GMT")], DAY, true)
+        ([], 0, true)
+    ]
+    for (said, ms, keep) in all {
+        let (until, stays) = lasts(heads(said), now)
+        assert (until - std.num.min(until, now), stays) == (ms, keep)
+    }
+}
+
+test "a picture is fetched once while it holds, and no address is written down" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, ui_pictures.Threads, ui_pictures.Errands, http.Client.Stub(http.ClientStubConfig { routes: [at(A, 200u16, [("Cache-Control", "max-age=600")], "one")] }) } {
+        let folder = anew("once")
+        assert told(on(.None)) == ["file one"] && told(on(.None)) == ["file one"] && http.ClientStubCtrl.request_count() == 1
+        // Another who may ask there has it too, and one who may not has nothing.
+        assert told(on(.Some(["a.example"]))) == ["file one"] && http.ClientStubCtrl.request_count() == 1
+        assert told(on(.Some(["b.example"]))) == ["refused"]
+        let all = std.sys.Fs.list(folder)?
+        assert all.len() == 2
+        for f in all { let text = std.sys.Fs.read_text("$folder/${f.name}")?; assert !f.name.contains("example") && !text.contains("example") && !text.contains("x.png") }
+        clear()
+        assert std.sys.Fs.list(folder)?.is_empty()
+        ui_pictures.close_errands()
+    }
+}
+
+test "an old one is shown until it is known whether it still holds" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, ui_pictures.Threads, ui_pictures.Errands, http.Client.Stub(http.ClientStubConfig { routes: [at(A, 200u16, [("Cache-Control", "no-cache"), ("ETag", "\"1\"")], "one")] }) } {
+        let folder = anew("old")
+        assert told(on(.None)) == ["file one"]
+        for (route, shown) in [
+            (at(A, 304u16, [("Cache-Control", "no-cache")], ""), "file one")
+            (http.StubRoute.err(.Get, .Any, .Cancelled), "file one")
+            (at(A, 503u16, [], "busy"), "file one")
+            (at(A, 200u16, [("Cache-Control", "no-cache"), ("ETag", "\"2\"")], "two"), "file two")
+        ] {
+            http.ClientStubCtrl.clear_routes()
+            http.ClientStubCtrl.add_route(route)
+            // Only the last that came is heard of here, as nobody looks in between.
+            assert told(on(.None)) == [shown.clone()]
+            let asked = http.ClientStubCtrl.requests()
+            assert asked[asked.len() - 1].headers.get("If-None-Match") == .Some("\"1\"")
+        }
+        assert std.sys.Fs.list(folder)?.len() == 2
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(at(A, 404u16, [], ""))
+        assert told(on(.None)) == ["nothing"] && std.sys.Fs.list(folder)?.is_empty()
+        ui_pictures.close_errands()
+    }
+}
+
+test "what is not to be kept is not on the disk" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, ui_pictures.Threads, ui_pictures.Errands, http.Client.Stub(http.ClientStubConfig { routes: [at(A, 200u16, [("Cache-Control", "no-store")], "one")] }) } {
+        let folder = anew("none")
+        assert told(on(.None)) == ["bytes one"] && !std.sys.Fs.exists(folder)?
+        // Nor any in an app that shelves none.
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(at(A, 200u16, [("Cache-Control", "max-age=600")], "two"))
+        ui_pictures.shelve_in("")
+        assert told(on(.None)) == ["bytes two"] && !std.sys.Fs.exists(folder)?
+        ui_pictures.close_errands()
+    }
+}
+
+/// What is shown of a picture whose address leads to another, whether that was asked, and how often anybody was. Then the same for one who may only ask the first.
+fn goes(first: http.StubRoute, only: Option<Vec<str>>) -> (Vec<str>, bool, u64, Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui_pictures.Threads, ui_pictures.Errands } {
+    provide { http.Client.Stub(http.ClientStubConfig { routes: [first.clone(), at("https://b.example/y.png", 200u16, [("Cache-Control", "max-age=600")], "there")] }) } {
+        let _ = anew("steps")
+        let shown = told(on(only))
+        let (went, count) = (http.ClientStubCtrl.requests().any({ r => r.url.contains("b.example") }), http.ClientStubCtrl.request_count())
+        http.ClientStubCtrl.clear_routes()
+        http.ClientStubCtrl.add_route(at(A, 404u16, [], ""))
+        let after = told(on(.Some(["a.example"])))
+        ui_pictures.close_errands()
+        (shown, went, count, after)
+    }
+}
+
+test "every step of the way is held to where the picture may come from" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.Tasks.Deterministic, ui_pictures.Threads, ui_pictures.Errands } {
+        let there = to("https://b.example/y.png")
+        assert goes(there, .None) == (["file there"], true, 2, ["nothing"])
+        assert goes(there, .Some(["a.example", "b.example"])) == (["file there"], true, 2, ["nothing"])
+        assert goes(there, .Some(["a.example"])) == (["nothing"], false, 1, ["nothing"])
+        assert goes(to("http://b.example/y.png"), .None) == (["nothing"], false, 1, ["nothing"])
+        // Round and round.
+        assert goes(to("/x.png"), .None) == (["nothing"], false, STEPS + 1, ["nothing"])
+    }
+}
+
+test "it goes on until it is cancelled, and then ends" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.tasks.PoolTasks, ui_pictures.Threads, ui_pictures.Errands, http.Client.Stub(http.ClientStubConfig { routes: [at(A, 200u16, [("Cache-Control", "no-store")], "one")] }) } {
+        let _ = anew("serve")
+        let seen = 0
+        scope {
+            let pictures = fork { serve(3) }
+            let l: ui_pictures.Loader<u64> = ui_pictures.Loader.new()
+            let _ = l.seat(1u32, .Address(on(.None)))
+            for _ in 0..500 {
+                seen += l.arrived().len()
+                if seen > 0 { break }
+                std.tasks.sleep(std.time.millis(10)) catch { _ => {} }
+            }
+            l.close()
+            std.tasks.Task.cancel(move pictures)
+        }
+        assert seen == 1
+    }
+}
+
+test "with too many the ones that were of no use for longest go" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, ui_pictures.Threads, ui_pictures.Errands } {
+        let folder = anew("many")
+        let now = wall()
+        for i in 0u64..10 {
+            let url = "https://a.example/$i"
+            let bytes = std.Vec.zeroed_u8(100)
+            assert store(folder, url, About { body: "${sum(url)}-0123456789abcdef", until: 0, used: now - i * 1000, from: sum(url), places: [sum("a.example")] }, bytes)
+        }
+        sweep(folder, 1000)
+        assert std.sys.Fs.list(folder)?.len() == 20
+        sweep(folder, 900)
+        for i in 0u64..10 { assert (read(folder, ui_core.Remote { url: "https://a.example/$i" }) is .Some(_)) == (i < 6) }
+        assert std.sys.Fs.list(folder)?.len() == 12
+        ui_pictures.close_errands()
+    }
+}
