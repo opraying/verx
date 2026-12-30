@@ -56,7 +56,7 @@ await run(b, {
   },
   'an address that ends in the name of a heading is there before the app, and stays there': async () => {
     await b.tell('Page.navigate', { url: url + 'docs/fx' }); await at('/docs/fx')
-    const id = await js("[...document.querySelectorAll('#app [id*="?at="]')][3].id"), top = `document.getElementById(${JSON.stringify(id)}).getBoundingClientRect().top`
+    const id = await js(`[...document.querySelectorAll('#app [id*="?at="]')][3].id`), top = `document.getElementById(${JSON.stringify(id)}).getBoundingClientRect().top`
     const { identifier } = await b.tell('Page.addScriptToEvaluateOnNewDocument', { source: 'const get = fetch; const wait = new Promise(done => { window.let_go = done }); window.fetch = (...a) => wait.then(() => get(...a))' })
     await b.tell('Page.navigate', { url: 'about:blank' }); await b.tell('Page.navigate', { url: `${url}docs/fx#${encodeURIComponent(id)}` })
     await until(`location.pathname === '/docs/fx' && document.getElementById(${JSON.stringify(id)}) && !window.ui_web`); await sleep(300)
