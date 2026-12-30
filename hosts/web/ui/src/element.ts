@@ -104,7 +104,7 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   if (tag === 'button') { a.type = 'button'; if (p.disabled) a.disabled = '' }
   if (tag === 'a') { const to = safeUrl(text(p.value) || text(p.source)); if (to) { a.href = c.href(to); a.rel = 'noopener noreferrer'; if (p.__current && to.includes('#')) a['aria-current'] = 'location' } }
   if (tag === 'input') input(n, a)
-  if (tag === 'textarea') { a.value = text(p.value); a.placeholder = text(p.placeholder); a.rows = num(number(p.__rows) || 3); if (p.disabled) a.disabled = '' }
+  if (tag === 'textarea') { a.value = text(p.value); a.placeholder = text(p.placeholder); a.rows = num(number(p.__rows) || 3); if (p.disabled) a.disabled = ''; if (p.__read_only) a.readonly = '' }
   if (tag === 'progress' && !p.indeterminate) { a.value = num(number(p.num_value)); a.max = num(number(p.max) || 1) }
   if (n.kind === 'menu_button') a['aria-haspopup'] = 'menu'
   if (n.kind === 'segmented') { a.role ??= 'radiogroup'; spec.kids = segments(n); return [spec] }
@@ -293,6 +293,7 @@ function input(n: Node, a: Record<string, string>) {
   if (a.type === 'checkbox') { if (n.kind === 'switch') a.role = 'switch'; if (p.checked) a.checked = ''; return }
   if (a.type === 'range') { a.min = num(number(p.min)); a.max = num(number(p.max)); a.step = p.step ? num(number(p.step)) : 'any'; a.value = num(number(p.num_value)); return }
   a.value = text(p.value)
+  if (p.__read_only) a.readonly = ''
   if (p.placeholder) a.placeholder = text(p.placeholder)
   if (keys && keys !== 'text') a.inputmode = keys
   if (enter && enter !== 'enter') a.enterkeyhint = enter

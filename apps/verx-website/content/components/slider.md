@@ -3,7 +3,7 @@ title: Slider
 group: Choices
 order: 8
 description: Sets a value by dragging, with steps, ticks and units.
-symbol: ui_kit.slider
+symbol: ui_kit.slider, ui_kit.slider_dragged
 options: ui_kit.Slider, ui_kit.Tick
 related: range-slider, number-input, progress
 ---
@@ -25,6 +25,20 @@ The thumb snaps to a tick when it comes near.
 
 ```blood live slider_balance
 ```
+
+## When the user lets go
+
+`slider` returns every value on the way. To save or send only the last one, use `slider_dragged`: it answers `.To(value)` while the user drags, and `.Done(value)` once at the end, also after a key.
+
+```blood
+match ui_kit.slider_dragged(mut u, s.volume, ui_kit.Slider { label: "Volume" }) {
+    .Some(.To(x)) => s.volume = x
+    .Some(.Done(x)) => { s.volume = x; msg = .Some(.Save) }
+    .None => {}
+}
+```
+
+`range_slider_dragged`, `color_picker_dragged` and `color_field_dragged` do the same.
 
 ## Keyboard and accessibility
 
