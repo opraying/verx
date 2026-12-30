@@ -116,8 +116,11 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
       if (own.srcset) a.srcset = own.srcset
     }
     const from = own ? own.src : typeof p.photo === 'number' || typeof p.photo === 'bigint' ? c.photo(BigInt(p.photo)) : /^(https?|data:image\/(png|jpeg|gif|webp|avif)[;,])/i.test(text(p.image_source)) ? text(p.image_source) : null
-    if (from) a.src = from
-    else if (p.image_source) c.skipped(`the picture ${text(p.image_source).slice(0, 60)}`)
+    if (from) {
+      // Another site is not told which page shows its picture.
+      if (from === text(p.image_source)) a.referrerpolicy = 'no-referrer'
+      a.src = from
+    } else if (p.image_source) c.skipped(`the picture ${text(p.image_source).slice(0, 60)}`)
     a.alt = text(p['aria-label'])
     return [spec]
   }
