@@ -17,6 +17,8 @@ related: select, token-input, command-palette
 ```blood live combobox_several
 ```
 
+`combobox_with` lets your app draw the rows, as `select_with` does in a [Select](/docs/components/select).
+
 ## Options from a server
 
 `combobox_remote` asks your app for rows. It answers `.Asked(words)` when typing pauses. Fetch the rows, set `state` to `.Waiting` meanwhile, then pass them with `.Rows`.
