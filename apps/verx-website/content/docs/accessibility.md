@@ -66,6 +66,20 @@ pub fn status(mut u: ui.Ui, count: u64) {
 
 Toasts, validation errors in forms and progress from `ui_kit` are announced already.
 
+## Where a screen reader goes
+
+On iPhone and iPad VoiceOver goes along when the page changes:
+
+| When | VoiceOver goes to |
+| --- | --- |
+| A dialog opens | The first thing in it, so put the title first. If a field in it gets the keyboard, that field |
+| A popover opens | The same, but not while the user types in a field outside of it, and not for a hint |
+| The dialog or popover closes | Where it was before |
+| A page of the [navigation](/docs/navigation) opens or closes | Where iOS puts it: the new page, and back |
+| Your app sets the focus, with `u.autofocus(true)` for example | That element. When a dialog opens at the same time, the dialog goes first |
+
+Two fingers that draw a Z close what is open, or go back a page. Every dialog and popover has to handle being closed anyway, so there is nothing to add.
+
 ## Support the keyboard
 
 - Everything that can be pressed must be reachable with Tab. `u.button`, `u.pressable` and the links in `u.linked_text` are; a container with `u.pressed()` is not.

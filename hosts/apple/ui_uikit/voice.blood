@@ -1,0 +1,111 @@
+/// Where VoiceOver goes when the page changes under it. The pages of a `page_stack` and sheets are the system's own, which tells of them itself; a
+/// dialog, a popover and what the app gives the focus are plain views to it. The rules:
+///
+/// 1. A dialog opens: to the first thing in it, or to the field in it that has the keyboard.
+/// 2. A popover opens: the same, unless somebody types in a field outside of it, as with suggestions, or it is only a hint.
+/// 3. The last of them closes: back to where VoiceOver was before it opened, if that is still there.
+/// 4. The app gives something the focus: there. When 1 or 2 is at the same time, that goes first, so that the title is not passed over.
+namespace ui_uikit
+
+/// A dialog or popover that is open, and where VoiceOver was before.
+@derive(Copy)
+struct Cover { node: u32, raw: objc.Ref, dialog: bool, from: Option<Heard> = .None }
+
+/// A node as it was: the number is used again after it is gone, the view is not the same then.
+@derive(Copy, Eq)
+struct Heard { node: u32, raw: objc.Ref }
+
+/// `covers` as of the last turn, the front one last; the nodes that are dialogs; what the app gave the focus since.
+struct Voice { covers: Vec<Cover> = [], dialogs: Vec<u32> = [], asked: Option<Heard> = .None, led: Option<Heard> = .None }
+
+/// To the first thing in `Into`, or to `Onto` itself. `all`: much of the screen is another one.
+@derive(Copy, Eq)
+enum Lead { Into(Heard, bool), Onto(Heard, bool) }
+
+/// `now` are the covers there are, `at` is where VoiceOver is, `typing` the one with the field that has the keyboard, or `ROOT` for one in none.
+fn Voice.step(mut v: Voice, now: [Cover], at: Option<Heard>, typing: Option<u32>) -> Option<Lead> {
+    let asked = std.mem.replace(mut v.asked, .None)
+    let (left, back): (Option<bool>, Option<Heard>) = (.None, .None)
+    // From the front one on: of several that go at once the lowest knows the way back.
+    while !v.covers.is_empty() {
+        let c = v.covers[v.covers.len() - 1]
+        if now.any({ n => n.node == c.node && n.raw == c.raw }) { break }
+        v.covers.truncate(v.covers.len() - 1)
+        left = .Some(c.dialog || (left ?? false))
+        back = c.from
+    }
+    v.covers.retain({ c => now.any({ n => n.node == c.node && n.raw == c.raw }) })
+    let into: Option<Cover> = .None
+    for n in now {
+        if v.covers.any({ c => c.node == n.node && c.raw == n.raw }) { continue }
+        let aside = !n.dialog && typing is .Some(t) && t != n.node
+        // Somebody who types goes on with it, before and after.
+        v.covers.push(Cover { node: n.node, raw: n.raw, dialog: n.dialog, from: if aside { .None } else if back is .Some(_) { back } else { at } })
+        if !aside { into = .Some(n) }
+    }
+    if into is .Some(c) { return .Some(.Into(Heard { node: c.node, raw: c.raw }, c.dialog)) }
+    if asked is .Some(a) { return if at == asked && left is .None { .None } else { .Some(.Onto(a, left ?? false)) } }
+    if left is .Some(all) && back is .Some(b) { return .Some(.Onto(b, all)) }
+    .None
+}
+
+/// The app gives `node` the focus. A field that gets the keyboard has VoiceOver by that already.
+fn UIKitHost.ask_voice(mut h: UIKitHost, node: u32) {
+    let v = h.views[node.to_u64()]
+    if v.role != .Field && v.role != .Area { h.voice.asked = .Some(Heard { node, raw: v.raw }) }
+}
+
+fn UIKitHost.mark_dialog(mut h: UIKitHost, node: u32, on_now: bool) {
+    h.voice.dialogs.retain({ n => n != node })
+    if on_now { h.voice.dialogs.push(node) }
+}
+
+/// After a turn, when all has its place.
+fn UIKitHost.lead_voice(mut h: UIKitHost) needs { Kit } {
+    if h.voice.dialogs.is_empty() && h.panes.is_empty() && h.voice.covers.is_empty() && h.voice.asked is .None { return }
+    let now: Vec<Cover> = []
+    for n in h.voice.dialogs { let raw = h.views[n.to_u64()].raw; if in_window(raw) { now.push(Cover { node: n, raw, dialog: true }) } }
+    for p in h.panes { if !p.hint && !p.leaving { now.push(Cover { node: p.node, raw: h.views[p.node.to_u64()].raw, dialog: false }) } }
+    let field = h.field_with_keys()
+    let typing: Option<u32> = match field {
+        .Some(field) => {
+            let held: u32 = ui_host.ROOT
+            for c in now { if field.to<uikit.UiView>().is_descendant_of_view(c.raw.to<uikit.UiView>()) { held = c.node } }
+            .Some(held)
+        }
+        .None => .None
+    }
+    let .Some(to) = h.voice.step(now, h.heard_now(), typing) else { return }
+    let (who, all, what) = match to {
+        .Onto(who, all) => (who, all, who.raw)
+        .Into(who, all) => (who, all, if typing == .Some(who.node) { field ?? who.raw } else { first_heard(who.raw.to<uikit.UiView>()) ?? who.raw })
+    }
+    let v = h.views[who.node.to_u64()]
+    if !v.live || v.raw != who.raw || !in_window(who.raw) { return }
+    let on = if what == v.raw && v.role.is_control() { v.control } else { what }
+    h.voice.led = .Some(Heard { node: who.node, raw: on })
+    uikit.ui_accessibility_post_notification(if all { uikit.ui_accessibility_screen_changed_notification() } else { uikit.ui_accessibility_layout_changed_notification() }, .Some(on.to<foundation.NsObject>()))
+}
+
+/// The field with the keyboard. `focused` has it only a turn after it was given.
+fn UIKitHost.field_with_keys(h: UIKitHost) -> Option<objc.Ref> needs { Kit } {
+    for v in h.views { if v.live && (v.role == .Field || v.role == .Area) && v.control.to<uikit.UiResponder>().is_first_responder() { return .Some(v.control) } }
+    .None
+}
+
+/// The node VoiceOver, or another such help, is at.
+fn UIKitHost.heard_now(h: UIKitHost) -> Option<Heard> needs { Kit } {
+    let at = kept_some(uikit.ui_accessibility_focused_element(.None))?.handle()
+    for i in 0..h.views.len() { let v = h.views[i]; if v.live && (v.raw == at || v.control == at) { return .Some(Heard { node: i.to_u32(), raw: v.raw }) } }
+    .None
+}
+
+/// The first thing in `view` that VoiceOver stops at.
+fn first_heard(view: uikit.UiView) -> Option<objc.Ref> needs { Kit } {
+    let on = view.handle().to<foundation.NsObject>()
+    if view.is_hidden() || uikit.ns_object_accessibility_elements_hidden(on) { return .None }
+    if uikit.ns_object_is_accessibility_element(on) { return .Some(view.handle()) }
+    let all = kept(view.subviews())
+    for i in 0..all.count() { if first_heard(kept(all.object_at_index(i)).handle().to<uikit.UiView>()) is .Some(found) { return .Some(found) } }
+    .None
+}
