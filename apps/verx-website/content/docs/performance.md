@@ -47,11 +47,11 @@ These are the times of one update on an Apple M1 Max, in milliseconds: the media
 | The same, scrolled by a whole screen | 1.1 | 0.3 | 0.2 | 0.5 |
 | Table of 10,000 rows and 8 columns, scrolled by one row | 0.7 | 0.5 | 0.0 | 0.1 |
 | The same, scrolled by a whole screen | 2.6 | 0.8 | 0.4 | 1.0 |
-| Markdown that arrives word by word, from the start | 0.1 | 0.1 | 0.0 | 0.0 |
-| The same after 8 KB | 0.9 | 0.7 | 0.0 | 0.1 |
-| The same after 32 KB | 4.0 | 2.7 | 0.1 | 0.4 |
+| Markdown that arrives word by word, from the start | 0.1 | 0.0 | 0.0 | 0.0 |
+| The same after 8 KB | 0.4 | 0.2 | 0.0 | 0.1 |
+| The same after 32 KB | 1.9 | 0.9 | 0.1 | 0.4 |
 
-Text that arrives in `markdown_page` is parsed again with every change, so the time grows with its length. Give each message of a conversation a `markdown_page` of its own: those that do not change are not parsed again.
+When text arrives in `markdown_page`, only its last part is parsed again. Finding the parts and placing what is on the page still take longer the more text there is, so give each message of a conversation a `markdown_page` of its own. A text that names the target of a link within a list or a quote, as in `> [a]: https://…`, is parsed as a whole.
 
 To measure this on your computer, run `blood run --release probes/rounds` in the repository of Verx, several times and with nothing else running.
 

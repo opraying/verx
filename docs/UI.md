@@ -40,6 +40,7 @@
 - 长列表用 `u.list(ui.ListOptions {}, 行数, 类名, { i => key }) { mut u, i => … }`，只声明看得见的行和前后各一屏。
 - 列表上面有图、下面还有别的，要一起滚：外面写 `u.scroll`，列表写 `ListOptions { in_page: true }`。一页里可以有几个；组头吸在页面顶端，`reveal` 滚的是页面，`near_end` 说的是这个列表快完了。这时 `follow_end` 和 `inverted` 不起作用。
 - 横着滚的一排（封面、照片）：`ListOptions { horizontal: true, estimated: 宽 }`，行并排放，类名里要给高度；界面从右到左时从右边开始。组头、`reveal`、`near_end` 都照样。
+- 表格里选一块单元格：`ui_kit.Table { cells: true }`，鼠标拖、Shift 加方向键或点按，Cmd+A 全选。Cmd+C 回答 `.CopyCells { text, html }`，应用用 `caps/clipboard` 的 `Clip { text, html }` 放进剪贴板，表格软件和邮件都认。格子里的字原样复制，`=`、`+`、`-`、`@` 开头的在表格软件里会当公式，别人写的内容要自己先处理。几列上面共用一个名字：`Column.over`。
 - 行往旁边一拖露出按钮：`ui_kit.swipe_row`，整个列表共用一个 `ui_kit.Swiped`，开一行就关上另一行；`full: true` 时拖过六成直接做最外面那个。同样的动作也在右键菜单里，VoiceOver 和 TalkBack 在行上直接列出来。
 - `u.haul` 的东西要由应用移动：写 `u.hauled_to(x, y)`，值变了才移，用户拿着时不动。
 - 不要滚动条：滚动区或列表写 `scrollbar-none`，照样能滚。不会藏的平台上没有效果，会说一次（`Scene.problems`）。
