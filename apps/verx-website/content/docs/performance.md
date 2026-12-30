@@ -29,7 +29,31 @@ pub fn meter(mut u: ui.Ui) {
 | `last_ops` | High after a small change: rows have no keys, or a value changes that nobody sees |
 | `nodes` | Thousands: a long list is not virtualized |
 
+To see where the time goes, declare `ui_inspect.times` as the last thing in your window while you work. It shows the last 120 updates, divided into your view, styles, layout, placing and the controls of the system. The time that the system needs to bring the result to the screen is not included, so it is not a frame rate.
+
+```blood
+if m.times { ui_inspect.times(mut u, "bottom-3 end-3") }
+```
+
 The profiler of your system works as well: Instruments on a Mac, Android Studio's profiler, or the performance panel of a browser.
+
+## What to expect
+
+These are the times of one update on an Apple M1 Max, in milliseconds: the median of 120 updates in a release build, without a window or controls of the system. Other programs were running, so each row is from the fastest of five runs. A frame at 60 Hz has 16.7 ms, one at 120 Hz has 8.3 ms.
+
+| Page | Update | View | Styles | Layout |
+| --- | --: | --: | --: | --: |
+| List of 10,000 rows, scrolled by one row | 0.3 | 0.1 | 0.0 | 0.1 |
+| The same, scrolled by a whole screen | 1.1 | 0.3 | 0.2 | 0.5 |
+| Table of 10,000 rows and 8 columns, scrolled by one row | 0.7 | 0.5 | 0.0 | 0.1 |
+| The same, scrolled by a whole screen | 2.6 | 0.8 | 0.4 | 1.0 |
+| Markdown that arrives word by word, from the start | 0.1 | 0.1 | 0.0 | 0.0 |
+| The same after 8 KB | 0.9 | 0.7 | 0.0 | 0.1 |
+| The same after 32 KB | 4.0 | 2.7 | 0.1 | 0.4 |
+
+Text that arrives in `markdown_page` is parsed again with every change, so the time grows with its length. Give each message of a conversation a `markdown_page` of its own: those that do not change are not parsed again.
+
+To measure this on your computer, run `blood run --release probes/rounds` in the repository of Verx, several times and with nothing else running.
 
 ## Virtualize long lists
 
