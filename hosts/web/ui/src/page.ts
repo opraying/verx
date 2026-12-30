@@ -558,7 +558,7 @@ export class Page {
       else if (w.is === 'ScrollTo') this.#asks.scrollTo(w[0], w[1], w[2])
       else if (w.is === 'ScrollToRow') this.#toRow(w[0], w[1], f.lists)
       else if (w.is === 'Select') this.#asks.select(w[0], Number(w[1]), Number(w[2]))
-      else if (w.is === 'Scroll') { const at = this.dom.at.get(w[0]), [e, start] = at && pageOf(at) || [at, 0]; if (e) jump(e, () => e.scrollTo({ top: start + w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })) }
+      else if (w.is === 'Scroll') { const at = this.dom.at.get(w[0]), [e, start] = at && pageOf(at) || [at, 0]; if (e && this.#lies(e)) jump(e, () => e.scrollTo({ left: fromStart(e, w[1]), behavior: w[2] === 2 ? 'auto' : 'instant' })); else if (e) jump(e, () => e.scrollTo({ top: start + w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })) }
       else if (w.is === 'Browse') this.#embeds.browse(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Film') this.#embeds.film(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Render') void render(this.ground.top, w[1], w[2], w[3], w[4]).then(got => this.poke({ is: 'Heard', 0: { is: 'Rendered', 0: w[0], 1: got } }))
@@ -601,12 +601,14 @@ export class Page {
     else if (m.answer && (key === null || this.#jobs.has(key!))) this.poke({ is: 'Worked', 0: m.answer })
   }
 
+  /** A list that scrolls sideways: all that is told of its scroll counts from where it begins. */
+  #lies(e: Element): boolean { return this.dom.specOf(e)?.node?.props.horizontal === true }
   #sight(): GuestUiSight {
     const seen = this.#watched.flatMap(uid => {
       const e = this.dom.at.get(uid)
       if (!e) return []
       const inner = e.clientHeight, page = this.#rowed.has(uid) && !e.classList.contains('scroll') ? pageOf(e) ?? [this.dom.root, boxIn(e, this.dom.root).y] as const : null
-      const [s, start] = page ?? [e, 0], offset = s.scrollTop - start
+      const [s, start] = page ?? [e, 0], offset = this.#lies(e) ? fromStart(e, e.scrollLeft) : s.scrollTop - start
       // Without what a transform does to it, as the app reckons.
       const { width, height } = e instanceof HTMLElement ? sizeOf(e) : e.getBoundingClientRect()
       const seen = [{ uid, width, height, inner, offset, goal: null, smooth: false, end: e.scrollTop + inner >= e.scrollHeight - 1, near: isNear(e) }]
@@ -670,6 +672,8 @@ export function ended(why: string, on: HTMLElement) {
   on.append(said)
 }
 
+/** From right to left a browser counts below 0. */
+const fromStart = (e: Element, x: number) => getComputedStyle(e).direction === 'rtl' ? -x : x
 /** With the parts of a pixel that `offsetWidth` leaves out. */
 function sizeOf(e: HTMLElement): { width: number, height: number } {
   const box = e.getBoundingClientRect()

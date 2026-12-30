@@ -24,6 +24,7 @@
 - 定时器错过的次数不补。
 - 长列表用 `u.list(ui.ListOptions {}, 行数, 类名, { i => key }) { mut u, i => … }`，只声明看得见的行和前后各一屏。
 - 列表上面有图、下面还有别的，要一起滚：外面写 `u.scroll`，列表写 `ListOptions { in_page: true }`。一页里可以有几个；组头吸在页面顶端，`reveal` 滚的是页面，`near_end` 说的是这个列表快完了。这时 `follow_end` 和 `inverted` 不起作用。
+- 横着滚的一排（封面、照片）：`ListOptions { horizontal: true, estimated: 宽 }`，行并排放，类名里要给高度；界面从右到左时从右边开始。组头、`reveal`、`near_end` 都照样。
 - 不要滚动条：滚动区或列表写 `scrollbar-none`，照样能滚。Linux、安卓、Windows 还没有做，写了没有效果。
 - 长列表旁边还有很多别的东西时，把列表那一段写进 `Component.part`，视图里写 `u.part(m, "staff")`。滚动补行时只跑这一段，不跑整个 `view`。
   - 它只拿得到模型和 `u`。外层 `with_state` 里的状态要搬进 part，或放进模型；外面也要看的，用 `give` 传下去。
@@ -197,7 +198,7 @@ if u.scrolling() is .Some(s) { if s.going { … } else { msg = .Some(.KeepPlace(
 
 **直接放在 `u.scroll` 里的东西不会被压扁**，该多高就多高，不用写 `shrink-0`；放不下就滚动。窗口里和网页里一样。
 
-**滚动时视图不一定重跑。** 只有视图问过的东西变了才重跑：列表要露新行，`u.at_end()`、`u.near_end()`、`u.top_header()`（带组头的列表停在哪一组）变了，或者写了 `u.scrolled()`。所以别指望靠滚动顺带更新视图里直接读的时钟、随机数；要按时更新的，写 `u.every()`。
+**滚动时视图不一定重跑。** 只有视图问过的东西变了才重跑：列表要露新行，`u.at_end()`、`u.near_end()`、`u.near_start()`、`u.top_header()`（带组头的列表停在哪一组）、`u.visible_rows()`（看得见第几行到第几行，每滚过一行就变，所以和列表一起放进 `u.part`）变了，或者写了 `u.scrolled()`。所以别指望靠滚动顺带更新视图里直接读的时钟、随机数；要按时更新的，写 `u.every()`。
 
 ## 放大、缩小
 

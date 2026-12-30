@@ -17,7 +17,8 @@ export function scrollAround(e: Element): HTMLElement | null { const s = e.paren
 export function pageOf(e: Element): [HTMLElement, number] | null {
   if (e.classList.contains('scroll')) return null
   let s = scrollAround(e)
-  while (s && !/auto|scroll/.test(getComputedStyle(s).overflowY)) s = scrollAround(s)
+  // A shelf that only goes sideways is passed over.
+  while (s && (!/auto|scroll/.test(getComputedStyle(s).overflowY) || s.scrollWidth > s.clientWidth && s.scrollHeight <= s.clientHeight)) s = scrollAround(s)
   return s && [s, boxIn(e, s).y]
 }
 
