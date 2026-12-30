@@ -32,6 +32,7 @@
   - 大小按点数声明，文件没读到之前就占好位置；用哪个倍数的文件由屏幕决定，换屏幕会跟着换。
   - 应用在窗口上说文件在哪里：`app.scene.assets = ui_host.Assets.read(文件夹, assets.json 的内容)?`。没有的名字不显示，`u.arrived()` 得到 `.Failed`，`Scene.problems` 记一句。
   - guest 只有名字，看不到路径；`Rights.none()` 的 guest 也能用。
+  - `object-cover` 切掉哪边由 `object-top`、`object-[25%_75%]` 这些类决定，各平台都一样；人像多用 `object-top`。苹果上的视频仍然居中。
   - `object-none` 和 `object-scale-down` 还按文件的像素算，用了 `@2x` 的文件会偏大，先别用在这里。
 - 按键如果带来了消息或改了状态，就算用掉了，不再往外传；其他情况要自己调用 `u.take()`。
 - 快捷键写 `"cmd+shift+s"`，修饰键顺序随意。声明了两个一样的，后声明的收到，所以对话框会盖住页面。不带 cmd、ctrl、alt 的键只有在没有焦点时才当快捷键。
