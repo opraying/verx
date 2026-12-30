@@ -1227,9 +1227,9 @@ export function takeWebgpuFrame(r: Reader): WebgpuFrame { return { owner: r.u64(
 export function putWebgpuFrame(w: Writer, x: WebgpuFrame) { w.u64(x.owner); w.many(x.setup, x => putWebgpuOp(w, x)); w.many(x.commands, x => putWebgpuCommand(w, x)); w.bool(x.going); w.bool(x.opaque) }
 
 // guest_ui.Order
-export interface GuestUiOrder { key: string, work: Uint8Array, after: bigint }
-export function takeGuestUiOrder(r: Reader): GuestUiOrder { return { key: r.str(), work: r.bytes(), after: r.i64() } }
-export function putGuestUiOrder(w: Writer, x: GuestUiOrder) { w.str(x.key); w.bytes(x.work); w.i64(x.after) }
+export interface GuestUiOrder { key: string, work: Uint8Array, after: bigint, lasts: boolean }
+export function takeGuestUiOrder(r: Reader): GuestUiOrder { return { key: r.str(), work: r.bytes(), after: r.i64(), lasts: r.bool() } }
+export function putGuestUiOrder(w: Writer, x: GuestUiOrder) { w.str(x.key); w.bytes(x.work); w.i64(x.after); w.bool(x.lasts) }
 
 // ui_host.Feel
 const namesUiHostFeel = ['Selection', 'Tap', 'Success', 'Warning', 'Failure'] as const
@@ -2522,10 +2522,12 @@ export function putPadsShake(w: Writer, x: PadsShake) { w.f64(x.rumble); w.f64(x
 // guest_ui.Pages. What fails throws `Failed` with the value.
 export interface GuestUiPages {
   call(what: GuestUiCall): GuestUiSaid | Promise<GuestUiSaid>
+  say(msg: Uint8Array): boolean | Promise<boolean>
 }
 export function answersGuestUiPages(s: GuestUiPages): Array<Answers> {
   return [
-    { id: 0xbbb9dfb4d0e67762n, name: 'guest_ui.Pages.call', answer: (r, beside) => { const a = [takeGuestUiCall(r)] as const; return told(() => s.call(...a), (w, x) => putGuestUiSaid(w, x)) } },
+    { id: 0xe230fcb522f1feb7n, name: 'guest_ui.Pages.call', answer: (r, beside) => { const a = [takeGuestUiCall(r)] as const; return told(() => s.call(...a), (w, x) => putGuestUiSaid(w, x)) } },
+    { id: 0x83630cf490e17cefn, name: 'guest_ui.Pages.say', answer: (r, beside) => { const a = [r.bytes()] as const; return told(() => s.say(...a), (w, x) => w.bool(x)) } },
   ]
 }
 

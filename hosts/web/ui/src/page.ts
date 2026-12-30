@@ -129,6 +129,8 @@ export class Page {
   readonly history: History
   chords: UiHostChord[] = []
   readonly #waiting = new Map<number, string | null>()
+  /** The work that waits until the app has what it said. */
+  #saying: number[] = []
   #asked = 0
   /** It wanted what is not loaded yet, and is as it was before. All that happens is kept until then. */
   stands = false
@@ -297,8 +299,15 @@ export class Page {
         this.turns.push(performance.now() - began)
       }
     } catch (e) { this.#end(e) } finally { this.#busy = waits }
-    if (!waits) { if (this.#taken) this.history.taken(); this.history.follow(); this.history.shown() }
+    if (!waits) { if (this.#taken) this.history.taken(); this.history.follow(); this.history.shown(); this.#hears() }
     return heard
+  }
+  /** The app had its turn with all that work said, and that may go on. Not after it is drawn: in a page that nobody looks at that is never. */
+  #hears() {
+    if (!this.#saying.length || this.stands) return
+    // More came in the last round. Somebody has to go on with it, for whoever said it waits.
+    if (this.#pokes.length) { setTimeout(() => this.poke()); return }
+    for (const heard of this.#saying.splice(0)) this.#work.tell({ heard })
   }
   /** The number of the tree that is here, by which the app may say only what is new in it. */
   #tree_is = 0n
@@ -558,7 +567,7 @@ export class Page {
       if (this.#jobs.has(j.key)) continue
       const said = this.#late.about(j.key)
       if (said || this.#late.does(j.key)) { this.#jobs.set(j.key, 0); this.#served.set(j.key, j.work); if (said) this.#came(said) }
-      else this.#jobs.set(j.key, setTimeout(() => this.#ask(j.work, j.key), Number(j.after) / 1e6))
+      else this.#jobs.set(j.key, setTimeout(() => this.#ask(j.work, j.key, j.lasts), Number(j.after) / 1e6))
     }
     for (const w of f.once) this.#ask(w, null)
     for (const w of f.wishes) {
@@ -593,15 +602,16 @@ export class Page {
     else console.warn(`"${id}" is no list, so it has no rows to scroll to`)
   }
 
-  #ask(work: Uint8Array, key: string | null) {
+  #ask(work: Uint8Array, key: string | null, lasts = false) {
     this.#waiting.set(++this.#asked, key)
-    this.#work.tell({ id: this.#asked, work })
+    this.#work.tell({ id: this.#asked, work, lasts })
   }
   /** The app waits for an answer that does not come any more, and does not know: so the user has to. */
   #failed(why: string) { console.error(why); told(this.#over, FAILED) }
-  #worked(m: { id: number, answer?: Uint8Array | null, failed?: string }) {
+  #worked(m: { id: number, said?: Uint8Array, answer?: Uint8Array | null, failed?: string }) {
     // It was stopped, and answered before it heard that.
     if (!this.#waiting.has(m.id)) return
+    if (m.said) { this.#saying.push(m.id); this.poke({ is: 'Worked', 0: m.said }); return }
     const key = this.#waiting.get(m.id)
     this.#waiting.delete(m.id)
     if (m.failed) this.#failed(`work ${key ?? ''}: ${m.failed}`)
@@ -650,7 +660,7 @@ export class Page {
 }
 
 /** What work.ts says. */
-export type Told = { id: number, answer?: Uint8Array | null, failed?: string } | { keeps: true } | { wants: number, kit?: boolean } | Scouted
+export type Told = { id: number, said?: Uint8Array, answer?: Uint8Array | null, failed?: string } | { keeps: true } | { wants: number, kit?: boolean } | Scouted
 
 const FAILED = 'Something this page was doing has failed and does not go on. Load the page again.'
 const OLD = 'This browser is too old for this page: some of it may be missing or look wrong. It takes Safari 18, Chrome 116, Edge 116, Firefox 128 or a later one.'

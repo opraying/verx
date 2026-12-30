@@ -11,6 +11,9 @@ pub struct Job<Cmd> {
     pub cmd: Cmd
     /// The delay before it starts. A job that is removed before that never runs.
     pub after: std.time.Duration = std.time.millis(0)
+    /// For a job that goes on for as long as it is listed, such as a connection to a server. It takes no place from the
+    /// others, and a server that renders pages leaves it to the browser.
+    pub lasts: bool = false
 }
 
 /// Tells a job to stop. Unlike the token of a `CancelSource`, waiting for it also ends when the
@@ -43,11 +46,14 @@ fn Stop.around<R>(s: Stop, work: || -> R from {}) -> R needs { std.tasks.Tasks }
 }
 
 /// A job on its way to a thread.
-struct Order<Cmd> { id: u64, cmd: Cmd, after: std.time.Duration, stop: Stop }
+struct Order<Cmd> { id: u64, cmd: Cmd, after: std.time.Duration, stop: Stop, lasts: bool }
 
 fn Order.release<Cmd>(move o: Order<Cmd>) { Stop.release(move o.stop) }
 
-struct Answer<Msg> { id: u64, msg: Msg }
+/// `heard`: told once the app has taken it, for whoever waits for that.
+struct Answer<Msg> { id: u64, msg: Msg, heard: Option<Stop> }
+
+fn Answer.release<Msg>(move a: Answer<Msg>) { let Answer { heard, .. } = move a; if move heard is .Some(h) { Stop.release(move h) } }
 
 struct Entry { key: str, id: u64, stop: Stop }
 
@@ -91,7 +97,7 @@ pub fn Line.new<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Share
 pub fn Line.close<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(move l: Line<Cmd, Msg>) {
     let Line { orders, answers, shape } = move l
     std.sync.Channel.close_drain(move orders) { move o => Order.release(move o) }
-    std.sync.Channel.release(move answers)
+    std.sync.Channel.close_drain(move answers) { move a => Answer.release(move a) }
     std.sync.Shared.release(move shape)
 }
 
@@ -101,11 +107,13 @@ pub struct Desk<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Share
     next: u64
     orders: std.sync.Sink<Order<Cmd>>
     answers: std.sync.Receiver<Answer<Msg>>
+    /// Who waits for the message that `answer` gave last.
+    taken: std.sync.Channel<Stop>
     shape: std.sync.Shared<Shape>
 }
 
 pub fn Line.desk<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>) -> Desk<Cmd, Msg> {
-    Desk { live: [], next: ONCE + 1, orders: l.orders.sink(), answers: l.answers.with_receiver() { r => r.share() }, shape: l.shape.share() }
+    Desk { live: [], next: ONCE + 1, orders: l.orders.sink(), answers: l.answers.with_receiver() { r => r.share() }, taken: std.sync.Channel.unbounded(), shape: l.shape.share() }
 }
 
 /// How long to wait for work when the app ends, counted from the same moment.
@@ -131,8 +139,9 @@ pub enum Left {
 /// Unless it answers `.All`, end the process: the scope around `serve` would go on waiting. The window
 /// should be gone before this is called. Needs a `serve` that is running.
 pub fn Desk.leave<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(move d: Desk<Cmd, Msg>, patience: Patience) -> Left {
-    let Desk { live, orders, answers, shape, .. } = move d
+    let Desk { live, orders, answers, taken, shape, .. } = move d
     dismiss(move live)
+    std.sync.Channel.close_drain(move taken) { move h => { h.tell(); Stop.release(move h) } }
     orders.close()
     std.sync.Sink.release(move orders)
     std.sync.Receiver.release(move answers)
@@ -170,10 +179,10 @@ pub fn Desk.want<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shar
     }
     dismiss(move gone)
     for j in move jobs {
-        let Job { key, cmd, after } = move j
+        let Job { key, cmd, after, lasts } = move j
         if d.live.any({ e => e.key == key }) { continue }
         let stop = Stop.new()
-        d.order(Order { id: d.next, cmd: move cmd, after, stop: stop.share() })
+        d.order(Order { id: d.next, cmd: move cmd, after, stop: stop.share(), lasts })
         d.live.push(Entry { key: move key, id: d.next, stop: move stop })
         d.next += 1
     }
@@ -182,7 +191,7 @@ pub fn Desk.want<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shar
 /// Do `cmd` once, whatever the model says later: saving, for example. Leaving waits longer for it.
 pub fn Desk.once<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(d: Desk<Cmd, Msg>, move cmd: Cmd) {
     let _ = d.shape.with() { s => s.owed.fetch_add(1u64, .SeqCst) }
-    d.order(Order { id: ONCE, cmd: move cmd, after: std.time.millis(0), stop: Stop.new() })
+    d.order(Order { id: ONCE, cmd: move cmd, after: std.time.millis(0), stop: Stop.new(), lasts: false })
 }
 
 /// Whether something that was sent once is not done yet.
@@ -205,19 +214,26 @@ fn dismiss(move gone: Vec<Entry>) {
     }
 }
 
-/// The next answer that is still wanted. Ask until there is none.
+/// The next answer that is still wanted. Ask until there is none: whoever said the last one goes on once this is called again.
 pub fn Desk.answer<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(d: Desk<Cmd, Msg>) -> Option<Msg> {
     // Before looking: an answer that comes after the look wakes the loop again.
     d.shape.with() { s => s.rung.store(false, .SeqCst) }
+    while d.taken.try_recv() is .Ok(h) { h.tell(); Stop.release(move h) }
     while d.answers.try_recv() is .Ok(a) {
-        let Answer { id, msg } = move a
-        if id == ONCE || d.live.any({ e => e.id == id }) { return .Some(move msg) }
+        let Answer { id, msg, heard } = move a
+        let wanted = id == ONCE || d.live.any({ e => e.id == id })
+        if move heard is .Some(h) {
+            if wanted { if move d.taken.try_send(move h) is .Err(e) { match move e { .Full { item } => Stop.release(move item), .Closed { item } => Stop.release(move item) } } }
+            else { Stop.release(move h) }
+        }
+        if wanted { return .Some(move msg) }
     }
     .None
 }
 
 /// Tell the event loop something from the middle of the work, how far it is for example. Such a message always arrives, also when
-/// its job was stopped meanwhile. `wake` as for `serve`.
+/// its job was stopped meanwhile. `wake` as for `serve`. A job that says much, or must not be heard any more once it is stopped,
+/// has `say` instead: see `serve_saying`.
 ///
 /// ```blood
 /// fork { line.serve(4, { w => work(w, line) }, { => ui_appkit.wake() }) }
@@ -225,11 +241,23 @@ pub fn Desk.answer<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Sh
 /// line.post(Msg.Loaded(half), { => ui_appkit.wake() })
 /// ```
 pub fn Line.post<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, move msg: Msg, wake: || -> ()) {
-    l.reply(ONCE, move msg, wake)
+    l.reply(ONCE, move msg, .None, wake)
 }
 
-fn Line.reply<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, id: u64, move msg: Msg, wake: || -> ()) {
-    let _ = l.answers.try_send(Answer { id, msg: move msg })
+/// Whether the app has it. Ends at once when the job is stopped.
+fn Line.say<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, id: u64, stop: Stop, move msg: Msg, wake: || -> ()) -> bool {
+    // Nothing stops it, and the app may be about to end: it does not wait.
+    if id == ONCE { l.reply(ONCE, move msg, .None, wake); return true }
+    if stop.is_told() { return false }
+    let heard = Stop.new()
+    l.reply(id, move msg, .Some(heard.share()), wake)
+    let has = heard.wait(.None)
+    Stop.release(move heard)
+    has
+}
+
+fn Line.reply<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, id: u64, move msg: Msg, move heard: Option<Stop>, wake: || -> ()) {
+    if move l.answers.try_send(Answer { id, msg: move msg, heard: move heard }) is .Err(e) { match move e { .Full { item } => Answer.release(move item), .Closed { item } => Answer.release(move item) } }
     let known = l.shape.with() { s => s.rung.swap(true, .SeqCst) }
     if !known { wake() }
 }
@@ -244,42 +272,113 @@ fn Line.reply<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareab
 /// One task hands out the orders and starts another runner while there are fewer than `limit` and none
 /// is free. The event loop cannot do this itself: a `fork` belongs to a scope, and may wait.
 pub fn Line.serve<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, limit: u64, perform: |Cmd| -> Option<Msg> from {}, wake: || -> ()) needs { std.tasks.Tasks } {
-    let line: std.sync.Channel<Order<Cmd>> = std.sync.Channel.unbounded()
-    // Runners without work; below zero, orders without a runner.
-    let free: std.sync.Atomic<i64> = std.sync.Atomic.new(0i64)
+    // `serve_saying` cannot do this for it: what works on other threads cannot be a closure around a closure.
+    let (short, long): (Lane<Cmd>, Lane<Cmd>) = (Lane.new(), Lane.new())
     scope {
         let runners: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let (some, some_long) = (0u64, 0u64)
         loop {
             let o = try { l.orders.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-            if free.fetch_sub(1, .AcqRel) <= 0 && runners.len() < limit {
-                let _ = free.fetch_add(1, .AcqRel)
-                runners.push(fork { l.run_orders(line, free, perform, wake) })
-            }
-            match move line.send(move o) {
-                .Ok(()) => ()
-                .Err(e) => match move e { .Full { item } => Order.release(move item), .Closed { item } => Order.release(move item) }
-            }
+            let lasts = o.lasts
+            let more = if lasts { long.lacks(mut some_long, LASTING) } else { short.lacks(mut some, limit) }
+            // One `fork` for both: `perform` cannot go to a second one, see docs/blood_issues/001.
+            if more { runners.push(fork { if lasts { l.run(long, perform, wake) } else { l.run(short, perform, wake) } }) }
+            if lasts { long.put(move o) } else { short.put(move o) }
         }
-        line.close()
+        short.orders.close()
+        long.orders.close()
         for r in move runners { r.join_ok() }
     }
-    std.sync.Channel.close_drain(move line) { move o => Order.release(move o) }
+    short.close()
+    long.close()
     l.shape.with() { s => s.over.notify_all() }
 }
 
-fn Line.run_orders<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(
-    l: Line<Cmd, Msg>, line: std.sync.Channel<Order<Cmd>>, free: std.sync.Atomic<i64>, perform: |Cmd| -> Option<Msg> from {}, wake: || -> (),
-) needs { std.tasks.Tasks } {
-    loop {
-        let o = try { line.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-        // Nobody has to listen while this waits, which saves a thread.
-        let quiet = o.after.ns > 0 && o.stop.wait(.Some(o.after))
-        if !quiet && !o.stop.is_told() {
-            let answer = if o.id == ONCE { perform(o.cmd) } else { o.stop.around({ => perform(o.cmd) }) }
-            if move answer is .Some(m) { l.reply(o.id, move m, wake) }
+/// How many jobs with `lasts` go on at a time if nobody says it.
+pub const LASTING: u64 = 8
+
+/// As `serve`, and the work can say something before it is done:
+///
+/// ```blood
+/// fork { line.serve_saying(32, 8, { w, say => work(w, say) }, { => ui_appkit.wake() }) }
+/// // and in `work`
+/// if !say(Msg.Came(story)) { return .None }
+/// ```
+///
+/// `say` comes back once the app has the message, after its `update` and not after it is drawn, so work is never far ahead of the app.
+/// It answers false, at once, when the job is no longer wanted; the message is dropped then. What was sent once does not wait.
+///
+/// `lasting` jobs with `lasts` go on at a time, besides the `limit` others.
+pub fn Line.serve_saying<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, limit: u64, lasting: u64, perform: |Cmd, (|move Msg| -> bool)| -> Option<Msg> from {}, wake: || -> ()) needs { std.tasks.Tasks } {
+    let (short, long): (Lane<Cmd>, Lane<Cmd>) = (Lane.new(), Lane.new())
+    scope {
+        let runners: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let (some, some_long) = (0u64, 0u64)
+        loop {
+            let o = try { l.orders.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+            let lasts = o.lasts
+            let more = if lasts { long.lacks(mut some_long, lasting) } else { short.lacks(mut some, limit) }
+            // One `fork` for both: `perform` cannot go to a second one, see docs/blood_issues/001.
+            if more { runners.push(fork { if lasts { l.run_saying(long, perform, wake) } else { l.run_saying(short, perform, wake) } }) }
+            if lasts { long.put(move o) } else { short.put(move o) }
         }
-        if o.id == ONCE { let _ = l.shape.with() { s => s.owed.fetch_sub(1u64, .SeqCst) } }
-        Order.release(move o)
-        let _ = free.fetch_add(1, .AcqRel)
+        short.orders.close()
+        long.orders.close()
+        for r in move runners { r.join_ok() }
+    }
+    short.close()
+    long.close()
+    l.shape.with() { s => s.over.notify_all() }
+}
+
+/// Orders on their way to the runners of one kind.
+struct Lane<Cmd> {
+    orders: std.sync.Channel<Order<Cmd>>
+    /// Runners without work; below zero, orders without a runner.
+    free: std.sync.Atomic<i64>
+}
+
+fn Lane.new<Cmd>() -> Lane<Cmd> { Lane { orders: std.sync.Channel.unbounded(), free: std.sync.Atomic.new(0i64) } }
+fn Lane.close<Cmd>(move l: Lane<Cmd>) { let Lane { orders, .. } = move l; std.sync.Channel.close_drain(move orders) { move o => Order.release(move o) } }
+/// Whether one more order needs one more runner; it is counted then.
+fn Lane.lacks<Cmd>(l: Lane<Cmd>, mut runners: u64, limit: u64) -> bool {
+    if l.free.fetch_sub(1, .AcqRel) > 0 || runners >= limit { return false }
+    let _ = l.free.fetch_add(1, .AcqRel)
+    runners += 1
+    true
+}
+fn Lane.put<Cmd>(l: Lane<Cmd>, move o: Order<Cmd>) {
+    match move l.orders.send(move o) {
+        .Ok(()) => ()
+        .Err(e) => match move e { .Full { item } => Order.release(move item), .Closed { item } => Order.release(move item) }
+    }
+}
+
+/// Waits until it is time. Nobody has to listen for its stop meanwhile, which saves a thread.
+fn Order.begins<Cmd>(o: Order<Cmd>) -> bool { !(o.after.ns > 0 && o.stop.wait(.Some(o.after))) && !o.stop.is_told() }
+fn Line.done<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, lane: Lane<Cmd>, move o: Order<Cmd>) {
+    if o.id == ONCE { let _ = l.shape.with() { s => s.owed.fetch_sub(1u64, .SeqCst) } }
+    Order.release(move o)
+    let _ = lane.free.fetch_add(1, .AcqRel)
+}
+
+fn Line.run<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, lane: Lane<Cmd>, perform: |Cmd| -> Option<Msg> from {}, wake: || -> ()) needs { std.tasks.Tasks } {
+    loop {
+        let o = try { lane.orders.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        if o.begins() {
+            let answer = if o.id == ONCE { perform(o.cmd) } else { o.stop.around({ => perform(o.cmd) }) }
+            if move answer is .Some(m) { l.reply(o.id, move m, .None, wake) }
+        }
+        l.done(lane, move o)
+    }
+}
+fn Line.run_saying<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, lane: Lane<Cmd>, perform: |Cmd, (|move Msg| -> bool)| -> Option<Msg> from {}, wake: || -> ()) needs { std.tasks.Tasks } {
+    loop {
+        let o = try { lane.orders.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+        if o.begins() {
+            let answer = if o.id == ONCE { perform(o.cmd, { move m => l.say(ONCE, o.stop, move m, wake) }) } else { o.stop.around({ => perform(o.cmd, { move m => l.say(o.id, o.stop, move m, wake) }) }) }
+            if move answer is .Some(m) { l.reply(o.id, move m, .None, wake) }
+        }
+        l.done(lane, move o)
     }
 }
