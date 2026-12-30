@@ -39,6 +39,8 @@
 - 长列表用 `u.list(ui.ListOptions {}, 行数, 类名, { i => key }) { mut u, i => … }`，只声明看得见的行和前后各一屏。
 - 列表上面有图、下面还有别的，要一起滚：外面写 `u.scroll`，列表写 `ListOptions { in_page: true }`。一页里可以有几个；组头吸在页面顶端，`reveal` 滚的是页面，`near_end` 说的是这个列表快完了。这时 `follow_end` 和 `inverted` 不起作用。
 - 横着滚的一排（封面、照片）：`ListOptions { horizontal: true, estimated: 宽 }`，行并排放，类名里要给高度；界面从右到左时从右边开始。组头、`reveal`、`near_end` 都照样。
+- 行往旁边一拖露出按钮：`ui_kit.swipe_row`，整个列表共用一个 `ui_kit.Swiped`，开一行就关上另一行；`full: true` 时拖过六成直接做最外面那个。同样的动作也在右键菜单里。
+- `u.haul` 的东西要由应用移动：写 `u.hauled_to(x, y)`，值变了才移，用户拿着时不动。
 - 不要滚动条：滚动区或列表写 `scrollbar-none`，照样能滚。不会藏的平台上没有效果，会说一次（`Scene.problems`）。
 - 写错的类名没有效果，会说一次，像是打错一个字母的带上猜的那个：`there is no class "truncte", in "flex truncte". Is it "truncate"?`。最多说 50 个；设计里没有的部件（`@…`）不说。
 - 看每次更新花了多久：`ui_inspect.times(mut u, "bottom-3 end-3")`，只在有人看的时候声明。最近 120 次，按看视图、算样式、排版、摆放、交给平台分开，还有最近三条 `Scene.problems`。这是我们自己占处理器的时间，不含系统把它显示出来的部分，不能当帧率看。不声明就什么也不量。自己画面板时用 `u.rounds()`。
