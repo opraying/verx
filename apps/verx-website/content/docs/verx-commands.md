@@ -103,7 +103,6 @@ verx pack -t macos-arm64 -f dmg --release
 | `-t`, `--target TARGETS` | One or several, separated by commas |
 | `-f`, `--format FORMAT` | Only this format |
 | `-o`, `--out DIR` | The output folder. The default is `dist` |
-| `--for cloudflare` | With `-t web`: also write the files that Cloudflare reads |
 | `--release` | Optimize |
 | `--no-timestamp` | Sign without Apple's time stamp. Such an app cannot be notarized |
 

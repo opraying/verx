@@ -26,13 +26,10 @@ The linker `wasm-ld` has to be on your computer:
 
 The host has to answer every address without a file of its own with `index.html`, so that a link to a page inside the app works. Files in `f/` have their content in their address and can be cached forever, except `f/marks.json`.
 
-For Cloudflare, `verx` writes these rules for you:
+An address in `f/` that has no file has to be answered with 404 and not with `index.html`.
 
-```sh
-verx pack -t web --release --for cloudflare
-```
-
-In the folder, `npx wrangler dev` then shows the app on your computer as Cloudflare would serve it, and `npx wrangler deploy` puts it online.
+> [!WARNING]
+> Do not put a folder online that `verx` 0.14.0 made with `--for cloudflare`. Once `wrangler` has run in it, its folder `.wrangler` is uploaded too, and with it a file that can have the name and the id of your Cloudflare account. If you have done so, delete `.wrangler`, add a line with `.*` to `.assetsignore`, and deploy again. A repaired version is being prepared.
 
 ## Add the web to an older app
 
