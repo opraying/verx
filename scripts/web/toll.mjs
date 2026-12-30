@@ -33,7 +33,8 @@ const TRIES = [
   ['a long list scrolls', 'list', () => js(`(${list}).scrollIntoView({ block: 'center' })`), () => wheel(list)],
   ['a list that is a part of its page scrolls', 'list', () => js(`(${part}).scrollIntoView({ block: 'center' })`), () => wheel(part)],
   ['the pointer over a chart', 'charts', null, async () => { const [x, y] = await at("[...document.querySelectorAll('#app svg')].find(e => e.getBoundingClientRect().width > 250)"); for (let i = 0; i < 5; i++) { await mouse('mouseMoved', x + i * 20, y, { button: 'none' }); await sleep(100) } }],
-  ['a table is sorted', 'data-table', null, () => press("document.querySelector('#app [role=columnheader] button, #app th button')")],
+  // The ships further down are read anew every 0.9 seconds, unless they are held: how much of that falls into the count is a matter of time.
+  ['a table is sorted', 'data-table', () => press(button('Pause')), () => press("document.querySelector('#app [role=columnheader] button, #app th button')")],
 ]
 let bad = 0
 try {
@@ -43,9 +44,9 @@ try {
     try {
       await b.tell('Page.navigate', { url: url + page }); await b.until(`location.pathname.endsWith('/${page}') && window.ui_web?.page.whole`); await sleep(700)
       await before?.(); await sleep(500)
-      // What goes on by itself would be counted with it.
+      // What goes on by itself would be counted with it. Longer than a second, for that is what a clock takes.
       const turns = () => js('ui_web.page.turns.length')
-      for (let n = -1, i = 0; n !== (n = await turns()); i++) { assert(i < 20, 'the page does something while nobody does'); await sleep(500) }
+      for (let n = -1, i = 0; n !== (n = await turns()); i++) { assert(i < 10, 'the page does something while nobody does'); await sleep(1200) }
       const was = await js(`(toll.slow = toll.long = 0, ${COUNT})`)
       await act(); await sleep(800)
       const now = await js(COUNT), d = k => now[k] - was[k], said = [d('calls') + d('asks'), Math.ceil(d('bytes') / 1024), d('changes'), d('same')], most = limits.get(name)
