@@ -3,6 +3,7 @@
 import { Scrolls, type Tops } from './scrolls.ts'
 import type { Dom } from './dom.ts'
 import { focusIn } from './ground.ts'
+import { retell } from './jumps.ts'
 import { before, type Languages, NONE, saysLanguage } from './languages.ts'
 import type { GuestUiHeard, GuestUiPoke, UiHostOutside } from './wire.gen.ts'
 
@@ -134,6 +135,8 @@ export class History {
     if (this.#said && this.#said.url !== was.url) this.#poke(heard({ is: 'Opened', 0: was.url }))
     this.#telling = false
     if (this.#said) this.#replace(this.#said)
+    // By a name in the address, or by whoever read it already.
+    for (const e of this.#scrolls.moved()) retell(e)
   }
   /** After each frame. */
   shown() { this.#scrolls.arrive(this.#find); if (this.#first) { const tops = this.#first; this.#first = undefined; this.#scrolls.back(tops, this.#scrolls.moved()) } else this.#scrolls.shown() }
@@ -150,6 +153,8 @@ export class History {
     if (!at) return
     let url = at.pathname + at.search + at.hash
     if (this.#mark) { if (whole(this.#mark) === url) url = this.#mark; else if (url !== this.#mark) this.#mark = '' }
+    // The app itself says a place in a page: a field of its address, `place` in core/routes.
+    if (url.includes('#') && url !== this.#said?.url && url !== this.#now.url) this.#place(url)
     this.#said = { url, resume: o.resumes?.[1] ?? null }
   }
 
@@ -192,8 +197,14 @@ export class History {
       this.#mark = url
       this.#said = { ...this.#said, url }
       this.#push({ ...this.#said, at: now.at + 1, before: now.before, marks: (now.marks ?? 0) + 1 })
+      // Its address may have a field for that.
+      this.#telling = true
+      this.#poke(heard({ is: 'Opened', 0: url }))
+      this.#telling = false
       this.#place(url)
       this.#scrolls.arrive(this.#find)
+      // Who loads the page again at once finds it there too: a browser does not wait for what is written as it leaves.
+      this.#keep()
       return true
     }
     this.#mark = url.includes('#') ? url : ''
@@ -222,7 +233,7 @@ export class History {
   #place(url: string, written = false) {
     let name = url.split('#')[1] ?? ''
     try { name = decodeURIComponent(name) } catch { /* It is one as it stands. */ }
-    this.#scrolls.goal(name && !(written && document.getElementById(name)) ? name : '')
+    this.#scrolls.goal(name && !(written && this.#dom.root.querySelector('#' + CSS.escape(name))) ? name : '')
   }
 
   #href(url: string): string { return this.#base + url.slice(1) }
@@ -254,8 +265,14 @@ export class History {
     if (this.#said?.url !== to.url && !did) did = this.#poke(heard({ is: 'Opened', 0: to.url }))
     this.#telling = false
     if (!this.#said) return
-    if (this.#said.url === to.url) { this.#scrolls.back(to.tops, had); this.#scrolls.arrive(this.#find) }
-    if (this.#said.url === to.url) { if (!same(this.#said, to)) this.#replace(this.#said); return }
+    if (this.#said.url === to.url) {
+      // In the same page what was at its beginning then is not there by itself.
+      const tops = within && (to.tops || !to.url.includes('#')) ? { ...this.#scrolls.starts, ...to.tops } : to.tops
+      this.#scrolls.back(tops, had); this.#scrolls.arrive(this.#find)
+      if (!same(this.#said, to)) this.#replace(this.#said)
+      if (within) this.#keep()
+      return
+    }
     // The app stays where it is, so the browser goes back to there.
     this.#wanted = to
     if (from.at !== to.at) this.#go(from.at - to.at)

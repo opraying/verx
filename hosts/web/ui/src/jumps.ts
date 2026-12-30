@@ -7,5 +7,7 @@ export function jump(e: Element, go: () => void) {
   go()
   if (e.scrollLeft !== x || e.scrollTop !== y) all.add(e)
 }
+/** Tells once more where `e` is, which nobody heard when it went there. That is no movement either. */
+export function retell(e: Element) { all.add(e); e.dispatchEvent(new Event('scroll')) }
 /** Whether what `e` tells now of its scroll is a jump. It is asked once for each. */
 export const jumped = (e: Element): boolean => all.delete(e)

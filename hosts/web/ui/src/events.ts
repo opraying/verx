@@ -301,14 +301,16 @@ export class Events {
     this.#page.poke({ is: 'Event', path: own, event: { is: 'Custom', 0: 'scrolling', 1: [going ? 1 : 0, x, y].map(n => ({ is: 'Num' as const, 0: n })) }, held: NOBODY, lands: false })
     return true
   }
-  #scrolls = 0
+  /** For each, as several may be scrolled between two frames. */
+  readonly #scrolls = new Map<EventTarget | null, number>()
   #scroll(e: Event) {
-    cancelAnimationFrame(this.#scrolls)
     // In a shadow nobody knows afterwards what it was about.
     const s = this.#at(e), t = e.target
-    this.#scrolls = requestAnimationFrame(() => {
+    cancelAnimationFrame(this.#scrolls.get(t) ?? 0)
+    this.#scrolls.set(t, requestAnimationFrame(() => {
+      this.#scrolls.delete(t)
       if (s && t instanceof Element && this.#hears(s, SCROLL)) this.#send(s, { is: 'Scroll', 0: t.scrollLeft, 1: t.scrollTop })
       else this.#page.poke()
-    })
+    }))
   }
 }
