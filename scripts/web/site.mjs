@@ -203,4 +203,4 @@ await run(b, {
     await until(closest, 'the closest'); await b.press(closest); await at('/docs/navigation')
     assert.equal(await js("document.querySelector('meta[name=robots]')"), null)
   },
-}, folder)
+}, folder, ['/404', '/nothing-here', '/docs/navigaton', '/text/docs/navigaton.md'])
