@@ -243,7 +243,7 @@ export class Drags {
   }
   #say(uid: bigint, phase: Phase, g: UiCorePanGesture) {
     const { hauls } = this.#page
-    if (g.active_touches !== FINGERS && hauls.drag(uid, phase, g)) return
+    if (hauls.drag(uid, phase, g)) return
     this.#page.tell(uid, { is: 'Pan', 0: phase, 1: g })
   }
 
@@ -315,7 +315,7 @@ export class Drags {
     for (const at of around(e.target as Element, this.#page.dom.root)) {
       if (over(at, true)) return null
       const s = this.#page.dom.specOf(at), how = number(s?.node?.props.swipe)
-      if ((how === 1 || how === 3) && !s!.node!.props.disabled && this.#page.dom.at.get(s!.uid!) === at) return s!
+      if ((how === 1 || how === 3) && !s!.node!.props.disabled && this.#page.dom.at.get(s!.uid!) === at && this.#page.hauls.room(s!.uid!, -e.deltaX)) return s!
     }
     return null
   }

@@ -207,6 +207,11 @@ export class Hauls {
     const axis = (rail: UiHostRail | null, was: Axis | null | undefined) => rail && Object.assign(was ?? new Axis(rail), { rail, stiffness: h.stiffness, damping: h.damping })
     this.#sledges.set(uid, Object.assign(had ?? { goes: false, moved: 0, sent: '' }, { x: axis(h.x, had?.x), y: axis(h.y, had?.y), step: h.step, handle: h.handle }))
   }
+  /** `Scene.glides_on`. True for what is not moved about. */
+  room(uid: bigint, dx: number): boolean {
+    const s = this.#sledges.get(uid), a = s?.x
+    return !s || !!a && (dx > 0 ? a.value < a.high - 0.5 : a.value > a.low + 0.5)
+  }
   /** `Scene.send_haul`. */
   #send(uid: bigint, to: string) {
     const s = this.#sledges.get(uid)!, was = s.sent
