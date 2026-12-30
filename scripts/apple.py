@@ -488,7 +488,7 @@ layer Count: Tally needs { std.sys.Stdio } {
 
 extern service Leave { fn leave(code: i32) = "exit" }
 
-fn run_all() needs { Kit, photo_panel_uikit.Parts, std.Unsafe, std.sys.Stdio, std.tasks.Tasks, WakeSys, bell.Ringing, webgpu_bgpu.Engine, webgpu.Gpu } {
+fn run_all() needs { Kit, photo_panel_uikit.Parts, ui_pictures.Errands, std.Unsafe, std.sys.Stdio, std.tasks.Tasks, WakeSys, bell.Ringing, webgpu_bgpu.Engine, webgpu.Gpu } {
     provide { Count } {
 CALLS
         Tally.close(COUNT)
@@ -498,7 +498,7 @@ CALLS
 /// A method in C, for only such a function may have the GPU itself: see `start_opens`.
 @c_fn("app_opens")
 fn opens(_this: Option<std.ffi.Ptr<u8>>, _name: Option<std.ffi.Ptr<u8>>, _window: Option<std.ffi.Ptr<u8>>) {
-    provide { std.Unsafe, Kit, std.sys.Host, std.tasks.PoolTasks, WakeSys, bell.Ringing, Leave } { provide { std.Log.Null, webgpu_bgpu.Kit, photo_panel_uikit.Parts } { provide { webgpu_bgpu.Native } {
+    provide { std.Unsafe, Kit, std.sys.Host, std.tasks.PoolTasks, WakeSys, bell.Ringing, Leave } { provide { std.Log.Null, webgpu_bgpu.Kit, photo_panel_uikit.Parts, ui_pictures.Errands } { provide { webgpu_bgpu.Native } {
         run_all()
         Leave.leave(0)
     } } }
@@ -543,7 +543,7 @@ def ui_tests(package, only, build, udid=None):
 
     def head(title, _):
         names.append((title, os.path.basename(path)))
-        return f'fn run_{len(names)}() needs {{ Kit, photo_panel_uikit.Parts, std.Unsafe, std.sys.Stdio, std.tasks.Tasks, WakeSys, bell.Ringing, Tally, webgpu_bgpu.Engine, webgpu.Gpu }} {{'
+        return f'fn run_{len(names)}() needs {{ Kit, photo_panel_uikit.Parts, ui_pictures.Errands, std.Unsafe, std.sys.Stdio, std.tasks.Tasks, WakeSys, bell.Ringing, Tally, webgpu_bgpu.Engine, webgpu.Gpu }} {{'
     for path in sorted(glob.glob(folder + '/*_tests.blood')):
         with open(path) as f:
             code = as_functions(f.read(), 'Tally.held', head)

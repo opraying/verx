@@ -33,6 +33,10 @@ While the user types, the field accepts anything. When they leave it, a number o
 ```blood live number_input_stepper
 ```
 
+## Read-only
+
+With `read_only` the number can be selected and copied, and neither the buttons nor the keys change it. See [Text field](/docs/components/input).
+
 ## Keyboard and accessibility
 
 | Key | What it does |

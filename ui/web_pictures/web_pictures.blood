@@ -1,0 +1,201 @@
+/// Pictures from the web. `u.image("https://…")` asks for one, and this fetches it. In `main`, around the event loop:
+///
+/// ```blood
+/// scope {
+///     let pictures = fork { provide { http_apple.Forgetting } { ui_web_pictures.serve() } }
+///     // the event loop
+///     std.tasks.Task.cancel(move pictures)
+/// }
+/// ```
+///
+/// It takes the plain client of the system, without `Client.Redirects` and `Client.Cookies` around it: where a server sends on to is held to what
+/// the picture may be asked from, step by step, and no server is told who asks.
+namespace ui_web_pictures
+
+/// The largest file, in bytes.
+pub const MOST: u64 = 33_554_432
+/// So many steps from one address to the next.
+const STEPS: u64 = 5
+const CHUNK: u64 = 65_536
+const DAY: u64 = 86_400_000
+/// Nothing is taken as fresh for longer.
+const YEAR: u64 = 31_536_000_000
+
+/// Fetches what is shown, the nearest first and `limit` at once, until it is cancelled.
+pub fn serve(limit: u64 = 6) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui_pictures.Errands } {
+    let written: std.sync.Atomic<u64> = std.sync.Atomic.new(SWEEP)
+    ui_pictures.open_errands()
+    scope {
+        let hands: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        for _ in 0..std.num.max(limit, 1) { hands.push(fork { while ui_pictures.next_errand() is .Some(e) { run(e, written) } }) }
+        // Nobody tells it: this ends when the scope does.
+        let never = std.sync.WaitFlag.new()
+        let _ = never.wait_cancel(.None)
+        ui_pictures.close_errands()
+        for h in move hands { h.join_ok() }
+    }
+}
+
+/// Removes every picture from the web that is on the disk, and the small copies of all others, which are made again. For "clear the cache" in the settings of an app.
+/// Call it on a thread of its own, as the work of a job.
+pub fn clear() needs { std.sys.Fs, ui_pictures.Errands } {
+    let .Some((folder, _)) = ui_pictures.errand_folder() else { return }
+    for at in [folder.clone(), folder[0..folder.len() - 4].clone()] {
+        for f in std.sys.Fs.list(at) ?? [] { std.sys.Fs.remove("$at/${f.name}") ?? () }
+    }
+}
+
+/// What came of asking.
+enum Answer {
+    New { bytes: Vec<u8>, about: About, keep: bool }
+    /// What is on the disk still holds, until then.
+    Same { until: u64 }
+    Gone
+    Failed
+    Unwanted
+}
+
+fn run(e: ui_pictures.Errand, written: std.sync.Atomic<u64>) needs { http.Client, std.sys.Fs, std.sys.Clock, std.tasks.Tasks, ui_pictures.Errands } {
+    let place = ui_pictures.errand_folder()
+    let had: Option<About> = match place { .Some(p) => read(p.0, e.from), .None => .None }
+    let now = wall()
+    if place is .Some((folder, _)) && had is .Some(h) {
+        let path = "$folder/${h.body}"
+        if h.until > now {
+            e.give(.File(path), true)
+            // It goes later than others. Once a day is enough.
+            if now > h.used + DAY { write(folder, e.from.url, About { used: now, ..h.clone() }) }
+            return
+        }
+        // Better an old one than none, until it is known whether there is another.
+        e.give(.File(path), false)
+    }
+    match asked(e, had) {
+        .Unwanted => {}
+        .Failed => e.give(match (place, had) { (.Some(p), .Some(h)) => .File("${p.0}/${h.body}"), _ => .Nothing }, true)
+        .Gone => {
+            if place is .Some((folder, _)) { remove(folder, e.from.url, had) }
+            e.give(.Nothing, true)
+        }
+        .Same { until } => if place is .Some((folder, _)) && had is .Some(h) {
+            write(folder, e.from.url, About { until, used: now, ..h.clone() })
+            e.give(.File("$folder/${h.body}"), true)
+        } else { e.give(.Nothing, true) }
+        .New { bytes, about, keep } => {
+            if place is .Some((folder, most)) {
+                if keep && store(folder, e.from.url, about, bytes) {
+                    if had is .Some(h) && h.body != about.body { std.sys.Fs.remove("$folder/${h.body}") ?? () }
+                    e.give(.File("$folder/${about.body}"), true)
+                    if written.fetch_add(bytes.len(), .SeqCst) >= SWEEP { written.store(0, .SeqCst); sweep(folder, most) }
+                    return
+                }
+                remove(folder, e.from.url, had)
+            }
+            e.give(.Bytes(bytes), true)
+        }
+    }
+}
+
+fn wall() -> u64 needs { std.sys.Clock } { (std.num.max(std.sys.Clock.wall().ns, 0) / 1_000_000).to_u64() }
+
+/// Once more if the network failed on the way.
+fn asked(e: ui_pictures.Errand, had: Option<About>) -> Answer needs { http.Client, std.sys.Clock, std.tasks.Tasks, ui_pictures.Errands } {
+    for turn in 0..2 {
+        match try { ask(e, had)? } {
+            .Ok(a) => return a
+            .Err(why) => {
+                if turn == 1 || !why.is_retryable() || !e.is_wanted() { return if e.is_wanted() { .Failed } else { .Unwanted } }
+                std.tasks.sleep(std.time.millis(700)) catch { std.tasks.Cancelled { .. } => return .Unwanted }
+            }
+        }
+    }
+    .Failed
+}
+
+fn ask(e: ui_pictures.Errand, had: Option<About>) -> Answer needs { http.Client, std.sys.Clock, ui_pictures.Errands } fails { http.ClientError } {
+    let url = e.from.url.clone()
+    let places: Vec<str> = []
+    for _ in 0..STEPS + 1 {
+        if !e.is_wanted() { return .Unwanted }
+        // Also where a server sent on to.
+        if !e.from.may_go(url) { return .Failed }
+        places.push(sum(ui_core.place_of(url) ?? ""))
+        let req = http.ClientRequest.get(url).with_max_response_bytes(MOST)
+        let heads: Vec<(str, str)> = [("Accept", "image/avif,image/webp,image/svg+xml,image/*;q=0.9,*/*;q=0.5")]
+        // Only where the one that is here came from knows its mark.
+        if had is .Some(h) && h.from == sum(url) {
+            if !h.tag.is_empty() { heads.push(("If-None-Match", h.tag.clone())) }
+            if !h.changed.is_empty() { heads.push(("If-Modified-Since", h.changed.clone())) }
+        }
+        for (name, value) in heads { try { req.headers.set(name, value)? } catch { _ => {} } }
+        let (status, headers, body) = http.OpenedResponse.into_parts(move http.Client.open(req)?)
+        if status == 301 || status == 302 || status == 303 || status == 307 || status == 308 {
+            body.close_quiet()
+            let .Some(to) = headers.get("Location") else { return .Failed }
+            let next: Option<str> = try { http.url_text(http.resolve_location(http.parse_url(url)?, to)?) }
+            url = next ?? return .Failed
+            continue
+        }
+        let (until, keep) = lasts(headers, wall())
+        if status != 200 {
+            body.close_quiet()
+            return if status == 304 && had is .Some(_) { .Same { until } } else if status == 404 || status == 410 { .Gone } else { .Failed }
+        }
+        let bytes: Vec<u8> = []
+        let wrong: Option<http.ClientError> = .None
+        let ended = false
+        while !ended && wrong is .None && bytes.len() <= MOST && e.is_wanted() {
+            match try { http.Client.read_body(mut body, CHUNK)? } {
+                .Ok(c) => { bytes.push_bytes(c.data); ended = c.done }
+                .Err(why) => wrong = .Some(why)
+            }
+        }
+        body.close_quiet()
+        if move wrong is .Some(why) { fail why }
+        if !e.is_wanted() { return .Unwanted }
+        if !ended || bytes.is_empty() || bytes.len() > MOST { return .Failed }
+        let about = About {
+            body: "${sum(e.from.url)}-${sum_of(bytes)[0..16]}", until, used: wall(), from: sum(url), places
+            tag: headers.get("ETag") ?? "", changed: headers.get("Last-Modified") ?? ""
+        }
+        return .New { bytes, about, keep }
+    }
+    .Failed
+}
+
+/// Until when an answer holds without asking again, in milliseconds since 1970, and whether it may be on the disk at all.
+fn lasts(headers: http.ClientHeaders, now: u64) -> (u64, bool) {
+    let age: Option<u64> = .None
+    let (keep, asks) = (true, false)
+    for all in headers.get_all("Cache-Control") {
+        for one in std.text.split(all, ",") {
+            let word = std.text.lower(std.text.trim(one))
+            if word == "no-store" { keep = false } else if word == "no-cache" || word.starts_with("no-cache=") { asks = true }
+            else if word.starts_with("max-age=") { age = .Some(seconds(word[8..word.len()].clone())) }
+        }
+    }
+    if !keep || asks { return (0, keep) }
+    let since = when(headers.get("Date")) ?? now
+    let spare = match age {
+        .Some(ms) => ms
+        .None => if headers.get("Expires") is .Some(e) { let end = when(.Some(e)) ?? 0; end - std.num.min(end, since) }
+            // Nobody said: what has not changed for long will hardly change today.
+            else if when(headers.get("Last-Modified")) is .Some(t) { std.num.min((since - std.num.min(since, t)) / 10, DAY) } else { 0 }
+    }
+    let spent = seconds(headers.get("Age") ?? "")
+    (now + std.num.min(spare - std.num.min(spare, spent), YEAR), true)
+}
+
+/// In milliseconds. What is no number is 0, and one that is too large a year.
+fn seconds(said: str) -> u64 {
+    let word = std.text.trim(said).replace("\"", "")
+    let n: u64 = 0
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if c < 48u8 || c > 57u8 { return 0 }
+        n = std.num.min(n * 10 + (c - 48u8).to_u64(), YEAR)
+    }
+    std.num.min(n * 1000, YEAR)
+}
+
+fn when(said: Option<str>) -> Option<u64> { let t = http.parse_date(said?)?; .Some((std.num.max(t.ns, 0) / 1_000_000).to_u64()) }

@@ -53,4 +53,4 @@ Set `label` whenever no visible label names the field. When `most` is reached, a
 
 On a touch screen the keyboard on the screen opens with the layout that `typing` asks for. It stays closed for a field with `read_only`. The clear button and the keys work the same on every system.
 
-On Linux, Windows and Android a field with `read_only` is disabled for now.
+On Windows a password field with `read_only` is disabled, since its control cannot be only read.

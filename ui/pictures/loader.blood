@@ -20,7 +20,15 @@ pub enum Found {
     Ours(f64, f64)
     /// Only the system can read it, if anybody.
     Foreign
+    /// It is on the web. `Loader.arrived` says what became of it.
+    Coming
 }
+
+/// What came from the web for `node`, and what it is now: treat both as if the node had just got this source.
+pub struct Arrived { pub node: u32, pub found: Found, pub source: ui_core.ImageSource }
+
+/// One on the web that is asked for, whoever shows it.
+struct Coming { job: u32, url: str, key: str, nodes: Vec<u32>, shown: Option<ui_core.ImageSource> = .None }
 
 /// What there is to show now.
 pub enum Now<T> {
@@ -61,6 +69,8 @@ struct Sheet<T: std.Copy + std.Storable + std.Clone> {
     next_wide: u64 = 0
     next_high: u64 = 0
     broken: bool = false
+    /// A finer one was asked for and could not be had.
+    finest: bool = false
     nodes: Vec<u32> = []
     /// When the last one left it.
     left: u64 = 0
@@ -74,6 +84,9 @@ pub struct Loader<T: std.Copy + std.Storable + std.Clone> {
     priv gone: Vec<T> = []
     /// By path. Reading the beginning of forty files takes as long as a frame.
     priv known: std.Map<str, Known> = std.Map.new()
+    priv coming: Vec<Coming> = []
+    /// The files of those that came, so that one that is scrolled back to is there at once.
+    priv came: std.Map<str, str> = std.Map.new()
 }
 
 pub fn Loader.new<T: std.Copy + std.Storable + std.Clone>() -> Loader<T> { Loader {} }
@@ -81,12 +94,81 @@ pub fn Loader.new<T: std.Copy + std.Storable + std.Clone>() -> Loader<T> { Loade
 /// `node` has this picture from now on, and no other.
 pub fn Loader.seat<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, node: u32, source: ui_core.ImageSource) -> Found needs { Threads } {
     l.leave(node)
+    if source is .Address(a) { l.send_for(node, a) } else { l.sit(node, source) }
+}
+
+fn key_of(a: ui_core.Remote) -> str { "${a.url}\n${places_of(a)}" }
+
+fn Loader.send_for<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, node: u32, a: ui_core.Remote) -> Found needs { Threads } {
+    if !a.may_go(a.url) { return .Nothing }
+    let key = key_of(a)
+    let at: Option<u64> = .None
+    for i in 0..l.coming.len() { if l.coming[i].key == key { at = .Some(i) } }
+    if at is .None {
+        let (url, only) = (std.bytes.of_str(a.url), std.bytes.of_str(places_of(a)))
+        let job = Threads.web_ask(url, only)
+        if job == 0u32 { return .Nothing }
+        let shown: Option<ui_core.ImageSource> = match std.Map.lookup(l.came, key) { .Some(path) => .Some(.FilePath(path.clone())), .None => .None }
+        l.coming.push(Coming { job, url: a.url.clone(), key, nodes: [], shown })
+        at = .Some(l.coming.len() - 1)
+    }
+    let i = at ?? 0
+    l.coming[i].nodes.push(node)
+    let .Some(shown) = l.coming[i].shown else { return .Coming }
+    let found = l.sit(node, shown)
+    if found != .Nothing { return found }
+    // Its file has made room for others.
+    l.coming[i].shown = .None
+    .Coming
+}
+
+/// What came from the web since the last call. Ask when there is something to be landed.
+pub fn Loader.arrived<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>) -> Vec<Arrived> needs { Threads } {
+    let out: Vec<Arrived> = []
+    loop {
+        let (kind, last, size) = (0i32, 0i32, 0u64)
+        let job = Threads.web_came(mut kind, mut last, mut size)
+        if job == 0u32 { return out }
+        let got = std.Vec.zeroed_u8(size)
+        if Threads.web_take(job, mut got) == 0i32 { continue }
+        let at: Option<u64> = .None
+        for i in 0..l.coming.len() { if l.coming[i].job == job { at = .Some(i) } }
+        let .Some(i) = at else { Threads.web_drop(job); continue }
+        let source: Option<ui_core.ImageSource> = match kind {
+            1 => match try { std.bytes.to_str(got)? } { .Ok(path) => .Some(.FilePath(path)), .Err(_) => .None }
+            2 => .Some(.RawBytes(move got))
+            _ => .None
+        }
+        let (nodes, key, url) = (l.coming[i].nodes.clone(), l.coming[i].key.clone(), l.coming[i].url.clone())
+        let shown = l.coming[i].shown.clone()
+        if source is .Some(s) { l.coming[i].shown = .Some(s.clone()) }
+        if last != 0i32 { try { let _ = l.coming.remove(i)? } catch { std.NotFound { .. } => {} } }
+        match source {
+            .Some(s) => {
+                if s is .FilePath(path) {
+                    if std.Map.len(l.came) >= 5000 { l.came = std.Map.new() }
+                    std.Map.insert(mut l.came, key, path.clone())
+                }
+                // The same one again: it was asked whether it is still so.
+                if shown is .Some(was) && same(was, s) { continue }
+                for node in nodes { out.push(Arrived { node, found: l.sit(node, s), source: s.clone() }) }
+            }
+            // What is shown stays.
+            .None => if last != 0i32 && shown is .None { for node in nodes { out.push(Arrived { node, found: .Nothing, source: .Address(ui_core.Remote { url: url.clone() }) }) } }
+        }
+    }
+}
+
+/// `node` has this one, which is here.
+fn Loader.sit<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, node: u32, source: ui_core.ImageSource) -> Found needs { Threads } {
+    l.stand_up(node)
     if source.is_nothing() { return .Nothing }
     let (length, changed): (u64, u64) = (0, 0)
     let seen: decoding.Look = match source {
         .RawBytes(bytes) => decoding.look(bytes)
         .FilePath(path) => { let .Some(s) = l.look_at(path, mut length, mut changed) else { return .Nothing }; s }
         .Symbol(_) => return .Foreign
+        .Address(_) => return .Nothing
     }
     let system = if seen is .Known(k) { k.colors == .Foreign || !k.fits() } else { true }
     let facts: decoding.Facts = if !system && seen is .Known(k) { k } else if l.sized_by_system(source) is .Some((wide, high)) { decoding.Facts { kind: .Other, wide, high, colors: .Foreign } } else { return .Foreign }
@@ -109,7 +191,7 @@ pub fn Loader.may_move<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>,
     let seen: decoding.Look = match source {
         .RawBytes(bytes) => decoding.look(bytes)
         .FilePath(path) => l.look_at(path, mut length, mut changed)?
-        .Symbol(_) => return .None
+        .Symbol(_) | .Address(_) => return .None
     }
     if seen is .Known(k) { .Some(k.moves || k.kind == .Gif) } else { .None }
 }
@@ -128,7 +210,7 @@ fn Loader.sized_by_system<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<
     let knows = match source {
         .RawBytes(bytes) => Threads.system_size(.None, bytes, mut wide, mut high)
         .FilePath(path) => provide { std.mem.Arena } { match try { std.ffi.CStr.from_str(path)? } { .Ok(name) => Threads.system_size(.Some(name), [], mut wide, mut high), .Err(_) => 0i32 } }
-        .Symbol(_) => 0i32
+        .Symbol(_) | .Address(_) => 0i32
     }
     if knows == 0i32 { return .None }
     if source is .FilePath(path) && std.Map.lookup(l.known, path) is .Some(k) { std.Map.insert(mut l.known, path.clone(), Known { wide, high, ..k }) }
@@ -183,9 +265,10 @@ pub fn Loader.want<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, nod
     let .Some(i) = l.at(node) else { return .Wait }
     if l.sheets[i].broken { return .Broken }
     let (f, key) = (l.sheets[i].facts, l.sheets[i].key)
-    let small = f.wide * f.high <= SMALL
-    let (wide, high) = if small { (f.wide, f.high) } else { decoding.enough(f.wide, f.high, shown_wide, shown_high) }
-    if l.sheets[i].wide < wide && l.sheets[i].next_wide < wide && (small || (shown_wide > 0.0 && shown_high > 0.0)) {
+    let drawing = f.kind == .Svg
+    let small = !drawing && f.wide * f.high <= SMALL
+    let (wide, high) = if small { (f.wide, f.high) } else { f.enough(shown_wide, shown_high) }
+    if !l.sheets[i].finest && l.sheets[i].wide < wide && l.sheets[i].next_wide < wide && (small || (shown_wide > 0.0 && shown_high > 0.0)) {
         // One with more colors than sRGB has is made by the thread, where that can keep them.
         if small && !f.packed() && !l.sheets[i].system && (f.colors == .Srgb || Threads.wraps() == 0i32) && l.sheets[i].source is .RawBytes(bytes) {
             if decoding.read(bytes, 0, 0) is .Some(p) { return .Make(key, p) }
@@ -193,7 +276,7 @@ pub fn Loader.want<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, nod
             return .Broken
         }
         if l.sheets[i].job != 0u32 { Threads.drop(l.sheets[i].job) }
-        let job = order(l.sheets[i].source, wide, high, f.wide * f.high, if l.sheets[i].system { 1i32 } else { 0i32 })
+        let job = order(l.sheets[i].source, wide, high, if drawing { wide * high } else { f.wide * f.high }, if l.sheets[i].system { 1i32 } else { 0i32 })
         l.sheets[i].job = job
         l.sheets[i].next_wide = if job == 0u32 { 0 } else { wide }
         l.sheets[i].next_high = high
@@ -206,7 +289,7 @@ fn order(source: ui_core.ImageSource, wide: u64, high: u64, own: u64, system: i3
     match source {
         .RawBytes(bytes) => Threads.ask(.None, bytes, wide, high, own, system)
         .FilePath(path) => provide { std.mem.Arena } { match try { std.ffi.CStr.from_str(path)? } { .Ok(name) => Threads.ask(.Some(name), [], wide, high, own, system), .Err(_) => 0u32 } }
-        .Symbol(_) => 0u32
+        .Symbol(_) | .Address(_) => 0u32
     }
 }
 
@@ -234,6 +317,7 @@ pub fn Loader.landed<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>) -
 pub fn Loader.waiting<T: std.Copy + std.Storable + std.Clone>(l: Loader<T>) -> Vec<(u32, u32)> {
     let out: Vec<(u32, u32)> = []
     for i in 0..l.sheets.len() { if l.sheets[i].job != 0u32 && !l.sheets[i].nodes.is_empty() { out.push((l.sheets[i].nodes[0], l.sheets[i].job)) } }
+    for c in l.coming { if !c.nodes.is_empty() { out.push((c.nodes[0], c.job)) } }
     out
 }
 
@@ -258,7 +342,7 @@ pub fn Loader.give_up<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, 
     for i in 0..l.sheets.len() {
         if l.sheets[i].key != key { continue }
         // Not asked for again.
-        if l.sheets[i].made is .Some(_) { l.sheets[i].wide = l.sheets[i].facts.wide; return [] }
+        if l.sheets[i].made is .Some(_) { l.sheets[i].finest = true; return [] }
         l.sheets[i].broken = true
         return l.sheets[i].nodes.clone()
     }
@@ -270,6 +354,19 @@ pub fn Loader.source_of<T: std.Copy + std.Storable + std.Clone>(l: Loader<T>, no
 
 /// `node` is gone, or has another picture.
 pub fn Loader.leave<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, node: u32) needs { Threads } {
+    l.stand_up(node)
+    for i in 0..l.coming.len() {
+        if !l.coming[i].nodes.contains(node) { continue }
+        l.coming[i].nodes.retain({ n => n != node })
+        if !l.coming[i].nodes.is_empty() { return }
+        Threads.web_drop(l.coming[i].job)
+        try { let _ = l.coming.remove(i)? } catch { std.NotFound { .. } => {} }
+        return
+    }
+}
+
+/// It shows none of those that are here.
+fn Loader.stand_up<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>, node: u32) needs { Threads } {
     let .Some(i) = l.at(node) else { return }
     l.sheets[i].nodes.retain({ n => n != node })
     if !l.sheets[i].nodes.is_empty() { return }
@@ -312,6 +409,7 @@ pub fn Loader.take_gone<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>
 
 /// Everything goes. What there was is in `take_gone`.
 pub fn Loader.close<T: std.Copy + std.Storable + std.Clone>(mut l: Loader<T>) needs { Threads } {
+    for c in move std.mem.replace(mut l.coming, []) { Threads.web_drop(c.job) }
     for s in move std.mem.replace(mut l.sheets, []) { if s.job != 0u32 { Threads.drop(s.job) }; if s.made is .Some(t) { l.gone.push(t.clone()) } }
 }
 

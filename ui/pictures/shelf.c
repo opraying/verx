@@ -213,6 +213,13 @@ int blood_shelf_name(char *to, size_t room, const char *path, uint64_t wide, uin
     return snprintf(to, room, "%s/%016llx%016llx.jpg", at, (unsigned long long)a, (unsigned long long)b) < (int)room;
 }
 
+int blood_shelf_folder(char *to, size_t room) {
+    LOCK();
+    const int ok = *shelf && snprintf(to, room, "%s", shelf) < (int)room;
+    UNLOCK();
+    return ok;
+}
+
 // It was of use: it goes later than others. Once a day is enough.
 void blood_shelf_seen(const char *name) {
     facts_of s;
