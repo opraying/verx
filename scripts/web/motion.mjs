@@ -76,6 +76,23 @@ const tests = {
     await go('animations')
     await right(['translate'], [[0, press(button('Go'))], [120, press(button('Go'))]], { bounces: true, skips: name => name.includes('To the ') })
   },
+  async 'a gradient, a clip path and a mask go to another, and turn round from what is seen'() {
+    await go('animations'); const paint = button('Repaint'); await see(paint)
+    const beside = `[...(${paint}).nextElementSibling.children]`
+    // The clock of what plays is set by hand, and nothing is asked in between.
+    const at = part => js(`(() => { for (const a of document.getAnimations()) if (a instanceof CSSTransition) { a.pause(); a.effect.updateTiming({ easing: 'linear' }); a.currentTime = 500 * ${part} }
+      return ${beside}.map(e => { const s = getComputedStyle(e); return { image: s.backgroundImage, cut: s.clipPath, mask: s.maskImage } }) })()`)
+    const colors = css => (css.match(/(rgba?|oklab|oklch|color)\([^)]*\)/g) ?? []).length
+    await js(`${paint}.click()`); await sleep(150)
+    const half = await at(0.5)
+    assert(half[0].image.includes('135deg'), half[0].image); assert.equal(colors(half[0].image), 3)
+    assert(half[1].cut.startsWith('inset(10% 30% 10% 0%'), half[1].cut)
+    assert(half[2].mask.includes(' 50%'), half[2].mask)
+    await js(`${paint}.click()`); await sleep(100)
+    const back = await at(0)
+    assert.deepEqual(back, half, 'it jumps when it turns round')
+    await js('for (const a of document.getAnimations()) if (a instanceof CSSTransition) a.finish(); 0'); await sleep(100)
+  },
   async 'the cards make room for the one in the hand'() {
     await go('kanban')
     const card = "document.querySelector('#app [data-drag=rests]')", r = await box(card), [x, y] = [r.x + r.width / 2, r.y + r.height / 2]

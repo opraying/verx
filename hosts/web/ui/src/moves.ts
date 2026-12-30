@@ -21,6 +21,8 @@ const LEAVING = 'data-leaving'
 /** For somebody who wants less motion these do not move; colors and what fades do. */
 const PLACES = new Set(['left', 'top', 'right', 'bottom']), SIZES = new Set(['width', 'height'])
 const WAYS = new Set(['transform', 'translate', 'scale', 'rotate', 'left', 'top', 'right', 'bottom', 'width', 'height'])
+/** The same of what is painted: the places in a gradient and a mask, and what is cut off. */
+const strays = (a: string) => WAYS.has(a) || a === 'clip-path' || /^--tw-(gradient|mask)-.*(position|angle)$/.test(a)
 /** Popovers that say nothing about how they go. */
 const FADE = 120
 /** What only slides in or out fades for so long for somebody who wants less motion: `CALM_FADE` in ui/engine/host/marking.blood. */
@@ -149,7 +151,7 @@ export class Moves {
     tree.addEventListener('transitionrun', e => {
       if ((e as TransitionEvent).propertyName === 'translate' && e.target instanceof Element) this.#glides.yields(e.target)
       // Of what goes, `#calmly` sees to it.
-      if (!calm() || !(e.target instanceof Element) || e.target.hasAttribute(LEAVING) || !WAYS.has((e as TransitionEvent).propertyName)) return
+      if (!calm() || !(e.target instanceof Element) || e.target.hasAttribute(LEAVING) || !strays((e as TransitionEvent).propertyName)) return
       for (const a of e.target.getAnimations()) if (a instanceof CSSTransition && a.transitionProperty === (e as TransitionEvent).propertyName) a.finish()
     })
   }
@@ -273,7 +275,7 @@ export class Moves {
 
   /** One that comes is where it belongs, and one that goes stays where it was. If only that would have shown it, it fades. What plays then. */
   #calmly(e: Element, goes: boolean): Animation[] {
-    const all = playing(e), ways = all.filter(a => WAYS.has((a as CSSTransition).transitionProperty)), rest = all.filter(a => !ways.includes(a))
+    const all = playing(e), ways = all.filter(a => strays((a as CSSTransition).transitionProperty)), rest = all.filter(a => !ways.includes(a))
     if (!ways.length) return rest
     for (const a of ways) if (goes) { a.pause(); a.currentTime = 0 } else a.finish()
     if (rest.some(a => (a as CSSTransition).transitionProperty === 'opacity')) return rest

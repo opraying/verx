@@ -55,6 +55,31 @@
    - AppKit 按未变换的位置判断点击。按在**原生控件**上时，`ui_appkit/bent.blood` 把这次按下和随后的拖动、松开都换算到 AppKit 以为的位置。滚轮和鼠标指针的样子还没有换算。普通视图由 `Scene` 判断，不受影响。
 5. 跟手的动作（拖拽、惯性）由 `Scene` 每帧驱动，不经过上面这些。
 
+## 渐变、裁切和遮罩
+
+2026-12-30。背景和文字里的渐变、`clip-path`、遮罩，写了 `transition-*` 就过去，弹簧也行，和颜色、阴影是同一套：每个数、每个颜色各是一个通道（`Channel.Painted`），中途改向从看见的样子接着走。规则在 `ui/engine/host/paintings.blood`。
+
+| 写什么 | 什么会动 |
+|---|---|
+| `transition`、`transition-colors` | 渐变里的颜色 |
+| `transition-all` | 渐变的颜色、位置、角度，裁切，遮罩 |
+| `transition-[background-image]`、`transition-[clip-path]`、`transition-[mask-image]` | 只有那一样 |
+
+两边不同类的，中间没有东西可看，立刻换掉，和 CSS 一样：
+
+- 从无到有、从有到无；直线、圆形、锥形之间；写成角度的（`to-r`、`45`）和朝着角的（`to-br`）之间。
+- `inset`、`circle`、`polygon`、`path` 之间；顶点数不同的 `polygon`；半径一边是 `closest-side` 之类的字，一边是长度。
+- 层数不同的背景或遮罩。
+
+渐变的**色标数可以不同**：少的那边在对方有色标的地方补一个，颜色就是那里本来的颜色，所以看不出来，`via-*` 从原来的颜色里长出来，也缩回去。位置写成长度（`10px`）的不补，立刻换。
+
+要求减弱动态效果时，颜色照样过渡，位置、角度、裁切和遮罩的边直接到位。
+
+- **网页**：由 CSS 自己播。`from-*`、`via-*`、`to-*` 和遮罩的变量用 `@property` 登记成颜色、长度或角度，所以能过渡；它们也因此不再传给里面的元素。自己写的 `bg-[linear-gradient(…)]`、`[mask-image:…]` 在浏览器里不过渡，在别处过渡：要到处一样，就用上面的类。`in … longer hue` 的渐变里 `via-*` 来去是立刻的。`radial` 和 `conic` 的圆心在网页上也是立刻换。
+- **Linux、Windows、Android**：引擎算每一帧，`ui_host.paintings_with` 把这一刻的值放进样子里。
+- **macOS、iPhone**：还没有，仍然立刻换（`Scene.moves_paint` 是关的）。
+- 半路又换成色标数不同的第三种渐变时，从正要去的那个样子出发，不是从看见的样子。
+
 ## 滚到眼前
 
 2026-12-29。两件事，两种写法；视图都不重跑，也不发消息。
