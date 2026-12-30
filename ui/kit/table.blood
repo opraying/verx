@@ -60,6 +60,10 @@ pub struct Table {
     /// For a scrolling table whose rows change constantly: a new row at the top is visible if the user has not
     /// scrolled, selected a row or focused the table. Otherwise the visible rows stay in place.
     pub live: bool = false
+    /// Let the user choose a block of cells, by dragging with the mouse or with Shift and the arrow keys or a click, and copy
+    /// it: `.CopyCells`. Rows are then chosen with `checks` or Space. A finger scrolls as before. The rows have to be equally
+    /// high. It does nothing together with `details` or `fetched`.
+    pub cells: bool = false
     pub class: str = ""
 }
 
@@ -68,6 +72,8 @@ fn Table.rolls(t: Table) -> bool { t.scrolls || t.height > 0.0 }
 fn Table.high(t: Table) -> f64 { if t.row > 0.0 { t.row } else if t.rolls() { 36.0 } else { 0.0 } }
 /// Whether the rows are a stretch of many more that are fetched as they come into sight.
 fn Table.far(t: Table) -> bool { t.fetched && t.total is .Some(_) && t.rolls() && !t.sortable && !t.details }
+/// Whether blocks of cells can be chosen.
+fn Table.blocks(t: Table) -> bool { t.cells && !t.details && !t.fetched }
 fn Table.lead(t: Table) -> f64 { (if t.sortable { GRIPS } else { 0.0 }) + (if t.checks { CHECKS } else { 0.0 }) + if t.details { OPENS } else { 0.0 } }
 
 /// A request of the user that your app has to handle.
@@ -79,6 +85,9 @@ pub enum TableAsk {
     Menu(str, str)
     /// Copy this text, the selected rows in a format for spreadsheets.
     Copy(str)
+    /// Copy these cells, as text and as an HTML table, for example with `clipboard.Clip { text, html }`. The text of a cell is copied
+    /// as it is: one that begins with `=`, `+`, `-` or `@` is a formula for a spreadsheet, so check cells that others wrote.
+    CopyCells { text: str, html: str }
     /// Move the row at the first index to the second one. Use `rows_moved`.
     Moved(u64, u64)
     /// With `fetched`: load the rows from the first index up to, but not including, the second one. It is also sent
@@ -143,6 +152,11 @@ struct Tabling {
     kept: str = ""
     /// The row whose arrow was pressed just now.
     turns: bool = false
+    /// The cells that are chosen together, more than one; where the mouse took hold, from the start of the first column; and whether the
+    /// corner that the keys move is to be brought into sight.
+    block: Option<Block> = .None
+    reach: f64 = 0.0
+    leads: bool = false
 }
 
 /// Where the keys are in a table: a cell of the header, the head of a group, a row as a whole, one cell of a row, or the handle a
@@ -396,6 +410,8 @@ fn table_made(mut u: ui.Ui, columns: [Column], rows: [Record], mut state: TableS
                     let spot = g.spot(columns, view, sheet, order, chosen, t)
                     sheet.cursor = spot
                     sheet.nested = !view.nest.is_empty()
+                    sheet.blocks = t.blocks()
+                    if g.block is .Some(b) && sheet.blocks { sheet.area = b.area(columns, sheet, order) }
                     if table_header(mut u, columns, rows, view, sheet, order, mut state, mut chosen, t, mut g) { u.take() }
                     let got = table_body(mut u, columns, rows, view, sheet, order, mut state, mut chosen, t, mut g, cell, details, mut seen)
                     if got is .Some(a) { ask = .Some(a.clone()) }
@@ -427,8 +443,15 @@ fn table_made(mut u: ui.Ui, columns: [Column], rows: [Record], mut state: TableS
                 if t.far() { sheet.sight = .Some(far_sight(g, t, seen)) }
                 let held = u.held()
                 let key = facing(u, k)
+                let rows_were = chosen.ids.clone()
                 let opened = state.open.len() + state.closed.len()
-                if held.cmd && key == "c" && !chosen.ids.is_empty() {
+                if held.cmd && key == "c" && t.blocks() && (g.block is .Some(_) || chosen.ids.is_empty()) {
+                    ask = block_copied(columns, rows, view, sheet, order, chosen, t, g)
+                    if ask is .Some(_) { u.take() }
+                } else if t.blocks() && block_key(u, columns, view, sheet, order, key, held, chosen, t, mut g) {
+                    g.lit = true
+                    u.take()
+                } else if held.cmd && key == "c" && !chosen.ids.is_empty() {
                     ask = .Some(.Copy(state.as_text(columns, rows, chosen.ids, t.total)))
                     u.take()
                 } else if t.sortable && g.grip_key(u, columns, rows, view, sheet, order, key, held, state, mut chosen, t, mut ask) {
@@ -437,6 +460,11 @@ fn table_made(mut u: ui.Ui, columns: [Column], rows: [Record], mut state: TableS
                     u.take()
                 } else if table_key(columns, rows, view, sheet, order, key, held, mut state, mut chosen, t, mut g) {
                     g.lit = true
+                    if t.blocks() {
+                        g.block = .None
+                        // To go somewhere is not to choose the row.
+                        if key != " " { chosen.ids = rows_were }
+                    }
                     if !view.nest.is_empty() && state.open.len() + state.closed.len() != opened { view.total = state.count_open(columns, rows, t.total) }
                     // The keys go on from the row the app asked to see: it is where they are that is in sight from now on.
                     if t.far() && g.gone != t.jump { g.gone = t.jump }
@@ -499,6 +527,9 @@ struct Sheet {
     beyond: bool = false
     /// The first row that is whole in sight, by its place among all, in a table that fetches its rows.
     sight: Option<u64> = .None
+    /// Blocks of cells can be chosen, and the one that is.
+    blocks: bool = false
+    area: Option<Area> = .None
 }
 
 fn Sheet.of(columns: [Column], state: TableState, t: Table, g: Tabling, room: f64) -> Sheet {
@@ -669,6 +700,7 @@ fn check_cell(mut u: ui.Ui, much: Much, label: str) -> bool {
 /// Whether something in it was pressed that changed nothing.
 fn table_header(mut u: ui.Ui, columns: [Column], rows: [Record], view: Shown, s: Sheet, order: [str], mut state: TableState, mut chosen: Chosen, t: Table, mut g: Tabling) -> bool {
     let idle = false
+    names_over(mut u, columns, s, mut g)
     u.row("@table.header") { mut u =>
         // Over the handles of the rows.
         if t.sortable { u.col("shrink-0 h-px w-[${GRIPS}px]") { _u => () } }
@@ -1029,9 +1061,10 @@ fn table_body(mut u: ui.Ui, columns: [Column], rows: [Record], view: Shown, s: S
 /// above it bring nothing back. The next key that goes to a row shows that one again.
 /// Where `notes` says so, how far they are scrolled is remembered.
 fn scrolled_away(mut u: ui.Ui, mut chosen: Chosen, mut g: Tabling, notes: bool) {
-    if !notes && !chosen.reveals { return }
+    if !notes && !chosen.reveals && !g.leads { return }
     if u.scrolled() is .Some(to) {
         if chosen.reveals { chosen.reveals = false }
+        if g.leads { g.leads = false }
         if notes && g.sy != to.y { g.sy = to.y }
     }
 }
@@ -1166,6 +1199,7 @@ fn Shown.key(v: Shown, order: [str], at: u64) -> str {
 fn Shown.wanted(v: Shown, order: [str], chosen: Chosen, g: Tabling) -> Option<u64> {
     if g.top { return .None }
     if g.head is .Some(value) { return if g.lit { v.line_of_head(value) } else { .None } }
+    if g.leads && g.block is .Some(b) { return v.line_of(order, b.row_to) }
     let id = chosen.wanted()
     if id.is_empty() { return .None }
     v.line_of(order, id)
@@ -1263,7 +1297,10 @@ fn table_row(mut u: ui.Ui, columns: [Column], rows: [Record], view: Shown, s: Sh
         let (which, of) = row_place(view, order, state, n)
         u.ranked(which, of, 0)
     }
+    // In a table of cells a press on one goes there, and Command or Control chooses its row.
+    if pressed && t.blocks() && !u.held().cmd && !u.held().ctrl { pressed = false }
     if hit || pressed {
+        g.block = .None
         g.top = false
         g.lit = false
         g.head = .None
@@ -1333,22 +1370,26 @@ fn table_cell(mut u: ui.Ui, columns: [Column], rows: [Record], view: Shown, s: S
     // The cell the keys are in has a box, for the ring.
     let lit = s.cursor == .Some(TableSpot.Cell(n, i))
     let nest: Option<Nest> = if i == 0 { view.nest_of(n) } else { .None }
-    if c.edits == .Off && !c.drawn && !lit && nest is .None {
+    if c.edits == .Off && !c.drawn && !lit && nest is .None && !s.blocks {
         // Nothing but a text, so it needs no box around it.
         u.text(rows[view.rows[n]].cell(s.lanes[i].at), "@table.cell px-3 ${s.boxes[i]} ${if c.at_end { "text-end" } else { "" }}")
         u.role("cell")
         return (false, .None)
     }
-    u.row("@table.cellBox ${s.boxes[i]} ${if c.at_end { "justify-end" } else { "justify-start" }} ${if here { "px-1" } else if lit { g.ring() } else { "" }}") { mut u =>
+    let within = s.area is .Some(a) && a.has(n, i)
+    let tall: f64 = 0.0
+    u.row("@table.cellBox ${if within { "bg-primary/15" } else { "" }} ${s.boxes[i]} ${if c.at_end { "justify-end" } else { "justify-start" }} ${if here { "px-1" } else if lit { g.ring() } else { "" }}") { mut u =>
+        tall = u.size().1
         if nest is .Some(deep) && nest_lead(mut u, deep) { g.turns = true }
         if here { ask = cell_field(mut u, columns, rows, view, s, order, n, i, mut chosen, mut g) } else {
             if c.drawn { cell(mut u, view.rows[n], c.key) } else { u.text(rows[view.rows[n]].cell(s.lanes[i].at), "@table.cell") }
         }
     }
     u.role("cell")
-    if c.edits == .Off || here { return (false, ask) }
-    let hit = u.pressed()
-    if u.double_pressed() { edit_cell(columns, rows, view, s, order, n, i, mut chosen, mut g) }
+    if within { u.checked(true) }
+    if here || c.edits == .Off && !s.blocks { return (false, ask) }
+    let hit = if s.blocks { cell_chosen(mut u, columns, view, s, order, n, i, tall, mut chosen, mut g) } else { u.pressed() }
+    if c.edits != .Off && u.double_pressed() { edit_cell(columns, rows, view, s, order, n, i, mut chosen, mut g) }
     (hit, ask)
 }
 
@@ -1360,6 +1401,7 @@ fn edit_cell(columns: [Column], rows: [Record], view: Shown, s: Sheet, order: [s
     g.column = columns[at].key.clone()
     g.draft = rows[view.rows[n]].cell(at)
     g.refused = false
+    g.block = .None
     g.head = .None
     g.grip = false
     // The keys are where the field was when it closes.
