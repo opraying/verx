@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 
+import in_front
 from test_program import as_functions
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -259,13 +260,14 @@ def app(options):
     if options.device or not (options.run or options.picture):
         return
     device = simulator(options.on)
-    run('xcrun', 'simctl', 'install', device, made)
-    print(run('xcrun', 'simctl', 'launch', '--terminate-running-process', device, identifier).strip(), flush=True)
-    if options.picture:
-        # Until the app has drawn itself.
-        subprocess.run(['sleep', '4'])
-        run('xcrun', 'simctl', 'io', device, 'screenshot', options.picture)
-        print(options.picture)
+    with in_front.alone(device):
+        run('xcrun', 'simctl', 'install', device, made)
+        print(run('xcrun', 'simctl', 'launch', '--terminate-running-process', device, identifier).strip(), flush=True)
+        if options.picture:
+            # Until the app has drawn itself.
+            subprocess.run(['sleep', '4'])
+            run('xcrun', 'simctl', 'io', device, 'screenshot', options.picture)
+            print(options.picture)
 
 
 # The tests. Blood runs tests on the machine it is on, so for a simulator they become functions of a library.
@@ -387,6 +389,22 @@ def test(system, packages):
     sys.exit(0 if clean else 1)
 
 
+def heard(command):
+    """What it says, for five minutes at most."""
+    try:
+        said = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=300).stdout
+    except subprocess.TimeoutExpired as e:
+        said = (e.stdout or b'').decode(errors='replace')
+    return said.replace('\r', '')
+
+
+def in_the_app(device, made):
+    """Installs the app with the tests and hears it to its end, with nobody else in front of it."""
+    with in_front.alone(device):
+        run('xcrun', 'simctl', 'install', device, made)
+        return heard(['xcrun', 'simctl', 'launch', '--console-pty', '--terminate-running-process', device, 'dev.blood.tests'])
+
+
 def run_some(package, bundles, s, system, work, device, names, some):
     target, sdk = s.simulator
     calls = ''.join(f'                {n} => try {{ run_{i}()?; 7 }} catch {{ objc.NoAnswer {{ .. }} => 2, _ => 1 }}\n' for n, i in enumerate(some, 1))
@@ -414,14 +432,9 @@ pub fn blood_test_run(i: u64) -> i32 {{
     link(work + '/tests.a', [work + '/host.m'], system, target, sdk, work + '/program', 'dev.blood.tests' if needs_app else None)
     if needs_app:
         made = bundle('BloodTests', 'dev.blood.tests', system, sdk, work + '/program', work)
-        run('xcrun', 'simctl', 'install', device, made)
-        command = ['xcrun', 'simctl', 'launch', '--console-pty', '--terminate-running-process', device, 'dev.blood.tests']
+        said = in_the_app(device, made)
     else:
-        command = ['xcrun', 'simctl', 'spawn', device, work + '/program']
-    try:
-        said = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=300).stdout.replace('\r', '')
-    except subprocess.TimeoutExpired as e:
-        said = (e.stdout or b'').decode(errors='replace').replace('\r', '')
+        said = heard(['xcrun', 'simctl', 'spawn', device, work + '/program'])
     with open(work + '/said.txt', 'w') as f:
         f.write(said)
     bad = []
@@ -494,6 +507,20 @@ pub fn app_main() -> i32 { provide { std.Unsafe, Kit, objc.ClassRuntime, Entry }
 '''
 
 
+def helpers_that_count(pages):
+    """What helps a test may say too what has to hold. Such a function needs `Tally`, and so does whoever calls it."""
+    whole = re.compile(r'(?ms)^fn (\w+)[^\n]*\{\n.*?^\}')
+    bodies = {m[1]: m[0] for code in pages.values() for m in whole.finditer(code) if not re.match(r'run_\d', m[1])}
+    count = {name for name, body in bodies.items() if 'Tally.held' in body}
+    while True:
+        more = {name for name, body in bodies.items() if name not in count and any(re.search(rf'(?<![\w.]){c}\(', body) for c in count)}
+        if not more:
+            break
+        count |= more
+    named = '|'.join(sorted(count)) or '(?!)'
+    return {path: re.sub(rf'(?m)^(fn (?:{named})\b.* needs \{{ )', r'\1Tally, ', code) for path, code in pages.items()}
+
+
 def ui_tests(package, only, build):
     """The tests of a package of `ui` as an app. The workspace is ours but for that package, whose tests become functions."""
     s = SYSTEMS['ios']
@@ -510,7 +537,7 @@ def ui_tests(package, only, build):
     for part in sorted({m.split('/')[0] for m in re.findall(r'"([^"]+)"', members)}):
         shutil.copytree(f'{WORKSPACE}/{part}', f'{work}/ws/{part}', ignore=shutil.ignore_patterns('.blood', '.zed', 'target'))
     folder = f'{work}/ws/{package}'
-    names = []
+    names, pages = [], {}
 
     def head(title, _):
         names.append((title, os.path.basename(path)))
@@ -523,7 +550,9 @@ def ui_tests(package, only, build):
         # Only the root may let anything call C: `app_main` above does.
         code = code.replace('webgpu_bgpu.Kit, ', '').replace('webgpu_bgpu.Native, ', '').replace('std.sys.Random.Live, ', '')
         os.remove(path)
-        with open(path.replace('_tests.blood', '_runs.blood'), 'w') as f:
+        pages[path.replace('_tests.blood', '_runs.blood')] = code
+    for path, code in helpers_that_count(pages).items():
+        with open(path, 'w') as f:
             f.write(code)
     chosen = [i for i, (title, file) in enumerate(names, 1) if not only or only in title or only in file]
     if not chosen:
@@ -547,12 +576,7 @@ def ui_tests(package, only, build):
         print(made)
         return
     device = simulator('ios')
-    run('xcrun', 'simctl', 'install', device, made)
-    command = ['xcrun', 'simctl', 'launch', '--console-pty', '--terminate-running-process', device, 'dev.blood.tests']
-    try:
-        said = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=300).stdout.replace('\r', '')
-    except subprocess.TimeoutExpired as e:
-        said = (e.stdout or b'').decode(errors='replace').replace('\r', '')
+    said = in_the_app(device, made)
     print(said, end='')
     sys.exit(0 if f'all done: {len(chosen)} of' in said else 1)
 

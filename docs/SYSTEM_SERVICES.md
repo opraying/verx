@@ -10,7 +10,7 @@
 |---|---|---|---|---|---|---|---|
 | `data/database` | `Memory`（真的 SQLite，在内存里） | `data/database_sqlite` | 同左 | 同左 | 同左 | 同左 | 各平台同一份，见 `DATABASE.md` |
 | `caps/clipboard` | `Clipboard.Memory` | `hosts/apple/clipboard_appkit` | `hosts/apple/clipboard_uikit` | `hosts/linux/clipboard` | `hosts/android/clipboard` | `hosts/windows/clipboard` | |
-| `caps/file_panel` | `FilePanels.Scripted([…])` | `hosts/apple/file_panel_appkit` | `hosts/apple/file_panel_uikit` | `hosts/linux/file_panel` | `hosts/android/file_panel` | `hosts/windows/file_panel` | 读文件另用 `Files`，路径能用的平台给 `Files.ByPath`，安卓给 `file_panel_android.ByAddress` |
+| `caps/file_panel` | `FilePanels.Scripted([…])` | `hosts/apple/file_panel_appkit` | `hosts/apple/file_panel_uikit` | `hosts/linux/file_panel` | `hosts/android/file_panel` | `hosts/windows/file_panel` | 读文件另用 `Files`，路径能用的平台给 `Files.ByPath`，安卓给 `file_panel_android.ByAddress`；重开以后再打开、写回原件用 `Originals` 和 `Kept`，见下 |
 | `caps/photo_panel` | `PhotoPanels.Scripted([…])`，`PhotoPanels.Without(为什么)` | `hosts/apple/photo_panel_appkit` | `hosts/apple/photo_panel_uikit` | | | | 从照片库里选，用相机拍一张；读用 `Files` |
 | `caps/notices` | `Notices.Memory`，`Notices.Without(为什么)` | `hosts/apple/notices` | 同左 | `hosts/linux/notices` | `hosts/android/notices` | `hosts/windows/notices` | 通知：发、撤回，和每一条后来怎样了 |
 | `caps/outward` | `Outward.Quiet` | `hosts/apple/outward_appkit` | `hosts/apple/outward_uikit` | `hosts/linux/outward` | `hosts/android/outward` | `hosts/windows/outward` | 交给系统：打开地址，在文件管理器里显示，分享菜单，别熄屏 |
@@ -49,7 +49,12 @@ provide { std.sys.MemFs, clipboard.Clipboard.Memory, file_panel.FilePanels.Scrip
 - 选中的是 `File { name, address }`。只有 `has_paths` 时 `address` 才是路径，所以读要用 `Files.read`，它可以在别的线程上做。
 - 文件可能很大时用 `Files.first(f, 最多多少字节)`；选中的是文件夹时用 `Files.list(文件夹)`，得到 `Item { file, folder, bytes }`，按名字排好，文件夹里的文件夹再列一次。
   两个都会等磁盘，请放到后台：`apps/gallery/abilities` 的 `reading.blood` 是例子。
-- 地址只在这次运行里有效。“最近打开”在 iOS、安卓和 macOS 的沙盒里要另外申请，还没有做。
+- 地址只在这次运行里有效。“最近打开”和写回原件用 `Originals` 和 `Kept`，现在只有 Mac、iPhone 和 iPad 有（`hosts/apple/file_kept` 的 `Mac`、`Phone`）：
+  - `Originals.pick` 和 `choose` 是同一个面板，答案也从 `FilePanels.answer` 来，但给的是原件；iPhone 上 `choose` 给的是副本，留下它或写回它答 `Refused`。别的平台的面板本来就给原件，用 `Originals.OfPanels`。
+  - `Kept.keep` 得到一段文字，存起来；下次启动用 `Kept.again` 打开，文件改了名、搬了家也找得到。返回里有 `renewed` 就换掉旧的那段。文字只在这台机器、这个应用里有用，不要给别人。
+  - `Kept.write` 先写好新文件再替换，失败时原件不变；只读的答 `Refused`。别的程序在这期间改过文件，它不会发现。
+  - `pick` 在主线程；`Kept` 会等磁盘和 iCloud，放到后台。两个都不给 guest。
+  - `scripts/files.py` 在 iPhone 模拟器里用真的触摸试。真机没有试过；模拟器的权限比真机松，所以它不能说明权限在真机上留得住。
 - 几方都要开面板时（应用自己和各个 guest），每一方套一层 `FilePanels.For(编号, owners)`，互相看不到也关不掉；通知同样有 `Notices.For`。见 `GUEST_INTERPRETER.md`。
 - **`Files.ByPath` 不限制路径**：应用能读的任何文件，拿到这个服务的 guest 都能读，不只是用户选的那些。现在没有加限制，所以只给自己写的 guest 用。
 - iPhone、iPad 上，旧面板还在收起、或应用还没到前面时，UIKit 会丢掉新面板；层会等到能显示再显示。第一次打开要几秒。
@@ -86,6 +91,9 @@ provide { std.sys.MemFs, clipboard.Clipboard.Memory, file_panel.FilePanels.Scrip
   `remove` 和 `remove_all` 也取消它们。时间不对或已经过了，`news()` 里是 `.Not`，不会替你改。现在只有苹果的系统做得到，别处一律答 `.Not`，原因是 `Missing`。
 - 苹果：iPhone 最多留 64 条没到的，再多答 `.Not`。应用没开着时到的，下次打开不一定有 `Shown`；点击和按钮不会丢，在第一次 `news()` 里。iPhone 上按通知的按钮，应用在后台启动，
   当场就能在 `news()` 里看到，用户看不见它的窗口。层要在开窗口以前就提供，见 `notices_apple.Un`。`scripts/notices.py` 在 iPhone 模拟器里用真的触摸试这些。Mac 上没开着时点击还没有试过。
+- **推送令牌**（`caps/events` 的 `Pushes`，现在只有苹果的有，也是 `notices_apple.Un`）：每次启动调用 `register()`，铃 `events.TOKEN` 响了就用 `token()` 取，得到小写的十六进制，由应用交给自己的服务器。`register` 不问用户，
+  问用户的是 `allow`。没有推送签名和没打包的答 `Not`，种类是 `Missing`；没有网时可以一直是 `Waiting`。令牌算用户数据，不要写进日志，所以 `Token` 没有 `Show`，写 `"$token"` 编译不过；层只把它留在内存里。
+  没签名时的回答在 iPhone 模拟器和 Mac 上都试过，真的令牌和真的推送还没有试过。
 - Windows 走 `Windows.UI.Notifications`，层写成 `notices_toast.Toasts("Tea")`，这个名字是用户看到的。没有安装过的程序要在注册表
   `HKCU\Software\Classes\AppUserModelId\程序名` 里报上名字，层会写，连同程序在哪。程序退出以后留在通知中心里的，点消息或按钮会重新启动它，`news()` 里照样有 `Opened` 或 `Chosen`；
   卸载前调用 `notices_toast.forget_us()` 把登记撤掉。显示、替换、撤回在真机上试过；点击是照系统的做法直接调用激活接口试的，开着和没开都到了，没有用鼠标点过真的横幅（测试机上横幅不弹）。

@@ -344,8 +344,8 @@ value is refused by the compiler.
   It adds about 50 KB of code to a guest, more than a quarter of it texts for errors, besides JSON if the app reads that.
 - **Failures with many shapes** are read anew in every operation that has them. Give such a type a `Wire` of its own with `@derive(crossing.Wire)` and a private field, as `guest_http.Failure`: that was 25 KB.
 
-Pushes: `hosts/apple/notices` hears them from the system. In a simulator `simctl push` came through to the guest, nine of nine. **Real ones from Apple were not tried**: our profile has no `aps-environment`, and
-nothing asks for a device token yet. On the iPad the network was seen as the system tells it, and pushes only as the program made them; the network did not change while we looked.
+Pushes: `hosts/apple/notices` hears them from the system. In a simulator `simctl push` came through to the guest, nine of nine. **Real ones from Apple were not tried**: our profile has no `aps-environment`.
+The app asks for its token with `Pushes.register`; guests do not get it. On the iPad the network was seen as the system tells it, and pushes only as the program made them; the network did not change while we looked.
 
 Put off, by the user's word of 2026-12-27, until events and HTTP were there; all four are done:
 
