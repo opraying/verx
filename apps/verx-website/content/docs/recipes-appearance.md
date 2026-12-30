@@ -44,6 +44,42 @@ u.asset(shop_assets.logo_dark, "hidden dark:flex")
 u.asset(shop_assets.logo, "dark:hidden")
 ```
 
+## Show images from the web
+
+`ui_kit.image` takes a path or an address. It shows a placeholder if the image takes a while, and an icon if it cannot be loaded:
+
+```blood
+ui_kit.image(mut u, ui_kit.Image { picture: "https://example.com/boat.jpg", label: "The boat", class: "w-full h-40 rounded-lg" })
+```
+
+Give it a size with `class`. For full control, use `u.image` with an address, and `u.arrived()` to learn whether it was loaded.
+
+In a browser, this is all. On macOS, iOS and iPadOS, start the loader next to the event loop. This is `cmd/macos/main.blood`:
+
+```blood
+namespace shop_macos
+
+pub fn main() {
+    provide { std.Unsafe, std.sys.Host, std.tasks.PoolTasks, ui_appkit.Kit, ui_pictures.Errands } {
+        provide { ui_appkit.AppKit } {
+            let app = ui.window(shop.start(), 480.0, 360.0, 2.0)
+            scope {
+                let pictures = fork { provide { http_apple.Forgetting } { ui_web_pictures.serve() } }
+                ui_appkit.run(mut app, ui_host.Shell { title: shop.TITLE }) { _ => .None }
+                std.tasks.Task.cancel(move pictures)
+            }
+        }
+    }
+}
+```
+
+Its `package.blood` needs `http_apple`, `ui_pictures` and `ui_web_pictures` with `allow_ffi: true` under `deps`. `http_apple` and `ui_web_pictures`, and the package itself, also need `caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]`.
+
+- Images are kept on the disk for as long as their server allows, and are then available offline. `ui_web_pictures.clear()` removes them.
+- An image can have 32 MB at most.
+- Images from the web do not load on Linux, Windows and Android yet.
+- A [guest](/docs/guests) may only load images from the hosts in `Rights.picture_hosts`. By default, there are none. Browsers do not check this list.
+
 ## Translate your app
 
 Texts are looked up by their English version. A text without a translation stays English, so an incomplete translation never shows a key.
