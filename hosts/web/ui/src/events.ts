@@ -90,6 +90,7 @@ export class Events {
 
   #click(e: MouseEvent) {
     if (this.#dragged) { this.#dragged = false; e.preventDefault(); return }
+    this.#page.layers.clicked(e.target)
     const link = e.target instanceof Element ? e.target.closest('[data-link]') : null
     const s = this.#at(e)
     if (!s) return
@@ -141,7 +142,7 @@ export class Events {
     layers.keyed = true
     if (!e.metaKey && Owns.wantsKeys(page, focusIn(page.dom.root))) return
     if (this.#chooses(e) || this.#keyed(e)) e.preventDefault()
-    else if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLElement && e.target.localName !== 'button' && e.target.role && !isField(e.target) && this.#at(e) && !(e.target.localName === 'a' && e.target.hasAttribute('href'))) { e.preventDefault(); e.target.click() }
+    else if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLElement && e.target.localName !== 'button' && e.target.role && !e.target.role.endsWith('dialog') && !isField(e.target) && this.#at(e) && !(e.target.localName === 'a' && e.target.hasAttribute('href'))) { e.preventDefault(); e.target.click() }
   }
   /** The arrows in one of a few: the next one is chosen, and has the focus. */
   #chooses(e: KeyboardEvent): boolean {
@@ -173,7 +174,7 @@ export class Events {
   /** Nothing has the focus, as after a page was opened: the keys that move through a document move through the largest part that scrolls. The document itself never does. */
   #reads(e: KeyboardEvent): boolean {
     const { root, top } = this.#page.ground, active = focusIn(root)
-    if (active && active !== document.body && active !== top) return false
+    if (active && active !== document.body && active !== top && this.#page.layers.focused !== null) return false
     const within = this.#page.layers.covering() ?? root
     let most = 0, on: HTMLElement | undefined
     for (const x of within.querySelectorAll<HTMLElement>('.scroll')) {
@@ -225,7 +226,7 @@ export class Events {
   }
   #focus(e: FocusEvent, on: boolean) {
     const s = this.#at(e)
-    if (!s) return
+    if (this.#page.layers.passes(e.target, on) || !s) return
     if (on) { this.#page.layers.went(s.uid!); this.#page.enters(e.target as Element, s.uid!) }
     if (this.#hears(s, FOCUS)) this.#send(s, { is: 'Focus', 0: on })
   }
