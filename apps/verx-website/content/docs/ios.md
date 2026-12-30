@@ -84,6 +84,18 @@ For the App Store, use a distribution certificate and an App Store profile, and 
 
 An app can contain a share extension, a second small program that appears in the share sheet of other apps. `apple.extensions` and `apple.groups` in `verx.jsonc` describe it. Its interface is written with UIKit, not with Verx. [`apps/inbox`](https://github.com/opraying/verx/tree/main/apps/inbox) is an example.
 
+## Classes that Apple does not document
+
+Verx looks up three classes of the system by name that are not in Apple's documentation, on iPhone, iPad and Mac:
+
+| Class | What it is for | Without it |
+| --- | --- | --- |
+| `CAFilter` | `blur-*`, `grayscale` and the other filters | Nothing is filtered |
+| `CABackdropLayer` | `backdrop-blur-*` and the other filters of what is behind a box | What is behind shows as it is |
+| `CAPortalLayer` | [Shared elements](/docs/motion) that fly above everything | They fly inside their own place and can be cut off |
+
+Every app contains these names, also one that uses none of the three. Apple's rules for the App Store allow only documented interfaces, so a review may object. No app made with Verx has been through a review yet.
+
 ## Limits
 
 - No widgets, live activities or App Clips.

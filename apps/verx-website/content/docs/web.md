@@ -22,6 +22,14 @@ The linker `wasm-ld` has to be on your computer:
 | Linux | `clang` and `lld`, version 20 or later. On Ubuntu 24.04: `sudo apt install clang-20 lld-20` |
 | Windows | `winget install LLVM.LLVM`, version 23 or later |
 
+## Work on it
+
+With `verx` 0.15.0 or later, this shows the app in your browser and loads it again after each change:
+
+```sh
+verx dev -t web
+```
+
 ## Put it online
 
 The host has to answer every address without a file of its own with `index.html`, so that a link to a page inside the app works. Files in `f/` have their content in their address and can be cached forever, except `f/marks.json`.
@@ -66,15 +74,18 @@ Keep the preview addresses off: turned on again, they may give out the earlier v
 
 With the last two, visitors and search engines get readable HTML before the module has loaded.
 
-> [!NOTE]
-> `verx pack -t web` makes the first of them. Prerendering and splitting the module by page are done with `scripts/web.py` in the repository of Verx, for an app that lies in its folder `apps/`. The commands below use the examples from there.
+## Prerender pages
 
-```sh
-python3 scripts/web.py serve stories          # build, and open on this machine
-python3 scripts/web.py pages verx-website     # prerender every page
+Write a program that makes the pages, and name its folder in `verx.jsonc`. This needs `verx` 0.15.0 or later:
+
+```json
+"entry": {
+  "web": "cmd/web",
+  "ssg": "cmd/pages"
+}
 ```
 
-## Prerender pages
+`verx pack -t web` runs it after the build, with the folder of the finished files as its argument. [`cmd/pages` of this website](https://github.com/opraying/verx/tree/main/apps/verx-website/cmd/pages) is a complete example.
 
 `ui_site.write` runs the app for one address and returns the HTML. Call it for each page in `cmd/pages`:
 
@@ -111,13 +122,21 @@ This becomes the description, the Open Graph tags and the canonical address. The
 
 ## Reduce the download
 
-Split the module by page. Name one address for each kind of page that visitors open directly:
+Split the module by page. In `verx.jsonc`, name one address for each kind of page that visitors open directly:
 
-```sh
-python3 scripts/web.py build stories --first / /story/3 --release
+```json
+"web": {
+  "split": ["/", "/story/3"]
+}
 ```
 
-The script opens these pages in Chrome, records which functions run, and puts them first. The rest loads after the page has appeared.
+`verx pack -t web` then opens these pages in Chrome, records which functions run, and puts them first. The rest loads after the page has appeared. Your computer needs Node.js and Chrome for this, and `verx` has to be 0.15.0 or later.
+
+When you put a new version online, visitors may still have a page of the old one open. `--after` takes the files of the last 30 days along from your site, so that those pages go on working:
+
+```sh
+verx pack -t web --release --after https://app.example
+```
 
 ## Embed the app in another page
 
