@@ -6,7 +6,7 @@
 It makes e2e/typing/cmd/ios, or takes FILE.app, installs it anew, touches the keys on the screen (scripts/touch.py), and reads what the app was told.
 A simulator without these keyboards gets them, which takes a restart, and has its own again after. A few minutes.
 """
-import argparse, json, pathlib, plistlib, subprocess, sys, time
+import argparse, json, pathlib, plistlib, signal, subprocess, sys, time
 
 import in_front
 
@@ -36,6 +36,8 @@ def main():
     p.add_argument("--app", metavar="FILE.app")
     a = p.parse_args()
     on = a.on or in_front.booted()
+    # Also who stops it gets the keyboards back.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
     app = a.app
     if not app:
         out = ROOT / ".scratch" / "typing"
@@ -84,6 +86,9 @@ def trials(on, app):
     trial("the same from a text of several lines", ["find Area", pinyin, "spell nihao", "find Go away"], ["area [nihao]", "away [] [] [nihao]"])
     trial("what is sent is all there, and the field is empty after", ["find Line", pinyin, "spell nihao", "find Send", "wait 1", "spell ma", "find 吗"], ["line [nihao]", "sent [nihao]", "line [吗]"])
     trial("everything around is shown anew all the time", ["find Busy", "find Line", pinyin, "spell nihao", "wait 1", "find 你好", "spell shijie", "wait 1", "find 世界"], ["line [你好]", "line [你好世界]"])
+    trial("who goes to the home screen and comes back types on in the same field", ["find Few", "keys return", "type ab", "home", "wait 2", "back", "wait 2", "type cd"], ["few [a]", "few [ab]", "few [abc]", "few [abcd]"])
+    # The system ends the word itself.
+    trial("a word that is being composed is not lost by that", ["find Area", pinyin, "spell nihao", "home", "wait 2", "back", "wait 2", "spell ma", "find 吗"], ["area [nihao]", "area [nihao吗]"])
     trial("Japanese: a word is told once it is chosen", ["find Line", kana, "spell nihongo", "find 日本語", "wait 1", "find Return"], ["line [日本語]", "entered [日本語]"])
     trial("Japanese: the space key turns it, and Return takes that", ["find Line", kana, "spell nihongo", "find space", "wait 1", "find Return", "wait 1", "find Return"], ["line [日本語]", "entered [日本語]"])
     # The keyboard marks the word it would take, and the field has the kana until then.
