@@ -36,6 +36,10 @@ pub fn tile(mut u: ui.Ui, title: str, detail: str) -> bool {
 }
 ```
 
+## Let the user select text
+
+Add `select-text` to a text, or to the box around several. The user can then select and copy it with what the system has for that. `select-none` takes it back for a part. Without either class, text can be selected in a browser and nowhere else. The title of a button can never be selected.
+
 ## Add keyboard shortcuts
 
 ```blood whole
