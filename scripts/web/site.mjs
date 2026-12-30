@@ -39,7 +39,8 @@ await run(b, {
         await f.tell('Page.navigate', { url: url + to }); await f.until(`location.pathname === '/${to}' && window.ui_web?.page.tree`, to); await sleep(200)
         assert.deepEqual([await f.js("matchMedia('(pointer: coarse)').matches"), ...await f.js(differs)], [true], to)
       }
-    } finally { await f.close() }
+    // The other page is drawn again only once it is in front.
+    } finally { await f.close(); await b.tell('Page.bringToFront') }
   },
   'loaded again after other pages it is taken over too, and on the way back and forward': async () => {
     await goes('/features'); await goes('/pricing')
@@ -187,6 +188,18 @@ await run(b, {
     await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await sleep(400)
     await over('Product'); await until(open('Product')); await key('Escape', 27); await sleep(100); assert(!await js(open('Product')), 'closed by Escape at once')
     await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await sleep(400)
+  },
+  'a link to the page that is there closes the menu it is in': async () => {
+    await b.tell('Page.navigate', { url: url + 'features' }); await at('/features')
+    const was = await js('history.length'), open = "[...document.querySelectorAll('#app [role=banner] button')].some(e => e.ariaExpanded === 'true')"
+    await goes('/features'); await until(`!${open}`, 'the menu stays')
+    assert.deepEqual([await pages(), await js('history.length')], [1, was])
+    await b.tell('Emulation.setDeviceMetricsOverride', { width: 420, height: 860, deviceScaleFactor: 2, mobile: false })
+    try {
+      await b.press("document.querySelector('#app button[aria-label=Menu]')"); await until(open, 'the menu of a small window'); await sleep(200)
+      const link = "[...document.querySelectorAll('#app [role=banner] a[href$=\"/features\"]')].find(e => e.checkVisibility())"
+      await until(link, 'the link'); await b.press(link); await until(`!${open}`, 'the menu of a small window stays')
+    } finally { await b.tell('Emulation.clearDeviceMetricsOverride') }
   },
   'what is written beforehand comes in once, though the app takes it over meanwhile': async () => {
     const { identifier } = await b.tell('Page.addScriptToEvaluateOnNewDocument', { source: `self.fell = []; { const most = new Map(), look = () => { for (const e of document.querySelectorAll('#app h1, #app h1 ~ *')) { const o = +getComputedStyle(e).opacity, k = e.dataset.u, was = most.get(k) ?? 0; if (o < was - 0.05) fell.push([e.textContent.slice(0, 20), was, o]); most.set(k, Math.max(was, o)) }; requestAnimationFrame(look) }; requestAnimationFrame(look) }` })
