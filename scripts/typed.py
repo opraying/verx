@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Typing with the input methods for Chinese and Japanese, in a simulator of an iPhone: that no letter is lost, whatever happens in the middle of a word.
 
-    scripts/typing.py [--on UDID] [--app FILE.app]
+    scripts/typed.py [--on UDID] [--app FILE.app]
 
 It makes e2e/typing/cmd/ios, or takes FILE.app, installs it anew, touches the keys on the screen (scripts/touch.py), and reads what the app was told.
 A simulator without these keyboards gets them, which takes a restart, and has its own again after. A few minutes.
