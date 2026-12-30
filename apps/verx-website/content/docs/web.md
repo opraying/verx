@@ -28,17 +28,25 @@ The host has to answer every address without a file of its own with `index.html`
 
 An address in `f/` that has no file has to be answered with 404 and not with `index.html`.
 
+For Cloudflare, `verx` 0.14.1 or later writes these rules for you:
+
+```sh
+verx pack -t web --release --for cloudflare
+```
+
+In the folder, `npx wrangler dev` then shows the app on your computer as Cloudflare would serve it, and `npx wrangler deploy` puts it online. Files in `f/` go through a small Worker, so requests for them count towards the limits of your Cloudflare plan.
+
 > [!WARNING]
-> Do not put a folder online that `verx` 0.14.0 made with `--for cloudflare`. Once `wrangler` has run in it, its folder `.wrangler` is uploaded too, and with it a file that can have the name and the id of your Cloudflare account. A repaired version is being prepared.
+> With `verx` 0.14.0, `wrangler` also uploads its own folder `.wrangler`, and in it a file with the name and the id of your Cloudflare account. Update `verx` before you use `--for cloudflare`.
 
-If you have put such a folder online, take the file off again:
+If you have put a folder of 0.14.0 online, take the file off again:
 
-1. Add a line with `.*` to `.assetsignore`.
+1. Update `verx` and pack the app anew.
 2. Add `"preview_urls": false` to `wrangler.jsonc`. Without it, the addresses of earlier versions still give out the file.
 3. Run `npx wrangler deploy`.
 4. Open `/.wrangler/cache/wrangler-account.json` on your site. You should see your app or an error, and no JSON.
 
-`verx pack` writes the folder anew, so with 0.14.0 repeat the first two steps after each time. Keep the preview addresses off: turned on again, they may give out the earlier versions.
+Keep the preview addresses off: turned on again, they may give out the earlier versions. `verx pack` writes the folder anew, so repeat the second step after each time. If you would rather start clean, delete the Worker and deploy it again: then the earlier versions are gone too.
 
 ## Add the web to an older app
 
