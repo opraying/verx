@@ -133,6 +133,25 @@ ui_server.Options { languages: ["en", "ja", "zh-Hans"], address: "https://news.e
 - 接口里要等的写 `body_plan: .Worker`，再给一层 `Hands`（照抄 `apps/stories/cmd/server`），它就在别的线程上答，不挡别人；不写的在收发网络的线程上答，只适合马上就有的。
 - 还要给一层 `serving.Ready`：`/readyz` 说它的回答，如数据库通不通；没有要查的写 `serving.Always`。`/healthz` 只说进程在。每个请求答完往标准错误写一行 JSON，不写真的地址。这几样是 `serving` 的，细节见 SERVERS.md。
 
+## 登录的人看到自己的页
+
+登录和会话见 SERVERS.md 的“谁登录着”。写页面时用 `sessions.look_in` 从访客的 cookie 认人，业务照旧问 `sessions.Me`：
+
+```blood
+layer Jobs(site: sessions.Site): ui_server.Works needs { sessions.Sessions, Notes } {
+    fn work(t: ui_server.Task) -> ui_server.Answer {
+        let came = try sessions.look_in(t.who.cookie, site)
+        t.done<Msg, Work>({ w => match came { .Ok(c) => provide { sessions.Me.Of(c) } { .Said(work(w)) }, .Err(_) => .Elsewhere } })
+    }
+}
+```
+
+- **“我是谁”也写成一件工作**，不要在 `begin` 里从 cookie 算：浏览器里的应用从头开始，读不到这个 cookie，两边画的就不一样。
+- **这些工作只能读，不能改**：别的网站上的一个链接也会让浏览器带着 cookie 来要这一页。
+- 数据库坏了时答 `.Elsewhere`，由浏览器自己去问接口；不要当成没登录。
+- 页面都是 `no-store`，浏览器和代理不留。放进别人网页的那一块不带 cookie，里面谁也没登录。
+- 例子：`e2e/own_pages`。
+
 ## 标准库的 http：能取消什么，什么会超时
 
 网络、连接、分段发送都用标准库的 `http`，我们只写了两层：`http.Exchange`（继续发的部分）和 `http.WorkerHandler`（第一段和文件）。

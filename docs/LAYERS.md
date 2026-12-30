@@ -28,7 +28,7 @@
 | `data/traces_data/` | 追踪里的数据库那一段：每条语句一行，不带参数的值 | `traces` `database`，Blood 自带的 `otel` `sql` |
 | `ui/parts/traces/` | 把追踪变成 `ui_o11y` 能画的样子 | `traces` `ui_o11y` |
 | `server/serving_data/` | 带数据库的服务器都一样的几步：先升级表再听端口、`/readyz` 问数据库。不知道是哪种数据库 | `serving` `database`，Blood 自带的 `http` `sql` |
-| `server/sessions/` | 谁登录着：令牌、期限、退出，进门时查来源，处理函数问 `Me`。不知道怎么登录。对着真 SQLite 的测试和两个人互相试都在 `e2e/sessions`，改了要跑 `sessions_trial` | `database`，Blood 自带的 `http` `sql` |
+| `server/sessions/` | 谁登录着：令牌、期限、退出，进门时查来源，处理函数问 `Me`。不知道怎么登录。对着真 SQLite 的测试和两个人互相试都在 `e2e/sessions`，改了要跑 `sessions_trial`；`ui_server` 写的页认人的在 `e2e/own_pages`，跑 `own_pages_trial` | `database`，Blood 自带的 `http` `sql` |
 | `server/sign_in/` | 用邮件里的 6 位数字证明邮箱是自己的：发码、查码、限次。发信只有接口和测试、本机两份。对着真 SQLite 的和走真的网络的测试都在 `e2e/sign_in`，改了要跑 `sign_in_trial` | `sessions` `database`，Blood 自带的 `http` `sql` |
 | `guest/` | 编成 Wasm 的应用：`guest_vm`（解释器）、`guest_host` 和 `guest_side`（两头）、`guest_http` `guest_random` `guest_clock` `guest_env` `guest_ui` `guest_ui_host`（网络、随机数、时间、设置和界面过线）、`guest_shell`（窗口后面是 guest 的应用，从打开到收尾，各系统同一份）、`guest_store`（每个 guest 自己的存储）、`guest_server`（服务器编成 Wasm，它的 `hosts/` 是给 Cloudflare、Node、Bun 的 JS，见 `GUEST_SERVERS.md`）、`guest_updates` `guest_release` `guest_ui_updates`（在线更新、它的发布说明、开着窗口时换版本，见 `UPDATES.md`）、`guest_check` `guest_trial`。`crossing` 留在 `core/`，因为服务自己要用它 | `core/`，`guest_ui` 另用通用的 `ui/` |
 | `hosts/web/` | 浏览器这一头：`ui_web`（TypeScript，不是 Blood 的包，由 bun 打包）和 `web_kit`（编成 Wasm）。`ui_html` 不碰浏览器，所以在 `ui/` | `web_kit`：`core/`、`ui_html`、`guest_side`、`guest_ui` |
