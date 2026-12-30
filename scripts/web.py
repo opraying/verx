@@ -205,8 +205,8 @@ def of_components():
 
 def pages(app, out):
     """Its pages as html beside it, and their names."""
-    for old in glob.glob(out + '/*.html'):
-        if os.path.basename(old) != 'index.html':
+    for old in glob.glob(glob.escape(out) + '/**/*.html', recursive=True):
+        if os.path.relpath(old, out) != 'index.html':
             os.remove(old)
     # The answers that pages carry beside them: ui_site.write_done.
     shutil.rmtree(out + '/said', ignore_errors=True)
@@ -218,7 +218,7 @@ def pages(app, out):
         shared(app, out)
     if app in TEXTS and os.path.exists(out + '/parts.json'):
         divided(out)
-    return sorted(os.path.basename(p)[:-5] for p in glob.glob(out + '/*.html') if os.path.basename(p) != 'index.html')
+    return sorted(n for n in (os.path.relpath(p, out).replace(os.sep, '/')[:-5] for p in glob.glob(glob.escape(out) + '/**/*.html', recursive=True)) if n != 'index')
 
 
 def divided(out):
@@ -350,9 +350,9 @@ class Files(http.server.SimpleHTTPRequestHandler):
     def send_head(self):
         # An address in the app: the page that was written for it, that for what is not there, or the one that is the same for all.
         path = self.path.split('?')[0]
-        if '.' not in path.split('/')[-1] and (path == '/' or not os.path.exists(self.translate_path(path))):
-            names = ((path.strip('/') or 'home').replace('/', '-'), path.strip('/'), '404')
-            self.path = next((f'/{n}.html' for n in names if n and os.path.exists(f'{self.directory}/{n}.html')), '/')
+        if '.' not in path.split('/')[-1] and not os.path.isfile(self.translate_path(path)):
+            names = (path.strip('/') or 'index', '404', 'index')
+            self.path = next(f'/{n}.html' for n in names if os.path.exists(f'{self.directory}/{n}.html'))
         return super().send_head()
 
     def end_headers(self):
