@@ -44,7 +44,7 @@ scripts/blood_issues.py --blood 0.0.23   # 换一个装好的版本
 | [018](018-block-keeps-view.md) | `objc` 的块带了一个 `view`，报错说的却是存起来的闭包 | 报错不对或误导 | 0.0.23、0.0.25 | 还在 | `file_panel_uikit` 的 `later`；写 `.to_owned()` 更简单 |
 | [019](019-nested-closure-args.md) | 里层闭包用外层闭包的参数：`malformed` 或 `UseUninit` | 检查通过，编译或测试拒绝 | 0.0.19 | 没再见到 | `gio/models.blood`、`table.blood` 中间的普通函数 |
 | [020](020-view-type-argument.md) | 类型参数推断成 `view T`：`invalid BIR (rule 15)` | 检查通过，编译或测试拒绝 | 0.0.21 | 没再见到 | 写明类型：`win32.keep<Button>(…)` |
-| [021](021-test-never-ends.md) | `blood check` 会拒绝的代码，`blood test` 一直编译下去 | 不结束或吃内存 | 0.0.23 | 没再见到 | 先 `blood check`，再 `blood test` |
+| [021](021-test-never-ends.md) | `blood check` 会拒绝的代码，`blood test` 一直编译下去 | 不结束或吃内存 | 0.0.23、0.0.25 | 还在（小的例子通过） | 先 `blood check`，再 `blood test` |
 | [022](022-const-bytes.md) | `const X: [u8] = b"…"`：`view_escapes` | 拒绝对的代码 | 0.0.22 | 没再见到 | `signing/der.blood` 的 `oid` |
 | [026](026-mutex-generic.md) | 泛型代码里，`Mutex` 的闭包一调用函数就被拒绝 | 拒绝对的代码 | 0.0.22 | 没再见到 | `fx/lock` |
 | [028](028-url-simulated-threads.md) | `std.url` 不能在模拟线程的测试里用 | 检查通过，编译或测试拒绝 | 0.0.22 | 没再见到 | `fx/persist`、`fx/jobs`，可以去掉 |
