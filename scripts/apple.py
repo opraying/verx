@@ -9,7 +9,7 @@
         what the microphone is for. What is in DIR is laid beside the program, on macOS in Resources.
     scripts/apple.py test [--on ios] [PACKAGE ...]
         The live tests of the bindings, in a simulator. `blood test` runs them on macOS.
-    scripts/apple.py test hosts/apple/ui_uikit [--only WORDS] [--build DIR]
+    scripts/apple.py test hosts/apple/ui_uikit [--only WORDS] [--build DIR] [--udid UDID]
         Those of the backend of the interface, in an app of their own. With --build only DIR/BloodTests.app is made, for a
         simulator elsewhere: it writes what does not hold and ends with `all done`.
 
@@ -217,14 +217,16 @@ def sign(app, profile):
     run('codesign', '--force', '--sign', hashlib.sha1(says['DeveloperCertificates'][0]).hexdigest(), '--entitlements', may, '--timestamp=none', app)
 
 
-def simulator(system):
-    """A running simulator with that system, started if need be."""
+def simulator(system, udid=None):
+    """A running simulator with that system, started if need be: the one with that `udid`, or else one that runs already."""
     s = SYSTEMS[system]
     devices = json.loads(run('xcrun', 'simctl', 'list', 'devices', 'available', '-j'))['devices']
     found = [d for runtime, all_ in sorted(devices.items(), reverse=True) if f'SimRuntime.{s.runtime}-' in runtime for d in all_]
     if not found:
         sys.exit(f'no simulator with {s.label}: get one with `xcodebuild -downloadPlatform {s.label}`')
-    device = next((d for d in found if d['state'] == 'Booted'), found[0])
+    if udid and not any(d['udid'] == udid for d in found):
+        sys.exit(f'no simulator with {s.label} is {udid}')
+    device = next((d for d in found if (d['udid'] == udid if udid else d['state'] == 'Booted')), found[0])
     if device['state'] != 'Booted':
         # "Invalid argument" now and then, right after another one was started. The second time it works.
         if subprocess.run(['xcrun', 'simctl', 'boot', device['udid']], capture_output=True).returncode:
@@ -259,7 +261,7 @@ def app(options):
     print(made, flush=True)
     if options.device or not (options.run or options.picture):
         return
-    device = simulator(options.on)
+    device = simulator(options.on, options.udid)
     with in_front.alone(device):
         run('xcrun', 'simctl', 'install', device, made)
         print(run('xcrun', 'simctl', 'launch', '--terminate-running-process', device, identifier).strip(), flush=True)
@@ -521,7 +523,7 @@ def helpers_that_count(pages):
     return {path: re.sub(rf'(?m)^(fn (?:{named})\b.* needs \{{ )', r'\1Tally, ', code) for path, code in pages.items()}
 
 
-def ui_tests(package, only, build):
+def ui_tests(package, only, build, udid=None):
     """The tests of a package of `ui` as an app. The workspace is ours but for that package, whose tests become functions."""
     s = SYSTEMS['ios']
     target, sdk = s.simulator
@@ -575,7 +577,7 @@ def ui_tests(package, only, build):
     if build:
         print(made)
         return
-    device = simulator('ios')
+    device = simulator('ios', udid)
     said = in_the_app(device, made)
     print(said, end='')
     sys.exit(0 if f'all done: {len(chosen)} of' in said else 1)
@@ -603,7 +605,9 @@ def main():
     p.add_argument('--release', action='store_true')
     p.add_argument('--files', metavar='DIR')
     p.add_argument('--in', dest='workspace', default=WORKSPACE, metavar='DIR', help='the workspace that the entry is in, if not this one')
+    p.add_argument('--udid', help='of --run and --picture: this simulator, such as an iPad')
     p = commands.add_parser('test')
+    p.add_argument('--udid', help='of the tests of `ui_uikit`: in this simulator, such as an iPad')
     p.add_argument('--on', default='ios', choices=['ios', 'tvos', 'watchos', 'visionos'])
     p.add_argument('--only', help='of the tests of `ui_uikit`: those with this in the name')
     p.add_argument('--build', metavar='DIR', help='of the tests of `ui_uikit`: do not run them')
@@ -625,7 +629,7 @@ def main():
             parser.error('--profile is for --device')
         app(options)
     elif options.packages[:1] == ['hosts/apple/ui_uikit']:
-        ui_tests(options.packages[0], options.only, options.build)
+        ui_tests(options.packages[0], options.only, options.build, options.udid)
     else:
         test(options.on, options.packages)
 
