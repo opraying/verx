@@ -17,7 +17,7 @@ You ask for input directly after the element it concerns. The call returns what 
 | `u.shortcut("cmd+shift+p")` | A shortcut, wherever the focus is |
 | `u.drag(grip)`, `u.swipe()` | A drag, or a swipe on a trackpad: distance, speed, and whether it began or ended |
 | `u.zoom()` | A pinch, or the wheel with Command held: the factor and its center |
-| `u.files_dropped()` | Files that were dropped on the element |
+| `u.files_dropped()` | Files that were dropped on the element, or pasted into a field in it |
 | `u.context_menu(entries)` | The entry chosen in the menu of a right click or long press |
 | `u.held()` | Modifier keys during the event, and the pressure of a pen |
 

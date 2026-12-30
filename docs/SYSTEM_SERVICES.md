@@ -59,6 +59,7 @@ provide { std.sys.MemFs, clipboard.Clipboard.Memory, file_panel.FilePanels.Scrip
 - **`Files.ByPath` 不限制路径**：应用能读的任何文件，拿到这个服务的 guest 都能读，不只是用户选的那些。现在没有加限制，所以只给自己写的 guest 用。
 - iPhone、iPad 上，旧面板还在收起、或应用还没到前面时，UIKit 会丢掉新面板；层会等到能显示再显示。第一次打开要几秒。
 - macOS 的沙盒只许写用户选的那一个文件，旁边不能放临时文件。`save` 遇到这种情况原地写，用 `sandbox-exec` 试过。
+- 在输入框里粘贴文件或截图（Mac、iPhone、iPad、网页），外面一层的 `files_dropped` 一样听得到；粘贴的是字就照常进输入框。Linux、Windows、安卓还没有。别的应用和网页给的东西不可信：读之前先看类型和大小。
 - **网页**用浏览器的面板（`hosts/web/ui/src/given.ts`）：只有用户刚按过什么时才打得开，否则失败，种类是 `NotNow`。地址是 `blob:…#/名字`，页面和后台都能读；页面里读会停住，大文件请放到后台。
   拖进来的（`files_dropped`）也是这种地址，用 `File.at` 变成 `File`；文件夹的以 `/` 结尾，可以 `Files.list`。
   没有路径，`place` 答 `Missing`；`button` 和 `from` 不起作用；空文件夹和没选分不出来，都答 `Cancelled`。`save` 在没有保存面板的浏览器里、或在别人的网页里，改成下载，那时浏览器不说写成了没有，直接答 `Saved`。

@@ -1,4 +1,4 @@
-// Files that are dragged in from outside, as ui/engine/host/drops.blood tells of them. In place of a path the app gets an address: see given.ts.
+// Files that are dragged in from outside or pasted into a field, as ui/engine/host/drops.blood tells of them. In place of a path the app gets an address: see given.ts.
 import { droppedFolder, lent } from './given.ts'
 import type { Page } from './page.ts'
 import type { UiCoreHostPropValue } from './wire.gen.ts'
@@ -18,7 +18,7 @@ export class Files {
       if (was !== null) tell(was, { is: 'Str', 0: 'left' })
       if (uid !== null) tell(uid, { is: 'Str', 0: 'over' })
     }
-    const who = (e: DragEvent) => { const s = page.dom.spec(e.target); return (s && page.nodes(s.uid!).find(n => Number(n.props.events ?? 0) & FILES && !n.props.disabled)?.uid) ?? null }
+    const who = (e: Event) => { const s = page.dom.spec(e.target); return (s && page.nodes(s.uid!).find(n => Number(n.props.events ?? 0) & FILES && !n.props.disabled)?.uid) ?? null }
     root.addEventListener('dragover', e => { if (!holds(e)) return; const uid = who(e); to(uid); if (uid !== null) { e.preventDefault(); e.stopPropagation(); e.dataTransfer!.dropEffect = 'copy' } })
     root.addEventListener('dragleave', e => { if (!(e.relatedTarget instanceof Element && root.contains(e.relatedTarget))) to(null) })
     root.addEventListener('drop', e => {
@@ -35,6 +35,17 @@ export class Files {
       // What is in a folder the browser tells only by and by.
       if (entries.some(n => isFolder(n.entry))) void Promise.all(entries.map(async n => isFolder(n.entry) ? [(await droppedFolder(n.entry)).address] : at(n.file))).then(all => drop(all.flat()))
       else drop(entries.flatMap(n => at(n.file)))
+    })
+    // A picture or files, and not the picture that a spreadsheet or a page adds to its text.
+    root.addEventListener('paste', e => {
+      const field = e.target, files = [...e.clipboardData?.files ?? []], uid = who(e)
+      if (!(field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) || field.readOnly || uid === null || !files.length) return
+      if (e.clipboardData!.getData('text/plain') && files.every(f => f.type.startsWith('image/') && f.name === 'image.png')) return
+      const box = page.dom.at.get(uid)?.getBoundingClientRect(), own = field.getBoundingClientRect()
+      if (!box) return
+      e.preventDefault()
+      e.stopPropagation()
+      tell(uid, { is: 'Str', 0: 'dropped' }, { is: 'Num', 0: own.left + own.width / 2 - box.left }, { is: 'Num', 0: own.top + own.height / 2 - box.top }, ...files.map(f => ({ is: 'Str' as const, 0: lent(f, f.name) })))
     })
     // Beside every place for them a browser would leave the app and show the file.
     if (whole) for (const kind of ['dragover', 'drop'] as const) addEventListener(kind, e => { if (!holds(e)) return; e.preventDefault(); e.dataTransfer!.dropEffect = 'none' }, { signal })

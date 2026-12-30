@@ -115,6 +115,12 @@ pub fn drop_zone(mut u: ui.Ui) -> Vec<file_panel.File> {
 
 Offer a button with a file panel too. Not everybody can drag, and phones have nothing to drag from.
 
+### Pasted pictures and files
+
+`files_dropped` also hears of what is pasted into a field inside the element. So a message field in such a box takes a screenshot with `Cmd+V`, and text still goes into the field. This works on macOS, iPhone, iPad and in the browser, not yet on Windows, Linux and Android.
+
+What comes from another app can be anything. Check the type and the size before you read a file, and do not open it by itself.
+
 ## Sort a list by dragging
 
 `ui_kit.sortable` gives each row a handle. It works with a mouse, with a finger, and with the arrow keys:
