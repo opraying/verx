@@ -28,7 +28,7 @@
   - 要占位和淡入就用 `ui_kit.image(mut u, ui_kit.Image { picture, label, class: "w-full h-40 rounded-lg" })`：等久了才出现占位，取不到时画一个图片图标。本地文件也能用；`class` 里要有宽高，或者写 `natural: true`：按图自己的大小，最宽到可用宽度。
   - 服务器允许时会存在磁盘上，断网也能看到存过的；`ui_web_pictures.clear()` 全部删掉。一张最大 32 MB。
   - guest 默认不能显示网上的图片，应用在 `Rights.picture_hosts` 里写明哪些主机可以。浏览器里不查这一项。
-  - 图的地址来自别人写的内容时，写明只能从哪些主机取：`u.image(地址, 类名, .Some(["images.example.com"]))`；服务器转向别的主机也不取，得到 `.Failed`。浏览器里只查第一个地址，转向要靠网页的 `img-src`。`ui_editor.markdown_page` 的 `pictures` 也是这样，不写就不显示图。
+  - 图的地址来自别人写的内容时，写明只能从哪些主机取：`u.image(地址, 类名, .Some(["images.example.com"]))`；服务器转向别的主机也不取，得到 `.Failed`。浏览器里只查第一个地址，转向要靠网页的 `img-src`。`ui_editor.markdown_page` 的 `pictures` 也是这样，不写就不显示图；图被按下时回答 `.Look`，整篇的图用 `markdown_pictures` 拿，交给 `ui_kit.picture_viewer` 看大图。
   - 大小按点数声明，文件没读到之前就占好位置；用哪个倍数的文件由屏幕决定，换屏幕会跟着换。
   - 应用在窗口上说文件在哪里：`app.scene.assets = ui_host.Assets.read(文件夹, assets.json 的内容)?`。没有的名字不显示，`u.arrived()` 得到 `.Failed`，`Scene.problems` 记一句。
   - guest 只有名字，看不到路径；`Rights.none()` 的 guest 也能用。
