@@ -192,7 +192,12 @@ TEXTS = {'verx-website': 'scripts/site_docs.py'}
 # By which pages an app is divided when `pages APP --first` names none: one of each kind that somebody opens directly, and each guide that has a piece running in it. The pages of components
 # have one file for each of their groups. A page that is not named takes the file of the first one that is like it, so those that stand for all others of a kind come before the rest of it, with
 # each thing in them that only some have. `divided` says which pages lack something.
-FIRST = {'verx-website': lambda: ['/', '/features', '/resources', '/studio-cloud', '/pricing', '/about', '/blog', '/blog/corners-that-fit,/blog/bindings-are-generated,/blog/one-loop-written-twice,/changelog,/changelog/0-13-0', '/docs', '/docs/ios,/docs/packaging,/docs/web,/docs/troubleshooting,/docs/coming-from-swiftui,/docs/coming-from-react,/docs/project-structure,/docs/tutorial-storage', '/api', '/api/ui_kit,/api/ui,/api/ui_motion,/api/colors,/api/colors-blend,/api/fx-schema,/api/fx-history,/api/markdown,/api/reactive,/api/tailwind,/api/ui_host,/api/webgpu-types', *(f'/docs/{g}' for g in ('getting-started', 'app-model', 'layout', 'components', 'using-components', 'themes', 'motion', 'input', 'navigation', 'gpu', 'data')), *of_components()]}
+FIRST = {'verx-website': lambda: ['/', '/features', '/resources', '/studio-cloud', '/pricing', '/about', '/blog', '/blog/corners-that-fit,/blog/bindings-are-generated,/blog/one-loop-written-twice,' + of_changelog(), '/docs', '/docs/ios,/docs/packaging,/docs/web,/docs/troubleshooting,/docs/coming-from-swiftui,/docs/coming-from-react,/docs/project-structure,/docs/tutorial-storage', '/api', '/api/ui_kit,/api/ui,/api/ui_motion,/api/colors,/api/colors-blend,/api/fx-schema,/api/fx-history,/api/markdown,/api/reactive,/api/tailwind,/api/ui_host,/api/webgpu-types', *(f'/docs/{g}' for g in ('getting-started', 'app-model', 'layout', 'components', 'using-components', 'themes', 'motion', 'input', 'navigation', 'gpu', 'data')), *of_components()]}
+
+
+def of_changelog():
+    """The list and every version: each may show something that no earlier one did."""
+    return ','.join(['/changelog', *(f'/changelog/{n[:-3]}' for n in sorted(os.listdir(f'{ROOT}/apps/verx-website/content/changelog')))])
 
 
 def of_components():

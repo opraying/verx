@@ -93,7 +93,7 @@ on:
   workflow_dispatch:
 jobs:
   app:
-    uses: opraying/verx-toolchain/.github/workflows/app.yml@v0.15.0
+    uses: opraying/verx-toolchain/.github/workflows/app.yml@v0.15.1
     permissions:
       contents: write
     with:

@@ -4,6 +4,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync } from 'node:fs'
 import { createRequire } from 'node:module'
+import { cuts } from './cuts.mjs'
 
 const [site, gallery, folder, from, ...only] = process.argv.slice(2)
 const playwright = createRequire(from + '/')('playwright')
@@ -68,6 +69,7 @@ const examples = (p, go) => {
       await p.keyboard.insertText('Elsewhere'); await p.keyboard.press('Enter')
       await p.getByRole('dialog').waitFor({ state: 'detached' }); await p.waitForFunction("document.querySelector('#app').textContent.includes('Elsewhere') && !document.querySelector('#app > [inert]')")
     },
+    async 'a text is cut in the middle and at the start'() { await go('text'); await cuts(what => p.evaluate(what)) },
     async 'a slider follows the pointer'() {
       await go('slider'); const s = p.getByRole('slider').first(), [x, y] = await middle(s), words = () => s.evaluate(e => e.parentElement.parentElement.textContent), was = await words()
       await drag(x, y, 40, 0); await p.mouse.up()
