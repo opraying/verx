@@ -15,7 +15,7 @@
 | `fx_sys/` | `fx` 里要时钟和文件权限的部分：时区、cron、按日程的流、存进数据库。单独一个包，因为用它的都得给这两种权限 | `core/`、`data/`、`fx/` |
 | `caps/` | 系统能力的接口，每个带一个测试用的层，见 `SYSTEM_SERVICES.md`；还有不碰某个系统的 `shell` `papers` `app_updates`（应用换掉自己，见 `UPDATES.md`） | `core/`、`graphics/`、`data/` |
 | `ui/engine/` | 界面引擎：`reactive` `reconciler` `taffy` `tailwind` `fabric` `colors` `measures`，`base`（包 `ui_core`）、`motion`、`work`，和 `host`（包 `ui_host`：各系统要实现的 `Platform`，测试用的是 `Platform.Fake`） | `core/`、`graphics/` |
-| `ui/` | 写应用直接用的，各平台通用：`core`（包 `ui`，不是 `ui_core`） `kit` `nav` `pictures` `webgpu` `pdf`，写出网页的 `html`，开发时包在应用外面的 `rewind`。改 `ui/html` 要同时改 `hosts/web/ui/src` 的 `element.ts` `ground.ts` `assets.ts` `fonts.ts`：两边写出的必须一样 | `ui/engine/` 和它能用的 |
+| `ui/` | 写应用直接用的，各平台通用：`core`（包 `ui`，不是 `ui_core`） `kit` `nav` `pictures` `web_pictures`（从网上取图片，放在磁盘上） `webgpu` `pdf`，写出网页的 `html`，开发时包在应用外面的 `rewind`。改 `ui/html` 要同时改 `hosts/web/ui/src` 的 `element.ts` `ground.ts` `assets.ts` `fonts.ts`：两边写出的必须一样 | `ui/engine/` 和它能用的 |
 | `ui/looks/` | 各系统控件的词汇，不碰系统：`macos` `ios` `windows` `gnome` `material` | `ui/` 和它能用的 |
 | `ui/parts/` | 大块的组件和它们用的：`agent` `charts` `editor` `dials_view`（包 `ui_dials`） `inspect`（开着的界面里每个框是什么、在哪） `o11y` `terminal` `traces`，`dials` `dials_link` `markdown` `highlight` `formula` | 同上 |
 | `ui/testing/` | 测试用的：`wander` `watch` `steps` `canvas_trial`。别处只能写在 `test_deps` 里 | 同上 |

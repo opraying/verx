@@ -371,6 +371,7 @@ int blood_loads_most_threads(void) {
 }
 
 void blood_loads_wakes(void (*call)(void)) { LOCK(); wake = call; UNLOCK(); }
+void blood_loads_call(void) { LOCK(); void (*call)(void) = wake; UNLOCK(); if (call) call(); }
 
 static void settle_heap(void) {
 #if defined(__GLIBC__)
@@ -402,7 +403,8 @@ uint32_t blood_loads_ask(const char *path, const uint8_t *file, size_t size, uin
     for (job *o = jobs; o; o = o->next) waiting += o->state == WAITS;
     if (waiting > resting && threads < most && blood_loads_start(serve, 0)) threads++;
     if (!threads) { UNLOCK(); let_go(j); return 0; }
-    if (!++last_id) ++last_id;
+    // The upper half is for those on the web.
+    if (++last_id >> 31) last_id = 1;
     uint32_t id = j->id = last_id;
     job **at = &jobs;
     while (*at) at = &(*at)->next;
@@ -436,6 +438,7 @@ uint32_t blood_loads_fault(char *path, size_t room) {
 
 // How far it is from what is in sight, in points: the nearest is read first.
 void blood_loads_far(uint32_t id, double away) {
+    if (id >> 31) { blood_loads_web_away(id, away); return; }
     LOCK();
     for (job *j = jobs; j; j = j->next) if (j->id == id) j->away = away;
     UNLOCK();
