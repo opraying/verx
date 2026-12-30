@@ -1,0 +1,262 @@
+/// Animates gradients, clip paths and masks: each number and each color in them on its own, as those of a shadow. What has none of the
+/// same kind on the other side changes at once, as in CSS: another direction in words, a circle that was a polygon, something that was
+/// not there.
+namespace ui_host
+
+const PAINTINGS: [ui_motion.Painting; 3] = [.Image, .Cut, .Mask]
+
+/// Goes through the values of a painting in order: tells what they are, and puts others in their place.
+struct Brush { of: ui_motion.Painting, seen: Vec<(ui_motion.Channel, ui_motion.Sample)> = [], gives: Vec<Option<ui_motion.Sample>> = [], blank: bool = false }
+
+fn Brush.value(mut p: Brush, own: ui_motion.Sample) -> ui_motion.Sample {
+    let i = p.seen.len()
+    // The colors of a gradient may move and its places not: `transition-colors`.
+    let of = if p.of == .Image && own is .Color { .. } { ui_motion.Painting.Colors } else { p.of }
+    p.seen.push((.Painted(of, i.to_u16()), own))
+    if p.blank { return own.times(0.0) }
+    if i < p.gives.len() && p.gives[i] is .Some(v) && v.same_kind(own) { v } else { own }
+}
+
+fn Brush.number(mut p: Brush, n: f64) -> f64 { if p.value(.Number(n)) is .Number(v) { v } else { n } }
+fn Brush.color(mut p: Brush, c: u32) -> u32 { packed_color(p.value(paint(c, c))) ?? c }
+fn Brush.reach(mut p: Brush, r: fabric.Reach) -> fabric.Reach {
+    if p.value(.Reach { points: r.points, of_width: r.of_width, of_height: r.of_height }) is .Reach { points, of_width, of_height } { fabric.Reach { points, of_width, of_height } } else { r }
+}
+fn Brush.maybe(mut p: Brush, r: Option<fabric.Reach>) -> Option<fabric.Reach> { if r is .Some(r) { .Some(p.reach(r)) } else { .None } }
+fn Brush.radius(mut p: Brush, r: fabric.CutRadius) -> fabric.CutRadius { if r is .Of(r) { .Of(p.reach(r)) } else { r } }
+fn Brush.size(mut p: Brush, s: fabric.BackgroundRadialSize) -> fabric.BackgroundRadialSize {
+    match s {
+        .Fraction(a, b) => .Fraction(p.number(a), p.number(b))
+        .Fixed(a, b) => .Fixed(p.number(a), p.number(b))
+        _ => s
+    }
+}
+
+fn Brush.gradient(mut p: Brush, mut g: fabric.Gradient) {
+    g.shape = match g.shape {
+        .Linear { degrees } => .Linear { degrees: p.number(degrees) }
+        .Corner { .. } => g.shape
+        .Radial { circle, size, x, y } => .Radial { circle, size: p.size(size), x: p.reach(x), y: p.reach(y) }
+        .Conic { degrees, x, y } => .Conic { degrees: p.number(degrees), x: p.reach(x), y: p.reach(y) }
+    }
+    for i in 0..g.stops.len() { g.stops[i].color = p.color(g.stops[i].color); g.stops[i].position = p.number(g.stops[i].position) }
+}
+
+fn Brush.layer(mut p: Brush, mut l: fabric.BackgroundLayer) {
+    l.kind = match l.kind {
+        .Linear(degrees) => .Linear(p.number(degrees))
+        .Corner(_, _) => l.kind
+        .Radial(circle, x, y, size) => .Radial(circle, p.number(x), p.number(y), p.size(size))
+        .Conic(degrees, x, y) => .Conic(p.number(degrees), p.number(x), p.number(y))
+    }
+    for i in 0..l.stops.len() { l.stops[i].color = p.color(l.stops[i].color); l.stops[i].pos = p.number(l.stops[i].pos) }
+}
+
+fn Brush.laid(mut p: Brush, mut l: fabric.Laid) {
+    p.layer(mut l.image)
+    l.width = p.maybe(l.width)
+    l.height = p.maybe(l.height)
+    l.x = p.reach(l.x)
+    l.y = p.reach(l.y)
+}
+
+fn Brush.cut(mut p: Brush, c: fabric.Cut) -> fabric.Cut {
+    match c {
+        .Inset { top, right, bottom, left, corners } => {
+            let bends = corners
+            let (t, r, b, l) = (p.reach(top), p.reach(right), p.reach(bottom), p.reach(left))
+            for i in 0u64..4 { bends.each[i] = (p.reach(bends.each[i].0), p.reach(bends.each[i].1)) }
+            .Inset { top: t, right: r, bottom: b, left: l, corners: bends }
+        }
+        .Circle { radius, x, y } => .Circle { radius: p.radius(radius), x: p.reach(x), y: p.reach(y) }
+        .Ellipse { across, down, x, y } => .Ellipse { across: p.radius(across), down: p.radius(down), x: p.reach(x), y: p.reach(y) }
+        .Polygon { even_odd, points } => .Polygon { even_odd, points: [(p.reach(at.0), p.reach(at.1)) for at in points] }
+        .Path { even_odd, d } => .Path { even_odd, d: p.path(d) }
+    }
+}
+
+/// The lines and curves of a path as they are drawn: one that is written in another way but has as many of each goes along.
+fn Brush.path(mut p: Brush, d: str) -> str {
+    let .Some(shape) = Shape.svg(d) else { return d.clone() }
+    let out = ""
+    for v in shape.verbs() {
+        let (letter, n): (str, Vec<f64>) = match v {
+            .Move(x, y) => ("M", [x, y])
+            .Line(x, y) => ("L", [x, y])
+            .Quad(a, b, x, y) => ("Q", [a, b, x, y])
+            .Cubic(a, b, c, e, x, y) => ("C", [a, b, c, e, x, y])
+            .Close => ("Z", [])
+        }
+        out.push(letter)
+        for one in n { out.push("${p.number(one)} ") }
+    }
+    out
+}
+
+/// The images of a background, wherever a look has them.
+fn Brush.go(mut p: Brush, mut v: fabric.NodeVisuals) {
+    match p.of {
+        .Colors | .Image => {
+            if v.gradient is .Some(g) { let next = g.clone(); p.gradient(mut next); v.gradient = .Some(next) }
+            if v.paint is .Some(all) { let next = all.clone(); for i in 0..next.layers.len() { p.layer(mut next.layers[i]) }; v.paint = .Some(next) }
+            if v.trim is .Some(t) && !t.layers.is_empty() { let next = t.clone(); for i in 0..next.layers.len() { p.laid(mut next.layers[i].0) }; v.trim = .Some(next) }
+            if v.tint is .Some(t) {
+                let next = t.clone()
+                next.color = p.color(next.color)
+                next.over = p.color(next.over)
+                for i in 0..next.layers.len() { p.laid(mut next.layers[i].0) }
+                v.tint = .Some(next)
+            }
+        }
+        .Cut => if v.veil is .Some(veil) && veil.cut is .Some(c) { let next = veil.clone(); next.cut = .Some(p.cut(c)); v.veil = .Some(next) }
+        .Mask => if v.veil is .Some(veil) && !veil.mask.is_empty() { let next = veil.clone(); for i in 0..next.mask.len() { p.laid(mut next.mask[i].laid) }; v.veil = .Some(next) }
+    }
+}
+
+fn values_of(v: fabric.NodeVisuals, of: ui_motion.Painting) -> Vec<(ui_motion.Channel, ui_motion.Sample)> {
+    let (p, look) = (Brush { of }, v.clone())
+    p.go(mut look)
+    p.seen
+}
+
+/// Whether nothing but numbers and colors differs.
+fn same_painting(a: fabric.NodeVisuals, b: fabric.NodeVisuals, of: ui_motion.Painting) -> bool {
+    let (x, y) = (a.clone(), b.clone())
+    let (p, q) = (Brush { of, blank: true }, Brush { of, blank: true })
+    p.go(mut x)
+    q.go(mut y)
+    is_alike(x, y, of)
+}
+
+fn images_of(t: Option<fabric.Trim>) -> Vec<(fabric.Laid, str)> { if t is .Some(t) { t.layers.clone() } else { [] } }
+fn cut_in(v: fabric.NodeVisuals) -> Option<fabric.Cut> { if v.veil is .Some(veil) { veil.cut.clone() } else { .None } }
+fn mask_in(v: fabric.NodeVisuals) -> Vec<fabric.MaskLayer> { if v.veil is .Some(veil) { veil.mask.clone() } else { [] } }
+
+// ── Stops ────────────────────────────────────────────────────────────────────
+
+/// The stops of each gradient of a painting.
+fn stops_of(v: fabric.NodeVisuals, of: ui_motion.Painting) -> Vec<Vec<fabric.BackgroundStop>> {
+    let out: Vec<Vec<fabric.BackgroundStop>> = []
+    if of == .Mask { for m in mask_in(v) { out.push(m.laid.image.stops.clone()) }; return out }
+    if v.gradient is .Some(g) { out.push([fabric.BackgroundStop { color: s.color, pos: s.position, px: false } for s in g.stops]) }
+    if v.paint is .Some(all) { for l in all.layers { out.push(l.stops.clone()) } }
+    for l in images_of(v.trim) { out.push(l.0.image.stops.clone()) }
+    if v.tint is .Some(t) { for l in t.layers { out.push(l.0.image.stops.clone()) } }
+    out
+}
+
+fn with_stops(mut v: fabric.NodeVisuals, of: ui_motion.Painting, all: [Vec<fabric.BackgroundStop>]) {
+    let k: u64 = 0
+    if of == .Mask {
+        if v.veil is .Some(veil) { let next = veil.clone(); for i in 0..next.mask.len() { next.mask[i].laid.image.stops = all[i].clone() }; v.veil = .Some(next) }
+        return
+    }
+    if v.gradient is .Some(g) { v.gradient = .Some(fabric.Gradient { shape: g.shape, stops: [tailwind.GradientStop { color: s.color, position: s.pos } for s in all[k]] }); k += 1 }
+    if v.paint is .Some(p) { let next = p.clone(); for i in 0..next.layers.len() { next.layers[i].stops = all[k].clone(); k += 1 }; v.paint = .Some(next) }
+    if v.trim is .Some(t) { let next = t.clone(); for i in 0..next.layers.len() { next.layers[i].0.image.stops = all[k].clone(); k += 1 }; v.trim = .Some(next) }
+    if v.tint is .Some(t) { let next = t.clone(); for i in 0..next.layers.len() { next.layers[i].0.image.stops = all[k].clone(); k += 1 }; v.tint = .Some(next) }
+}
+
+/// The color at `at`; where two stops are, that of the first or of the last of them.
+fn color_there(stops: [fabric.BackgroundStop], at: f64, last: bool) -> u32 {
+    let (before, after): (Option<u64>, Option<u64>) = (.None, .None)
+    for i in 0..stops.len() {
+        if stops[i].pos == at { if last || before is .None || stops[before ?? 0].pos != at { before = .Some(i) }; after = before; continue }
+        if stops[i].pos < at { before = .Some(i) } else if after is .None { after = .Some(i) }
+    }
+    let (a, b) = (stops[before ?? after ?? 0], stops[after ?? before ?? 0])
+    if b.pos <= a.pos { return a.color }
+    packed_color(paint(a.color, b.color).mix(paint(b.color, a.color), (at - a.pos) / (b.pos - a.pos))) ?? a.color
+}
+
+/// `own` with a stop wherever `other` has one, in the color that is there already: it looks as before, and one with another number of
+/// stops can come out of it.
+fn stopped_as(own: Vec<fabric.BackgroundStop>, other: Vec<fabric.BackgroundStop>) -> Vec<fabric.BackgroundStop> {
+    let out: Vec<fabric.BackgroundStop> = []
+    let (i, j) = (0u64, 0u64)
+    while i < own.len() || j < other.len() {
+        let left = i < own.len() && (j >= other.len() || own[i].pos <= other[j].pos)
+        let right = j < other.len() && (i >= own.len() || other[j].pos <= own[i].pos)
+        if left { out.push(own[i]) } else {
+            let at = other[j].pos
+            out.push(fabric.BackgroundStop { color: color_there(own, at, j > 0 && other[j - 1].pos == at), pos: at, px: false })
+        }
+        if left { i += 1 }
+        if right { j += 1 }
+    }
+    out
+}
+
+/// Where stops are lengths, or go back, nobody knows here which comes first.
+fn in_order(stops: Vec<fabric.BackgroundStop>) -> bool {
+    for i in 0..stops.len() { if stops[i].px || i > 0 && stops[i].pos < stops[i - 1].pos { return false } }
+    !stops.is_empty()
+}
+
+/// Both with as many stops. None where that cannot be.
+fn evened_stops(was: fabric.NodeVisuals, now: fabric.NodeVisuals, of: ui_motion.Painting) -> Option<(fabric.NodeVisuals, fabric.NodeVisuals)> {
+    let (a, b) = (was.clone(), now.clone())
+    if of != .Cut {
+        let (x, y) = (stops_of(was, of), stops_of(now, of))
+        if x.len() != y.len() { return .None }
+        for i in 0..x.len() {
+            if x[i].len() == y[i].len() { continue }
+            if !in_order(x[i]) || !in_order(y[i]) { return .None }
+            let own = x[i].clone()
+            x[i] = stopped_as(own, y[i])
+            y[i] = stopped_as(y[i], own)
+        }
+        with_stops(mut a, of, x)
+        with_stops(mut b, of, y)
+    }
+    if same_painting(a, b, of) { .Some((a, b)) } else { .None }
+}
+
+fn is_moved(t: tailwind.TransitionSpec, of: ui_motion.Painting) -> bool { !(t.on(.Painted(of, 0u16)) is .Instant) || of == .Image && !(t.on(.Painted(.Colors, 0u16)) is .Instant) }
+
+/// Give the gradients of `now` the stops that those of `was` had and they have not, in the color that is there. They stay after that.
+fn keep_stops(t: tailwind.TransitionSpec, was: fabric.NodeVisuals, mut now: fabric.NodeVisuals) {
+    for of in PAINTINGS { if of != .Cut && is_moved(t, of) && !is_alike(was, now, of) && evened_stops(was, now, of) is .Some((_, to)) { now = to } }
+}
+
+/// The look that the platform has holds the stops of both already: see `keep_stops`.
+fn painting_changes(t: tailwind.TransitionSpec, was: fabric.NodeVisuals, now: fabric.NodeVisuals) -> Vec<ui_motion.Change> {
+    let out: Vec<ui_motion.Change> = []
+    for of in PAINTINGS {
+        if !is_moved(t, of) || is_alike(was, now, of) { continue }
+        // What may still be on its way to a painting of another kind, or with other stops, ends: its values are not those of `now`.
+        if !same_painting(was, now, of) { for v in [was.clone(), now.clone()] { for (channel, value) in values_of(v, of) { out.push(ui_motion.Change { channel, from: value, to: value, curve: .Instant }) } } }
+        let .Some((a, b)) = evened_stops(was, now, of) else { continue }
+        let (x, y) = (values_of(a, of), values_of(b, of))
+        for i in 0..x.len() {
+            let change = ui_motion.Change { channel: y[i].0, from: tinted(x[i].1, y[i].1), to: tinted(y[i].1, x[i].1), curve: t.on(y[i].0) }
+            if !change.is_idle() { out.push(change) }
+        }
+    }
+    out
+}
+
+fn is_alike(a: fabric.NodeVisuals, b: fabric.NodeVisuals, of: ui_motion.Painting) -> bool {
+    match of {
+        .Colors | .Image => a.gradient == b.gradient && a.paint == b.paint && a.tint == b.tint && images_of(a.trim) == images_of(b.trim)
+        .Cut => cut_in(a) == cut_in(b)
+        .Mask => mask_in(a) == mask_in(b)
+    }
+}
+
+/// What is clear takes the tint of the other, so that nothing passes through black.
+fn tinted(s: ui_motion.Sample, other: ui_motion.Sample) -> ui_motion.Sample {
+    if s is .Color { a, .. } && a == 0.0 && other is .Color { r, g, b, .. } { .Color { r, g, b, a } } else { s }
+}
+
+/// The look with what `sample` has in place of the values of its gradients, its clip path and its mask.
+pub fn paintings_with(mut look: fabric.NodeVisuals, sample: |ui_motion.Channel| -> Option<ui_motion.Sample>) {
+    if look.gradient is .None && look.paint is .None && look.trim is .None && look.tint is .None && look.veil is .None { return }
+    for of in PAINTINGS {
+        let gives: Vec<Option<ui_motion.Sample>> = []
+        for (channel, _) in values_of(look, of) { gives.push(sample(channel)) }
+        if !gives.any({ g => g is .Some(_) }) { continue }
+        let p = Brush { of, gives }
+        p.go(mut look)
+    }
+}

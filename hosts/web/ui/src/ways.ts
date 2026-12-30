@@ -29,7 +29,7 @@ const drawn = (way: [number, number][], ms: number): Leg => ({ ms, at: t => {
   return [a[0] + (b[0] - a[0]) * part, a[1] + (b[1] - a[1]) * part]
 } })
 
-const GLIDES = 'glides'
+export const GLIDES = 'glides'
 const px = (x: number, y: number) => `${x}px ${y}px`
 
 /** What glides from one place to another, each on one way. */
