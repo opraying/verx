@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 
+import in_front
 from test_program import as_functions
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -259,13 +260,14 @@ def app(options):
     if options.device or not (options.run or options.picture):
         return
     device = simulator(options.on)
-    run('xcrun', 'simctl', 'install', device, made)
-    print(run('xcrun', 'simctl', 'launch', '--terminate-running-process', device, identifier).strip(), flush=True)
-    if options.picture:
-        # Until the app has drawn itself.
-        subprocess.run(['sleep', '4'])
-        run('xcrun', 'simctl', 'io', device, 'screenshot', options.picture)
-        print(options.picture)
+    with in_front.alone(device):
+        run('xcrun', 'simctl', 'install', device, made)
+        print(run('xcrun', 'simctl', 'launch', '--terminate-running-process', device, identifier).strip(), flush=True)
+        if options.picture:
+            # Until the app has drawn itself.
+            subprocess.run(['sleep', '4'])
+            run('xcrun', 'simctl', 'io', device, 'screenshot', options.picture)
+            print(options.picture)
 
 
 # The tests. Blood runs tests on the machine it is on, so for a simulator they become functions of a library.
@@ -387,6 +389,22 @@ def test(system, packages):
     sys.exit(0 if clean else 1)
 
 
+def heard(command):
+    """What it says, for five minutes at most."""
+    try:
+        said = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=300).stdout
+    except subprocess.TimeoutExpired as e:
+        said = (e.stdout or b'').decode(errors='replace')
+    return said.replace('\r', '')
+
+
+def in_the_app(device, made):
+    """Installs the app with the tests and hears it to its end, with nobody else in front of it."""
+    with in_front.alone(device):
+        run('xcrun', 'simctl', 'install', device, made)
+        return heard(['xcrun', 'simctl', 'launch', '--console-pty', '--terminate-running-process', device, 'dev.blood.tests'])
+
+
 def run_some(package, bundles, s, system, work, device, names, some):
     target, sdk = s.simulator
     calls = ''.join(f'                {n} => try {{ run_{i}()?; 7 }} catch {{ objc.NoAnswer {{ .. }} => 2, _ => 1 }}\n' for n, i in enumerate(some, 1))
@@ -414,14 +432,9 @@ pub fn blood_test_run(i: u64) -> i32 {{
     link(work + '/tests.a', [work + '/host.m'], system, target, sdk, work + '/program', 'dev.blood.tests' if needs_app else None)
     if needs_app:
         made = bundle('BloodTests', 'dev.blood.tests', system, sdk, work + '/program', work)
-        run('xcrun', 'simctl', 'install', device, made)
-        command = ['xcrun', 'simctl', 'launch', '--console-pty', '--terminate-running-process', device, 'dev.blood.tests']
+        said = in_the_app(device, made)
     else:
-        command = ['xcrun', 'simctl', 'spawn', device, work + '/program']
-    try:
-        said = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=300).stdout.replace('\r', '')
-    except subprocess.TimeoutExpired as e:
-        said = (e.stdout or b'').decode(errors='replace').replace('\r', '')
+        said = heard(['xcrun', 'simctl', 'spawn', device, work + '/program'])
     with open(work + '/said.txt', 'w') as f:
         f.write(said)
     bad = []
@@ -563,12 +576,7 @@ def ui_tests(package, only, build):
         print(made)
         return
     device = simulator('ios')
-    run('xcrun', 'simctl', 'install', device, made)
-    command = ['xcrun', 'simctl', 'launch', '--console-pty', '--terminate-running-process', device, 'dev.blood.tests']
-    try:
-        said = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=300).stdout.replace('\r', '')
-    except subprocess.TimeoutExpired as e:
-        said = (e.stdout or b'').decode(errors='replace').replace('\r', '')
+    said = in_the_app(device, made)
     print(said, end='')
     sys.exit(0 if f'all done: {len(chosen)} of' in said else 1)
 

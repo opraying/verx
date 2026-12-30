@@ -6,7 +6,9 @@
 It makes e2e/photos/cmd/ios, or takes FILE.app, installs it anew, puts one more photo into the library of the simulator, chooses with real
 touches (scripts/touch.py), and looks at the copies the app has kept. A few minutes. There is no camera in a simulator: only that this is said.
 """
-import argparse, json, pathlib, re, struct, subprocess, sys, time, zlib
+import argparse, pathlib, re, struct, subprocess, sys, time, zlib
+
+import in_front
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ID = "dev.blood.photostrial"
@@ -15,12 +17,6 @@ WORK = ROOT / ".scratch" / "photos"
 
 def sim(*words):
     return subprocess.run(["xcrun", "simctl", *words], capture_output=True, text=True, check=True).stdout.strip()
-
-
-def booted():
-    all = json.loads(sim("list", "devices", "booted", "-j"))["devices"]
-    ids = [d["udid"] for name, some in all.items() if "iOS" in name for d in some]
-    return ids[0] if ids else sys.exit("no iPhone or iPad simulator is booted")
 
 
 def facts(file):
@@ -72,11 +68,16 @@ def main():
     p.add_argument("--on", metavar="UDID")
     p.add_argument("--app", metavar="FILE.app")
     a = p.parse_args()
-    on = a.on or booted()
+    on = a.on or in_front.booted()
     app = a.app
     if not app:
         subprocess.run([sys.executable, ROOT / "scripts/apple.py", "app", "e2e/photos/cmd/ios", "--name", "PhotosTrial", "--id", ID, "--on", "ios", "--out", WORK], check=True)
         app = WORK / "PhotosTrial.app"
+    with in_front.alone(on):
+        sys.exit(trials(on, app))
+
+
+def trials(on, app):
     subprocess.run(["xcrun", "simctl", "uninstall", on, ID], capture_output=True)
     sim("install", on, str(app))
     sim("addmedia", on, str(photo()))
@@ -121,7 +122,7 @@ def main():
     trial("who draws the sheet down has left it too", ["find One", "wait 4", "swipe 200 70 200 860", "wait 2"], lambda s: "not: It was left without an answer" in s)
     trial("one panel comes after another", ["find One", "wait 4", "find Cancel", "find One", "wait 4", "find Cancel", "wait 2"], lambda s: s.count("ended") == 2)
     subprocess.run(["xcrun", "simctl", "uninstall", on, ID], capture_output=True)
-    sys.exit(1 if wrong else 0)
+    return 1 if wrong else 0
 
 
 main()

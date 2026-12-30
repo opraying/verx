@@ -6,7 +6,9 @@
 It makes e2e/notices/cmd/ios, or takes FILE.app, installs it anew, allows it notifications with real touches (scripts/touch.py), and
 reads what the app has written down. A few minutes.
 """
-import argparse, json, pathlib, subprocess, sys, time
+import argparse, pathlib, subprocess, sys, time
+
+import in_front
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ID = "dev.blood.noticestrial"
@@ -16,23 +18,22 @@ def sim(*words):
     return subprocess.run(["xcrun", "simctl", *words], capture_output=True, text=True, check=True).stdout.strip()
 
 
-def booted():
-    all = json.loads(sim("list", "devices", "booted", "-j"))["devices"]
-    ids = [d["udid"] for name, some in all.items() if "iOS" in name for d in some]
-    return ids[0] if ids else sys.exit("no iPhone or iPad simulator is booted")
-
-
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--on", metavar="UDID")
     p.add_argument("--app", metavar="FILE.app")
     a = p.parse_args()
-    on = a.on or booted()
+    on = a.on or in_front.booted()
     app = a.app
     if not app:
         out = ROOT / ".scratch" / "notices"
         subprocess.run([sys.executable, ROOT / "scripts/apple.py", "app", "e2e/notices/cmd/ios", "--name", "NoticesTrial", "--id", ID, "--on", "ios", "--out", out], check=True)
         app = out / "NoticesTrial.app"
+    with in_front.alone(on):
+        sys.exit(trials(on, app))
+
+
+def trials(on, app):
     subprocess.run(["xcrun", "simctl", "uninstall", on, ID], capture_output=True)
     sim("install", on, str(app))
     news = pathlib.Path(sim("get_app_container", on, ID, "data")) / "Documents" / "news.txt"
@@ -71,7 +72,7 @@ def main():
     trial("the 65th is refused and not dropped", "many", ["find Begin", "wait 8"],
           lambda s: sum("keeps no more than 64" in l for l in s[0]) == 6 and s[0][-1] == "planned 64")
     subprocess.run(["xcrun", "simctl", "uninstall", on, ID], capture_output=True)
-    sys.exit(1 if wrong else 0)
+    return 1 if wrong else 0
 
 
 main()
