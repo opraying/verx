@@ -8,13 +8,14 @@ Blood UI 在浏览器里的那一半：`ui/`（TypeScript，跑在浏览器里�
 
 | 浏览器 | 最低版本 | 在这个浏览器上试过没有 |
 |---|---|---|
-| Safari（Mac） | 18 | 没有 |
+| Safari（Mac） | 18 | Safari 自己没有；同内核的 WebKit 27.2（Playwright 带的）2026-12-30 起用 `scripts/web.py engines` 试 |
 | Safari（iPhone、iPad） | 18 | iPad 的 26.6 上看过 Reader 的试做版；正式的 Reader 2026-12-28 在 iPad 的浏览器里手动试过，版本没记：能用，收藏在刷新后还在，两个标签页各收藏一篇也都在 |
 | Chrome（Mac、Windows、Linux） | 116 | Mac 上每次自动测试都跑，用的是当时的新版，不是 116 |
 | Edge | 116 | 没有；和 Chrome 同一个内核 |
-| Firefox | 128 | 没有 |
+| Firefox | 128 | 162（Playwright 带的）2026-12-30 起用 `scripts/web.py engines` 试，不是 128 |
 
 - 2026-12-28 定的：Safari 18 是 iOS 18 和 macOS 15 自带的，原生应用也只支持到这两个系统，不再往下。
+- `scripts/web.py engines` 在 WebKit 和 Firefox 里用官网和画廊：按、打字、弹窗、拖、前进后退、到标题、中文那样分几步输入。要先装 Playwright，没装它会说怎么装；`web.py test` 不需要它。分步输入是照各引擎的次序发事件模拟的，不是真的输入法。
 - **旧版上还没有真的跑过。** 旧浏览器缺的功能，是在新版 Chrome 里拿掉以后测的。
 - iPhone 和 iPad 上的 Chrome、Firefox 等，一般用的也是系统的 Safari 内核，看的是系统版本：要 iOS、iPadOS 18。
 - 安卓上的 Chrome 没有单独查过，也没有试过。

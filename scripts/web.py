@@ -8,6 +8,8 @@
     scripts/web.py scripts              writes hosts/web/ui/built: the three scripts of every app, for who packs one without bun
     scripts/web.py test [--half with]   uses the gallery, stories, e2e/web and e2e/own_controls in a Chrome without a window; the other half,
                                         --half without, does so where it lacks what not every browser has
+    scripts/web.py engines [WHICH]      uses the website and the gallery in WebKit and Firefox, or in one of them. It needs Playwright, which nothing else here does:
+                                        PLAYWRIGHT names the folder that it is installed in, or else .scratch/engines. --built takes what lies in .scratch/web
     scripts/web.py check                that gen/web writes what is there, the TypeScript, and our packages for the web
 
 Needs what scripts/pack.py needs for guests, and bun; check needs tsc 7.
@@ -436,6 +438,29 @@ def test(half=None):
         raise pack.Wrong('\n'.join(failed))
 
 
+def engines(which, built):
+    at = os.path.abspath(os.path.expanduser(os.environ.get('PLAYWRIGHT') or ROOT + '/.scratch/engines'))
+    if not os.path.isdir(at + '/node_modules/playwright'):
+        raise pack.Wrong(f'there is no Playwright in {at}. To install it, and its browsers:\n    npm install --prefix {at} playwright && npx --prefix {at} playwright install webkit firefox\nor name a folder that has it: PLAYWRIGHT=FOLDER')
+    # A Playwright of another version has other browsers.
+    lacks = subprocess.run(['node', '-e', "const p = require(process.argv[1]); for (const n of process.argv.slice(2)) if (!require('fs').existsSync(p[n].executablePath())) console.log(n)",
+                            at + '/node_modules/playwright', *which], capture_output=True, text=True, check=True).stdout.split()
+    if lacks:
+        raise pack.Wrong(f'this Playwright has no {" and no ".join(lacks)} yet:\n    npx --prefix {at} playwright install {" ".join(lacks)}')
+    urls = []
+    for app in ('verx-website', 'gallery'):
+        out = f'{ROOT}/.scratch/web/{app}'
+        if not built:
+            build(app)
+            pages(app, out)
+        elif not os.path.exists(out + '/index.html'):
+            raise pack.Wrong(f'{app} is not built: leave out --built')
+        server = Server(('127.0.0.1', 0), functools.partial(Files, directory=out))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        urls.append(f'http://localhost:{server.server_port}/')
+    run('node', 'scripts/web/engines.mjs', *urls, f'{ROOT}/.scratch/web/test/engines', at, *which)
+
+
 def check():
     was = open(HOST + '/src/wire.gen.ts').read()
     run('gen/web/generate.sh')
@@ -489,12 +514,20 @@ def main():
     commands.add_parser('scripts')
     commands.add_parser('test').add_argument('--half', choices=('with', 'without'), help='only in a browser that has all it needs, or only in one that lacks what is new')
     commands.add_parser('check')
+    c = commands.add_parser('engines')
+    c.add_argument('which', nargs='*', metavar='WHICH', help='webkit or firefox; both without')
+    c.add_argument('--built', action='store_true', help='what was built last, as it is')
     a = p.parse_args()
     try:
         if a.command == 'check':
             check()
         elif a.command == 'test':
             test(a.half)
+        elif a.command == 'engines':
+            for name in a.which:
+                if name not in ('webkit', 'firefox'):
+                    raise pack.Wrong(f'{name} is neither webkit nor firefox')
+            engines(a.which or ['webkit', 'firefox'], a.built)
         elif a.command == 'scripts':
             print('written' if scripts() else 'as they were')
         elif a.command == 'types':
