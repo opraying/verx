@@ -494,6 +494,20 @@ pub fn app_main() -> i32 { provide { std.Unsafe, Kit, objc.ClassRuntime, Entry }
 '''
 
 
+def helpers_that_count(pages):
+    """What helps a test may say too what has to hold. Such a function needs `Tally`, and so does whoever calls it."""
+    whole = re.compile(r'(?ms)^fn (\w+)[^\n]*\{\n.*?^\}')
+    bodies = {m[1]: m[0] for code in pages.values() for m in whole.finditer(code) if not re.match(r'run_\d', m[1])}
+    count = {name for name, body in bodies.items() if 'Tally.held' in body}
+    while True:
+        more = {name for name, body in bodies.items() if name not in count and any(re.search(rf'(?<![\w.]){c}\(', body) for c in count)}
+        if not more:
+            break
+        count |= more
+    named = '|'.join(sorted(count)) or '(?!)'
+    return {path: re.sub(rf'(?m)^(fn (?:{named})\b.* needs \{{ )', r'\1Tally, ', code) for path, code in pages.items()}
+
+
 def ui_tests(package, only, build):
     """The tests of a package of `ui` as an app. The workspace is ours but for that package, whose tests become functions."""
     s = SYSTEMS['ios']
@@ -510,7 +524,7 @@ def ui_tests(package, only, build):
     for part in sorted({m.split('/')[0] for m in re.findall(r'"([^"]+)"', members)}):
         shutil.copytree(f'{WORKSPACE}/{part}', f'{work}/ws/{part}', ignore=shutil.ignore_patterns('.blood', '.zed', 'target'))
     folder = f'{work}/ws/{package}'
-    names = []
+    names, pages = [], {}
 
     def head(title, _):
         names.append((title, os.path.basename(path)))
@@ -523,7 +537,9 @@ def ui_tests(package, only, build):
         # Only the root may let anything call C: `app_main` above does.
         code = code.replace('webgpu_bgpu.Kit, ', '').replace('webgpu_bgpu.Native, ', '').replace('std.sys.Random.Live, ', '')
         os.remove(path)
-        with open(path.replace('_tests.blood', '_runs.blood'), 'w') as f:
+        pages[path.replace('_tests.blood', '_runs.blood')] = code
+    for path, code in helpers_that_count(pages).items():
+        with open(path, 'w') as f:
             f.write(code)
     chosen = [i for i, (title, file) in enumerate(names, 1) if not only or only in title or only in file]
     if not chosen:
