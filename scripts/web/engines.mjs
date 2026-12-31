@@ -111,6 +111,15 @@ const examples = (p, go) => {
         assert(seen > 0, 'nothing opened on ' + path)
       }
     },
+    async 'the right button on what is in a button asks that button, and the tones of a hand have the focus'() {
+      await go('emoji-picker'); const field = p.getByRole('textbox', { name: 'Search emoji' }).last(); await field.fill('raised')
+      const tones = p.getByRole('radiogroup', { name: 'Skin tone' }), hands = p.locator('#app [aria-label^="raised hands"]').last()
+      await hands.click({ button: 'right' }); await tones.waitFor(); await p.waitForFunction("document.activeElement.getAttribute('role') === 'radio'")
+      await p.keyboard.press('Escape'); await tones.waitFor({ state: 'detached' })
+      await field.focus(); await p.keyboard.press('ArrowDown'); await p.keyboard.press('ArrowRight'); await p.keyboard.press('Alt+ArrowDown'); await tones.waitFor()
+      await p.keyboard.press('Home'); await p.keyboard.press('ArrowRight'); await p.keyboard.press('Enter'); await tones.waitFor({ state: 'detached' })
+      await p.locator('#app [aria-label="raised hands, light skin tone"]').last().waitFor()
+    },
     async 'a dialog without a field that a press opened has the focus itself, and what was pressed has it back'() {
       await go('sheet'); const opens = button('Show the plan'); await opens.click()
       await p.waitForFunction("document.activeElement?.getAttribute('role') === 'dialog'"); await p.keyboard.press('Escape')
