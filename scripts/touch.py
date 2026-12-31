@@ -7,6 +7,7 @@
 The app has to be installed, as `scripts/apple.py app … --on ios --run` does. Places are points from the top left corner.
 
     tap X Y              press X Y SECONDS         drag X1 Y1 X2 Y2 SECONDS (it rests first)
+    lead X1 Y1 X2 Y2 SECONDS (drags and then rests there that long)
     double X Y           pinch FACTOR NAME (two fingers on what VoiceOver calls so)
     swipe X1 Y1 X2 Y2    find NAME (tap what VoiceOver calls so)
     hold_on NAME (press that long)       twice NAME (tap that twice)       aside NAME (drag that to the left)

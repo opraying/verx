@@ -19,6 +19,7 @@ final class Touch: XCTestCase {
                 app.descendants(matching: .any)[w.dropFirst(2).joined(separator: " ")].firstMatch.pinch(withScale: by, velocity: by > 1 ? 2 : -1)
             case "press": at(w[1], w[2]).press(forDuration: Double(w[3])!)
             case "drag": at(w[1], w[2]).press(forDuration: Double(w[5])!, thenDragTo: at(w[3], w[4]))
+            case "lead": at(w[1], w[2]).press(forDuration: 0.1, thenDragTo: at(w[3], w[4]), withVelocity: .slow, thenHoldForDuration: Double(w[5])!)
             case "swipe": at(w[1], w[2]).press(forDuration: 0.02, thenDragTo: at(w[3], w[4]), withVelocity: .fast, thenHoldForDuration: 0)
             // What the system shows for the first time takes some seconds.
             case "find": let e = app.descendants(matching: .any)[rest].firstMatch; _ = e.waitForExistence(timeout: 20); e.tap()
