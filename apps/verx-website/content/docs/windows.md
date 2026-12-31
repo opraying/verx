@@ -78,6 +78,8 @@ An app from a `.zip` can update itself. See [updates and crashes](/docs/updates-
 
 - Your own native views (`u.own`) are not supported yet.
 - The share sheet takes text and addresses, not files.
+- The user can put at most 65,534 letters into a `u.input`. A long line with many emoji takes seconds to show: 16 KB of them about seven on our machine. Use `u.text_area` for long texts.
+- Text that is dragged from another app cannot be dropped into a field.
 - The service [safe](/api/safe) for passwords is not available yet.
 - Crash reports are not available yet.
 
