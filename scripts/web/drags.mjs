@@ -229,12 +229,14 @@ const tests = {
 
     // Last: once two fingers were there, Chrome gives the next page none from here.
     await go('charts', 'Charts')
-    const r = await box(chart), days = chart + '?.textContent', was = await js(days), [x, y] = [r.x + r.width / 2, r.y + 150]
+    const r = await box(chart), days = chart + '?.textContent', was = await js(days), many = `Math.max(...[...${chart}.querySelectorAll('path')].map(p => (p.getAttribute('d').match(/[LCQ]/g) ?? []).length))`, before = await js(many), [x, y] = [r.x + r.width / 2, r.y + 150]
     const two = far => [{ x: x - far, y }, { x: x + far, y }]
     await b.tell('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: two(40) })
     for (let i = 1; i <= 10; i++) { await b.tell('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: two(40 + i * 8) }); await sleep(16) }
     await b.tell('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
     await until(`${days} !== ${JSON.stringify(was)}`, 'the chart shows fewer days'); assert.equal(await js('visualViewport.scale'), 1)
+    // To the end of it, though the line the fingers came down on is drawn anew at the first step: they went three times as far apart.
+    await until(`${many} < ${before / 2}`, `less than half of ${before} days`)
   }, { width: 1180, height: 820, points: 5 }),
   async 'the graphics processor of the browser draws, goes on by itself, and says what is wrong'() {
     if (!await js('navigator.gpu?.requestAdapter().then(a => !!a)')) { console.log('     there is no GPU here'); return }
