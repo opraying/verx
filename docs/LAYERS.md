@@ -18,7 +18,7 @@
 | `ui/` | 写应用直接用的，各平台通用：`core`（包 `ui`，不是 `ui_core`） `kit` `nav` `pictures` `web_pictures`（从网上取图片，放在磁盘上） `webgpu` `pdf`，写出网页的 `html`，开发时包在应用外面的 `rewind`。改 `ui/html` 要同时改 `hosts/web/ui/src` 的 `element.ts` `ground.ts` `assets.ts` `fonts.ts`：两边写出的必须一样 | `ui/engine/` 和它能用的 |
 | `ui/looks/` | 各系统控件的词汇，不碰系统：`macos` `ios` `windows` `gnome` `material` | `ui/` 和它能用的 |
 | `ui/parts/` | 大块的组件和它们用的：`agent` `charts` `editor` `dials_view`（包 `ui_dials`） `inspect`（开着的界面里每个框是什么、在哪） `o11y` `terminal` `traces`，`dials` `dials_link` `markdown` `highlight` `formula` | 同上 |
-| `ui/testing/` | 测试用的：`wander` `watch` `steps` `canvas_trial`。别处只能写在 `test_deps` 里 | 同上 |
+| `ui/testing/` | 测试用的：`wander` `watch` `steps` `sim` `canvas_trial`。别处只能写在 `test_deps` 里 | 同上 |
 | `server/` | 服务器：`serving` `serving_data` `sessions` `sign_in`，页面由服务器写的 `ui`，编成 Wasm 的 `guest`，和构建时写页面、不开端口的 `site` | `core/` `graphics/` `data/` `ui/engine/` `ui/` `guest/` |
 | `hosts/<系统>/` | 一个系统的全部：`ui` 是界面后端，实现 `ui_host.Platform`；其余每个是一种能力的真的层，如 `clipboard`，和只有它们用的包。目录名不带系统，包名带（`clipboard_android`）。苹果的 `_appkit` 只给 Mac，`_uikit` 只给 iPhone 和 iPad，不带的两边都用 | 自己系统的 `hosts/` 和绑定，通用的各层（`ui/testing/`、`server/` 除外） |
 | `data/cached/` | 读得多、可以旧、随时会没的：`Cached`，有内存版（测试用）和放在 `database` 一张表里的；`suite()` 是每种实现都要过的测试 | `crossing` `database`，Blood 自带的 `sql` |
