@@ -111,6 +111,15 @@ const tests = {
     assert.equal(server.now.stuck, 5)
     p.on('')
   },
+  async 'and an app that takes longer over a word than the line waits does not change that'() {
+    const p = page = await Page.open(), hears = p.hears.bind(p)
+    p.hears = m => { if (m.said) setTimeout(() => hears(m), 300); else hears(m) }
+    server.now.stuck = 0
+    p.on(`follow ${at}/stuck`)
+    await p.until('its end', () => p.text.includes('ended failed'), 20000)
+    assert.equal(server.now.stuck, 5)
+    p.on('')
+  },
   async 'an answer that is too long to be told all of it again is not asked for twice'() {
     const p = page = await Page.open()
     server.now.words = 0
