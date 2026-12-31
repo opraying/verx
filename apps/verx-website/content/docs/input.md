@@ -38,7 +38,7 @@ pub fn tile(mut u: ui.Ui, title: str, detail: str) -> bool {
 
 ## Let the user select text
 
-Add `select-text` to a text, or to the box around several. The user can then select and copy it with what the system has for that. On a Mac, an iPhone, an iPad, on Linux and in a browser, a selection goes from one text into the next in a box that says `select-text`; on other systems each text is selected by itself. `select-none` takes it back for a part. Without either class, text can be selected in a browser and nowhere else. The title of a button can never be selected.
+Add `select-text` to a text, or to the box around several. The user can then select and copy it with what the system has for that. A selection goes from one text into the next in a box that says `select-text`; on Android each text is selected by itself. `select-none` takes it back for a part. Without either class, text can be selected in a browser and nowhere else. The title of a button can never be selected.
 
 On iPhone and iPad a long press on such a text selects a word. Where the text, or what it is in, has a `u.context_menu`, the long press opens that menu, and two taps select a word. Not everybody finds the two taps, so put Copy in the menu yourself, as for the messages of a chat. A tap elsewhere lets go of what is selected.
 
