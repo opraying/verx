@@ -1,7 +1,7 @@
 // Popovers, dialogs and the focus, by the rules of ui/engine/host/focus.blood and popover.blood: a popover leaves the focus where it is, a dialog takes it, and what closes gives it back.
 // A screen reader goes where the focus goes, so there is a focus for it also where the app and the keys know of none. A popover needs none: it comes right behind its button in the page.
 import { focusIn } from './ground.ts'
-import type { Page } from './page.ts'
+import { NOBODY, type Page } from './page.ts'
 import type { Node } from './tree.ts'
 
 const KEY = 2
@@ -191,7 +191,8 @@ export class Layers {
     for (const k of up?.kids ?? []) { if (k.uid === p.uid) break; if (k.kind !== 'popover' && k.portal === null && k.uid && this.#page.dom.at.get(k.uid)?.checkVisibility()) found = k.uid }
     return found
   }
-  #dismiss(n: Node): boolean { return this.#page.tell(n.uid, { is: 'Dismiss' }) }
+  /** With a count of presses if it was one, by which the app tells it from Escape. */
+  #dismiss(n: Node, pressed = false): boolean { return this.#page.tell(n.uid, { is: 'Dismiss' }, { ...NOBODY, clicks: pressed ? 1n : 0n }) }
 
   /** A press closes the popovers it is not in, innermost first. Whether it is used up: the button of an open one closes it, and must not open it again. */
   pressed(uid: bigint | null, on: EventTarget | null): boolean {
@@ -202,7 +203,7 @@ export class Layers {
       if (way.includes(p.uid)) break
       const anchored = way.includes(this.#anchor(p))
       if (anchored && (isField(on) || surface)) break
-      if (this.#dismiss(p) && anchored && !p.props.hint) used = true
+      if (this.#dismiss(p, true) && anchored && !p.props.hint) used = true
     }
     return used
   }

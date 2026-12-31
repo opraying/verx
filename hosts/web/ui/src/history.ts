@@ -191,7 +191,15 @@ export class History {
   open(href: string): boolean {
     const url = this.inside(href)
     if (url === null) return false
-    if (this.#said?.url === url) { this.#place(url); this.#scrolls.arrive(this.#find); return true }
+    if (this.#said?.url === url) {
+      // The page stays. What was open over it, a menu with this very link, hears that somebody went on.
+      this.#telling = true
+      this.#poke(heard({ is: 'Opened', 0: url }))
+      this.#telling = false
+      this.#place(url)
+      this.#scrolls.arrive(this.#find)
+      return true
+    }
     // Only another place in the page that is seen.
     if (this.#said && whole(this.#said.url) === whole(url) && url.includes('#')) {
       const now = this.#now

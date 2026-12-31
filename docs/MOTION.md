@@ -77,7 +77,7 @@
 
 - **网页**：由 CSS 自己播。`from-*`、`via-*`、`to-*` 和遮罩的变量用 `@property` 登记成颜色、长度或角度，所以能过渡；它们也因此不再传给里面的元素。自己写的 `bg-[linear-gradient(…)]`、`[mask-image:…]` 在浏览器里不过渡，在别处过渡：要到处一样，就用上面的类。`in … longer hue` 的渐变里 `via-*` 来去是立刻的。`radial` 和 `conic` 的圆心在网页上也是立刻换。
 - **Linux、Windows、Android**：引擎算每一帧，`ui_host.paintings_with` 把这一刻的值放进样子里。
-- **macOS、iPhone**：还没有，仍然立刻换（`Scene.moves_paint` 是关的）。
+- **macOS、iPhone**：渐变和单独的 `clip-path` 事先算好每一刻的颜色、位置、两端和轮廓（一秒 60 个，中间由系统连上），交给 Core Animation 自己播，应用忙着也不停。遮罩、文字和边框里的渐变、平铺的小块只能画成图片，过渡期间逐帧重画，所以又大又长的遮罩过渡要省着用。代码在 `hosts/apple/paint/paintings.blood`。
 - 半路又换成色标数不同的第三种渐变时，从正要去的那个样子出发，不是从看见的样子。
 
 ## 停下了、走掉了
