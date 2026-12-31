@@ -203,7 +203,7 @@ fn thread(m: Model, id: i64, mut at: ui_nav.At, mut u: ui.Ui) {
 - **读屏**：桌面上换到另一页时念出它的名字，刚启动时不念，盖在上面的层由它自己的标题说。手机上由系统的导航或 `u.here` 说。
 - 链接常在应用显示之后才到。还停在起点时，`open` 像 `start` 一样补上父页面；已经走到别处就只推入目标。
 - `nav.written()` 是一段文本，下次 `Nav.read(…)`。里面有这个版本不认识的页面时，丢掉那一项。
-- **系统结束了应用，再打开时回到原处**：视图里写一句 `if u.resumes(m.nav.written()) is .Some(was) { msg = .Some(.Restore(was)) }`。文字由系统保管，用户自己关掉应用就没了。宿主：每次 `render` 之后看 `Scene.to_resume()`，变了就交给系统；启动时在第一次 `render` 之前 `w.hear(.Resumed(文字))`，所以不会先闪一下首页。iOS 是 `stateRestorationActivity`，安卓是 `onSaveInstanceState`；Windows 在注销或关机时写进注册表，并请系统下次登录时重开应用（要用户在设置里开着“自动保存可重启的应用”），自己重新打开也回得去；macOS 在注销、重启、关机时写进应用的偏好设置，只给下一次启动（AppKit 自己的状态恢复只在 `-[NSApplication run]` 里才会问，我们用自己的循环，用不上）。
+- **系统结束了应用，再打开时回到原处**：视图里写一句 `if u.resumes(m.nav.written()) is .Some(was) { msg = .Some(.Restore(was)) }`。文字由系统保管，用户自己关掉应用就没了。宿主：每次 `render` 之后看 `Scene.to_resume()`，变了就交给系统；启动时在第一次 `render` 之前 `w.hear(.Resumed(文字))`，所以不会先闪一下首页。iOS 是 `stateRestorationActivity`，安卓是 `onSaveInstanceState`；Windows 在注销或关机时写进注册表，并请系统下次登录时重开应用（要用户在设置里开着“自动保存可重启的应用”），自己重新打开也回得去；macOS 在注销、重启、关机时写进应用的偏好设置，每份各写一条，只给下一次启动（开着几份时各回哪里：`docs/SYSTEM_SERVICES.md`）（AppKit 自己的状态恢复只在 `-[NSApplication run]` 里才会问，我们用自己的循环，用不上）。
 - **标签上的角标**：`Look.badges = [("/mail", "3")]`，前面是标签那一页声明的地址，后面是数字或一两个字，`""` 是一个小圆点。系统标签用系统的角标，自绘的标签自己画，读屏读成“Inbox, 3”。别的外观从 `Place.badge` 取。
 - **告诉系统用户在哪一页**：`Look.site = "https://mail.example"`，`ui_nav` 就写出标题（页头上的那个）和网址；自己写是 `u.here(标题, 网址)`。宿主每次 `render` 之后看 `Scene.here()`。iOS 是 `NSUserActivity`（接力、搜索；接力要在 `Info.plist` 的 `NSUserActivityTypes` 里写上 `包名.page`），安卓是最近任务里的分享和读屏报的页名。
 - **在浏览器里，每一页都有网址**：`Look.in_address = true`（写了 `Look.site` 也算），别的什么都不用写；在别的平台上没有作用。

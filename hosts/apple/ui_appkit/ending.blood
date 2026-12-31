@@ -65,31 +65,154 @@ fn keeps_windows() -> bool needs { Kit } {
     on_now
 }
 
-/// Under which name it is in the settings of the program.
-fn kept_as(shell: ui_host.Shell) -> str { if shell.id.is_empty() { "BloodUiResumes" } else { "BloodUiResumes ${shell.id}" } }
-
-/// What the app wants back at the next start, or nothing.
-fn keep_text(mut scene: ui_host.Scene, name: str) needs { Kit } {
-    let .Some(text) = scene.to_resume() else { return }
-    if text.len() > KEPT_MOST { scene.report("what is to be kept for the next start is too long: ${text.len()} bytes, of $KEPT_MOST"); return }
-    let (key, value) = (foundation.NsString.from_str(name), foundation.NsString.from_str(text))
-    let all = kept(foundation.NsUserDefaults.standard_user_defaults())
-    all.set_object(.Some(value.get().as_ns_object()), key.get())
-    // The program is about to be gone.
-    let _ = all.synchronize()
-    key.release()
-    value.release()
+/// What a copy of the app leaves for the next start is an entry of its own in the settings of the program, "NAME NUMBER": copies that the
+/// system ends at the same moment do not write over each other. The first copy that is opened then goes on where the user pressed or typed
+/// last, the next one where they did before that. An entry is given once.
+struct Kept {
+    name: str = "",
+    /// Where older versions left it, one for all copies.
+    before: Option<str> = .None,
+    /// What was there when this copy was the first to open.
+    seen: Vec<str> = [],
+    /// The folder that says this copy took its entry.
+    claim: Option<str> = .None,
 }
 
-/// Only the next start gets it: it may be the reason why that fails.
-fn take_kept(name: str) -> Option<str> needs { Kit } {
-    let key = foundation.NsString.from_str(name)
-    defer key.release()
+/// `ended` and `used` are milliseconds since 1970.
+struct Left { key: str, ended: u64, used: u64, text: str }
+
+/// So long after the first copy the others still get what is left, and so far apart copies end that the system ends together. In milliseconds.
+const TOGETHER: u64 = 600_000
+
+fn now_ms() -> u64 needs { Kit } { (ui_launch_apple.wall() * 1000.0).to_u64() }
+
+/// A packed app has settings of its own, by its id. Programs that are not packed share theirs with all that have the same file name, so
+/// there it goes by the whole path, and what an older version left may be of another one.
+fn kept_for(shell: ui_host.Shell) -> Kept needs { Kit } {
+    let of = if shell.id.is_empty() { "" } else { " ${shell.id}" }
+    if is_packed() { return Kept { name: "BloodUiResumed$of", before: .Some("BloodUiResumes$of") } }
+    let path = match kept_some(kept(foundation.NsBundle.main_bundle()).executable_path()) { .Some(p) => p.to_str(), .None => "" }
+    Kept { name: "BloodUiResumed$of $path" }
+}
+
+fn setting(key: str) -> Option<str> needs { Kit } {
+    let k = foundation.NsString.from_str(key)
+    defer k.release()
+    .Some(kept_some(kept(foundation.NsUserDefaults.standard_user_defaults()).string_for_key(k.get()))?.to_str())
+}
+
+fn set_setting(key: str, text: Option<str>) needs { Kit } {
+    let k = foundation.NsString.from_str(key)
     let all = kept(foundation.NsUserDefaults.standard_user_defaults())
-    let .Some(found) = move all.string_for_key(key.get()) else { return .None }
-    let text = found.get().to_str()
-    found.release()
-    all.remove_object_for_key(key.get())
-    let _ = all.synchronize()
-    .Some(text)
+    match text {
+        .Some(t) => { let value = foundation.NsString.from_str(t); all.set_object(.Some(value.get().as_ns_object()), k.get()); value.release() }
+        .None => all.remove_object_for_key(k.get())
+    }
+    k.release()
+}
+
+/// Another copy sees it, and it is there when the program is gone.
+fn settle() needs { Kit } { let _ = kept(foundation.NsUserDefaults.standard_user_defaults()).synchronize() }
+
+fn number_of(text: str) -> u64 { std.num.parse_u64(text) catch { _ => 0 } }
+
+/// All that copies of the app left, what was used last first.
+fn left_under(name: str) -> Vec<Left> needs { Kit } {
+    let out: Vec<Left> = []
+    let start = "$name "
+    let keys = kept(kept(foundation.NsUserDefaults.standard_user_defaults()).dictionary_representation()).all_keys()
+    for i in 0..keys.get().count() {
+        let .Some(k) = kept_some(foundation.NsString.downcast(kept(keys.get().object_at_index(i)))) else { continue }
+        let key = k.to_str()
+        // Of another id, or another path: there is more than a number after the name.
+        if !key.starts_with(start) || key[start.len()..].contains(" ") || key == opened_key(name) { continue }
+        let .Some(value) = setting(key) else { continue }
+        let parts = std.text.split_once(value, "\n") catch { _ => continue }
+        let times = std.text.split_once(parts.before, " ") catch { _ => continue }
+        out.push(Left { key, ended: number_of(times.before), used: number_of(times.after), text: parts.after.clone() })
+    }
+    keys.release()
+    out.sort_by({ a, b => b.used.cmp(a.used) })
+    out
+}
+
+/// Once the loop of the app is over.
+fn leave_kept(mut scene: ui_host.Scene, mut at: Stage) needs { Kit } {
+    at.kept.leave()
+    if at.ending == .Some(true) || keeps_windows() { at.kept.keep(mut scene, at.used, now_ms()) }
+}
+
+/// When the first copy was opened after the last end.
+fn opened_key(name: str) -> str { "$name opened" }
+
+/// What the app wants back at the next start, or nothing. `used` is when the user last did something in this copy.
+fn Kept.keep(k: Kept, mut scene: ui_host.Scene, used: u64, now: u64) needs { Kit } {
+    let .Some(text) = scene.to_resume() else { return }
+    if text.len() > KEPT_MOST { scene.report("what is to be kept for the next start is too long: ${text.len()} bytes, of $KEPT_MOST"); return }
+    // What is from another day. A clock that was put back makes the others look as if they were still to come, and they stay.
+    for l in left_under(k.name) { if l.ended + TOGETHER < now { set_setting(l.key, .None) } }
+    let id = foundation.NsUuid.new()
+    set_setting("${k.name} ${kept(id.get().uuid_string()).to_str()}", .Some("$now $used\n$text"))
+    id.release()
+    set_setting(opened_key(k.name), .None)
+    settle()
+}
+
+/// This copy ends, by whomever: what nobody came for is not for a copy that the user opens some other time.
+fn Kept.leave(mut k: Kept) needs { Kit } {
+    for key in k.seen { set_setting(key, .None) }
+    if !k.seen.is_empty() { settle() }
+    k.seen = []
+    if k.claim is .Some(folder) {
+        let files = foundation.NsFileManager.default_manager()
+        let path = foundation.NsString.from_str(folder)
+        try { files.get().remove_item_at_path(path.get())? } catch { objc.CocoaError { .. } => {} }
+        path.release()
+        files.release()
+    }
+    k.claim = .None
+}
+
+/// What this copy goes on with.
+fn Kept.take(mut k: Kept, now: u64) -> Option<str> needs { Kit } {
+    // An older version ended after this one did, or it would not be there. It has no number, so two copies that start at the same moment may
+    // both get it, this one time.
+    if k.before is .Some(old) && setting(old) is .Some(text) { set_setting(old, .None); settle(); return .Some(text) }
+    let left = left_under(k.name)
+    if left.is_empty() { return .None }
+    match setting(opened_key(k.name)) {
+        // With a clock that was put back this is not over yet: rather a page too late than none.
+        .Some(at) => if number_of(at) + TOGETHER < now { for l in left { set_setting(l.key, .None) }; settle(); return .None }
+        .None => { k.seen = [l.key.clone() for l in left]; set_setting(opened_key(k.name), .Some("$now")) }
+    }
+    k.take_of(left)
+}
+
+/// The first of `left` that no other copy has. Only the next start gets it: it may be the reason why that fails.
+fn Kept.take_of(mut k: Kept, left: [Left]) -> Option<str> needs { Kit } {
+    for l in left {
+        let .Some(claim) = claimed(l.key[k.name.len() + 1..]) else { continue }
+        if !claim.is_empty() { k.claim = .Some(claim) }
+        set_setting(l.key, .None)
+        settle()
+        return .Some(l.text.clone())
+    }
+    settle()
+    .None
+}
+
+/// Take the entry with this number, or nothing if another copy did. Both may have read it before one of them removed it, and settings know no
+/// "only if it is still there"; of two that make the same folder one fails. Where no folder can be made at all, a full disk, the answer is
+/// "" and two copies that start at the same moment may show the same page: better than that none does. The folder goes when this copy ends,
+/// after a crash with the other temporary files.
+fn claimed(number: str) -> Option<str> needs { Kit } {
+    let path = "${kept(foundation.ns_temporary_directory()).to_str()}BloodUiResumed-$number"
+    let files = foundation.NsFileManager.default_manager()
+    let at = foundation.NsString.from_str(path)
+    let made = try { files.get().create_directory_at_path_with_intermediate_directories(at.get(), false, .None)?; true } catch { objc.CocoaError { .. } => false }
+    let there = !made && files.get().file_exists_at_path(at.get())
+    at.release()
+    files.release()
+    if there { return .None }
+    .Some(if made { path } else { "" })
 }
