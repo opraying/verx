@@ -1,0 +1,287 @@
+// What is selected across texts in a box with `select-text`, copied as in a window of ours (ui/engine/host/across.blood): texts beside each other with a space between them, cells
+// with a tab, those that stand apart with an empty line. The browser selects, and what it selects elsewhere it copies by itself.
+// A list has only the rows in sight. Those at the ends of what is selected stay, and what is in the others is asked of the app when it is copied (ui/engine/host/across_rows.blood).
+import type { Page } from './page.ts'
+import { items, type Node as Declared, text } from './tree.ts'
+import { isField } from './layers.ts'
+
+/** So much of a line between two texts leaves an empty line between them. */
+const APART = 0.3
+/** So long nothing changes until the user has selected what they wanted, in milliseconds. */
+const SETTLES = 100
+const CELL = '[role=cell],[role=gridcell],[role=columnheader],[role=rowheader],td,th'
+const OUTSIDE = /^(https?:\/\/|mailto:|tel:)/i
+const MARKS = [['c', 'code'], ['s', 's'], ['u', 'u'], ['i', 'em'], ['b', 'strong']] as const
+
+interface Row { list: bigint, cell: bigint }
+/** Words that look the same. `gap` is what stands before them, if anything does. */
+interface Part { gap: string, words: string, marks: string, to: string, cell: boolean }
+interface Piece extends Part { of: bigint, at: Element, row: Row | null }
+
+const nth = (n: Declared | undefined): [at: number, of: number] => { const w = text(n?.props.__place).split(' '); return w.length === 2 ? [Number(w[0]), Number(w[1])] : [0, 0] }
+const escaped = (words: string) => words.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/\n/g, '<br>').replace(/ {2}/g, ' &nbsp;')
+const cased = (words: string, how: string) => how === 'uppercase' ? words.toUpperCase() : how === 'lowercase' ? words.toLowerCase() : how === 'capitalize' ? words.replace(/(^|[^\p{L}\p{N}'’])(\p{L})/gu, (_, a: string, b: string) => a + b.toUpperCase()) : words
+
+/** Whether a text can be selected where it is: the first around it that says something of that. */
+function readable(e: Element | null, within: Element): boolean {
+  for (; e && e !== within; e = e.parentElement) {
+    const s = getComputedStyle(e), how = s.userSelect || s.webkitUserSelect
+    if (how === 'none') return false
+    if (how === 'text') return true
+  }
+  return true
+}
+
+/** How the words of a text look, as `copied_marks` says it, and where they lead. */
+function looks(e: Element, within: Element): [marks: string, to: string] {
+  const s = getComputedStyle(e), link = e.closest('a[href],[data-link]'), to = link && within.contains(link) ? link.getAttribute('data-link') ?? link.getAttribute('href')! : '', out = OUTSIDE.test(to) ? to : ''
+  // What is drawn under or through a text is not handed down to what is in it.
+  let lines = ''
+  for (let at: Element | null = e; at; at = at.parentElement) { lines += getComputedStyle(at).textDecorationLine; if (at === within) break }
+  return [(Number(s.fontWeight) >= 600 ? 'b' : '') + (/italic|oblique/.test(s.fontStyle) ? 'i' : '') + (lines.includes('underline') && !link ? 'u' : '') + (lines.includes('line-through') ? 's' : '') + (/mono/i.test(s.fontFamily) ? 'c' : ''), out]
+}
+/** The same of classes, for a row that is not there. None if it is not seen or cannot be selected. */
+function looksOf(classes: string): { marks: string, how: string } | null {
+  let bold = false, slanted = false, under = false, through = false, code = false, how = '', on = true
+  for (const c of classes.split(' ')) {
+    if (c === 'hidden' || c === 'invisible') return null
+    if (c === 'select-none') on = false
+    else if (c === 'select-text') on = true
+    else if (/^font-(semibold|bold|extrabold|black)$/.test(c)) bold = true
+    else if (/^font-(thin|extralight|light|normal|medium)$/.test(c)) bold = false
+    else if (c === 'italic' || c === 'not-italic') slanted = c === 'italic'
+    else if (c === 'underline') under = true
+    else if (c === 'line-through') through = true
+    else if (c === 'no-underline') under = through = false
+    else if (/^font-(mono|sans|serif)$/.test(c)) code = c === 'font-mono'
+    else if (c === 'uppercase' || c === 'lowercase' || c === 'capitalize' || c === 'normal-case') how = c
+  }
+  return on ? { marks: (bold ? 'b' : '') + (slanted ? 'i' : '') + (under ? 'u' : '') + (through ? 's' : '') + (code ? 'c' : ''), how } : null
+}
+
+/** What is between two texts. */
+function between(a: Element, b: Element): string {
+  const one = a.getBoundingClientRect(), two = b.getBoundingClientRect(), cells = !!a.closest(CELL) && !!b.closest(CELL)
+  if (Math.min(one.bottom, two.bottom) - Math.max(one.top, two.top) > Math.min(one.height, two.height) / 2) return cells ? '\t' : ' '
+  const s = getComputedStyle(b), line = parseFloat(s.lineHeight) || parseFloat(s.fontSize) * 1.5
+  return !cells && two.top - one.bottom > line * APART ? '\n\n' : '\n'
+}
+
+/** As HTML. Lines with cells are a table. */
+function asHtml(parts: Part[]): string {
+  const lines: Part[][] = [[]], apart = [false]
+  for (const p of parts) { if (p.gap.startsWith('\n')) { lines.push([]); apart.push(p.gap.length > 1) } lines.at(-1)!.push(p) }
+  const shown = (p: Part) => { let out = escaped(p.words); for (const [mark, tag] of MARKS) if (p.marks.includes(mark)) out = `<${tag}>${out}</${tag}>`; return p.to ? `<a href="${escaped(p.to)}">${out}</a>` : out }
+  let out = '', open = ''
+  const close = (next: string) => { if (open) out += `</${open}>`; if (next) out += `<${next}>`; open = next }
+  lines.forEach((line, i) => {
+    if (line.some(p => p.cell || p.gap === '\t')) {
+      if (open !== 'table') close('table')
+      const cells = ['']
+      for (const p of line) { if (p.gap === '\t') cells.push(''); cells[cells.length - 1] += (p.gap === ' ' ? ' ' : '') + shown(p) }
+      out += `<tr>${cells.map(c => `<td>${c}</td>`).join('')}</tr>`
+      return
+    }
+    if (open !== 'p' || apart[i]) close('p'); else out += '<br>'
+    for (const p of line) out += (p.gap === ' ' ? ' ' : '') + shown(p)
+  })
+  close('')
+  return out
+}
+
+export class Chosen {
+  readonly #page: Page
+  /** The rows that each list keeps. */
+  #held = new Map<bigint, [from: bigint, to: bigint]>()
+  #down = false
+  #wait: ReturnType<typeof setTimeout> | undefined
+  #asked = 0
+
+  constructor(page: Page) {
+    this.#page = page
+    const { root, tree, ends: signal } = page.ground
+    for (const on of new Set<EventTarget>([document, tree])) on.addEventListener('selectionchange', () => this.#changed(), { signal })
+    root.addEventListener('pointerdown', () => { this.#down = true }, true)
+    for (const name of ['pointerup', 'pointercancel']) addEventListener(name, () => { this.#down = false; this.#changed() }, { capture: true, signal })
+    root.addEventListener('copy', e => this.#copy(e))
+    signal.addEventListener('abort', () => clearTimeout(this.#wait))
+  }
+
+  #selection(): Selection | null {
+    const tree = this.#page.ground.tree as { getSelection?: () => Selection | null }, s = tree.getSelection?.() ?? document.getSelection()
+    return s && s.rangeCount && !s.isCollapsed && this.#page.dom.root.contains(s.anchorNode) && this.#page.dom.root.contains(s.focusNode) ? s : null
+  }
+  #uid(n: Node): bigint | undefined { return this.#page.dom.spec(n)?.uid }
+
+  /** The outermost list around a node, up to `area`, and its row in it. */
+  #row(uid: bigint | undefined, area: bigint | undefined): Row | null {
+    let out: Row | null = null
+    const all = uid === undefined ? [] : this.#page.nodes(uid)
+    for (let i = 0; i < all.length; i++) {
+      if (i && this.#page.isList(all[i]!.uid) && nth(all[i - 1])[0]) out = { list: all[i]!.uid, cell: all[i - 1]!.uid }
+      if (all[i]!.uid === area) break
+    }
+    return out
+  }
+  /** The box with `select-text` that all of it is in. */
+  #area(s: Selection): bigint | undefined {
+    let all: Declared[] | undefined
+    for (let i = 0; i < s.rangeCount; i++) {
+      const uid = this.#uid(s.getRangeAt(i).commonAncestorContainer), own = uid === undefined ? [] : this.#page.nodes(uid)
+      all = all ? all.filter(n => own.includes(n)) : own
+    }
+    return all?.findLast(n => text(n.props.class).split(' ').includes('select-text'))?.uid
+  }
+
+  #changed() {
+    clearTimeout(this.#wait)
+    const s = this.#selection()
+    if (!s && !this.#held.size) return
+    // Before it is scrolled away: afterwards there is no beginning any more.
+    if (s && this.#down) { const at = this.#row(this.#uid(s.anchorNode!), this.#area(s)); if (at && !this.#held.get(at.list)?.includes(at.cell)) this.#hold(new Map([[at.list, [at.cell, at.cell]]])) }
+    else this.#wait = setTimeout(() => this.#settle(), SETTLES)
+  }
+  #settle() {
+    clearTimeout(this.#wait)
+    const s = this.#selection(), now = new Map<bigint, [bigint, bigint]>()
+    if (s) {
+      const area = this.#area(s), last = s.getRangeAt(s.rangeCount - 1), first = s.getRangeAt(0)
+      const from = this.#row(this.#uid(first.startContainer), area), to = this.#row(this.#uid(last.endContainer), area)
+      if (from) now.set(from.list, [from.cell, 0n])
+      if (to) now.set(to.list, [now.get(to.list)?.[0] ?? 0n, to.cell])
+    }
+    this.#hold(now)
+  }
+  #hold(now: Map<bigint, [bigint, bigint]>) {
+    const was = this.#held
+    this.#held = now
+    for (const list of was.keys()) if (!now.has(list)) this.#tell(list, 0n, 0n)
+    for (const [list, [from, to]] of now) { const old = was.get(list); if (!old || old[0] !== from || old[1] !== to) this.#tell(list, from, to) }
+  }
+  #tell(list: bigint, from: bigint, to: bigint, number = 0, skip = 0) {
+    if (this.#page.nodes(list).length) this.#page.tell(list, { is: 'Custom', 0: 'chosen_rows', 1: [from, to, number, skip].map(n => ({ is: 'Str', 0: String(n) })) })
+  }
+
+  #copy(e: ClipboardEvent) {
+    if (e.defaultPrevented || !e.clipboardData || isField(e.target)) return
+    let s = this.#selection()
+    const area = s && this.#area(s)
+    if (!s || area === undefined || area === null) return
+    this.#settle()
+    const fills = new Map<bigint, Part[]>()
+    for (const list of this.#lists(area)) { const all = this.#ask(list); if (all) fills.set(list, all) }
+    const within = this.#page.dom.at.get(area)
+    s = this.#selection()
+    if (!within || !s) return
+    const parts = this.#filled(this.#pieces(s, within, area), fills)
+    if (!parts.length) return
+    e.clipboardData.setData('text/plain', parts.map(p => p.gap + p.words).join(''))
+    e.clipboardData.setData('text/html', asHtml(parts))
+    e.preventDefault()
+  }
+
+  /** The lists that something selected goes over: those at its ends, and those all of which is selected. */
+  #lists(area: bigint): bigint[] {
+    const s = this.#selection(), out = new Set(this.#held.keys()), look = (n: Declared) => {
+      if (this.#page.isList(n.uid)) { const e = this.#page.dom.at.get(n.uid); if (e && s?.containsNode(e, true)) out.add(n.uid); return }
+      for (const k of n.kids) look(k)
+    }
+    const node = this.#page.nodes(area)[0]
+    if (node) look(node)
+    return [...out]
+  }
+
+  /** What the app says is in the rows of a list between those that are kept. Null if they are all there, or it does not say. */
+  #ask(list: bigint): Part[] | null {
+    const rows = () => (this.#page.nodes(list)[0]?.kids ?? []).filter(k => nth(k)[0]), [from, to] = this.#held.get(list) ?? [0n, 0n], all = rows()
+    const at = (uid: bigint) => nth(all.find(k => k.uid === uid))[0], low = from ? at(from) + 1 : 1, high = to ? at(to) - 1 : nth(all[0])[1]
+    if (high < low || all.filter(k => nth(k)[0] >= low && nth(k)[0] <= high).length === high - low + 1) return null
+    const gap = this.#rowGap(all), number = ++this.#asked, out: Part[] = []
+    for (let skip = 0; ;) {
+      this.#tell(list, from, to, number, skip)
+      const said = items(this.#page.nodes(list)[0]?.props.__chosen_words), [which, next] = (said[0]?.[0] ?? '').split(' ').map(Number)
+      if (which !== number || next === undefined || next && next <= skip) { this.#tell(list, from, to); return null }
+      const looks: ReturnType<typeof looksOf>[] = []
+      let due: string | null = null
+      for (const [id, words] of said.slice(1)) {
+        if (id === '#') { looks.push(looksOf(words)); continue }
+        const space = id.indexOf(' '), sign = id[0]!, look = looks[Number(id.slice(1, space))], leads = id.slice(space + 1)
+        // What a text that is left out had before it is for the next one.
+        if (sign !== '-' && due !== gap) due = { r: gap, t: '\t', s: ' ', p: '\n\n' }[sign] ?? '\n'
+        if (!look) continue
+        out.push({ gap: due ?? '', words: cased(words, look.how), marks: OUTSIDE.test(leads) ? look.marks.replace('u', '') : look.marks, to: OUTSIDE.test(leads) ? leads : '', cell: due === '\t' })
+        due = null
+      }
+      if (!next) break
+      skip = next
+    }
+    this.#tell(list, from, to)
+    return out
+  }
+  /** What is between two rows, by two that are there. */
+  #rowGap(rows: Declared[]): string {
+    const { at } = this.#page.dom, texts = (n: Declared): Element[] => { const e = at.get(n.uid); return e ? this.#texts(e, e).map(t => t.parentElement!) : [] }
+    for (let i = 1; i < rows.length; i++) {
+      if (nth(rows[i])[0] !== nth(rows[i - 1])[0] + 1) continue
+      const a = texts(rows[i - 1]!).at(-1), b = texts(rows[i]!)[0]
+      if (a && b) return between(this.#whole(a), this.#whole(b))
+    }
+    return '\n'
+  }
+
+  #texts(on: Node, within: Element): Text[] {
+    const walk = document.createTreeWalker(on, NodeFilter.SHOW_TEXT), out: Text[] = []
+    for (let n: Node | null = on instanceof Text ? on : walk.nextNode(); n; n = on instanceof Text ? null : walk.nextNode()) {
+      const e = n.parentElement
+      if (e && (n as Text).data && !e.closest('.inks') && this.#uid(n) !== undefined && readable(e, within) && e.checkVisibility({ visibilityProperty: true })) out.push(n as Text)
+    }
+    return out
+  }
+  /** The element of the whole text that a part of it is in. */
+  #whole(e: Element): Element { const uid = this.#uid(e); return uid !== undefined && this.#page.dom.at.get(uid) || e }
+
+  /** The words that the browser has selected, in the order they are written. */
+  #pieces(s: Selection, within: Element, area: bigint): Piece[] {
+    const out: Piece[] = []
+    for (let i = 0; i < s.rangeCount; i++) {
+      const r = s.getRangeAt(i)
+      for (const t of this.#texts(r.commonAncestorContainer, within)) {
+        if (!r.intersectsNode(t)) continue
+        const e = t.parentElement!, style = getComputedStyle(e), of = this.#uid(t)!
+        let words = t.data.slice(t === r.startContainer ? r.startOffset : 0, t === r.endContainer ? r.endOffset : undefined)
+        if (/^(normal|nowrap)/.test(style.whiteSpace)) words = words.replace(/\s+/g, ' ')
+        if (!words) continue
+        const at = this.#whole(e), last = out.at(-1), [marks, to] = looks(e, within)
+        out.push({ of, at, row: this.#row(of, area), gap: !last || last.of === of ? '' : between(last.at, at), words: cased(words, style.textTransform), marks, to, cell: !!e.closest(CELL) })
+      }
+    }
+    return out
+  }
+
+  /** With what the app said of the rows of a list in place of those that are there. */
+  #filled(pieces: Piece[], fills: Map<bigint, Part[]>): Part[] {
+    if (!fills.size) return pieces
+    const out: Part[] = [], put = new Set<bigint>()
+    let last: Piece | null = null
+    const fill = (list: bigint) => {
+      if (put.has(list)) return
+      put.add(list)
+      const all = fills.get(list)!, gap = out.length ? this.#held.get(list)?.[0] ? all[0]?.gap ?? '' : '\n' : ''
+      all.forEach((p, i) => out.push(i ? p : { ...p, gap }))
+      if (all.length) last = null
+    }
+    let due: bigint | null = null
+    for (const p of pieces) {
+      const list = p.row && fills.has(p.row.list) ? p.row.list : null, [from, to] = list === null ? [0n, 0n] : this.#held.get(list) ?? [0n, 0n]
+      if (due !== null && list !== due) { fill(due); due = null }
+      if (list !== null && p.row!.cell !== from) { fill(list); due = null; if (p.row!.cell !== to) continue }
+      else if (list !== null) due = list
+      const before = last as Piece | null
+      out.push({ ...p, gap: !out.length ? '' : before ? before.of === p.of ? '' : between(before.at, p.at) : list !== null ? this.#gapIn(list) : '\n' })
+      last = p
+    }
+    if (due !== null) fill(due)
+    return out
+  }
+  #gapIn(list: bigint): string { return this.#rowGap((this.#page.nodes(list)[0]?.kids ?? []).filter(k => nth(k)[0])) }
+}

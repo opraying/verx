@@ -484,6 +484,40 @@ const tests = {
       assert(Math.abs(a.x - b.x) < 1 && Math.abs(b.y - a.bottom - 4) < 1, `${name}: ${JSON.stringify([a, b])}`)
     }
   },
+  async 'what is selected across texts is copied as in a window of ours, with the rows of a list that are gone'() {
+    await load(url + 'across'); await at('/across', 'Across')
+    await js("document.addEventListener('copy', e => { window.copied = e.defaultPrevented ? [e.clipboardData.getData('text/plain'), e.clipboardData.getData('text/html')] : null })")
+    const word = text => `[...document.querySelectorAll('#app *')].find(e => !e.children.length && e.textContent === '${text}').firstChild`
+    const select = (a, i, b, j) => js(`getSelection().setBaseAndExtent(${word(a)}, ${i}, ${word(b)}, ${j})`)
+    const copy = async () => { await js('window.copied = undefined'); const how = { key: 'c', code: 'KeyC', windowsVirtualKeyCode: 67, modifiers: mac ? 4 : 2 }; await b.tell('Input.dispatchKeyEvent', { type: 'keyDown', ...how, commands: ['copy'] }); await b.tell('Input.dispatchKeyEvent', { type: 'keyUp', ...how }); await until('window.copied !== undefined', 'a copy'); return js('window.copied') }
+    const mac = await js('/Mac/.test(navigator.userAgent)'), rows = (from, to) => Array.from({ length: to - from }, (_, i) => `row ${from + i}`)
+    const above = 'rst\n\nGo bold there\nleft RIGHT\none 0\ttwo 0\none 1\ttwo 1'
+    await select('First', 2, 'two 1', 5)
+    assert.deepEqual(await copy(), [above, '<p>rst</p><p>Go <strong>bold</strong><a href="https://a.example"> there</a><br>left RIGHT</p><table><tr><td>one 0</td><td>two 0</td></tr><tr><td>one 1</td><td>two 1</td></tr></table>'])
+    // From the first text to the last, over all of a list.
+    await select('First', 2, 'last', 4)
+    const [all, html] = await copy()
+    assert.equal(all, [above, ...rows(0, 1200), 'last'].join('\n')); assert(html.includes('<br>row 699<br><strong>row 700</strong><br>row 701<br>'))
+    // By hand, from a row that goes out of sight to one that is not there yet.
+    const list = named('Lines'), r = await box(list), drag = async (y, to, far) => {
+      await b.mouse('mousePressed', r.x + 1, r.y + y); await b.mouse('mouseReleased', r.x + 1, r.y + y); await sleep(600)
+      await b.mouse('mousePressed', r.x + 1, r.y + y); await b.mouse('mouseMoved', r.x + 12, r.y + y + 1, { buttons: 1 })
+      await js(`${list}.scrollTo({ top: ${to}, behavior: 'instant' })`); await sleep(400)
+      await b.mouse('mouseMoved', r.x + 200, r.y + far, { buttons: 1 }); await b.mouse('mouseReleased', r.x + 200, r.y + far); await sleep(300)
+    }
+    await drag(30, 3000, 50)
+    assert.equal((await copy())[0], rows(1, 153).join('\n'))
+    // Both ends stay while something else is in sight.
+    await js(`${list}.scrollTo({ top: 12000, behavior: 'instant' })`); await sleep(400)
+    assert.equal((await copy())[0], rows(1, 153).join('\n'))
+    // Another one in the same list, upwards, from before a row to behind another.
+    await drag(50, 11000, 30)
+    assert.equal((await copy())[0], rows(552, 602).join('\n'))
+    // Beyond the box it is the browser's, and so is what is in it alone where nothing says `select-text`.
+    await select('last', 0, 'Outside', 3); assert.equal(await copy(), null)
+    await js('getSelection().removeAllRanges()'); await sleep(300)
+    assert(!(await js(`${list}.textContent`)).includes('row 1row'), 'the row at the beginning may go again')
+  },
 }
 const entries = await js('history.length')
 await run(b, tests, folder)
