@@ -63,7 +63,7 @@ export class Moors {
     const a = to.getBoundingClientRect(), wide = document.documentElement.clientWidth, high = document.documentElement.clientHeight, gap = parseFloat(/margin-\w+:(-?[\d.]+)px/.exec(style)?.[1] ?? '0')
     const down = area[1] === 'top' || area[1] === 'bottom', ends = getComputedStyle(e).direction === 'rtl' ? 'right' : 'left'
     // Along the side it begins where the other does, ends there, or has its middle there.
-    const along = area[2] === 'center' ? 'middle' : area[2] === 'span-self-x-end' ? ends : area[2] === 'span-self-x-start' ? (ends === 'left' ? 'right' : 'left') : area[2] === 'span-bottom' ? 'left' : 'right'
+    const along = area[2] === 'span-all' ? 'middle' : area[2] === 'span-self-x-end' ? ends : area[2] === 'span-self-x-start' ? (ends === 'left' ? 'right' : 'left') : area[2] === 'span-bottom' ? 'left' : 'right'
     /** How much room there is for its width: a text in it breaks its lines by that. */
     const room = (side: string): [number, number] => {
       if (!down) return side === 'left' ? [0, a.left - gap] : [a.right + gap, wide]

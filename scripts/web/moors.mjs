@@ -25,11 +25,13 @@ const both = `(() => {
   CSS.supports = can
   all.forEach((e, i) => e.setAttribute('style', was[i]))
   page.moors.look(page.dom.at, specs)
-  return all.map((e, i) => ({ what: specs(e).attrs.style.slice(0, 160), theirs: theirs[i], ours: ours[i], by: by[i], popover: e.hasAttribute('popover'), chose: chose(e, theirs[i]) }))
+  return all.map((e, i) => ({ what: specs(e).attrs.style.slice(0, 160), theirs: theirs[i], ours: ours[i], by: by[i], popover: e.hasAttribute('popover'), tries: /position-try-fallbacks:([^;]*)/.exec(specs(e).attrs.style)?.[1].split(',').length, chose: chose(e, theirs[i]) }))
 })()`
 let asked = 0
 const same = all => {
   for (const x of all) assert.ok(x.by, 'not placed by us: ' + x.what)
+  // Chrome 148 stands still for good where the list of places gets shorter while one behind its new end is in use, so all are as long.
+  for (const x of all) if (x.popover) assert.equal(x.tries, 3, x.what)
   const bad = all.filter(x => x.theirs.some((n, i) => Math.abs(n - x.ours[i]) > 1.5))
   assert.equal(bad.length, 0, JSON.stringify(bad.slice(0, 4)))
   for (const { what, chose } of all) if (chose?.fits) { assert.ok(chose.there, 'not on the side it asks for, though it fits: ' + what); if (chose.more) asked++ }
@@ -64,6 +66,30 @@ for (const path of pages) tests[`${path}: each is where the browser has it`] = a
   console.log(`     ${seen} popovers`)
 }
 tests['it is on the side it asks for, though there is more room on the other'] = async () => { assert.ok(asked > 0, 'no such place was seen'); console.log(`     ${asked} of them`) }
+tests['one that is wider than the room beside its button lies above it or below it, never over it'] = async () => {
+  for (const [width, height] of [[1200, 800], [1000, 700], [390, 900]]) {
+    await b.tell('Emulation.setDeviceMetricsOverride', { width: 1200, height: 800, deviceScaleFactor: 2, mobile: false })
+    await to('date-picker')
+    await b.tell('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: false })
+    await sleep(400)
+    // The days with prices are 420 wide.
+    await b.js(`(() => { window.opener_ = [...document.querySelectorAll('#app [aria-expanded=false]')].filter(e => e.checkVisibility() && /2026/.test(e.textContent) && /,/.test(e.textContent)).at(1); opener_.scrollIntoView({ block: 'end' }); return 0 })()`)
+    await sleep(200)
+    await b.press('window.opener_')
+    await sleep(400)
+    const lies = await b.js(`(() => { const p = document.querySelector('[popover]:popover-open'), a = opener_.getBoundingClientRect(), r = p.getBoundingClientRect(), k = p.firstElementChild.getBoundingClientRect()
+      return { over: Math.min(a.bottom, r.bottom) - Math.max(a.top, r.top), room: innerWidth - a.left, wide: k.width, left: k.left, right: k.right, top: r.top, bottom: r.bottom, within: [innerWidth, innerHeight], above: a.top } })()`)
+    assert.ok(lies.wide > 330 && lies.above > lies.bottom - lies.top, 'not the one this is about: ' + JSON.stringify(lies))
+    assert.ok(lies.over <= 0, 'it lies over its button: ' + JSON.stringify(lies))
+    assert.ok(lies.left >= -0.5 && lies.right <= lies.within[0] + 0.5 && lies.top >= -0.5 && lies.bottom <= lies.within[1] + 0.5, 'partly outside: ' + JSON.stringify(lies))
+    if (width === 1200) assert.ok(lies.room < lies.wide, 'there is room beside it: ' + JSON.stringify(lies))
+    // The one it was placed by last is gone from its style as it leaves.
+    await b.tell('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+    await b.tell('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
+    await sleep(500)
+    assert.equal(await b.js("document.querySelectorAll('[popover]:popover-open').length"), 0, 'it stays')
+  }
+}
 tests['it goes along when what it belongs to is scrolled, and to the other side where it does not fit'] = async () => {
   await b.tell('Emulation.setDeviceMetricsOverride', { width: 1200, height: 500, deviceScaleFactor: 2, mobile: false })
   await to('menu')

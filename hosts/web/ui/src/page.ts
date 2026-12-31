@@ -269,7 +269,15 @@ export class Page {
   /** The system went dark or light. What a server wrote stays until the app has said how it looks. */
   tone() { if (this.#style.dressed) this.#style.tone() }
 
-  /** Whether the app did something about it, as far as can be seen from here. */
+  /** The time while `ask` is at it. */
+  #still: bigint | null = null
+  /** Tells the app of one thing, and whether it did something about just that. What is due by now is done before, at the same time: a number that counts up
+      somewhere in the page would look like an answer, and a link that is pressed meanwhile would lead nowhere. */
+  ask(what: GuestUiPoke): boolean {
+    this.#still = this.#now()
+    try { this.poke({ is: 'Tick' }); return this.poke(what) } finally { this.#still = null }
+  }
+  /** Whether the app did something, as far as can be seen from here: about it, or because it was time. */
   poke(...pokes: GuestUiPoke[]): boolean {
     if (this.ground.ends.aborted) return false
     this.#pokes.push(...pokes)
@@ -284,7 +292,7 @@ export class Page {
         if (!what) break
         const now = what.turn.pokes, began = performance.now()
         // What somebody does has to be answered at once. A clock, or a picture that came, can wait.
-        this.#guest.patient = this.#taken && now.every(p => p.is === 'Tick' || p.is === 'Look' || p.is === 'Worked')
+        this.#guest.patient = this.#taken && this.#still === null && now.every(p => p.is === 'Tick' || p.is === 'Look' || p.is === 'Worked')
         if (this.#reads && this.#taken && now.some(isWish) && navigator.userActivation?.isActive) { heard = waits = true; void this.#await(what, began); break }
         let said
         try { said = this.#guest.call(what) } catch (e) { if (!(e instanceof Later)) throw e; this.#repeat(what, e); break }
@@ -427,7 +435,7 @@ export class Page {
     void this.#guest.has(part).then(() => { clearInterval(look); told(on, null); this.stands = false; this.poke() }, e => { clearInterval(look); this.#stops(); told(on, e instanceof Error ? e.message : String(e)) })
   }
 
-  #now(): bigint { return BigInt(Math.round(this.#taken || !this.#late.is ? this.#clock + performance.now() - this.#mark : this.#clock)) }
+  #now(): bigint { return this.#still ?? BigInt(Math.round(this.#taken || !this.#late.is ? this.#clock + performance.now() - this.#mark : this.#clock)) }
 
   /** The next thing that the server did with this page, for the app to do as well. */
   #again(): boolean {
