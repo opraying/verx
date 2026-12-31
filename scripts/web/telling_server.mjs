@@ -23,11 +23,11 @@ export async function serve(folder = null) {
       if (now.asked.length % 2) a.write(`id: ${to + 1}\ndata: ${to}`)
       setTimeout(() => a.destroy(), 5)
     } else if (url.pathname === '/stuck') {
-      // The same mistake each time.
+      // The same mistake each time, `after` so many milliseconds.
       now.stuck++
       events()
       a.write('data: 1\n\n')
-      setTimeout(() => a.destroy(), 1)
+      setTimeout(() => a.destroy(), Number(url.searchParams.get('after') ?? 1))
     } else if (url.pathname === '/words') {
       now.words++
       events()

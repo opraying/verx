@@ -111,6 +111,15 @@ const tests = {
     assert.equal(server.now.stuck, 5)
     p.on('')
   },
+  async 'and one that breaks a while later, after the same words'() {
+    const p = page = await Page.open()
+    server.now.stuck = 0
+    // Longer than most of the waits between.
+    p.on(`follow ${at}/stuck?after=150`)
+    await p.until('its end', () => p.text.includes('ended failed'), 20000)
+    assert.equal(server.now.stuck, 5)
+    p.on('')
+  },
   async 'and an app that takes longer over a word than the line waits does not change that'() {
     const p = page = await Page.open(), hears = p.hears.bind(p)
     p.hears = m => { if (m.said) setTimeout(() => hears(m), 300); else hears(m) }
