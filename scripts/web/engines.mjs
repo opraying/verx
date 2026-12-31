@@ -15,7 +15,7 @@ const place = id => { const e = document.getElementById(id); if (!e) return 9999
 
 /** Each: its name, and what is done with `p`, a page of Playwright. They come one after the other in one page. */
 const website = (p, go, size) => {
-  const button = name => p.getByRole('button', { name }).first(), heading = async (id, hash = '#' + id) => { await p.waitForFunction(h => location.hash === h && !location.search, hash); await p.waitForFunction(`(${place})(${JSON.stringify(id)}) < 2`) }
+  const button = name => p.getByRole('button', { name }).first(), heading = async (id, hash = '#' + id) => { await p.waitForFunction(h => location.hash === h && !location.search, hash); await p.waitForFunction(`(${place})(${JSON.stringify(id)}) < 2`).catch(async () => assert.fail(`${id} is ${await p.evaluate(`(${place})(${JSON.stringify(id)})`)} away in ${p.url()}`)) }
   return {
     async 'a button is pressed'() { await go('docs/components/button'); await button('Save changes').click(); await p.getByText('Pressed 1 times').first().waitFor() },
     async 'what is typed into a field changes the example'() { const f = p.getByRole('textbox', { name: 'Label' }).first(); await f.click(); await f.fill('Send it'); await p.keyboard.press('Enter'); await button('Send it').waitFor() },
@@ -82,6 +82,78 @@ const examples = (p, go) => {
       assert.equal(await p.evaluate(() => String(getSelection())), '')
       await p.keyboard.press('Escape'); await p.waitForTimeout(1500); const [back] = await middle(card); assert(Math.abs(back - x) < 2, `it is ${back - x} away`); await p.mouse.up()
     },
+    async 'menus, lists, dates and colors lie beside what opens them, and in the window'() {
+      // By the name that the page gave the two: how far one is from the other, and whether it is all in sight.
+      const lies = () => p.evaluate(() => {
+        const { page } = window.ui_web, all = [...page.dom.at.values()].filter(e => e.hasAttribute('popover') && e.checkVisibility() && !e.hasAttribute('data-leaving'))
+        return all.flatMap(e => {
+          const to = document.querySelector('[data-u="' + /position-anchor:--a(\w+)/.exec(page.dom.specOf(e)?.attrs.style ?? '')?.[1] + '"]')
+          if (!to) return []
+          const a = to.getBoundingClientRect(), r = e.getBoundingClientRect(), gap = (from, till, start, end) => Math.max(0, start - till, from - end)
+          return [{ far: Math.round(Math.hypot(gap(a.left, a.right, r.left, r.right), gap(a.top, a.bottom, r.top, r.bottom))), out: Math.round(Math.max(0, -r.left, -r.top, r.right - innerWidth, r.bottom - innerHeight)), room: r.width <= innerWidth && r.height <= innerHeight }]
+        })
+      })
+      for (const path of ['menu', 'select', 'date-picker', 'color-picker']) {
+        await go(path)
+        const openers = p.locator('#app [aria-haspopup]:visible, #app [aria-expanded=false]:visible'), many = Math.min(12, await openers.count())
+        let seen = 0
+        for (let i = 0; i < many; i++) {
+          // What cannot be pressed now is none of them.
+          if (!await openers.nth(i).click({ timeout: 1500 }).then(() => true, () => false)) continue
+          // They grow as they come. A browser without a window may draw no frame for a while, so nobody waits for that.
+          await p.waitForTimeout(250); await p.evaluate(() => { for (const a of document.getAnimations()) if (a.effect?.target?.closest?.('[popover]') && Number.isFinite(a.effect.getComputedTiming().endTime)) a.finish() })
+          let all = await lies()
+          for (let k = 0; k < 40 && all.some(x => x.far >= 16 || x.room && x.out >= 2); k++) { await p.waitForTimeout(50); all = await lies() }
+          for (const x of all) { assert(x.far < 16, `${path}, number ${i}: ${x.far} away from what opened it`); assert(!x.room || x.out < 2, `${path}, number ${i}: ${x.out} out of the window`) }
+          seen += all.length
+          await p.keyboard.press('Escape'); await p.waitForTimeout(300)
+        }
+        assert(seen > 0, 'nothing opened on ' + path)
+      }
+    },
+    async 'the right button on what is in a button asks that button, and the tones of a hand have the focus'() {
+      await go('emoji-picker'); const field = p.getByRole('textbox', { name: 'Search emoji' }).last(); await field.fill('raised')
+      const tones = p.getByRole('radiogroup', { name: 'Skin tone' }), hands = p.locator('#app [aria-label^="raised hands"]').last()
+      await hands.click({ button: 'right' }); await tones.waitFor(); await p.waitForFunction("document.activeElement.getAttribute('role') === 'radio'")
+      await p.keyboard.press('Escape'); await tones.waitFor({ state: 'detached' })
+      await field.focus(); await p.keyboard.press('ArrowDown'); await p.keyboard.press('ArrowRight'); await p.keyboard.press('Alt+ArrowDown'); await tones.waitFor()
+      await p.keyboard.press('Home'); await p.keyboard.press('ArrowRight'); await p.keyboard.press('Enter'); await tones.waitFor({ state: 'detached' })
+      await p.locator('#app [aria-label="raised hands, light skin tone"]').last().waitFor()
+    },
+    async 'a dialog without a field that a press opened has the focus itself, and what was pressed has it back'() {
+      await go('sheet'); const opens = button('Show the plan'); await opens.click()
+      await p.waitForFunction("document.activeElement?.getAttribute('role') === 'dialog'"); await p.keyboard.press('Escape')
+      await p.getByRole('dialog').waitFor({ state: 'detached' }); await p.waitForFunction("document.activeElement?.textContent === 'Show the plan'")
+    },
+    async 'a list that opens at its end is there at once, and goes to a row that was not made yet'() {
+      const log = p.locator('#app [aria-label=Log]'), end = () => log.evaluate(e => e.scrollHeight - e.clientHeight - e.scrollTop)
+      await go('list'); assert(await end() < 2, `it is ${await end()} from its end`)
+      const above = n => log.evaluate((e, n) => { const row = [...e.querySelectorAll('*')].find(x => !x.children.length && x.textContent === n); return row ? row.getBoundingClientRect().y - e.getBoundingClientRect().y : null }, n)
+      await button('Line 500 at the top').click(); await p.waitForTimeout(1200)
+      const at = await above('500'); assert(at !== null && at >= 0 && at < 12, `line 500 is at ${at}`)
+      await button('To the end').click(); await p.waitForTimeout(1500); assert(await end() < 2, `it is ${await end()} from its end`)
+      // More comes while it is on its way.
+      await button('Let lines come').click(); await p.waitForTimeout(3000); await button('Stop the lines').click(); await p.waitForTimeout(1200); assert(await end() < 2, `with new lines it is ${await end()} from its end`)
+      // Who scrolls up stays there.
+      await log.hover(); await p.mouse.wheel(0, -300); await p.waitForTimeout(800); const up = await end(); assert(up > 100, 'the wheel did nothing')
+      await button('Let lines come').click(); await p.waitForTimeout(1500); await button('Stop the lines').click(); assert(await end() >= up, 'it was taken along')
+    },
+    async 'whoever comes back, or loads again, finds the page as far down as it was'() {
+      const reel = () => [...document.querySelectorAll('#app .scroll')].filter(e => e.getBoundingClientRect().x > 230 && e.scrollHeight > e.clientHeight + 100)[0]
+      const down = far => p.evaluate(`(${reel})().scrollTo({ top: ${far}, behavior: 'instant' })`), top = async far => { await p.waitForFunction(`Math.abs(((${reel})()?.scrollTop ?? -99) - ${far}) < 2`, null, { timeout: 4000 }).catch(async () => assert.fail(`it is at ${await p.evaluate(`(${reel})()?.scrollTop`)} and not at ${far}`)) }
+      await go('charts'); await down(900); await p.waitForTimeout(400)
+      await p.locator('#app button:visible', { hasText: /^Slider$/ }).first().click(); await p.waitForURL('**/slider'); await p.waitForTimeout(400); await top(0)
+      await down(120); await p.waitForTimeout(400)
+      await p.goBack(); await p.waitForURL('**/charts'); await top(900)
+      await p.goForward(); await p.waitForURL('**/slider'); await top(120)
+      // Firefox before 162 begins a new entry when Playwright loads a page again, and none when the page does.
+      await p.evaluate(() => { delete window['ui_web']; setTimeout(() => location.reload(), 50) }); await p.waitForFunction('window.ui_web?.page.tree'); await top(120)
+    },
+    async 'dark is dark'() {
+      await go('button'); const ground = () => p.evaluate(() => [document.documentElement.classList.contains('dark'), getComputedStyle(document.querySelector('#app')).backgroundColor, getComputedStyle(document.querySelector('h1')).color].join(' ')), was = await ground()
+      await button('Dark').click(); await p.waitForFunction("document.documentElement.classList.contains('dark')"); await p.waitForTimeout(400)
+      const now = await ground(); assert.notEqual(now.split(' ').slice(1).join(), was.split(' ').slice(1).join())
+    },
     // Playwright has no input method. These are the events of one, in the order of each engine: WebKit ends the word after the last input, and Firefox before it.
     async 'nobody touches a word that is being composed, and the app hears it when it is there'() {
       await go('button'); const f = p.locator('#app input:visible').first(); await f.click()
@@ -102,6 +174,7 @@ const examples = (p, go) => {
 let bad = 0
 for (const name of only.length ? only : ['webkit', 'firefox']) {
   const b = await playwright[name].launch()
+  console.log(`${name} ${b.version()}`)
   for (const [app, url, size, tests] of [['the website', site, WIDE, website], ['the website', site, NARROW, website], ['the gallery', gallery, WIDE, examples]]) {
     const c = await b.newContext({ viewport: size, deviceScaleFactor: 2 }), p = await c.newPage(), said = []
     p.setDefaultTimeout(10000)

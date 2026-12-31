@@ -1,0 +1,172 @@
+/// What part of a canvas looks different with the next drawing, so that a platform draws only that again.
+namespace ui_host
+
+/// How much farther than its line a stroke or a soft edge may reach, in points.
+const BRIM: f64 = 1.0
+
+/// Where something is drawn, and what is drawn with it.
+@derive(Copy)
+struct Footing { bend: Bend, shade: Shade = Shade {}, clears: bool = false }
+
+/// The part of a canvas of this size where `next` differs from `was`, with nothing in it if they are the same. None: it has to be drawn as a
+/// whole, for they differ in what everything after it goes by, or in a mix that also takes away what is beside it, or in a text no one
+/// here knows the size of. `spacing` is the room between letters; without one the font is not that of the system.
+pub fn Drawing.redrawn(was: Drawing, next: Drawing, width: f64, height: f64, spacing: Option<f64>) -> Option<Bay> {
+    if was.box != next.box { return .None }
+    let (a, b) = (was.marks.len(), next.marks.len())
+    let most = std.num.min(a, b)
+    let (before, after) = (0u64, 0u64)
+    while before < most && was.marks[before] == next.marks[before] { before += 1 }
+    if before == a && a == b { return .Some(Bay {}) }
+    while after < most - before && was.marks[a - 1 - after] == next.marks[b - 1 - after] { after += 1 }
+    let place = { let (x, y, times) = fitted(was.box, width, height); Bend { a: times, d: times, e: x, f: y } }
+    let whole = Bay { width, height }
+    // A line that grows is new only at its end.
+    if a - after == before + 1 && b - after == before + 1 && grown(was.marks[before], next.marks[before]) is .Some((old, new)) {
+        let one = was.reach(before, a - after, place, .Some(old), false, spacing)?
+        let two = next.reach(before, b - after, place, .Some(new), false, spacing)?
+        return .Some(one.around(two).shared(whole))
+    }
+    // What comes after it in its group is somewhere else then, and is gone from where it was.
+    let on = was.sways(before, a - after) || next.sways(before, b - after)
+    let one = was.reach(before, a - after, place, .None, on, spacing)?
+    let two = next.reach(before, b - after, place, .None, on, spacing)?
+    .Some(one.around(two).shared(whole))
+}
+
+/// The box of both; one with nothing in it does not count.
+pub fn Bay.around(a: Bay, b: Bay) -> Bay {
+    if a.is_flat() { return b }
+    if b.is_flat() { return a }
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y))
+    Bay { x, y, width: (a.x + a.width).max(b.x + b.width) - x, height: (a.y + a.height).max(b.y + b.height) - y }
+}
+
+/// Whether what comes after these marks in their group goes by one of them.
+fn Drawing.sways(d: Drawing, from: u64, to: u64) -> bool {
+    let deep: u64 = 0
+    for i in from..to {
+        match d.marks[i] {
+            .Save => deep += 1
+            .Restore => if deep > 0 { deep -= 1 }
+            .Shift(_, _) | .Scale(_, _) | .Turn(_) | .Transform(_) | .Fade(_) | .Mix(_) | .Shade(_) | .Clip(_) => if deep == 0 { return true }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// As far as the marks from `from` up to `to` reach, and with `on` those after them in their group. `instead` is drawn for the first.
+fn Drawing.reach(d: Drawing, from: u64, to: u64, place: Bend, instead: Option<Mark>, on: bool, spacing: Option<f64>) -> Option<Bay> {
+    let now = Footing { bend: place }
+    let kept: Vec<Footing> = []
+    // How deep in groups the first is.
+    let deep: u64 = 0
+    let out = Bay {}
+    for i in 0..d.marks.len() {
+        if i == from { deep = kept.len(); if on && deep == 0 { return .None } }
+        if i == to && kept.len() != deep { return .None }
+        if i >= to && !on { break }
+        let new = i >= from
+        match d.marks[i] {
+            .Save => kept.push(now)
+            .Restore => if !kept.is_empty() {
+                now = kept[kept.len() - 1]
+                kept.truncate(kept.len() - 1)
+                if new && kept.len() < deep { if i < to { return .None }; break }
+            }
+            .Shift(_, _) | .Scale(_, _) | .Turn(_) | .Transform(_) | .Fade(_) | .Mix(_) | .Shade(_) | .Clip(_) => {
+                if d.marks[i] is .Mix(m) { now.clears = m.clears() } else if d.marks[i] is .Shade(s) { now.shade = s } else { now.bend = now.bend.then(d.marks[i]) }
+            }
+            _ => if new {
+                if now.clears { return .None }
+                let one = if i == from && instead is .Some(m) { m.box_in(now, place.a, spacing)? } else { d.marks[i].box_in(now, place.a, spacing)? }
+                out = out.around(one)
+            }
+        }
+    }
+    .Some(out)
+}
+
+/// The box a mark is in on the canvas, rather too large than too small. None if that is not known.
+fn Mark.box_in(m: Mark, at: Footing, times: f64, spacing: Option<f64>) -> Option<Bay> {
+    let (x0, y0, x1, y1): (f64, f64, f64, f64) = match m {
+        .Fill { shape, .. } => match shape.bounds() { .Some(b) => b, .None => return .Some(Bay {}) }
+        .Stroke { shape, pen } => {
+            let .Some(b) = shape.bounds() else { return .Some(Bay {}) }
+            // Corners stand out as far as the pen lets them, and the ends of a line as far as a square does.
+            let r = pen.width / 2.0 * (if pen.join == .Miter && corners(shape) { pen.miter.max(1.5) } else { 1.5 })
+            (b.0 - r, b.1 - r, b.2 + r, b.3 + r)
+        }
+        .Text(t) => {
+            let between = spacing?
+            if !is_plain(t.text) { return .None }
+            t.room(between)
+        }
+        .Pixels { x, y, width, height, .. } => (x.min(x + width), y.min(y + height), x.max(x + width), y.max(y + height))
+        _ => return .Some(Bay {})
+    }
+    at.box_of((x0, y0, x1, y1), times)
+}
+
+/// The box that something from `x0`, `y0` to `x1`, `y1` has on the canvas, with its shadow.
+fn Footing.box_of(at: Footing, room: (f64, f64, f64, f64), times: f64) -> Option<Bay> {
+    let (x0, y0, x1, y1) = room
+    let all = [at.bend.of(x0, y0), at.bend.of(x1, y0), at.bend.of(x1, y1), at.bend.of(x0, y1)]
+    let (left, top, right, bottom) = (all[0].0, all[0].1, all[0].0, all[0].1)
+    for p in all { left = left.min(p.0); top = top.min(p.1); right = right.max(p.0); bottom = bottom.max(p.1) }
+    if at.shade.is_seen() {
+        let (dx, dy, soft) = (at.shade.dx * times, at.shade.dy * times, at.shade.blur * times * 1.5)
+        left = left.min(left + dx - soft); right = right.max(right + dx + soft)
+        top = top.min(top + dy - soft); bottom = bottom.max(bottom + dy + soft)
+    }
+    // Numbers that are none are nowhere.
+    if !(right - left < 1.0e9 && bottom - top < 1.0e9) { return .None }
+    .Some(Bay { x: left - BRIM, y: top - BRIM, width: right - left + BRIM * 2.0, height: bottom - top + BRIM * 2.0 })
+}
+
+/// Whether a line along the shape has corners. One from here to there has none.
+fn corners(s: Shape) -> bool { match s { .Path(verbs) => verbs.len() > 2, .Circle { .. } | .Arc { .. } => false, _ => true } }
+
+/// Two lines that begin the same way: what each has from the last corner they share. None if all of it may be another one.
+fn grown(was: Mark, next: Mark) -> Option<(Mark, Mark)> {
+    let .Stroke { shape: .Path(a), pen: p } = was else { return .None }
+    let .Stroke { shape: .Path(b), pen: q } = next else { return .None }
+    if p != q || p.dash.any({ d => d > 0.0 }) || !(p.paint is .Color(_) || p.paint is .Ink(_)) { return .None }
+    let (same, most) = (0u64, std.num.min(a.len(), b.len()))
+    while same < most && a[same] == b[same] { same += 1 }
+    if same < 3 { return .None }
+    let from = match a[same - 2] { .Move(x, y) | .Line(x, y) | .Quad(_, _, x, y) | .Cubic(_, _, _, _, x, y) => (x, y), .Close => return .None }
+    .Some((.Stroke { shape: rest_of(a, from, same - 1)?, pen: p.clone() }, .Stroke { shape: rest_of(b, from, same - 1)?, pen: p.clone() }))
+}
+
+/// What a path has from there on. None if it goes back to its beginning, for that way is through all of it.
+fn rest_of(verbs: [Verb], from: (f64, f64), at: u64) -> Option<Shape> {
+    let out: Vec<Verb> = [.Move(from.0, from.1)]
+    for i in at..verbs.len() { if verbs[i] is .Close { return .None }; out.push(verbs[i].clone()) }
+    .Some(.Path(out))
+}
+
+/// Whether all letters are of a size one can guess: none is a whole phrase, and no signs pile up above or below another.
+fn is_plain(text: str) -> bool {
+    for n in std.text.chars(text) {
+        let known = n < 0x300u32 || (n >= 0x370u32 && n < 0x483u32) || (n >= 0x48Au32 && n < 0x530u32) || (n >= 0x5D0u32 && n < 0x5EBu32)
+            || (n >= 0x620u32 && n < 0x64Bu32) || (n >= 0x660u32 && n < 0x670u32) || (n >= 0x2000u32 && n < 0x20D0u32) || (n >= 0x2100u32 && n < 0x2E00u32)
+            || (n >= 0x3000u32 && n < 0x302Au32) || (n >= 0x3030u32 && n < 0x3099u32) || (n >= 0x309Bu32 && n < 0xA000u32) || (n >= 0xAC00u32 && n < 0xD7A4u32)
+            || n == 0xFE0Fu32 || (n >= 0xFF00u32 && n < 0xFFF0u32) || (n >= 0x1F000u32 && n < 0x1FB00u32)
+        if !known { return false }
+    }
+    true
+}
+
+/// From where to where a text goes at most.
+fn Lettering.room(t: Lettering, between: f64) -> (f64, f64, f64, f64) {
+    let (all, n): (f64, f64) = (1.0, 1.0)
+    for c in std.text.chars(t.text) { all += if c < 0x80u32 { 1.1 } else { 1.6 }; n += 1.0 }
+    let (size, line) = (t.size, (t.line ?? 0.0) * 5.0)
+    let long = all * size + n * between.max(0.0)
+    // With a room below zero the last ones may lie before the first.
+    let back = size + n * (-between).max(0.0)
+    let (left, right) = match t.anchor { .Start => (back, long), .Middle => (long / 2.0 + back, long / 2.0 + back), .End => (long, back) }
+    (t.x - left - line, t.y - size * 2.0 - line, t.x + right + line, t.y + size * 1.5 + line)
+}

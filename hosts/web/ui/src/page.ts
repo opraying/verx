@@ -248,7 +248,8 @@ export class Page {
     // A field has that of the browser, unless the app gives it another.
     if (!box || !(Number(own.props.events ?? 0) & CONTEXT_MENU) || own.props.disabled) return false
     if (own.props.context_items) return this.menus.at(own, x, y)
-    this.tell(uid, { is: 'Custom', 0: 'contextmenu', 1: [x - box.left, y - box.top].map(n => ({ is: 'Num', 0: n })) }, held)
+    // To the node that has it: such an event does not go further out, and what is under the pointer may be a text in it.
+    this.tell(own.uid!, { is: 'Custom', 0: 'contextmenu', 1: [x - box.left, y - box.top].map(n => ({ is: 'Num', 0: n })) }, held)
     return true
   }
   readonly #id = (uid: bigint) => text(this.#up.get(uid)?.node.props.id)
@@ -580,7 +581,7 @@ export class Page {
       else if (w.is === 'ScrollTo') this.#asks.scrollTo(w[0], w[1], w[2])
       else if (w.is === 'ScrollToRow') this.#toRow(w[0], w[1], f.lists)
       else if (w.is === 'Select') this.#asks.select(w[0], Number(w[1]), Number(w[2]))
-      else if (w.is === 'Scroll') { const at = this.dom.at.get(w[0]), [e, start] = at && pageOf(at) || [at, 0]; if (e && this.#lies(e)) jump(e, () => e.scrollTo({ left: fromStart(e, w[1]), behavior: w[2] === 2 ? 'auto' : 'instant' })); else if (e) jump(e, () => e.scrollTo({ top: start + w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })) }
+      else if (w.is === 'Scroll') { const at = this.dom.at.get(w[0]), [e, start] = at && pageOf(at) || [at, 0]; if (e && this.#lies(e)) jump(e, () => e.scrollTo({ left: fromStart(e, w[1]), behavior: w[2] === 2 ? 'auto' : 'instant' })); else if (e) { const was = e.scrollTop; jump(e, () => e.scrollTo({ top: start + w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })); this.#asks.went(w[0], e, w[2] === 2 ? start + w[1] : null, e.scrollTop - was) } }
       else if (w.is === 'Browse') this.#embeds.browse(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Film') this.#embeds.film(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Render') void render(this.ground.top, w[1], w[2], w[3], w[4]).then(got => this.poke({ is: 'Heard', 0: { is: 'Rendered', 0: w[0], 1: got } }))
@@ -603,7 +604,7 @@ export class Page {
     const uid = this.#asks.named(id), e = uid === undefined ? undefined : this.dom.at.get(uid)
     if (uid === undefined || !e) console.warn(`nothing has the id "${id}" to scroll`)
     else if (lists.includes(uid)) this.poke({ is: 'Rows', 0: uid, 1: to })
-    else if (to.is === 'End') jump(e, () => e.scrollTo({ top: e.scrollHeight, behavior: 'auto' }))
+    else if (to.is === 'End') this.#asks.toEnd(e)
     else console.warn(`"${id}" is no list, so it has no rows to scroll to`)
   }
 
@@ -661,7 +662,9 @@ export class Page {
     const root = this.dom.root
     return {
       width: root.clientWidth, height: root.clientHeight, safe: [0, 0, this.#keyboard.high, 0], platform: { os: 'Web', kind: by_touch ? (Math.min(screen.width, screen.height) < 600 ? 'Phone' : 'Tablet') : 'Desktop', version: { major: 0n, minor: 0n, patch: 0n }, build: 0n, desk: 'Unknown' },
-      calm: matchMedia('(prefers-reduced-motion: reduce)').matches, strong: matchMedia('(prefers-contrast: more)').matches, by_touch, keycaps: /Mac|iPhone|iPad/.test(navigator.userAgent) ? 'Signs' : 'Words',
+      calm: matchMedia('(prefers-reduced-motion: reduce)').matches, strong: matchMedia('(prefers-contrast: more)').matches, by_touch,
+      // A server does not know what the keys are called here and writes signs. They get their names as soon as the app has the page.
+      keycaps: this.#written && !this.#taken || /Mac|iPhone|iPad/.test(navigator.userAgent) ? 'Signs' : 'Words',
       holding: NOBODY, screens: [], keyboard: this.#keyboard.high ? 0 : null, keys_room: null, buttons: 0, buttons_after: 0, bars: false, heads: false, sent: 0n, count: 0n,
     }
   }

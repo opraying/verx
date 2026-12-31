@@ -1,0 +1,139 @@
+/// Gradients, clip paths and masks from one to the other. What Core Animation has a property for, the gradients of a box and a clip path, it
+/// plays by itself from values worked out beforehand. The rest is a picture and drawn again with every frame: masks, gradients in letters,
+/// small images that repeat, and what lies in the border.
+namespace ui_paint_ca
+
+/// How many moments of a second are worked out. Core Animation goes straight from one to the next, on a faster screen as well.
+const MOMENTS: f64 = 60.0
+const MOST_MOMENTS: f64 = 240.0
+
+/// `look` as it is seen at the media time `at`.
+fn painted_at(look: fabric.NodeVisuals, player: ui_motion_ca.Player, node: u32, at: f64) -> fabric.NodeVisuals {
+    let s = look.clone()
+    ui_host.paintings_with(mut s) { c => player.painted(node, c, at) }
+    s
+}
+
+fn is_tiled(s: fabric.NodeVisuals) -> bool { s.paint is .Some(p) && p.tile_size() is .Some(_) }
+fn has_mask(s: fabric.NodeVisuals) -> bool { s.veil is .Some(v) && !v.mask.is_empty() }
+
+/// Whether some of what moves in `look` is a picture, which has to be drawn with every frame.
+pub fn is_drawn(s: fabric.NodeVisuals) -> bool { is_tiled(s) || has_mask(s) || s.tint is .Some(_) || s.trim is .Some(t) && !t.layers.is_empty() }
+
+/// `look` with its pictures as they are now. What Core Animation plays has its last value, over which that plays.
+pub fn drawn_now(look: fabric.NodeVisuals, player: ui_motion_ca.Player, node: u32) -> fabric.NodeVisuals needs { Paint } {
+    if !is_drawn(look) || player.dry_at(node) is .None { return look.clone() }
+    let (now, out) = (painted_at(look, player, node, player.now()), look.clone())
+    out.trim = now.trim.clone()
+    out.tint = now.tint.clone()
+    if is_tiled(look) { out.paint = now.paint.clone() }
+    if has_mask(look) { out.veil = now.veil.clone() }
+    out
+}
+
+/// What a gradient layer is told: its places are parts of the box.
+struct Face { kind: str, stops: Vec<(u32, f64)>, start: (f64, f64), end: (f64, f64) }
+
+fn Face.of(move kind: str, stops: [(u32, f64)], start: (f64, f64), end: (f64, f64), box: Area) -> Face {
+    Face { kind, stops: [(s.0, s.1.max(0.0).min(1.0)) for s in fabric.css_gradient_stops(stops)], start: (start.0 / box.width, start.1 / box.height), end: (end.0 / box.width, end.1 / box.height) }
+}
+
+fn colors_of(f: Face) -> objc.Owned<foundation.NsMutableArray> needs { Paint } {
+    let out = foundation.NsMutableArray.new()
+    for s in f.stops { append(out.get(), cg_color_of(s.0)) }
+    out
+}
+fn places_of(f: Face) -> objc.Owned<foundation.NsMutableArray> needs { Paint } {
+    let out = foundation.NsMutableArray.new()
+    for s in f.stops { append(out.get(), foundation.NsNumber.with_double(s.1)) }
+    out
+}
+
+fn Face.show(f: Face, raw: objc.Ref) needs { Paint } {
+    let l = raw.to<quartzcore.CaGradientLayer>()
+    let name = foundation.NsString.from_str(f.kind)
+    l.set_type(name.get())
+    name.release()
+    let (colors, places) = (colors_of(f), places_of(f))
+    l.set_colors(.Some(colors.get().as_ns_array()))
+    l.set_locations(.Some(places.get().as_ns_array()))
+    colors.release()
+    places.release()
+    l.set_start_point(objc.CgPoint.new(f.start.0, f.start.1))
+    l.set_end_point(objc.CgPoint.new(f.end.0, f.end.1))
+}
+
+const FACE: [str; 4] = ["colors", "locations", "startPoint", "endPoint"]
+
+/// Let the gradient layer `raw` show `faces` one after the other. None at all: it stays as it is.
+fn play_faces(player: ui_motion_ca.Player, raw: objc.Ref, faces: [Face], seconds: f64, going: bool) needs { Paint } {
+    let l = raw.to<quartzcore.CaLayer>()
+    // Where another number of stops is seen on the way, as in one that repeats, there is nothing between two moments.
+    let steps = faces.any({ f => f.stops.len() != faces[0].stops.len() })
+    for i in 0..4u64 {
+        let moves = faces.any({ f =>
+            let g = faces[0]
+            match i { 0 => [s.0 for s in f.stops] != [s.0 for s in g.stops], 1 => [s.1 for s in f.stops] != [s.1 for s in g.stops], 2 => f.start != g.start, _ => f.end != g.end }
+        })
+        if faces.is_empty() || !moves && !going { ui_motion_ca.stay(l, FACE[i]); continue }
+        let values = foundation.NsMutableArray.new()
+        for f in faces {
+            match i {
+                0 => append(values.get(), colors_of(f))
+                1 => append(values.get(), places_of(f))
+                _ => { let at = if i == 2 { f.start } else { f.end }; append(values.get(), foundation.NsValue.value_with_point(objc.CgPoint.new(at.0, at.1))) }
+            }
+        }
+        player.go_through(l, FACE[i], values.get().as_ns_array(), steps, seconds, going)
+        values.release()
+    }
+}
+
+/// Play what of the paintings of `node` Core Animation can, from now until they are there. `seen` is the part of the box that shows, for one
+/// that stays while it scrolls.
+pub fn Decor.play(d: Decor, player: ui_motion_ca.Player, node: u32, look: fabric.NodeVisuals, box: Area, seen: Area) needs { Paint } {
+    if box.is_flat() { return }
+    let (now, going) = (player.now(), player.is_leaving_wet(node))
+    // One that leaves stays at its end.
+    let seconds = ((player.dry_at(node) ?? now) - now).max(if going { 0.001 } else { 0.0 })
+    let count = if seconds > 0.0 { (seconds * MOMENTS).ceil().min(MOST_MOMENTS).to_u64() } else { 0u64 }
+    let looks = if count == 0 { [] } else { [painted_at(look, player, node, now + seconds * (i.to_f64() / count.to_f64())) for i in 0..count + 1] }
+    if d.gradient is .Some(raw) && look.gradient is .Some(_) {
+        let faces: Vec<Face> = []
+        for s in looks { if s.gradient is .Some(g) { faces.push(gradient_face(g, box)) } }
+        play_faces(player, raw, faces, seconds, going)
+    }
+    if d.wash is .Some(w) && look.paint is .Some(p) && !is_tiled(look) {
+        let at = if p.fixed { seen } else { box }
+        let n = w.images.len()
+        for i in 0..n {
+            let faces: Vec<Face> = []
+            for s in looks { if s.paint is .Some(all) && all.layers.len() == n && image_face(all.layers[n - 1 - i], at) is .Some(f) { faces.push(f) } }
+            // One that is empty at some moment is no gradient then.
+            if faces.len() != looks.len() { faces.clear() }
+            play_faces(player, w.images[i], faces, seconds, going)
+        }
+    }
+    if d.veiled is .Some(v) && v.outlined {
+        let l = v.layer.to<quartzcore.CaLayer>()
+        let shapes: Vec<ui_host.Shape> = []
+        for s in looks { if s.veil is .Some(veil) && veil.cut is .Some(c) { let (shape, _) = ui_host.cut_shape(c, box.width, box.height); shapes.push(move shape) } }
+        if shapes.is_empty() { ui_motion_ca.stay(l, "path"); return }
+        let first = shapes[0].verbs()
+        let steps = shapes.any({ s => !same_lines(s.verbs(), first) })
+        let values = foundation.NsMutableArray.new()
+        for s in shapes { append(values.get(), path_of(if steps { s } else { .Path(s.verbs()) })) }
+        player.go_through(l, "path", values.get().as_ns_array(), steps, seconds, going)
+        values.release()
+    }
+}
+
+/// Whether both have the same kinds of lines one after the other: Core Animation takes a path to another one point by point.
+fn same_lines(a: [ui_host.Verb], b: [ui_host.Verb]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let same = match (a[i], b[i]) { (.Move(_, _), .Move(_, _)) | (.Line(_, _), .Line(_, _)) | (.Quad(_, _, _, _), .Quad(_, _, _, _)) | (.Cubic(_, _, _, _, _, _), .Cubic(_, _, _, _, _, _)) | (.Close, .Close) => true, _ => false }
+        if !same { return false }
+    }
+    true
+}
