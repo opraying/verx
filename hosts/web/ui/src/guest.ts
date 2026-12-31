@@ -14,6 +14,8 @@ const { Suspending, promising } = WebAssembly as unknown as { Suspending: new (f
 const STANDS = !!Suspending && !!promising
 const HOST = ['host_ask', 'host_take', 'host_give', 'host_rest']
 /** What was asked is not answered yet, and the guest cannot stand still for it. */
+/** See `Guest.work`. */
+export class Anew extends Error {}
 class Waits extends Error {
   readonly said: Promise<Uint8Array>
   readonly mark: number
@@ -155,7 +157,8 @@ export class Guest {
   /** Calls the guest where Wasm cannot stand still. When an answer takes time the call is given up, the guest gets back all that it was before, and once the answer is there it is called
    *  with the same again and hears at once what it was told already. Nothing is done twice, for a guest reaches the world only by `host_ask`, the clock and chance too. It costs the time
    *  of the guest again for each such answer: a long answer that is read in many pieces is slower here. */
-  async #repeating(bytes: Uint8Array): Promise<void> {
+  async #repeating(bytes: Uint8Array, enough?: (answers: number, bytes: number) => boolean): Promise<void> {
+    let size = 0
     const back = kept(this.#exports as unknown as WebAssembly.Exports), run = this.#run = { said: [] as Array<{ mark: number, answer: Uint8Array }>, at: 0 }
     try {
       for (;;) {
@@ -163,7 +166,12 @@ export class Guest {
         this.#put = bytes
         this.#given = null
         try { this.#exports.guest_call(bytes.length); return } catch (e) {
-          if (e instanceof Waits) { back(); run.said.push({ mark: e.mark, answer: await e.said }) }
+          if (e instanceof Waits) {
+            back()
+            const answer = await e.said
+            run.said.push({ mark: e.mark, answer })
+            if (enough?.(run.said.length, size += answer.length)) throw new Anew()
+          }
           else if (e instanceof Later && this.#waits) { back(); void this.rest?.load(e.part, 'high'); await this.#has[e.part] }
           else throw e
         }
@@ -245,15 +253,16 @@ export class Guest {
     r.done()
     return said
   }
-  /** Work, where answers may take time. One after the other. */
-  async work(bytes: Uint8Array): Promise<Uint8Array | null> {
+  /** Work, where answers may take time. One after the other. Where Wasm cannot stand still, `enough` says when it has heard so much that it is better begun anew than told all of it again
+   *  for each answer: then this fails with `Anew`. */
+  async work(bytes: Uint8Array, enough?: (answers: number, bytes: number) => boolean): Promise<Uint8Array | null> {
     if (this.#over) throw new Ended('it has ended')
     this.#over = true
     const w = new Writer()
     putGuestUiCall(w, { is: 'Work', 0: bytes })
     this.#put = w.done()
     this.#given = null
-    await (STANDS ? promising(this.#exports.guest_call)(this.#put.length) : this.#repeating(this.#put))
+    await (STANDS ? promising(this.#exports.guest_call)(this.#put.length) : this.#repeating(this.#put, enough))
     if (!this.#given) throw new Ended('it did not answer')
     this.#over = false
     const r = new Reader(this.#given), said = takeGuestUiSaid(r)

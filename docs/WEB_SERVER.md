@@ -36,7 +36,7 @@ u.about(ui_host.About { text: story.summary.clone(), picture: my_assets.harbour.
 | `counts_as` | `canonical` 改指这里。同一份东西有几个地址时才写，如换了排序的列表指 `"/stories"` |
 
 - **网站的地址由部署的人写**：`Options.address`，或 `ui_site.write` 的 `address`，如 `https://news.example`。没写就没有 `canonical`、`og:url` 和分享图，`ui_server` 启动时说一次。不从请求的 `Host` 猜，那是访客能随便写的。
-- **事先写的页面也要取数据**时用 `ui_site.write_done`，比 `write` 多一个 `work`：应用在 `wants` 里说要的，写页面的程序当场做完，答案放在页面里，浏览器接手时不再取。`after` 大于 0 的和 `work` 答不出的留给浏览器。它还收 `icon`，没写就是空的。答案长、或者许多页都一样时传 `apart: true`：答案不进页面，而在 `Written.answers` 里，每个是一个 `said/…txt`，名字由内容算出，写的程序把它们存在应用的文件旁边；页面预先要它们，浏览器读完才接手，读不到的当作没答过，由应用自己再取。`/said/` 不要写进 robots.txt 的 Disallow，运行页面的搜索引擎也要读。例子：`apps/verx-website/cmd/pages`。
+- **事先写的页面也要取数据**时用 `ui_site.write_done`，比 `write` 多一个 `work`：应用在 `wants` 里说要的，写页面的程序当场做完，答案放在页面里，浏览器接手时不再取。`after` 大于 0 的、`lasts` 的（一直开着的连接）、写了 `broke` 的（不能问两遍）和 `work` 答不出的留给浏览器；`ui_server` 也这样。它还收 `icon`，没写就是空的。答案长、或者许多页都一样时传 `apart: true`：答案不进页面，而在 `Written.answers` 里，每个是一个 `said/…txt`，名字由内容算出，写的程序把它们存在应用的文件旁边；页面预先要它们，浏览器读完才接手，读不到的当作没答过，由应用自己再取。`/said/` 不要写进 robots.txt 的 Disallow，运行页面的搜索引擎也要读。例子：`apps/verx-website/cmd/pages`。
 - `canonical` 是网站的地址加应用自己说的那个，请求里多带的（`?utm_…`）不在里面。
 - 用 `ui_nav` 时只听最前面那一页的，压在下面的列表说什么不算；`u.nowhere()` 也是。写在导航外面的是没有自己写的页用的。
 - 写了 `u.nowhere()` 的页只有 `noindex`，别的都没有。
