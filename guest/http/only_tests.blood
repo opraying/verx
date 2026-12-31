@@ -1,33 +1,59 @@
 namespace guest_http
 
-fn sends_on(to: str) -> http.StubRoute {
+fn sends_on(path: str, to: str) -> http.StubRoute {
     let heads = http.ClientHeaders.new()
     heads.append("Location", to) ?? ()
-    http.StubRoute.ok(.Get, .Exact { path: "/on" }, 302, heads, [])
+    http.StubRoute.ok(.Get, .Exact { path: path.clone() }, 302, heads, [])
 }
-fn is_stopped(r: Result<http.ClientResponse, http.ClientError>) -> bool { r is .Err(.Request { kind: .InvalidUrl { .. }, .. }) }
+fn known_a() -> http.ClientStubConfig { http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, .Exact { path: "/a" }, 200, "here")) }
+/// Why it did not go out.
+fn stop(r: Result<http.ClientResponse, http.ClientError>) -> str { match r { .Err(.Request { kind: .InvalidUrl { detail }, .. }) => detail.clone(), .Err(_) => "something else", .Ok(_) => "" } }
+/// What a guest gets that asks for these, with these hosts, one by one or all at once, and how many requests went out.
+fn guest(hosts: [str], stub: http.ClientStubConfig, asks: [http.ClientRequest], at_once: bool = false) -> (Vec<Result<http.ClientResponse, http.ClientError>>, u64) {
+    provide { http.Client.Stub(stub.clone()), guest_hosts.Only(hosts.to_vec()) } {
+        let got = provide { ForGuest } { provide { Here } { provide { Requests.Far } { provide { ToHost } {
+            if at_once { http.Client.execute_all(asks, 2) } else { [try http.Client.execute(r) for r in asks] }
+        } } } }
+        (got, http.ClientStubCtrl.requests().len())
+    }
+}
+fn gets(urls: [str]) -> Vec<http.ClientRequest> { [http.ClientRequest.get(u) for u in urls] }
+fn is_here(r: Result<http.ClientResponse, http.ClientError>) -> bool { r is .Ok(http.ClientResponse { status: 200, .. }) }
 
 test "a guest reaches the hosts on the list and no other, and nothing is sent to those" {
-    provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(http.StubRoute.text(.Get, .Exact { path: "/a" }, 200, "here"))) } {
-        provide { Only(["a.test"]) } { provide { ForGuest } { provide { Here } { provide { Requests.Far } { provide { ToHost } {
-            assert http.Client.get("https://a.test/a")?.status == 200
-            for url in ["https://b.test/a", "http://a.test/a", "https://a.test:444/a", "https://a.test@b.test/a", "https://192.168.0.1/a", "http://localhost/a"] { assert is_stopped(try http.Client.get(url)) }
-            assert is_stopped(try http.Client.execute(http.ClientRequest.get("https://a.test/a").with_header("host", "b.test")?))
-            let many = http.Client.execute_all([http.ClientRequest.get("https://b.test/a"), http.ClientRequest.get("https://a.test/a"), http.ClientRequest.get("https://c.test/a")], 2)
-            assert many.len() == 3 && is_stopped(many[0]) && many[1] is .Ok(http.ClientResponse { status: 200, .. }) && is_stopped(many[2])
-        } } } } }
-        assert http.ClientStubCtrl.requests().len() == 2
+    let (hosts, good) = (["a.test", "localhost:8080"], ["https://a.test/a", "http://localhost:8080/a"])
+    let bad = ["https://b.test/a", "http://a.test/a", "https://a.test:444/a", "https://a.test@b.test/a", "https://192.168.0.1/a", "http://localhost/a", "http://localhost:8081/a"]
+    for at_once in [false, true] {
+        let (got, sent) = guest(hosts, known_a(), gets([bad[0].clone(), good[0].clone(), bad[1].clone(), good[1].clone()]), at_once)
+        assert sent == 2 && stop(got[0]) != "" && is_here(got[1]) && stop(got[2]) != "" && is_here(got[3])
+        let (got, sent) = guest(hosts, known_a(), gets(bad), at_once)
+        assert sent == 0 && got.len() == bad.len()
+        for g in got { assert stop(g) != "" }
+        let (got, sent) = guest(hosts, known_a(), [http.ClientRequest.get(good[0]).with_header("host", "b.test")?], at_once)
+        assert sent == 0 && stop(got[0]).contains("in its headers")
     }
 }
 
-test "where a server sends on to is held to the list too" {
-    for (to, sent) in [("https://b.test/a", 1u64), ("https://a.test/a", 2)] {
-        provide { http.Client.Stub(http.ClientStubConfig.empty().with_route(sends_on(to)).with_route(http.StubRoute.text(.Get, .Exact { path: "/a" }, 200, "here"))) } {
-            provide { Only(["a.test"]) } { provide { http.Client.Redirects(http.RedirectConfig {}) } { provide { ForGuest } { provide { Here } { provide { Requests.Far } { provide { ToHost } {
-                let got = try http.Client.get("https://a.test/on")
-                assert if sent == 1 { got is .Err(_) } else { got is .Ok(http.ClientResponse { status: 200, .. }) }
-            } } } } } }
-            assert http.ClientStubCtrl.requests().len() == sent
+test "an empty list is no host at all, every host has to be written, and who is refused hears where to allow it" {
+    let (got, sent) = guest([], known_a(), gets(["https://b.test/a?secret", "http://localhost:8080/a"]))
+    assert sent == 0 && stop(got[0]) == "a guest may not reach b.test: the app has to name it, guest_hosts.Only([\"b.test\"])" && stop(got[1]).contains("guest_hosts.Only([\"localhost:8080\"])")
+    let (got, sent) = guest(["*"], known_a(), gets(["https://b.test/a", "http://b.test/a"]))
+    assert sent == 1 && is_here(got[0]) && stop(got[1]).contains("needs https")
+}
+
+test "where a server sends on to is held to the list at every step, one by one and several at once" {
+    let stub = known_a().with_route(sends_on("/on", "https://a.test/a")).with_route(sends_on("/twice", "https://a.test/on")).with_route(sends_on("/out", "https://b.test/a")).with_route(sends_on("/later", "https://a.test/out"))
+    for (path, steps, well) in [("on", 2u64, true), ("twice", 3, true), ("out", 1, false), ("later", 2, false)] {
+        for at_once in [false, true] {
+            let (got, sent) = guest(["a.test"], stub, gets(["https://a.test/$path"]), at_once)
+            assert sent == steps && if well { is_here(got[0]) } else { stop(got[0]).contains("may not reach b.test") }
         }
+    }
+}
+
+test "a client that is no guest's can be held to a list too" {
+    provide { http.Client.Stub(known_a().with_route(sends_on("/out", "https://b.test/a"))) } {
+        provide { Only(["a.test"]) } { provide { http.Client.Redirects(http.RedirectConfig {}) } { assert stop(try http.Client.get("https://a.test/out")) != "" && http.Client.get("https://a.test/a")?.status == 200 } }
+        assert http.ClientStubCtrl.requests().len() == 2
     }
 }

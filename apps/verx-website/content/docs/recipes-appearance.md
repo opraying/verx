@@ -78,7 +78,7 @@ Its `package.blood` needs `http_apple`, `ui_pictures` and `ui_web_pictures` with
 - Images are kept on the disk for as long as their server allows, and are then available offline. `ui_web_pictures.clear()` removes them.
 - An image can have 32 MB at most.
 - Images from the web do not load on Linux, Windows and Android yet.
-- A [guest](/docs/guests) may only load images from the hosts in `Rights.picture_hosts`. By default, there are none. Browsers do not check this list.
+- A [guest](/docs/guests) may only load images from the hosts that its host app names in `guest_hosts.Only`. Browsers do not check this list.
 
 ## Translate your app
 

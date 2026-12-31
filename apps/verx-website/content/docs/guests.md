@@ -62,16 +62,19 @@ iOS does not allow an app to compile code at run time. There, an interpreter run
 
 The host app decides how much memory a guest may use, how long one call may take, and how much it may store. If a guest crashes, the host app continues and can start the previous version.
 
-A guest that uses `guest_http.Requests` can reach every address that the host app can reach. To limit it, put `guest_http.Only` around the client of the system in the host app, and give the same list to the pictures:
+A guest reaches only the hosts that the host app names. Provide the list once, around the guest:
 
 ```blood
-const HOSTS: [str; 1] = ["api.example.com"]
-
-// Around the guest. Redirects go outside of the list, so that every step is checked.
-provide { http_apple.Forgetting } { provide { guest_http.Only(HOSTS.to_vec()) } { provide { http.Client.Redirects(http.RedirectConfig {}) } { run() } } }
-// Where you set up its window:
-w.scene.rights = ui_host.Rights { picture_hosts: HOSTS.to_vec() }
+provide { http_apple.Forgetting, guest_hosts.Only(["api.example.com", "localhost:8080"]) } { run() }
 ```
+
+- The list holds for requests, also for server-sent events, and for images from the web. Without a list, the host app does not compile. `[]` is no host at all, and `["*"]` is every host.
+- Write a host as in an address, with the port if it is not the usual one. Plain `http` only goes to this computer, such as `localhost:8080` while you develop.
+- Redirects are followed, and each step is checked. Do not put `http.Client.Redirects` around the client yourself: then only the first step is checked.
+- A request to another host fails, and the message names the host and where to allow it.
+- If you open the window yourself with `guest_ui.window` instead of `guest_shell.show`, set `w.scene.rights.picture_hosts` to `guest_hosts.Hosts.hosts()`.
+- Web pages and films that a guest shows inside of the app are **not** held to the list. Guests have no WebSockets.
+- In a browser there is no host app, so there is no list. The `Content-Security-Policy` of your page says where a guest may go: `connect-src` for requests, `img-src` for images.
 
 ## Pitfalls
 
