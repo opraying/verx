@@ -29,8 +29,10 @@ For a range of days use `calendar_span`, see [Date range picker](/docs/component
 What your function returns is read by screen readers after the date: "May 14, 2027, 38 euros". Return `""` if there is nothing to say. What you draw is not read by itself.
 
 - `d.ink` is a text color that can be read on the chosen day too.
+- Give small text a size such as `text-[min(0.6875rem,14px)]`. It grows with the text size that the user chose, up to 14 px, so that it still fits in a day.
 - `day_height` sets the height of a day. The calendar is as wide as the box around it.
-- `date_picker_with` does the same in a popup, and `calendar_span_with` for a range of days.
+- `calendar_span_with` does the same for a range of days.
+- `date_picker_with`, `date_field_with`, `date_range_picker_with` and `date_time_picker_with` do it in the calendar that they open.
 
 ## Keyboard and accessibility
 
