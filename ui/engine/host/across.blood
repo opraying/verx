@@ -1,0 +1,627 @@
+/// Selecting text from one text into others: all that a box with `select-text` holds is selected as one. A platform that says `chooses_text`
+/// answers which letter is at a point and shows what is selected; what is selected is decided here. A text that says `select-text` itself
+/// is selected by the platform alone.
+namespace ui_host
+
+/// A point in a text, in bytes: the gap between two letters that is nearest to it, and where the letter begins that it is on.
+@derive(Copy, Eq)
+pub struct Aim { pub gap: u64, pub letter: u64 }
+
+/// What a view has to do with selecting across texts: nothing, it is the box around them, or one of the texts.
+@derive(Copy, Eq)
+pub enum Partake { Apart, Around, Text }
+
+/// What a press takes at once, by how often it was pressed.
+@derive(Copy, Eq)
+enum Grain { Letters, Words, Whole }
+
+/// These bytes of a text.
+@derive(Copy, Eq)
+struct Piece { who: Spot, from: u64, to: u64 }
+
+/// What is selected: from what was pressed first to what the pointer went to, which may be before it.
+struct Choice {
+    area: Spot
+    start: Piece
+    end: Piece
+    /// What was written in the two then.
+    start_words: str
+    end_words: str
+    grain: Grain
+    /// The button is still down.
+    down: bool
+    /// The texts of the area, in the order they are declared.
+    order: Vec<Spot>
+    /// Where on its surface the end that moves goes up and down, from the first line it went to on.
+    column: Option<f64> = .None
+}
+
+/// What the user did, to be looked at once everything is in its place.
+enum ChoiceAsk {
+    Begin { area: Spot, surface: u32, x: f64, y: f64, clicks: i64, on: bool }
+    Move { surface: u32, x: f64, y: f64 }
+    End
+    /// The word at a point, unless that is selected already.
+    Word { area: Spot, surface: u32, x: f64, y: f64 }
+    All
+    /// From a byte of one text to a byte of another, as the system says; `on` while a grip is led.
+    Range { from: (Spot, u64), to: (Spot, u64), on: bool }
+    Step { left: bool, word: bool }
+    Line { up: bool }
+    Drop
+    /// A list said what is in its rows.
+    Filled
+}
+
+/// So much of a line between two texts leaves an empty line between them when they are copied.
+const APART: f64 = 0.3
+/// So near to the edge of a scroll it goes on while something is selected.
+const PULLS: f64 = 8.0
+
+fn Scene.is_ours(s: Scene, node: u32) -> bool { s.contains(node) && s.nodes[node.to_u64()].ours }
+
+/// The outermost box around `node` whose text can be selected.
+fn Scene.area_of(s: Scene, node: u32) -> u32 {
+    let at = node
+    while !s.is_surface(at) && s.parent_of(at) is .Some(p) {
+        if !s.nodes[p.to_u64()].text.look.selectable { break }
+        at = p
+    }
+    at
+}
+
+/// The area a press on these is to select in, innermost first. Between the texts only where nothing else is done with it.
+fn Scene.area_pressed(s: Scene, held: [Spot]) -> Option<Spot> {
+    if !s.chooses || held.is_empty() { return .None }
+    let node = held[0].node
+    if !s.is_ours(node) {
+        if !s.nodes[node.to_u64()].text.look.selectable || s.is_selectable(node) { return .None }
+        for h in held {
+            let n = s.nodes[h.node.to_u64()]
+            if s.is_button(h.node) || s.is_control(h.node) || s.handles(h.node, HANDLES_PRESS) || n.grip is .Some(_) || n.moves_window { return .None }
+        }
+    }
+    let area = s.area_of(node)
+    .Some(Spot { node: area, uid: s.uid(area) ?? 0u64 })
+}
+
+fn Scene.lives(s: Scene, who: Spot) -> bool { s.contains(who.node) && (s.uid(who.node) ?? 0u64) == who.uid }
+
+/// The texts in `node` that are selected as one.
+fn Scene.texts_in(s: Scene, node: u32, mut out: Vec<Spot>) {
+    let n = s.nodes[node.to_u64()]
+    if n.visuals.hidden { return }
+    if n.ours { out.push(Spot { node, uid: n.uid }); return }
+    for i in 0..s.layout.child_count(nid(node)) {
+        let kid = s.layout.child_at(nid(node), i).index
+        if !s.is_surface(kid) { s.texts_in(kid, mut out) }
+    }
+}
+
+/// What is written in a text.
+fn Scene.words_in(s: Scene, node: u32) -> str {
+    let n = s.nodes[node.to_u64()]
+    if n.runs.is_empty() { n.words.clone() } else { std.text.join([r.text.clone() for r in n.runs], "") }
+}
+
+/// What there is to see of a text: a row that is scrolled away still has its place, over or under what is there now.
+fn Scene.peeks_out(s: Scene, node: u32) -> Option<(u32, Frame)> {
+    let (on, b) = s.seen_box(node)
+    for p in s.path(node) {
+        if p == node || !(s.nodes[p.to_u64()].kind is .Scroll) { continue }
+        let c = s.seen_box(p).1
+        let (left, top) = (b.x.max(c.x), b.y.max(c.y))
+        b = Frame { x: left, y: top, width: (b.x + b.width).min(c.x + c.width) - left, height: (b.y + b.height).min(c.y + c.height) - top }
+        if b.width <= 0.0 || b.height <= 0.0 { return .None }
+    }
+    .Some((on, b))
+}
+
+/// The text a point of a surface is for, and where in it: the one it is on, or the nearest.
+fn Scene.aim(s: Scene, order: [Spot], surface: u32, x: f64, y: f64) -> Option<(Spot, Aim)> needs { Platform } {
+    let best: Option<Spot> = .None
+    if s.hit_on_inside(surface, x, y) is .Some(hit) { for o in order { if o.node == hit { best = .Some(o) } } }
+    if best is .None {
+        let (least_y, least_x) = (1.0e12f64, 1.0e12f64)
+        for o in order {
+            let .Some((on, b)) = s.peeks_out(o.node) else { continue }
+            if on != surface { continue }
+            let far_y = (b.y - y).max(y - b.y - b.height).max(0.0)
+            let far_x = (b.x - x).max(x - b.x - b.width).max(0.0)
+            if far_y < least_y || (far_y == least_y && far_x < least_x) { least_y = far_y; least_x = far_x; best = .Some(o) }
+        }
+    }
+    let .Some(who) = best else { return .None }
+    let (px, py) = s.within(who.node, x, y)
+    let end = s.words_in(who.node).len()
+    let aim = if py < 0.0 { Aim { gap: 0, letter: 0 } } else if py > s.nodes[who.node.to_u64()].frame.height { Aim { gap: end, letter: end } } else {
+        s.letter_near(who.node, px, py)
+    }
+    .Some((who, Aim { gap: std.num.min(aim.gap, end), letter: std.num.min(aim.letter, end) }))
+}
+
+/// As much around that place as is taken at once.
+fn Scene.piece_at(s: Scene, who: Spot, aim: Aim, grain: Grain) -> Piece needs { Platform } {
+    match grain {
+        .Letters => Piece { who, from: aim.gap, to: aim.gap }
+        .Whole => Piece { who, from: 0, to: s.words_in(who.node).len() }
+        .Words => {
+            let (from, to) = Platform.word_at(who.node, aim.letter) ?? word_around(s.words_in(who.node), aim.letter)
+            Piece { who, from, to }
+        }
+    }
+}
+
+/// The word that the letter at `at` belongs to, for a platform that does not know better: letters and digits, or one other sign.
+fn word_around(text: str, at: u64) -> (u64, u64) {
+    let end = text.len()
+    if end == 0 { return (0, 0) }
+    let from = std.num.min(at, end - 1)
+    while from > 0 && !text.is_char_boundary(from) { from -= 1 }
+    let to = from + 1
+    while to < end && !text.is_char_boundary(to) { to += 1 }
+    if !in_word(text.byte(from)) { return (from, to) }
+    while from > 0 && in_word(text.byte(from - 1)) { from -= 1 }
+    while to < end && in_word(text.byte(to)) { to += 1 }
+    (from, to)
+}
+
+fn in_word(b: u8) -> bool { b >= 128u8 || b == 95u8 || (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) }
+
+fn place_in(order: [Spot], who: Spot) -> Option<u64> {
+    for i in 0..order.len { if order[i] == who { return .Some(i) } }
+    .None
+}
+
+/// What is selected of each text, in their order. A text of which nothing is selected is left out.
+fn Scene.pieces(s: Scene, c: Choice) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    let (.Some(i), .Some(j)) = (place_in(c.order, c.start.who), place_in(c.order, c.end.who)) else { return out }
+    if i == j {
+        let one = Piece { who: c.start.who, from: std.num.min(c.start.from, c.end.from), to: std.num.max(c.start.to, c.end.to) }
+        if one.from < one.to { out.push(one) }
+        return out
+    }
+    let (first, last) = if i < j { (c.start, c.end) } else { (c.end, c.start) }
+    for k in std.num.min(i, j)..std.num.max(i, j) + 1 {
+        let who = c.order[k]
+        let from = if who == first.who { first.from } else { 0u64 }
+        let to = if who == last.who { last.to } else { s.words_in(who.node).len() }
+        if from < to { out.push(Piece { who, from, to }) }
+    }
+    out
+}
+
+/// What is between two texts when they are copied: an empty line where they stand apart, a tab between the cells of a row, a space between others
+/// that stand beside each other.
+fn Scene.between(s: Scene, a: u32, b: u32) -> str {
+    let (one, two) = (s.seen_box(a).1, s.seen_box(b).1)
+    let cells = s.path(a).any({ n => s.nodes[n.to_u64()].cell }) && s.path(b).any({ n => s.nodes[n.to_u64()].cell })
+    let both = (one.y + one.height).min(two.y + two.height) - one.y.max(two.y)
+    if both > one.height.min(two.height) / 2.0 { return if cells { "\t" } else { " " } }
+    let look = s.nodes[b.to_u64()].visuals
+    let line = look.line_height ?? ((look.font_size ?? 14.0) * 1.5)
+    if !cells && two.y - one.y - one.height > line * APART { "\n\n" } else { "\n" }
+}
+
+/// Of one text.
+fn Scene.put_piece(s: Scene, p: Piece, mut out: Vec<(str, str)>) {
+    let n = s.nodes[p.who.node.to_u64()]
+    if n.runs.is_empty() {
+        out.push((n.visuals.look.shown(n.words[p.from..p.to].clone()), s.marks_of(n.visuals, "")))
+        return
+    }
+    let at: u64 = 0
+    for r in n.runs {
+        let (from, to) = (std.num.max(p.from, at), std.num.min(p.to, at + r.text.len()))
+        if from < to { out.push((r.visuals.look.shown(r.text[from - at..to - at].clone()), s.marks_of(r.visuals, r.to))) }
+        at += r.text.len()
+    }
+}
+
+fn Scene.marks_of(s: Scene, v: fabric.NodeVisuals, to: str) -> str { copied_marks(v, s.styles.font_family(v.look.font).contains("mono"), to) }
+
+/// Whether the button is down and what it goes over is selected.
+fn Scene.is_choosing(s: Scene) -> bool {
+    for a in s.choice_asks { if a is .Begin { .. } { return true } }
+    match s.choice { .Some(c) => c.down, .None => false }
+}
+
+/// Whether something is selected across the texts of a box.
+pub fn Scene.has_choice(s: Scene) -> bool { match s.choice { .Some(c) => !s.pieces(c).is_empty(), .None => false } }
+
+/// What is selected across the texts of a box, as it is copied.
+pub fn Scene.chosen_text(s: Scene) -> str { match s.choice { .Some(c) => std.text.join([p.0.clone() for p in s.chosen_parts(s.pieces(c))], ""), .None => "" } }
+
+/// Take in what the user did, and tell the platform what is selected now.
+fn Scene.choose_on(mut s: Scene) needs { Platform } {
+    if !s.partakers.is_empty() { for n in std.mem.take(mut s.partakers) { if s.contains(n) { Platform.shares(n, s.nodes[n.to_u64()].partake) } } }
+    let asks = std.mem.take(mut s.choice_asks)
+    if asks.is_empty() && s.choice is .None && s.choice_shown.is_empty() && s.rows_held.is_empty() { return }
+    s.mind_choice()
+    for a in asks { s.take_choice(a) }
+    let (pieces, down): (Vec<Piece>, bool) = match s.choice { .Some(c) => (s.pieces(c), c.down), .None => ([], false) }
+    for was in s.choice_shown { if s.lives(was.who) && !pieces.any({ p => p.who == was.who }) { Platform.choose(was.who.node, 0, 0) } }
+    for p in pieces { if !s.choice_shown.contains(p) { Platform.choose(p.who.node, p.from, p.to) } }
+    s.mind_rows(pieces)
+    let parts = if down { s.choice_told.clone() } else { s.chosen_parts(pieces) }
+    let part = if down { s.told_part } else { !pieces.is_empty() && s.waits_for_rows() }
+    if parts != s.choice_told || part != s.told_part {
+        Platform.chosen(if pieces.is_empty() { ROOT } else { pieces[0].who.node }, parts, !part)
+        s.choice_told = parts
+        s.told_part = part
+    }
+    s.choice_shown = pieces
+}
+
+fn Scene.take_choice(mut s: Scene, ask: ChoiceAsk) needs { Platform } {
+    match ask {
+        .Drop => s.choice = .None
+        .Filled => {}
+        .Begin { area, surface, x, y, clicks, on } => {
+            let order: Vec<Spot> = []
+            if s.lives(area) { s.texts_in(area.node, mut order) }
+            let was = move std.mem.replace(mut s.choice, .None)
+            let .Some((who, aim)) = s.aim(order, surface, x, y) else { return }
+            let grain = if clicks == 2 { Grain.Words } else if clicks > 2 { Grain.Whole } else { Grain.Letters }
+            let piece = s.piece_at(who, aim, grain)
+            let words = s.words_in(who.node)
+            if on && was is .Some(c) && c.area == area {
+                s.choice = .Some(Choice { area, start: c.start, start_words: c.start_words.clone(), end: piece, end_words: words, grain: .Letters, down: true, order })
+                return
+            }
+            s.choice = .Some(Choice { area, start: piece, end: piece, start_words: words.clone(), end_words: words, grain, down: true, order })
+        }
+        .Move { surface, x, y } => {
+            let .Some(c) = move std.mem.replace(mut s.choice, .None) else { return }
+            if c.down && s.aim(c.order, surface, x, y) is .Some((who, aim)) {
+                c.end = s.piece_at(who, aim, c.grain)
+                c.end_words = s.words_in(who.node)
+            }
+            s.choice = .Some(c)
+        }
+        .End => {
+            let .Some(c) = move std.mem.replace(mut s.choice, .None) else { return }
+            c.down = false
+            if !s.pieces(c).is_empty() { s.choice = .Some(c) }
+        }
+        .Word { area, surface, x, y } => {
+            let order: Vec<Spot> = []
+            if s.lives(area) { s.texts_in(area.node, mut order) }
+            let .Some((who, aim)) = s.aim(order, surface, x, y) else { return }
+            if s.choice is .Some(c) && s.pieces(c).any({ p => p.who == who && aim.letter >= p.from && aim.letter < p.to }) { return }
+            let piece = s.piece_at(who, aim, .Words)
+            let words = s.words_in(who.node)
+            s.choice = .Some(Choice { area, start: piece, end: piece, start_words: words.clone(), end_words: words, grain: .Words, down: false, order })
+        }
+        .All => {
+            let .Some(c) = move std.mem.replace(mut s.choice, .None) else { return }
+            if !c.order.is_empty() {
+                let (first, last) = (c.order[0], c.order[c.order.len() - 1])
+                c.start_words = s.words_in(first.node)
+                c.end_words = s.words_in(last.node)
+                c.start = Piece { who: first, from: 0, to: 0 }
+                c.end = Piece { who: last, from: c.end_words.len(), to: c.end_words.len() }
+            }
+            s.choice = .Some(c)
+        }
+        .Range { from, to, on } => {
+            if !s.lives(from.0) || !s.lives(to.0) || !s.is_ours(from.0.node) { return }
+            let node = s.area_of(from.0.node)
+            let area = Spot { node, uid: s.uid(node) ?? 0u64 }
+            let order: Vec<Spot> = []
+            s.texts_in(node, mut order)
+            if place_in(order, from.0) is .None || place_in(order, to.0) is .None { return }
+            let (one, two) = (s.gap_at(from), s.gap_at(to))
+            // The end that stays where it was is the one its row is kept for while the other is led.
+            let turned = match s.choice { .Some(c) => c.area == area && (c.start == two || c.end == one), .None => false }
+            let (start, end) = if turned { (two, one) } else { (one, two) }
+            s.choice = .Some(Choice { area, start, start_words: s.words_in(start.who.node), end, end_words: s.words_in(end.who.node), grain: .Letters, down: on, order })
+        }
+        .Step { left, word } => {
+            let .Some(c) = move std.mem.replace(mut s.choice, .None) else { return }
+            // Where the text goes to the left, that is on and not back.
+            let back = left != (s.lives(c.end.who) && s.nodes[c.end.who.node.to_u64()].visuals.look.rtl)
+            s.step_choice(mut c, back, word)
+            c.column = .None
+            s.follow_choice(c)
+            s.choice = .Some(c)
+        }
+        .Line { up } => {
+            let .Some(c) = move std.mem.replace(mut s.choice, .None) else { return }
+            s.line_choice(mut c, up)
+            s.follow_choice(c)
+            s.choice = .Some(c)
+        }
+    }
+}
+
+/// The gap at this byte, or the one before it if that is within a letter.
+fn Scene.gap_at(s: Scene, at: (Spot, u64)) -> Piece {
+    let words = s.words_in(at.0.node)
+    let byte = std.num.min(at.1, words.len())
+    while !words.is_char_boundary(byte) { byte -= 1 }
+    Piece { who: at.0, from: byte, to: byte }
+}
+
+/// The end that moves goes on by a letter or a word, and from the end of a text into the next one.
+fn Scene.step_choice(s: Scene, mut c: Choice, back: bool, word: bool) needs { Platform } {
+    let (.Some(i), .Some(j)) = (place_in(c.order, c.start.who), place_in(c.order, c.end.who)) else { return }
+    let at = by_letters(mut c, i, j)
+    let text = c.end_words.clone()
+    if back && at == 0 || !back && at >= text.len() {
+        if back && j == 0 || !back && j + 1 >= c.order.len() { c.end = Piece { who: c.end.who, from: at, to: at }; return }
+        let who = c.order[if back { j - 1 } else { j + 1 }]
+        c.end_words = s.words_in(who.node)
+        let there = if back { c.end_words.len() } else { 0u64 }
+        c.end = Piece { who, from: there, to: there }
+        return
+    }
+    let next = if back { at - 1 } else { at + 1 }
+    while next > 0 && next < text.len() && !text.is_char_boundary(next) { if back { next -= 1 } else { next += 1 } }
+    if word {
+        // Over what is between two words to the far side of the next one.
+        let on = if back { next } else { at }
+        while on < text.len() && on > 0 && text.byte(on) == 32u8 { if back { on -= 1 } else { on += 1 } }
+        while on > 0 && !text.is_char_boundary(on) { on -= 1 }
+        let (from, to) = Platform.word_at(c.end.who.node, on) ?? word_around(text, on)
+        next = if back { std.num.min(from, next) } else { std.num.max(to, next) }
+    }
+    c.end = Piece { who: c.end.who, from: next, to: next }
+}
+
+/// What was taken as words has two ends each; from now on it is letters. Where the end is that moves.
+fn by_letters(mut c: Choice, i: u64, j: u64) -> u64 {
+    let forward = j > i || (j == i && c.end.to >= c.start.to)
+    let at = if forward { c.end.to } else { c.end.from }
+    let kept = if forward { c.start.from } else { c.start.to }
+    c.start = Piece { who: c.start.who, from: kept, to: kept }
+    c.grain = .Letters
+    at
+}
+
+/// The end that moves goes to the line above or below, and from the last line of a text into the text under it. With none there it goes to the
+/// end of its own.
+fn Scene.line_choice(s: Scene, mut c: Choice, up: bool) needs { Platform } {
+    let (.Some(i), .Some(j)) = (place_in(c.order, c.start.who), place_in(c.order, c.end.who)) else { return }
+    let at = by_letters(mut c, i, j)
+    let who = c.end.who
+    let box = s.seen_box(who.node).1
+    let (top, bottom) = s.line_of(who.node, at)
+    let column = c.column ?? (box.x + s.along_line(who.node, at, (top + bottom) / 2.0))
+    c.column = .Some(column)
+    let there = if up { top - 1.0 } else { bottom + 1.0 }
+    let end = c.end_words.len()
+    if there >= 0.0 && there <= box.height && (if up { at > 0 } else { s.line_of(who.node, end).0 > top }) {
+        let gap = s.gap_near(who.node, column - box.x, there)
+        c.end = Piece { who, from: std.num.min(gap, end), to: std.num.min(gap, end) }
+        return
+    }
+    // What stands beside it is not under it. Of those that stand beside each other there it is the one nearest to the column.
+    let found: Option<(Spot, Frame, f64)> = .None
+    let k = j
+    while if up { k > 0 } else { k + 1 < c.order.len() } {
+        k = if up { k - 1 } else { k + 1 }
+        let next = c.order[k]
+        let b = s.seen_box(next.node).1
+        if if up { b.y + b.height > box.y + 1.0 } else { b.y < box.y + box.height - 1.0 } { continue }
+        let far = (b.x - column).max(column - b.x - b.width).max(0.0)
+        if found is .Some((_, f, least)) {
+            if b.y >= f.y + f.height - 1.0 || f.y >= b.y + b.height - 1.0 { break }
+            if far >= least { continue }
+        }
+        found = .Some((next, b, far))
+    }
+    if found is .Some((next, b, _)) {
+        c.end_words = s.words_in(next.node)
+        let gap = std.num.min(s.gap_near(next.node, column - b.x, if up { (b.height - 1.0).max(0.0) } else { 1.0 }), c.end_words.len())
+        c.end = Piece { who: next, from: gap, to: gap }
+        return
+    }
+    let last = if up { 0u64 } else { end }
+    c.end = Piece { who, from: last, to: last }
+}
+
+/// From where to where the line goes in which the letter at `at` begins, looked for by where lines begin.
+fn Scene.line_of(s: Scene, node: u32, at: u64) -> (f64, f64) needs { Platform } {
+    let n = s.nodes[node.to_u64()]
+    let side = if n.visuals.look.rtl { n.frame.width } else { 0.0 }
+    // The last height at which the line begins no later, then the first one with the same beginning.
+    // Its lower edge may be under the last line already.
+    let (low, high) = (0.0f64, (n.frame.height - 0.5).max(0.0))
+    if s.gap_near(node, side, high) <= at { low = high }
+    while high - low > 0.5 { let mid = (low + high) / 2.0; if s.gap_near(node, side, mid) <= at { low = mid } else { high = mid } }
+    let (bottom, own) = (low, s.gap_near(node, side, low))
+    let (above, below) = (0.0f64, bottom)
+    if s.gap_near(node, side, above) >= own { return (above, bottom) }
+    while below - above > 0.5 { let mid = (above + below) / 2.0; if s.gap_near(node, side, mid) < own { above = mid } else { below = mid } }
+    (below, bottom)
+}
+
+/// What a key selects stays in sight: the line in which the end is that moved.
+fn Scene.follow_choice(mut s: Scene, c: Choice) needs { Platform } {
+    let who = c.end.who
+    if s.lives(who) { s.reveals.push(Reveal { who: .Some((who.node, who.uid)), id: "", margin: .None, line: .Some(s.line_of(who.node, c.end.to)) }) }
+}
+
+/// The gap in the text that is nearest to a point of its node.
+fn Scene.gap_near(s: Scene, node: u32, x: f64, y: f64) -> u64 needs { Platform } { s.letter_near(node, x, y).gap }
+
+/// What the platform has at a point of a node: it counts in points of the window.
+fn Scene.letter_near(s: Scene, node: u32, x: f64, y: f64) -> Aim needs { Platform } { Platform.letter_at(node, s.outward(x), s.outward(y)) ?? Aim { gap: 0, letter: 0 } }
+
+/// How far along the line at height `y` the gap `at` is.
+fn Scene.along_line(s: Scene, node: u32, at: u64, y: f64) -> f64 needs { Platform } {
+    let n = s.nodes[node.to_u64()]
+    let (low, high) = (0.0f64, n.frame.width)
+    while high - low > 0.5 {
+        let mid = (low + high) / 2.0
+        let gap = s.gap_near(node, mid, y)
+        if if n.visuals.look.rtl { gap > at } else { gap < at } { low = mid } else { high = mid }
+    }
+    high
+}
+
+/// Something else may be there than when it was selected.
+fn Scene.mind_choice(mut s: Scene) {
+    let .Some(c) = move std.mem.replace(mut s.choice, .None) else { return }
+    if !s.lives(c.area) { return }
+    let order: Vec<Spot> = []
+    s.texts_in(c.area.node, mut order)
+    if order.is_empty() { return }
+    let (start, start_words) = s.still(c.start, c.start_words, c.order, order)
+    let (end, end_words) = s.still(c.end, c.end_words, c.order, order)
+    // It was to stay, and nobody there knew.
+    if !s.rows_heard && (start.who != c.start.who || end.who != c.end.who) && s.rows_held.any({ h => s.lives(h.list) }) { s.report(MISSING.clone()) }
+    c.start = start
+    c.start_words = start_words
+    c.end = end
+    c.end_words = end_words
+    c.order = order
+    s.choice = .Some(c)
+}
+
+/// The new text in the place of the one that was at `at`: a paragraph of an answer is made anew when a link comes into it.
+fn instead_of(at: u64, was: [Spot], now: [Spot]) -> Option<Spot> {
+    // As far behind the last one before it that is still there.
+    let (left, from) = (at, 0u64)
+    while left > 0 {
+        if place_in(now, was[left - 1]) is .Some(i) { from = i + 1; break }
+        left -= 1
+    }
+    let i = from + at - left
+    if i < now.len && place_in(was, now[i]) is .None { .Some(now[i]) } else { .None }
+}
+
+/// Where one end is now: at the same letters if they are still there, or in the nearest text that is.
+fn Scene.still(s: Scene, p: Piece, words: str, was: [Spot], now: [Spot]) -> (Piece, str) {
+    let at = place_in(was, p.who) ?? 0u64
+    if place_in(now, p.who) is .Some(_) || instead_of(at, was, now) is .Some(_) {
+        let who = if place_in(now, p.who) is .Some(_) { p.who } else { instead_of(at, was, now) ?? p.who }
+        let next = s.words_in(who.node)
+        let same: u64 = 0
+        while same < words.len() && same < next.len() && words.byte(same) == next.byte(same) { same += 1 }
+        while !next.is_char_boundary(same) { same -= 1 }
+        // Another text that begins otherwise is not the one it was.
+        if who == p.who || same > 0 { return (Piece { who, from: std.num.min(p.from, same), to: std.num.min(p.to, same) }, next) }
+    }
+    for i in at..was.len { if place_in(now, was[i]) is .Some(_) { return (Piece { who: was[i], from: 0, to: 0 }, s.words_in(was[i].node)) } }
+    let left = at
+    while left > 0 {
+        left -= 1
+        if place_in(now, was[left]) is .Some(_) { let next = s.words_in(was[left].node); return (Piece { who: was[left], from: next.len(), to: next.len() }, next) }
+    }
+    let next = s.words_in(now[0].node)
+    (Piece { who: now[0], from: 0, to: 0 }, next)
+}
+
+/// The pointer went down. Whether that begins to select across texts; if not, what was selected so is no longer.
+fn Window.begin_choice<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, surface: u32, x: f64, y: f64) -> bool {
+    // The platform says what a press does to it.
+    if w.scene.choice_led { return false }
+    let .Some(area) = w.scene.area_pressed(w.held) else {
+        if w.scene.choice is .Some(_) { w.scene.choice_asks.push(.Drop) }
+        return false
+    }
+    w.scene.choice_asks.push(.Begin { area, surface, x, y, clicks: w.scene.held.clicks, on: w.scene.held.shift })
+    true
+}
+
+fn Window.move_choice<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, surface: u32, x: f64, y: f64) {
+    if !w.scene.is_choosing() { return }
+    w.scene.choice_asks.push(.Move { surface, x, y })
+    // Nothing of it is for the app.
+    w.led = true
+}
+
+/// The pointer is up again. Whether something was selected, which is no press then.
+fn Window.end_choice<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, x: f64, y: f64) -> bool {
+    if !w.scene.is_choosing() { return false }
+    let chose = w.scene.has_choice() || w.scene.held.clicks > 1 || (x - w.went_down.0).abs().max((y - w.went_down.1).abs()) > w.scene.inward(STAYS)
+    w.scene.choice_asks.push(.End)
+    w.led = true
+    chose
+}
+
+/// Before a menu opens for the text at a point that the app has none for: the word there is selected, unless it is already. Whether there is a text
+/// that is selected across others. Call `render` then.
+pub fn Window.ask_text<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, surface: u32, x: f64, y: f64) -> bool {
+    let (x, y) = (w.scene.inward(x), w.scene.inward(y))
+    let .Some(hit) = w.scene.hit_on_inside(surface, x, y) else { return false }
+    if !w.scene.is_ours(hit) { return false }
+    let area = w.scene.area_of(hit)
+    w.scene.choice_asks.push(.Word { area: Spot { node: area, uid: w.scene.uid(area) ?? 0u64 }, surface, x, y })
+    w.led = true
+    true
+}
+
+/// For a platform that `leads_choice`: selected is now what is from one byte of a text to a byte of another, which may be before it; nothing if
+/// they are the same place. `on` while a grip is led. Texts that are not selected together change nothing. Call `render` then.
+pub fn Window.choose_range<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, from: (u32, u64), to: (u32, u64), on: bool) {
+    w.led = true
+    if from == to && !on { w.scene.choice_asks.push(.Drop); return }
+    if !w.scene.is_ours(from.0) || !w.scene.is_ours(to.0) { return }
+    w.scene.choice_asks.push(.Range { from: (w.scene.spot(from.0), from.1), to: (w.scene.spot(to.0), to.1), on })
+}
+
+/// Nothing is selected across texts any more. Returns whether something was.
+pub fn Window.choose_none<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) -> bool {
+    if w.scene.choice is .None { return false }
+    w.scene.choice_asks.push(.Drop)
+    w.led = true
+    true
+}
+
+/// Selects all in the box that something is selected in. Returns whether there is one.
+pub fn Window.choose_all<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) -> bool {
+    if w.scene.choice is .None { return false }
+    w.scene.choice_asks.push(.All)
+    w.led = true
+    true
+}
+
+/// A key for what is selected across texts, while nothing has the focus: all of it, or a letter, a word or a line more or less. Returns whether it was one.
+pub fn Window.choice_key<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, typed: Chord) -> bool {
+    if w.scene.choice is .None || w.scene.focused() is .Some(_) { return false }
+    if typed.cmd && !typed.ctrl && !typed.alt && !typed.shift && typed.key == "a" { return w.choose_all() }
+    if typed.shift && !typed.cmd && !typed.ctrl && !typed.alt && (typed.key == "arrowup" || typed.key == "arrowdown") {
+        w.scene.choice_asks.push(.Line { up: typed.key == "arrowup" })
+        w.led = true
+        return true
+    }
+    if !typed.shift || typed.cmd || typed.ctrl || !(typed.key == "arrowleft" || typed.key == "arrowright") { return false }
+    w.scene.choice_asks.push(.Step { left: typed.key == "arrowleft", word: typed.alt })
+    w.led = true
+    true
+}
+
+/// The scroll around what is being selected that is to go on because the pointer is at its edge, and how fast, in points per millisecond.
+fn Window.choice_pull<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> Option<(u32, f64)> {
+    let .Some(c) = w.scene.choice else { return .None }
+    // Where the system leads, the finger is the system's, and not where the pointer was last.
+    if w.scene.choice_led || !c.down || !w.scene.lives(c.start.who) || (w.pointer.1 - w.went_down.1).abs() <= w.scene.inward(STAYS) { return .None }
+    let y = w.pointer.1
+    let (pulls, edge) = (w.scene.inward(PULLS), w.scene.inward(EDGE))
+    for n in w.scene.path(c.start.who.node) {
+        let v = w.scene.nodes[n.to_u64()]
+        if !(v.kind is .Scroll) || !v.down || v.content.height <= v.frame.height { continue }
+        let f = w.scene.seen_box(n).1
+        let (above, below) = (f.y + pulls - y, y - f.y - f.height + pulls)
+        if above > 0.0 && v.offset_y > 0.0 { return .Some((n, -(above / edge).min(2.0) * EDGE_SPEED)) }
+        if below > 0.0 && v.offset_y < v.content.height - v.frame.height { return .Some((n, (below / edge).min(2.0) * EDGE_SPEED)) }
+    }
+    .None
+}
+
+fn Window.run_choice<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) {
+    let .Some((view, speed)) = w.choice_pull() else { w.pulled = .None; return }
+    let since = match w.pulled { .Some(t) => (w.now - t).max(0.0).min(100.0), .None => STEP_MS }
+    if since < STEP_MS / 2.0 { return }
+    w.pulled = .Some(w.now)
+    let was = w.scene.offset(view)
+    let there = w.scene.scroll_to(view, was + speed * since)
+    if there == was { return }
+    let _ = w.event_now(view, .Scroll(w.scene.nodes[view.to_u64()].offset_x, there))
+    let .Some(c) = w.scene.choice else { return }
+    w.scene.choice_asks.push(.Move { surface: w.scene.surface_of(c.area.node), x: w.pointer.0, y: w.pointer.1 })
+}

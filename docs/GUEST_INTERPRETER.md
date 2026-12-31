@@ -288,7 +288,8 @@ value is refused by the compiler.
 - **Stopping.** `goes_on` is asked every million calls and jumps back, and at every question to the host. A host that waits has to hear a stop by itself.
 - **Limits for a guest.** `Limits.pages` holds from the beginning: a file that begins with more is refused, and what it does while it is opened counts too. A job in the background is one of
   `Runner.again_for_work`: it has `work_pages` (64 MiB) and may itself work for `work_ms` (five minutes) in all, then it ends with `End.TooBusy`; the time of the answers does not count, so it may wait
-  all day. All jobs together have `work_pages` as often as the app lets them run at once (`line.serve(n)`). A file has at most `file_bytes` (64 MiB) and 100000 types.
+  all day. All jobs together have `work_pages` as often as the app lets them run at once (`line.serve_saying(n, lasting, …)`; in `guest_shell.Opening`: `jobs` and `lasting`).
+  Whenever the app has taken what a job said (`say`), its `work_ms` begin anew, and `answer_ms` does not count while it waits for that. A file has at most `file_bytes` (64 MiB) and 100000 types.
   An app that needs more says so where it opens the guest: `guest_host.Limits { work_pages: 2048, work_ms: 900_000 }`; 0 for `work_ms` is no end, and no job gets more than `pages`. The number of types
   is `MAX_TYPES` in `validate.blood`, the same for all.
 - **The database of a guest** is opened with `database_sqlite.Options.for_guest()`: no statement gets at another file (`attach`, `vacuum into`) or at what the whole program shares, none works for longer than 30 seconds

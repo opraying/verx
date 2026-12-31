@@ -10,6 +10,8 @@
                                         --half without, does so where it lacks what not every browser has
     scripts/web.py engines [WHICH]      uses the website and the gallery in WebKit and Firefox, or in one of them. It needs Playwright, which nothing else here does:
                                         PLAYWRIGHT names the folder that it is installed in, or else .scratch/engines. --built takes what lies in .scratch/web
+    scripts/web.py work                 work that says something before it is done, in the thread for it but in node: e2e/telling
+    scripts/web.py following            the same with lines to a server, in a Chrome without a window
     scripts/web.py check                that gen/web writes what is there, the TypeScript, and our packages for the web
 
 Needs what scripts/pack.py needs for guests, and bun; check needs tsc 7.
@@ -412,6 +414,9 @@ def test(half=None):
     fills = f'{ROOT}/.scratch/web/reader_fills'
     run('blood', 'build', 'reader_hosts_trial.main', '-o', fills)
     tried('node', 'scripts/web/reader_served.mjs', fills, server_of('reader'), out, f'{ROOT}/.scratch/web/test')
+    out = build('telling')
+    tried('node', 'scripts/web/following.mjs', out, f'{ROOT}/.scratch/web/test')
+    tried('env', 'WITHOUT=new', 'node', 'scripts/web/following.mjs', out, f'{ROOT}/.scratch/web/test')
     for app, script in (('gallery', 'gallery'), ('web', 'trial'), ('own_controls', 'own'), ('verx-website', 'site')):
         # The one that is large is divided, and every one of its pages has to go all the same.
         out = build(app, ['/', '/charts', '/motion', '/agent-fleet', '/data-table,/list,/tree', '/image'] if app == 'gallery' else ())
@@ -467,6 +472,26 @@ def engines(which, built):
     run('node', 'scripts/web/engines.mjs', *urls, f'{ROOT}/.scratch/web/test/engines', at, *which)
 
 
+def work():
+    """Work that says something before it is done, in the thread for it but in node: as in a browser where Wasm can stand still, and in an older one."""
+    out = f'{ROOT}/.scratch/web/telling'
+    os.makedirs(out, exist_ok=True)
+    with open(out + '/app.wasm', 'wb') as f:
+        f.write(made(pack.Packages(ROOT), 'telling_guest')[0])
+    run('node', 'scripts/web/split.mjs', out, '-', '-')
+    plain = f'{ROOT}/.scratch/web/telling_plain'
+    run('blood', 'build', 'telling_plain.main', '-o', plain)
+    for how in (['window', plain], [], ['old']):
+        run('node', 'scripts/web/telling.mjs', out + '/app.wasm', *how)
+
+
+def following():
+    """Lines that stay open, in a browser: all that it has, and without what is new. CHROME names another one, such as one in a container that has this folder."""
+    out = build('telling')
+    for how in ([], ['env', 'WITHOUT=new']):
+        run(*how, 'node', 'scripts/web/following.mjs', out, f'{ROOT}/.scratch/web/test')
+
+
 def check():
     was = open(HOST + '/src/wire.gen.ts').read()
     run('gen/web/generate.sh')
@@ -501,6 +526,7 @@ def check():
     run('tsc', '-p', ROOT + '/e2e/talk')
     run('node', 'scripts/web/talk.mjs')
     run('tsc', '-p', ROOT + '/e2e/own_controls/cmd/guest')
+    work()
 
 
 def main():
@@ -521,6 +547,8 @@ def main():
     commands.add_parser('scripts')
     commands.add_parser('test').add_argument('--half', choices=('with', 'without'), help='only in a browser that has all it needs, or only in one that lacks what is new')
     commands.add_parser('check')
+    commands.add_parser('work')
+    commands.add_parser('following')
     c = commands.add_parser('engines')
     c.add_argument('which', nargs='*', metavar='WHICH', help='webkit or firefox; both without')
     c.add_argument('--built', action='store_true', help='what was built last, as it is')
@@ -528,6 +556,10 @@ def main():
     try:
         if a.command == 'check':
             check()
+        elif a.command == 'work':
+            work()
+        elif a.command == 'following':
+            following()
         elif a.command == 'test':
             test(a.half)
         elif a.command == 'engines':

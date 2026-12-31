@@ -35,6 +35,10 @@ const tests = {
     assert((await kinds(plays("[{ translate: '0px' }, { translate: '60px' }, { translate: '0px' }]"))).has('goes back'))
     assert((await kinds(plays("[{ scale: '1 1' }, { scale: '2 1' }]", "e.style.scale = '2 1'"))).has('stretched'))
     assert((await kinds(plays("[{ translate: '0px' }, { translate: '200px' }]", "e.style.translate = '200px'"), { calm: true })).has('moves'))
+    // One that scrolls and only comes has scrolled nothing, and one that goes on from where it came has.
+    const comes = `e.className = 'scroll'; e.style.overflow = 'auto'; e.innerHTML = '<div style="height:400px"></div>';`
+    assert(!(await kinds(comes)).has('scrolls'))
+    assert((await kinds(comes + 'setTimeout(() => { e.scrollTop = 30 }, 150);')).has('scrolls'))
   },
   async 'the mark of the tabs glides, and is sent back on its way'() {
     await go('tabs'); const tab = n => here('[role=tab]') + `[${n}]`
@@ -59,6 +63,9 @@ const tests = {
     for (const [name, how] of [['Rename…', 'scale'], ['From the right', 'translate']]) {
       const opens = button(name); await see(opens)
       await right([how], [[0, press(opens)]])
+      // What is in it fits: the part that would scroll has nowhere to go, and no bar.
+      const parts = await js("[...document.querySelectorAll('#app [role=dialog] .scroll')].map(e => { e.scrollTop = 50; return [e.scrollTop, e.scrollHeight - e.clientHeight, e.offsetWidth - e.clientWidth] })")
+      assert(parts.length && parts.flat().every(n => n === 0), `${name}: ${JSON.stringify(parts)}`)
       await right([how], [[0, escape], [90, () => js(opens + '.click()')]])
       await right([how], [[0, escape]])
       await right([how], [[0, press(opens)], [90, escape]])

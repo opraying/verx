@@ -13,11 +13,13 @@ for (let n = 0, again = false; n < pages.length; n++) {
   // Ours say the same, and the browser is not to go through all of the page for that.
   // What the page names beforehand is what the script asks for, or the browser would load it twice.
   const files = await b.js("performance.getEntriesByType('resource').map(e => new URL(e.name).pathname).filter(p => /\\/(app|web_kit)\\.wasm$|ui_web\\.js$/.test(p))")
-  if (files.length !== 3 || files.some(p => !/^\/f\/[0-9a-f]{16}\//.test(p))) said.differs.push('its files: ' + files.join(' '))
+  const odd = files.length !== 3 || files.some(p => !/^\/f\/[0-9a-f]{16}\//.test(p))
   // It began on another thread: scout.ts.
   // Where something does not come the first time the page is right to do it itself, and one try can be such a time. Two are not.
-  if (said.why && !again) { console.log(`     ${id} once more: ${said.why}`); again = true; n--; continue }
+  // Nor does a browser that is short of memory always keep what it loaded beforehand.
+  if ((said.why || odd) && !again) { console.log(`     ${id} once more: ${said.why || files.join(' ')}`); again = true; n--; continue }
   again = false
+  if (odd) said.differs.push('its files: ' + files.join(' '))
   if (said.why) said.differs.push('the page did it itself: ' + said.why)
   if (said.differs.length || said.own) { bad++; console.log(`BAD  ${id}: ${said.differs.length}`); for (const d of said.differs.slice(0, 4)) console.log('     ' + d.slice(0, 300)) }
 }

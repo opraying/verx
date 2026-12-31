@@ -19,6 +19,7 @@ const COUNT = '({ calls: ui_web.page.did.calls + ui_web.style.did.calls, asks: u
 const own = what => `[...document.querySelectorAll('${what}')].find(e => e.checkVisibility() && e.getBoundingClientRect().x > 240 && e.getBoundingClientRect().y > 60)`, input = own('#app input, #app textarea')
 const at = words => js(`(r => [r.x + r.width / 2, r.y + r.height / 2])((${words}).getBoundingClientRect())`)
 const letter = text => key(text, text.toUpperCase().charCodeAt(0), text)
+const head = "document.querySelector('#app [role=columnheader] button, #app th button')"
 const list = "[...document.querySelectorAll('.scroll')].find(e => e.querySelector(':scope > [aria-posinset]'))", part = list.replace('.find(', '.findLast(')
 const wheel = async what => { const [x, y] = await at(what); await mouse('mouseMoved', x, y, { button: 'none' }); for (let i = 0; i < 5; i++) { await b.tell('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 0, deltaY: 400 }); await sleep(100) } }
 /** Each: its name, the page, what comes before that is not counted, and what is. */
@@ -34,7 +35,8 @@ const TRIES = [
   ['a list that is a part of its page scrolls', 'list', () => js(`(${part}).scrollIntoView({ block: 'center' })`), () => wheel(part)],
   ['the pointer over a chart', 'charts', null, async () => { const [x, y] = await at("[...document.querySelectorAll('#app svg')].find(e => e.getBoundingClientRect().width > 250)"); for (let i = 0; i < 5; i++) { await mouse('mouseMoved', x + i * 20, y, { button: 'none' }); await sleep(100) } }],
   // The ships further down are read anew every 0.9 seconds, unless they are held: how much of that falls into the count is a matter of time.
-  ['a table is sorted', 'data-table', () => press(button('Pause')), () => press("document.querySelector('#app [role=columnheader] button, #app th button')")],
+  // So is whether the app hears that the page scrolled back up to the table before the press or with it: that is done before, too.
+  ['a table is sorted', 'data-table', async () => { await press(button('Pause')); await js(`(${head}).scrollIntoView({ block: 'center', behavior: 'instant' })`) }, () => press(head)],
 ]
 let bad = 0
 try {
