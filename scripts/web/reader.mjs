@@ -51,7 +51,7 @@ await run(b, {
     await go(b, '/stories/2'); await b.until(button('Do not keep'))
   },
   async 'two tabs keep in the same place, and neither takes away what is of the other'() {
-    const other = await b.tab(url + '/stories/3')
+    const other = await b.tab(url + '/stories/3', { beside: true })
     await other.until(says('Words on 3')); await other.press(button('Keep')); await other.until(button('Do not keep')); await kept(3, true)
     await other.leave()
     await b.press(button('Do not keep')); await b.until(button('Keep')); await kept(2, false); await b.press(button('Keep')); await b.until(button('Do not keep')); await kept(2, true)
@@ -60,7 +60,7 @@ await run(b, {
   async 'a tab that writes for long keeps no other from showing what it reads, nor is that lost'() {
     await b.js("navigator.storage.getDirectory().then(d => d.getDirectoryHandle('blood')).then(async d => { for await (const name of d.keys()) { void navigator.locks.request('blood/' + name, () => new Promise(go => { window.let_go = go })); break } })")
     await b.until('window.let_go')
-    const other = await b.tab(url + '/stories/5')
+    const other = await b.tab(url + '/stories/5', { beside: true })
     await other.until(says('Words on 5')); await other.press(button('Keep')); await other.until(button('Do not keep'))
     // More of them than there is work at a time.
     for (const id of [3, 2, 1, 3]) { await other.press(row(id)); await other.until(says('Words on ' + id)) }
