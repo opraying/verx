@@ -241,7 +241,8 @@ export class Page {
     // A field has that of the browser, unless the app gives it another.
     if (!box || !(Number(own.props.events ?? 0) & CONTEXT_MENU) || own.props.disabled) return false
     if (own.props.context_items) return this.menus.at(own, x, y)
-    this.tell(uid, { is: 'Custom', 0: 'contextmenu', 1: [x - box.left, y - box.top].map(n => ({ is: 'Num', 0: n })) }, held)
+    // To the node that has it: such an event does not go further out, and what is under the pointer may be a text in it.
+    this.tell(own.uid!, { is: 'Custom', 0: 'contextmenu', 1: [x - box.left, y - box.top].map(n => ({ is: 'Num', 0: n })) }, held)
     return true
   }
   readonly #id = (uid: bigint) => text(this.#up.get(uid)?.node.props.id)
