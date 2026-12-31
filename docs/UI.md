@@ -55,6 +55,24 @@
   - part 里有对话框、浮层、快捷键、铃这些管整个窗口的东西时，总是整页跑。
 - `update` 的第三个参数是 `mut todo: ui_host.Todo<Cmd, Work>`。`todo.cmds` 在主线程执行，要很快；`todo.work` 在后台执行一次，不会取消，例如保存。
 - 需要持续的后台工作由 `Component.wants` 声明，不再声明就停。没有后台工作的应用不用写 `wants`，也不用写 `Work`。例子见 `ui/core/work_tests.blood`，`main` 的写法见 `probes/apple/ui_demo`。
+- 后台工作做完之前就想说话（连接上来了一条、AI 的回答多了几个字）时，用 `line.serve_saying(4, 4, { w, say => … }, wake)`：`say(消息)` 等应用处理完才返回（自己写事件循环、不用 `Window.hand_over` 的，处理完要调 `desk.heard()`，不然它一直等），应用慢，工作就慢下来，不会越堆越多。返回 `false` 是没人再要这件工作了，关掉连接就返回。一直开着的在 `Job` 上写 `lasts: true`：它们有自己的位置（第二个数），不会占满普通工作的。编成 Wasm 的应用用 `guest_ui.serve_saying`，写法一样，例子是 `e2e/telling`。
+  - 从哪里接着来，由模型记：编号和内容在同一次 `update` 里存进去，`wants` 每次都从模型里取它。断线、切到后台、换新版本之后，都从那里接着来。`update` 里不比已有编号大的要丢掉：换版本的那一刻，同一条可能来两次。这样才不重复也不漏。
+  - `lasts` 的工作随时可能从模型重新开始：换新版本时；没有 JSPI 的浏览器里，每听一千个回答也会一次。不能重来的（`POST` 问 AI，重来就是再问一遍、再付一次钱）在 `broke` 里写上断了改做什么，它的回答就是“断了”那条消息，由用户决定要不要再问。原生的应用不会断。没有 JSPI 时，这样的一件最多听一万个回答（大约五千个词）或 4 MB，到了就算断了：越长，每个词越慢。
+  - AI 的回答最好让服务器配合：`POST` 只拿回一个编号，再用 `GET` 从某个位置接着读。这样断线、换版本、回到页面都接得上，只有很短的 `POST` 不能重来。`broke` 只写在它上面：
+
+    ```blood
+    fn wants(m: Chat) -> Vec<ui_work.Job<Work>> {
+        if m.question.is_empty() || m.done { return [] }
+        // The server keeps the answer under this number.
+        if m.answer.is_empty() { return [ui_work.Job { key: "ask", cmd: Work.Ask(m.question.clone()), broke: .Some(Work.Broke) }] }
+        [ui_work.Job { key: "answer ${m.answer}", cmd: Work.Read { answer: m.answer.clone(), from: m.last }, lasts: true }]
+    }
+    ```
+
+    `Ask` 用 `POST` 问，回来的编号存进 `m.answer`。`Read` 用 `lasting.follow(http.ClientRequest.get("…/answers/$answer"), lasting.Patience {}, "$from")` 读，每条的编号存进 `m.last`。`Broke` 什么也不做，只回答“断了”；`update` 收到后清掉 `m.question`，把话说给用户。
+  - 一直断的线，`lasting.follow` 会越等越久；每次在同一处断的也算，哪怕断之前来过几条。`.Lost` 里有原因 `why`、连着第几次 `times` 和多久后再试 `again_ms`，可以显示给用户。
+  - 回到前台时，线可能早断了，或者正等着很久以后才再试。把“从 `.Away` 回来过几次”（`u.presence()`）写进 key，它就马上重新连。
+  - 窗口最小化、页面没人看时照样往下走：叫醒应用的是消息，不是画面。
 
 **运行时检查。** 下面几种错误各报一次，写进 `scene.problems`，并尽量说明在哪个 `item` 里。`ui_appkit.run` 会把它们打到标准错误，所以应用的 `package.blood` 要声明 `Stdio`。
 

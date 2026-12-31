@@ -249,7 +249,7 @@ async function ran(folder, scratch, addresses, told, program) {
 }
 
 if (process.argv[1].endsWith('split.mjs')) {
-  const [, , folder, scratch, program, ...asked] = process.argv, groups = asked.map(a => a.split(',')), addresses = groups.flat(), files = ['app.wasm', 'web_kit.wasm'], whole = Object.fromEntries(files.map(n => [n, readFileSync(folder + '/' + n)]))
+  const [, , folder, scratch, program, ...asked] = process.argv, groups = asked.map(a => a.split(',')), addresses = groups.flat(), files = ['app.wasm', 'web_kit.wasm'].filter(n => existsSync(folder + '/' + n)), whole = Object.fromEntries(files.map(n => [n, readFileSync(folder + '/' + n)]))
   if (!addresses.length) { for (const n of files) writeFileSync(folder + '/' + n, named(whole[n])); process.exit() }
   const lists = await ran(folder, scratch, addresses, Object.fromEntries(files.map(n => [n, telling(whole[n])])), program === '-' ? null : program)
   // For the pages that are written beforehand: each asks for its part from the beginning.

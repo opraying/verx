@@ -10,6 +10,8 @@ pub enum Msg {
     Came(Frame)
     /// What a job answered, and the era in which it was ordered.
     Worked(Vec<u8>, u64)
+    /// The same of a job that must not be asked twice, by its key: it is over, with an answer or without.
+    Did { bytes: Option<Vec<u8>>, era: u64, key: str }
     /// The guest ended before it was done. A new one begins, once; if that ends before it showed anything, the reason is shown.
     Over(str)
     /// There is another guest, of this era. It goes on with what the one before knew, as far as it fits (see `serve_kept`), else it begins anew, at the place where the user is; what is on the
@@ -22,7 +24,9 @@ pub enum Msg {
 /// The first turn of an era is `Call.After` if the guest before says what it knows.
 pub enum Act { Tell { page: u64, turn: Turn, era: u64 } }
 /// For a thread that may wait: `Call.Work` for a guest of its own.
-pub struct Job { pub work: Vec<u8>, pub era: u64 = 0 }
+pub struct Job { pub work: Vec<u8>, pub era: u64 = 0
+    /// Of one that must not be asked twice: then `Msg.Did` has to say that it is over.
+    pub key: str = "" }
 
 /// A guest gets so many bytes of pictures and so many of them with one answer, for it has to hold them. For those beyond it hears that they could not be drawn.
 const MOST_PICTURE_BYTES: u64 = 16_000_000
@@ -30,6 +34,9 @@ const MOST_PICTURES: u64 = 4
 
 /// A tree, or what a node of it is now.
 enum Growth { Whole(Vec<u8>), Within(u64, Vec<u8>) }
+
+/// A job that must not be asked twice, and that the guest before had asked for. `did`: it was over.
+struct Past { key: str, did: bool }
 
 /// What goes on if a newer guest does not begin.
 struct Before { era: u64, page: u64, jobs: Vec<Order>, due: Option<u64>, well: bool }
@@ -44,6 +51,9 @@ pub struct Distant {
     heir_of: Option<u64> = .None
     /// Answers for the one before, while nobody knows yet which of the two goes on.
     late: Vec<Vec<u8>> = []
+    /// Of the jobs that must not be asked twice: those of this guest that are over, and those that the one before had asked for, while the app still wants them.
+    did: Vec<str> = []
+    past: Vec<Past> = []
     /// What it wants to be told when it begins again.
     place: Option<str> = .None
     /// What came and is not shown yet.
@@ -156,6 +166,11 @@ fn Distant.doubts(mut a: Distant, move why: str) {
     if !a.asked_all { a.asked_all = true; a.unsure = true }
 }
 
+/// What a job said, in the era in which it was ordered.
+fn Distant.hears(mut a: Distant, move bytes: Vec<u8>, era: u64, mut todo: ui_host.Todo<Act, Job>) {
+    if era == a.era || a.heir_of == .Some(era) { a.poke(.Worked(bytes), mut todo) } else if a.before is .Some(b) && b.era == era { a.late.push(bytes) } else { a.problems.push(TOO_LATE.clone()) }
+}
+
 /// Whoever waits for it in what was kept goes on waiting.
 const TOO_LATE: str = "an answer to the guest before is not for this one: it does not know all that one did, or has other messages"
 
@@ -168,6 +183,8 @@ fn Distant.takes(mut a: Distant, move f: Frame, mut todo: ui_host.Todo<Act, Job>
     if move std.mem.take(mut a.before) is .Some(b) {
         a.heir_of = if is_heir { .Some(b.era) } else { .None }
         let late = move std.mem.take(mut a.late)
+        // One that does not know all of it may wait for the answer that the other had.
+        if !is_heir { for p in mut a.past { p.did = false } }
         if is_heir { for bytes in move late { a.poke(.Worked(bytes), mut todo) } } else if !late.is_empty() { a.problems.push(TOO_LATE.clone()) }
     }
     for why in move lost { a.problems.push("the newer guest begins without it: $why") }
@@ -198,6 +215,9 @@ fn Distant.takes(mut a: Distant, move f: Frame, mut todo: ui_host.Todo<Act, Job>
     a.chords = move chords
     a.due = due
     a.jobs = move jobs
+    let keys = [o.key.clone() for o in a.jobs]
+    a.did.retain({ k => keys.contains(k) })
+    a.past.retain({ p => keys.contains(p.key) })
     a.place = match outside.resumes { .Some((_, text)) => .Some(text.clone()), .None => .None }
     a.outside = .Some(move outside)
     a.reads = reads
@@ -289,12 +309,22 @@ impl ui_host.App<Msg, Act, Job> for Distant {
     fn update(mut a: Self, move msg: Msg, mut todo: ui_host.Todo<Act, Job>) {
         match move msg {
             .Poke(p) => a.poke(move p, mut todo)
-            .Worked(bytes, era) => if era == a.era || a.heir_of == .Some(era) { a.poke(.Worked(bytes), mut todo) } else if a.before is .Some(b) && b.era == era { a.late.push(bytes) } else { a.problems.push(TOO_LATE.clone()) }
+            .Worked(bytes, era) => a.hears(move bytes, era, mut todo)
+            .Did { bytes, era, key } => {
+                if era == a.era { a.did.push(move key) } else if a.heir_of == .Some(era) || a.before is .Some(b) && b.era == era { for p in mut a.past { if p.key == key { p.did = true } } }
+                if move bytes is .Some(b) { a.hears(move b, era, mut todo) }
+            }
             .Newer(era) => {
                 // What the one before was still to be told is not for this one.
                 todo.cmds = []
                 a.heir_of = .None
-                if a.before is .None { a.before = .Some(Before { era: a.era, page: a.page, jobs: std.mem.take(mut a.jobs), due: a.due, well: a.well }) }
+                if a.before is .None {
+                    // They end now, and nobody can go on with them.
+                    let past = [Past { key: o.key.clone(), did: a.did.contains(o.key) || a.past.any({ p => p.did && p.key == o.key }) } for o in a.jobs if o.broke is .Some(_)]
+                    a.past = move past
+                    a.did = []
+                    a.before = .Some(Before { era: a.era, page: a.page, jobs: std.mem.take(mut a.jobs), due: a.due, well: a.well })
+                }
                 a.era = era
                 a.page = 0
                 a.told = .None
@@ -328,6 +358,8 @@ impl ui_host.App<Msg, Act, Job> for Distant {
                 a.waits = false
                 a.told = .None
                 a.jobs = []
+                a.did = []
+                a.past = []
                 a.due = .None
                 a.problems.push("the guest ended: $why")
                 // What it crashed of is still in its database perhaps, so only one that worked gets another chance.
@@ -337,7 +369,20 @@ impl ui_host.App<Msg, Act, Job> for Distant {
         }
     }
 
-    fn wants(a: Self) -> Vec<ui_work.Job<Job>> { [ui_work.Job { key: "${a.era} ${o.key}", cmd: Job { work: o.work.clone(), era: a.era }, after: std.time.nanos(std.num.max(o.after, 0).to_u64()) } for o in a.jobs] }
+    fn wants(a: Self) -> Vec<ui_work.Job<Job>> {
+        let out: Vec<ui_work.Job<Job>> = []
+        for o in a.jobs {
+            let (work, name) = (o.work.clone(), "")
+            if o.broke is .Some(b) {
+                name = o.key.clone()
+                let was: Option<bool> = .None
+                for p in a.past { if p.key == o.key { was = .Some(p.did) } }
+                match was { .Some(true) => continue, .Some(false) => work = b.clone(), .None => () }
+            }
+            out.push(ui_work.Job { key: "${a.era} ${o.key}", cmd: Job { work, era: a.era, key: name }, after: std.time.nanos(std.num.max(o.after, 0).to_u64()), lasts: o.lasts })
+        }
+        out
+    }
 
     fn show(mut a: Self, mut scene: ui_host.Scene) {
         for p in move std.mem.take(mut a.problems) { scene.report(move p) }

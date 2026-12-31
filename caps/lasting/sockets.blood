@@ -63,8 +63,8 @@ pub enum Talk {
     /// Connected, or reconnected. Send again what the other side has to know.
     Open(Line)
     Word(Word)
-    /// The connection was lost. The next attempt starts after `again_ms`.
-    Lost { why: str, again_ms: u64 }
+    /// The connection was lost, `times` times in a row. The next attempt starts after `again_ms`.
+    Lost { why: str, again_ms: u64, times: u64 }
 }
 
 /// Said when the other side has not answered to a ping for so long.
@@ -76,37 +76,40 @@ const ANSWERS_MS: u64 = 10000
 /// Code 1000 ends it with `.Finished`. Codes that report an error of the app or that belong to the server end it with
 /// `.Refused`. After all other codes it reconnects.
 pub fn keep(call: Call, patience: Patience = Patience {}, tell: |Talk| -> bool) -> Over needs { Sockets, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    let failures: u64 = 0
+    let (failures, waited): (u64, u64) = (0, 0)
     loop {
-        let (end, heard) = one_line(call, tell)
-        if heard { failures = 0 }
+        let (end, open) = one_line(call, tell)
+        // One that breaks at once each time is no new beginning, whatever it said first.
+        if open > waited * 1_000_000 { failures = 0 }
         failures += 1
         let why = match move end { .Over(o) => return o, .Broke { why, .. } => why }
         let .Some(ms) = patience.wait(failures, 0, chance()) else { return .Failed { why } }
-        if !tell(.Lost { why, again_ms: ms }) || !rest(ms) { return .Stopped }
+        waited = ms
+        if !tell(.Lost { why, again_ms: ms, times: failures }) || !rest(ms) { return .Stopped }
     }
 }
 
-fn one_line(call: Call, tell: |Talk| -> bool) -> (End, bool) needs { Sockets, std.sys.Clock, std.tasks.Tasks } {
-    let l = match try Sockets.open(call) { .Ok(l) => l, .Err(g) => return (if is_told_to_stop() { .Over(.Stopped) } else { ended(g) }, false) }
-    if !tell(.Open(l)) { Sockets.close(l, 1000, ""); return (.Over(.Stopped), false) }
-    let heard = false
+/// And for how many nanoseconds it was open, 0 if nobody said anything.
+fn one_line(call: Call, tell: |Talk| -> bool) -> (End, u64) needs { Sockets, std.sys.Clock, std.tasks.Tasks } {
+    let l = match try Sockets.open(call) { .Ok(l) => l, .Err(g) => return (if is_told_to_stop() { .Over(.Stopped) } else { ended(g) }, 0) }
+    if !tell(.Open(l)) { Sockets.close(l, 1000, ""); return (.Over(.Stopped), 0) }
+    let (heard, opened) = (false, std.sys.Clock.now())
     let since = std.sys.Clock.now()
     loop {
-        if is_told_to_stop() { Sockets.close(l, 1000, ""); return (.Over(.Stopped), heard) }
+        if is_told_to_stop() { Sockets.close(l, 1000, ""); return (.Over(.Stopped), 0) }
         match try Sockets.hear(l, 100) {
             .Ok(.Some(w)) => {
                 heard = true
-                if !tell(.Word(w)) { Sockets.close(l, 1000, ""); return (.Over(.Stopped), true) }
+                if !tell(.Word(w)) { Sockets.close(l, 1000, ""); return (.Over(.Stopped), 0) }
                 since = std.sys.Clock.now()
             }
             .Ok(.None) => if call.quiet_ms != 0 && std.sys.Clock.now() - since >= call.quiet_ms * 1000000 {
-                if (try Sockets.ping(l, ANSWERS_MS)) is .Err(g) { Sockets.close(l, 1001, ""); return (ended(g), heard) }
+                if (try Sockets.ping(l, ANSWERS_MS)) is .Err(g) { Sockets.close(l, 1001, ""); return (ended(g), if heard { std.sys.Clock.now() - opened } else { 0 }) }
                 // It works, even if nobody has anything to say.
                 heard = true
                 since = std.sys.Clock.now()
             }
-            .Err(g) => { Sockets.close(l, 1001, ""); return (ended(g), heard) }
+            .Err(g) => { Sockets.close(l, 1001, ""); return (ended(g), if heard { std.sys.Clock.now() - opened } else { 0 }) }
         }
     }
 }
