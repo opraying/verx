@@ -22,6 +22,12 @@ final class Touch: XCTestCase {
             case "swipe": at(w[1], w[2]).press(forDuration: 0.02, thenDragTo: at(w[3], w[4]), withVelocity: .fast, thenHoldForDuration: 0)
             // What the system shows for the first time takes some seconds.
             case "find": let e = app.descendants(matching: .any)[rest].firstMatch; _ = e.waitForExistence(timeout: 20); e.tap()
+            // The same on what VoiceOver calls so, wherever it is: a long press, two taps, and aside to the left.
+            case "hold_on": app.descendants(matching: .any)[rest].firstMatch.press(forDuration: 1.2)
+            case "twice": app.descendants(matching: .any)[rest].firstMatch.doubleTap()
+            case "aside":
+                let e = app.descendants(matching: .any)[rest].firstMatch, from = e.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: 0.5))
+                from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: -110, dy: 0)))
             case "part": app.descendants(matching: .image).matching(NSPredicate(format: "label BEGINSWITH %@", rest)).firstMatch.tap()
             // The questions of the system belong to another program. Any other step would say no to them first.
             case "answer": XCUIApplication(bundleIdentifier: "com.apple.springboard").buttons[rest].firstMatch.tap()

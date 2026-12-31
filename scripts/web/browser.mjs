@@ -44,6 +44,8 @@ const WITHOUT = process.env.WITHOUT !== 'new' ? null : `${DROPS}; ${PLACES}; { c
   self.Worker = function (url, how) { return new Was(URL.createObjectURL(new Blob(['import ' + JSON.stringify(first) + '; import ' + JSON.stringify(new URL(url, location.href).href)], { type: 'text/javascript' })), { ...how, type: 'module' }) } }`
 
 const PATIENCE = 60_000
+/** What a test ends with if Chrome itself fell over, for `scripts/web.py`. */
+const CHROME_FELL = 3
 export async function open(url, scratch, { width = 1200, height = 800, touch = false, profile: own } = {}) {
   const notes = resolve(scratch, 'browsers')
   mkdirSync(notes, { recursive: true })
@@ -56,7 +58,7 @@ export async function open(url, scratch, { width = 1200, height = 800, touch = f
   const waiting = new Map(), gone = new Promise(done => { chrome.on('exit', done); chrome.on('error', done) })
   if (chrome.pid) writeFileSync(note, JSON.stringify({ node: process.pid, chrome: chrome.pid, profile }))
   // Nobody waits for an answer that cannot come.
-  gone.then(() => { for (const [, badly] of waiting.values()) badly(new Error('the browser is gone')); waiting.clear() })
+  gone.then(() => { for (const { badly } of waiting.values()) badly(new Error('the browser is gone')); waiting.clear() })
   const close = async () => {
     // Asked first: a profile that is opened again has to be written to the end.
     chrome.kill()
@@ -71,26 +73,35 @@ export async function open(url, scratch, { width = 1200, height = 800, touch = f
       chrome.stderr.on('data', d => { said += d; const m = /ws:\/\/\S+/.exec(said); if (m) found(m[0]) })
       setTimeout(() => not(new Error('Chrome does not start: ' + said)), 20000).unref()
     })
-    const line = new WebSocket(address), logs = [], hears = new Map()
+    // `at`: which page each session is of. `died`: what those ended of whose process is gone.
+    const line = new WebSocket(address), logs = [], hears = new Map(), at = new Map(), died = new Map()
     await new Promise((done, not) => { line.onopen = done; line.onerror = () => not(new Error('Chrome does not answer')) })
     let last = 0
     line.onmessage = m => {
       const d = JSON.parse(m.data)
-      if (d.id) { if (!waiting.has(d.id)) return; const [well, badly] = waiting.get(d.id); waiting.delete(d.id); d.error ? badly(new Error(d.error.message)) : well(d.result) }
+      if (d.id) { if (!waiting.has(d.id)) return; const { well, badly } = waiting.get(d.id); waiting.delete(d.id); d.error ? badly(new Error(d.error.message)) : well(d.result) }
       else if (hears.has(d.method)) hears.get(d.method)(d.params)
       else if (d.method === 'Runtime.consoleAPICalled' && ['error', 'warning'].includes(d.params.type)) logs.push(d.params.args.map(a => a.value ?? a.description).join(' '))
       else if (d.method === 'Runtime.exceptionThrown') logs.push(d.params.exceptionDetails.exception?.description ?? d.params.exceptionDetails.text)
-      else if (d.method === 'Inspector.targetCrashed') logs.push('the page crashed')
+      // Nobody answers for it any more, and what was asked would only wait. `errorCode` is the signal or what Chrome ended it with.
+      else if (d.method === 'Target.targetCrashed') {
+        const { targetId, status, errorCode } = d.params, why = `the process of the page is gone: ${status} ${errorCode}`
+        logs.push(why); died.set(targetId, why)
+        for (const [id, w] of waiting) if (at.get(w.sessionId) === targetId) { waiting.delete(id); w.badly(Object.assign(new Error(why), { hangs: true })) }
+      }
       else if (d.method === 'Log.entryAdded' && ['error', 'warning'].includes(d.params.entry.level)) logs.push(d.params.entry.text + (d.params.entry.url ? ` ${d.params.entry.url}` : ''))
     }
-    const ask = (sessionId, method, params = {}) => new Promise((well, badly) => { if (chrome.exitCode !== null || chrome.signalCode !== null) return badly(new Error('the browser is gone')); const id = ++last
+    const ask = (sessionId, method, params = {}) => new Promise((well, badly) => { if (chrome.exitCode !== null || chrome.signalCode !== null) return badly(new Error('the browser is gone')); const id = ++last, why = died.get(at.get(sessionId))
+      if (why) return badly(Object.assign(new Error(why), { hangs: true }))
       // One that hangs would hold up all that waits for its turn on this machine.
-      const late = setTimeout(() => { if (waiting.delete(id)) badly(Object.assign(new Error(`no answer to ${method} in ${PATIENCE / 1000} s`), { hangs: true })) }, PATIENCE), ends = f => x => { clearTimeout(late); f(x) }
-      waiting.set(id, [ends(well), ends(badly)]); line.send(JSON.stringify({ id, method, params, sessionId })) })
-    /** Another page in the same browser, which has the same files. `logs` are those of all of them. */
-    const tab = async url => {
-      const { targetId } = await ask(undefined, 'Target.createTarget', { url: 'about:blank' })
+      const late = setTimeout(() => { if (waiting.delete(id)) badly(Object.assign(new Error(`no answer to ${method} in ${PATIENCE / 1000} s: ${JSON.stringify(params).slice(0, 300)}`), { hangs: true })) }, PATIENCE), ends = f => x => { clearTimeout(late); f(x) }
+      waiting.set(id, { well: ends(well), badly: ends(badly), sessionId }); line.send(JSON.stringify({ id, method, params, sessionId })) })
+    /** Another page in the same browser, which has the same files. `logs` are those of all of them. It hides the one before, and Chrome gives a hidden page the lowest priority there is: on a machine that is busy
+     *  it may not answer for minutes. `beside`: in a window of its own, and both are seen. */
+    const tab = async (url, { beside = false } = {}) => {
+      const { targetId } = await ask(undefined, 'Target.createTarget', { url: 'about:blank', newWindow: beside })
       const { sessionId } = await ask(undefined, 'Target.attachToTarget', { targetId, flatten: true }), tell = (method, params) => ask(sessionId, method, params)
+      at.set(sessionId, targetId)
       for (const part of ['Page', 'Runtime', 'Log', 'Inspector']) await tell(part + '.enable')
       await tell('Emulation.setDeviceMetricsOverride', { width, height, deviceScaleFactor: 2, mobile: touch })
       if (touch) await tell('Emulation.setTouchEmulationEnabled', { enabled: true })
@@ -134,8 +145,9 @@ export async function open(url, scratch, { width = 1200, height = 800, touch = f
       await tell('Page.navigate', { url })
       /** `f` gets what the browser says by itself with that name, until it is told null. */
       const hear = (method, f) => { if (f) hears.set(method, f); else hears.delete(method) }
-      return { js, until, shot, press, reload, mouse, tell, hear, logs, close, tab, leave: () => ask(undefined, 'Target.closeTarget', { targetId }) }
+      return { js, until, shot, press, reload, mouse, tell, hear, logs, close, tab, died, leave: () => ask(undefined, 'Target.closeTarget', { targetId }) }
     }
+    await ask(undefined, 'Target.setDiscoverTargets', { discover: true })
     return await tab(url)
   } catch (e) { await close(); throw e }
 }
@@ -171,5 +183,7 @@ export async function run(b, tests, folder, nowhere = [], known = () => false) {
     const said = new Set(b.logs.filter(l => !meant(l) && !known(l)))
     if (said.size) { bad++; console.log('BAD  the console\n     ' + [...said].slice(0, 5).join('\n     ')) }
   } finally { await b.close() }
-  process.exit(bad ? 1 : 0)
+  // Chrome 148 reads a null pointer when a page goes while a thread of it is in `FileSystemSyncAccessHandle.write`, also with a page of three lines and nothing of ours. Only as an older browser do we
+  // write that way in it. `scripts/web.py` then runs all of them once more.
+  process.exit(!bad ? 0 : WITHOUT && [...b.died.values()].some(why => why.endsWith('crashed 11')) ? CHROME_FELL : 1)
 }

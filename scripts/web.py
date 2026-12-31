@@ -388,6 +388,10 @@ def server_of(app):
     return program
 
 
+# What a test in a browser ends with then, as in scripts/web/browser.mjs.
+CHROME_FELL = 3
+
+
 def test(half=None):
     # One that fails says nothing of the others, and they are run all the same.
     failed, took = [], []
@@ -397,10 +401,14 @@ def test(half=None):
         if half and lacks != (half == 'without'):
             return
         began = time.monotonic()
-        try:
-            run(*words)
-        except pack.Wrong as e:
-            failed.append(str(e))
+        ended = subprocess.run(words, cwd=ROOT).returncode
+        # A mistake of Chrome that no page can keep from: scripts/web/browser.mjs, at its end. On a busy machine one of four fell so, and three in a row are not taken for that.
+        for _ in range(2):
+            if ended == CHROME_FELL:
+                print('web: Chrome itself fell over, so once more from the beginning: ' + ' '.join(words), flush=True)
+                ended = subprocess.run(words, cwd=ROOT).returncode
+        if ended:
+            failed.append('failed: ' + ' '.join(words))
         took.append((time.monotonic() - began, ('WITHOUT=new ' if lacks else '') + next(w for w in words if w.endswith('.mjs')).split('/')[-1]))
 
     program, out = server_of('stories'), build('stories', ['/', '/story/3'])
