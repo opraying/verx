@@ -60,6 +60,8 @@ interface Pan {
   waits: number, asks: boolean
   /** It rested, and whether it went away since. */
   lifted: boolean, went: boolean
+  /** What scrolls the same way between the finger and it. As long as one of these can go on, the finger is its. */
+  within: Element[]
   cursor: string, frame: number, then: number
 }
 interface Swipe { uid: bigint | null, box: [number, number], at: [number, number], track: Track, timer: number, last: number, fades: number, done: boolean, rolls: boolean }
@@ -69,6 +71,12 @@ export const over = (e: Element, across: boolean) => {
   if (across ? e.scrollWidth <= e.clientWidth + ROOM : e.scrollHeight <= e.clientHeight + ROOM) return false
   const s = getComputedStyle(e)
   return /auto|scroll/.test(across ? s.overflowX : s.overflowY)
+}
+/** Whether `e`, which scrolls, can follow a finger that goes by `way`. */
+const goesOn = (e: Element, across: boolean, way: number) => {
+  // From right to left it counts down from 0.
+  const at = across && getComputedStyle(e).direction === 'rtl' ? e.scrollLeft + e.scrollWidth - e.clientWidth : across ? e.scrollLeft : e.scrollTop
+  return way > 0 ? at > ROOM : (across ? e.scrollWidth - e.clientWidth : e.scrollHeight - e.clientHeight) - at > ROOM
 }
 /** Around `e`, itself first, as far as the finger in it may scroll. */
 export function* around(e: Element | null, root: Element) { for (; e && e !== root; e = e.parentElement) { yield e; if (e instanceof HTMLElement && e.popover) return } }
@@ -109,12 +117,13 @@ export class Drags {
     this.#drawn = e.target.closest('svg.canvas, canvas') !== null
     // A text that says so is selected, wherever it is.
     if (!touch && getComputedStyle(e.target).userSelect === 'text') return
-    let across = false, down = false
+    const across: Element[] = [], down: Element[] = []
     for (const at of around(e.target, dom.root)) {
       const own = dom.specOf(at), grip = own?.uid && dom.at.get(own.uid) === at ? gripOf(own.node) : null
-      if (!grip || grip.mouse && touch) { if (touch) { across ||= over(at, true); down ||= over(at, false) } continue }
-      // What scrolls between the finger and what it would drag comes first.
-      if (!grip.rests && (across && grip.axis !== 'Vertical' || down && grip.axis !== 'Horizontal')) return
+      if (!grip || grip.mouse && touch) { if (touch) { if (over(at, true)) across.push(at); if (over(at, false)) down.push(at) } continue }
+      // What scrolls between the finger and what it would drag comes first. Of what goes any way nobody can tell which of the two is meant.
+      if (!grip.rests && grip.axis === 'Any' && across.length + down.length) return
+      const within = grip.rests ? [] : grip.axis === 'Horizontal' ? across : down
       if (own!.node!.props.disabled) return
       const box = at.getBoundingClientRect(), way = wayOf(grip), belts: Belt[] = []
       const outer = [...around(at.parentElement, dom.root)]
@@ -124,7 +133,7 @@ export class Drags {
       }
       const p: Pan = this.#pan = {
         uid: own!.uid!, id: e.pointerId, grip, touch, x: e.clientX, y: e.clientY, left: box.left, top: box.top, at: [e.clientX, e.clientY], track: new Track(e.clientX, e.clientY, e.timeStamp), on: false, belts,
-        since: e.timeStamp, waits: 0, asks: touch && !grip.rests && way !== 'Any' && outer.some(v => v.classList.contains('scroll') && /auto|scroll/.test(way === 'Horizontal' ? getComputedStyle(v).overflowY : getComputedStyle(v).overflowX)),
+        since: e.timeStamp, waits: 0, within, asks: within.length > 0 || touch && !grip.rests && way !== 'Any' && outer.some(v => v.classList.contains('scroll') && /auto|scroll/.test(way === 'Horizontal' ? getComputedStyle(v).overflowY : getComputedStyle(v).overflowX)),
         lifted: false, went: false, cursor: getComputedStyle(e.target).cursor, frame: 0, then: 0,
       }
       if (touch && grip.rests) p.waits = setTimeout(() => this.#lift(p), RESTS)
@@ -148,6 +157,9 @@ export class Drags {
       if (far < TELLS) return false
       // It goes the other way: that scrolls, and this was never touched.
       if ((wayOf(p.grip) === 'Horizontal') !== (Math.abs(dx) >= Math.abs(dy))) { this.#drop(); return false }
+      // What is under the finger has somewhere to go that way. At its end the finger drags what is around it, as a sheet is pulled down by its content.
+      const flat = wayOf(p.grip) === 'Horizontal'
+      if (p.within.some(v => goesOn(v, flat, flat ? dx : dy))) { this.#drop(); return false }
       p.asks = false
       if (p.grip.threshold <= 0 && p.grip.axis === 'Any') this.#start(p)
     }

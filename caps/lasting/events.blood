@@ -7,8 +7,8 @@ pub enum News {
     Open
     /// An event from the server.
     Event(http.SseEvent)
-    /// The connection was lost. The next attempt starts after `again_ms`.
-    Lost { why: str, again_ms: u64 }
+    /// The connection was lost, `times` times in a row. The next attempt starts after `again_ms`.
+    Lost { why: str, again_ms: u64, times: u64 }
 }
 
 /// Why a connection ended for good.
@@ -37,39 +37,45 @@ pub fn follow(move req: http.ClientRequest, patience: Patience = Patience {}, fr
     req.headers.set("Cache-Control", "no-store") ?? ()
     let last = from.clone()
     let asked: u64 = 0
-    let failures: u64 = 0
+    let (failures, waited): (u64, u64) = (0, 0)
     loop {
         if last.is_empty() { req.headers.remove("Last-Event-ID") } else { req.headers.set("Last-Event-ID", last) ?? () }
-        let (end, heard) = once(req, mut last, mut asked, tell)
-        if heard { failures = 0 }
+        let (end, came) = once(req, mut last, mut asked, tell)
+        // One that breaks at once each time, after the same words, is no new beginning.
+        match came { .Further => failures = 0, .Same(open) => if open > waited * 1_000_000 { failures = 0 }, .Nothing => () }
         failures += 1
         let (why, least) = match move end { .Over(o) => return o, .Broke { why, least_ms } => (why, least_ms) }
         let .Some(ms) = patience.wait(failures, std.num.max<u64>(least, asked), chance()) else { return .Failed { why } }
-        if !tell(.Lost { why, again_ms: ms }) || !rest(ms) { return .Stopped }
+        waited = ms
+        if !tell(.Lost { why, again_ms: ms, times: failures }) || !rest(ms) { return .Stopped }
     }
 }
 
 enum End { Over(Over), Broke { why: str, least_ms: u64 } }
 
-/// One connection, and whether it brought anything.
-fn once(req: http.ClientRequest, mut last: str, mut asked: u64, tell: |News| -> bool) -> (End, bool) needs { http.Client, std.tasks.Tasks } {
+/// What a connection brought. `Further`: events after which the next one goes on, or it was ended in peace.
+/// `Same`: only what may have come before, on a line that was open for so many nanoseconds.
+enum Came { Nothing, Same(u64), Further }
+
+/// One connection.
+fn once(req: http.ClientRequest, mut last: str, mut asked: u64, tell: |News| -> bool) -> (End, Came) needs { http.Client, std.sys.Clock, std.tasks.Tasks } {
     let (status, headers, body) = match try http.Client.open(req) {
         .Ok(o) => http.OpenedResponse.into_parts(move o)
-        .Err(e) => return (failed(e), false)
+        .Err(e) => return (failed(e), .Nothing)
     }
     defer http.Client.close_body_quiet(move body)
-    if status == 204 { return (.Over(.Finished), false) }
-    if http.is_retryable_status(status) { return (.Broke { why: "The server answers $status", least_ms: later(headers) }, false) }
+    if status == 204 { return (.Over(.Finished), .Nothing) }
+    if http.is_retryable_status(status) { return (.Broke { why: "The server answers $status", least_ms: later(headers) }, .Nothing) }
     let kind = std.text.lower(headers.get("Content-Type") ?? "")
-    if status != 200 { return (.Over(.Refused { status, why: "The server answers $status" }), false) }
-    if !kind.starts_with("text/event-stream") { return (.Over(.Refused { status, why: "These are no events but ${if kind.is_empty() { "something without a name" } else { kind }}" }), false) }
-    if !tell(.Open) { return (.Over(.Stopped), false) }
+    if status != 200 { return (.Over(.Refused { status, why: "The server answers $status" }), .Nothing) }
+    if !kind.starts_with("text/event-stream") { return (.Over(.Refused { status, why: "These are no events but ${if kind.is_empty() { "something without a name" } else { kind }}" }), .Nothing) }
+    if !tell(.Open) { return (.Over(.Stopped), .Nothing) }
     let words = http.SseParser.new()
     words.last_id = last.clone()
-    let heard = false
+    let (heard, first, since) = (false, last.clone(), std.sys.Clock.now())
     loop {
-        if is_told_to_stop() { return (.Over(.Stopped), heard) }
-        let c = match try http.Client.read_body(mut body, 65536) { .Ok(c) => c, .Err(e) => return (cut(e, req.method.is_idempotent()), heard) }
+        if is_told_to_stop() { return (.Over(.Stopped), .Nothing) }
+        let c = match try http.Client.read_body(mut body, 65536) { .Ok(c) => c, .Err(e) => return (cut(e, req.method.is_idempotent()), if last != first { .Further } else if heard { .Same(std.sys.Clock.now() - since) } else { .Nothing }) }
         let at: u64 = 0
         loop {
             // What cannot be read is left out: the parser goes on with the next line.
@@ -78,11 +84,11 @@ fn once(req: http.ClientRequest, mut last: str, mut asked: u64, tell: |News| -> 
             let .Some(e) = found else { break }
             heard = true
             last = words.last_id.clone()
-            if !tell(.Event(e)) { return (.Over(.Stopped), true) }
+            if !tell(.Event(e)) { return (.Over(.Stopped), .Nothing) }
         }
         if c.done {
             let why = "The server has ended it"
-            return (if req.method.is_idempotent() { .Broke { why, least_ms: 0 } } else { .Over(.Finished) }, heard)
+            return (if req.method.is_idempotent() { .Broke { why, least_ms: 0 } } else { .Over(.Finished) }, if heard { .Further } else { .Nothing })
         }
     }
 }
