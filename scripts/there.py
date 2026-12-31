@@ -29,7 +29,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RSYNC = next((p for p in ("/opt/homebrew/bin/rsync", "/usr/local/bin/rsync") if os.path.exists(p)), "rsync")
 SSH = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=15", "-o", "LogLevel=ERROR"]
 #: Not sent, and not deleted there.
-KEPT = [".git", ".scratch/", ".blood/", "__pycache__/", ".DS_Store", "/blood-src/", "/scratchpad/", "node_modules/"]
+KEPT = [".git", ".scratch/", ".blood/", ".verx/", "__pycache__/", ".DS_Store", "/blood-src/", "/scratchpad/", "node_modules/"]
 
 
 def host():
