@@ -1227,9 +1227,9 @@ export function takeWebgpuFrame(r: Reader): WebgpuFrame { return { owner: r.u64(
 export function putWebgpuFrame(w: Writer, x: WebgpuFrame) { w.u64(x.owner); w.many(x.setup, x => putWebgpuOp(w, x)); w.many(x.commands, x => putWebgpuCommand(w, x)); w.bool(x.going); w.bool(x.opaque) }
 
 // guest_ui.Order
-export interface GuestUiOrder { key: string, work: Uint8Array, after: bigint, lasts: boolean }
-export function takeGuestUiOrder(r: Reader): GuestUiOrder { return { key: r.str(), work: r.bytes(), after: r.i64(), lasts: r.bool() } }
-export function putGuestUiOrder(w: Writer, x: GuestUiOrder) { w.str(x.key); w.bytes(x.work); w.i64(x.after); w.bool(x.lasts) }
+export interface GuestUiOrder { key: string, work: Uint8Array, after: bigint, lasts: boolean, broke: Uint8Array | null }
+export function takeGuestUiOrder(r: Reader): GuestUiOrder { return { key: r.str(), work: r.bytes(), after: r.i64(), lasts: r.bool(), broke: r.maybe(() => r.bytes()) } }
+export function putGuestUiOrder(w: Writer, x: GuestUiOrder) { w.str(x.key); w.bytes(x.work); w.i64(x.after); w.bool(x.lasts); w.maybe(x.broke, x => w.bytes(x)) }
 
 // ui_host.Feel
 const namesUiHostFeel = ['Selection', 'Tap', 'Success', 'Warning', 'Failure'] as const
@@ -2526,7 +2526,7 @@ export interface GuestUiPages {
 }
 export function answersGuestUiPages(s: GuestUiPages): Array<Answers> {
   return [
-    { id: 0xe230fcb522f1feb7n, name: 'guest_ui.Pages.call', answer: (r, beside) => { const a = [takeGuestUiCall(r)] as const; return told(() => s.call(...a), (w, x) => putGuestUiSaid(w, x)) } },
+    { id: 0x3c407197e22e08f0n, name: 'guest_ui.Pages.call', answer: (r, beside) => { const a = [takeGuestUiCall(r)] as const; return told(() => s.call(...a), (w, x) => putGuestUiSaid(w, x)) } },
     { id: 0x83630cf490e17cefn, name: 'guest_ui.Pages.say', answer: (r, beside) => { const a = [r.bytes()] as const; return told(() => s.say(...a), (w, x) => w.bool(x)) } },
   ]
 }

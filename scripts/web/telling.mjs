@@ -11,6 +11,7 @@ const module = new WebAssembly.Module(readFileSync(file)), sleep = ms => new Pro
 
 if (how === 'window') {
   const { spawn } = await import('node:child_process'), code = await new Promise(done => spawn(plain, [file, at], { stdio: 'inherit' }).on('close', done))
+  console.log(`     asked for words ${server.now.words} times`)
   process.exit(code ?? 1)
 }
 
@@ -31,7 +32,7 @@ const sight = { around, holds_boxes: true, seen: [], berths: [], selections: [],
 class Page {
   static async open() { const p = new Page(); p.guest = await Guest.start(module, null, answers); p.turn({ is: 'Look' }); return p }
   static last = 0
-  number = 0n; text = ''; jobs = new Map(); said = 0; again = 0
+  number = 0n; text = ''; jobs = new Map(); broke = new Map(); said = 0; again = 0
   /** Set to hold back what was heard, as an app that is slow. */
   holds = false; held = []
   turn(poke) {
@@ -40,12 +41,14 @@ class Page {
     this.number = f.page
     if (f.tree_2) this.text = /last .*?\./.exec(new TextDecoder().decode(f.tree_2))?.[0] ?? this.text
     for (const [key, id] of this.jobs) if (!f.jobs.some(j => j.key === key)) { this.jobs.delete(key); tell({ stop: id }) }
-    for (const j of f.jobs) if (!this.jobs.has(j.key)) { this.jobs.set(j.key, ++Page.last); tell({ id: Page.last, work: j.work, lasts: j.lasts }) }
+    for (const j of f.jobs) if (!this.jobs.has(j.key)) { this.jobs.set(j.key, ++Page.last); this.broke.set(j.key, j.broke); tell({ id: Page.last, work: j.work, lasts: j.lasts, once: j.broke !== null }) }
   }
   on(way) { const w = new Writer(); w.tag(0); w.str(way); this.turn({ is: 'Worked', 0: w.done() }) }
   hears(m) {
     if (m.failed) { this.failed = m.failed; return }
     if (m.id === undefined || ![...this.jobs.values()].includes(m.id)) return
+    const key = [...this.jobs].find(([, id]) => id === m.id)[0], broke = this.broke.get(key)
+    if (m.again && broke) { this.again++; this.jobs.set(key, ++Page.last); tell({ id: Page.last, work: broke, lasts: false }); return }
     if (m.again) { this.again++; for (const [key, id] of this.jobs) if (id === m.id) this.jobs.delete(key); this.turn({ is: 'Look' }); return }
     if (m.said) {
       this.said++
@@ -99,6 +102,23 @@ const tests = {
     await p.until('all of them', () => p.text.includes('ended finished'))
     assert.equal(p.text, `last ${ALL}, wrong 0, ended finished.`)
     assert(server.now.asked.length > 7)
+    p.on('')
+  },
+  async 'a line that breaks at once each time is given up'() {
+    const p = page = await Page.open()
+    p.on(`follow ${at}/stuck`)
+    await p.until('its end', () => p.text.includes('ended failed'))
+    assert.equal(server.now.stuck, 5)
+    p.on('')
+  },
+  async 'an answer that is too long to be told all of it again is not asked for twice'() {
+    const p = page = await Page.open()
+    server.now.words = 0
+    p.on(`words ${at}/words?n=200&ms=1&pad=50000`)
+    await p.until('its end', () => /ended \w/.test(p.text))
+    const last = Number(/last (\d+)/.exec(p.text)[1])
+    assert(how === 'old' ? p.text.endsWith('wrong 0, ended broke.') && last > 20 && last < 200 : p.text === 'last 200, wrong 0, ended finished.', p.text)
+    assert.equal(server.now.words, 1)
     p.on('')
   },
   async 'a line that says nothing is closed when nobody wants it, and one that is refused says so'() {

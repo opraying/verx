@@ -7,7 +7,7 @@ const TYPES = { html: 'text/html', js: 'text/javascript', wasm: 'application/was
 export const ALL = 300
 /** With the files of `folder` besides. `open`: how many lines are open now; `asked`: with which number each came to `/feed`; `quiet`: to `/quiet`, which says one thing and no more. */
 export async function serve(folder = null) {
-  const now = { open: 0, asked: [], quiet: [], steady: [], bad: 0, words: 0, sent: 0 }
+  const now = { open: 0, asked: [], quiet: [], steady: [], bad: 0, words: 0, sent: 0, stuck: 0 }
   const server = createServer((q, a) => {
     const url = new URL(q.url, 'http://x'), from = Number(q.headers['last-event-id'] ?? 0)
     // The page is at another site for a browser, and node does not ask.
@@ -22,13 +22,19 @@ export async function serve(folder = null) {
       for (let n = from + 1; n <= to; n++) a.write(`id: ${n}\ndata: ${n}\n\n`)
       if (now.asked.length % 2) a.write(`id: ${to + 1}\ndata: ${to}`)
       setTimeout(() => a.destroy(), 5)
+    } else if (url.pathname === '/stuck') {
+      // The same mistake each time.
+      now.stuck++
+      events()
+      a.write('data: 1\n\n')
+      setTimeout(() => a.destroy(), 1)
     } else if (url.pathname === '/words') {
       now.words++
       events()
       // As an AI answers: a few letters at a time.
-      const all = Number(url.searchParams.get('n')), ms = Number(url.searchParams.get('ms'))
+      const all = Number(url.searchParams.get('n')), ms = Number(url.searchParams.get('ms')), pad = `:${' '.repeat(Number(url.searchParams.get('pad') ?? 0))}\n`
       let n = 0
-      const timer = setInterval(() => { if (n === all) { clearInterval(timer); a.end(); return } now.sent = ++n; a.write(`data: ${n}\n\n`) }, ms)
+      const timer = setInterval(() => { if (n === all) { clearInterval(timer); a.end(); return } now.sent = ++n; a.write(`${pad}data: ${n}\n\n`) }, ms)
       a.on('close', () => clearInterval(timer))
     } else if (url.pathname === '/quiet') { now.quiet.push(from); events(); if (!from) a.write('id: 1\ndata: 1\n\n') }
     else if (url.pathname === '/away') { a.writeHead(302, { location: url.searchParams.get('to') }); a.end() }

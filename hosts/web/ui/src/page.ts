@@ -128,7 +128,7 @@ export class Page {
   readonly #keyboard: Keyboard
   readonly history: History
   chords: UiHostChord[] = []
-  readonly #waiting = new Map<number, { key: string | null, lasts: boolean }>()
+  readonly #waiting = new Map<number, { key: string | null, lasts: boolean, broke: Uint8Array | null }>()
   /** The work that waits until the app has what it said. */
   #saying: number[] = []
   /** The browser keeps the page for the way back, and nobody is there. */
@@ -572,7 +572,7 @@ export class Page {
       if (this.#jobs.has(j.key) || j.lasts && this.#away) continue
       const said = this.#late.about(j.key)
       if (said || this.#late.does(j.key)) { this.#jobs.set(j.key, 0); this.#served.set(j.key, j.work); if (said) this.#came(said) }
-      else this.#jobs.set(j.key, setTimeout(() => this.#ask(j.work, j.key, j.lasts), Number(j.after) / 1e6))
+      else this.#jobs.set(j.key, setTimeout(() => this.#ask(j.work, j.key, j.lasts, j.broke), Number(j.after) / 1e6))
     }
     for (const w of f.once) this.#ask(w, null)
     for (const w of f.wishes) {
@@ -607,13 +607,14 @@ export class Page {
     else console.warn(`"${id}" is no list, so it has no rows to scroll to`)
   }
 
-  #ask(work: Uint8Array, key: string | null, lasts = false) {
-    this.#waiting.set(++this.#asked, { key, lasts })
-    this.#work.tell({ id: this.#asked, work, lasts })
+  /** `broke`: it must not be asked twice, and this is done in its place if it was broken off. */
+  #ask(work: Uint8Array, key: string | null, lasts = false, broke: Uint8Array | null = null) {
+    this.#waiting.set(++this.#asked, { key, lasts, broke })
+    this.#work.tell({ id: this.#asked, work, lasts, once: broke !== null })
   }
-  /** Stops what the app wants for as long as it wants it, or of that what lasts alone. If it has another turn it is asked, and it begins anew. What is done once, such as saving, goes on. */
+  /** Stops what the app wants for as long as it wants it, or of that only what lasts and can begin anew. If it has another turn it is asked, and it begins anew. What is done once, such as saving, goes on. */
   #stops(lasting = false) {
-    for (const [id, { key, lasts }] of this.#waiting) if (key !== null && (lasts || !lasting)) { this.#waiting.delete(id); this.#jobs.delete(key); this.#work.tell({ stop: id }) }
+    for (const [id, { key, lasts, broke }] of this.#waiting) if (key !== null && (lasts && !broke || !lasting)) { this.#waiting.delete(id); this.#jobs.delete(key); this.#work.tell({ stop: id }) }
     this.#saying = this.#saying.filter(id => this.#waiting.has(id))
     if (!lasting) { for (const timer of this.#jobs.values()) clearTimeout(timer); this.#jobs.clear() }
   }
@@ -623,8 +624,9 @@ export class Page {
     // It was stopped, and answered before it heard that.
     if (!this.#waiting.has(m.id)) return
     if (m.said) { this.#saying.push(m.id); this.poke({ is: 'Worked', 0: m.said }); return }
-    const { key } = this.#waiting.get(m.id)!
+    const { key, broke } = this.#waiting.get(m.id)!
     this.#waiting.delete(m.id)
+    if (m.again && broke) { this.#ask(broke, key); return }
     // The app is asked what it wants now: the same from where it is by this time.
     if (m.again) { if (key !== null) this.#jobs.delete(key); this.poke({ is: 'Look' }); return }
     if (m.failed) this.#failed(`work ${key ?? ''}: ${m.failed}`)

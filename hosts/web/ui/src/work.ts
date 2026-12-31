@@ -24,7 +24,9 @@ const MOST = 4
 /** Work that lasts, in a browser where Wasm cannot stand still: after so many answers, or bytes of them, it begins anew from what the app has. Ten times as many if it said nothing yet, for then it
  *  may not have come to it. */
 const MOST_HEARD = 1000, MOST_HEARD_BYTES = 1 << 22
-interface Lane { going: number, waiting: Array<{ id: number, work: Uint8Array }> }
+/** What must not be asked twice is told all of it again for much longer, for the user loses the answer. Then it is over: by so many answers each new word takes 10 ms and more. */
+const MOST_ONCE = 10_000
+interface Lane { going: number, waiting: Array<{ id: number, work: Uint8Array, once?: boolean }> }
 const usual: Lane = { going: 0, waiting: [] }, lasting: Lane = { going: 0, waiting: [] }
 let module: WebAssembly.Module, rest: Rest | null = null
 /** The folder of the app: at another site than the page if that is somebody else's. */
@@ -49,7 +51,7 @@ async function start(): Promise<Worker> {
   return { guest: await Guest.start(module, rest, answers(asks, says), true), asks, says }
 }
 
-async function perform(id: number, work: Uint8Array, lane: Lane) {
+async function perform(id: number, work: Uint8Array, lane: Lane, once = false) {
   lane.going++
   let stopped = false, told = false, asks: Worker['asks'] | undefined
   const stop = new Promise<never>((_, not) => busy.set(id, { stop: () => { stopped = true; heard(id, false); asks?.end(); not(new Error('stopped')) } }))
@@ -59,7 +61,7 @@ async function perform(id: number, work: Uint8Array, lane: Lane) {
     asks = w.asks
     if (stopped) { idle.push(w); return }
     w.says.to = msg => stopped ? Promise.resolve(false) : new Promise(done => { said.set(id, has => { told ||= has; done(has) }); self.postMessage({ id, said: msg }) })
-    const answer = await Promise.race([w.guest.work(work, lane === lasting ? (n, size) => Math.max(n / MOST_HEARD, size / MOST_HEARD_BYTES) >= (told ? 1 : 10) : undefined), stop])
+    const answer = await Promise.race([w.guest.work(work, once ? (n, size) => n >= MOST_ONCE || size >= MOST_HEARD_BYTES : lane === lasting ? (n, size) => Math.max(n / MOST_HEARD, size / MOST_HEARD_BYTES) >= (told ? 1 : 10) : undefined), stop])
     // What it left open is closed.
     asks.end()
     idle.push(w)
@@ -70,7 +72,7 @@ async function perform(id: number, work: Uint8Array, lane: Lane) {
     if (!stopped) self.postMessage(e instanceof Anew ? { id, again: true } : { id, failed: String(e) })
   } finally { busy.delete(id); lane.going--; next() }
 }
-function next() { for (const lane of [usual, lasting]) while (lane.going < MOST && lane.waiting.length) { const { id, work } = lane.waiting.shift()!; void perform(id, work, lane) } }
+function next() { for (const lane of [usual, lasting]) while (lane.going < MOST && lane.waiting.length) { const { id, work, once } = lane.waiting.shift()!; void perform(id, work, lane, once) } }
 
 /** The guests that begin for the page and go there: `scout.ts`. */
 let scouts: Record<Who, { rest: Rest | null, guest: Promise<Guest> }> | null = null, turn: Promise<unknown> = Promise.resolve(), kitRest: Rest | null = null
@@ -96,7 +98,7 @@ async function ask(n: number, who: Who, bytes: Uint8Array | null) {
   } catch (e) { say({ scouted: n, failed: e instanceof Error ? e.message : String(e) }) }
 }
 
-self.onmessage = (e: MessageEvent<{ kit: WebAssembly.Module, url: string, origin: number } | { scout: number, who: Who, bytes: Uint8Array | null } | { module: WebAssembly.Module, url: string, goal: string, reads: string } | { part: number, of: WebAssembly.Module, kit?: boolean } | { bring: string, priority: 'high' | 'low' } | { id: number, work: Uint8Array, lasts: boolean } | { stop: number } | { heard: number }>) => {
+self.onmessage = (e: MessageEvent<{ kit: WebAssembly.Module, url: string, origin: number } | { scout: number, who: Who, bytes: Uint8Array | null } | { module: WebAssembly.Module, url: string, goal: string, reads: string } | { part: number, of: WebAssembly.Module, kit?: boolean } | { bring: string, priority: 'high' | 'low' } | { id: number, work: Uint8Array, lasts: boolean, once?: boolean } | { stop: number } | { heard: number }>) => {
   const m = e.data
   if ('module' in m) { module = m.module; prefer(m.reads); rest = Rest.of(module, m.url, m.goal); if (rest) rest.asks = part => self.postMessage({ wants: part }); return }
   if ('bring' in m) { brought(m.bring, m.priority).catch(() => null).then(of => self.postMessage({ brought: m.bring, of })); return }
