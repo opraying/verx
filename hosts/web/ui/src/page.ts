@@ -89,6 +89,7 @@ export class Page {
   readonly #pixels = new Map<UiHostPixels, string>()
   readonly #embeds: Embeds
   readonly #ends: Ends
+  readonly #chosen: Chosen
   #watched: bigint[] = []
   #rowed: Set<bigint> = new Set()
   /** What boxes lead to, for pages that come out of them. */
@@ -210,7 +211,7 @@ export class Page {
     this.#gpu = new Gpu(this, () => { this.poke(); if (this.#unseen) this.#draw() })
     this.menus = new Menus(this)
     new Events(this)
-    new Chosen(this)
+    this.#chosen = new Chosen(this)
     new Files(this)
     style.complete = () => this.#draw()
     this.history.begin(this.#written)
@@ -562,6 +563,7 @@ export class Page {
     this.#boxes.look(clamped.flatMap(uid => this.dom.at.get(uid) ?? []))
     this.#moves.after(this.dom.at, specs, this.dom.taken)
     this.#ends.look()
+    this.#chosen.look()
     this.#waits.look()
     this.layers.look(this.tree, had, this.#asks.look(this.tree))
     this.#aloud.look(this.tree, this.dom.taken)

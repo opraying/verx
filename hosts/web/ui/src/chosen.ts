@@ -18,6 +18,9 @@ interface Row { list: bigint, cell: bigint }
 interface Part { gap: string, words: string, marks: string, to: string, cell: boolean }
 interface Piece extends Part { of: bigint, at: Element, row: Row | null }
 
+/** `HANDLES_TEXT_SELECTED` of ui/engine/host. */
+const HANDLES_TEXT_SELECTED = 131072
+
 const nth = (n: Declared | undefined): [at: number, of: number] => { const w = text(n?.props.__place).split(' '); return w.length === 2 ? [Number(w[0]), Number(w[1])] : [0, 0] }
 const escaped = (words: string) => words.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/\n/g, '<br>').replace(/ {2}/g, ' &nbsp;')
 const cased = (words: string, how: string) => how === 'uppercase' ? words.toUpperCase() : how === 'lowercase' ? words.toLowerCase() : how === 'capitalize' ? words.replace(/(^|[^\p{L}\p{N}'’])(\p{L})/gu, (_, a: string, b: string) => a + b.toUpperCase()) : words
@@ -96,6 +99,12 @@ export class Chosen {
   #down = false
   #wait: ReturnType<typeof setTimeout> | undefined
   #asked = 0
+  /** What a box was told last that is selected in it (ui/engine/host/across_told.blood). */
+  #told: { area: bigint, text: string, place: string } | null = null
+  /** What the lists said for that, and of which rows. */
+  #said: { of: string, fills: Map<bigint, Part[]> } = { of: '', fills: new Map() }
+  #telling = false
+  #again: ReturnType<typeof setTimeout> | undefined
 
   constructor(page: Page) {
     this.#page = page
@@ -104,7 +113,12 @@ export class Chosen {
     root.addEventListener('pointerdown', () => { this.#down = true }, true)
     for (const name of ['pointerup', 'pointercancel']) addEventListener(name, () => { this.#down = false; this.#changed() }, { capture: true, signal })
     root.addEventListener('copy', e => this.#copy(e))
-    signal.addEventListener('abort', () => clearTimeout(this.#wait))
+    signal.addEventListener('abort', () => { clearTimeout(this.#wait); clearTimeout(this.#again) })
+  }
+
+  /** After each frame: what is selected and was told may be gone, or read otherwise. */
+  look() {
+    if (this.#told && !this.#telling) this.#again ??= setTimeout(() => { this.#again = undefined; if (!this.#down) this.#tellApp() }, SETTLES)
   }
 
   #selection(): Selection | null {
@@ -136,10 +150,10 @@ export class Chosen {
   #changed() {
     clearTimeout(this.#wait)
     const s = this.#selection()
-    if (!s && !this.#held.size) return
+    if (!s && !this.#held.size && !this.#told) return
     // Before it is scrolled away: afterwards there is no beginning any more.
     if (s && this.#down) { const at = this.#row(this.#uid(s.anchorNode!), this.#area(s)); if (at && !this.#held.get(at.list)?.includes(at.cell)) this.#hold(new Map([[at.list, [at.cell, at.cell]]])) }
-    else this.#wait = setTimeout(() => this.#settle(), SETTLES)
+    else this.#wait = setTimeout(() => { this.#settle(); this.#tellApp() }, SETTLES)
   }
   #settle() {
     clearTimeout(this.#wait)
@@ -168,9 +182,7 @@ export class Chosen {
     const area = s && this.#area(s)
     if (!s || area === undefined || area === null) return
     this.#settle()
-    const fills = new Map<bigint, Part[]>()
-    for (const list of this.#lists(area)) { const all = this.#ask(list); if (all) fills.set(list, all) }
-    const within = this.#page.dom.at.get(area)
+    const fills = this.#fills(area), within = this.#page.dom.at.get(area)
     s = this.#selection()
     if (!within || !s) return
     const parts = this.#filled(this.#pieces(s, within, area), fills)
@@ -178,6 +190,82 @@ export class Chosen {
     e.clipboardData.setData('text/plain', parts.map(p => p.gap + p.words).join(''))
     e.clipboardData.setData('text/html', asHtml(parts))
     e.preventDefault()
+  }
+
+  /** What the app says is in the rows that are gone, by their list. */
+  #fills(area: bigint): Map<bigint, Part[]> {
+    const fills = new Map<bigint, Part[]>()
+    for (const list of this.#lists(area)) { const all = this.#ask(list); if (all) fills.set(list, all) }
+    return fills
+  }
+
+  /** Whether the box around several texts wants to know. A text that is selected alone is the browser's. */
+  #hears(area: bigint): boolean { const n = this.#page.nodes(area)[0]; return !!n?.kids.length && (Number(n.props.events ?? 0) & HANDLES_TEXT_SELECTED) !== 0 }
+  /** Tells the box around what is selected, if it asked, and the one that has nothing selected any more. */
+  #tellApp() {
+    // An answer of a list is a frame too.
+    if (this.#telling) return
+    this.#telling = true
+    try {
+      const now = this.#now(), was = this.#told
+      if (now && was && now.area === was.area && now.text === was.text && now.place === was.place) return
+      if (was && was.area !== now?.area) {
+        // A box that is away hears it when it is there again.
+        if (!now && !this.#page.nodes(was.area).length) return
+        this.#told = null
+        if (this.#page.nodes(was.area).length && this.#hears(was.area)) this.#tellBox(was.area, '', 0n, 0n, [0, 0, 0, 0])
+      }
+      if (!now) return
+      this.#told = now
+      this.#tellBox(now.area, now.text, now.from, now.to, now.at)
+    } finally { this.#telling = false }
+  }
+  #now() {
+    let s = this.#selection()
+    const area = s ? this.#area(s) : undefined
+    if (!s || area === undefined || !this.#hears(area)) return null
+    const of = this.#lists(area).map(l => [l, ...this.#held.get(l) ?? [], nth(this.#page.nodes(l)[0]?.kids.find(k => nth(k)[0]))[1]].join(' ')).join()
+    if (of !== this.#said.of) this.#said = { of, fills: this.#fills(area) }
+    const within = this.#page.dom.at.get(area)
+    s = this.#selection()
+    if (!s || !within) return null
+    const text = this.#filled(this.#pieces(s, within, area), this.#said.fills).map(p => p.gap + p.words).join('')
+    if (!text) return null
+    const first = s.getRangeAt(0), last = s.getRangeAt(s.rangeCount - 1), [one, two] = [this.#uid(first.startContainer), this.#uid(last.endContainer)]
+    return { area, text, place: [one, first.startOffset, two, last.endOffset].join(), from: this.#row(one, area)?.cell ?? 0n, to: this.#row(two, area)?.cell ?? 0n, at: this.#around(s, within) }
+  }
+  #tellBox(area: bigint, words: string, from: bigint, to: bigint, at: number[]) {
+    this.#page.tell(area, { is: 'Custom', 0: 'text_selected', 1: [...[words, String(from), String(to)].map(s => ({ is: 'Str' as const, 0: s })), ...at.map(n => ({ is: 'Num' as const, 0: n }))] })
+  }
+  /** Where the selected lines are in what the box holds: x, y, width and height. Of what a scroll in it holds only that counts which is seen. */
+  #around(s: Selection, within: Element): number[] {
+    const clips = new Map<Element, number[]>(), clip = (e: Element): number[] => {
+      if (e === within) return [-Infinity, -Infinity, Infinity, Infinity]
+      const known = clips.get(e)
+      if (known) return known
+      const up = e.parentElement ? clip(e.parentElement) : [-Infinity, -Infinity, Infinity, Infinity], b = /auto|scroll/.test(getComputedStyle(e).overflow) ? e.getBoundingClientRect() : null
+      const out = b ? [Math.max(up[0]!, b.left), Math.max(up[1]!, b.top), Math.min(up[2]!, b.right), Math.min(up[3]!, b.bottom)] : up
+      clips.set(e, out)
+      return out
+    }
+    let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity]
+    for (let i = 0; i < s.rangeCount; i++) {
+      const r = s.getRangeAt(i), part = document.createRange()
+      for (const t of this.#texts(r.commonAncestorContainer, within)) {
+        if (!r.intersectsNode(t)) continue
+        part.setStart(t, t === r.startContainer ? r.startOffset : 0)
+        part.setEnd(t, t === r.endContainer ? r.endOffset : t.length)
+        const [x, y, far, low] = clip(t.parentElement!) as [number, number, number, number]
+        for (const c of part.getClientRects()) {
+          const b = { left: Math.max(c.left, x), top: Math.max(c.top, y), right: Math.min(c.right, far), bottom: Math.min(c.bottom, low) }
+          if (b.left >= b.right || b.top >= b.bottom) continue
+          left = Math.min(left, b.left); top = Math.min(top, b.top); right = Math.max(right, b.right); bottom = Math.max(bottom, b.bottom)
+        }
+      }
+    }
+    if (left > right) return [0, 0, 0, 0]
+    const own = within.getBoundingClientRect()
+    return [left - own.left + within.scrollLeft, top - own.top + within.scrollTop, right - left, bottom - top]
   }
 
   /** The lists that something selected goes over: those at its ends, and those all of which is selected. */

@@ -1,0 +1,136 @@
+/// Tells an app what is selected across the texts of a box, once the user is done with it.
+namespace ui_host
+
+/// The name of the event: what is selected as `Str`, the `UID` of the boxes of the rows it begins and ends in as `Str`, 0 for none, and where it
+/// is, as four numbers. Without words nothing is selected any more.
+pub const TEXT_SELECTED: str = "text_selected"
+
+/// What the user selected across the texts of a box, as `Ui.text_selected` reports it.
+@derive(Eq, Show)
+pub struct TextSelected {
+    /// What a copy would hold. Empty when nothing is selected any more.
+    pub text: str = ""
+    /// The keys of the rows it begins and ends in, of the outermost list in the box; none for an end outside of a list. `from_row` is the one that
+    /// comes first in the list, also when the user selected backwards.
+    pub from_row: Option<str> = .None
+    pub to_row: Option<str> = .None
+    /// Around the selected lines, from the upper left corner of what is in the box. It scrolls along with that, so a scroll changes nothing about it.
+    /// Of the lines in a further `scroll` or list in the box only those that are seen then count.
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+}
+
+/// What a box was told last. The ends tell the same word in two places apart.
+struct ChoiceHeard { area: Spot, text: str, from: Piece, to: Piece }
+
+/// The first and the last end of what is selected.
+fn ends_in_order(c: Choice) -> (Piece, Piece) {
+    let (a, b) = (place_in(c.order, c.start.who) ?? 0u64, place_in(c.order, c.end.who) ?? 0u64)
+    if a < b || (a == b && c.start.from <= c.end.from) { (c.start, c.end) } else { (c.end, c.start) }
+}
+
+/// Where the selected lines are in what `area` holds. Of what a scroll in it holds only that counts which is seen.
+fn Scene.choice_frame(s: Scene, area: u32, pieces: [Piece]) -> Frame needs { Platform } {
+    let (left, top, right, bottom) = (1.0e12f64, 1.0e12f64, -1.0e12f64, -1.0e12f64)
+    for p in pieces {
+        let node = p.who.node
+        let words = s.words_in(node)
+        let b = s.seen_box(node).1
+        let (x, y, width, height) = (0.0f64, 0.0f64, b.width, b.height)
+        if p.from > 0 || p.to < words.len() {
+            let last = std.num.max(p.to, 1u64) - 1
+            while last > p.from && !words.is_char_boundary(last) { last -= 1 }
+            let (one, two) = (s.line_of(node, p.from), s.line_of(node, last))
+            y = one.0
+            height = two.1 - one.0
+            // Of a single line only that much.
+            if one.0 == two.0 {
+                let y = (one.0 + one.1) / 2.0
+                let (first, final, end) = (p.from, last, p.to)
+                let from = s.reaches(node, y, { a => a.letter >= first })
+                // Nothing begins behind the last letter of a line, but its middle is known.
+                let to = 2.0 * s.reaches(node, y, { a => a.gap >= end }) - s.reaches(node, y, { a => a.letter >= final })
+                x = from.min(to)
+                width = from.max(to) - x
+            }
+        }
+        let (l, t, r, e) = (b.x + x, b.y + y, b.x + x + width, b.y + y + height)
+        for q in s.path(node) {
+            if q == area { break }
+            if q == node || !(s.nodes[q.to_u64()].kind is .Scroll) { continue }
+            let c = s.seen_box(q).1
+            l = l.max(c.x)
+            t = t.max(c.y)
+            r = r.min(c.x + c.width)
+            e = e.min(c.y + c.height)
+        }
+        if l >= r || t >= e { continue }
+        left = left.min(l)
+        top = top.min(t)
+        right = right.max(r)
+        bottom = bottom.max(e)
+    }
+    if left > right { return Frame {} }
+    let own = s.seen_box(area).1
+    let n = s.nodes[area.to_u64()]
+    Frame { x: left - own.x + n.offset_x, y: top - own.y + n.offset_y, width: right - left, height: bottom - top }
+}
+
+/// How far along the line at height `y` it is until `past` holds, in the way the text goes.
+fn Scene.reaches(s: Scene, node: u32, y: f64, past: |Aim| -> bool) -> f64 needs { Platform } {
+    let n = s.nodes[node.to_u64()]
+    let (low, high) = (0.0f64, n.frame.width)
+    while high - low > 0.25 {
+        let mid = (low + high) / 2.0
+        if past(s.letter_near(node, mid, y)) != n.visuals.look.rtl { high = mid } else { low = mid }
+    }
+    (low + high) / 2.0
+}
+
+/// Whether a box is still to hear that nothing is selected in it any more.
+fn Scene.owes_choice(s: Scene) -> bool {
+    s.choice is .None && s.choice_heard is .Some(h) && s.stands_for(h.area) is .Some(_)
+}
+
+/// The box that was told, or the one that is there again in its place.
+fn Scene.stands_for(s: Scene, who: Spot) -> Option<u32> {
+    if s.lives(who) { return .Some(who.node) }
+    let n = s.places.get(who.uid) ?? ROOT
+    if n != ROOT && s.contains(n) && (s.uid(n) ?? 0u64) == who.uid { .Some(n) } else { .None }
+}
+
+/// Tell the box around the selected texts, if it asked, and the one that has nothing selected any more. While the button is down nothing is said: a
+/// press on a button for what is selected ends the selection, and the button has to stay until it was pressed.
+fn Window.tell_choice<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) needs { Platform } {
+    if w.scene.choice is .None && w.scene.choice_heard is .None { return }
+    if !w.held.is_empty() || w.scene.is_choosing() || w.scene.waits_for_rows() { return }
+    let now: Option<ChoiceHeard> = .None
+    if w.scene.choice is .Some(c) && w.scene.lives(c.area) && w.scene.handles(c.area.node, HANDLES_TEXT_SELECTED) && w.scene.has_choice() {
+        let (from, to) = ends_in_order(c)
+        now = .Some(ChoiceHeard { area: c.area, text: w.scene.chosen_text(), from, to })
+    }
+    if now is .Some(n) && w.scene.choice_heard is .Some(h) && n.area == h.area && n.from == h.from && n.to == h.to && n.text == h.text { return }
+    if w.scene.choice_heard is .Some(h) && !(now is .Some(n) && n.area.uid == h.area.uid) {
+        // A box that is away hears it when it is there again.
+        let .Some(node) = w.scene.stands_for(h.area) else { if now is .Some(_) { w.scene.choice_heard = .None; w.tell_choice() }; return }
+        w.scene.choice_heard = .None
+        if w.scene.handles(node, HANDLES_TEXT_SELECTED) { w.scene.choice_tellings += 1; let _ = w.event_now(node, .Custom(TEXT_SELECTED, told_choice("", 0, 0, Frame {}))) }
+    }
+    let .Some(n) = move now else { return }
+    let (area, text) = (n.area, n.text.clone())
+    let (from, to) = (w.scene.row_uid(area.node, n.from), w.scene.row_uid(area.node, n.to))
+    let frame = match w.scene.choice { .Some(c) => w.scene.choice_frame(area.node, w.scene.pieces(c)), .None => Frame {} }
+    w.scene.choice_heard = .Some(move n)
+    w.scene.choice_tellings += 1
+    let _ = w.event_now(area.node, .Custom(TEXT_SELECTED, told_choice(text, from, to, frame)))
+}
+
+fn Scene.row_uid(s: Scene, area: u32, at: Piece) -> u64 { match s.row_of(area, at.who.node) { .Some((_, cell)) => s.uid(cell) ?? 0u64, .None => 0u64 } }
+
+fn told_choice(text: str, from: u64, to: u64, f: Frame) -> Vec<ui_core.HostPropValue> {
+    [.Str(text.clone()), .Str("$from"), .Str("$to"), .Num(f.x), .Num(f.y), .Num(f.width), .Num(f.height)]
+}
+/// How often an app was told what is selected, for tests.
+pub fn Scene.choices_told(s: Scene) -> u64 { s.choice_tellings }

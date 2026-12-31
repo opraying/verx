@@ -42,6 +42,15 @@ Add `select-text` to a text, or to the box around several. The user can then sel
 
 On iPhone and iPad a long press on such a text selects a word. Where the text, or what it is in, has a `u.context_menu`, the long press opens that menu, and two taps select a word. Not everybody finds the two taps, so put Copy in the menu yourself, as for the messages of a chat. A tap elsewhere lets go of what is selected.
 
+To do something with what the user selected, such as quoting it in a reply, ask the box with `u.text_selected()`:
+
+```blood
+u.col("relative select-text") { mut u => for m in messages { u.text(m.text, "") } }
+if u.text_selected() is .Some(s) { msg = .Some(.Picked(s)) }
+```
+
+It reports once the user is done, with the `text`, where it is in the box, and in a `u.list` the keys of the rows it begins and ends in. When nothing is selected any more, it reports once more with an empty `text`. To show a button beside the text, put it into the box, `absolute` at `x` and `y`, with `select-none`. In a list, put it into the row `from_row` or `to_row`. On iPhone and iPad the system shows its own menu there, so put your button elsewhere, such as at the lower edge of the screen. Android does not report it yet.
+
 ## Add keyboard shortcuts
 
 ```blood whole

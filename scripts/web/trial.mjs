@@ -524,6 +524,23 @@ const tests = {
     await js('getSelection().removeAllRanges()'); await sleep(300)
     assert(!(await js(`${list}.textContent`)).includes('row 1row'), 'the row at the beginning may go again')
   },
+  async 'an app hears what was selected across texts, and when nothing is any more'() {
+    await load(url + 'across'); await at('/across', 'Across')
+    const word = text => `[...document.querySelectorAll('#app *')].find(e => !e.children.length && e.textContent === '${text}').firstChild`
+    const select = (a, i, b, j) => js(`getSelection().setBaseAndExtent(${word(a)}, ${i}, ${word(b)}, ${j})`)
+    // It may be where the last one left it.
+    await js(`${named('Lines')}.scrollTo({ top: 0, behavior: 'instant' })`); await until(`${named('Lines')}.textContent.includes('row 3')`, 'the first rows')
+    const told = `${named('Told')}?.textContent`, says = (what, why) => until(`(${told} ?? '').match(${what})`, why)
+    await select('First', 2, 'First', 5); await says('/^3 from - to - at \\d+ \\d 1?\\d \\d+$/', 'what is selected of one text')
+    // All of a list, with the rows that are not there.
+    const rows = Array.from({ length: 1200 }, (_, i) => `row ${i}`).join('\n').length
+    await select('First', 0, 'last', 4); await says(`/^${'First\n\nGo bold there\nleft RIGHT\none 0\ttwo 0\none 1\ttwo 1\n'.length + rows + '\nlast'.length} from - to - /`, 'everything')
+    // Backwards the first row is still the first.
+    await select('row 3', 2, 'row 1', 0); await says('/^14 from k1 to k3 at /', 'rows')
+    await js('getSelection().removeAllRanges()'); await says('/^nothing$/', 'that nothing is')
+    // The place in the box does not depend on where the page is scrolled to, and what the box is not around says nothing.
+    await select('Outside', 0, 'Outside', 3); await sleep(300); assert.equal(await js(told), 'nothing')
+  },
 }
 const entries = await js('history.length')
 await run(b, tests, folder)
