@@ -128,9 +128,11 @@ export class Page {
   readonly #keyboard: Keyboard
   readonly history: History
   chords: UiHostChord[] = []
-  readonly #waiting = new Map<number, string | null>()
+  readonly #waiting = new Map<number, { key: string | null, lasts: boolean }>()
   /** The work that waits until the app has what it said. */
   #saying: number[] = []
+  /** The browser keeps the page for the way back, and nobody is there. */
+  #away = false
   #asked = 0
   /** It wanted what is not loaded yet, and is as it was before. All that happens is kept until then. */
   stands = false
@@ -208,6 +210,9 @@ export class Page {
     new Files(this)
     style.complete = () => this.#draw()
     this.history.begin(this.#written)
+    // A page that is kept for the way back stands still, but its lines to a server would stay open.
+    addEventListener('pagehide', e => { if (e.persisted) { this.#away = true; this.#stops(true) } }, { signal: ground.ends })
+    addEventListener('pageshow', e => { if (e.persisted) { this.#away = false; this.poke({ is: 'Look' }) } }, { signal: ground.ends })
     this.poke({ is: 'Look' })
   }
 
@@ -299,14 +304,14 @@ export class Page {
         this.turns.push(performance.now() - began)
       }
     } catch (e) { this.#end(e) } finally { this.#busy = waits }
-    if (!waits) { if (this.#taken) this.history.taken(); this.history.follow(); this.history.shown(); this.#hears() }
+    if (!waits) { try { if (this.#taken) this.history.taken(); this.history.follow(); this.history.shown() } finally { this.#hears() } }
     return heard
   }
   /** The app had its turn with all that work said, and that may go on. Not after it is drawn: in a page that nobody looks at that is never. */
   #hears() {
     if (!this.#saying.length || this.stands) return
-    // More came in the last round. Somebody has to go on with it, for whoever said it waits.
-    if (this.#pokes.length) { setTimeout(() => this.poke()); return }
+    // More came in the last round. Somebody has to go on with it, for whoever said it waits; and no timer, which hardly goes in a tab that nobody sees.
+    if (this.#pokes.length) { void breath().then(() => this.poke()); return }
     for (const heard of this.#saying.splice(0)) this.#work.tell({ heard })
   }
   /** The number of the tree that is here, by which the app may say only what is new in it. */
@@ -418,7 +423,7 @@ export class Page {
     void rest?.load(part, 'high')
     // Nobody needs to read of what takes a moment only.
     const look = setInterval(() => told(on, rest?.parts[part]!.away ? AWAY : 'Loading…'), 400)
-    void this.#guest.has(part).then(() => { clearInterval(look); told(on, null); this.stands = false; this.poke() }, e => { clearInterval(look); told(on, e instanceof Error ? e.message : String(e)) })
+    void this.#guest.has(part).then(() => { clearInterval(look); told(on, null); this.stands = false; this.poke() }, e => { clearInterval(look); this.#stops(); told(on, e instanceof Error ? e.message : String(e)) })
   }
 
   #now(): bigint { return BigInt(Math.round(this.#taken || !this.#late.is ? this.#clock + performance.now() - this.#mark : this.#clock)) }
@@ -562,9 +567,9 @@ export class Page {
     clearTimeout(this.#timer)
     if (f.due !== null) this.#timer = setTimeout(() => this.poke({ is: 'Tick' }), Math.min(2 ** 31 - 1, Math.max(0, Number(f.due - this.#now()))))
     const wanted = new Set(f.jobs.map(j => j.key))
-    for (const [key, timer] of this.#jobs) if (!wanted.has(key)) { clearTimeout(timer); this.#jobs.delete(key); this.#served.delete(key); for (const [id, of] of this.#waiting) if (of === key) { this.#waiting.delete(id); this.#work.tell({ stop: id }) } }
+    for (const [key, timer] of this.#jobs) if (!wanted.has(key)) { clearTimeout(timer); this.#jobs.delete(key); this.#served.delete(key); for (const [id, of] of this.#waiting) if (of.key === key) { this.#waiting.delete(id); this.#work.tell({ stop: id }) } }
     for (const j of f.jobs) {
-      if (this.#jobs.has(j.key)) continue
+      if (this.#jobs.has(j.key) || j.lasts && this.#away) continue
       const said = this.#late.about(j.key)
       if (said || this.#late.does(j.key)) { this.#jobs.set(j.key, 0); this.#served.set(j.key, j.work); if (said) this.#came(said) }
       else this.#jobs.set(j.key, setTimeout(() => this.#ask(j.work, j.key, j.lasts), Number(j.after) / 1e6))
@@ -603,8 +608,14 @@ export class Page {
   }
 
   #ask(work: Uint8Array, key: string | null, lasts = false) {
-    this.#waiting.set(++this.#asked, key)
+    this.#waiting.set(++this.#asked, { key, lasts })
     this.#work.tell({ id: this.#asked, work, lasts })
+  }
+  /** Stops what the app wants for as long as it wants it, or of that what lasts alone. If it has another turn it is asked, and it begins anew. What is done once, such as saving, goes on. */
+  #stops(lasting = false) {
+    for (const [id, { key, lasts }] of this.#waiting) if (key !== null && (lasts || !lasting)) { this.#waiting.delete(id); this.#jobs.delete(key); this.#work.tell({ stop: id }) }
+    this.#saying = this.#saying.filter(id => this.#waiting.has(id))
+    if (!lasting) { for (const timer of this.#jobs.values()) clearTimeout(timer); this.#jobs.clear() }
   }
   /** The app waits for an answer that does not come any more, and does not know: so the user has to. */
   #failed(why: string) { console.error(why); told(this.#over, FAILED) }
@@ -612,13 +623,13 @@ export class Page {
     // It was stopped, and answered before it heard that.
     if (!this.#waiting.has(m.id)) return
     if (m.said) { this.#saying.push(m.id); this.poke({ is: 'Worked', 0: m.said }); return }
-    const key = this.#waiting.get(m.id)
+    const { key } = this.#waiting.get(m.id)!
     this.#waiting.delete(m.id)
     // The app is asked what it wants now: the same from where it is by this time.
-    if (m.again) { if (typeof key === 'string') this.#jobs.delete(key); this.poke({ is: 'Look' }); return }
+    if (m.again) { if (key !== null) this.#jobs.delete(key); this.poke({ is: 'Look' }); return }
     if (m.failed) this.#failed(`work ${key ?? ''}: ${m.failed}`)
     // Nobody wants the answer of a job that is no longer declared.
-    else if (m.answer && (key === null || this.#jobs.has(key!))) this.poke({ is: 'Worked', 0: m.answer })
+    else if (m.answer && (key === null || this.#jobs.has(key))) this.poke({ is: 'Worked', 0: m.answer })
   }
 
   /** A list that scrolls sideways: all that is told of its scroll counts from where it begins. */
@@ -656,6 +667,8 @@ export class Page {
   #end(e: unknown) {
     console.error(e)
     clearTimeout(this.#timer)
+    // What work said last did not come to the app, and nothing will.
+    this.#stops()
     this.#isDrawn()
     ended(e instanceof Error ? e.message : String(e), this.ground.whole ? document.body : this.ground.top)
   }
