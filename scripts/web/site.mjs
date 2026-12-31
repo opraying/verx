@@ -189,6 +189,18 @@ await run(b, {
     await over('Product'); await until(open('Product')); await key('Escape', 27); await sleep(100); assert(!await js(open('Product')), 'closed by Escape at once')
     await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await sleep(400)
   },
+  'a link of a menu is followed while something on the page moves by itself': async () => {
+    // The numbers of this page count up at its beginning, some twenty milliseconds apart: that is no answer of the app to the press.
+    for (let i = 0; i < 3; i++) {
+      await b.tell('Page.navigate', { url: url + 'features' }); await until("location.pathname === '/features' && window.ui_web?.page.tree")
+      const moved = await js(`new Promise(done => { const page = ui_web.page, all = [], end = performance.now() + 3000, find = (what, is) => [...document.querySelectorAll('#app ' + what)].find(e => is(e) && e.checkVisibility())
+        find('[role=banner] button', e => /^Product/.test(e.textContent)).click()
+        const look = () => { all.push(page.turns.length); const last = all.slice(-6), link = find('[popover] a[href$="/resources"], [popover] a[href$="/studio-cloud"]', () => true)
+          if (link && last.length === 6 && last.at(-1) - last[0] >= 3) { const to = link.pathname; link.click(); done(to) } else if (performance.now() > end) done(null); else requestAnimationFrame(look) }
+        look() })`)
+      assert(moved, 'nothing moves here any more, or the menu is another: take another page'); await at(moved, 'the link leads nowhere')
+    }
+  },
   'a link to the page that is there closes the menu it is in': async () => {
     await b.tell('Page.navigate', { url: url + 'features' }); await at('/features')
     const was = await js('history.length'), open = "[...document.querySelectorAll('#app [role=banner] button')].some(e => e.ariaExpanded === 'true')"
