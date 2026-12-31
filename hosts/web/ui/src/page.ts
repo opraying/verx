@@ -104,6 +104,8 @@ export class Page {
   readonly #reads: boolean
   #seen: Uint8Array | null = null
   #timer = 0
+  /** When the app wants to be asked again. */
+  #due: bigint | null = null
   /** The clock of the app said `#clock` when that of the browser said `#mark`. */
   #clock = 0
   #mark = performance.now()
@@ -275,7 +277,8 @@ export class Page {
       somewhere in the page would look like an answer, and a link that is pressed meanwhile would lead nowhere. */
   ask(what: GuestUiPoke): boolean {
     this.#still = this.#now()
-    try { this.poke({ is: 'Tick' }); return this.poke(what) } finally { this.#still = null }
+    // With nothing due and nothing new to see this first turn is none, and costs nothing.
+    try { this.poke(...this.#due !== null && this.#due <= this.#still ? [{ is: 'Tick' } as const] : []); return this.poke(what) } finally { this.#still = null }
   }
   /** Whether the app did something, as far as can be seen from here: about it, or because it was time. */
   poke(...pokes: GuestUiPoke[]): boolean {
@@ -574,6 +577,7 @@ export class Page {
   #follow(f: GuestUiFrame) {
     this.chords = f.chords
     clearTimeout(this.#timer)
+    this.#due = f.due
     if (f.due !== null) this.#timer = setTimeout(() => this.poke({ is: 'Tick' }), Math.min(2 ** 31 - 1, Math.max(0, Number(f.due - this.#now()))))
     const wanted = new Set(f.jobs.map(j => j.key))
     for (const [key, timer] of this.#jobs) if (!wanted.has(key)) { clearTimeout(timer); this.#jobs.delete(key); this.#served.delete(key); for (const [id, of] of this.#waiting) if (of.key === key) { this.#waiting.delete(id); this.#work.tell({ stop: id }) } }
