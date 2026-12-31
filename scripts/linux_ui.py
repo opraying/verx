@@ -345,7 +345,9 @@ def main():
     if args.what == "run":
         return run(args, [w for w in rest if w != "--"])
     place = sync(args.dir)
-    return inside(patient("blood %s %s" % (args.what, " ".join(shlex.quote(a) for a in [place, *rest]))))
+    # WebKit makes a sandbox of its own, which a container does not let it. The pages of tests are ours.
+    more = [] if NATIVE else ["WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1"]
+    return inside(patient("blood %s %s" % (args.what, " ".join(shlex.quote(a) for a in [place, *rest]))), more=more)
 
 
 if __name__ == "__main__":
