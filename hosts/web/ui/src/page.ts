@@ -305,7 +305,8 @@ export class Page {
         try { said = this.#guest.call(what) } catch (e) { if (!(e instanceof Later)) throw e; this.#repeat(what, e); break }
         if (said.is !== 'Frame') throw new Ended('it did not show its page')
         const f = said[0]
-        heard ||= round === 0 && !!(f.tree_2 || f.themes || f.wishes.length || f.once.length)
+        // A small change is told as parts, and is an answer as much as a whole tree is.
+        heard ||= round === 0 && !!(f.tree_2 || f.parts.length || f.themes || f.wishes.length || f.once.length)
         const stale = this.#absorb(f)
         // What a server knows by now comes before anything is shown: the page is as the server left it then.
         if (!this.#taken) {
