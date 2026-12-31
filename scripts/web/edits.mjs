@@ -1,5 +1,5 @@
 // What the user does to the words of fields: write over them, undo, drop words, paste a picture. `node edits.mjs URL FOLDER` with the address of the gallery, `scripts/web.py test`.
-// Nothing is copied or cut by keys: the clipboard of a Chrome without a window is that of whoever runs this. How a browser pastes words is its own; what we hear of it is made up here.
+// Only on Linux something is copied, cut and pasted by keys: a Chrome without a window has a clipboard of its own there. Elsewhere it is that of whoever runs this, and how a browser pastes words is its own; what we hear of it is made up here.
 import assert from 'node:assert/strict'
 import { open, run, sleep } from './browser.mjs'
 
@@ -21,7 +21,33 @@ const drop = async (field, words) => {
 /** The event a browser sends before it pastes; true if we leave it to the browser. */
 const pasted = (field, words, picture) => b.js(`(e => { const d = new DataTransfer(); ${words ? `d.setData('text/plain', ${JSON.stringify(words)});` : ''} ${picture ? `d.items.add(new File(['x'], 'image.png', { type: 'image/png' }));` : ''} return e.dispatchEvent(new ClipboardEvent('paste', { clipboardData: d, bubbles: true, cancelable: true })) })(${field})`)
 
-await run(b, Object.fromEntries([['a field of one line', LINE, 'one two'], ['a field of many', AREA, 'one\ntwo']].map(([what, field, dropped]) => [`${what}: written over, undone, words dropped, and a picture takes nothing`, async () => {
+const byKeys = (field, dropped) => async () => {
+  await b.js("ui_web.page.history.open(new URL('/input', location.href).href)")
+  await b.until(field)
+  const part = (from, to) => b.js(`${field}.setSelectionRange(${from}, ${to})`)
+  const cut = () => command('x', 88, 'cut', 2), copy = () => command('c', 67, 'copy', 2), paste = () => command('v', 86, 'paste', 2)
+  const same = (got, value) => { assert.equal(got.value, value); assert.equal(got.heard.at(-1), value) }
+  // Nothing has been copied yet: Chrome may say again what is there.
+  await write(field, 'hello')
+  if (field === LINE) {
+    const none = await during(field, paste)
+    assert.deepEqual([none.heard.filter(v => v !== 'hello'), none.value], [[], 'hello'])
+  }
+  await part(1, 3)
+  same(await during(field, cut), 'hlo')
+  await part(3, 3)
+  same(await during(field, paste), 'hloel')
+  same(await during(field, () => command('z', 90, 'undo', 2)), 'hlo')
+  // Lines, with the ends that Windows has, and looks, as from another page.
+  await b.js(`(e => { const own = d => { d.preventDefault(); d.stopImmediatePropagation(); d.clipboardData.setData('text/plain', 'one\\r\\ntwo'); d.clipboardData.setData('text/html', '<b>one</b><br>two') }; addEventListener('copy', own, { capture: true, once: true }) })()`)
+  await b.js(`${field}.select()`)
+  await copy()
+  same(await during(field, paste), dropped)
+  same(await during(field, () => command('z', 90, 'undo', 2)), 'hlo')
+}
+
+const FIELDS = [['a field of one line', LINE, 'one two'], ['a field of many', AREA, 'one\ntwo']]
+await run(b, Object.fromEntries([...FIELDS.map(([what, field, dropped]) => [`${what}: written over, undone, words dropped, and a picture takes nothing`, async () => {
   await b.js("ui_web.page.history.open(new URL('/input', location.href).href)")
   await b.until(field)
   await write(field, 'hello')
@@ -43,4 +69,4 @@ await run(b, Object.fromEntries([['a field of one line', LINE, 'one two'], ['a f
   await b.js(`${roomy}.select()`)
   const much = await during(roomy, () => b.tell('Input.insertText', { text: long }))
   assert.deepEqual([much.heard.length, much.value.length], [1, long.length])
-}])), folder)
+}]), ...(process.platform === 'linux' ? FIELDS.map(([what, field, dropped]) => [`${what}: ${field === LINE ? 'an empty clipboard, ' : ''}cut, and lines pasted by keys`, byKeys(field, dropped)]) : [])]), folder)
