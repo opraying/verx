@@ -92,6 +92,8 @@ priv enum Call { Ask, Take, Give }
 pub struct Runner {
     g: guest_vm.Guest
     calls: Vec<Call>
+    take_import: u64 = 0xffff_ffff_ffff_ffff
+    call_fn: u64
     limits: Limits
     /// What it said it needs, for the names.
     needs: Vec<crossing.Op> = []
@@ -99,8 +101,12 @@ pub struct Runner {
     may: Vec<crossing.Op> = []
     /// The operations of this app.
     has: Vec<u64> = []
+    /// Last operation id found in `needs`, to avoid scanning on repeated calls.
+    last_known_id: u64 = 0
+    /// Reusable reader buffer for `host_ask`, avoiding a host allocation per question.
+    ask_reader: crossing.Reader = crossing.Reader.of([])
     /// What the guest fetches next, and what it gave.
-    put: Vec<u8> = []
+    put: crossing.Writer = crossing.Writer {}
     out: Vec<u8> = []
     over: bool = false
     /// It works in the background: how long it has worked, in nanoseconds.
@@ -138,16 +144,18 @@ priv fn opened(move got: Result<guest_vm.Guest, guest_vm.Unsupported>, has: [cro
 priv fn alone(move got: Result<guest_vm.Guest, guest_vm.Unsupported>, limits: Limits) -> Runner needs { guest_vm.Kernel } fails { Refused } {
     let g = match move got { .Ok(g) => g, .Err(e) => fail Refused.NotForUs("${e.what} at ${e.at}") }
     let calls: Vec<Call> = []
+    let take_import = 0xffff_ffff_ffff_ffffu64
     for i in g.m.imports {
-        calls.push(match (i.name.clone(), i.params, i.gives != 0) {
-            ("host_ask", 4, true) => .Ask
-            ("host_take", 2, false) => .Take
-            ("host_give", 2, false) => .Give
+        let kind = match (i.name.clone(), i.params, i.gives != 0) {
+            ("host_ask", 4, true) => Call.Ask
+            ("host_take", 2, false) => { take_import = calls.len(); Call.Take }
+            ("host_give", 2, false) => Call.Give
             _ => fail Refused.NotForUs("it calls ${i.module}.${i.name}")
-        })
+        }
+        calls.push(kind)
     }
-    if (try g.find("guest_call")) is .Err(_) { fail Refused.NotForUs("it has no function guest_call") }
-    let r = Runner { g, calls, limits }
+    let call_fn = g.find("guest_call") catch { _ => fail Refused.NotForUs("it has no function guest_call") }
+    let r = Runner { g, calls, take_import, call_fn, limits }
     // `guest_needs` names whole services. `scripts/pack.py` puts into the file which of their operations the code asks for: only those must be there.
     let bytes = match r.g.section("blood.needs") {
         .Some(b) => b
@@ -187,7 +195,7 @@ pub fn Runner.again_for_work(r: Runner) -> Runner needs { guest_vm.Kernel } fail
 }
 priv fn Runner.another(r: Runner, pages: u64) -> Runner needs { guest_vm.Kernel } fails { Refused } {
     let g = r.g.again_with(pages) catch { e => fail Refused.NotForUs(e.what) }
-    Runner { g, calls: r.calls.clone(), limits: r.limits, needs: r.needs.clone(), may: r.may.clone(), has: r.has.clone() }
+    Runner { g, calls: r.calls.clone(), take_import: r.take_import, call_fn: r.call_fn, limits: r.limits, needs: r.needs.clone(), may: r.may.clone(), has: r.has.clone() }
 }
 
 pub fn Runner.is_over(r: Runner) -> bool { r.over }
@@ -210,9 +218,14 @@ pub fn Runner.settle(mut r: Runner) { r.g.tr.settle_down() }
 
 /// Calls the guest with `a` and waits for what it says to it.
 pub fn Runner.tell<A: crossing.Wire, B: crossing.Wire>(mut r: Runner, a: A, goes_on: || -> bool, answer: |u64, mut crossing.Reader, [u8]| -> Vec<u8>) -> B needs { guest_vm.Kernel, std.tasks.Tasks } fails { End } {
+    r.tell_into(a, goes_on) { id, mut from, beside, mut out => out.bytes = answer(id, mut from, beside) }?
+}
+
+/// Like `Runner.tell`, but writes each reply into a reused `crossing.Writer` buffer (zero heap allocation per call).
+pub fn Runner.tell_into<A: crossing.Wire, B: crossing.Wire>(mut r: Runner, a: A, goes_on: || -> bool, answer: |u64, mut crossing.Reader, [u8], mut crossing.Writer| -> ()) -> B needs { guest_vm.Kernel, std.tasks.Tasks } fails { End } {
     let w = crossing.Writer {}
     crossing.put(a, mut w)
-    let said = r.watched(w.bytes.view_of(), goes_on, answer)?
+    let said = r.watched_into(w.bytes.view_of(), goes_on, answer)?
     let from = crossing.Reader.of(said)
     let b: B = crossing.take(mut from) catch { _ => { r.over = true; fail End.Damaged } }
     if !from.is_done() { r.over = true; fail End.Damaged }
@@ -222,15 +235,17 @@ pub fn Runner.tell<A: crossing.Wire, B: crossing.Wire>(mut r: Runner, a: A, goes
 /// The same on the thread of the windows, where nobody may wait: no other thread watches how long an answer takes, which would cost more than most calls. A guest that is not done after `most_ms` is
 /// ended at its next jump back or question. An answer that takes too long holds up the windows, as it would without a guest.
 pub fn Runner.tell_here<A: crossing.Wire, B: crossing.Wire>(mut r: Runner, a: A, most_ms: u64, answer: |u64, mut crossing.Reader, [u8]| -> Vec<u8>) -> B needs { guest_vm.Kernel } fails { End } {
+    r.tell_here_into(a, most_ms) { id, mut from, beside, mut out => out.bytes = answer(id, mut from, beside) }?
+}
+
+/// Like `Runner.tell_here`, writing replies into a reused `crossing.Writer`.
+pub fn Runner.tell_here_into<A: crossing.Wire, B: crossing.Wire>(mut r: Runner, a: A, most_ms: u64, answer: |u64, mut crossing.Reader, [u8], mut crossing.Writer| -> ()) -> B needs { guest_vm.Kernel } fails { End } {
     let w = crossing.Writer {}
     crossing.put(a, mut w)
     let until = std.perf.now_ns() + std.num.min(most_ms, 10_000_000_000) * 1_000_000
-    let most = r.limits.answer_bytes
-    let needs = r.needs.clone()
-    for o in r.may { needs.push(o.clone()) }
-    let said = r.run("guest_call", w.bytes.view_of(), { => std.perf.now_ns() < until }) { id, mut from, beside =>
-        let bytes = answer(id, mut from, beside)
-        if most > 0 && bytes.len() > most { .Err(.TooLarge { op: name_of(needs.view_of(), id), bytes: bytes.len() }) } else { .Ok(bytes) }
+    let said = r.run_into("guest_call", w.bytes.view_of(), { => std.perf.now_ns() < until }) { id, mut from, beside, mut out =>
+        answer(id, mut from, beside, mut out)
+        .Ok(())
     }?
     let from = crossing.Reader.of(said)
     let b: B = crossing.take(mut from) catch { _ => { r.over = true; fail End.Damaged } }
@@ -238,10 +253,8 @@ pub fn Runner.tell_here<A: crossing.Wire, B: crossing.Wire>(mut r: Runner, a: A,
     b
 }
 
-/// When the answer began that is being made, in nanoseconds; 0 between two of them.
-priv struct Clock { since: std.sync.Atomic<u64>, alone: std.sync.Atomic<bool> }
-/// It took too long, and was told to stop.
-const LATE: u64 = 0xffff_ffff_ffff_ffff
+/// Generation of the answer being made; 0 between two of them.
+priv struct Clock { gen: std.sync.Atomic<u64>, late: std.sync.Atomic<bool>, alone: std.sync.Atomic<bool> }
 
 /// Tells the scope of `token` to stop when an answer takes too long. It looks eight times in `limit`, and at the first moment at which one can be late, however many begin and end meanwhile.
 priv fn watch(c: Clock, limit: u64, token: std.tasks.CancelToken, guest: u64) needs { std.tasks.Tasks } {
@@ -249,55 +262,78 @@ priv fn watch(c: Clock, limit: u64, token: std.tasks.CancelToken, guest: u64) ne
     if std.perf.thread_id() == guest { c.alone.store(true, .Release); return }
     // In pieces, to notice when the whole program stood still, as an app does that the system puts to sleep in the background: that time does not count.
     let piece = limit / 8 + 1
+    let seen_gen = 0u64
+    let seen_at = 0u64
     loop {
-        let since = c.since.load(.Acquire)
+        let g = c.gen.load(.Acquire)
         let now = std.perf.now_ns()
-        // One that begins now is not late before `limit` from now.
-        let wait = if since == 0 { limit } else if now < since + limit { since + limit - now } else {
-            // It may have ended this moment: then it was just in time.
-            if c.since.compare_exchange(since, LATE, .AcqRel, .Acquire).1 { token.cancel(); return }
+        let wait = if g == 0 {
+            seen_gen = 0
+            limit
+        } else if g != seen_gen {
+            seen_gen = g
+            seen_at = now
+            limit
+        } else if now < seen_at + limit {
+            seen_at + limit - now
+        } else {
+            if c.gen.load(.Acquire) == seen_gen {
+                c.late.store(true, .Release)
+                token.cancel()
+                return
+            }
+            seen_gen = 0
             limit
         }
         let until = now + std.num.min(wait, piece)
         if (try std.tasks.sleep(std.time.nanos(until - now))) is .Err(_) { return }
         let woke = std.perf.now_ns()
-        let from = c.since.load(.Acquire)
-        // If that answer is done, there is nothing to put right.
-        if from != 0 { let _ = c.since.compare_exchange(from, without_sleep(from, until, woke), .AcqRel, .Acquire) }
+        if seen_gen != 0 { seen_at = without_sleep(seen_at, until, woke) }
     }
 }
 /// When an answer began, or would have, had the program not stood still: it was to look again at `until`, and did so at `woke`. A second late is only a busy machine.
 priv fn without_sleep(since: u64, until: u64, woke: u64) -> u64 { if woke < until + 1_000_000_000 { since } else { std.num.min(since + (woke - until), woke) } }
 
 @inline
-priv fn Runner.watched(mut r: Runner, ask: [u8], goes_on: || -> bool, answer: |u64, mut crossing.Reader, [u8]| -> Vec<u8>) -> Vec<u8> needs { guest_vm.Kernel, std.tasks.Tasks } fails { End } {
+priv fn Runner.watched_into(mut r: Runner, ask: [u8], goes_on: || -> bool, answer: |u64, mut crossing.Reader, [u8], mut crossing.Writer| -> ()) -> Vec<u8> needs { guest_vm.Kernel, std.tasks.Tasks } fails { End } {
     let limits = r.limits
-    let needs = r.needs.clone()
-    for o in r.may { needs.push(o.clone()) }
     // No limit is about four months: no sum of it and a time runs over.
     let limit = (if limits.answer_ms == 0 { 10_000_000_000 } else { std.num.min(limits.answer_ms, 10_000_000_000) }) * 1_000_000
-    let c = Clock { since: std.sync.Atomic.new(0u64), alone: std.sync.Atomic.new(false) }
+    let c = Clock { gen: std.sync.Atomic.new(0u64), late: std.sync.Atomic.new(false), alone: std.sync.Atomic.new(false) }
     let out: Result<Vec<u8>, End> = .Err(.Over)
+    let slow_id = 0u64
+    let seq = 0u64
     scope {
         let token = std.tasks.scope_token()
         let guest = std.perf.thread_id()
         let dog = fork { watch(c, limit, token, guest) }
-        out = try r.run("guest_call", ask, goes_on) { id, mut from, beside =>
-            let began = std.perf.now_ns()
-            c.since.store(began, .Release)
-            let bytes = answer(id, mut from, beside)
-            let told = c.since.swap(0, .AcqRel) == LATE
-            let took = std.perf.now_ns() - began
-            // The other thread knows better: it leaves out the time in which the program stood still.
-            if told || c.alone.load(.Acquire) && took >= limit { .Err(.TooLong { op: name_of(needs.view_of(), id), ms: took / 1_000_000 }) }
-            else if limits.answer_bytes > 0 && bytes.len() > limits.answer_bytes { .Err(.TooLarge { op: name_of(needs.view_of(), id), bytes: bytes.len() }) }
-            else { .Ok(bytes) }
+        out = try r.run_into("guest_call", ask, goes_on) { id, mut from, beside, mut w =>
+            if !c.alone.load(.Relaxed) {
+                seq += 1
+                c.gen.store(seq, .Release)
+                answer(id, mut from, beside, mut w)
+                c.gen.store(0, .Release)
+                if c.late.load(.Acquire) {
+                    slow_id = id
+                    return .Err(.TooLong { op: "", ms: limits.answer_ms })
+                }
+                .Ok(())
+            } else {
+                let began = std.perf.now_ns()
+                answer(id, mut from, beside, mut w)
+                let took = std.perf.now_ns() - began
+                if took >= limit { slow_id = id; return .Err(.TooLong { op: "", ms: took / 1_000_000 }) }
+                .Ok(())
+            }
         }
         // The guest is done: this wakes the other one.
         token.cancel()
         dog.join_ok()
     }
-    out?
+    match move out {
+        .Err(.TooLong { ms, .. }) => fail End.TooLong { op: r.name_of(slow_id), ms }
+        other => other?
+    }
 }
 priv fn name_of(ops: [crossing.Op], id: u64) -> str { for o in ops { if o.id == id { return o.name.clone() } }; "operation $id" }
 
@@ -318,16 +354,23 @@ priv fn Runner.has_worked(mut r: Runner, since: u64) fails { End } {
 }
 
 priv fn Runner.run(mut r: Runner, name: str, ask: [u8], goes_on: || -> bool, answer: |u64, mut crossing.Reader, [u8]| -> Result<Vec<u8>, End>) -> Vec<u8> needs { guest_vm.Kernel } fails { End } {
+    r.run_into(name, ask, goes_on) { id, mut from, beside, mut w => w.bytes = answer(id, mut from, beside)?; .Ok(()) }?
+}
+
+priv fn Runner.run_into(mut r: Runner, name: str, ask: [u8], goes_on: || -> bool, answer: |u64, mut crossing.Reader, [u8], mut crossing.Writer| -> Result<(), End>) -> Vec<u8> needs { guest_vm.Kernel } fails { End } {
     if r.over { fail End.Over }
-    let f = r.g.find(name) catch { e => fail End.Crashed { how: .BadCode, why: e.what } }
+    let is_call = name == "guest_call"
+    let f = if is_call { r.call_fn } else { r.g.find(name) catch { e => fail End.Crashed { how: .BadCode, why: e.what } } }
     // Until it came back well.
     r.over = true
-    r.put = ask.to_vec()
+    r.put.bytes.clear()
+    r.put.bytes.push_bytes(ask)
     r.out = []
     r.give()
-    let args: Vec<u64> = if name == "guest_call" { [ask.len()] } else { [] }
     let began = r.begins()
-    let how = r.g.call(f, args.view_of())
+    let take_id = if r.times.on { 0xffff_ffff_ffff_ffffu64 } else { r.take_import }
+    let how = if is_call { r.g.call_with_put(f, [ask.len()], r.put.bytes.view_of(), take_id) } else { r.g.call(f, []) }
+    if r.g.put_taken { r.put.bytes.clear() }
     loop {
         match how {
             .Done => break
@@ -340,7 +383,7 @@ priv fn Runner.run(mut r: Runner, name: str, ask: [u8], goes_on: || -> bool, ans
                 how = r.g.go_on()
             }
             .Asks => {
-                let (at, n) = (r.g.arg(0), r.g.arg(1))
+                let (at, n) = (r.g.arg_u32(0), r.g.arg_u32(1))
                 if !r.g.has(at, n) { fail End.Crashed { how: .OutOfBounds, why: "it gave an address outside its memory" } }
                 let back = 0u64
                 match r.calls[r.g.asked()] {
@@ -348,36 +391,66 @@ priv fn Runner.run(mut r: Runner, name: str, ask: [u8], goes_on: || -> bool, ans
                         r.has_worked(began)?
                         // Here as well: one that asks and asks uses next to none of its fuel.
                         if !goes_on() { fail End.Stopped }
-                        let (lies, m) = (r.g.arg(2), r.g.arg(3))
+                        let (lies, m) = (r.g.arg_u32(2), r.g.arg_u32(3))
                         if !r.g.has(lies, m) { fail End.Crashed { how: .OutOfBounds, why: "it gave an address outside its memory" } }
                         if n + m > r.limits.ask_bytes { fail End.TooMuch { bytes: n + m } }
-                        let from = crossing.Reader.of(r.g.memory.view_range(at, at + n).to_vec())
-                        // Something that is no question gets no answer, and a guest without an answer ends.
-                        let id: u64 = crossing.take(mut from) catch { _ => 0 }
+                        let small_req = n <= 40
+                        let id = if n >= 8 { std.bytes.load_u64_le(r.g.memory.view_of(), at) } else { 0u64 }
+                        let from = if n == 8 {
+                            crossing.Reader.of([])
+                        } else if small_req && n > 8 {
+                            crossing.Reader.of_slice_small(r.g.memory.view_range(at + 8, at + n))
+                        } else if n > 8 {
+                            let f_ = std.mem.replace(mut r.ask_reader, crossing.Reader.of([]))
+                            f_.reset_from(r.g.memory.view_range(at + 8, at + n))
+                            f_
+                        } else {
+                            crossing.Reader.of([])
+                        }
                         // Also if this app could answer it: another version may not, and there it must not be the first time that somebody notices.
-                        let known = r.needs.any({ o => o.id == id })
-                        // `S.Try` has another number for the same operation.
-                        let tried = crossing.asked_of(id)
-                        if !known && !r.may.any({ o => o.id == tried }) && !r.needs.any({ o => o.id == tried }) { fail End.Crashed { how: .Trapped, why: "it asked for operation $id, which is not among those that it said it needs" } }
+                        let known = (id != 0 && id == r.last_known_id) || r.needs.any({ o => o.id == id })
+                        let call_id = id
+                        let missing_try = false
+                        if known {
+                            r.last_known_id = id
+                        } else {
+                            // `S.Try` has another number for the same operation.
+                            let tried = crossing.asked_of(id)
+                            if !r.may.any({ o => o.id == tried }) && !r.needs.any({ o => o.id == tried }) {
+                                if !small_req { from.trim(65536); r.ask_reader = move from }
+                                fail End.Crashed { how: .Trapped, why: "it asked for operation $id, which is not among those that it said it needs" }
+                            }
+                            call_id = tried
+                            missing_try = !r.has.contains(tried)
+                        }
                         // What there is, nobody knows better than we.
-                        r.put = if crossing.Offers.answers(id) { crossing.offers(r.has.view_of(), mut from) }
-                            else if !known && !r.has.contains(tried) { crossing.without() }
-                            else { answer(if known { id } else { tried }, mut from, r.g.memory.view_range(lies, lies + m))? }
+                        r.put.bytes.clear()
+                        let got: Result<(), End> = if crossing.Offers.answers(id) { r.put.bytes = crossing.offers(r.has.view_of(), mut from); .Ok(()) }
+                            else if missing_try { r.put.bytes.push(2u8); .Ok(()) }
+                            else { answer(call_id, mut from, r.g.memory.view_range(lies, lies + m), mut r.put) }
+                        if !small_req { from.trim(65536); r.ask_reader = move from }
+                        let _ = got?
+                        if r.limits.answer_bytes > 0 && r.put.bytes.len() > r.limits.answer_bytes { let sz = r.put.bytes.len(); r.put.bytes = []; fail End.TooLarge { op: r.name_of(id), bytes: sz } }
                         // Whoever is told to stop while it waits has nothing to say either.
-                        if r.put.is_empty() && !goes_on() { fail End.Stopped }
-                        if r.put.is_empty() { fail End.Crashed { how: .Trapped, why: "it asked something that nobody answers" } }
-                        back = r.put.len()
+                        if r.put.bytes.is_empty() && !goes_on() { fail End.Stopped }
+                        if r.put.bytes.is_empty() { fail End.Crashed { how: .Trapped, why: "it asked something that nobody answers" } }
+                        back = r.put.bytes.len()
                         began = r.begins()
                     }
                     .Take => {
-                        if n != r.put.len() { fail End.Crashed { how: .Trapped, why: "it took another number of bytes than there are" } }
-                        let _ = r.g.write(at, r.put.view_of())
-                        r.put = []
+                        if n != r.put.bytes.len() { fail End.Crashed { how: .Trapped, why: "it took another number of bytes than there are" } }
+                        let _ = r.g.write(at, r.put.bytes.view_of())
+                        r.put.bytes.clear()
                     }
                     .Give => { if n > r.limits.ask_bytes { fail End.TooMuch { bytes: n } }; r.out = r.g.read(at, n) ?? [] }
                 }
                 if r.times.on { r.give() }
-                how = r.g.answer(back)
+                how = if back > 0 && !r.times.on {
+                    r.g.answer_with_put(back, r.put.bytes.view_of(), r.take_import)
+                } else {
+                    r.g.answer(back)
+                }
+                if r.g.put_taken { if r.put.bytes.len() > 65536 { r.put.bytes = [] } else { r.put.bytes.clear() } }
             }
             _ => fail End.Crashed { how, why: where_it_ended(r.g) }
         }

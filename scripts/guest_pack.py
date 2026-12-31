@@ -122,6 +122,10 @@ def instructions(code):
         if op in (0x02, 0x03, 0x04):
             out.append((op, code[at]))
             at += 1
+        elif op == 0x11:
+            t, at = number(code, at)
+            tb, at = number(code, at)
+            out.append((op, t, tb))
         elif op in (0x0c, 0x0d, 0x10, 0x20, 0x21, 0x22, 0x23, 0x24, 0x3f, 0x40):
             n, at = number(code, at)
             out.append((op, n))
@@ -184,6 +188,29 @@ def heap_of(code):
     for i in listed:
         if i[0] == 0x10:
             i = (0x10, 'function')
+        elif i[0] == 0x41 and 1024 <= i[1] < 1 << 29:
+            i = (0x41, parts.get(i[1], 'data'))
+        elif isinstance(i[0], int) and 0x28 <= i[0] <= 0x3e and i[2] >= 1024:
+            i = (i[0], i[1], parts.get(i[2], 'elsewhere'))
+        plain.append(i)
+    return base, hashlib.sha256(repr(plain).encode()).hexdigest()[:32]
+
+
+def drop_of(code):
+    listed = instructions(code)
+    if listed is None:
+        return None, ''
+    used = [i[2] for i in listed if isinstance(i[0], int) and 0x28 <= i[0] <= 0x3e and i[2] >= 1024]
+    if not used:
+        return None, ''
+    base = min(used)
+    parts = {base: 'buf', base + 8: 'len', base + 16: 'cap', base + 24: 'inline', base + 2072: 'draining'}
+    plain = []
+    for i in listed:
+        if i[0] == 0x10:
+            i = (0x10, 'function')
+        elif i[0] == 0x11:
+            i = (0x11, 'type', i[2])
         elif i[0] == 0x41 and 1024 <= i[1] < 1 << 29:
             i = (0x41, parts.get(i[1], 'data'))
         elif isinstance(i[0], int) and 0x28 <= i[0] <= 0x3e and i[2] >= 1024:
@@ -291,10 +318,26 @@ def pack(data):
                 print(f'{name} is not the one that gen/guest_vm/heap.c was written after: {print_}')
     # Both or none: they work on the same list.
     whole = len(heaps) == len(HEAP) and len(set(heaps.values())) == 1
+    heap_base = next(iter(heaps.values())) if whole else 0
+    drop_base = 0
     for name, place in NATIVE.items():
         f = by_name.get(name)
         if f is None or name in HEAP and not whole:
             continue
+        if name in ('malloc', 'free', 'realloc'):
+            if not whole:
+                continue
+            if name == 'realloc':
+                rb, rp = heap_of(codes[f])
+                if rb != heap_base or rp != '2922ad70504b6abf4256966c5e485872':
+                    print(f'{name} is not the one that gen/guest_vm/heap.c was written after: {rp}')
+                    continue
+        if name == '__blood_schedule_drop':
+            db, dp = drop_of(codes[f])
+            if dp != 'df0ae17587b47efc4f05e7935fd1d5c2':
+                print(f'{name} is not the one that gen/guest_vm/heap.c was written after: {dp}')
+                continue
+            drop_base = db
         if name in JSON:
             print_ = print_of(f, codes, called, len(TYPES[name][0])) if types[of[f]] == TYPES[name] else 'another type'
             if print_ not in JSON[name]:
@@ -304,6 +347,6 @@ def pack(data):
             raise SystemExit(f'{name} has another type than it should')
         content += packed(f) + packed(place)
         found.append(name)
-    ours = section('blood.native', packed(len(found)) + content + packed(next(iter(heaps.values())) if whole else 0))
+    ours = section('blood.native', packed(len(found)) + content + packed(heap_base) + (packed(drop_base) if drop_base else b''))
     kept = b''.join(whole for kind, _, whole, _ in parts if kind != 0)
     return data[:8] + kept + ours, found

@@ -18,8 +18,42 @@ pub shareable extern service Kernel {
         mut mem: [u8],
         table: [u32],
         kind: [u32],
+        put: [u8],
         mut state: [u64],
     ) -> i32 = "guest_vm_run"
+    priv fn run_kept_buf(
+        buf: [u8],
+        code_off: u64,
+        words: u64,
+        ent: [u32],
+        mut stack: [u64],
+        mut mem: [u8],
+        table: [u32],
+        kind: [u32],
+        put: [u8],
+        mut state: [u64],
+    ) -> i32 = "guest_vm_run_kept_buf"
+    priv fn run_kept_mmap(
+        ptr: u64,
+        len: u64,
+        code_off: u64,
+        words: u64,
+        ent: [u32],
+        mut stack: [u64],
+        mut mem: [u8],
+        table: [u32],
+        kind: [u32],
+        put: [u8],
+        mut state: [u64],
+    ) -> i32 = "guest_vm_run_kept_mmap"
+    priv fn mmap_open(path: [u8], mut out: [u64]) -> i32 = "guest_vm_mmap_open"
+    priv fn mmap_close(ptr: u64, len: u64) = "guest_vm_mmap_close"
+    priv fn mmap_u64(ptr: u64, len: u64, off: u64) -> u64 = "guest_vm_mmap_u64"
+    priv fn mmap_copy_u32(ptr: u64, len: u64, off: u64, mut dst: [u32]) -> i32 = "guest_vm_mmap_copy_u32"
+    priv fn mmap_copy_u64(ptr: u64, len: u64, off: u64, mut dst: [u64]) -> i32 = "guest_vm_mmap_copy_u64"
+    priv fn copy_u32(src: [u8], off: u64, mut dst: [u32]) -> i32 = "guest_vm_copy_u32"
+    priv fn copy_u64(src: [u8], off: u64, mut dst: [u64]) -> i32 = "guest_vm_copy_u64"
+    priv fn sum(d: [u8], from: u64, to: u64) -> u64 = "guest_vm_sum"
 }
 
 /// Whether the loop of kernel.c is in this program. A C compiler that lacks what it needs leaves it out, and then guests run on the slower one.
@@ -37,6 +71,7 @@ pub struct Guest {
     /// How many calls and jumps back it may still make: the one that would use up the last ends with .Interrupted, so that a guest that works for long can be
     /// looked after. Give it more and Guest.go_on goes on as if nothing had been, or throw it away. Not set, it is as good as endless.
     pub fuel: u64 = 0xffff_ffff_ffff_ffff
+    pub put_taken: bool = false
     /// It called a function of the host and waits for Guest.answer.
     waits: bool = false
     /// It ran out of fuel and waits for Guest.go_on.
@@ -59,14 +94,22 @@ pub struct How {
 /// checked and translated as if nothing had been kept.
 pub fn Guest.open_as(move data: Vec<u8>, move kept: Option<Vec<u8>>, how: How) -> Guest needs { Kernel } fails { Unsupported } {
     // Code that was kept came of a file that had been checked.
+    let use_kernel = how.kernel && Kernel.available() != 0
     let fits = if kept is .Some(k) { is_kept_of(k.view_of(), data.view_of()) } else { false }
     if !fits && !how.installed { validate_bytes(data.view_of())? }
     let m = Module.read(move data)?
     m.max_pages = std.num.min(m.max_pages, how.pages)
-    let tr = Translator.new(m.of.len())
-    let resumed = if fits && kept is .Some(k) { tr.resume(k.view_of()) } else { false }
+    let cap = if fits { 0u64 } else { std.num.max(4096, std.num.min(m.data.len() >> 3, 1 << 20)) }
+    let tr = Translator.new_for(m.of.len(), cap)
+    let resumed = if fits {
+        match move kept {
+            .Some(k) => tr.resume_zero_copy(move k, use_kernel)
+            .None => false
+        }
+    } else { false }
+    if fits && !resumed { tr.code = Vec.with_capacity(std.num.max(4096, std.num.min(m.data.len() >> 3, 1 << 20))); tr.code.push(HALT) }
     if fits && !resumed && !how.installed { validate_bytes(m.data.view_of())? }
-    begin(move m, move tr, how.kernel && Kernel.available() != 0)?
+    begin(move m, move tr, use_kernel)?
 }
 
 pub fn Guest.open(move data: Vec<u8>) -> Guest needs { Kernel } fails { Unsupported } {
@@ -85,8 +128,41 @@ pub fn Guest.open_installed(move data: Vec<u8>, use_kernel: bool) -> Guest needs
     Guest.open_as(move data, .None, How { kernel: use_kernel, installed: true })?
 }
 
+/// Opens a guest with a .kept file mapped directly from disk via POSIX mmap (zero-copy, lazy paging).
+/// Falls back to normal fresh open if the file cannot be mapped or does not match. Call `g.close()` when done.
+pub fn Guest.open_kept_path(move data: Vec<u8>, kept_path: str, how: How) -> Guest needs { Kernel } fails { Unsupported } {
+    let use_kernel = how.kernel && Kernel.available() != 0
+    let mapped: Vec<u64> = Vec.filled(2, 0u64)
+    let has_map = if !kept_path.is_empty() { Kernel.mmap_open(std.bytes.of_str(kept_path).view_of(), mut mapped.slice_mut(0, 2)) != 0 } else { false }
+    let ptr = if has_map { mapped[0] } else { 0u64 }
+    let len = if has_map { mapped[1] } else { 0u64 }
+    if !has_map && !how.installed { validate_bytes(data.view_of())? }
+    let m = Module.read(move data)?
+    m.max_pages = std.num.min(m.max_pages, how.pages)
+    let cap = if has_map { 0u64 } else { std.num.max(4096, std.num.min(m.data.len() >> 3, 1 << 20)) }
+    let tr = Translator.new_for(m.of.len(), cap)
+    let resumed = if has_map { tr.resume_mmap(ptr, len, m.data.view_of(), how.installed, use_kernel) } else { false }
+    if has_map && !resumed {
+        Kernel.mmap_close(ptr, len)
+        tr.code = Vec.with_capacity(std.num.max(4096, std.num.min(m.data.len() >> 3, 1 << 20)))
+        tr.code.push(HALT)
+        if !how.installed { validate_bytes(m.data.view_of())? }
+    }
+    begin(move m, move tr, use_kernel)?
+}
+
+/// Releases any mmap'd kept bytecode mapping held by this guest. Safe to call multiple times.
+pub fn Guest.close(mut g: Guest) needs { Kernel } {
+    if g.tr.kept_mmap_ptr != 0 {
+        Kernel.mmap_close(g.tr.kept_mmap_ptr, g.tr.kept_mmap_len)
+        g.tr.kept_mmap_ptr = 0
+        g.tr.kept_mmap_len = 0
+        g.tr.kept_words = 0
+    }
+}
+
 /// How much was translated so far. It never gets less.
-pub fn Guest.translated(g: Guest) -> u64 { g.tr.code.len() }
+pub fn Guest.translated(g: Guest) -> u64 { g.tr.code_len() }
 
 /// Another one of the same file, as if just opened: with a memory of its own, and all that was translated so far.
 pub fn Guest.again(g: Guest) -> Guest needs { Kernel } fails { Unsupported } { g.again_with(MAX_PAGES)? }
@@ -94,15 +170,28 @@ pub fn Guest.again(g: Guest) -> Guest needs { Kernel } fails { Unsupported } { g
 pub fn Guest.again_with(g: Guest, pages: u64) -> Guest needs { Kernel } fails { Unsupported } {
     let m = g.m.clone()
     m.max_pages = std.num.min(m.max_pages, pages)
-    begin(move m, g.tr.clone(), g.use_kernel)?
+    let tr = g.tr.clone()
+    if tr.kept_mmap_ptr != 0 {
+        // Avoid sharing raw mmap ownership across clones; copy into owned code Vec.
+        let words = tr.kept_words
+        let code: Vec<u64> = Vec.filled(words + (1 << 16), 0u64)
+        code.truncate(words)
+        let _ = Kernel.mmap_copy_u64(tr.kept_mmap_ptr, tr.kept_mmap_len, HEAD, mut code.slice_mut(0, words))
+        tr.code = code
+        tr.kept_mmap_ptr = 0
+        tr.kept_mmap_len = 0
+        tr.kept_words = 0
+    }
+    begin(move m, move tr, g.use_kernel)?
 }
 
 priv fn begin(move m: Module, move tr: Translator, use_kernel: bool) -> Guest needs { Kernel } fails { Unsupported } {
     // Before it has any, and before its start runs.
     if m.pages > m.max_pages { fail Unsupported { what: "unsupported: initial memory exceeds limit", at: 0 } }
     let mem_bytes = m.pages << 16
-    let memory: Vec<u8> = Vec.with_capacity_u8(if mem_bytes > (64 << 20) { mem_bytes } else { 64 << 20 })
-    memory.resize_u8(mem_bytes, 0)
+    let cap_bytes = if mem_bytes > (64 << 20) { mem_bytes } else { 64 << 20 }
+    let memory: Vec<u8> = Vec.filled(cap_bytes, 0u8)
+    memory.truncate(mem_bytes)
     for s in m.segments {
         let (from, to, at) = s
         let len = to - from
@@ -115,7 +204,7 @@ priv fn begin(move m: Module, move tr: Translator, use_kernel: bool) -> Guest ne
         m, tr, memory,
         use_kernel,
         stack: Vec.filled((1u64 << 20) + WINDOW + m.first.len(), 0u64),
-        state: Vec.filled(7, 0u64),
+        state: Vec.filled(8, 0u64),
         global,
     }
     for i in 0..g.m.first.len() { g.stack[i] = g.m.first[i] }
@@ -160,13 +249,18 @@ pub fn Guest.find(g: Guest, name: str) -> u64 fails { Unsupported } {
 }
 
 /// Calls function f. Its result, if any, is in result(). It may stop with Asks at any time if the guest has imports: see Guest.serve.
-pub fn Guest.call(mut g: Guest, f: u64, args: [u64]) -> Stop needs { Kernel } {
+pub fn Guest.call(mut g: Guest, f: u64, args: [u64]) -> Stop needs { Kernel } { g.call_with_put(f, args, [], 0xffff_ffff_ffff_ffff) }
+
+pub fn Guest.call_with_put(mut g: Guest, f: u64, args: [u64], put: [u8], take_import: u64) -> Stop needs { Kernel } {
     if g.waits || g.paused || f >= g.m.of.len() { return .BadCode }
     g.ended = false
     let t = g.tr.entry[f].to_u64()
-    if t == 0 { t = prepare(mut g.tr, g.m, f) }
+    if t == 0 {
+        if g.tr.kept_words != 0 { g.tr.materialize() }
+        t = prepare(mut g.tr, g.m, f)
+    }
     if t == 0 { return .BadCode }
-    let h = g.tr.code[t]
+    let h = g.tr.code_at(t)
     let p = h & 65535
     if p != args.len() { return .BadIndirectCall }
     let base = g.m.first.len()
@@ -176,13 +270,22 @@ pub fn Guest.call(mut g: Guest, f: u64, args: [u64]) -> Stop needs { Kernel } {
     g.stack[base + p + 1] = base
     let z = h >> 32 & 65535
     for i in z..z + (h >> 48) { g.stack[base + i] = 0 }
-    g.go(t + 1, base)
+    g.go_with_put(t + 1, base, put, take_import)
 }
 
 priv fn Guest.go(mut g: Guest, pc: u64, base: u64) -> Stop needs { Kernel } {
+    g.go_with_put(pc, base, [], 0xffff_ffff_ffff_ffff)
+}
+
+priv fn Guest.go_with_put(mut g: Guest, pc: u64, base: u64, put: [u8], take_import: u64) -> Stop needs { Kernel } {
+    g.put_taken = false
     let how = if g.use_kernel {
-        run_kernel(pc, mut g.stack, mut g.memory, mut g.tr, g.m, mut g.global, mut g.state, base, mut g.fuel)
+        let taken = false
+        let h = run_kernel(pc, mut g.stack, mut g.memory, mut g.tr, g.m, mut g.global, mut g.state, base, mut g.fuel, put, take_import, mut taken)
+        g.put_taken = taken
+        h
     } else {
+        if g.tr.kept_words != 0 { g.tr.materialize() }
         run(pc, mut g.stack, mut g.memory, mut g.tr, g.m, mut g.global, base, mut g.fuel)
     }
     g.waits = how == .Asks
@@ -201,6 +304,9 @@ pub fn Guest.go_on(mut g: Guest) -> Stop needs { Kernel } {
 /// Which function of the host it called, a place in m.imports. Only after Asks.
 pub fn Guest.asked(g: Guest) -> u64 { g.tr.asked }
 
+/// Fast u32 arguments for host_ask / host_take / host_give (avoids per-arg import metadata lookups).
+@inline pub fn Guest.arg_u32(g: Guest, i: u64) -> u64 { g.stack[g.tr.asked_base + i] & 0xffff_ffff }
+
 /// Argument i of that call. Those of 32 bits are in the lower half, and the rest is 0.
 pub fn Guest.arg(g: Guest, i: u64) -> u64 {
     let v = g.stack[g.tr.asked_base + i]
@@ -209,16 +315,22 @@ pub fn Guest.arg(g: Guest, i: u64) -> u64 {
 
 /// Goes on after Asks with what the function gives back, 0 if that is nothing. It need not be at once: the guest does not notice how long it waited.
 pub fn Guest.answer(mut g: Guest, value: u64) -> Stop needs { Kernel } {
+    g.answer_with_put(value, [], 0xffff_ffff_ffff_ffff)
+}
+
+@inline
+pub fn Guest.answer_with_put(mut g: Guest, value: u64, put: [u8], take_import: u64) -> Stop needs { Kernel } {
     if !g.waits { return .BadCode }
     let base = g.tr.asked_base
-    let what = g.m.imports[g.tr.asked]
-    let (pc, back) = (g.stack[base + what.params], g.stack[base + what.params + 1])
-    match what.gives {
+    let asked = g.tr.asked
+    let np = g.m.imports[asked].params
+    let (pc, back) = (g.stack[base + np], g.stack[base + np + 1])
+    match g.m.imports[asked].gives {
         0 => {}
         0x7f | 0x7d => { g.stack[base] = value & 0xffff_ffff }
         _ => { g.stack[base] = value }
     }
-    g.go(pc, back)
+    g.go_with_put(pc, back, put, take_import)
 }
 
 /// Calls function f and answers every question at once. host gets the place of the function in m.imports; the arguments are in Guest.arg.
@@ -260,27 +372,66 @@ priv fn run_kernel(
     mut state: Vec<u64>,
     first: u64,
     mut fuel: u64,
+    put: [u8],
+    take_import: u64,
+    mut put_taken: bool,
 ) -> Stop needs { Kernel } {
     state[0] = start
     state[1] = first
     state[2] = global
     state[3] = 0
     state[4] = 0
-    state[5] = m.heap
+    state[5] = m.heap | (m.drop_q << 32)
     state[6] = fuel
+    let arm = take_import
     let limit = stack.len() - WINDOW
     loop {
-        let rc = Kernel.run(
-            tr.code.view_of(),
-            tr.entry.view_of(),
-            mut stack.slice_mut(0, stack.len()),
-            mut memory.slice_mut(0, memory.len()),
-            m.table.view_of(),
-            m.kind.view_of(),
-            mut state.slice_mut(0, 7),
-        )
+        state[7] = arm
+        let rc = if tr.kept_mmap_ptr != 0 {
+            Kernel.run_kept_mmap(
+                tr.kept_mmap_ptr,
+                tr.kept_mmap_len,
+                HEAD,
+                tr.kept_words,
+                tr.entry.view_of(),
+                mut stack.slice_mut(0, stack.len()),
+                mut memory.slice_mut(0, memory.len()),
+                m.table.view_of(),
+                m.kind.view_of(),
+                put,
+                mut state.slice_mut(0, 8),
+            )
+        } else if tr.kept_words != 0 {
+            Kernel.run_kept_buf(
+                tr.kept_buf.view_of(),
+                HEAD,
+                tr.kept_words,
+                tr.entry.view_of(),
+                mut stack.slice_mut(0, stack.len()),
+                mut memory.slice_mut(0, memory.len()),
+                m.table.view_of(),
+                m.kind.view_of(),
+                put,
+                mut state.slice_mut(0, 8),
+            )
+        } else {
+            Kernel.run(
+                tr.code.view_of(),
+                tr.entry.view_of(),
+                mut stack.slice_mut(0, stack.len()),
+                mut memory.slice_mut(0, memory.len()),
+                m.table.view_of(),
+                m.kind.view_of(),
+                put,
+                mut state.slice_mut(0, 8),
+            )
+        }
         global = state[2]
         fuel = state[6]
+        if state[7] != 0 {
+            put_taken = true
+            arm = 0xffff_ffff_ffff_ffff
+        }
         match rc {
             0 => return .Done
             1 => return .BadCode
@@ -290,8 +441,14 @@ priv fn run_kernel(
             5 => return .Unreachable
             6 => return .Trapped
             7 => return stop_interrupted(mut tr, state[0], state[1])
+            8 => {
+                tr.asked = state[3]
+                tr.asked_base = state[1]
+                return .Asks
+            }
             16 => {
                 // STOP_PREPARE: state[0]=ret_pc, state[1]=caller_base, state[3]=f, state[4]=slot
+                if tr.kept_words != 0 { tr.materialize() }
                 let f = state[3]
                 let t = prepare(mut tr, m, f)
                 if t == 0 { return .BadCode }
@@ -320,7 +477,15 @@ priv fn run_kernel(
             }
             18 => {
                 // STOP_COLD: state[0]=pc_after_word, state[1]=base, state[3]=w
-                let k = cold(state[3], tr.code.view_of(), state[0], mut stack, state[1], mut memory)
+                let k = if tr.kept_words != 0 {
+                    let pc0 = state[0]
+                    if pc0 >= tr.kept_words { 255u8 } else {
+                        let tmp: [u64; 2] = [tr.code_at(pc0), tr.code_at(pc0 + 1)]
+                        cold(state[3], tmp, 0, mut stack, state[1], mut memory)
+                    }
+                } else {
+                    cold(state[3], tr.code.view_of(), state[0], mut stack, state[1], mut memory)
+                }
                 if k == 255 { return .Trapped }
                 if k == 254 { return .OutOfBounds }
                 if k == 253 {
@@ -334,6 +499,7 @@ priv fn run_kernel(
                 let from = state[0]
                 // That loop does not say where it ended.
                 state[0] = 0
+                if tr.kept_words != 0 { tr.materialize() }
                 return run(from, mut stack, mut memory, mut tr, m, mut global, first, mut fuel)
             }
             _ => return .BadCode

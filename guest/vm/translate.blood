@@ -53,7 +53,6 @@ pub struct Translator {
     ty: Vec<u8> = []
     kept: Vec<u64> = []
     at: Vec<u32> = []
-    cost: Vec<u32> = []
     ops_b: Vec<u8> = []
     /// start of the last instruction while its destination may still change
     last: u64 = 0xffff_ffff_ffff_ffff
@@ -72,17 +71,25 @@ pub struct Translator {
     /// Where it goes on after a pause, which is how a stop for want of fuel ends.
     paused_pc: u64 = 0
     paused_base: u64 = 0
+    /// Zero-copy kept bytecode backing (either in-memory Vec<u8> or POSIX mmap handle).
+    /// When kept_words != 0, code words live at offset HEAD (64) in kept_buf or kept_mmap_ptr.
+    kept_buf: Vec<u8> = []
+    kept_mmap_ptr: u64 = 0
+    kept_mmap_len: u64 = 0
+    kept_words: u64 = 0
 }
 
-pub fn Translator.new(functions: u64) -> Translator {
-    let code: Vec<u64> = Vec.with_capacity(1 << 18)
-    code.push(HALT)
+pub fn Translator.new(functions: u64) -> Translator { Translator.new_for(functions, 1 << 18) }
+
+pub fn Translator.new_for(functions: u64, code_cap: u64) -> Translator {
+    let code: Vec<u64> = Vec.with_capacity(code_cap)
+    if code_cap > 0 { code.push(HALT) }
     Translator {
         code, entry: Vec.filled(functions, 0u32),
         es: Vec.with_capacity(64), ls: Vec.with_capacity(64), ps: Vec.with_capacity(128),
         undo: Vec.with_capacity(64), set: Vec.with_capacity(256), zero: Vec.with_capacity(256),
         slot: Vec.with_capacity(256), ty: Vec.with_capacity(256), kept: Vec.with_capacity(8),
-        at: Vec.filled(4096, 0u32), cost: Vec.filled(4097, 0u32), ops_b: Vec.filled(4096, 0u8),
+        at: [], ops_b: [],
     }
 }
 
@@ -546,6 +553,7 @@ priv fn Translator.skip(mut t: Translator, d: [u8], o: u8) fails { Unsupported }
 }
 
 pub fn translate(mut t: Translator, m: Module, f: u64) fails { Unsupported } {
+    if t.kept_words != 0 { t.materialize_in_blood() }
     let start = t.code.len()
     if f < m.imports.len() {
         // Guest.answer returns from it, so nothing comes behind the question.
@@ -745,7 +753,7 @@ priv fn attempt(mut t: Translator, m: Module, f: u64) fails { Unsupported } {
             0x10 => {
                 let g = leb(d, mut t.p)
                 let own = if t.natives && g < m.native.len() { m.native[g] } else { 0 }
-                t.call(d, m.types[m.of[g].to_u64()], g, if own == 1 { NATIVE_MEMCMP } else if own == 2 { NATIVE_MULTI3 } else if own == 3 { NATIVE_ALLOC } else if own == 4 { NATIVE_FREE } else if own == 7 { NATIVE_JSON_NEXT } else if own == 6 { NATIVE_JSON_STOP } else { CALL })
+                t.call(d, m.types[m.of[g].to_u64()], g, if own == 1 { NATIVE_MEMCMP } else if own == 2 { NATIVE_MULTI3 } else if own == 3 { NATIVE_ALLOC } else if own == 4 || own == 9 { NATIVE_FREE } else if own == 8 { NATIVE_MALLOC } else if own == 10 { NATIVE_REALLOC } else if own == 7 { NATIVE_JSON_NEXT } else if own == 6 { NATIVE_JSON_STOP } else if own == 11 { NATIVE_PUSH_U64 } else if own == 12 { NATIVE_MAP_CASE } else if own == 13 { NATIVE_SCHEDULE_DROP } else if own == 14 { NATIVE_STR_COPY } else if own == 15 { NATIVE_PUSH_F64 } else { CALL })
             }
             0x11 => {
                 let g = leb(d, mut t.p)
@@ -1347,13 +1355,11 @@ priv fn Translator.fuse(mut t: Translator, from: u64, end: u64, temps: u64) {
     if nwords < 2 { return }
     let code: [u64] = t.code.slice_mut(from, end)
     if t.at.len() < nwords {
-        let cap = nwords * 2
+        let cap = std.num.max(nwords * 2, 4096)
         t.at = Vec.filled(cap, 0u32)
-        t.cost = Vec.filled(cap + 1, 0u32)
         t.ops_b = Vec.filled(cap, 0u8)
     }
     let at: [u32] = t.at.slice_mut(0, nwords)
-    let cost: [u32] = t.cost.slice_mut(0, nwords + 1)
     let ops_b: [u8] = t.ops_b.slice_mut(0, nwords)
     let n: u64 = 0
     let i: u64 = 0
@@ -1365,15 +1371,16 @@ priv fn Translator.fuse(mut t: Translator, from: u64, end: u64, temps: u64) {
         n += 1
         i += if op >= 254 { COLD_WORDS[w >> 8 & 255 | (~w & 1) << 8].to_u64() } else { if op == BR_TABLE { 1 + ((w >> 32) + 2) / 2 } else { HOT_WORDS[op].to_u64() } }
     }
-    cost[0] = 0
     let second: u64 = 255
     let third: u64 = 255
-    let prev_best: u32 = 0
+    let c1: u32 = 0
+    let c2: u32 = 0
+    let c3: u32 = 0
     let j: u64 = 1
     while j <= n {
         let k = n - j
         let op = ops_b[k].to_u64()
-        let best = prev_best + 1
+        let best = c1 + 1
         let row = FORM_ROW[op].to_u64()
         if row != 0 {
             let x = PAIR_FORM[(row - 1) << 8 | second].to_u64()
@@ -1385,7 +1392,7 @@ priv fn Translator.fuse(mut t: Translator, from: u64, end: u64, temps: u64) {
                     let op2 = g >> 16 & 255
                     let long: u64 = if op2 == 255 { 2 } else { 3 }
                     if long > j || (long == 3 && op2 != third) { continue }
-                    let c = cost[j - long] + 1
+                    let c = (if long == 2 { c2 } else { c3 }) + 1
                     if c >= best { continue }
                     let tat = g >> 32 & 255
                     if tat < 9 {
@@ -1402,8 +1409,9 @@ priv fn Translator.fuse(mut t: Translator, from: u64, end: u64, temps: u64) {
                 }
             }
         }
-        cost[j] = best
-        prev_best = best
+        c3 = c2
+        c2 = c1
+        c1 = best
         third = second
         second = op
         j += 1
