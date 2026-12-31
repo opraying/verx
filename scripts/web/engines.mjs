@@ -90,7 +90,8 @@ const examples = (p, go) => {
           const to = document.querySelector('[data-u="' + /position-anchor:--a(\w+)/.exec(page.dom.specOf(e)?.attrs.style ?? '')?.[1] + '"]')
           if (!to) return []
           const a = to.getBoundingClientRect(), r = e.getBoundingClientRect(), gap = (from, till, start, end) => Math.max(0, start - till, from - end)
-          return [{ far: Math.round(Math.hypot(gap(a.left, a.right, r.left, r.right), gap(a.top, a.bottom, r.top, r.bottom))), out: Math.round(Math.max(0, -r.left, -r.top, r.right - innerWidth, r.bottom - innerHeight)), room: r.width <= innerWidth && r.height <= innerHeight }]
+          return [{ far: Math.round(Math.hypot(gap(a.left, a.right, r.left, r.right), gap(a.top, a.bottom, r.top, r.bottom))), out: Math.round(Math.max(0, -r.left, -r.top, r.right - innerWidth, r.bottom - innerHeight)), room: r.width <= innerWidth && r.height <= innerHeight,
+            over: Math.min(a.right, r.right) - Math.max(a.left, r.left) > 2 && Math.min(a.bottom, r.bottom) - Math.max(a.top, r.top) > 2, fits: Math.max(a.top, innerHeight - a.bottom) >= r.height + 4 }]
         })
       })
       for (const path of ['menu', 'select', 'date-picker', 'color-picker']) {
@@ -104,7 +105,7 @@ const examples = (p, go) => {
           await p.waitForTimeout(250); await p.evaluate(() => { for (const a of document.getAnimations()) if (a.effect?.target?.closest?.('[popover]') && Number.isFinite(a.effect.getComputedTiming().endTime)) a.finish() })
           let all = await lies()
           for (let k = 0; k < 40 && all.some(x => x.far >= 16 || x.room && x.out >= 2); k++) { await p.waitForTimeout(50); all = await lies() }
-          for (const x of all) { assert(x.far < 16, `${path}, number ${i}: ${x.far} away from what opened it`); assert(!x.room || x.out < 2, `${path}, number ${i}: ${x.out} out of the window`) }
+          for (const x of all) { assert(x.far < 16, `${path}, number ${i}: ${x.far} away from what opened it`); assert(!x.room || x.out < 2, `${path}, number ${i}: ${x.out} out of the window`); assert(path !== 'date-picker' || !x.over || !x.fits, `${path}, number ${i}: over what opened it`) }
           seen += all.length
           await p.keyboard.press('Escape'); await p.waitForTimeout(300)
         }

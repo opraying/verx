@@ -367,10 +367,13 @@ const SIDES = [['bottom', 'x'], ['top', 'x'], ['left', 'y'], ['right', 'y']] as 
 /** The browser puts it beside what it belongs to, and on the other side only where it does not fit. */
 function popover(n: Node, a: Record<string, string>) {
   const packed = number(n.props.placement), [side, along] = SIDES[Math.floor(packed / 3)] ?? SIDES[0], align = packed % 3
-  const spans = along === 'x' ? ['span-self-x-end', 'center', 'span-self-x-start'] : ['span-bottom', 'center', 'span-top']
+  const spans = along === 'x' ? ['span-self-x-end', 'span-all', 'span-self-x-start'] : ['span-bottom', 'span-all', 'span-top'], flips = along === 'x' ? 'flip-block' : 'flip-inline'
+  // A place where it is too wide counts as one where it does not fit, above as below: then it lies at the edge of the window, on the side where it is not too high (ui/html/sheets.blood). As many for each: Chrome 148 stands
+  // still for good if the list gets shorter while one behind its new end is in use.
+  const edge = align === 1 ? '' : ` --at-${side}-${align ? 'start' : 'end'}`
   a.popover = 'manual'
   const quiet = n.props.hint ? ';pointer-events:none' : ''
-  a.style = `position-area:${side} ${spans[align]};margin-${{ bottom: 'top', top: 'bottom', left: 'right', right: 'left' }[side]}:${num(number(n.props.gap))}px;position-try-fallbacks:${along === 'x' ? 'flip-block' : 'flip-inline'}${quiet}`
+  a.style = `position-area:${side} ${spans[align]};margin-${{ bottom: 'top', top: 'bottom', left: 'right', right: 'left' }[side]}:${num(number(n.props.gap))}px;position-try-fallbacks:${flips},${edge || ' ' + flips}, ${flips}${edge}${quiet}`
 }
 
 function drawing(n: Node, c: Context, spec: Spec) {
