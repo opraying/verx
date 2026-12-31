@@ -368,12 +368,12 @@ const SIDES = [['bottom', 'x'], ['top', 'x'], ['left', 'y'], ['right', 'y']] as 
 function popover(n: Node, a: Record<string, string>) {
   const packed = number(n.props.placement), [side, along] = SIDES[Math.floor(packed / 3)] ?? SIDES[0], align = packed % 3
   const spans = along === 'x' ? ['span-self-x-end', 'span-all', 'span-self-x-start'] : ['span-bottom', 'span-all', 'span-top'], flips = along === 'x' ? 'flip-block' : 'flip-inline'
-  // A place where it is too wide counts as one where it does not fit, above as below: then it lies at the edge of the window, on the side where it is not too high (ui/html/sheets.blood). As many for each: Chrome 148 stands
-  // still for good if the list gets shorter while one behind its new end is in use.
-  const edge = align === 1 ? '' : ` --at-${side}-${align ? 'start' : 'end'}`
+  // A place where it is too wide counts as one where it does not fit, above as below: then it lies at the edge of the window, on the side where it is not too high (ui/html/sheets.blood). It stays 8 pixels from that edge as in
+  // the windows of the systems, and lies by it only where there is no room for them. As many for each: Chrome 148 stands still for good if the list gets shorter while one behind its new end is in use.
+  const to = ['end', 'middle', 'start'][align], room = ['0 8px', '8px', '8px 0'][align], back = { bottom: 'top', top: 'bottom', left: 'right', right: 'left' }[side]
   a.popover = 'manual'
   const quiet = n.props.hint ? ';pointer-events:none' : ''
-  a.style = `position-area:${side} ${spans[align]};margin-${{ bottom: 'top', top: 'bottom', left: 'right', right: 'left' }[side]}:${num(number(n.props.gap))}px;position-try-fallbacks:${flips},${edge || ' ' + flips}, ${flips}${edge}${quiet}`
+  a.style = `position-area:${side} ${spans[align]};margin-${back}:${num(number(n.props.gap))}px;margin-${side}:8px;margin-${along === 'x' ? 'inline' : 'block'}:${room};position-try-fallbacks:${flips}, --at-${side}-${to}, ${flips} --at-${side}-${to}, --by-${side}-${to}, ${flips} --by-${side}-${to}${quiet}`
 }
 
 function drawing(n: Node, c: Context, spec: Spec) {

@@ -10,6 +10,8 @@ export const anchorOf = (s: Spec | undefined) => /(?:^|;)position-anchor:([^;]*)
 
 const px = (n: number) => `${Math.round(n * 100) / 100}px`
 const put = (e: HTMLElement, all: Record<string, string>) => { for (const k in all) if (e.style.getPropertyValue(k) !== all[k]) e.style.setProperty(k, all[k]!) }
+/** How far a popover stays from the edge of the window, where there is room for that: as element.ts writes it. */
+const CLEAR = 8
 /** Half a pixel is lost in `offsetWidth`, and what a transform does is in the other. */
 const exact = (whole: number, seen: number) => Math.abs(whole - seen) < 1 ? seen : whole
 
@@ -65,24 +67,32 @@ export class Moors {
     // Along the side it begins where the other does, ends there, or has its middle there.
     const along = area[2] === 'span-all' ? 'middle' : area[2] === 'span-self-x-end' ? ends : area[2] === 'span-self-x-start' ? (ends === 'left' ? 'right' : 'left') : area[2] === 'span-bottom' ? 'left' : 'right'
     /** How much room there is for its width: a text in it breaks its lines by that. */
-    const room = (side: string): [number, number] => {
-      if (!down) return side === 'left' ? [0, a.left - gap] : [a.right + gap, wide]
-      if (along === 'left') return [a.left, wide]
-      if (along === 'right') return [0, a.right]
-      const half = Math.min(a.left + a.width / 2, wide - a.left - a.width / 2)
+    const room = (side: string, clear: number): [number, number] => {
+      if (!down) return side === 'left' ? [clear, a.left - gap] : [a.right + gap, wide - clear]
+      if (along === 'left') return [a.left, wide - clear]
+      if (along === 'right') return [clear, a.right]
+      const half = Math.min(a.left + a.width / 2, wide - a.left - a.width / 2) - clear
       return [a.left + a.width / 2 - half, a.left + a.width / 2 + half]
     }
-    const size = (side: string) => {
-      const [from, till] = room(side)
+    const size = (side: string, clear: number) => {
+      const [from, till] = room(side, clear)
       put(e, { 'position-area': 'none', 'position-try-fallbacks': 'none', left: px(from), right: px(wide - till), top: '0px', bottom: 'auto', width: 'fit-content', height: 'fit-content', margin: '0px' })
       const r = e.getBoundingClientRect()
       return { from, width: exact(e.offsetWidth, r.width), height: exact(e.offsetHeight, r.height) }
     }
     const other = { top: 'bottom', bottom: 'top', left: 'right', right: 'left' }[area[1]!]!, space = (side: string) => ({ top: a.top, bottom: high - a.bottom, left: a.left, right: wide - a.right })[side]! - gap
-    const sides = [area[1]!, other]
-    let side = sides[0]!, it = size(side)
-    if ((down ? it.height : it.width) > space(side)) { const two = size(sides[1]!); if ((down ? two.height : two.width) <= space(sides[1]!)) { side = sides[1]!; it = two } else it = size(side) }
-    const lies = (start: number, long: number, own: number, all: number) => Math.max(0, Math.min(along === 'left' ? start : along === 'right' ? start + long - own : start + (long - own) / 2, all - own))
+    let side = area[1]!, clear = CLEAR, it = size(side, clear)
+    const fits = (on: string) => (down ? it.height : it.width) <= space(on) - clear && (down ? it.width <= wide - 2 * clear : it.height <= high - 2 * clear)
+    find: if (!fits(side)) {
+      for (const [on, by] of [[other, CLEAR], [side, 0], [other, 0]] as const) { clear = by; it = size(on, by); if (fits(on)) { side = on; break find } }
+      clear = CLEAR
+      it = size(side, clear)
+    }
+    // Where it begins or ends with the other it does so however near the edge that is, and only its far end keeps clear of it.
+    const lies = (start: number, long: number, own: number, all: number) => {
+      const last = all - own - clear
+      return Math.max(0, Math.min(all - own, along === 'left' ? Math.min(start, last) : along === 'right' ? Math.max(start + long - own, clear) : Math.max(clear, Math.min(start + (long - own) / 2, last))))
+    }
     const x = down ? lies(a.left, a.width, it.width, wide) : side === 'left' ? a.left - gap - it.width : a.right + gap
     const y = down ? side === 'top' ? a.top - gap - it.height : a.bottom + gap : lies(a.top, a.height, it.height, high)
     // By its margins, so that it keeps the width it has in that room.
