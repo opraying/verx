@@ -435,7 +435,8 @@ HIDDEN jobject blood_jni_class(const uint8_t *name, size_t n) {
 // its number, and "blood_jni_dispatch" gets that with the registers.
 
 enum { ENTRIES = 4096, MOST = 32 };
-enum { FIRST, INSTEAD, NOBODY, WAITED };
+// AGREES is as NOBODY, but Android gets true and not false where the closure is busy, or says nothing.
+enum { FIRST, INSTEAD, NOBODY, WAITED, AGREES };
 // A class that was made when the app was packed. "heard" has a number for each method, for objects that Android made and
 // which have none of their own. A method with the number 0 does what it does in the class above.
 typedef struct Class { struct Class *next; char *name; jclass class, parent; jfieldID heard, state; const uint64_t *numbers; uint32_t first, count; } Class;
@@ -514,7 +515,7 @@ static void bind(JNIEnv *e, jclass blood, jclass c, jstring table) {
     for (uint32_t i = 0; i < new->count; i++) {
         char *word = strtok_r(i ? NULL : text, " ", &at), *signature = strtok_r(NULL, " ", &at), *when = strtok_r(NULL, "\n", &at);
         Entry *m = &entries[new->first + i];
-        *m = (Entry){new, new->parent, NULL, word, letters(signature), gives(signature), *when == 's' ? FIRST : *when == 'o' ? INSTEAD : *when == 'w' ? WAITED : NOBODY};
+        *m = (Entry){new, new->parent, NULL, word, letters(signature), gives(signature), *when == 's' ? FIRST : *when == 'o' ? INSTEAD : *when == 'w' ? WAITED : *when == 'y' ? AGREES : NOBODY};
         if (strlen(m->types) > MOST) { fail(e, "java/lang/IllegalStateException", "a method takes more than Blood can pass on"); return; }
         if (m->when == FIRST || m->when == INSTEAD) {
             m->above = method(e, new->parent, word, signature);
@@ -728,7 +729,7 @@ __attribute__((used)) HIDDEN uint64_t blood_jni_dispatch(uint64_t index, const u
     const uint64_t *numbers = (const uint64_t *)J(e, GetLongField, self, of->heard);
     if (!numbers) numbers = of->numbers;
     uint64_t token = numbers ? numbers[index - of->first] : 0;
-    Answer answer = {0, 0};
+    Answer answer = {m->when == AGREES, 0};
     if (m->when == FIRST) {
         answer.bits = call(e, NONVIRTUAL, self, m->holder, m->above, m->gives, args);
         if (J(e, ExceptionCheck)) return 0;

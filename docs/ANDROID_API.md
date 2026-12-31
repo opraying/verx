@@ -228,6 +228,7 @@ The last word of a method says what becomes of the parent's:
 | `own` | is called unless the closure answers, with `answer` or `done` | it is called, and the closure hears nothing |
 | `abstract` | there is none, as for an interface. Nothing or 0 is given unless the closure answers | the signal waits, and 0 is given |
 | `waited` | as `abstract` | the same, but another thread waits until the closure has answered, up to ten seconds |
+| `yes` | as `abstract`, but true is given unless the closure answers | the signal waits, and true is given: a busy program agrees. Only for what a program is asked about its own call, as `onCreateActionMode` within `start_action_mode` |
 
 The closure is at work while it calls Java. If Java calls back at once and needs an answer, as a `Comparator` or the measuring of
 a view that the program measures itself, then the last column holds.
