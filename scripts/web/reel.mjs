@@ -48,7 +48,8 @@ function reel() {
     const held = new Map(), rootOf = () => [...document.querySelectorAll(root)]
     const f = window.__reel = { frames: [], waits: -1, go: -1, done: false, names, before: null, ended: null, played: {}, focus: [], scroll: [], twice, grabs: new Set(), still: null, loops: [] }
     let clock = 0, quiet = 0, at = 0
-    const tops = () => [...document.querySelectorAll('.scroll, .overflow-auto')].map(e => e.scrollTop + '/' + e.scrollLeft).join() + '|' + scrollY
+    // Each by itself: a dialog that comes brings one that scrolls, and that is nothing that has scrolled.
+    const seen = new Map(), tops = () => [...[...document.querySelectorAll('.scroll, .overflow-auto')].map(e => [seen.get(e) ?? (seen.set(e, seen.size), seen.get(e)), e.scrollTop + '/' + e.scrollLeft]), ['page', String(scrollY)]]
     const adopt = () => {
       for (const a of document.getAnimations()) {
         if (held.has(a) || a.timeline !== document.timeline || a.playState !== 'running') continue
@@ -203,7 +204,9 @@ export function judge(film, { bounces = false, scrolls = false, calm = false, sk
   for (const [a, c] of film.twice) if (frames.some(f => f.all[a]?.[SEEN] > 0.02 && f.all[c]?.[SEEN] > 0.02)) say('is there twice', c, 'while the first one is on its way out')
   for (const id of film.grabs) say('is in the way', id, 'though it goes')
   if (film.lost) wrong.push({ kind: 'lost', who: 'the focus', text: 'though what had it is still there', size: 1 })
-  if (!scrolls && new Set(film.scroll).size > 1) wrong.push({ kind: 'scrolls', who: 'the page', text: [...new Set(film.scroll)].slice(0, 3).join(' then '), size: 1 })
+  const places = new Map()
+  for (const [who, place] of film.scroll.flat()) places.set(who, (places.get(who) ?? new Set()).add(place))
+  for (const [who, all] of scrolls ? [] : places) if (all.size > 1) wrong.push({ kind: 'scrolls', who: who === 'page' ? 'the page' : `part ${who}`, text: [...all].slice(0, 3).join(' then '), size: 1 })
   return wrong
 }
 /** The outermost and largest of each kind, for what is in something that jumps does so too. */

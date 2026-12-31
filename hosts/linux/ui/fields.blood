@@ -2,6 +2,11 @@
 /// How their letters look has to be said in GTK's style sheets.
 namespace ui_gtk
 
+extern service WordsSys {
+    priv fn put_in_line(editable: glib.Ref, text: u64, length: i32, place: glib.Ref) = "gtk_editable_insert_text"
+    priv fn put_in_area(words: glib.Ref, place: glib.Ref, text: u64, length: i32) = "gtk_text_buffer_insert"
+}
+
 /// As wide as this when nothing says how wide.
 const AREA_WIDTH: f64 = 240.0
 
@@ -13,6 +18,7 @@ fn make_area(mut n: Node, node: u32) -> glib.Owned<gtk.Widget> needs { Kit, std.
     let _ = words.get().connect_changed(token(node, REWRITTEN))
     let _ = gobject.connect(words.get(), "notify::cursor-position", token(node, EDITED))
     let _ = gobject.connect(words.get(), "notify::has-selection", token(node, EDITED))
+    let _ = words.get().connect_insert_text(token(node, PUT_IN))
     words.release()
     let window = gtk.ScrolledWindow.new()
     window.get().set_policy(.Never, .Automatic)
@@ -21,6 +27,67 @@ fn make_area(mut n: Node, node: u32) -> glib.Owned<gtk.Widget> needs { Kit, std.
     watch_focus(text.get().as_gtk_widget().handle(), node)
     n.parts.push(text.into_ref())
     as_widget(move window)
+}
+
+fn watch_words(t: gtk.Text, node: u32) needs { Kit } {
+    let _ = t.connect_paste_clipboard(token(node, PASTING))
+    let _ = t.as_gtk_editable().connect_insert_text(token(node, PUT_IN))
+}
+
+/// GTK would take away what is selected before it knows whether there are words to put there, so a picture would leave nothing, and to Undo
+/// it would be two steps. So the words are read here.
+fn ask_to_paste(signal: glib.Signal, node: u32) needs { Kit } {
+    let .Some(t) = signal.object_at<gtk.Text>(0) else { return }
+    defer t.release()
+    // Set off by the program itself, and heard late: GTK did it.
+    if gobject.signal_get_invocation_hint(t.get()) is .None { return }
+    gobject.signal_stop_emission_by_name(t.get(), "paste-clipboard")
+    if t.get().as_gtk_editable().editable() { kept(t.get().as_gtk_widget().clipboard()).read_text_async(.None, token(node, PASTED)) }
+}
+
+/// They go the way of what an input method writes: what is selected goes and the words come as one step.
+fn GtkHost.paste_words(h: GtkHost, node: u32, signal: glib.Signal) needs { Kit } {
+    let .Some(result) = gio.result_of(signal) else { return }
+    defer result.release()
+    let n = h.nodes[node.to_u64()]
+    let raw = if n.role.is_typed_row() { match kept_some(editable(n).delegate()) { .Some(e) => e.handle(), .None => return } } else { n.control }
+    let text = try { kept(widget(raw).clipboard()).read_text_finish(result.get())? ?? "" } catch { glib.GError { .. } => "" }
+    let words = ui_host.on_one_line(text)
+    if words.is_empty() || !glib.Handle.wrap<gtk.Editable>(raw).editable() { return }
+    let all = widget(raw).observe_controllers()
+    defer all.release()
+    for i in 0u32..all.get().n_items() {
+        let .Some(c) = kept_some(all.get().item(i)) else { continue }
+        let .Some(keys) = kept_some(gtk.EventControllerKey.downcast(c)) else { continue }
+        // Others may listen for keys too, and have no input method.
+        if kept_some(keys.im_context()) is .Some(method) { let _ = gobject.send(method, c"commit", [.Text(words)]); return }
+    }
+}
+
+/// Words are about to be in a field, pasted, dropped or typed: others take their place if they bring ends of lines that do not belong
+/// there. Where they are put is GTK's, which moves it on behind them.
+fn change_put_in(signal: glib.Signal, area: bool) needs { Kit, WordsSys } {
+    let .Some(from) = signal.object_at<gobject.Object>(0) else { return }
+    defer from.release()
+    // Of an earlier one, heard late: the place is gone.
+    if gobject.signal_get_invocation_hint(from.get()) is .None { return }
+    let .Some(text) = signal.text_at(if area { 2 } else { 1 }) else { return }
+    let length = signal.i64_at(if area { 3 } else { 2 })
+    if length >= 0 && length.to_u64() < text.len() { text = text[..length.to_u64()].clone() }
+    let meant = if area { ui_host.lines_of(text) } else { ui_host.on_one_line(text) }
+    if meant == text { return }
+    let .Some(place) = signal.pointer_at(if area { 1 } else { 3 }) else { return }
+    let words = glib.c_text(meant)
+    if area { WordsSys.put_in_area(from.get().handle(), place, words, -1) } else { WordsSys.put_in_line(from.get().handle(), words, -1, place) }
+    glib.Runtime.free(words)
+    gobject.signal_stop_emission_by_name(from.get(), "insert-text")
+}
+
+/// The text can be selected and copied, and not changed. What the app writes still comes in.
+fn set_read_only(n: Node, on_now: bool) needs { Kit } {
+    let typed = match n.role { .Field => n.control, .Area => n.parts[0], _ => return }
+    if n.role == .Area { glib.Handle.wrap<gtk.TextView>(typed).set_editable(!on_now) } else { glib.Handle.wrap<gtk.Text>(typed).as_gtk_editable().set_editable(!on_now) }
+    widget(typed).as_gtk_accessible().update_property([.ReadOnly], [gobject.Value.of(on_now)])
 }
 
 /// The padding is in the text view, so that the text scrolls through it.
@@ -105,6 +172,7 @@ fn byte_of(text: str, letters: i32) -> u64 {
 /// The app says the text is `next`. Only what differs is replaced: the caret stays with its words.
 fn GtkHost.set_words(mut h: GtkHost, node: u32, next: str) needs { Kit } {
     let at = node.to_u64()
+    let next = if h.nodes[at].role == .Field { ui_host.on_one_line(next) } else { next.clone() }
     let before = h.nodes[at].typed()
     h.nodes[at].known = next.clone()
     if before == next || (h.composing && h.focused == .Some(node)) { return }
@@ -201,6 +269,27 @@ fn GtkHost.select_words(mut h: GtkHost, node: u32, from: u64, to: u64) needs { K
     let mark = words.get_insert()
     view.scroll_mark_onscreen(mark.get())
     mark.release()
+}
+
+/// Whether a signal belongs to one step of the user on the words of a field, of which GTK tells piece by piece.
+fn is_of_words(signal: glib.Signal) -> bool { let what = signal.token % KINDS; what == EDITED || what == REWRITTEN || what == LEANED || what == PASTING || what == PUT_IN || what == PASTED }
+
+fn GtkHost.touch_words(mut h: GtkHost, node: u32, rewritten: bool) {
+    for t in mut h.touched { if t.0 == node { t.1 = t.1 || rewritten; return } }
+    h.touched.push((node, rewritten))
+}
+
+/// GTK is through with a step, so what is in the fields now is what the user made. Before, words that take the place of others were gone
+/// for a moment, and an app that saves what it hears would have saved nothing.
+fn GtkHost.settle_words(mut h: GtkHost) needs { Kit } {
+    for (node, rewritten) in std.mem.take(mut h.touched) {
+        let n = h.nodes[node.to_u64()]
+        if !n.live { continue }
+        if n.role.is_typed_row() { h.hear_row(node); continue }
+        // The same words again, as when they are pasted over themselves, are no news for the app, and look like nothing.
+        if rewritten && n.typed() == n.known { h.dye(node) }
+        h.hear_words(node)
+    }
 }
 
 /// What the user made of the text and the selection. The selection comes first: with a new text the app hears where the caret is

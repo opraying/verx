@@ -99,6 +99,8 @@ pub struct Runner {
     needs: Vec<crossing.Op> = []
     /// What it can do without: it only tries them.
     may: Vec<crossing.Op> = []
+    /// Those whose answers may take as long as they like.
+    slow: Vec<u64> = []
     /// The operations of this app.
     has: Vec<u64> = []
     /// Last operation id found in `needs`, to avoid scanning on repeated calls.
@@ -216,6 +218,10 @@ pub fn Runner.translated(r: Runner) -> u64 { r.g.translated() }
 /// Makes the code that was translated so far faster. Best when nobody waits.
 pub fn Runner.settle(mut r: Runner) { r.g.tr.settle_down() }
 
+/// `Limits.answer_ms` does not count for this operation: it waits for something that may take any time, and hears when it is told to stop. With each answer `Limits.work_ms` begins anew,
+/// for what works as long as an app is open, and tells it so again and again, would come to its end some day.
+pub fn Runner.lets_wait(mut r: Runner, op: crossing.Op) { r.slow.push(op.id) }
+
 /// Calls the guest with `a` and waits for what it says to it.
 pub fn Runner.tell<A: crossing.Wire, B: crossing.Wire>(mut r: Runner, a: A, goes_on: || -> bool, answer: |u64, mut crossing.Reader, [u8]| -> Vec<u8>) -> B needs { guest_vm.Kernel, std.tasks.Tasks } fails { End } {
     r.tell_into(a, goes_on) { id, mut from, beside, mut out => out.bytes = answer(id, mut from, beside) }?
@@ -253,8 +259,10 @@ pub fn Runner.tell_here_into<A: crossing.Wire, B: crossing.Wire>(mut r: Runner, 
     b
 }
 
-/// Generation of the answer being made; 0 between two of them.
-priv struct Clock { gen: std.sync.Atomic<u64>, late: std.sync.Atomic<bool>, alone: std.sync.Atomic<bool> }
+/// The number of the answer that is being made; 0 between two of them.
+priv struct Clock { gen: std.sync.Atomic<u64>, alone: std.sync.Atomic<bool> }
+/// It took too long, and was told to stop.
+const LATE: u64 = 0xffff_ffff_ffff_ffff
 
 /// Tells the scope of `token` to stop when an answer takes too long. It looks eight times in `limit`, and at the first moment at which one can be late, however many begin and end meanwhile.
 priv fn watch(c: Clock, limit: u64, token: std.tasks.CancelToken, guest: u64) needs { std.tasks.Tasks } {
@@ -277,11 +285,8 @@ priv fn watch(c: Clock, limit: u64, token: std.tasks.CancelToken, guest: u64) ne
         } else if now < seen_at + limit {
             seen_at + limit - now
         } else {
-            if c.gen.load(.Acquire) == seen_gen {
-                c.late.store(true, .Release)
-                token.cancel()
-                return
-            }
+            // It may have ended this moment: then it was just in time.
+            if c.gen.compare_exchange(seen_gen, LATE, .AcqRel, .Acquire).1 { token.cancel(); return }
             seen_gen = 0
             limit
         }
@@ -299,7 +304,8 @@ priv fn Runner.watched_into(mut r: Runner, ask: [u8], goes_on: || -> bool, answe
     let limits = r.limits
     // No limit is about four months: no sum of it and a time runs over.
     let limit = (if limits.answer_ms == 0 { 10_000_000_000 } else { std.num.min(limits.answer_ms, 10_000_000_000) }) * 1_000_000
-    let c = Clock { gen: std.sync.Atomic.new(0u64), late: std.sync.Atomic.new(false), alone: std.sync.Atomic.new(false) }
+    let c = Clock { gen: std.sync.Atomic.new(0u64), alone: std.sync.Atomic.new(false) }
+    let slow = r.slow.clone()
     let out: Result<Vec<u8>, End> = .Err(.Over)
     let slow_id = 0u64
     let seq = 0u64
@@ -308,23 +314,18 @@ priv fn Runner.watched_into(mut r: Runner, ask: [u8], goes_on: || -> bool, answe
         let guest = std.perf.thread_id()
         let dog = fork { watch(c, limit, token, guest) }
         out = try r.run_into("guest_call", ask, goes_on) { id, mut from, beside, mut w =>
-            if !c.alone.load(.Relaxed) {
-                seq += 1
-                c.gen.store(seq, .Release)
-                answer(id, mut from, beside, mut w)
-                c.gen.store(0, .Release)
-                if c.late.load(.Acquire) {
-                    slow_id = id
-                    return .Err(.TooLong { op: "", ms: limits.answer_ms })
-                }
-                .Ok(())
-            } else {
-                let began = std.perf.now_ns()
-                answer(id, mut from, beside, mut w)
-                let took = std.perf.now_ns() - began
-                if took >= limit { slow_id = id; return .Err(.TooLong { op: "", ms: took / 1_000_000 }) }
-                .Ok(())
-            }
+            // One that asks the user waits for as long as the user does.
+            if slow.contains(id) { answer(id, mut from, beside, mut w); return .Ok(()) }
+            seq += 1
+            // Whether the other thread is one is not known before the first answer: it is timed here as well, and all of them if there is none. The others go without the clock, which costs as much as a short answer.
+            let began = if seq == 1 || c.alone.load(.Relaxed) { std.perf.now_ns() } else { 0 }
+            c.gen.store(seq, .Release)
+            answer(id, mut from, beside, mut w)
+            // The other thread knows better: it leaves out the time in which the program stood still.
+            let told = c.gen.swap(0, .AcqRel) == LATE
+            let took = if began > 0 && c.alone.load(.Acquire) { std.perf.now_ns() - began } else { 0 }
+            if told || took >= limit { slow_id = id; return .Err(.TooLong { op: "", ms: if told { limits.answer_ms } else { took / 1_000_000 } }) }
+            .Ok(())
         }
         // The guest is done: this wakes the other one.
         token.cancel()
@@ -435,6 +436,7 @@ priv fn Runner.run_into(mut r: Runner, name: str, ask: [u8], goes_on: || -> bool
                         if r.put.bytes.is_empty() && !goes_on() { fail End.Stopped }
                         if r.put.bytes.is_empty() { fail End.Crashed { how: .Trapped, why: "it asked something that nobody answers" } }
                         back = r.put.bytes.len()
+                        if r.slow.contains(id) { r.worked_ns = 0 }
                         began = r.begins()
                     }
                     .Take => {

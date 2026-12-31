@@ -6,7 +6,7 @@ description: Open and save files, accept dropped files, sort by dragging, and ad
 ---
 Short solutions for input. [Input and gestures](/docs/input) explains the calls they use.
 
-Besides `ui`, `ui_host` and `ui_kit`, the examples use the package `file_panel`. Add it to the `deps` in `app/package.blood`, as [project structure](/docs/project-structure?at=add-a-dependency) shows.
+Besides `ui`, `ui_host` and `ui_kit`, the examples use the package `file_panel`. Add it to the `deps` in `app/package.blood`, as [project structure](/docs/project-structure#add-a-dependency) shows.
 
 ## Let the user choose a file
 
@@ -69,6 +69,27 @@ Provide the panel in `cmd/`, for instance `file_panel_appkit.AppKit` together wi
 > [!NOTE]
 > A `File` is valid until the app quits. On iOS and Android its address is not a path, so always read it with `Files.read`.
 
+## Let the user choose a photo
+
+[`photo_panel`](/api/photo_panel) opens the photo library or the camera. Choosing needs no permission: the app gets only what the user picked.
+
+```blood
+.Add =>  m.panel = photo_panel.PhotoPanels.choose(photo_panel.Wanted { most: 5, largest: 2048 })?
+.Take => m.panel = photo_panel.PhotoPanels.take(2048)?
+// When u.rang(photo_panel.ANSWERED):
+match photo_panel.PhotoPanels.answer(m.panel) {
+    .Photos { files, missed } => m.add(files, missed)
+    .Not(t) => if t.worth_saying() { m.note = t.why.clone() }
+    _ => {}
+}
+```
+
+- The files are JPEG, PNG or GIF, without the place and time of the photo. Read them with `file_panel.Files`.
+- They are temporary. Copy what you keep, then call `end`.
+- `missed` counts photos that could not be loaded, for example from iCloud without a network. Tell the user.
+- Show the button for the camera only if `can_take()` is true. The app has to say in `verx.jsonc` what it needs the camera for: see [platform services](/docs/platform-services).
+- It works on iPhone, iPad and Mac so far; the Mac has no camera panel. Elsewhere provide `PhotoPanels.Without`, and let the user [choose a file](/docs/recipes-input#let-the-user-choose-a-file) instead.
+
 ## Accept files dropped on the app
 
 `files_over` says that files are being held over the element, and `files_dropped` that they were released:
@@ -93,6 +114,12 @@ pub fn drop_zone(mut u: ui.Ui) -> Vec<file_panel.File> {
 ```
 
 Offer a button with a file panel too. Not everybody can drag, and phones have nothing to drag from.
+
+### Pasted pictures and files
+
+`files_dropped` also hears of what is pasted into a field inside the element. So a message field in such a box takes a screenshot with `Cmd+V`, and text still goes into the field. This works on macOS, iPhone, iPad and in the browser, not yet on Windows, Linux and Android.
+
+What comes from another app can be anything. Check the type and the size before you read a file, and do not open it by itself.
 
 ## Sort a list by dragging
 

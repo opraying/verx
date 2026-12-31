@@ -1,6 +1,7 @@
 """Where the packages of apps are.
 
-    scripts/places.py check    that apps keep to what apps/README.md says, that all of them are in workspace.blood, and that no library uses one of a layer above it
+    scripts/places.py check    that apps keep to what apps/README.md says, that all of them are in workspace.blood, that no library uses one of a layer above it,
+                               and that no script is called like a module of Python
 
 In apps/, e2e/ and probes/ a folder is called by what it is for, such as app or cmd/linux, so a package is found by the name it gives itself."""
 import functools
@@ -11,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 
 #: The folders with apps, and what one may use of them. The entries in cmd/ are for one system each, and nothing uses them but by its place.
 TOPS = ("apps", "e2e", "probes")
@@ -190,6 +192,20 @@ def check(root):
     return wrong
 
 
+def scripts(root):
+    """Scripts called like a module of the standard library: all that are beside them would get those instead."""
+    own = {os.path.basename(p)[:-3]: os.path.relpath(p, root) for p in glob.glob(os.path.join(root, "scripts", "*.py"))}
+    # Python 3.9 has no sys.stdlib_module_names.
+    home = sysconfig.get_paths()["stdlib"]
+    theirs = set(sys.builtin_module_names)
+    for shelf in (home, os.path.join(home, "lib-dynload"), sysconfig.get_config_var("DESTSHARED") or home):
+        for path in glob.glob(os.path.join(glob.escape(shelf), "*")):
+            name, end = os.path.splitext(os.path.basename(path))
+            if end in (".py", ".so", ".pyd") or os.path.exists(os.path.join(path, "__init__.py")):
+                theirs.add(name.split(".")[0])
+    return [f"{at} is called like the module {name} of Python, which other scripts would get it for: give it another name" for name, at in sorted(own.items()) if name in theirs]
+
+
 def verx(root):
     """The program verx that scripts use: scripts/verx.sh says which."""
     said = subprocess.run(["sh", os.path.join(root, "scripts", "verx.sh")], capture_output=True, text=True)
@@ -221,6 +237,6 @@ if __name__ == "__main__":
     if sys.argv[1:] != ["check"]:
         sys.exit(__doc__.strip())
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    said = check(root) + framework(root)
+    said = check(root) + framework(root) + scripts(root)
     print("\n".join(said) or "places: all of them are where they belong")
     sys.exit(1 if said else 0)

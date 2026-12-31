@@ -1,0 +1,170 @@
+/// Drawings in SVG. Blood's `svg` draws them, at whatever size they are shown.
+namespace decoding
+
+/// A longer file is not drawn.
+const LONGEST_SVG: u64 = 4_194_304
+/// Nor are more pixels to a side made of one.
+const MOST_SIDE: u64 = 4096
+
+/// What `svg` leaves out without a word: the bits of `svg_lacks`, in the order of `left_out`.
+const STYLES: u32 = 1
+const DASHES: u32 = 2
+const CLIPS: u32 = 4
+const MASKS: u32 = 8
+const PATTERNS: u32 = 16
+const FILTERS: u32 = 32
+const TEXTS: u32 = 64
+const PICTURES: u32 = 128
+const MARKERS: u32 = 256
+const HSL: u32 = 512
+
+/// Whether it can be XML: nothing but a mark of its encoding and spaces before the first `<`.
+fn begins_xml(b: [u8]) -> bool {
+    let i: u64 = if at_is(b, 0, b"\xEF\xBB\xBF") { 3 } else { 0 }
+    while i < b.len() && is_blank(b[i]) { i += 1 }
+    i < b.len() && b[i] == '<'
+}
+
+fn is_blank(c: u8) -> bool { c == ' ' || c == '\n' || c == '\r' || c == '\t' }
+
+/// The first tag has the size. One that names none has that of its `viewBox`, or 300 by 150 as in a browser.
+fn look_svg(head: [u8]) -> Look {
+    let s = xml.Scanner.new()
+    s.push(head)
+    loop {
+        match s.next() catch { _ => return .Foreign } {
+            .Token { token } => {
+                if !(token.kind is .StartTag || token.kind is .EmptyTag) { continue }
+                if !token.named(s.buffer(), "svg") { return .Foreign }
+                let v = svg.probe_svg_viewport(head, 0, 0) catch { _ => return .Foreign }
+                return sized(Facts { kind: .Svg, wide: v.width, high: v.height })
+            }
+            .NeedMore | .Eof => return .More
+        }
+    }
+}
+
+/// How many pixels to make of one that is shown with so many. Large ones go up in steps, so that a box that grows does not ask for another with
+/// each frame.
+fn drawn(wide: u64, high: u64, shown_wide: f64, shown_high: f64) -> (u64, u64) {
+    let own = std.num.max(wide, high).to_f64()
+    let long = own * (shown_wide / wide.to_f64()).max(shown_high / high.to_f64())
+    // What is not whole only for the way it was reckoned is not one more.
+    let whole = (long - 0.01).ceil().max(1.0).min(MOST_SIDE.to_f64()).to_u64()
+    if whole > 256 { whole = std.num.min((whole + 127) / 128 * 128, MOST_SIDE) }
+    let by = whole.to_f64() / own
+    ((wide.to_f64() * by).round().max(1.0).to_u64(), (high.to_f64() * by).round().max(1.0).to_u64())
+}
+
+/// It in exactly so many pixels.
+fn draw_svg(file: [u8], wide: u64, high: u64) -> Option<pixels.Pixels> {
+    if file.len() > LONGEST_SVG || wide > MOST_SIDE || high > MOST_SIDE { return .None }
+    let (own, _) = styled(file)
+    let made = svg.render(if own.is_empty() { file } else { own.view_of() }, wide, high) catch { _ => return .None }
+    let svg.Surface { width, height, pixels: dots } = move made
+    multiply(mut dots)
+    pixels.Pixels.of(width, height, move dots)
+}
+
+/// What is in the file and is not drawn, in bits for `left_out`; 0 for any other file.
+pub fn svg_lacks(file: [u8]) -> u32 {
+    if file.len() > LONGEST_SVG || !begins_xml(file) { return 0 }
+    // What its rules say is looked at where it applies.
+    let (own, missed) = styled(file)
+    let s = xml.Scanner.new()
+    s.push(if own.is_empty() { file } else { own.view_of() })
+    s.finish()
+    let out: u32 = if missed { STYLES } else { 0 }
+    let box: Option<(f64, f64, f64, f64)> = .None
+    // What was seen in a `clipPath`: how many shapes, and whether the last one covers all.
+    let (clips, shapes, covers) = (false, 0u64, false)
+    loop {
+        let token = match s.next() catch { _ => return out } { .Token { token } => token, .NeedMore | .Eof => return out }
+        let b = s.buffer()
+        // Programs write notes of their own into the file, under names of their own.
+        if !token.prefix(b).is_empty() && !std.bytes.eq(token.prefix(b), "svg") { continue }
+        if token.kind is .EndTag {
+            if token.named(b, "clipPath") { clips = false; if shapes != 1 || !covers { out |= CLIPS } }
+            continue
+        }
+        let opens = token.kind is .StartTag
+        if !opens && !(token.kind is .EmptyTag) { continue }
+        if clips { shapes += 1; covers = box is .Some(all) && is_all(token, b, all) }
+        if box is .None && token.named(b, "svg") { box = box_of(token, b) }
+        if token.named(b, "clipPath") {
+            if opens && token.attr(b, "clipPathUnits") is .None && token.attr(b, "transform") is .None { clips = true; shapes = 0; covers = false } else { out |= CLIPS }
+        }
+        else if token.named(b, "mask") { out |= MASKS }
+        else if token.named(b, "pattern") { out |= PATTERNS }
+        else if token.named(b, "filter") { out |= FILTERS }
+        else if token.named(b, "text") || token.named(b, "foreignObject") { out |= TEXTS }
+        else if token.named(b, "image") { out |= PICTURES }
+        else if token.named(b, "marker") { out |= MARKERS }
+        let all = token.attrs(b)
+        while all.next(b) is .Some(a) {
+            let v = a.raw_value(b)
+            if a.named(b, "stroke-dasharray") { if is_dashed(v) { out |= DASHES } }
+            else if a.named(b, "style") {
+                if after(v, "stroke-dasharray:") is .Some(at) && is_dashed(v[at..v.len()]) { out |= DASHES }
+                if after(v, "hsl") is .Some(_) { out |= HSL }
+            }
+            else if (a.named(b, "fill") || a.named(b, "stroke") || a.named(b, "stop-color")) && after(v, "hsl") is .Some(_) { out |= HSL }
+        }
+    }
+}
+
+/// The words for them.
+pub fn left_out(lacks: u32) -> Vec<str> {
+    let all: Vec<str> = [
+        "some rules of its <style>, so what they color may be black: only those for a tag, a class or an id are known"
+        "dashed lines"
+        "clip paths"
+        "masks"
+        "patterns"
+        "filters"
+        "text"
+        "pictures in it"
+        "markers"
+        "colors in hsl()"
+    ]
+    let out: Vec<str> = []
+    for i in 0..all.len() { if lacks & (1u32 << i.to_u32()) != 0 { out.push(all[i].clone()) } }
+    out
+}
+
+/// Where `what` ends in it.
+fn after(b: [u8], what: str) -> Option<u64> {
+    let w: [u8] = what
+    let at = std.bytes.find(b, 0, b.len(), w)
+    if at < b.len() { .Some(at + w.len()) } else { .None }
+}
+
+fn is_dashed(v: [u8]) -> bool {
+    let i: u64 = 0
+    while i < v.len() && is_blank(v[i]) { i += 1 }
+    i < v.len() && v[i] != ';' && !at_is(v, i, b"none") && !(v[i] == '0' && (i + 1 == v.len() || v[i + 1] == ';'))
+}
+
+fn number_in(word: str) -> Option<f64> { (try { std.num.parse_f64(word)? }).ok() }
+
+fn number_at(t: xml.Token, b: [u8], name: str, without: f64) -> Option<f64> {
+    match t.attr(b, name) { .Some(a) => number_in(std.text.trim(a.value(b))), .None => .Some(without) }
+}
+
+/// What is seen of the drawing: its `viewBox`, or its size.
+fn box_of(t: xml.Token, b: [u8]) -> Option<(f64, f64, f64, f64)> {
+    let .Some(a) = t.attr(b, "viewBox") else {
+        let (w, h) = (number_at(t, b, "width", 300.0)?, number_at(t, b, "height", 150.0)?)
+        return .Some((0.0, 0.0, w, h))
+    }
+    let said: Vec<f64> = []
+    for word in std.text.replace(a.value(b), ",", " ").split(" ") { if !word.is_empty() { said.push(number_in(word)?) } }
+    if said.len() == 4 { .Some((said[0], said[1], said[2], said[3])) } else { .None }
+}
+
+/// Whether it is a rectangle that cuts nothing off, as many programs put one around everything.
+fn is_all(t: xml.Token, b: [u8], all: (f64, f64, f64, f64)) -> bool {
+    if !t.named(b, "rect") || t.attr(b, "transform") is .Some(_) || t.attr(b, "rx") is .Some(_) || t.attr(b, "ry") is .Some(_) { return false }
+    let (.Some(x), .Some(y), .Some(w), .Some(h)) = (number_at(t, b, "x", 0.0), number_at(t, b, "y", 0.0), number_at(t, b, "width", 0.0), number_at(t, b, "height", 0.0)) else { return false }
+    x <= all.0 && y <= all.1 && x + w >= all.0 + all.2 && y + h >= all.1 + all.3
+}

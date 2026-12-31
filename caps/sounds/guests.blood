@@ -3,7 +3,8 @@
 /// ```blood
 /// let (heard, mike) = (sounds.Owners.new(), crossing.Holder.new())
 /// // For each request, on the main thread. `who` is the number of the guest, or 0 for the app:
-/// provide { sounds.Sounds.For(who, heard), sounds.Microphone.For(who, mike) } { … }
+/// // A guest plays sounds from the web only from the hosts on the list, as `guest_hosts.Only` names them:
+/// provide { sounds.Sounds.For(who, heard, guest_hosts.Hosts.hosts()), sounds.Microphone.For(who, mike) } { … }
 /// // When the guest has ended:
 /// heard.left(who)
 /// sounds.microphone_left(who, mike)
@@ -14,24 +15,56 @@ namespace sounds
 pub const MOST: u64 = 64
 
 /// Remembers who opened which sound.
-pub struct Owners { open: std.sync.Shared<std.sync.Mutex<Vec<(u64, u64)>>> }
+pub struct Owners { open: std.sync.Shared<std.sync.Mutex<Vec<(u64, u64)>>>, refused: std.sync.Shared<std.sync.Mutex<Refused>> }
+/// Sounds that were never opened, of whom, with their numbers, and why.
+struct Refused { last: u64 = NEVER_OPENED, all: Vec<(u64, u64, str)> = [] }
+/// Above the numbers that the systems give.
+const NEVER_OPENED: u64 = 1u64 << 52
 /// Creates an empty register.
-pub fn Owners.new() -> Owners { Owners { open: std.sync.Shared.new_mutex<Vec<(u64, u64)>>([]) } }
+pub fn Owners.new() -> Owners { Owners { open: std.sync.Shared.new_mutex<Vec<(u64, u64)>>([]), refused: std.sync.Shared.new_mutex<Refused>(Refused {}) } }
 /// Frees the register.
-pub fn Owners.release(move o: Owners) { let Owners { open } = move o; std.sync.Shared.release_mutex(move open) }
+pub fn Owners.release(move o: Owners) { let Owners { open, refused } = move o; std.sync.Shared.release_mutex(move open); std.sync.Shared.release_mutex(move refused) }
 fn Owners.add(o: Owners, who: u64, s: Sound) { std.sync.Shared.with_mutex<Vec<(u64, u64)>, ()>(o.open, |mut all: Vec<(u64, u64)>| { all.push((who, s.id)) }) }
 fn Owners.has(o: Owners, who: u64, s: Sound) -> bool { std.sync.Shared.with_mutex<Vec<(u64, u64)>, bool>(o.open, |mut all: Vec<(u64, u64)>| { all.contains((who, s.id)) }) }
 fn Owners.drop(o: Owners, who: u64, s: Sound) { std.sync.Shared.with_mutex<Vec<(u64, u64)>, ()>(o.open, |mut all: Vec<(u64, u64)>| { all.retain({ x => x != (who, s.id) }) }) }
 fn Owners.of(o: Owners, who: u64) -> Vec<u64> { std.sync.Shared.with_mutex<Vec<(u64, u64)>, Vec<u64>>(o.open, |mut all: Vec<(u64, u64)>| { [x.1 for x in all if x.0 == who] }) }
 
+fn Owners.refuse(o: Owners, who: u64, why: str) -> Sound {
+    std.sync.Shared.with_mutex<Refused, Sound>(o.refused, |mut r: Refused| {
+        if (r.all.filter({ x => x.0 == who })).len() >= MOST { return Sound { id: 0 } }
+        r.last += 1
+        r.all.push((who, r.last, why.clone()))
+        Sound { id: r.last }
+    })
+}
+fn Owners.why(o: Owners, who: u64, s: Sound) -> Option<str> {
+    std.sync.Shared.with_mutex<Refused, Option<str>>(o.refused, |mut r: Refused| { for x in r.all { if x.0 == who && x.1 == s.id { return .Some(x.2.clone()) } }; .None })
+}
+fn Owners.forget(o: Owners, who: u64, s: Option<Sound>) {
+    std.sync.Shared.with_mutex<Refused, ()>(o.refused, |mut r: Refused| { r.all.retain({ x => !(x.0 == who && (s is .None || s == .Some(Sound { id: x.1 }))) }) })
+}
+
 /// Call this when `who` has ended. Closes all of its sounds.
-pub fn Owners.left(o: Owners, who: u64) needs { Sounds } { for id in o.of(who) { let s = Sound { id }; Sounds.close(s); o.drop(who, s) } }
+pub fn Owners.left(o: Owners, who: u64) needs { Sounds } { o.forget(who, .None); for id in o.of(who) { let s = Sound { id }; Sounds.close(s); o.drop(who, s) } }
 
 const NOT_ONES_OWN: str = "There is no such sound"
 
-/// The sounds of one user. Others cannot access them.
-pub layer Sounds.For(who: u64, owners: Owners): Sounds needs { Sounds } {
+/// Why a guest may not open it. Files and the sounds of the app are no matter of the list.
+fn not_from(hosts: [str], place: str) -> Option<str> {
+    let low = std.text.lower(place)
+    if !low.contains("://") || low.starts_with("file://") || low.starts_with("content://") || low.starts_with("asset:") || origins.allows(hosts, place) { return .None }
+    match origins.of(place) {
+        .Some(host) => .Some("a guest may not play sounds from $host: the app has to name it, guest_hosts.Only([\"$host\"])")
+        .None => .Some("a guest may not play sounds from an address like this: it needs https, or http to this computer, and a plain host")
+    }
+}
+
+/// The sounds of one user. Others cannot access them. `hosts` are those that a guest may play from over the network, written as for
+/// `guest_hosts.Only`; they do not hold for the app itself, which is 0. Only the address is held: the player of the system goes on by itself where
+/// a server sends it, and to the pieces of a stream.
+pub layer Sounds.For(who: u64, owners: Owners, move hosts: Vec<str>): Sounds needs { Sounds } {
     fn open(place: str, use_: Use) -> Sound {
+        if who != 0 && not_from(hosts.view_of(), place) is .Some(why) { return owners.refuse(who, why) }
         // 0 is nobody's.
         if owners.of(who).len() >= MOST { return Sound { id: 0 } }
         let s = Sounds.open(place, use_)
@@ -42,8 +75,8 @@ pub layer Sounds.For(who: u64, owners: Owners): Sounds needs { Sounds } {
     fn pause(s: Sound) { if owners.has(who, s) { Sounds.pause(s) } }
     fn go_to(s: Sound, seconds: f64) { if owners.has(who, s) { Sounds.go_to(s, seconds) } }
     fn set_level(s: Sound, level: f64) { if owners.has(who, s) { Sounds.set_level(s, level) } }
-    fn now(s: Sound) -> Now { if owners.has(who, s) { Sounds.now(s) } else { Now { state: .Not(trouble.missing(NOT_ONES_OWN)) } } }
-    fn close(s: Sound) { if owners.has(who, s) { Sounds.close(s); owners.drop(who, s) } }
+    fn now(s: Sound) -> Now { if owners.has(who, s) { Sounds.now(s) } else if owners.why(who, s) is .Some(why) { Now { state: .Not(trouble.refused(why)) } } else { Now { state: .Not(trouble.missing(NOT_ONES_OWN)) } } }
+    fn close(s: Sound) { if owners.has(who, s) { Sounds.close(s); owners.drop(who, s) } else { owners.forget(who, .Some(s)) } }
 }
 
 /// The microphone for one user. While it records, others are refused and cannot stop it.

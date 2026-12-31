@@ -69,7 +69,7 @@ export function carried(lines: Line[], now: string): Line[] {
 
 /** The attribute of what lies over a field. The document is not compared with it. */
 export const INKS = 'data-inks'
-const SAME = ['box-sizing', 'width', 'height', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left', 'border-top-width', 'border-right-width', 'border-bottom-width', 'border-left-width', 'font-family', 'font-size', 'font-weight', 'font-style', 'font-stretch', 'font-variant', 'font-feature-settings', 'font-variation-settings', 'font-kerning', 'font-optical-sizing', 'line-height', 'letter-spacing', 'word-spacing', 'text-indent', 'text-align', 'text-transform', 'text-rendering', 'direction', 'unicode-bidi', 'tab-size', 'white-space', 'overflow-wrap', 'word-break', 'line-break', 'hyphens', 'color', 'opacity']
+export const SAME = ['box-sizing', 'width', 'height', 'padding-top', 'padding-right', 'padding-bottom', 'padding-left', 'border-top-width', 'border-right-width', 'border-bottom-width', 'border-left-width', 'font-family', 'font-size', 'font-weight', 'font-style', 'font-stretch', 'font-variant', 'font-feature-settings', 'font-variation-settings', 'font-kerning', 'font-optical-sizing', 'line-height', 'letter-spacing', 'word-spacing', 'text-indent', 'text-align', 'text-transform', 'text-rendering', 'direction', 'unicode-bidi', 'tab-size', 'white-space', 'overflow-wrap', 'word-break', 'line-break', 'hyphens', 'color', 'opacity']
 
 interface Shown { layer: HTMLElement, said: string, value: string, place: string, lines: Line[], drawn: string[], of: (look: string) => string, sizes: ResizeObserver }
 

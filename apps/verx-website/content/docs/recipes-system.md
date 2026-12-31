@@ -57,9 +57,20 @@ test "a notification is posted" {
 - A notification with the same `id` replaces the old one.
 - Always read `news()` when the bell rings, even if you do not care about the result: on some systems the next step of showing it happens there.
 
+To show it later, also when the app is not running, plan it:
+
+```blood
+notices.Notices.plan(tea, .After { seconds: 240 })
+notices.Notices.plan(standup, .Weekly { day: 1, hour: 9, minute: 30 })   // Mondays, by the user's clock
+```
+
+- `planned()` returns the ids of those still to come. `remove(id)` cancels one.
+- A click can start the app. The first `news()` then has it, so read it at the start as well.
+- Planning works on Apple platforms so far. Elsewhere `news()` says `.Not`. An iPhone keeps 64 planned notifications at most.
+
 | System | Provide | Note |
 | --- | --- | --- |
-| macOS, iOS | `notices_apple.Un` | |
+| macOS, iOS | `notices_apple.Un` | Provide it before the window opens, so that a click that started the app is heard |
 | Windows | `notices_toast.Toasts("Tea")` | The name is shown to the user |
 | Linux | `notices_fdo.Bus` | Needs the notification service of the desktop. Not in a Flatpak yet |
 | Android | `notices_android.System` | Permission is asked for from Android 13 |

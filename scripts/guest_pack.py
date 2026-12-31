@@ -1,7 +1,8 @@
 """What is done to a guest after the compiler, for our interpreter. Used by scripts/guest.py.
 
 Blood's runtime has functions whose meaning is fixed and which run very often. A build with symbols says which they are: their numbers go
-into a section of our own, `blood.native` (pairs of the number of a function and its place in `guest/vm/natives.tsv`, then where the allocator keeps its list),
+into a section of our own, `blood.native` (pairs of the number of a function and its place in `guest/vm/natives.tsv`, then where the allocator keeps its list and,
+if that function is among them, where what is still to be dropped waits),
 and the names are taken out again. The functions stay in the file, so any other engine runs it as before, and ours too, if it does not know the number.
 """
 import hashlib
@@ -15,19 +16,19 @@ def table():
     """The rows of `guest/vm/natives.tsv`, which says what they mean and which verx reads too."""
     with open(TABLE, encoding='utf-8') as f:
         rows = [line.rstrip('\n').split('\t') for line in f if line.strip() and not line.startswith('#')]
-    if rows[0] != ['format', '1']:
+    if rows[0] != ['format', '2']:
         raise SystemExit(f'{TABLE}: a format that scripts/guest_pack.py does not know')
     kinds = {'i32': 0x7f, 'i64': 0x7e, 'f32': 0x7d, 'f64': 0x7c}
     typed = lambda words: bytes(kinds[w] for w in words.split())
     native = [row[1:] for row in rows if row[0] == 'native']
     prints = lambda check: {name: tuple(said.split()) for _, name, how, _, _, said in native if how == check}
     return ({name: int(place) for place, name, *_ in native}, {name: (typed(takes), typed(gives)) for _, name, _, takes, gives, _ in native},
-            prints('heap'), prints('reads'), tuple(row[1] for row in rows if row[0] == 'helper'))
+            prints('heap'), prints('reads'), prints('wraps'), prints('drops'), tuple(row[1] for row in rows if row[0] == 'helper'))
 
 
 # The place of each function, its parameters and result, and the prints of those that heap.c and json.c of gen/guest_vm were written after. Into a print of
 # JSON go, with the function, those of HELPERS that it calls.
-NATIVE, TYPES, HEAP, JSON, HELPERS = table()
+NATIVE, TYPES, HEAP, JSON, WRAPS, DROPS, HELPERS = table()
 
 
 def number(data, at):
@@ -172,51 +173,47 @@ def instructions(code):
     return out
 
 
+HEAP_PARTS = {0: 'start', 4: 'bump', 8: 'top_free', 12: 'bins', 232: 'map'}
+DROP_PARTS = {0: 'buf', 8: 'len', 16: 'cap', 24: 'inline', 2072: 'draining'}
+
+
+def addresses(listed):
+    return [i[2] for i in listed if isinstance(i[0], int) and 0x28 <= i[0] <= 0x3e and i[2] >= 1024]
+
+
+def placed(listed, base, parts, known={}):
+    """A print of a function whose data lies at `base`. Addresses of data and numbers of functions differ from guest to guest; everything that decides what the
+    function does is in the print. `known`: the names of functions that it has to call, by number."""
+    plain = []
+    for i in listed:
+        if i[0] == 0x10:
+            i = (0x10, known.get(i[1], 'function'))
+        elif i[0] == 0x41 and 1024 <= i[1] < 1 << 29:
+            i = (0x41, parts.get(i[1] - base, 'data'))
+        elif isinstance(i[0], int) and 0x28 <= i[0] <= 0x3e and i[2] >= 1024:
+            i = (i[0], i[1], parts.get(i[2] - base, 'elsewhere'))
+        plain.append(i)
+    return hashlib.sha256(repr(plain).encode()).hexdigest()[:32]
+
+
 def heap_of(code):
-    """Where the list of free blocks lies for an allocator's function, and a print of all else in it. Addresses of data and numbers of functions differ
-    from guest to guest; everything that decides what the function does is in the print."""
+    """Where the list of free blocks lies for an allocator's function, and its print."""
     listed = instructions(code)
-    if listed is None:
-        return None, ''
-    used = [i[2] for i in listed if isinstance(i[0], int) and 0x28 <= i[0] <= 0x3e and i[2] >= 1024]
+    used = addresses(listed or [])
     if not used:
         return None, ''
     # The last of its parts, the map of the bins, is the only one of 64 bits.
     base = max(used) - 232
-    parts = {base: 'start', base + 4: 'bump', base + 8: 'top_free', base + 12: 'bins', base + 232: 'map'}
-    plain = []
-    for i in listed:
-        if i[0] == 0x10:
-            i = (0x10, 'function')
-        elif i[0] == 0x41 and 1024 <= i[1] < 1 << 29:
-            i = (0x41, parts.get(i[1], 'data'))
-        elif isinstance(i[0], int) and 0x28 <= i[0] <= 0x3e and i[2] >= 1024:
-            i = (i[0], i[1], parts.get(i[2], 'elsewhere'))
-        plain.append(i)
-    return base, hashlib.sha256(repr(plain).encode()).hexdigest()[:32]
+    return base, placed(listed, base, HEAP_PARTS)
 
 
 def drop_of(code):
+    """The same for the list of what is still to be dropped."""
     listed = instructions(code)
-    if listed is None:
-        return None, ''
-    used = [i[2] for i in listed if isinstance(i[0], int) and 0x28 <= i[0] <= 0x3e and i[2] >= 1024]
+    used = addresses(listed or [])
     if not used:
         return None, ''
-    base = min(used)
-    parts = {base: 'buf', base + 8: 'len', base + 16: 'cap', base + 24: 'inline', base + 2072: 'draining'}
-    plain = []
-    for i in listed:
-        if i[0] == 0x10:
-            i = (0x10, 'function')
-        elif i[0] == 0x11:
-            i = (0x11, 'type', i[2])
-        elif i[0] == 0x41 and 1024 <= i[1] < 1 << 29:
-            i = (0x41, parts.get(i[1], 'data'))
-        elif isinstance(i[0], int) and 0x28 <= i[0] <= 0x3e and i[2] >= 1024:
-            i = (i[0], i[1], parts.get(i[2], 'elsewhere'))
-        plain.append(i)
-    return base, hashlib.sha256(repr(plain).encode()).hexdigest()[:32]
+    return min(used), placed(listed, min(used), DROP_PARTS)
 
 
 def print_of(f, codes, called, params):
@@ -320,24 +317,25 @@ def pack(data):
     whole = len(heaps) == len(HEAP) and len(set(heaps.values())) == 1
     heap_base = next(iter(heaps.values())) if whole else 0
     drop_base = 0
+    allocators = {by_name[name]: name for name in heaps}
     for name, place in NATIVE.items():
         f = by_name.get(name)
-        if f is None or name in HEAP and not whole:
+        if f is None or (name in HEAP or name in WRAPS) and not whole:
             continue
-        if name in ('malloc', 'free', 'realloc'):
-            if not whole:
+        # A function of the host has no code to look at.
+        if (name in WRAPS or name in DROPS) and f < len(host):
+            continue
+        if name in WRAPS:
+            print_ = placed(instructions(codes[f]) or [], heap_base, HEAP_PARTS, allocators)
+            if print_ not in WRAPS[name]:
+                print(f'{name} is not the one that gen/guest_vm/heap.c was written after: {print_}')
                 continue
-            if name == 'realloc':
-                rb, rp = heap_of(codes[f])
-                if rb != heap_base or rp != '2922ad70504b6abf4256966c5e485872':
-                    print(f'{name} is not the one that gen/guest_vm/heap.c was written after: {rp}')
-                    continue
-        if name == '__blood_schedule_drop':
-            db, dp = drop_of(codes[f])
-            if dp != 'df0ae17587b47efc4f05e7935fd1d5c2':
-                print(f'{name} is not the one that gen/guest_vm/heap.c was written after: {dp}')
+        if name in DROPS:
+            drop_base, print_ = drop_of(codes[f])
+            if print_ not in DROPS[name]:
+                print(f'{name} is not the one that gen/guest_vm/heap.c was written after: {print_}')
+                drop_base = 0
                 continue
-            drop_base = db
         if name in JSON:
             print_ = print_of(f, codes, called, len(TYPES[name][0])) if types[of[f]] == TYPES[name] else 'another type'
             if print_ not in JSON[name]:

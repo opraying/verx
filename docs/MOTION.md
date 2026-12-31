@@ -55,6 +55,46 @@
    - AppKit 按未变换的位置判断点击。按在**原生控件**上时，`ui_appkit/bent.blood` 把这次按下和随后的拖动、松开都换算到 AppKit 以为的位置。滚轮和鼠标指针的样子还没有换算。普通视图由 `Scene` 判断，不受影响。
 5. 跟手的动作（拖拽、惯性）由 `Scene` 每帧驱动，不经过上面这些。
 
+## 渐变、裁切和遮罩
+
+2026-12-30。背景和文字里的渐变、`clip-path`、遮罩，写了 `transition-*` 就过去，弹簧也行，和颜色、阴影是同一套：每个数、每个颜色各是一个通道（`Channel.Painted`），中途改向从看见的样子接着走。规则在 `ui/engine/host/paintings.blood`。
+
+| 写什么 | 什么会动 |
+|---|---|
+| `transition`、`transition-colors` | 渐变里的颜色 |
+| `transition-all` | 渐变的颜色、位置、角度，裁切，遮罩 |
+| `transition-[background-image]`、`transition-[clip-path]`、`transition-[mask-image]` | 只有那一样 |
+
+两边不同类的，中间没有东西可看，立刻换掉，和 CSS 一样：
+
+- 从无到有、从有到无；直线、圆形、锥形之间；写成角度的（`to-r`、`45`）和朝着角的（`to-br`）之间。
+- `inset`、`circle`、`polygon`、`path` 之间；顶点数不同的 `polygon`；半径一边是 `closest-side` 之类的字，一边是长度。
+- 层数不同的背景或遮罩。
+
+渐变的**色标数可以不同**：少的那边在对方有色标的地方补一个，颜色就是那里本来的颜色，所以看不出来，`via-*` 从原来的颜色里长出来，也缩回去。位置写成长度（`10px`）的不补，立刻换。
+
+要求减弱动态效果时，颜色照样过渡，位置、角度、裁切和遮罩的边直接到位。
+
+- **网页**：由 CSS 自己播。`from-*`、`via-*`、`to-*` 和遮罩的变量用 `@property` 登记成颜色、长度或角度，所以能过渡；它们也因此不再传给里面的元素。自己写的 `bg-[linear-gradient(…)]`、`[mask-image:…]` 在浏览器里不过渡，在别处过渡：要到处一样，就用上面的类。`in … longer hue` 的渐变里 `via-*` 来去是立刻的。`radial` 和 `conic` 的圆心在网页上也是立刻换。
+- **Linux、Windows、Android**：引擎算每一帧，`ui_host.paintings_with` 把这一刻的值放进样子里。
+- **macOS、iPhone**：渐变和单独的 `clip-path` 事先算好每一刻的颜色、位置、两端和轮廓（一秒 60 个，中间由系统连上），交给 Core Animation 自己播，应用忙着也不停。遮罩、文字和边框里的渐变、平铺的小块只能画成图片，过渡期间逐帧重画，所以又大又长的遮罩过渡要省着用。代码在 `hosts/apple/paint/paintings.blood`。
+- 半路又换成色标数不同的第三种渐变时，从正要去的那个样子出发，不是从看见的样子。
+
+## 停下了、走掉了
+
+```blood
+u.col("transition duration-300 …") { mut u => … }
+if u.ended() { msg = .Some(.Settled) }              // 前面那个元素停下了
+u.col("") { mut u => if m.toast { u.text("Saved", "transition leaving:opacity-0"); u.id("toast") } }
+if u.gone() is .Some(id) { msg = .Some(.Gone(id)) }  // 直接在里面的一个走掉了，id 是它的 u.id
+```
+
+- `ended` 在这个元素自己的过渡和进场全部停下时来一次。中途改向，被打断的那几段什么也不说，只有最后一段停下时说。中途被删掉的不说。
+- 鼠标移上去、按下引起的过渡也算。循环的 `animate-*`、里面的东西、手指拖着的不算。
+- 要求减弱动态效果时也会来，只是立刻来，所以不会有人一直等。什么都没变，或者那一样没写 `transition-*`，就没有。
+- `gone` 问的是外面那个盒子，因为走掉的已经不再声明。每走一个来一次；没走完又回来的不算；外面的盒子一起没了，就没人听了；没写 `leaving:` 的立刻就没了，不说。
+- 原生平台由 `Scene` 自己数时间（`ui/engine/host/ends.blood`），可能差一两帧；网页听浏览器的（`hosts/web/ui/src/ends.ts`）。
+
 ## 滚到眼前
 
 2026-12-29。两件事，两种写法；视图都不重跑，也不发消息。

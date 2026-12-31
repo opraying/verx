@@ -17,7 +17,7 @@ You ask for input directly after the element it concerns. The call returns what 
 | `u.shortcut("cmd+shift+p")` | A shortcut, wherever the focus is |
 | `u.drag(grip)`, `u.swipe()` | A drag, or a swipe on a trackpad: distance, speed, and whether it began or ended |
 | `u.zoom()` | A pinch, or the wheel with Command held: the factor and its center |
-| `u.files_dropped()` | Files that were dropped on the element |
+| `u.files_dropped()` | Files that were dropped on the element, or pasted into a field in it |
 | `u.context_menu(entries)` | The entry chosen in the menu of a right click or long press |
 | `u.held()` | Modifier keys during the event, and the pressure of a pen |
 
@@ -35,6 +35,12 @@ pub fn tile(mut u: ui.Ui, title: str, detail: str) -> bool {
     }
 }
 ```
+
+## Let the user select text
+
+Add `select-text` to a text, or to the box around several. The user can then select and copy it with what the system has for that. A selection goes from one text into the next in a box that says `select-text`; on Android each text is selected by itself. `select-none` takes it back for a part. Without either class, text can be selected in a browser and nowhere else. The title of a button can never be selected.
+
+On iPhone and iPad a long press on such a text selects a word. Where the text, or what it is in, has a `u.context_menu`, the long press opens that menu, and two taps select a word. Not everybody finds the two taps, so put Copy in the menu yourself, as for the messages of a chat. A tap elsewhere lets go of what is selected.
 
 ## Add keyboard shortcuts
 

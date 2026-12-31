@@ -23,4 +23,4 @@ const { page, style } = await start(() => read.then(() => own(document.getElemen
 Object.assign(window, { ui_web: { page, style } })
 await page.drawn
 again((window as { ui_early?: Early }).ui_early)
-if (page.dom.differs.length) console.warn(`the server wrote ${page.dom.differs.length} things otherwise`, page.dom.differs.slice(0, 20))
+if (page.dom.differs.length) console.warn(`the server wrote ${page.dom.differs.length} things otherwise at ${location.pathname}:\n${page.dom.differs.slice(0, 20).join('\n')}`)

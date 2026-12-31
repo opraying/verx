@@ -47,7 +47,7 @@ Several targets are separated with a comma: `-t macos-arm64,android-arm64`. `-f`
 
 ## Add files
 
-Images and fonts go into the folder that `app.resources` names, and the code uses them by name: see [project structure](/docs/project-structure?at=images). Other files that the app reads at run time are listed under `app.assets`.
+Images, fonts, videos and sounds go into the folder that `app.resources` names, and the code uses them by name: see [project structure](/docs/project-structure#images). Other files that the app reads at run time are listed under `app.assets`.
 
 ## Sign your app
 
@@ -69,7 +69,7 @@ Keep keys out of the repository. All of them are read from environment variables
 verx inspect dist/macos-arm64/tasks-1.0.0-macos-arm64.dmg
 ```
 
-This shows the id, the version, the permissions, and who signed it. It works on every system, for the formats that [`verx inspect`](/docs/verx-commands?at=verx-inspect) lists; `.apk` and `.aab` are not among them yet.
+This shows the id, the version, the permissions, and who signed it. It works on every system, for the formats that [`verx inspect`](/docs/verx-commands#verx-inspect) lists; `.apk` and `.aab` are not among them yet.
 
 ## Make a beta that installs beside the release
 
@@ -93,7 +93,7 @@ on:
   workflow_dispatch:
 jobs:
   app:
-    uses: opraying/verx-toolchain/.github/workflows/app.yml@v0.14.1
+    uses: opraying/verx-toolchain/.github/workflows/app.yml@v0.16.0
     permissions:
       contents: write
     with:

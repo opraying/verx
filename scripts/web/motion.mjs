@@ -35,6 +35,10 @@ const tests = {
     assert((await kinds(plays("[{ translate: '0px' }, { translate: '60px' }, { translate: '0px' }]"))).has('goes back'))
     assert((await kinds(plays("[{ scale: '1 1' }, { scale: '2 1' }]", "e.style.scale = '2 1'"))).has('stretched'))
     assert((await kinds(plays("[{ translate: '0px' }, { translate: '200px' }]", "e.style.translate = '200px'"), { calm: true })).has('moves'))
+    // One that scrolls and only comes has scrolled nothing, and one that goes on from where it came has.
+    const comes = `e.className = 'scroll'; e.style.overflow = 'auto'; e.innerHTML = '<div style="height:400px"></div>';`
+    assert(!(await kinds(comes)).has('scrolls'))
+    assert((await kinds(comes + 'setTimeout(() => { e.scrollTop = 30 }, 150);')).has('scrolls'))
   },
   async 'the mark of the tabs glides, and is sent back on its way'() {
     await go('tabs'); const tab = n => here('[role=tab]') + `[${n}]`
@@ -59,6 +63,9 @@ const tests = {
     for (const [name, how] of [['Rename…', 'scale'], ['From the right', 'translate']]) {
       const opens = button(name); await see(opens)
       await right([how], [[0, press(opens)]])
+      // What is in it fits: the part that would scroll has nowhere to go, and no bar.
+      const parts = await js("[...document.querySelectorAll('#app [role=dialog] .scroll')].map(e => { e.scrollTop = 50; return [e.scrollTop, e.scrollHeight - e.clientHeight, e.offsetWidth - e.clientWidth] })")
+      assert(parts.length && parts.flat().every(n => n === 0), `${name}: ${JSON.stringify(parts)}`)
       await right([how], [[0, escape], [90, () => js(opens + '.click()')]])
       await right([how], [[0, escape]])
       await right([how], [[0, press(opens)], [90, escape]])
@@ -75,6 +82,48 @@ const tests = {
   async 'springs take the speed along that they are given'() {
     await go('animations')
     await right(['translate'], [[0, press(button('Go'))], [120, press(button('Go'))]], { bounces: true, skips: name => name.includes('To the ') })
+  },
+  async 'a gradient, a clip path and a mask go to another, and turn round from what is seen'() {
+    await go('animations'); const paint = button('Repaint'); await see(paint)
+    const beside = `[...(${paint}).parentElement.nextElementSibling.children]`
+    // The clock of what plays is set by hand, in the frame in which it has begun: those held before are gone when it has turned round.
+    const at = part => js(`(async () => { let all = []; const late = performance.now() + 5000
+      do { await new Promise(requestAnimationFrame); all = document.getAnimations().filter(a => a instanceof CSSTransition) } while ((!all.length || all.some(a => a.held)) && performance.now() < late)
+      if (!all.length || all.some(a => a.held)) throw new Error('nothing has begun to move')
+      for (const a of all) { a.held = true; a.pause(); a.effect.updateTiming({ easing: 'linear' }); a.currentTime = 500 * ${part} }
+      return ${beside}.map(e => { const s = getComputedStyle(e); return { image: s.backgroundImage, cut: s.clipPath, mask: s.maskImage } }) })()`)
+    const colors = css => (css.match(/(rgba?|oklab|oklch|color)\([^)]*\)/g) ?? []).length
+    await js(`${paint}.click()`)
+    const half = await at(0.5)
+    assert(half[0].image.includes('135deg'), half[0].image); assert.equal(colors(half[0].image), 3)
+    assert(half[1].cut.startsWith('inset(10% 30% 10% 0%'), half[1].cut)
+    assert(half[2].mask.includes(' 50%'), half[2].mask)
+    await js(`${paint}.click()`)
+    const back = await at(0)
+    assert.deepEqual(back, half, 'it jumps when it turns round')
+    await js('for (const a of document.getAnimations()) if (a instanceof CSSTransition) a.finish(); 0')
+    const rested = () => js(`${paint}.parentElement.innerText.match(/Came to rest \\d+ times/)[0]`)
+    for (let i = 0; i < 100 && await rested() === 'Came to rest 0 times'; i++) await sleep(50)
+    // The first of them says so once, however often it was turned round.
+    await sleep(300); assert.equal(await rested(), 'Came to rest 1 times')
+  },
+  async 'what begins and ends within one slow frame has come to rest once'() {
+    await go('animations'); const paint = button('Repaint'); await see(paint)
+    const rested = () => js(`Number(${paint}.parentElement.innerText.match(/Came to rest (\\d+) times/)[1])`)
+    const before = await rested()
+    // The browser tells of the beginning only with the next frame, and by then it is over.
+    await js(`(async () => { ${paint}.click(); let all = []; const late = performance.now() + 5000
+      do { all = document.getAnimations().filter(a => a instanceof CSSTransition); if (!all.length) await new Promise(requestAnimationFrame) } while (!all.length && performance.now() < late)
+      for (const a of all) a.finish() })()`)
+    for (let i = 0; i < 100 && await rested() === before; i++) await sleep(50)
+    await sleep(300); assert.equal(await rested(), before + 1)
+  },
+  async 'a box hears of each thing in it that is gone, and not of what came back'() {
+    await go('animations'); const away = button('Take them away'); await see(away)
+    const says = n => js(`document.querySelector('#app').innerText.includes('${n} are gone')`)
+    await js(`${away}.click()`); await sleep(60); await js(`${button('Bring them')}.click()`); await sleep(1500)
+    assert(await says(0), 'what came back is not gone')
+    await js(`${away}.click()`); await sleep(1500); assert(await says(9), 'nine are gone')
   },
   async 'the cards make room for the one in the hand'() {
     await go('kanban')

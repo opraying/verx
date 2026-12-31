@@ -6,7 +6,7 @@ description: Load data, debounce a search, page through a long list, and update 
 ---
 Short, complete solutions for data in an app. The ideas behind them are in [data and queries](/docs/data) and the [app model](/docs/app-model).
 
-Besides `ui`, `ui_host` and `ui_kit`, the examples use the packages `ui_work` and `answers`. Add them to the `deps` in `app/package.blood`, as [project structure](/docs/project-structure?at=add-a-dependency) shows.
+Besides `ui`, `ui_host` and `ui_kit`, the examples use the packages `ui_work` and `answers`. Add them to the `deps` in `app/package.blood`, as [project structure](/docs/project-structure#add-a-dependency) shows.
 
 ## Load data when a screen opens
 

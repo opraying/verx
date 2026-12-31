@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { mkdirSync } from 'node:fs'
 import { helpers, near, open, run, sleep } from './browser.mjs'
+import { cuts } from './cuts.mjs'
 
 const [url, folder] = process.argv.slice(2)
 mkdirSync(folder, { recursive: true })
@@ -25,6 +26,12 @@ const tests = {
     // What a server wrote has it before the app is there to be pressed.
     await until("window.ui_web?.page.tree && document.querySelector('h1')?.textContent === 'Week calendar'")
     assert.equal(await js('location.pathname'), '/week-calendar')
+  },
+  async 'a text cut in the middle or at the start is copied and read aloud as a whole'() {
+    await go('Text'); await cuts(js)
+    const { nodes } = await b.tell('Accessibility.getFullAXTree'), said = nodes.filter(n => !n.ignored && n.role?.value === 'StaticText').map(n => n.name.value).filter(n => /\.jpg/.test(n))
+    assert.deepEqual(said.sort(), (await js("[...document.querySelectorAll('.label')].map(e => e.textContent).filter(t => /\\.jpg$/.test(t))")).sort())
+    assert.equal(await js("window.find('harbour/pictures/2026')"), true); await js('getSelection().removeAllRanges()')
   },
   async 'a list goes to a row that was not made yet, and to its end'() {
     await go('List')
@@ -336,14 +343,17 @@ const tests = {
   },
   async 'a shortcut goes by the place of its key where the letters are not Latin, and by the letter where they are'() {
     const said = await js(`(() => {
+      // Command is Control where there is no Mac.
+      const command = /Mac/.test(navigator.userAgent) ? { metaKey: true } : { ctrlKey: true }
       const page = ui_web.page, had = page.chords, was = page.poke, out = []
       page.chords = ['c', '1', ']'].map(key => ({ cmd: true, ctrl: false, alt: false, shift: false, key }))
       page.poke = (...all) => { out.push(...all.filter(p => p.is === 'Chord').map(p => p[0].key)); return true }
       // Russian, twice; French, whose digits need Shift; Dvorak, whose c is where others have i; and Dvorak's j, which is where others have c.
-      for (const [key, code] of [['с', 'KeyC'], ['ъ', 'BracketRight'], ['&', 'Digit1'], ['c', 'KeyI'], ['j', 'KeyC']]) { out.push(key + '?'); document.body.dispatchEvent(new KeyboardEvent('keydown', { key, code, bubbles: true, metaKey: true })) }
+      for (const [key, code] of [['с', 'KeyC'], ['ъ', 'BracketRight'], ['&', 'Digit1'], ['c', 'KeyI'], ['j', 'KeyC']]) { out.push(key + '?'); document.body.dispatchEvent(new KeyboardEvent('keydown', { key, code, bubbles: true, ...command })) }
       page.chords = had; page.poke = was; return out })()`)
     assert.deepEqual(said, ['с?', 'c', 'ъ?', ']', '&?', '1', 'c?', 'c', 'j?'])
   },
   async 'dark'() { await press(button('Dark')); await until("document.documentElement.classList.contains('dark')") },
 }
-await run(b, tests, folder)
+// The page in a page is sent to an address that is not there.
+await run(b, tests, folder, ['/missing.html'])

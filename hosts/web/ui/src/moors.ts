@@ -1,9 +1,10 @@
-// Where a browser cannot place one thing by another (CSS anchor positioning: Safari before 26, Chrome before 129, Firefox before 147), this does: popovers beside what they belong to, and
+// Where a browser cannot place one thing by another (CSS anchor positioning as it is now: Safari before 26.2, Chrome before 143, Firefox before 147), this does: popovers beside what they belong to, and
 // marks on what is chosen. It reads what element.ts wrote into the style for the browsers that can, so nothing else knows of it.
 import type { Spec } from './element.ts'
 
-/** Also asked for by tests, which take it away. */
-export const placesItself = () => CSS.supports('position-area', 'bottom')
+/** Asked with a word that element.ts writes. Chrome and Edge 129 to 142 and Safari 26.0 and 26.1 know the property, but call this `span-x-self-end`, and drop a style with a word they do not know: the popover lay in the corner of
+ *  the window. Chrome 142 also leaves what is beside something partly below the window. Also asked for by tests, which take it away. */
+export const placesItself = () => CSS.supports('position-area', 'bottom span-self-x-end')
 /** The name of what a popover or a mark lies by, as it was written: a browser that does not know the property says nothing of it. */
 export const anchorOf = (s: Spec | undefined) => /(?:^|;)position-anchor:([^;]*)/.exec(s?.attrs.style ?? '')?.[1] ?? ''
 
@@ -45,13 +46,15 @@ export class Moors {
     for (const { e, s } of [...this.#popovers, ...this.#marks]) { this.#sizes!.observe(e); const to = this.#to(s); if (to) this.#sizes!.observe(to) }
     this.#place()
   }
+  /** What one of them lies beside is somewhere else. */
+  again() { if (this.#popovers.length) this.#soon() }
   #soon() { cancelAnimationFrame(this.#frame); this.#frame = requestAnimationFrame(() => this.#place()) }
   #place() {
     for (const { e, s } of this.#marks) if (e.isConnected) this.#mark(e, s)
     // One may lie by something in another: the outer ones come first, as in the document.
     for (const { e, s } of this.#popovers) if (e.isConnected && !e.hasAttribute('data-leaving')) this.#popover(e, s)
   }
-  #to(s: Spec): HTMLElement | null { return this.#root.querySelector<HTMLElement>(`[data-u="${anchorOf(s).slice(3)}"]`) }
+  #to(s: Spec): HTMLElement | null { const name = anchorOf(s); return this.#root.querySelector<HTMLElement>(`[${name.startsWith('--l') ? 'data-letter' : 'data-u'}="${name.slice(3)}"]`) }
 
   /** As `position-area` and `flip-block` or `flip-inline` have it: the other side only where it does not fit on the one asked for. */
   #popover(e: HTMLElement, s: Spec) {
@@ -60,7 +63,7 @@ export class Moors {
     const a = to.getBoundingClientRect(), wide = document.documentElement.clientWidth, high = document.documentElement.clientHeight, gap = parseFloat(/margin-\w+:(-?[\d.]+)px/.exec(style)?.[1] ?? '0')
     const down = area[1] === 'top' || area[1] === 'bottom', ends = getComputedStyle(e).direction === 'rtl' ? 'right' : 'left'
     // Along the side it begins where the other does, ends there, or has its middle there.
-    const along = area[2] === 'center' ? 'middle' : area[2] === 'span-self-x-end' ? ends : area[2] === 'span-self-x-start' ? (ends === 'left' ? 'right' : 'left') : area[2] === 'span-bottom' ? 'left' : 'right'
+    const along = area[2] === 'span-all' ? 'middle' : area[2] === 'span-self-x-end' ? ends : area[2] === 'span-self-x-start' ? (ends === 'left' ? 'right' : 'left') : area[2] === 'span-bottom' ? 'left' : 'right'
     /** How much room there is for its width: a text in it breaks its lines by that. */
     const room = (side: string): [number, number] => {
       if (!down) return side === 'left' ? [0, a.left - gap] : [a.right + gap, wide]

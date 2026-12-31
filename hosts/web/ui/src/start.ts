@@ -46,7 +46,7 @@ export async function start(where: () => Ground | Promise<Ground>, files: URL, a
   // After the page is read: a server may have said them.
   fonts(assets.fonts)
   const turn: Turn = { waits: false, ring() {}, ends: ground.ends }
-  const [guest, dresser] = await Promise.all([Guest.start(module, rest, answers(turn)), Guest.start(kit, restOfKit, [])]), style = new Style(dresser, ground)
+  const [guest, dresser] = await Promise.all([Guest.start(module, rest, answers(turn, assets)), Guest.start(kit, restOfKit, [])]), style = new Style(dresser, ground)
   ground.ends.throwIfAborted()
   const worker = new Thread<Told>(work)
   ground.ends.addEventListener('abort', () => worker.end())

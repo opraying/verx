@@ -8,20 +8,20 @@ description: Every command of the verx tool, with its options and an example.
 
 | Command | What it does |
 | --- | --- |
-| [`new`](/docs/verx-commands?at=verx-new) | Create an app |
-| [`dev`](/docs/verx-commands?at=verx-dev) | Run the app, and rebuild it at each change |
-| [`run`](/docs/verx-commands?at=verx-run) | Build the app and open it once |
-| [`build`](/docs/verx-commands?at=verx-build) | Compile without packaging |
-| [`pack`](/docs/verx-commands?at=verx-pack) | Build and make packages |
-| [`check`](/docs/verx-commands?at=verx-check) | Look for mistakes in `verx.jsonc` |
-| [`doctor`](/docs/verx-commands?at=verx-doctor) | Show which tools are installed and which are missing |
-| [`sdk`](/docs/verx-commands?at=verx-sdk) | List or install SDKs |
-| [`devices`](/docs/verx-commands?at=verx-devices) | List simulators and devices |
-| [`inspect`](/docs/verx-commands?at=verx-inspect) | Show what is in a package |
-| [`sign`](/docs/verx-commands?at=verx-sign) | Sign an existing app again |
-| [`key`](/docs/verx-commands?at=verx-key), [`release`](/docs/verx-commands?at=verx-release) | Sign and publish updates |
-| [`symbolize`](/docs/verx-commands?at=verx-symbolize) | Add function names to a crash report |
-| [`assets`](/docs/verx-commands?at=verx-assets) | Export images and fonts |
+| [`new`](/docs/verx-commands#verx-new) | Create an app |
+| [`dev`](/docs/verx-commands#verx-dev) | Run the app, and rebuild it at each change |
+| [`run`](/docs/verx-commands#verx-run) | Build the app and open it once |
+| [`build`](/docs/verx-commands#verx-build) | Compile without packaging |
+| [`pack`](/docs/verx-commands#verx-pack) | Build and make packages |
+| [`check`](/docs/verx-commands#verx-check) | Look for mistakes in `verx.jsonc` |
+| [`doctor`](/docs/verx-commands#verx-doctor) | Show which tools are installed and which are missing |
+| [`sdk`](/docs/verx-commands#verx-sdk) | List or install SDKs |
+| [`devices`](/docs/verx-commands#verx-devices) | List simulators and devices |
+| [`inspect`](/docs/verx-commands#verx-inspect) | Show what is in a package |
+| [`sign`](/docs/verx-commands#verx-sign) | Sign an existing app again |
+| [`key`](/docs/verx-commands#verx-key), [`release`](/docs/verx-commands#verx-release) | Sign and publish updates |
+| [`symbolize`](/docs/verx-commands#verx-symbolize) | Add function names to a crash report |
+| [`assets`](/docs/verx-commands#verx-assets) | Export images and fonts |
 
 ## Common options
 
@@ -63,7 +63,7 @@ verx dev -t ios-sim-arm64
 
 | Option | What it does |
 | --- | --- |
-| `-t`, `--target TARGET` | The system. The default is this computer |
+| `-t`, `--target TARGET` | The system, or `web`. The default is this computer |
 | `-d`, `--device ID` | A simulator or device, by name or id |
 | `--release` | Optimize |
 | `--once` | Build and open once, without waiting for changes |
@@ -104,6 +104,7 @@ verx pack -t macos-arm64 -f dmg --release
 | `-f`, `--format FORMAT` | Only this format |
 | `-o`, `--out DIR` | The output folder. The default is `dist` |
 | `--for cloudflare` | With `-t web`: also write the files that Cloudflare reads |
+| `--after URL` | With `-t web`: keep the files that open pages of the site at this address still need |
 | `--release` | Optimize |
 | `--no-timestamp` | Sign without Apple's time stamp. Such an app cannot be notarized |
 

@@ -3,15 +3,18 @@
 import { Scrolls, type Tops } from './scrolls.ts'
 import type { Dom } from './dom.ts'
 import { focusIn } from './ground.ts'
+import { retell } from './jumps.ts'
 import { before, type Languages, NONE, saysLanguage } from './languages.ts'
 import type { GuestUiHeard, GuestUiPoke, UiHostOutside } from './wire.gen.ts'
 
 interface Place { url: string, resume: string | null }
 /** `before` is what the entry before says, to know when the app itself goes back there. */
-interface Kept extends Place { at: number, before: Place | null, tops?: Tops }
+/** `marks`: how many entries before it are other places in the same page, which the app knows nothing of. */
+interface Kept extends Place { at: number, before: Place | null, tops?: Tops, marks?: number }
 
 const same = (a: Place, b: Place) => a.url === b.url && a.resume === b.resume
 const path = (url: string) => url.replace(/[?#].*/s, '')
+const whole = (url: string) => url.replace(/#.*/s, '')
 const heard = (it: GuestUiHeard): GuestUiPoke => ({ is: 'Heard', 0: it })
 
 /** The entries of a browser, or of an app that has none there. */
@@ -79,6 +82,8 @@ export class History {
   #said: Place | null = null
   /** The user wanted to go there and the app asked first. */
   #wanted: Kept | null = null
+  /** The address that somebody came by, if it ends in `#name`: the app knows its pages, and not the places in them. */
+  #mark = ''
   /** The browser is on its way because we said so. */
   #going = false
   /** The app is being told, and is not to be followed meanwhile. */
@@ -88,8 +93,10 @@ export class History {
   readonly #dom: Dom
 
   readonly #languages: Languages
+  readonly #find: (id: string) => Element | undefined
 
-  constructor(entries: Entries, base: string, dom: Dom, ends: AbortSignal, poke: (...all: GuestUiPoke[]) => boolean, languages: Languages = NONE) {
+  constructor(entries: Entries, base: string, dom: Dom, ends: AbortSignal, poke: (...all: GuestUiPoke[]) => boolean, find: (id: string) => Element | undefined, languages: Languages = NONE) {
+    this.#find = find
     this.#languages = languages
     this.#entries = entries
     this.#dom = dom
@@ -105,6 +112,7 @@ export class History {
   begin(written = false) {
     const { url, resume, tops } = this.#now
     this.#telling = true
+    this.#mark = url.includes('#') ? url : ''
     if (resume !== null && !written) this.#poke(heard({ is: 'Resumed', 0: resume }))
     if (this.#said?.url !== url && url !== '/') this.#poke(heard({ is: 'Opened', 0: url }))
     this.#telling = false
@@ -112,6 +120,8 @@ export class History {
     // An address without a page: it says where the app is instead.
     else if (this.#said) this.#replace(this.#said)
     this.#first = tops
+    // What was written beforehand has its names, and the browser went there by itself.
+    if (!tops) this.#place(url, written)
   }
   #first: Tops | undefined
   #later: Kept | null = null
@@ -120,14 +130,17 @@ export class History {
     const was = this.#later
     if (!was) return
     this.#later = null
+    document.querySelector('style[data-still]')?.remove()
     this.#telling = true
     if (was.resume !== null) this.#poke(heard({ is: 'Resumed', 0: was.resume }))
     if (this.#said && this.#said.url !== was.url) this.#poke(heard({ is: 'Opened', 0: was.url }))
     this.#telling = false
     if (this.#said) this.#replace(this.#said)
+    // By a name in the address, or by whoever read it already.
+    for (const e of this.#scrolls.moved()) retell(e)
   }
   /** After each frame. */
-  shown() { if (this.#first) { const tops = this.#first; this.#first = undefined; this.#scrolls.back(tops, this.#scrolls.moved()) } else this.#scrolls.shown() }
+  shown() { this.#scrolls.arrive(this.#find); if (this.#first) { const tops = this.#first; this.#first = undefined; this.#scrolls.back(tops, this.#scrolls.moved()) } else this.#scrolls.shown() }
 
   #nowhere = false
   #about = ''
@@ -139,7 +152,11 @@ export class History {
     const about: [string, string] = o.nowhere ? ['', ''] : [o.about?.text.trim().split(/\s+/).join(' ') ?? '', o.about?.counts_as || (at ? at.pathname + at.search : '')]
     if (about.join('\n') !== this.#about) { this.#about = about.join('\n'); this.#entries.about(...about, this.#base) }
     if (!at) return
-    this.#said = { url: at.pathname + at.search + at.hash, resume: o.resumes?.[1] ?? null }
+    let url = at.pathname + at.search + at.hash
+    if (this.#mark) { if (whole(this.#mark) === url) url = this.#mark; else if (url !== this.#mark) this.#mark = '' }
+    // The app itself says a place in a page: a field of its address, `place` in core/routes.
+    if (url.includes('#') && url !== this.#said?.url && url !== this.#now.url) this.#place(url)
+    this.#said = { url, resume: o.resumes?.[1] ?? null }
   }
 
   /** Once the app is done: the address follows it. */
@@ -149,15 +166,15 @@ export class History {
     if (this.#wanted && same(said, this.#wanted)) this.#go(this.#wanted.at - now.at)
     // The same page, with something else about it.
     else if (path(said.url) === path(now.url)) this.#replace(said)
-    else if (now.before && said.resume !== null && same(said, now.before)) this.#go(-1)
-    else {
-      this.#keep()
-      this.#scrolls.leave()
-      this.#now = { ...said, at: now.at + 1, before: { url: now.url, resume: now.resume } }
-      this.#entries.push({ blood: this.#now }, this.#href(said.url))
-      this.#start()
-    }
+    else if (now.before && said.resume !== null && same(said, now.before)) this.#go(-1 - (now.marks ?? 0))
+    else { this.#push({ ...said, at: now.at + 1, before: { url: now.url, resume: now.resume } }); this.#start() }
     this.#wanted = null
+  }
+  #push(to: Kept) {
+    this.#keep()
+    this.#scrolls.leave()
+    this.#now = to
+    this.#entries.push({ blood: to }, this.#href(to.url))
   }
 
   /** A browser begins at the top of another page: the next Tab leads to the first thing in it. Not where something has the focus, which stayed or was given it. */
@@ -174,9 +191,37 @@ export class History {
   open(href: string): boolean {
     const url = this.inside(href)
     if (url === null) return false
-    if (this.#said?.url === url) return true
+    if (this.#said?.url === url) {
+      // The page stays. What was open over it, a menu with this very link, hears that somebody went on.
+      this.#telling = true
+      this.#poke(heard({ is: 'Opened', 0: url }))
+      this.#telling = false
+      this.#place(url)
+      this.#scrolls.arrive(this.#find)
+      return true
+    }
+    // Only another place in the page that is seen.
+    if (this.#said && whole(this.#said.url) === whole(url) && url.includes('#')) {
+      const now = this.#now
+      this.#mark = url
+      this.#said = { ...this.#said, url }
+      this.#push({ ...this.#said, at: now.at + 1, before: now.before, marks: (now.marks ?? 0) + 1 })
+      // Its address may have a field for that.
+      this.#telling = true
+      this.#poke(heard({ is: 'Opened', 0: url }))
+      this.#telling = false
+      this.#place(url)
+      this.#scrolls.arrive(this.#find)
+      // Who loads the page again at once finds it there too: a browser does not wait for what is written as it leaves.
+      this.#keep()
+      return true
+    }
+    this.#mark = url.includes('#') ? url : ''
+    this.#place(url)
     this.#poke(heard({ is: 'Opened', 0: url }))
-    return this.#said?.url === url
+    const is = this.#said?.url === url
+    if (!is) this.#place('')
+    return is
   }
 
   /** `href` as the app says it, or null if it leads out of it. */
@@ -193,6 +238,13 @@ export class History {
     return to.origin === location.origin && to.pathname.startsWith(base + '/') && saysLanguage(this.#languages, to.pathname.slice(base.length)) && this.inside(href) === null
   }
 
+  /** If the page has something by the name after the `#`, it goes there as soon as it is shown, as any page does. */
+  #place(url: string, written = false) {
+    let name = url.split('#')[1] ?? ''
+    try { name = decodeURIComponent(name) } catch { /* It is one as it stands. */ }
+    this.#scrolls.goal(name && !(written && this.#dom.root.querySelector('#' + CSS.escape(name))) ? name : '')
+  }
+
   #href(url: string): string { return this.#base + url.slice(1) }
   #entry(state: unknown): Kept {
     const url = this.inside(this.#entries.href) ?? '/', was = (state as { blood?: Kept } | null)?.blood
@@ -207,18 +259,29 @@ export class History {
   #go(by: number) { if (by) { this.#going = true; this.#entries.go(by) } }
 
   #popped(state: unknown) {
-    const from = this.#now, to = this.#entry(state), had = this.#scrolls.here()
+    const from = this.#now, to = this.#entry(state)
+    // Another place in the page that is seen.
+    const within = this.#said !== null && this.#said.url !== to.url && whole(this.#said.url) === whole(to.url), had = within ? new Set<Element>() : this.#scrolls.here()
     this.#now = to
     if (this.#going) { this.#going = false; this.follow(); if (this.#now.at === to.at) this.#scrolls.back(to.tops, this.#scrolls.moved()); return }
     this.#wanted = null
     this.#telling = true
+    this.#mark = to.url.includes('#') ? to.url : ''
+    if (!to.tops) this.#place(to.url)
+    if (within) this.#said = { ...this.#said!, url: to.url }
     // Something was seen to happen: it goes there, or it asks whether it may.
     let did = to.resume !== null && this.#poke(heard({ is: 'Resumed', 0: to.resume }))
     if (this.#said?.url !== to.url && !did) did = this.#poke(heard({ is: 'Opened', 0: to.url }))
     this.#telling = false
     if (!this.#said) return
-    if (this.#said.url === to.url) this.#scrolls.back(to.tops, had)
-    if (this.#said.url === to.url) { if (!same(this.#said, to)) this.#replace(this.#said); return }
+    if (this.#said.url === to.url) {
+      // In the same page what was at its beginning then is not there by itself.
+      const tops = within && (to.tops || !to.url.includes('#')) ? { ...this.#scrolls.starts, ...to.tops } : to.tops
+      this.#scrolls.back(tops, had); this.#scrolls.arrive(this.#find)
+      if (!same(this.#said, to)) this.#replace(this.#said)
+      if (within) this.#keep()
+      return
+    }
     // The app stays where it is, so the browser goes back to there.
     this.#wanted = to
     if (from.at !== to.at) this.#go(from.at - to.at)

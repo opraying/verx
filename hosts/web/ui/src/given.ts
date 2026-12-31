@@ -17,7 +17,8 @@ export interface Turn {
 
 const FOLDER = 'application/x-blood-folder', ANSWERED = 'file_panel.answered'
 const trouble = (kind: TroubleTrouble['kind'], why: string) => new Failed<TroubleTrouble>({ kind, why })
-const active = () => navigator.userActivation?.isActive ?? true
+/** The user did something just now. */
+export const active = () => navigator.userActivation?.isActive ?? true
 
 /** The address of a file that the user gave. */
 export function lent(f: Blob, name: string): string { const at = URL.createObjectURL(f); if (!f.size) empty.add(at); return `${at}#/${name}` }

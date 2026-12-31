@@ -7,6 +7,7 @@ import { type Context, page, type UiHostPixels, inLine } from './element.ts'
 import { Drags } from './drags.ts'
 import { Assets } from './assets.ts'
 import { Boxes } from './boxes.ts'
+import { Chosen } from './chosen.ts'
 import type { Thread } from './thread.ts'
 import { hrefIn, type Languages, NONE } from './languages.ts'
 import { Zooms } from './zooms.ts'
@@ -14,9 +15,10 @@ import { Keyboard } from './keyboard.ts'
 import { Files } from './files.ts'
 import { Menus } from './menus.ts'
 import { Embeds } from './embeds.ts'
+import { Ends } from './ends.ts'
 import { Events } from './events.ts'
 import { Ended, type Guest } from './guest.ts'
-import { focusIn, type Ground } from './ground.ts'
+import type { Ground } from './ground.ts'
 import { Gpu } from './gpu.ts'
 import { Hauls } from './hauls.ts'
 import { Later, type Rest } from './rest.ts'
@@ -27,8 +29,10 @@ import { Inks, readInks, Selections } from './inks.ts'
 import { Layers } from './layers.ts'
 import { hasOwn, Owns } from './own.ts'
 import { Moves } from './moves.ts'
+import { Letters } from './letters.ts'
 import { Moors } from './moors.ts'
-import { isNear, Unseen } from './unseen.ts'
+import { boxIn } from './shares.ts'
+import { isNear, pageOf, Unseen } from './unseen.ts'
 import { bytes, Late, type Said } from './late.ts'
 import { file, render, sizes } from './picture.ts'
 import { items, type Node, putIn, readTree, text } from './tree.ts'
@@ -57,6 +61,7 @@ const PLAIN: GuestUiDress = { design: null, dark: null, mirrored: false, parts: 
 
 export class Page {
   readonly moors: Moors
+  readonly #letters: Letters
   readonly dom: Dom
   tree: Node | null = null
   /** What is not shown yet: for the one who works on this. */
@@ -83,7 +88,9 @@ export class Page {
   /** The addresses of the pixels in drawings. */
   readonly #pixels = new Map<UiHostPixels, string>()
   readonly #embeds: Embeds
+  readonly #ends: Ends
   #watched: bigint[] = []
+  #rowed: Set<bigint> = new Set()
   /** What boxes lead to, for pages that come out of them. */
   #gates: string[] = []
   #easels: [bigint, bigint][] = []
@@ -98,6 +105,8 @@ export class Page {
   readonly #reads: boolean
   #seen: Uint8Array | null = null
   #timer = 0
+  /** When the app wants to be asked again. */
+  #due: bigint | null = null
   /** The clock of the app said `#clock` when that of the browser said `#mark`. */
   #clock = 0
   #mark = performance.now()
@@ -122,7 +131,11 @@ export class Page {
   readonly #keyboard: Keyboard
   readonly history: History
   chords: UiHostChord[] = []
-  readonly #waiting = new Map<number, string | null>()
+  readonly #waiting = new Map<number, { key: string | null, lasts: boolean, broke: Uint8Array | null }>()
+  /** The work that waits until the app has what it said. */
+  #saying: number[] = []
+  /** The browser keeps the page for the way back, and nobody is there. */
+  #away = false
   #asked = 0
   /** It wanted what is not loaded yet, and is as it was before. All that happens is kept until then. */
   stands = false
@@ -161,15 +174,17 @@ export class Page {
     turn.ring = bell => { this.poke({ is: 'Heard', 0: { is: 'Rang', 0: bell } }) }
     this.#reads = guest.wants('clipboard.Clipboard.read') || guest.wants('clipboard.Clipboard.write')
     this.#late = new Late(ground.late)
-    this.#moves = new Moves(ground, () => this.layers.keyed, style)
+    this.#moves = new Moves(ground, () => this.layers.keyed, style, (uid, id) => this.#ends.gone(uid, id))
     this.dom = new Dom(ground.root, (e, s) => this.#moves.leave(e, s))
+    this.#ends = new Ends(this)
     this.#waits = new Unseen(this.dom, ground)
     this.inks = new Inks(() => this.dom.composing)
     this.#selections = new Selections(ground.root)
     this.moors = new Moors(ground.root, ground.ends)
+    this.#letters = new Letters(ground.ends, () => this.moors.again())
     this.#boxes = new Boxes(ground.ends)
     this.#written = this.#late.is || this.dom.root.firstElementChild !== null
-    this.history = new History(entries, base, this.dom, ground.ends, (...all) => this.poke(...all), languages)
+    this.history = new History(entries, base, this.dom, ground.ends, (...all) => this.poke(...all), id => { const uid = this.#asks.named(id); return uid === undefined ? undefined : this.dom.at.get(uid) }, languages)
     this.#style = style
     this.#guest = guest
     this.#rest = guest.rest
@@ -195,9 +210,13 @@ export class Page {
     this.#gpu = new Gpu(this, () => { this.poke(); if (this.#unseen) this.#draw() })
     this.menus = new Menus(this)
     new Events(this)
+    new Chosen(this)
     new Files(this)
     style.complete = () => this.#draw()
     this.history.begin(this.#written)
+    // A page that is kept for the way back stands still, but its lines to a server would stay open.
+    addEventListener('pagehide', e => { if (e.persisted) { this.#away = true; this.#stops(true) } }, { signal: ground.ends })
+    addEventListener('pageshow', e => { if (e.persisted) { this.#away = false; this.poke({ is: 'Look' }) } }, { signal: ground.ends })
     this.poke({ is: 'Look' })
   }
 
@@ -227,13 +246,16 @@ export class Page {
     for (let at = this.#up.get(uid); at; at = at.up ? this.#up.get(at.up.uid) : undefined) out.push(at.node)
     return out
   }
+  /** Whether it has only the rows in sight. */
+  isList(uid: bigint): boolean { return this.#rowed.has(uid) }
   /** The user asks for the menu of a node at this point of the window. */
   menu(uid: bigint, x: number, y: number, held: UiHostHeld = NOBODY): boolean {
     const own = this.nodes(uid).find(n => Number(n.props.events ?? 0) & CONTEXT_MENU || FIELDS.has(n.kind)), box = own && this.dom.at.get(own.uid)?.getBoundingClientRect()
     // A field has that of the browser, unless the app gives it another.
     if (!box || !(Number(own.props.events ?? 0) & CONTEXT_MENU) || own.props.disabled) return false
     if (own.props.context_items) return this.menus.at(own, x, y)
-    this.tell(uid, { is: 'Custom', 0: 'contextmenu', 1: [x - box.left, y - box.top].map(n => ({ is: 'Num', 0: n })) }, held)
+    // To the node that has it: such an event does not go further out, and what is under the pointer may be a text in it.
+    this.tell(own.uid!, { is: 'Custom', 0: 'contextmenu', 1: [x - box.left, y - box.top].map(n => ({ is: 'Num', 0: n })) }, held)
     return true
   }
   readonly #id = (uid: bigint) => text(this.#up.get(uid)?.node.props.id)
@@ -253,7 +275,16 @@ export class Page {
   /** The system went dark or light. What a server wrote stays until the app has said how it looks. */
   tone() { if (this.#style.dressed) this.#style.tone() }
 
-  /** Whether the app did something about it, as far as can be seen from here. */
+  /** The time while `ask` is at it. */
+  #still: bigint | null = null
+  /** Tells the app of one thing, and whether it did something about just that. What is due by now is done before, at the same time: a number that counts up
+      somewhere in the page would look like an answer, and a link that is pressed meanwhile would lead nowhere. */
+  ask(what: GuestUiPoke): boolean {
+    this.#still = this.#now()
+    // With nothing due and nothing new to see this first turn is none, and costs nothing.
+    try { this.poke(...this.#due !== null && this.#due <= this.#still ? [{ is: 'Tick' } as const] : []); return this.poke(what) } finally { this.#still = null }
+  }
+  /** Whether the app did something, as far as can be seen from here: about it, or because it was time. */
   poke(...pokes: GuestUiPoke[]): boolean {
     if (this.ground.ends.aborted) return false
     this.#pokes.push(...pokes)
@@ -268,7 +299,7 @@ export class Page {
         if (!what) break
         const now = what.turn.pokes, began = performance.now()
         // What somebody does has to be answered at once. A clock, or a picture that came, can wait.
-        this.#guest.patient = this.#taken && now.every(p => p.is === 'Tick' || p.is === 'Look' || p.is === 'Worked')
+        this.#guest.patient = this.#taken && this.#still === null && now.every(p => p.is === 'Tick' || p.is === 'Look' || p.is === 'Worked')
         if (this.#reads && this.#taken && now.some(isWish) && navigator.userActivation?.isActive) { heard = waits = true; void this.#await(what, began); break }
         let said
         try { said = this.#guest.call(what) } catch (e) { if (!(e instanceof Later)) throw e; this.#repeat(what, e); break }
@@ -289,8 +320,15 @@ export class Page {
         this.turns.push(performance.now() - began)
       }
     } catch (e) { this.#end(e) } finally { this.#busy = waits }
-    if (!waits) { if (this.#taken) this.history.taken(); this.history.follow(); this.history.shown() }
+    if (!waits) { try { if (this.#taken) this.history.taken(); this.history.follow(); this.history.shown() } finally { this.#hears() } }
     return heard
+  }
+  /** The app had its turn with all that work said, and that may go on. Not after it is drawn: in a page that nobody looks at that is never. */
+  #hears() {
+    if (!this.#saying.length || this.stands) return
+    // More came in the last round. Somebody has to go on with it, for whoever said it waits; and no timer, which hardly goes in a tab that nobody sees.
+    if (this.#pokes.length) { void breath().then(() => this.poke()); return }
+    for (const heard of this.#saying.splice(0)) this.#work.tell({ heard })
   }
   /** The number of the tree that is here, by which the app may say only what is new in it. */
   #tree_is = 0n
@@ -401,10 +439,10 @@ export class Page {
     void rest?.load(part, 'high')
     // Nobody needs to read of what takes a moment only.
     const look = setInterval(() => told(on, rest?.parts[part]!.away ? AWAY : 'Loading…'), 400)
-    void this.#guest.has(part).then(() => { clearInterval(look); told(on, null); this.stands = false; this.poke() }, e => { clearInterval(look); told(on, e instanceof Error ? e.message : String(e)) })
+    void this.#guest.has(part).then(() => { clearInterval(look); told(on, null); this.stands = false; this.poke() }, e => { clearInterval(look); this.#stops(); told(on, e instanceof Error ? e.message : String(e)) })
   }
 
-  #now(): bigint { return BigInt(Math.round(this.#taken || !this.#late.is ? this.#clock + performance.now() - this.#mark : this.#clock)) }
+  #now(): bigint { return this.#still ?? BigInt(Math.round(this.#taken || !this.#late.is ? this.#clock + performance.now() - this.#mark : this.#clock)) }
 
   /** The next thing that the server did with this page, for the app to do as well. */
   #again(): boolean {
@@ -472,6 +510,7 @@ export class Page {
     const marks = new Set([...this.#drawings.values()].flatMap(d => d.marks.filter(m => m.is === 'Pixels')))
     for (const [m, url] of this.#pixels) if (!marks.has(m)) { setTimeout(() => URL.revokeObjectURL(url), LOADS); this.#pixels.delete(m) }
     this.#watched = [...new Set([...f.watch, ...f.lists])]
+    this.#rowed = new Set(f.lists)
     return !!(f.tree_2 || parts || f.themes || f.drawings.length || f.photos.length)
   }
   /** The lists of classes in the tree with where each is, and what boxes lead to. */
@@ -491,7 +530,7 @@ export class Page {
   /** The elements that the tree is to be, and the texts in it that may have only so many lines. */
   #made(): { all: Spec[], clamped: bigint[] } {
     const clamped: bigint[] = []
-    const context: Context = { clamped: uid => clamped.push(uid), drawings: this.#drawings, photo: n => this.#photos.get(n) ?? null, asset: s => this.assets.of(s), pixels: m => this.#pixelsAt(m), href: to => hrefIn(this.#languages, to), place: PAGE, within: (at, names) => this.#style.within(at, names), worn: (at, c) => this.#style.worn(at, c), leaves: (at, c) => this.#style.leaves(at, c), glides: (at, c) => this.#style.glides(at, c), waits: (at, c) => this.#style.waits(at, c), skipped: what => this.skipped.add(what) }
+    const context: Context = { clamped: uid => clamped.push(uid), drawings: this.#drawings, photo: n => this.#photos.get(n) ?? null, asset: s => this.assets.of(s), film: s => this.assets.film(s), pixels: m => this.#pixelsAt(m), href: to => hrefIn(this.#languages, to), place: PAGE, within: (at, names) => this.#style.within(at, names), worn: (at, c) => this.#style.worn(at, c), leaves: (at, c) => this.#style.leaves(at, c), glides: (at, c) => this.#style.glides(at, c), cuts: (at, c) => this.#style.cuts(at, c), waits: (at, c) => this.#style.waits(at, c), skipped: what => this.skipped.add(what) }
     return { all: page(this.tree!, context), clamped }
   }
   /** `made`: what `#made` said just before. */
@@ -516,10 +555,12 @@ export class Page {
     this.#style.put()
     this.dom.show(all)
     this.#waits.take()
+    this.#letters.look(this.dom.at, specs)
     this.moors.look(this.dom.at, specs)
     this.inks.look(this.dom.at, specs, (at, look) => this.#style.worn(at, look))
     this.#boxes.look(clamped.flatMap(uid => this.dom.at.get(uid) ?? []))
     this.#moves.after(this.dom.at, specs, this.dom.taken)
+    this.#ends.look()
     this.#waits.look()
     this.layers.look(this.tree, had, this.#asks.look(this.tree))
     this.#aloud.look(this.tree, this.dom.taken)
@@ -540,14 +581,15 @@ export class Page {
   #follow(f: GuestUiFrame) {
     this.chords = f.chords
     clearTimeout(this.#timer)
+    this.#due = f.due
     if (f.due !== null) this.#timer = setTimeout(() => this.poke({ is: 'Tick' }), Math.min(2 ** 31 - 1, Math.max(0, Number(f.due - this.#now()))))
     const wanted = new Set(f.jobs.map(j => j.key))
-    for (const [key, timer] of this.#jobs) if (!wanted.has(key)) { clearTimeout(timer); this.#jobs.delete(key); this.#served.delete(key); for (const [id, of] of this.#waiting) if (of === key) { this.#waiting.delete(id); this.#work.tell({ stop: id }) } }
+    for (const [key, timer] of this.#jobs) if (!wanted.has(key)) { clearTimeout(timer); this.#jobs.delete(key); this.#served.delete(key); for (const [id, of] of this.#waiting) if (of.key === key) { this.#waiting.delete(id); this.#work.tell({ stop: id }) } }
     for (const j of f.jobs) {
-      if (this.#jobs.has(j.key)) continue
+      if (this.#jobs.has(j.key) || j.lasts && this.#away) continue
       const said = this.#late.about(j.key)
       if (said || this.#late.does(j.key)) { this.#jobs.set(j.key, 0); this.#served.set(j.key, j.work); if (said) this.#came(said) }
-      else this.#jobs.set(j.key, setTimeout(() => this.#ask(j.work, j.key), Number(j.after) / 1e6))
+      else this.#jobs.set(j.key, setTimeout(() => this.#ask(j.work, j.key, j.lasts, j.broke), Number(j.after) / 1e6))
     }
     for (const w of f.once) this.#ask(w, null)
     for (const w of f.wishes) {
@@ -555,7 +597,7 @@ export class Page {
       else if (w.is === 'ScrollTo') this.#asks.scrollTo(w[0], w[1], w[2])
       else if (w.is === 'ScrollToRow') this.#toRow(w[0], w[1], f.lists)
       else if (w.is === 'Select') this.#asks.select(w[0], Number(w[1]), Number(w[2]))
-      else if (w.is === 'Scroll') { const e = this.dom.at.get(w[0]); if (e) jump(e, () => e.scrollTo({ top: w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })) }
+      else if (w.is === 'Scroll') { const at = this.dom.at.get(w[0]), [e, start] = at && pageOf(at) || [at, 0]; if (e && this.#lies(e)) jump(e, () => e.scrollTo({ left: fromStart(e, w[1]), behavior: w[2] === 2 ? 'auto' : 'instant' })); else if (e) { const was = e.scrollTop; jump(e, () => e.scrollTo({ top: start + w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })); this.#asks.went(w[0], e, w[2] === 2 ? start + w[1] : null, e.scrollTop - was) } }
       else if (w.is === 'Browse') this.#embeds.browse(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Film') this.#embeds.film(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Render') void render(this.ground.top, w[1], w[2], w[3], w[4]).then(got => this.poke({ is: 'Heard', 0: { is: 'Rendered', 0: w[0], 1: got } }))
@@ -578,36 +620,53 @@ export class Page {
     const uid = this.#asks.named(id), e = uid === undefined ? undefined : this.dom.at.get(uid)
     if (uid === undefined || !e) console.warn(`nothing has the id "${id}" to scroll`)
     else if (lists.includes(uid)) this.poke({ is: 'Rows', 0: uid, 1: to })
-    else if (to.is === 'End') jump(e, () => e.scrollTo({ top: e.scrollHeight, behavior: 'auto' }))
+    else if (to.is === 'End') this.#asks.toEnd(e)
     else console.warn(`"${id}" is no list, so it has no rows to scroll to`)
   }
 
-  #ask(work: Uint8Array, key: string | null) {
-    this.#waiting.set(++this.#asked, key)
-    this.#work.tell({ id: this.#asked, work })
+  /** `broke`: it must not be asked twice, and this is done in its place if it was broken off. */
+  #ask(work: Uint8Array, key: string | null, lasts = false, broke: Uint8Array | null = null) {
+    this.#waiting.set(++this.#asked, { key, lasts, broke })
+    this.#work.tell({ id: this.#asked, work, lasts, once: broke !== null })
+  }
+  /** Stops what the app wants for as long as it wants it, or of that only what lasts and can begin anew. If it has another turn it is asked, and it begins anew. What is done once, such as saving, goes on. */
+  #stops(lasting = false) {
+    for (const [id, { key, lasts, broke }] of this.#waiting) if (key !== null && (lasts && !broke || !lasting)) { this.#waiting.delete(id); this.#jobs.delete(key); this.#work.tell({ stop: id }) }
+    this.#saying = this.#saying.filter(id => this.#waiting.has(id))
+    if (!lasting) { for (const timer of this.#jobs.values()) clearTimeout(timer); this.#jobs.clear() }
   }
   /** The app waits for an answer that does not come any more, and does not know: so the user has to. */
   #failed(why: string) { console.error(why); told(this.#over, FAILED) }
-  #worked(m: { id: number, answer?: Uint8Array | null, failed?: string }) {
+  #worked(m: { id: number, said?: Uint8Array, again?: boolean, answer?: Uint8Array | null, failed?: string }) {
     // It was stopped, and answered before it heard that.
     if (!this.#waiting.has(m.id)) return
-    const key = this.#waiting.get(m.id)
+    if (m.said) { this.#saying.push(m.id); this.poke({ is: 'Worked', 0: m.said }); return }
+    const { key, broke } = this.#waiting.get(m.id)!
     this.#waiting.delete(m.id)
+    if (m.again && broke) { this.#ask(broke, key); return }
+    // The app is asked what it wants now: the same from where it is by this time.
+    if (m.again) { if (key !== null) this.#jobs.delete(key); this.poke({ is: 'Look' }); return }
     if (m.failed) this.#failed(`work ${key ?? ''}: ${m.failed}`)
     // Nobody wants the answer of a job that is no longer declared.
-    else if (m.answer && (key === null || this.#jobs.has(key!))) this.poke({ is: 'Worked', 0: m.answer })
+    else if (m.answer && (key === null || this.#jobs.has(key))) this.poke({ is: 'Worked', 0: m.answer })
   }
 
+  /** A list that scrolls sideways: all that is told of its scroll counts from where it begins. */
+  #lies(e: Element): boolean { return this.dom.specOf(e)?.node?.props.horizontal === true }
   #sight(): GuestUiSight {
     const seen = this.#watched.flatMap(uid => {
       const e = this.dom.at.get(uid)
       if (!e) return []
-      const inner = e.clientHeight, offset = e.scrollTop
+      const inner = e.clientHeight, page = this.#rowed.has(uid) && !e.classList.contains('scroll') ? pageOf(e) ?? [this.dom.root, boxIn(e, this.dom.root).y] as const : null
+      const [s, start] = page ?? [e, 0], offset = this.#lies(e) ? fromStart(e, e.scrollLeft) : s.scrollTop - start
       // Without what a transform does to it, as the app reckons.
       const { width, height } = e instanceof HTMLElement ? sizeOf(e) : e.getBoundingClientRect()
-      return [{ uid, width, height, inner, offset, goal: null, smooth: false, end: offset + inner >= e.scrollHeight - 1, near: isNear(e) }]
+      const seen = [{ uid, width, height, inner, offset, goal: null, smooth: false, end: e.scrollTop + inner >= e.scrollHeight - 1, near: isNear(e) }]
+      // What it is seen through: PAGE_OF_LIST in guest/ui/line.blood.
+      if (page) seen.push({ uid, width: -1, height: s.clientHeight, inner: Math.max(0, s.scrollHeight - s.clientHeight) - start, offset: -start, goal: null, smooth: false, end: false, near: false })
+      return seen
     })
-    const focus = this.dom.spec(focusIn(this.dom.root))?.uid
+    const focus = this.layers.focused
     return { around: this.#around(), holds_boxes: true, seen, berths: this.hauls.berths(), selections: this.#selections.now(this.#id), gateways: this.#taken ? this.#gates : [], focus: focus ? this.way(focus).map(h => h.uid) : [], grip: this.drags.grip === null ? [] : this.way(this.drags.grip).map(h => h.uid),
       // Where it was written there was none, and the app is as it was there until it has done the same.
       knows_gpu: this.#gpu.known || this.#written && !this.#gpu.here, gpu: this.#taken ? this.#gpu.here : null,
@@ -619,7 +678,9 @@ export class Page {
     const root = this.dom.root
     return {
       width: root.clientWidth, height: root.clientHeight, safe: [0, 0, this.#keyboard.high, 0], platform: { os: 'Web', kind: by_touch ? (Math.min(screen.width, screen.height) < 600 ? 'Phone' : 'Tablet') : 'Desktop', version: { major: 0n, minor: 0n, patch: 0n }, build: 0n, desk: 'Unknown' },
-      calm: matchMedia('(prefers-reduced-motion: reduce)').matches, strong: matchMedia('(prefers-contrast: more)').matches, by_touch, keycaps: /Mac|iPhone|iPad/.test(navigator.userAgent) ? 'Signs' : 'Words',
+      calm: matchMedia('(prefers-reduced-motion: reduce)').matches, strong: matchMedia('(prefers-contrast: more)').matches, by_touch,
+      // A server does not know what the keys are called here and writes signs. They get their names as soon as the app has the page.
+      keycaps: this.#written && !this.#taken || /Mac|iPhone|iPad/.test(navigator.userAgent) ? 'Signs' : 'Words',
       holding: NOBODY, screens: [], keyboard: this.#keyboard.high ? 0 : null, keys_room: null, buttons: 0, buttons_after: 0, bars: false, heads: false, sent: 0n, count: 0n,
     }
   }
@@ -627,13 +688,15 @@ export class Page {
   #end(e: unknown) {
     console.error(e)
     clearTimeout(this.#timer)
+    // What work said last did not come to the app, and nothing will.
+    this.#stops()
     this.#isDrawn()
     ended(e instanceof Error ? e.message : String(e), this.ground.whole ? document.body : this.ground.top)
   }
 }
 
 /** What work.ts says. */
-export type Told = { id: number, answer?: Uint8Array | null, failed?: string } | { keeps: true } | { wants: number, kit?: boolean } | Scouted
+export type Told = { id: number, said?: Uint8Array, again?: boolean, answer?: Uint8Array | null, failed?: string } | { keeps: true } | { wants: number, kit?: boolean } | Scouted
 
 const FAILED = 'Something this page was doing has failed and does not go on. Load the page again.'
 const OLD = 'This browser is too old for this page: some of it may be missing or look wrong. It takes Safari 18, Chrome 116, Edge 116, Firefox 128 or a later one.'
@@ -663,6 +726,8 @@ export function ended(why: string, on: HTMLElement) {
   on.append(said)
 }
 
+/** From right to left a browser counts below 0. */
+const fromStart = (e: Element, x: number) => getComputedStyle(e).direction === 'rtl' ? -x : x
 /** With the parts of a pixel that `offsetWidth` leaves out. */
 function sizeOf(e: HTMLElement): { width: number, height: number } {
   const box = e.getBoundingClientRect()

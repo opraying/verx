@@ -9,6 +9,11 @@ import type { UiHostGpuHere, WebgpuBindingType, WebgpuBlendComponent, WebgpuComm
 const VIEW = 1, NOW = 2
 const UNIFORM = 0x40, COPY_DST = 0x8, RENDER_ATTACHMENT = 0x10
 
+/** How long it is until another device is asked for when one was lost, in milliseconds: after sleep or a new driver the first one does. Where it is lost again and again the page goes on without. */
+const AGAIN = [500, 2000, 8000]
+/** One that lasted this long was a good one, and the next loss is a new one. */
+const LASTED = 60_000
+
 /** `OneMinusSrcAlpha` is `one-minus-src-alpha`. */
 const word = <T extends string>(x: string): T => x.replace(/\B[A-Z]/g, c => '-' + c).toLowerCase() as T
 /** `D2Array` is `2d-array`. */
@@ -80,6 +85,9 @@ export class Gpu {
   #device: GPUDevice | null = null
   #state: 'unasked' | 'asked' | 'known' = 'unasked'
   #era = 0n
+  /** How many were lost one soon after the other, and what waits for the next. */
+  #losses = 0
+  #again: ReturnType<typeof setTimeout> | undefined
   /** So that no app can make up the owner of a canvas of another window. */
   readonly #room = crypto.getRandomValues(new BigUint64Array(1))[0]! | 1n
   readonly #easels = new Map<bigint, Easel>()
@@ -94,7 +102,7 @@ export class Gpu {
     this.#told = told
     this.#sizes = new ResizeObserver(all => { for (const { target } of all) for (const e of this.#easels.values()) if (e.canvas === target) e.late = true; this.#go() })
     this.#sight = new IntersectionObserver(all => { for (const e of all) if (e.isIntersecting) this.#seen.add(e.target); else this.#seen.delete(e.target); this.#go() })
-    page.ground.ends.addEventListener('abort', () => { this.#sizes.disconnect(); this.#sight.disconnect(); cancelAnimationFrame(this.#frame); this.#device?.destroy() })
+    page.ground.ends.addEventListener('abort', () => { this.#sizes.disconnect(); this.#sight.disconnect(); cancelAnimationFrame(this.#frame); clearTimeout(this.#again); this.#device?.destroy() })
   }
 
   /** For what the app knows of its surroundings. */
@@ -114,14 +122,25 @@ export class Gpu {
     if (this.#page.ground.ends.aborted) { device.destroy(); return }
     this.#device = device
     this.#era++
+    const since = performance.now()
     void device.lost.then(why => {
       if (why.reason === 'destroyed' || this.#device !== device) return
-      // Everything on it is gone. With another one the app makes it again.
+      // Everything on it is gone. With another one the app makes it again, and until then it shows what it shows without.
       this.#device = null
+      for (const e of this.#easels.values()) if (e.canvas) this.#leave(e.canvas)
       this.#easels.clear()
-      this.#state = 'unasked'
-      this.ask()
+      if (performance.now() - since > LASTED) this.#losses = 0
+      this.#told()
+      this.#retry(why.message)
     })
+  }
+  #retry(why: string) {
+    const wait = AGAIN[this.#losses++]
+    if (wait === undefined) { console.warn(`no GPU any more: it was lost ${AGAIN.length + 1} times. ${why}`); return }
+    this.#again = setTimeout(() => {
+      const none = (why: string) => { if (!this.#device && !this.#page.ground.ends.aborted) this.#retry(why) }
+      this.#open().then(() => { if (this.#device) this.#told(); else none('There is none.') }, e => none(e instanceof Error ? e.message : String(e)))
+    }, wait)
   }
 
   /** What is new on the canvases, before they are in the document. */

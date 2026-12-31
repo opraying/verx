@@ -81,7 +81,7 @@ export async function open(url, scratch, { width = 1200, height = 800, touch = f
       else if (d.method === 'Runtime.consoleAPICalled' && ['error', 'warning'].includes(d.params.type)) logs.push(d.params.args.map(a => a.value ?? a.description).join(' '))
       else if (d.method === 'Runtime.exceptionThrown') logs.push(d.params.exceptionDetails.exception?.description ?? d.params.exceptionDetails.text)
       else if (d.method === 'Inspector.targetCrashed') logs.push('the page crashed')
-      else if (d.method === 'Log.entryAdded' && ['error', 'warning'].includes(d.params.entry.level)) logs.push(d.params.entry.text)
+      else if (d.method === 'Log.entryAdded' && ['error', 'warning'].includes(d.params.entry.level)) logs.push(d.params.entry.text + (d.params.entry.url ? ` ${d.params.entry.url}` : ''))
     }
     const ask = (sessionId, method, params = {}) => new Promise((well, badly) => { if (chrome.exitCode !== null || chrome.signalCode !== null) return badly(new Error('the browser is gone')); const id = ++last
       // One that hangs would hold up all that waits for its turn on this machine.
@@ -158,8 +158,8 @@ export function helpers(b) {
   return { button, key, box, during }
 }
 
-/** Runs them one after the other, on one page, and ends with 1 if one is bad or the console said something. */
-export async function run(b, tests, folder) {
+/** Runs them one after the other, on one page, and ends with 1 if one is bad or the console said something. `nowhere`: paths that are asked for though nothing is there, where a real host says 404. `known`: whether a line of the console is one that has to be there. */
+export async function run(b, tests, folder, nowhere = [], known = () => false) {
   let bad = 0
   try {
     await b.until('window.ui_web?.page.tree', 'the first page')
@@ -167,7 +167,9 @@ export async function run(b, tests, folder) {
       try { await test(); console.log('ok   ' + name) } catch (e) { bad++; console.log(`BAD  ${name}\n     ${e.message}`); // One that another page lies over may not be drawn at all.
         await b.shot(`${folder}/bad-${bad}.png`).catch(e => console.log(`     no picture: ${e.message}`)) }
     }
-    if (b.logs.length) { bad++; console.log('BAD  the console\n     ' + [...new Set(b.logs)].slice(0, 5).join('\n     ')) }
+    const meant = l => { const url = / 404 \(.*\) (\S+)$/.exec(l)?.[1]; return url !== undefined && nowhere.includes(new URL(url).pathname) }
+    const said = new Set(b.logs.filter(l => !meant(l) && !known(l)))
+    if (said.size) { bad++; console.log('BAD  the console\n     ' + [...said].slice(0, 5).join('\n     ')) }
   } finally { await b.close() }
   process.exit(bad ? 1 : 0)
 }

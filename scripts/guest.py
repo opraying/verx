@@ -14,6 +14,8 @@
     scripts/guest.py profile [GUEST] [SECONDS]
                                              which instructions the time goes to (macOS, `sample`)
     scripts/guest.py asm [INSTRUCTION ...]   the machine code of these arms of the loop, by the names of gen.py; none: how long each is
+    scripts/guest.py natives [ROUNDS] [APP]  whether what the interpreter does itself, by guest/vm/natives.tsv, is what the functions of a guest do that was compiled here: the same calls, and
+                                             then both memories have to be the same. Before a print goes into that table. APP: e2e/gallery_twin, or another with a guest
     scripts/guest.py field [DEVICE]          everything that goes wrong in real apps, run in a guest and compared with the same code run natively
     scripts/guest.py field android [--there] the same in an app for Android, on a device or an emulator here, or on the machine that WINDOWS_SSH names. The app is taken away again
     scripts/guest.py notes [COUNT]           e2e/notes/app native and as a guest, both with the SQLite of the host, and what a call to the host costs
@@ -179,6 +181,19 @@ def gallery(pages):
     guest = files + '/gallery.wasm'
     runs = [pages] if pages else [[], ['gpu']]
     sys.exit(max(subprocess.run([program, guest, *r]).returncode for r in runs))
+
+
+def natives(rounds, app):
+    a = made(app)
+    wrong = False
+    for path in sorted(glob.glob(f'{a.out}/work/*.symbols.wasm')):
+        made_of = f'{OUT}/natives.wasm'
+        subprocess.run([sys.executable, ROOT + '/scripts/guest_natives.py', path, made_of], check=True)
+        # The stack of a guest lies first, and its pointer begins at 1 MB.
+        said = subprocess.run([program(), 'natives', made_of, str(rounds), str(1 << 20)], capture_output=True, text=True).stderr
+        print(said, end='')
+        wrong = wrong or 'NOT THE SAME' in said or said.count(': the same') < 2
+    sys.exit(wrong)
 
 
 def own():
@@ -623,6 +638,9 @@ def main():
     p.add_argument('count', nargs='?', type=int, default=1000)
     p = commands.add_parser('make')
     p.add_argument('app')
+    p = commands.add_parser('natives')
+    p.add_argument('rounds', nargs='?', type=int, default=30000)
+    p.add_argument('app', nargs='?', default='e2e/gallery_twin')
     p = commands.add_parser('gallery')
     p.add_argument('pages', nargs='*', metavar='PAGE')
     p = commands.add_parser('broken')
@@ -662,6 +680,8 @@ def main():
         reader()
     elif o.command == 'reload':
         reload()
+    elif o.command == 'natives':
+        natives(o.rounds, o.app)
     elif o.command == 'gallery':
         gallery(o.pages)
     elif o.command == 'own':

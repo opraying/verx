@@ -9,7 +9,7 @@
         what the microphone is for. What is in DIR is laid beside the program, on macOS in Resources.
     scripts/apple.py test [--on ios] [PACKAGE ...]
         The live tests of the bindings, in a simulator. `blood test` runs them on macOS.
-    scripts/apple.py test hosts/apple/ui_uikit [--only WORDS] [--build DIR]
+    scripts/apple.py test hosts/apple/ui_uikit [--only WORDS] [--build DIR] [--udid UDID]
         Those of the backend of the interface, in an app of their own. With --build only DIR/BloodTests.app is made, for a
         simulator elsewhere: it writes what does not hold and ends with `all done`.
 
@@ -27,6 +27,7 @@ import shutil
 import subprocess
 import sys
 
+import in_front
 from test_program import as_functions
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -216,14 +217,16 @@ def sign(app, profile):
     run('codesign', '--force', '--sign', hashlib.sha1(says['DeveloperCertificates'][0]).hexdigest(), '--entitlements', may, '--timestamp=none', app)
 
 
-def simulator(system):
-    """A running simulator with that system, started if need be."""
+def simulator(system, udid=None):
+    """A running simulator with that system, started if need be: the one with that `udid`, or else one that runs already."""
     s = SYSTEMS[system]
     devices = json.loads(run('xcrun', 'simctl', 'list', 'devices', 'available', '-j'))['devices']
     found = [d for runtime, all_ in sorted(devices.items(), reverse=True) if f'SimRuntime.{s.runtime}-' in runtime for d in all_]
     if not found:
         sys.exit(f'no simulator with {s.label}: get one with `xcodebuild -downloadPlatform {s.label}`')
-    device = next((d for d in found if d['state'] == 'Booted'), found[0])
+    if udid and not any(d['udid'] == udid for d in found):
+        sys.exit(f'no simulator with {s.label} is {udid}')
+    device = next((d for d in found if (d['udid'] == udid if udid else d['state'] == 'Booted')), found[0])
     if device['state'] != 'Booted':
         # "Invalid argument" now and then, right after another one was started. The second time it works.
         if subprocess.run(['xcrun', 'simctl', 'boot', device['udid']], capture_output=True).returncode:
@@ -258,14 +261,15 @@ def app(options):
     print(made, flush=True)
     if options.device or not (options.run or options.picture):
         return
-    device = simulator(options.on)
-    run('xcrun', 'simctl', 'install', device, made)
-    print(run('xcrun', 'simctl', 'launch', '--terminate-running-process', device, identifier).strip(), flush=True)
-    if options.picture:
-        # Until the app has drawn itself.
-        subprocess.run(['sleep', '4'])
-        run('xcrun', 'simctl', 'io', device, 'screenshot', options.picture)
-        print(options.picture)
+    device = simulator(options.on, options.udid)
+    with in_front.alone(device):
+        run('xcrun', 'simctl', 'install', device, made)
+        print(run('xcrun', 'simctl', 'launch', '--terminate-running-process', device, identifier).strip(), flush=True)
+        if options.picture:
+            # Until the app has drawn itself.
+            subprocess.run(['sleep', '4'])
+            run('xcrun', 'simctl', 'io', device, 'screenshot', options.picture)
+            print(options.picture)
 
 
 # The tests. Blood runs tests on the machine it is on, so for a simulator they become functions of a library.
@@ -387,6 +391,22 @@ def test(system, packages):
     sys.exit(0 if clean else 1)
 
 
+def heard(command):
+    """What it says, for five minutes at most."""
+    try:
+        said = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=300).stdout
+    except subprocess.TimeoutExpired as e:
+        said = (e.stdout or b'').decode(errors='replace')
+    return said.replace('\r', '')
+
+
+def in_the_app(device, made):
+    """Installs the app with the tests and hears it to its end, with nobody else in front of it."""
+    with in_front.alone(device):
+        run('xcrun', 'simctl', 'install', device, made)
+        return heard(['xcrun', 'simctl', 'launch', '--console-pty', '--terminate-running-process', device, 'dev.blood.tests'])
+
+
 def run_some(package, bundles, s, system, work, device, names, some):
     target, sdk = s.simulator
     calls = ''.join(f'                {n} => try {{ run_{i}()?; 7 }} catch {{ objc.NoAnswer {{ .. }} => 2, _ => 1 }}\n' for n, i in enumerate(some, 1))
@@ -414,14 +434,9 @@ pub fn blood_test_run(i: u64) -> i32 {{
     link(work + '/tests.a', [work + '/host.m'], system, target, sdk, work + '/program', 'dev.blood.tests' if needs_app else None)
     if needs_app:
         made = bundle('BloodTests', 'dev.blood.tests', system, sdk, work + '/program', work)
-        run('xcrun', 'simctl', 'install', device, made)
-        command = ['xcrun', 'simctl', 'launch', '--console-pty', '--terminate-running-process', device, 'dev.blood.tests']
+        said = in_the_app(device, made)
     else:
-        command = ['xcrun', 'simctl', 'spawn', device, work + '/program']
-    try:
-        said = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=300).stdout.replace('\r', '')
-    except subprocess.TimeoutExpired as e:
-        said = (e.stdout or b'').decode(errors='replace').replace('\r', '')
+        said = heard(['xcrun', 'simctl', 'spawn', device, work + '/program'])
     with open(work + '/said.txt', 'w') as f:
         f.write(said)
     bad = []
@@ -473,17 +488,17 @@ layer Count: Tally needs { std.sys.Stdio } {
 
 extern service Leave { fn leave(code: i32) = "exit" }
 
-fn run_all() needs { Kit, std.Unsafe, std.sys.Stdio, std.tasks.Tasks, WakeSys, bell.Ringing, webgpu_bgpu.Engine, webgpu.Gpu } {
+fn run_all() needs { Kit, photo_panel_uikit.Parts, ui_pictures.Errands, std.Unsafe, std.sys.Stdio, std.tasks.Tasks, WakeSys, bell.Ringing, webgpu_bgpu.Engine, webgpu.Gpu } {
     provide { Count } {
 CALLS
         Tally.close(COUNT)
     }
 }
 
-/// A method in C, for only such a function may have the GPU itself: see `start_opens`.
-@c_fn("app_opens")
+/// What `app_opens` in `main.c` calls. A function in C, for only such a one may have the GPU itself: see `start_opens`.
+@c_fn("tests_open")
 fn opens(_this: Option<std.ffi.Ptr<u8>>, _name: Option<std.ffi.Ptr<u8>>, _window: Option<std.ffi.Ptr<u8>>) {
-    provide { std.Unsafe, Kit, std.sys.Host, std.tasks.PoolTasks, WakeSys, bell.Ringing, Leave } { provide { std.Log.Null, webgpu_bgpu.Kit } { provide { webgpu_bgpu.Native } {
+    provide { std.Unsafe, Kit, std.sys.Host, std.tasks.PoolTasks, WakeSys, bell.Ringing, Leave } { provide { std.Log.Null, webgpu_bgpu.Kit, photo_panel_uikit.Parts, ui_pictures.Errands } { provide { webgpu_bgpu.Native } {
         run_all()
         Leave.leave(0)
     } } }
@@ -494,7 +509,62 @@ pub fn app_main() -> i32 { provide { std.Unsafe, Kit, objc.ClassRuntime, Entry }
 '''
 
 
-def ui_tests(package, only, build):
+# Where a check or a bound in the code itself does not hold, Blood goes back to whoever called from C and says nothing. That is here, and else the
+# app would stay as it is until the time is up.
+TESTS_MAIN = '''#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+extern int32_t app_main(void);
+extern void tests_open(void *, void *, void *);
+void app_opens(void *self, void *name, void *window) {
+    tests_open(self, name, window);
+    fprintf(stderr, "STOPPED\\n");
+    exit(3);
+}
+int main(void) { return app_main(); }
+'''
+STOPPED = 'STOPPED: a check or a bound in the code that this test calls does not hold; what comes after it did not run'
+
+
+def where_it_stopped(device):
+    """Runs the app again in the debugger, up to where Blood gives up, for it does not say where that was. Empty if that cannot be found out."""
+    if 'enabled' not in subprocess.run(['DevToolsSecurity', '-status'], capture_output=True, text=True).stdout:
+        return ''
+    with in_front.alone(device):
+        said = subprocess.run(['xcrun', 'simctl', 'launch', '--wait-for-debugger', '--terminate-running-process', device, 'dev.blood.tests'],
+                              capture_output=True, text=True).stdout
+        if not (pid := re.search(r': (\d+)', said)):
+            return ''
+        stops = 'assertion_failed|bounds|bounds_check|division_by_zero|integer_overflow|shift_out_of_bounds|utf8_boundary|requires_violation|ensures_violation|arena_out_of_memory'
+        try:
+            seen = subprocess.run(['xcrun', 'lldb', '-b', '-p', pid[1], '-o', f'breakpoint set -r ^__blood_trap_({stops})$', '-o', 'continue', '-o', 'bt 16', '-o', 'kill'],
+                                  capture_output=True, text=True, errors='replace', timeout=300, stdin=subprocess.DEVNULL).stdout
+        except subprocess.TimeoutExpired:
+            return ''
+        finally:
+            subprocess.run(['xcrun', 'simctl', 'terminate', device, 'dev.blood.tests'], capture_output=True)
+    # blood$PACKAGE.NAME_HASH$HASH + 44
+    seen = seen[seen.rfind('stop reason = breakpoint'):]
+    calls = re.findall(r'frame #\d+: 0x\w+ \w+`(?:blood\$)?(.+?)(?:_[0-9a-f]{16,})?(?:\$[0-9a-f]+)?(?: \+ \d+)?$', seen, re.M)
+    calls = [c for c in calls if not c.startswith('__blood_trap')]
+    return ''.join(f'  in {c}\n' for c in calls[:next((i for i, c in enumerate(calls) if re.search(r'\.run_(\d+|all)$', c)), 16)])
+
+
+def helpers_that_count(pages):
+    """What helps a test may say too what has to hold. Such a function needs `Tally`, and so does whoever calls it."""
+    whole = re.compile(r'(?ms)^fn (\w+)[^\n]*\{\n.*?^\}')
+    bodies = {m[1]: m[0] for code in pages.values() for m in whole.finditer(code) if not re.match(r'run_\d', m[1])}
+    count = {name for name, body in bodies.items() if 'Tally.held' in body}
+    while True:
+        more = {name for name, body in bodies.items() if name not in count and any(re.search(rf'(?<![\w.]){c}\(', body) for c in count)}
+        if not more:
+            break
+        count |= more
+    named = '|'.join(sorted(count)) or '(?!)'
+    return {path: re.sub(rf'(?m)^(fn (?:{named})\b.* needs \{{ )', r'\1Tally, ', code) for path, code in pages.items()}
+
+
+def ui_tests(package, only, build, udid=None):
     """The tests of a package of `ui` as an app. The workspace is ours but for that package, whose tests become functions."""
     s = SYSTEMS['ios']
     target, sdk = s.simulator
@@ -510,20 +580,22 @@ def ui_tests(package, only, build):
     for part in sorted({m.split('/')[0] for m in re.findall(r'"([^"]+)"', members)}):
         shutil.copytree(f'{WORKSPACE}/{part}', f'{work}/ws/{part}', ignore=shutil.ignore_patterns('.blood', '.zed', 'target'))
     folder = f'{work}/ws/{package}'
-    names = []
+    names, pages = [], {}
 
     def head(title, _):
         names.append((title, os.path.basename(path)))
-        return f'fn run_{len(names)}() needs {{ Kit, std.Unsafe, std.sys.Stdio, std.tasks.Tasks, WakeSys, bell.Ringing, Tally, webgpu_bgpu.Engine, webgpu.Gpu }} {{'
+        return f'fn run_{len(names)}() needs {{ Kit, photo_panel_uikit.Parts, ui_pictures.Errands, std.Unsafe, std.sys.Stdio, std.tasks.Tasks, WakeSys, bell.Ringing, Tally, webgpu_bgpu.Engine, webgpu.Gpu }} {{'
     for path in sorted(glob.glob(folder + '/*_tests.blood')):
         with open(path) as f:
             code = as_functions(f.read(), 'Tally.held', head)
         # A function gets these from its caller.
-        code = re.sub(r'provide \{ [^}]*std\.sys\.Host \} \{', 'if true {', code)
+        code = re.sub(r'provide \{ [^}]*std\.sys\.Host \} \{', 'if true {', code).replace('provide { photo_panel_uikit.Parts } {', 'if true {')
         # Only the root may let anything call C: `app_main` above does.
         code = code.replace('webgpu_bgpu.Kit, ', '').replace('webgpu_bgpu.Native, ', '').replace('std.sys.Random.Live, ', '')
         os.remove(path)
-        with open(path.replace('_tests.blood', '_runs.blood'), 'w') as f:
+        pages[path.replace('_tests.blood', '_runs.blood')] = code
+    for path, code in helpers_that_count(pages).items():
+        with open(path, 'w') as f:
             f.write(code)
     chosen = [i for i, (title, file) in enumerate(names, 1) if not only or only in title or only in file]
     if not chosen:
@@ -537,23 +609,21 @@ def ui_tests(package, only, build):
     more = re.search(r'    test_deps: \[(.*)\]\n', code)
     code = code.replace(more[0], '').replace('    deps: [\n', '    deps: [\n' + ''.join(f'        {d}\n' for d in re.findall(r'Dep \{.*?\}', more[1])), 1)
     with open(folder + '/package.blood', 'w') as f:
-        f.write(code.replace('        symbols: [\n', '        symbols: [\n            "app_main"\n            "exit"\n', 1))
+        f.write(code.replace('        symbols: [\n', '        symbols: [\n            "app_main"\n            "exit"\n            "tests_open"\n', 1))
     static_library(package + '/', target, work + '/entry.a', workspace=work + '/ws')
     with open(work + '/main.c', 'w') as f:
-        f.write('#include <stdint.h>\nextern int32_t app_main(void);\nint main(void) { return app_main(); }\n')
+        f.write(TESTS_MAIN)
     link(work + '/entry.a', [work + '/main.c'], 'ios', target, sdk, work + '/program', 'dev.blood.tests')
     made = bundle('BloodTests', 'dev.blood.tests', 'ios', sdk, work + '/program', os.path.abspath(build) if build else work)
     if build:
         print(made)
         return
-    device = simulator('ios')
-    run('xcrun', 'simctl', 'install', device, made)
-    command = ['xcrun', 'simctl', 'launch', '--console-pty', '--terminate-running-process', device, 'dev.blood.tests']
-    try:
-        said = subprocess.run(command, capture_output=True, text=True, errors='replace', timeout=300).stdout.replace('\r', '')
-    except subprocess.TimeoutExpired as e:
-        said = (e.stdout or b'').decode(errors='replace').replace('\r', '')
-    print(said, end='')
+    device = simulator('ios', udid)
+    said = in_the_app(device, made)
+    stopped = re.search(r'(?m)^STOPPED$', said)
+    print(said.replace('STOPPED\n', STOPPED + '\n') if stopped else said, end='')
+    if stopped:
+        print(where_it_stopped(device), end='')
     sys.exit(0 if f'all done: {len(chosen)} of' in said else 1)
 
 
@@ -579,7 +649,9 @@ def main():
     p.add_argument('--release', action='store_true')
     p.add_argument('--files', metavar='DIR')
     p.add_argument('--in', dest='workspace', default=WORKSPACE, metavar='DIR', help='the workspace that the entry is in, if not this one')
+    p.add_argument('--udid', help='of --run and --picture: this simulator, such as an iPad')
     p = commands.add_parser('test')
+    p.add_argument('--udid', help='of the tests of `ui_uikit`: in this simulator, such as an iPad')
     p.add_argument('--on', default='ios', choices=['ios', 'tvos', 'watchos', 'visionos'])
     p.add_argument('--only', help='of the tests of `ui_uikit`: those with this in the name')
     p.add_argument('--build', metavar='DIR', help='of the tests of `ui_uikit`: do not run them')
@@ -601,7 +673,7 @@ def main():
             parser.error('--profile is for --device')
         app(options)
     elif options.packages[:1] == ['hosts/apple/ui_uikit']:
-        ui_tests(options.packages[0], options.only, options.build)
+        ui_tests(options.packages[0], options.only, options.build, options.udid)
     else:
         test(options.on, options.packages)
 

@@ -8,6 +8,10 @@
     scripts/web.py scripts              writes hosts/web/ui/built: the three scripts of every app, for who packs one without bun
     scripts/web.py test [--half with]   uses the gallery, stories, e2e/web and e2e/own_controls in a Chrome without a window; the other half,
                                         --half without, does so where it lacks what not every browser has
+    scripts/web.py engines [WHICH]      uses the website and the gallery in WebKit and Firefox, or in one of them. It needs Playwright, which nothing else here does:
+                                        PLAYWRIGHT names the folder that it is installed in, or else .scratch/engines. --built takes what lies in .scratch/web
+    scripts/web.py work                 work that says something before it is done, in the thread for it but in node: e2e/telling
+    scripts/web.py following            the same with lines to a server, in a Chrome without a window
     scripts/web.py check                that gen/web writes what is there, the TypeScript, and our packages for the web
 
 Needs what scripts/pack.py needs for guests, and bun; check needs tsc 7.
@@ -190,7 +194,12 @@ TEXTS = {'verx-website': 'scripts/site_docs.py'}
 # By which pages an app is divided when `pages APP --first` names none: one of each kind that somebody opens directly, and each guide that has a piece running in it. The pages of components
 # have one file for each of their groups. A page that is not named takes the file of the first one that is like it, so those that stand for all others of a kind come before the rest of it, with
 # each thing in them that only some have. `divided` says which pages lack something.
-FIRST = {'verx-website': lambda: ['/', '/features', '/resources', '/studio-cloud', '/pricing', '/about', '/blog', '/blog/corners-that-fit,/blog/bindings-are-generated,/blog/one-loop-written-twice,/changelog,/changelog/0-13-0', '/docs', '/docs/ios,/docs/packaging,/docs/web,/docs/troubleshooting,/docs/coming-from-swiftui,/docs/coming-from-react,/docs/project-structure,/docs/tutorial-storage', '/api', '/api/ui_kit,/api/ui,/api/ui_motion,/api/colors,/api/colors-blend,/api/fx-schema,/api/fx-history,/api/markdown,/api/reactive,/api/tailwind,/api/ui_host,/api/webgpu-types', *(f'/docs/{g}' for g in ('getting-started', 'app-model', 'layout', 'components', 'using-components', 'themes', 'motion', 'input', 'navigation', 'gpu', 'data')), *of_components()]}
+FIRST = {'verx-website': lambda: ['/', '/features', '/resources', '/studio-cloud', '/pricing', '/about', '/blog', '/blog/corners-that-fit,/blog/bindings-are-generated,/blog/one-loop-written-twice,' + of_changelog(), '/docs', '/docs/ios,/docs/packaging,/docs/web,/docs/troubleshooting,/docs/coming-from-swiftui,/docs/coming-from-react,/docs/project-structure,/docs/tutorial-storage', '/api', '/api/ui_kit,/api/ui,/api/ui_motion,/api/colors,/api/colors-blend,/api/fx-schema,/api/fx-history,/api/markdown,/api/reactive,/api/tailwind,/api/ui_host,/api/webgpu-types', *(f'/docs/{g}' for g in ('getting-started', 'app-model', 'layout', 'components', 'using-components', 'themes', 'motion', 'input', 'navigation', 'gpu', 'data')), *of_components()]}
+
+
+def of_changelog():
+    """The list and every version: each may show something that no earlier one did."""
+    return ','.join(['/changelog', *(f'/changelog/{n[:-3]}' for n in sorted(os.listdir(f'{ROOT}/apps/verx-website/content/changelog')))])
 
 
 def of_components():
@@ -405,6 +414,9 @@ def test(half=None):
     fills = f'{ROOT}/.scratch/web/reader_fills'
     run('blood', 'build', 'reader_hosts_trial.main', '-o', fills)
     tried('node', 'scripts/web/reader_served.mjs', fills, server_of('reader'), out, f'{ROOT}/.scratch/web/test')
+    out = build('telling')
+    tried('node', 'scripts/web/following.mjs', out, f'{ROOT}/.scratch/web/test')
+    tried('env', 'WITHOUT=new', 'node', 'scripts/web/following.mjs', out, f'{ROOT}/.scratch/web/test')
     for app, script in (('gallery', 'gallery'), ('web', 'trial'), ('own_controls', 'own'), ('verx-website', 'site')):
         # The one that is large is divided, and every one of its pages has to go all the same.
         out = build(app, ['/', '/charts', '/motion', '/agent-fleet', '/data-table,/list,/tree', '/image'] if app == 'gallery' else ())
@@ -423,6 +435,7 @@ def test(half=None):
             for more in ('trial', 'kept', 'requests'):
                 tried('env', 'WITHOUT=new', 'node', f'scripts/web/{more}.mjs', url, f'{ROOT}/.scratch/web/test')
         if app == 'gallery':
+            tried('node', 'scripts/web/focus.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/drags.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/moors.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/motion.mjs', url, f'{ROOT}/.scratch/web/test')
@@ -436,6 +449,49 @@ def test(half=None):
         raise pack.Wrong('\n'.join(failed))
 
 
+def engines(which, built):
+    at = os.path.abspath(os.path.expanduser(os.environ.get('PLAYWRIGHT') or ROOT + '/.scratch/engines'))
+    if not os.path.isdir(at + '/node_modules/playwright'):
+        raise pack.Wrong(f'there is no Playwright in {at}. To install it, and its browsers:\n    npm install --prefix {at} playwright && npx --prefix {at} playwright install webkit firefox\nor name a folder that has it: PLAYWRIGHT=FOLDER')
+    # A Playwright of another version has other browsers.
+    lacks = subprocess.run(['node', '-e', "const p = require(process.argv[1]); for (const n of process.argv.slice(2)) if (!require('fs').existsSync(p[n].executablePath())) console.log(n)",
+                            at + '/node_modules/playwright', *which], capture_output=True, text=True, check=True).stdout.split()
+    if lacks:
+        raise pack.Wrong(f'this Playwright has no {" and no ".join(lacks)} yet:\n    npx --prefix {at} playwright install {" ".join(lacks)}')
+    urls = []
+    for app in ('verx-website', 'gallery'):
+        out = f'{ROOT}/.scratch/web/{app}'
+        if not built:
+            build(app)
+            pages(app, out)
+        elif not os.path.exists(out + '/index.html'):
+            raise pack.Wrong(f'{app} is not built: leave out --built')
+        server = Server(('127.0.0.1', 0), functools.partial(Files, directory=out))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        urls.append(f'http://localhost:{server.server_port}/')
+    run('node', 'scripts/web/engines.mjs', *urls, f'{ROOT}/.scratch/web/test/engines', at, *which)
+
+
+def work():
+    """Work that says something before it is done, in the thread for it but in node: as in a browser where Wasm can stand still, and in an older one."""
+    out = f'{ROOT}/.scratch/web/telling'
+    os.makedirs(out, exist_ok=True)
+    with open(out + '/app.wasm', 'wb') as f:
+        f.write(made(pack.Packages(ROOT), 'telling_guest')[0])
+    run('node', 'scripts/web/split.mjs', out, '-', '-')
+    plain = f'{ROOT}/.scratch/web/telling_plain'
+    run('blood', 'build', 'telling_plain.main', '-o', plain)
+    for how in (['window', plain], [], ['old']):
+        run('node', 'scripts/web/telling.mjs', out + '/app.wasm', *how)
+
+
+def following():
+    """Lines that stay open, in a browser: all that it has, and without what is new. CHROME names another one, such as one in a container that has this folder."""
+    out = build('telling')
+    for how in ([], ['env', 'WITHOUT=new']):
+        run(*how, 'node', 'scripts/web/following.mjs', out, f'{ROOT}/.scratch/web/test')
+
+
 def check():
     was = open(HOST + '/src/wire.gen.ts').read()
     run('gen/web/generate.sh')
@@ -447,6 +503,7 @@ def check():
     run('node', 'scripts/web/torn.mjs')
     run('node', 'scripts/web/languages.mjs')
     run('node', 'scripts/web/filed.mjs')
+    run('node', 'scripts/web/films.mjs')
     run('node', 'scripts/web/toil.mjs')
     run('node', 'scripts/web/pads.mjs')
     run('node', 'scripts/web/inks.mjs')
@@ -469,6 +526,7 @@ def check():
     run('tsc', '-p', ROOT + '/e2e/talk')
     run('node', 'scripts/web/talk.mjs')
     run('tsc', '-p', ROOT + '/e2e/own_controls/cmd/guest')
+    work()
 
 
 def main():
@@ -489,12 +547,26 @@ def main():
     commands.add_parser('scripts')
     commands.add_parser('test').add_argument('--half', choices=('with', 'without'), help='only in a browser that has all it needs, or only in one that lacks what is new')
     commands.add_parser('check')
+    commands.add_parser('work')
+    commands.add_parser('following')
+    c = commands.add_parser('engines')
+    c.add_argument('which', nargs='*', metavar='WHICH', help='webkit or firefox; both without')
+    c.add_argument('--built', action='store_true', help='what was built last, as it is')
     a = p.parse_args()
     try:
         if a.command == 'check':
             check()
+        elif a.command == 'work':
+            work()
+        elif a.command == 'following':
+            following()
         elif a.command == 'test':
             test(a.half)
+        elif a.command == 'engines':
+            for name in a.which:
+                if name not in ('webkit', 'firefox'):
+                    raise pack.Wrong(f'{name} is neither webkit nor firefox')
+            engines(a.which or ['webkit', 'firefox'], a.built)
         elif a.command == 'scripts':
             print('written' if scripts() else 'as they were')
         elif a.command == 'types':

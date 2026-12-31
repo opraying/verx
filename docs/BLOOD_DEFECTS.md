@@ -39,6 +39,12 @@
 - **`shareable service` 的 layer 不能要 `std.Unsafe`，也不能要 `std.sys.Env`**（`layer_service_mismatch`，一次只报一个）；`std.Unsafe` 在里面也 `provide` 不了。直接调用 `extern service`，读内存用自己的一个 `memcpy` 服务，环境变量问系统，见 `hosts/windows/app_updates`。
 - **线性的值要在每条出口上用掉**，`catch { return }` 也算：先建会失败的，再建线性的。
 - **闭包参数不能经过一次 `fork` 再交给又要 `fork` 它的函数**（`worker_violation`）：改成 `shareable service`，见 `ui_server.Works`。
+- **应用开头那几行（`ui_work.Line`、`scope`、`fork serve`、`desk`、`leave`）不能收进 `ui_appkit`、`ui_uikit` 的一个函数里**，只能留在每个 `main`。试过的，每一种都被拒绝：
+  - `run_working(app, work, perform)`：它要开线程，就得 `needs { std.tasks.Tasks }`，于是收到的闭包都算在别的线程上跑，`perform` 不能碰 `Views`、`Kit`，也不能改外面的变量（`service_wiring`）；`work` 又正好是上一条的情形。
+    报错里建议的 `@inline` 写在这个函数上没有用。
+  - `work` 写成 `fn(Cmd) -> Option<Msg>`：这种值不带服务，碰不到数据库（`service_wiring`）。
+  - `work` 写成 `shareable service Works<Cmd, Msg>`：服务没有类型参数（`syntax_error`）。不带类型参数的能过，可那样每个应用都要自己写一份，`perform` 也仍然不能碰 `Views`。
+  - 函数不写 `Tasks`，在里面 `provide { std.tasks.PoolTasks }`：只有 `main` 和 `test` 可以这样（`service_wiring`）。
 - **`std.Json` 不能派生含元组的类型**：换成有名字的结构。
 - **直接依赖一个原来只是间接用到的官方包时，要删掉它在 `workspace.blood` 里的授权**：加了 `Dep { name: "tls", … }` 以后，`via: ["http", "tls"]` 那条 `Grant` 被拒绝
   （`a direct dependency's authority stays on its Dep edge`），全仓都不能检查。删掉就好，用 `http` 的包照常通过。
@@ -71,7 +77,7 @@
 - **layer 的 `defer` 只能是一个调用**，写成块报 `layer_step`。
 - **带 `needs { std.tasks.Tasks }` 的函数收到的闭包**算作会在别的线程上跑，里面不能用不是 `shareable` 的服务，哪怕函数里只是等一下。等待换别的办法，见 `reader_macos` 的 `play`。
 - **`o.field ?? ""` 借着 `o`**：`field` 是 `Option<str>` 时，结果存进新的结构就报 `view_escapes`。写一个 `match` 后 `.clone()` 的小函数，见 `ui_reader` 的 `or`。
-- **先 `blood check`，再 `blood test`**：`check` 快得多，说得也清楚；`test` 有一次编译了 14 分钟不结束，见 [021](blood_issues/021-test-never-ends.md)。
+- **先 `blood check`，再 `blood test`**：`check` 快得多，说得也清楚；`test` 为每条够得着错误的测试重算一遍，八十条时半小时处理器时间也没完，见 [021](blood_issues/021-test-never-ends.md)。
 - **`catch` 的分支不能写 `.OutputTooLarge`** 这样省去类型的枚举值，报 `unsupported_pattern`：写全 `std.compress.gzip.Error.OutputTooLarge`。
 - **既 `fails` 又返回 `Option` 的函数**，两样都要往上传时写 `(f(…)?)?`，见 `bundles/undmg.blood`。
 - 测试才用的包写在 `test_deps` 时，测试文件要在标了 `.Test` 的那一批里。

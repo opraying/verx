@@ -88,8 +88,14 @@ export class Events {
     return this.#page.poke({ is: 'Event', path: this.#page.way(s.uid!, spot), event, held: e ? held(e, clicks) : NOBODY, lands: false })
   }
 
+  /** The same, and whether the app did something about just this. */
+  #ask(s: Spec, event: UiCoreHostEvent, e: MouseEvent, spot: [number, number] | null = null): boolean {
+    return this.#page.ask({ is: 'Event', path: this.#page.way(s.uid!, spot), event, held: held(e, e.detail), lands: false })
+  }
+
   #click(e: MouseEvent) {
     if (this.#dragged) { this.#dragged = false; e.preventDefault(); return }
+    this.#page.layers.clicked(e.target)
     const link = e.target instanceof Element ? e.target.closest('[data-link]') : null
     const s = this.#at(e)
     if (!s) return
@@ -99,7 +105,7 @@ export class Events {
     if (link) {
       const to = link.getAttribute('data-link')!
       if (!link.hasAttribute('href')) e.preventDefault()
-      const did = this.#send(s, { is: 'Custom', 0: 'link', 1: [{ is: 'Str', 0: to }] }, e, e.detail)
+      const did = this.#ask(s, { is: 'Custom', 0: 'link', 1: [{ is: 'Str', 0: to }] }, e)
       this.#lead(link, e, did)
       return
     }
@@ -111,7 +117,7 @@ export class Events {
       if (typeof id === 'string' && id !== own.props.selected) this.#page.tell(own.uid, { is: 'ChangeStr', 0: id })
       return
     }
-    const did = this.#hears(s, PRESS) && this.#send(s, { is: 'Press' }, e, e.detail, this.#in(s, e))
+    const did = this.#hears(s, PRESS) && this.#ask(s, { is: 'Press' }, e, this.#in(s, e))
     this.#lead(e.target instanceof Element ? e.target.closest('a[href]') : null, e, did)
   }
   /** A link to a page of the app does not load everything again. One that is to open elsewhere is the browser's. */
@@ -141,7 +147,7 @@ export class Events {
     layers.keyed = true
     if (!e.metaKey && Owns.wantsKeys(page, focusIn(page.dom.root))) return
     if (this.#chooses(e) || this.#keyed(e)) e.preventDefault()
-    else if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLElement && e.target.localName !== 'button' && e.target.role && !isField(e.target) && this.#at(e) && !(e.target.localName === 'a' && e.target.hasAttribute('href'))) { e.preventDefault(); e.target.click() }
+    else if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLElement && e.target.localName !== 'button' && e.target.role && !e.target.role.endsWith('dialog') && !isField(e.target) && this.#at(e) && !(e.target.localName === 'a' && e.target.hasAttribute('href'))) { e.preventDefault(); e.target.click() }
   }
   /** The arrows in one of a few: the next one is chosen, and has the focus. */
   #chooses(e: KeyboardEvent): boolean {
@@ -165,7 +171,7 @@ export class Events {
     // What a letter does in a field is told once it is there.
     if (field && plain && e.key.length === 1) return false
     const name = NAMES[e.key] ?? e.key
-    const tell = (uid: bigint) => page.way(uid).some(h => h.hears & KEY) && page.tell(uid, { is: 'KeyDown', 0: name }, held(e))
+    const tell = (uid: bigint) => page.way(uid).some(h => h.hears & KEY) && page.ask({ is: 'Event', path: page.way(uid), event: { is: 'KeyDown', 0: name }, held: held(e), lands: false })
     if (own !== null && tell(own)) return true
     const to = focus ?? layers.outermost()
     return (to !== null && tell(to)) || page.hauls.key(e, focus) || layers.walk(e) || (!e.metaKey && !e.ctrlKey && !e.altKey && this.#reads(e))
@@ -173,7 +179,7 @@ export class Events {
   /** Nothing has the focus, as after a page was opened: the keys that move through a document move through the largest part that scrolls. The document itself never does. */
   #reads(e: KeyboardEvent): boolean {
     const { root, top } = this.#page.ground, active = focusIn(root)
-    if (active && active !== document.body && active !== top) return false
+    if (active && active !== document.body && active !== top && this.#page.layers.focused !== null) return false
     const within = this.#page.layers.covering() ?? root
     let most = 0, on: HTMLElement | undefined
     for (const x of within.querySelectorAll<HTMLElement>('.scroll')) {
@@ -191,6 +197,9 @@ export class Events {
     const node = focus === null ? undefined : this.#page.nodes(focus)[0], asked = this.#typed(e)
     const name = text(node?.props.text_keys).split(' ').find(n => n && asked.some(t => same(t, chordOf(n))))
     if (!node || !name) return false
+    // What is open beside the field comes first: `Window.text_key`.
+    const list = this.#page.layers.listening()
+    if (list !== null && ['Enter', 'Tab', 'ArrowDown', 'ArrowUp'].includes(e.key) && !(e.metaKey || e.ctrlKey || e.altKey || e.shiftKey) && this.#page.way(list).some(h => h.hears & KEY) && this.#page.tell(list, { is: 'KeyDown', 0: e.key }, held(e))) return true
     this.#page.tell(node.uid, { is: 'Custom', 0: 'text_key', 1: [{ is: 'Str', 0: name }] }, held(e))
     return true
   }
@@ -222,7 +231,7 @@ export class Events {
   }
   #focus(e: FocusEvent, on: boolean) {
     const s = this.#at(e)
-    if (!s) return
+    if (this.#page.layers.passes(e.target, on) || !s) return
     if (on) { this.#page.layers.went(s.uid!); this.#page.enters(e.target as Element, s.uid!) }
     if (this.#hears(s, FOCUS)) this.#send(s, { is: 'Focus', 0: on })
   }
@@ -301,14 +310,16 @@ export class Events {
     this.#page.poke({ is: 'Event', path: own, event: { is: 'Custom', 0: 'scrolling', 1: [going ? 1 : 0, x, y].map(n => ({ is: 'Num' as const, 0: n })) }, held: NOBODY, lands: false })
     return true
   }
-  #scrolls = 0
+  /** For each, as several may be scrolled between two frames. */
+  readonly #scrolls = new Map<EventTarget | null, number>()
   #scroll(e: Event) {
-    cancelAnimationFrame(this.#scrolls)
     // In a shadow nobody knows afterwards what it was about.
     const s = this.#at(e), t = e.target
-    this.#scrolls = requestAnimationFrame(() => {
+    cancelAnimationFrame(this.#scrolls.get(t) ?? 0)
+    this.#scrolls.set(t, requestAnimationFrame(() => {
+      this.#scrolls.delete(t)
       if (s && t instanceof Element && this.#hears(s, SCROLL)) this.#send(s, { is: 'Scroll', 0: t.scrollLeft, 1: t.scrollTop })
       else this.#page.poke()
-    })
+    }))
   }
 }

@@ -13,6 +13,15 @@ const COMES_IN = 0.875
 /** What scrolls around `e`, in the same popover. */
 export function scrollAround(e: Element): HTMLElement | null { const s = e.parentElement?.closest<HTMLElement>('.scroll, [popover]'); return s?.classList.contains('scroll') ? s : null }
 
+/** What scrolls a list that does not do so itself up and down, and how far down in that it begins. */
+export function pageOf(e: Element): [HTMLElement, number] | null {
+  if (e.classList.contains('scroll')) return null
+  let s = scrollAround(e)
+  // A shelf that only goes sideways is passed over.
+  while (s && (!/auto|scroll/.test(getComputedStyle(s).overflowY) || s.scrollWidth > s.clientWidth && s.scrollHeight <= s.clientHeight)) s = scrollAround(s)
+  return s && [s, boxIn(e, s).y]
+}
+
 /** Whether it came in sight of all that scrolls around it, or was scrolled past. By where it lies, and not where its class moves it while it waits. */
 function inSight(e: Element, comesIn: number): boolean {
   if (!e.checkVisibility()) return false

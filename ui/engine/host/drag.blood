@@ -113,6 +113,8 @@ struct Dragged {
     went: bool = false
     /// What it has no room for goes to others.
     beyond: Option<Beyond> = .None
+    /// What scrolls the same way between the finger and it, from the inside out. As long as one of these can go on, the finger is its.
+    within: Vec<u32> = []
 }
 
 /// Sets the time and the modifier keys of the next event. The time is in milliseconds, on the clock of `tick`.
@@ -135,10 +137,13 @@ pub fn Window.holds<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, held: H
 }
 
 /// Returns the surface of the current drag. Until the pointer is released, its positions refer to it.
-pub fn Window.drags_on<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> Option<u32> { match w.drag { .Some(d) if !d.waits && d.asks is .None => .Some(d.surface), _ => .None } }
+pub fn Window.drags_on<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> Option<u32> {
+    if w.scene.is_choosing() && !w.held.is_empty() && w.alive(w.held[0]) { return .Some(w.scene.surface_of(w.held[0].node)) }
+    match w.drag { .Some(d) if !d.waits && d.asks is .None => .Some(d.surface), _ => .None }
+}
 
-/// Returns whether the user is selecting text.
-pub fn Window.is_selecting<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> bool { !w.held.is_empty() && w.scene.is_selectable(w.held[0].node) }
+/// Returns whether the platform lets the user select text.
+pub fn Window.is_selecting<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> bool { !w.held.is_empty() && w.scene.is_selectable(w.held[0].node) && !w.scene.is_ours(w.held[0].node) }
 
 /// Returns whether the pointer is pressed on something that handles it.
 pub fn Window.is_pressing<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> bool {
@@ -158,11 +163,13 @@ pub fn Window.moves_window<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> b
 
 /// Returns the cursor for the current pointer position, or `.None` to let the platform decide.
 pub fn Window.cursor<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>) -> Option<fabric.CursorMode> {
+    if w.scene.is_choosing() && w.scene.has_choice() { return .Some(.Text) }
     let dragging = match w.drag { .Some(d) => d.last is .Some(_), .None => false }
     if !dragging && w.link_under() is .Some(_) { return .Some(.Pointer) }
     for s in if dragging { w.held.view_of() } else { w.under.view_of() } {
         if !w.alive(s) { continue }
         if w.scene.nodes[s.node.to_u64()].visuals.cursor is .Some(c) { return if c == .Auto { .None } else { .Some(c) } }
+        if w.scene.is_ours(s.node) { return .Some(.Text) }
         if w.scene.takes_input(s.node) || w.scene.is_selectable(s.node) { return .None }
     }
     .None
@@ -175,17 +182,22 @@ fn Scene.grip_now(s: Scene, node: u32) -> Option<Grip> { match s.nodes[node.to_u
 fn Window.grab<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, surface: u32, x: f64, y: f64) {
     w.drag = .None
     // What scrolls between the finger and what it would drag.
-    let (across, down) = (false, false)
+    let (across, down): (Vec<u32>, Vec<u32>) = ([], [])
     for s in w.held.clone() {
         let node = w.scene.nodes[s.node.to_u64()]
         let .Some(grip) = w.scene.grip_now(s.node) else {
             if w.scene.by_touch && node.kind is .Scroll {
-                across = across || node.across && node.content.width > node.frame.width
-                down = down || node.down && node.content.height > node.frame.height
+                if node.across && node.content.width > node.frame.width { across.push(s.node) }
+                if node.down && node.content.height > node.frame.height { down.push(s.node) }
             }
             continue
         }
-        if !grip.rests && (across && grip.axis != .Vertical || down && grip.axis != .Horizontal) { return }
+        let within: Vec<u32> = if grip.rests { [] } else { match grip.axis {
+            .Horizontal => across.clone()
+            .Vertical => down.clone()
+            // Of what goes any way nobody can tell which of the two is meant.
+            .Any => { if !across.is_empty() || !down.is_empty() { return }; [] }
+        } }
         if w.scene.is_disabled(s.node) { return }
         let box = w.scene.seen_box(s.node).1
         let belt: Option<Belt> = .None
@@ -202,13 +214,16 @@ fn Window.grab<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd
         }
         let pan = ui_core.PanRecognizer.new(ui_core.PanConfig { threshold: grip.threshold, axis: grip.axis, ..ui_core.PanConfig.default() })
         let waits = w.scene.by_touch && grip.rests
-        let asks: Option<(f64, f64)> = if w.scene.by_touch && !waits && w.scene.scrolls_across(s.node, grip.way()) { .Some((x, y)) } else { .None }
+        let asks: Option<(f64, f64)> = if w.scene.by_touch && !waits && (!within.is_empty() || w.scene.scrolls_across(s.node, grip.way())) { .Some((x, y)) } else { .None }
         let begun: Option<ui_core.PanResult> = if asks is .Some(_) { .None } else { pan.on_down(x - box.x, y - box.y, w.now) }
-        w.drag = .Some(Dragged { who: s, surface, left: box.x, top: box.y, pan: move pan, belt, aside, grip, waits, asks })
+        w.drag = .Some(Dragged { who: s, surface, left: box.x, top: box.y, pan: move pan, belt, aside, grip, waits, asks, within: move within })
         if begun is .Some(r) && !waits { w.dragged(r) }
         return
     }
 }
+
+/// Whether `node`, which scrolls, can follow a finger that goes by `way`.
+fn Scene.goes_on(s: Scene, node: u32, across: bool, way: f64) -> bool { if way > 0.0 { s.along(node, across) > 0.5 } else { s.room(node, across) - s.along(node, across) > 0.5 } }
 
 /// Returns whether the node can be dragged.
 pub fn Scene.is_draggable(s: Scene, node: u32) -> bool { s.nodes[node.to_u64()].grip is .Some(_) }
@@ -283,6 +298,10 @@ fn Window.drag_to<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, 
         if across.max(down) < TELLS { w.drag = .Some(move d); return false }
         // It goes the other way: that scrolls, and this was never touched.
         if (d.grip.way() == .Horizontal) != (across >= down) { return false }
+        // What is under the finger has somewhere to go that way. At its end the finger drags what is around it, as a sheet is pulled down
+        // by its content.
+        let way = if d.grip.way() == .Horizontal { x - x0 } else { y - y0 }
+        for n in d.within { if w.scene.contains(n) && w.scene.goes_on(n, d.grip.way() == .Horizontal, way) { return false } }
         d.asks = .None
         let begun = d.pan.on_down(x0 - d.left, y0 - d.top, now)
         w.drag = .Some(move d)
@@ -326,6 +345,7 @@ fn Window.drop<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd
 /// Cancels the current press, drag or swipe, for example for Escape. Returns whether there was one.
 pub fn Window.cancel<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) -> bool {
     let held = std.mem.take(mut w.held)
+    let _ = w.end_choice(w.pointer.0, w.pointer.1)
     for s in held { if w.alive(s) { w.scene.observe(s.node, .PressOut) } }
     let swiped = w.end_swipe()
     if move std.mem.replace(mut w.drag, .None) is .Some(d) {

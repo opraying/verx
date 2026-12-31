@@ -6,22 +6,20 @@
 namespace notices_apple
 
 /// Everything the layer asks of the system.
-pub bundle Parts = { usernotifications.UserNotifications, objc.Subclasses, objc.NotTvOs, bell.Ringing }
+pub bundle Parts = { usernotifications.UserNotifications, objc.Subclasses, objc.Runtime, objc.NotTvOs, bell.Ringing }
 
-/// It begins with the first message, or with the first look for `news` or `arrived`. Whoever clicked one before that is not heard.
+/// It listens from the moment it is provided, so provide it before the window is opened: the system tells of the click that started the app
+/// only to who listens by then. On an iPhone `ui_uikit` listens earlier, and keeps for it what was answered. A button there starts the app
+/// behind the others, where it can do what the button says before the user sees it.
 ///
-/// The system has one ear for both, so one layer does both. To get anything from a server the app has to be signed for pushes and to give its server the token of the device,
-/// which is not done here. In a simulator `xcrun simctl push` needs neither.
+/// The system has one ear for both, so one layer does both. To get anything from a server the app has to be signed for pushes and to give its server the token of the device:
+/// `Pushes.register`, which needs `ui_appkit` or `ui_uikit` to hear the answer. In a simulator `xcrun simctl push` needs neither.
 pub layer Un: notices.Notices, events.Pushes needs { Parts } {
-    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {});
+    let desk: std.sync.Mutex<Desk> = desk_of();
     defer closed(move desk);
-    fn post(n: notices.Notice) {
-        desk.with { mut d =>
-            d.open()
-            for b in mut d.boards { b.post(n) }
-            if d.boards.is_empty() { d.refused.push(.Not(n.id.clone(), if d.why is .Some(t) { t.clone() } else { trouble.failed("Notifications cannot be shown") })); bell.Bell.named(notices.NEWS).ring() }
-        }
-    }
+    fn post(n: notices.Notice) { desk.with { mut d => d.send(n, .None) } }
+    fn plan(n: notices.Notice, when: notices.When) { desk.with { mut d => d.send(n, .Some(when.clone())) } }
+    fn planned() -> Vec<str> { desk.with { mut d => { let out: Vec<str> = []; for b in d.boards { out = b.planned() }; out } } }
     fn news() -> Vec<notices.News> {
         desk.with { mut d =>
             d.open()
@@ -31,6 +29,8 @@ pub layer Un: notices.Notices, events.Pushes needs { Parts } {
         }
     }
     fn allow(quietly: bool) { desk.with { mut d => d.open(); for b in d.boards { b.allow(quietly) } } }
+    fn register() { desk.with { mut d => d.register() } }
+    fn token() -> events.Token { desk.with { mut d => d.token() } }
     fn arrived() -> Vec<events.Push> {
         desk.with { mut d =>
             d.open()
@@ -43,7 +43,69 @@ pub layer Un: notices.Notices, events.Pushes needs { Parts } {
     fn remove_all() { desk.with { mut d => for b in mut d.boards { b.remove_all() } } }
 }
 
-struct Desk { boards: Vec<Board> = [], tried: bool = false, why: Option<trouble.Trouble> = .None, refused: Vec<notices.News> = [] }
+struct Desk { boards: Vec<Board> = [], tried: bool = false, why: Option<trouble.Trouble> = .None, refused: Vec<notices.News> = [], registers: bool = false }
+
+fn desk_of() -> std.sync.Mutex<Desk> needs { Parts } {
+    let d = Desk {}
+    d.open()
+    std.sync.Mutex.new(move d)
+}
+
+fn Desk.send(mut d: Desk, n: notices.Notice, when: Option<notices.When>) needs { Parts } {
+    let why: Option<trouble.Trouble> = match when { .Some(w) => w.problem(now()), .None => .None }
+    if why is .None && d.boards.is_empty() { why = .Some(if d.why is .Some(t) { t.clone() } else { trouble.failed("Notifications cannot be shown") }) }
+    if why is .Some(t) { d.refused.push(.Not(n.id.clone(), t.clone())); bell.Bell.named(notices.NEWS).ring(); return }
+    for b in mut d.boards { b.send(n, when) }
+}
+
+/// `UIApplication` or `NSApplication`, whichever there is, by the names that both have: this package has the bindings of neither, as it is for both systems.
+fn application() -> Option<objc.Ref> needs { Parts } {
+    let class = objc.Runtime.get_class(c"UIApplication") ?? objc.Runtime.get_class(c"NSApplication") ?? return .None
+    let app = class.as_ref().to<foundation.NsObject>().perform_selector(objc.Objects.selector(c"sharedApplication")) ?? return .None
+    defer app.release()
+    .Some(app.get().handle())
+}
+
+fn Desk.register(mut d: Desk) needs { Parts } {
+    d.registers = true
+    // A program that is no app has no token either.
+    let app = (if d.boards.is_empty() { Option<objc.Ref>.None } else { application() }) ?? { bell.Bell.named(events.TOKEN).ring(); return }
+    app.set_kept(.None)
+    // By this one, as `perform_selector` takes what a method without an answer leaves behind for an object.
+    app.to<foundation.NsObject>().perform_selector_on_main_thread(objc.Objects.selector(c"registerForRemoteNotifications"), .None, true)
+}
+
+fn Desk.token(d: Desk) -> events.Token needs { Parts } {
+    if !d.registers { return .Unasked }
+    if d.boards.is_empty() { return .Not(trouble.missing("Only the packaged app can get push messages")) }
+    match application() { .Some(app) => match app.kept() { .Some(said) => token_of(said), .None => .Waiting }, .None => .Not(trouble.missing("There is no app")) }
+}
+
+const UNSIGNED: str = "This app is not signed for push messages"
+
+/// What the system told the delegate of the app: the bytes of the token, or an error.
+fn token_of(said: objc.Ref) -> events.Token needs { foundation.Foundation, objc.Objects } {
+    let o = said.to<foundation.NsObject>()
+    if move foundation.NsData.downcast(o) is .Some(d) {
+        let hex = std.enc.hex_str(d.get().to_vec())
+        d.release()
+        return .Given(hex)
+    }
+    let e = objc.CocoaError.read(said)
+    // It is not signed for pushes: the one is said on an iPhone, the other on a Mac.
+    if e.domain == "NSCocoaErrorDomain" && e.code == 3000 || e.domain == "NSOSStatusErrorDomain" && e.code == 13 { return .Not(trouble.missing(UNSIGNED)) }
+    // A simulator that has none.
+    if e.domain == "NSCocoaErrorDomain" && e.code == 3010 { return .Not(trouble.missing(e.message)) }
+    .Not(trouble.failed(e.message))
+}
+
+/// In seconds since 1970.
+fn now() -> i64 needs { foundation.Foundation, objc.Objects } {
+    let d = foundation.NsDate.now()
+    let at = d.get().time_interval_since1970()
+    d.release()
+    at.floor().to_i64()
+}
 
 fn Desk.open(mut d: Desk) needs { Parts } {
     if d.tried { return }
@@ -62,23 +124,35 @@ linear struct Sending {
     request: objc.Owned<usernotifications.UnNotificationRequest>
     reply: objc.Reply
     allowed: bool
+    when: Option<notices.When>
 }
+
+/// An iPhone keeps so many that are still to come, and drops the others without a word.
+const MOST: u64 = 64
+/// In place of an action: it came while the app was in front.
+const CAME: str = "came"
 
 struct Board {
     center: objc.Owned<usernotifications.UnUserNotificationCenter>
     /// Hears from the system, and keeps the list.
     ear: objc.Owned<foundation.NsObject>
-    /// Of each either the name and the action, or a push: its name, title, text, data, and "opened" or nothing. Filled in the main thread.
+    /// Of each either the name, the action and when it came, or a push: its name, title, text, data, and "opened" or nothing.
+    /// Or the name and `CAME`. Filled in the main thread.
     letters: objc.Owned<foundation.NsMutableArray>
     /// What was read of them and nobody has asked for yet.
     heard: Vec<notices.News> = []
     pushes: Vec<events.Push> = []
     sending: Vec<Sending>
-    /// The sets of buttons the system knows.
+    /// The question to the user, while it has no answer: one or none.
+    asking: Vec<objc.Reply>
+    /// The answers from before we listened, as their letters say them, until each was told. The system may tell of one again.
+    started: Vec<str> = []
+    greeted: Vec<str> = []
+    /// The sets of buttons this run has told the system.
     kinds: Vec<Vec<(str, str)>>
 }
 
-fn Board.open() -> Board needs { usernotifications.UserNotifications, objc.Subclasses, objc.NotTvOs, bell.Ringing } fails { trouble.Trouble } {
+fn Board.open() -> Board needs { Parts } fails { trouble.Trouble } {
     let main = foundation.NsBundle.main_bundle()
     let packaged = objc.release_some(main.get().bundle_identifier())
     main.release()
@@ -89,7 +163,38 @@ fn Board.open() -> Board needs { usernotifications.UserNotifications, objc.Subcl
     ear.get().handle().set_kept(.Some(letters.get().handle()))
     let center = usernotifications.UnUserNotificationCenter.current_notification_center()
     center.get().set_delegate(.Some(ear.get()))
-    Board { center, ear, letters, sending: [], kinds: [] }
+    let started = unheard(ear.get().handle())
+    Board { center, ear, letters, sending: [], asking: [], started, kinds: [] }
+}
+
+/// The answers from before anybody listened, as `ui_uikit` kept them. They are put among the letters. Returns what tells each from others.
+fn unheard(ear: objc.Ref) -> Vec<str> needs { Parts } {
+    let out: Vec<str> = []
+    let defaults = foundation.NsUserDefaults.standard_user_defaults()
+    defer defaults.release()
+    let key = foundation.NsString.from_str(bell.UNHEARD)
+    defer key.release()
+    let all = defaults.get().array_for_key(key.get()) ?? return out
+    defer all.release()
+    defaults.get().remove_object_for_key(key.get())
+    for i in 0..all.get().count() {
+        let one = all.get().object_at_index(i)
+        let pair = one.get().handle().to<foundation.NsArray>()
+        let (data, action) = (pair.object_at_index(0), pair.object_at_index(1))
+        let read = try foundation.NsKeyedUnarchiver.unarchived_object_of_class(usernotifications.SysN.un_notification_class(), data.get().handle().to<foundation.NsData>())
+        let does = action.get().handle().to<foundation.NsString>().to_str()
+        data.release()
+        action.release()
+        one.release()
+        if move read is .Ok(it) {
+            let n = it.get().handle().to<usernotifications.UnNotification>()
+            // The system may have told of one in both ways.
+            let words = std.text.join(words_of(n, does), "\n")
+            if !out.contains(words) { note(ear, n, does); out.push(words) }
+            it.release()
+        }
+    }
+    out
 }
 
 fn listener() -> objc.Owned<foundation.NsObject> needs { usernotifications.UserNotifications, objc.Subclasses, objc.NotTvOs, bell.Ringing } fails { objc.SubclassError } {
@@ -97,45 +202,63 @@ fn listener() -> objc.Owned<foundation.NsObject> needs { usernotifications.UserN
     let _ = usernotifications.UnUserNotificationCenterDelegate.adopt(mut c)
     // Also while the app is in front.
     usernotifications.UnUserNotificationCenterDelegate.on_user_notification_center_will_present_notification(mut c, usernotifications.Bodies.of_object_object_handler_of_u64 { this, _, n, answer =>
-        push_in(this, n.to<usernotifications.UnNotification>(), "")
+        came_in(this, n.to<usernotifications.UnNotification>())
         usernotifications.Calls.of_u64(answer, std.Flags.of(usernotifications.UnNotificationPresentationOptions.Banner).with(.List).with(.Sound).bits())
     })
     usernotifications.UnUserNotificationCenterDelegate.on_user_notification_center_did_receive_notification_response(mut c, usernotifications.Bodies.of_object_object_handler { this, _, r, answer =>
-        note(this, r.to<usernotifications.UnNotificationResponse>())
+        let said = r.to<usernotifications.UnNotificationResponse>()
+        let n = said.notification()
+        note(this, n.get(), read_out(said.action_identifier()))
+        n.release()
         usernotifications.Calls.plain(answer)
     })
     c.finish()?.make<foundation.NsObject>()
 }
 
-/// The system does not say in which thread it calls.
-fn note(this: objc.Ref, r: usernotifications.UnNotificationResponse) needs { usernotifications.UserNotifications, objc.Subclasses, objc.NotTvOs, bell.Ringing } {
-    let list = this.kept() ?? return
-    let n = r.notification()
-    let q = n.get().request()
-    let action = read_out(r.action_identifier())
-    if maybe(usernotifications.un_notification_dismiss_action_identifier()) != .Some(action.clone()) { push_in(this, n.get(), "opened") }
-    let id = read_out(q.get().identifier())
+/// What tells this answer from others: the notification, the action and when it came.
+fn words_of(n: usernotifications.UnNotification, action: str) -> Vec<str> needs { usernotifications.UserNotifications } {
+    let (q, day) = (n.request(), n.date())
+    let out = [read_out(q.get().identifier()), action.clone(), "${day.get().time_interval_since1970()}"]
+    day.release()
     q.release()
-    n.release()
-    put(list, [id, action])
+    out
+}
+
+/// The system does not say in which thread it calls.
+fn note(this: objc.Ref, n: usernotifications.UnNotification, action: str) needs { usernotifications.UserNotifications, objc.Subclasses, objc.NotTvOs, bell.Ringing } {
+    let list = this.kept() ?? return
+    if maybe(usernotifications.un_notification_dismiss_action_identifier()) != .Some(action.clone()) { let _ = push_in(this, n, "opened") }
+    put(list, words_of(n, action))
+    bell.Bell.named(notices.NEWS).ring()
+}
+
+/// It is shown now, with the app in front. One that was planned is news.
+fn came_in(this: objc.Ref, n: usernotifications.UnNotification) needs { usernotifications.UserNotifications, objc.Subclasses, objc.NotTvOs, bell.Ringing } {
+    if push_in(this, n, "") { return }
+    let list = this.kept() ?? return
+    let q = n.request()
+    defer q.release()
+    let trigger = q.get().trigger() ?? return
+    trigger.release()
+    put(list, [read_out(q.get().identifier()), CAME])
     bell.Bell.named(notices.NEWS).ring()
 }
 
 fn put(list: objc.Ref, words: [str]) needs { foundation.Foundation, objc.Objects } {
     let letter = foundation.NsArray.of_strs(words)
-    list.to<foundation.NsObject>().perform_selector_on_main_thread(objc.Objects.selector(c"addObject:"), .Some(letter.get().as_ns_object()), false)
+    list.to<foundation.NsObject>().perform_selector_on_main_thread(objc.Objects.selector(c"addObject:"), .Some(letter.get().as_ns_object()), foundation.NsThread.is_main_thread_cls())
     letter.release()
 }
 
-/// If it came from a server.
-fn push_in(this: objc.Ref, n: usernotifications.UnNotification, how: str) needs { usernotifications.UserNotifications, objc.Subclasses, objc.NotTvOs, bell.Ringing } {
-    let list = this.kept() ?? return
+/// If it came from a server. Returns whether it did.
+fn push_in(this: objc.Ref, n: usernotifications.UnNotification, how: str) -> bool needs { usernotifications.UserNotifications, objc.Subclasses, objc.NotTvOs, bell.Ringing } {
+    let list = this.kept() ?? return false
     let q = n.request()
     defer q.release()
-    let trigger = q.get().trigger() ?? return
+    let trigger = q.get().trigger() ?? return false
     let remote = trigger.get().as_ns_object().is_kind_of_class(usernotifications.SysP.un_push_notification_trigger_class())
     trigger.release()
-    if !remote { return }
+    if !remote { return false }
     let content = q.get().content()
     let info = content.get().user_info()
     let data = json(info.get())
@@ -143,6 +266,7 @@ fn push_in(this: objc.Ref, n: usernotifications.UnNotification, how: str) needs 
     put(list, [read_out(q.get().identifier()), read_out(content.get().title()), read_out(content.get().body()), data, how.clone()])
     content.release()
     bell.Bell.named(events.PUSHED).ring()
+    true
 }
 
 fn json(info: foundation.NsDictionary) -> str needs { foundation.Foundation, objc.Objects } {
@@ -162,7 +286,7 @@ fn Board.allow(b: Board, quietly: bool) needs { usernotifications.UserNotificati
 fn read_out(move s: objc.Owned<foundation.NsString>) -> str needs { foundation.Foundation } { let text = s.get().to_str(); s.release(); text }
 
 /// Asks the user the first time. What became of it is in the `news`.
-fn Board.post(mut b: Board, n: notices.Notice) needs { usernotifications.UserNotifications, objc.NotTvOs, bell.Ringing } {
+fn Board.send(mut b: Board, n: notices.Notice, when: Option<notices.When>) needs { usernotifications.UserNotifications, objc.NotTvOs, bell.Ringing } {
     let content = usernotifications.UnMutableNotificationContent.new()
     let (title, body) = (foundation.NsString.from_str(n.title), foundation.NsString.from_str(n.body))
     content.get().set_title(title.get())
@@ -178,9 +302,20 @@ fn Board.post(mut b: Board, n: notices.Notice) needs { usernotifications.UserNot
     content.get().set_category_identifier(kind.get())
     kind.release()
     let id = foundation.NsString.from_str(n.id)
-    let request = usernotifications.UnNotificationRequest.request_with_identifier(id.get(), content.get(), .None)
+    let trigger = if when is .Some(w) { trigger_of(w) } else { Option<objc.Owned<usernotifications.UnNotificationTrigger>>.None }
+    let request = match move trigger {
+        .Some(t) => { let r = usernotifications.UnNotificationRequest.request_with_identifier(id.get(), content.get(), .Some(t.get())); t.release(); r }
+        .None => usernotifications.UnNotificationRequest.request_with_identifier(id.get(), content.get(), .None)
+    }
     id.release()
     content.release()
+    b.sending.push(Sending { id: n.id.clone(), request, reply: objc.Reply.new(), allowed: false, when: when.clone() })
+    b.ask()
+}
+
+/// Whether the user allows it. Once for all that wait: asked again before the user has answered, the system says no at once.
+fn Board.ask(mut b: Board) needs { usernotifications.UserNotifications, objc.NotTvOs, bell.Ringing } {
+    if !b.asking.is_empty() { return }
     let reply = objc.Reply.new()
     let to = reply.to()
     let wanted = std.Flags.of(usernotifications.UnAuthorizationOptions.Alert).with(.Sound)
@@ -189,14 +324,81 @@ fn Board.post(mut b: Board, n: notices.Notice) needs { usernotifications.UserNot
         to.finish()
         bell.Bell.named(notices.NEWS).ring()
     })
-    b.sending.push(Sending { id: n.id.clone(), request, reply, allowed: false })
+    b.asking.push(reply)
 }
 
-/// Buttons are told to the system before, as a set with a name.
+/// What the user has said, once.
+fn Board.answer(mut b: Board) -> Option<bool> needs { usernotifications.UserNotifications } {
+    if b.asking.is_empty() { return .None }
+    let there = try { b.asking[0].wait(std.time.millis(0))?; true } catch { objc.NoAnswer { .. } => false }
+    if !there { return .None }
+    let yes = b.asking[0].i64_at(0) != 0
+    let was = std.mem.take(mut b.asking)
+    std.Vec.drain_with(move was) { move r => r.end() }
+    .Some(yes)
+}
+
+/// The clock of the user if no time zone is named, whatever that is on the day.
+fn trigger_of(w: notices.When) -> Option<objc.Owned<usernotifications.UnNotificationTrigger>> needs { usernotifications.UserNotifications } {
+    if w is .After { seconds } { return .Some(usernotifications.UnNotificationTrigger.upcast(usernotifications.UnTimeIntervalNotificationTrigger.trigger_with_time_interval(seconds.to_f64(), false))) }
+    let parts = foundation.NsDateComponents.new()
+    let p = parts.get()
+    match w {
+        .Daily { hour, minute } => { p.set_hour(hour.to_i64()); p.set_minute(minute.to_i64()) }
+        // Foundation begins the week with 1 for Sunday.
+        .Weekly { day, hour, minute } => { p.set_weekday(day.to_i64() % 7 + 1); p.set_hour(hour.to_i64()); p.set_minute(minute.to_i64()) }
+        .At { unix } => moment(p, unix)
+        .After { .. } => {}
+    }
+    let t = usernotifications.UnCalendarNotificationTrigger.trigger_with_date_matching_components(p, w.repeats())
+    parts.release()
+    .Some(usernotifications.UnNotificationTrigger.upcast(move t))
+}
+
+/// The same moment wherever the user goes meanwhile: it says its time zone and its calendar.
+fn moment(p: foundation.NsDateComponents, unix: i64) needs { foundation.Foundation, objc.Objects } {
+    let name = foundation.ns_calendar_identifier_gregorian() ?? return
+    let calendar = foundation.NsCalendar.calendar_with_identifier(name.get())
+    name.release()
+    let c = move calendar ?? return
+    let zone = foundation.NsTimeZone.time_zone_for_seconds_from_gmt(0)
+    let day = foundation.NsDate.date_with_time_interval_since1970(unix.to_f64())
+    // Not all it says: a date that also has to be in a certain week of the year is found by no calendar.
+    let all = c.get().components_in_time_zone(zone.get(), day.get())
+    let a = all.get()
+    p.set_calendar(.Some(c.get()))
+    p.set_time_zone(.Some(zone.get()))
+    p.set_year(a.year())
+    p.set_month(a.month())
+    p.set_day(a.day())
+    p.set_hour(a.hour())
+    p.set_minute(a.minute())
+    p.set_second(a.second())
+    all.release()
+    day.release()
+    zone.release()
+    c.release()
+}
+
+/// The name of a set of buttons says all that is in it: one that was planned by an earlier run finds its own again, and no others.
+fn name_of(actions: [(str, str)]) -> str {
+    let name = "buttons"
+    for (id, words) in actions { name = "$name ${id.len()} $id ${words.len()} $words" }
+    name
+}
+
+/// Buttons are told to the system before, as a set with a name. Those of earlier runs stay, for what is still to come.
 fn Board.kind_of(mut b: Board, actions: [(str, str)]) -> str needs { usernotifications.UserNotifications, objc.NotTvOs } {
-    for i in 0..b.kinds.len() { if same(b.kinds[i], actions) { return "kind$i" } }
+    for k in b.kinds { if same(k, actions) { return name_of(actions) } }
     b.kinds.push([(a.0.clone(), a.1.clone()) for a in actions])
     let all = foundation.NsMutableArray.new()
+    let before = try { b.center.get().get_notification_categories_wait(std.time.seconds(1))? } catch { objc.NoAnswer { .. } => Option<objc.Owned<foundation.NsSet>>.None }
+    if move before is .Some(set) {
+        let list = set.get().all_objects()
+        all.get().add_objects_from_array(list.get())
+        list.release()
+        set.release()
+    }
     for i in 0..b.kinds.len() {
         let buttons = foundation.NsMutableArray.new()
         for a in b.kinds[i] {
@@ -207,7 +409,7 @@ fn Board.kind_of(mut b: Board, actions: [(str, str)]) -> str needs { usernotific
             title.release()
             id.release()
         }
-        let (id, none) = (foundation.NsString.from_str("kind$i"), foundation.NsArray.new())
+        let (id, none) = (foundation.NsString.from_str(name_of(b.kinds[i])), foundation.NsArray.new())
         // Otherwise it does not tell when one is closed.
         let c = usernotifications.UnNotificationCategory.category_with_identifier(id.get(), buttons.get(), none.get(), std.Flags.of(usernotifications.UnNotificationCategoryOptions.CustomDismissAction))
         all.get().add_object(c.get())
@@ -220,7 +422,7 @@ fn Board.kind_of(mut b: Board, actions: [(str, str)]) -> str needs { usernotific
     b.center.get().set_notification_categories(set.get())
     set.release()
     all.release()
-    "kind${b.kinds.len() - 1}"
+    name_of(actions)
 }
 
 fn same(a: [(str, str)], b: [(str, str)]) -> bool {
@@ -230,10 +432,13 @@ fn same(a: [(str, str)], b: [(str, str)]) -> bool {
 }
 
 /// What happened since the last time.
-fn Board.news(mut b: Board) -> Vec<notices.News> needs { usernotifications.UserNotifications, objc.NotTvOs, bell.Ringing } {
+fn Board.news(mut b: Board) -> Vec<notices.News> needs { Parts } {
     let out: Vec<notices.News> = []
+    // Those the system was given and may not have taken yet.
+    let room = Room { flying: [s.id.clone() for s in b.sending if s.allowed && s.when is .Some(_)] }
+    let answer = b.answer()
     let was = std.mem.take(mut b.sending)
-    std.Vec.drain_with(move was) { move s => if move b.go_on(move s, mut out) is .Some(rest) { b.sending.push(rest) } }
+    std.Vec.drain_with(move was) { move s => if move b.go_on(move s, answer, mut room, mut out) is .Some(rest) { b.sending.push(rest) } }
     b.read()
     for n in move std.mem.take(mut b.heard) { out.push(n) }
     out
@@ -246,7 +451,13 @@ fn Board.read(mut b: Board) needs { usernotifications.UserNotifications, objc.No
         let letter = all.object_at_index(i)
         let words = letter.get().handle().to<foundation.NsArray>().to_strs()
         letter.release()
-        if words.len() == 2 && heard(words[0], words[1]) is .Some(n) { b.heard.push(n) }
+        if words.len() == 2 { b.heard.push(.Shown(words[0].clone())) }
+        if words.len() == 3 {
+            let whole = std.text.join(words, "\n")
+            if b.greeted.contains(whole) { continue }
+            if b.started.contains(whole) { b.greeted.push(whole) }
+            if heard(words[0], words[1]) is .Some(n) { b.heard.push(n) }
+        }
         if words.len() == 5 { b.pushes.push(events.Push { id: words[0].clone(), title: words[1].clone(), body: words[2].clone(), data: words[3].clone(), opened: !words[4].is_empty() }) }
     }
     b.letters.get().remove_all_objects()
@@ -261,23 +472,64 @@ fn heard(name: str, does: str) -> Option<notices.News> needs { foundation.Founda
 
 fn maybe(move s: Option<objc.Owned<foundation.NsString>>) -> Option<str> needs { foundation.Foundation } { if move s is .Some(t) { .Some(read_out(t)) } else { .None } }
 
+/// What is still to come, as far as it was asked for.
+struct Room { flying: Vec<str>, asked: bool = false }
+
+/// Whether the system keeps one more, or one in place of another. Asked once for all that go out together.
+fn Board.has_room(b: Board, mut room: Room, id: str) -> bool needs { Parts } {
+    if objc.Runtime.get_class(c"UIApplication") is .None { return true }
+    if !room.asked { room.asked = true; for one in b.pending() { if !room.flying.contains(one) { room.flying.push(one.clone()) } } }
+    if room.flying.contains(id) { return true }
+    if room.flying.len() >= MOST { return false }
+    room.flying.push(id.clone())
+    true
+}
+
+/// What the system has still to show. The loop of the thread goes on while it answers, which takes a few milliseconds.
+fn Board.pending(b: Board) -> Vec<str> needs { usernotifications.UserNotifications } {
+    let all = try { b.center.get().get_pending_notification_requests_wait(std.time.seconds(1))? } catch { objc.NoAnswer { .. } => Option<objc.Owned<foundation.NsArray>>.None }
+    let list = move all ?? return []
+    let out: Vec<str> = []
+    for i in 0..list.get().count() {
+        let one = list.get().object_at_index(i)
+        out.push(read_out(one.get().handle().to<usernotifications.UnNotificationRequest>().identifier()))
+        one.release()
+    }
+    list.release()
+    out
+}
+
+/// With those that are on their way.
+fn Board.planned(b: Board) -> Vec<str> needs { usernotifications.UserNotifications } {
+    let out = b.pending()
+    for s in b.sending { if s.when is .Some(_) && !out.contains(s.id) { out.push(s.id.clone()) } }
+    out
+}
+
 /// One step further with what is on its way.
-fn Board.go_on(b: Board, move s: Sending, mut out: Vec<notices.News>) -> Option<Sending> needs { usernotifications.UserNotifications, bell.Ringing } {
-    let there = try { s.reply.wait(std.time.millis(0))?; true } catch { objc.NoAnswer { .. } => false }
+fn Board.go_on(b: Board, move s: Sending, answer: Option<bool>, mut room: Room, mut out: Vec<notices.News>) -> Option<Sending> needs { Parts } {
+    let there = if s.allowed { try { s.reply.wait(std.time.millis(0))?; true } catch { objc.NoAnswer { .. } => false } } else { answer is .Some(_) }
     if !there { return .Some(s) }
-    let Sending { id, request, reply, allowed } = s
+    let Sending { id, request, reply, allowed, when } = s
     if allowed {
-        out.push(try { reply.check(0)?; notices.News.Shown(id) } catch { objc.CocoaError { message, .. } => notices.News.Not(id, trouble.failed(message)) })
+        let why = try { reply.check(0)?; Option<trouble.Trouble>.None } catch { objc.CocoaError { message, .. } => .Some(trouble.failed(message)) }
+        // One that was planned is shown later.
+        if why is .Some(t) { out.push(.Not(id, t.clone())) } else if when is .None { out.push(.Shown(id)) }
         reply.end()
         request.release()
         return .None
     }
-    let yes = reply.i64_at(0) != 0
     reply.end()
-    if !yes {
+    if answer != .Some(true) {
         request.release()
         out.push(.Not(id, trouble.refused("Notifications are turned off for this app in the system settings")))
         return .None
+    }
+    if when is .Some(w) {
+        // The user may have taken their time to answer.
+        let why = w.problem(now())
+        if why is .None && !b.has_room(mut room, id) { why = .Some(trouble.failed("The system keeps no more than $MOST notifications that are still to come")) }
+        if why is .Some(t) { request.release(); out.push(.Not(id, t.clone())); return .None }
     }
     let next = objc.Reply.new()
     let to = next.to()
@@ -286,7 +538,7 @@ fn Board.go_on(b: Board, move s: Sending, mut out: Vec<notices.News>) -> Option<
         to.finish()
         bell.Bell.named(notices.NEWS).ring()
     }))
-    .Some(Sending { id, request, reply: next, allowed: true })
+    .Some(Sending { id, request, reply: next, allowed: true, when })
 }
 
 /// Take it off the screen, or do not show it at all.
@@ -317,7 +569,8 @@ fn Board.forget(mut b: Board, id: Option<str>) needs { usernotifications.UserNot
 
 fn Board.close(move b: Board) needs { usernotifications.UserNotifications } {
     b.forget(.None)
-    let Board { center, ear, letters, sending, .. } = move b
+    let Board { center, ear, letters, sending, asking, .. } = move b
+    std.Vec.drain_with(move asking) { move r => r.end() }
     std.Vec.drain_with(move sending) { move s => let Sending { request, reply, .. } = s; request.release(); reply.end() }
     center.get().set_delegate(.None)
     center.release()

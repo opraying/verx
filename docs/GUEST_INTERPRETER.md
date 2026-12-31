@@ -15,8 +15,8 @@ The innermost loop may be a small kernel in C, written by the same generator. No
 | `scripts/pack.py` | makes an app with its guests, and finds what does not fit: "To pack an app" below |
 | `e2e/field/cmd/run`, `field_plain`, `field_check` | the hard cases in a terminal: with the network of Apple, with only Blood's own things (Linux, Windows), and what `pack.py` asks for both |
 | `guest/check` | what `pack.py` asks an app before that |
-| `guest/vm/natives.tsv` | which functions of a guest the interpreter does itself, and the prints of those that its C was written after. `verx` reads it in the workspace of the app, so what changes here needs no other `verx`; its `format` says whether a `verx` can read it |
-| `scripts/guest_pack.py` | what is done to a guest after the compiler, for `scripts/pack.py`: names out, our section `blood.native` in. It still has a table of its own: change both |
+| `guest/vm/natives.tsv` | which functions of a guest the interpreter does itself, and the prints of those that its C was written after. `verx` reads it in the workspace of the app, so what changes here needs no other `verx`; its `format` says whether a `verx` can read it. Before a print goes in: `scripts/guest.py natives`, which makes the same calls to the C and to the function of a guest and compares both memories |
+| `scripts/guest_pack.py` | what is done to a guest after the compiler, for `scripts/pack.py`: names out, our section `blood.native` in. |
 | `scripts/guest_reference.mjs` | the same work in Node; what it draws is what ours has to draw |
 
 ## Working on it
@@ -288,7 +288,8 @@ value is refused by the compiler.
 - **Stopping.** `goes_on` is asked every million calls and jumps back, and at every question to the host. A host that waits has to hear a stop by itself.
 - **Limits for a guest.** `Limits.pages` holds from the beginning: a file that begins with more is refused, and what it does while it is opened counts too. A job in the background is one of
   `Runner.again_for_work`: it has `work_pages` (64 MiB) and may itself work for `work_ms` (five minutes) in all, then it ends with `End.TooBusy`; the time of the answers does not count, so it may wait
-  all day. All jobs together have `work_pages` as often as the app lets them run at once (`line.serve(n)`). A file has at most `file_bytes` (64 MiB) and 100000 types.
+  all day. All jobs together have `work_pages` as often as the app lets them run at once (`line.serve_saying(n, lasting, …)`; in `guest_shell.Opening`: `jobs` and `lasting`).
+  Whenever the app has taken what a job said (`say`), its `work_ms` begin anew, and `answer_ms` does not count while it waits for that. A file has at most `file_bytes` (64 MiB) and 100000 types.
   An app that needs more says so where it opens the guest: `guest_host.Limits { work_pages: 2048, work_ms: 900_000 }`; 0 for `work_ms` is no end, and no job gets more than `pages`. The number of types
   is `MAX_TYPES` in `validate.blood`, the same for all.
 - **The database of a guest** is opened with `database_sqlite.Options.for_guest()`: no statement gets at another file (`attach`, `vacuum into`) or at what the whole program shares, none works for longer than 30 seconds
@@ -340,12 +341,17 @@ value is refused by the compiler.
   a layer of its own, `Events.Of(board)`. The network is told as it is now, not how it got there; a bell once, however often it rang; pushes in order, 100 at most, then the oldest go and `Lost(n)` says how
   many. A guest that does not listen costs the host no memory beyond that.
 - **HTTP.** The app needs `http.Client` as ever; its guest target provides `guest_http.ToHost`, the host `guest_http.ForGuest` around each guest. Bodies are streamed, and only as fast as the guest reads.
-  Those left open (64 at most) are closed with the guest, also when it crashed. A guest reaches whatever the host's client reaches: one from elsewhere wants a layer between that refuses.
+  Those left open (64 at most) are closed with the guest, also when it crashed. A guest reaches only the hosts that the app names in `guest_hosts.Only(["api.example.com"])`, by the user's word of 2026-12-31:
+  without a list neither `ForGuest` nor `guest_shell.show` compiles, `[]` is none and `["*"]` every one. `show` gives the same list to `Rights.picture_hosts`. `ForGuest` follows redirects by itself and holds every step to the list, so `http.Client.Redirects`
+  must not be between it and the client of the system: it would go on without asking, and nothing here can tell. Names are compared, not where they lead. Server-sent events come through the same client; WebSockets do not cross. Films, sounds (`Sounds.For` takes the list) and web pages are held to it by their address;
+  a web page is shown at all only with `guest_hosts.WithWebPages`, and where it goes by itself is asked by each platform (`ui_host.page_may_go`, sent as `PAGE_HOSTS`): on Linux for the frames in it too, for WebKitGTK does not tell them apart, and on Android not for a form that is sent.
+  What is on a page, and where the players of the systems go from the address of a film or a sound, is held by nothing. `apps/verx-website/content/docs/guests.md` has a table of every way out; `guest_acts`, asked by `guest_shell.House` for every answer, lets a guest open something and read the clipboard once for each
+  action of the user (`is_of_user` of the events of the window, which the guest cannot write), for 5 seconds, and refuses `Around.stand`; `Opening.freely` allows them. Writing to the clipboard is open.
   It adds about 50 KB of code to a guest, more than a quarter of it texts for errors, besides JSON if the app reads that.
 - **Failures with many shapes** are read anew in every operation that has them. Give such a type a `Wire` of its own with `@derive(crossing.Wire)` and a private field, as `guest_http.Failure`: that was 25 KB.
 
-Pushes: `hosts/apple/notices` hears them from the system. In a simulator `simctl push` came through to the guest, nine of nine. **Real ones from Apple were not tried**: our profile has no `aps-environment`, and
-nothing asks for a device token yet. On the iPad the network was seen as the system tells it, and pushes only as the program made them; the network did not change while we looked.
+Pushes: `hosts/apple/notices` hears them from the system. In a simulator `simctl push` came through to the guest, nine of nine. **Real ones from Apple were not tried**: our profile has no `aps-environment`.
+The app asks for its token with `Pushes.register`; guests do not get it. On the iPad the network was seen as the system tells it, and pushes only as the program made them; the network did not change while we looked.
 
 Put off, by the user's word of 2026-12-27, until events and HTTP were there; all four are done:
 
@@ -409,7 +415,8 @@ what is kept, all of it without a network too. It is an app of `ui` like any oth
 layout and views are the host's. What a view may ask of the window (`ui_host.Shown`: sizes, scrolling, what is focused) comes along as a `Sight`, only if it changed.
 
 What else a guest may do is in `Scene.rights` (`ui_host.Rights`): from which files its pictures are read, shortcuts of the whole system, items in the menu bar, the menu in the Dock, filling the screen and keeping the window
-open. **Without a word all of it is allowed**; an app takes away what it does not want, `w.scene.rights = ui_host.Rights { full_screen: true, ..ui_host.Rights.none() }`. What is refused does not happen, and `Scene.problems`
+open. **Without a word all of it is allowed**, but for web pages (`Rights.web_pages`) and for pictures and films from the web, whose address could carry away what the guest knows. Those come only from the hosts in `Rights.picture_hosts`, which `guest_shell.show` takes from `guest_hosts.Only`, `["a.example", "localhost:8080"]`, or
+`["*"]` for any, and by default from none; every address that a server sends on to is held to the same list. In a browser no scene of ours stands between the guest and the page, so there it is `img-src` in the `Content-Security-Policy`: `serving.POLICY` lets in only the site itself, and the pages of `ui_server` say nothing of pictures. An app takes away what it does not want, `w.scene.rights = ui_host.Rights { full_screen: true, ..ui_host.Rights.none() }`. What is refused does not happen, and `Scene.problems`
 says so once. It holds on every platform, as all of them hear of it from the scene. Not in it yet: copying, coming to the front and quitting.
 
 **Only a part.** Both sides keep the bytes of the whole tree, and its number. A `Turn` says which number the host `holds`. When a list in a `u.part` needs other rows, and nothing else happened, the guest declares that part alone and sends
@@ -428,7 +435,7 @@ What one has to know:
 - A guest has no clock that knows the date; `ui_reader` asks the database.
 - What `perform` asks is answered on the thread of the windows, so it must not wait. That belongs into `Work`.
 - Web pages, films and pictures of drawings (2026-12-27): only what to do with them crosses, how they are doing, and the pixels of a picture. A guest may show `https://`, `http://`, HTML of its own and films in a
-  `data:video/` address; everything else is refused, files above all, however it is written (`Source.is_harmless`, `Scene.guarded`). That WebKit takes no link from such a page to a file is left to WebKit and was not tried.
+  `data:video/` address; everything else is refused, files above all, however it is written (`Source.is_harmless`, `Scene.guarded`), and since 2026-12-31 so are hosts that the app does not name and, without `Rights.web_pages`, every web page. That WebKit takes no link from such a page to a file is left to WebKit and was not tried.
   With one answer a guest gets four pictures at most, and 16 MB together; for the others it hears that they could not be drawn. A film that nobody asks about with `Ui.played` wakes no guest.
 - Not over the line yet: `Ui.classes`. It is reported as a problem of the scene.
 - `scripts/guest.py gallery` is how we know that a page looks the same: `e2e/gallery_twin` does the same things to every page natively and in a guest (36 steps: pressing, typing, scrolling, dragging) and

@@ -36,7 +36,7 @@ u.about(ui_host.About { text: story.summary.clone(), picture: my_assets.harbour.
 | `counts_as` | `canonical` 改指这里。同一份东西有几个地址时才写，如换了排序的列表指 `"/stories"` |
 
 - **网站的地址由部署的人写**：`Options.address`，或 `ui_site.write` 的 `address`，如 `https://news.example`。没写就没有 `canonical`、`og:url` 和分享图，`ui_server` 启动时说一次。不从请求的 `Host` 猜，那是访客能随便写的。
-- **事先写的页面也要取数据**时用 `ui_site.write_done`，比 `write` 多一个 `work`：应用在 `wants` 里说要的，写页面的程序当场做完，答案放在页面里，浏览器接手时不再取。`after` 大于 0 的和 `work` 答不出的留给浏览器。它还收 `icon`，没写就是空的。答案长、或者许多页都一样时传 `apart: true`：答案不进页面，而在 `Written.answers` 里，每个是一个 `said/…txt`，名字由内容算出，写的程序把它们存在应用的文件旁边；页面预先要它们，浏览器读完才接手，读不到的当作没答过，由应用自己再取。`/said/` 不要写进 robots.txt 的 Disallow，运行页面的搜索引擎也要读。例子：`apps/verx-website/cmd/pages`。
+- **事先写的页面也要取数据**时用 `ui_site.write_done`，比 `write` 多一个 `work`：应用在 `wants` 里说要的，写页面的程序当场做完，答案放在页面里，浏览器接手时不再取。`after` 大于 0 的、`lasts` 的（一直开着的连接）、写了 `broke` 的（不能问两遍）和 `work` 答不出的留给浏览器；`ui_server` 也这样。它还收 `icon`，没写就是空的。答案长、或者许多页都一样时传 `apart: true`：答案不进页面，而在 `Written.answers` 里，每个是一个 `said/…txt`，名字由内容算出，写的程序把它们存在应用的文件旁边；页面预先要它们，浏览器读完才接手，读不到的当作没答过，由应用自己再取。`/said/` 不要写进 robots.txt 的 Disallow，运行页面的搜索引擎也要读。例子：`apps/verx-website/cmd/pages`。
 - `canonical` 是网站的地址加应用自己说的那个，请求里多带的（`?utm_…`）不在里面。
 - 用 `ui_nav` 时只听最前面那一页的，压在下面的列表说什么不算；`u.nowhere()` 也是。写在导航外面的是没有自己写的页用的。
 - 写了 `u.nowhere()` 的页只有 `noindex`，别的都没有。
@@ -132,6 +132,25 @@ ui_server.Options { languages: ["en", "ja", "zh-Hans"], address: "https://news.e
 - `X_server`：给出真的数据、`X.Http.App`，和一层 `ui_server.Works`，然后调用 `ui_server.serve`。
 - 接口里要等的写 `body_plan: .Worker`，再给一层 `Hands`（照抄 `apps/stories/cmd/server`），它就在别的线程上答，不挡别人；不写的在收发网络的线程上答，只适合马上就有的。
 - 还要给一层 `serving.Ready`：`/readyz` 说它的回答，如数据库通不通；没有要查的写 `serving.Always`。`/healthz` 只说进程在。每个请求答完往标准错误写一行 JSON，不写真的地址。这几样是 `serving` 的，细节见 SERVERS.md。
+
+## 登录的人看到自己的页
+
+登录和会话见 SERVERS.md 的“谁登录着”。写页面时用 `sessions.look_in` 从访客的 cookie 认人，业务照旧问 `sessions.Me`：
+
+```blood
+layer Jobs(site: sessions.Site): ui_server.Works needs { sessions.Sessions, Notes } {
+    fn work(t: ui_server.Task) -> ui_server.Answer {
+        let came = try sessions.look_in(t.who.cookie, site)
+        t.done<Msg, Work>({ w => match came { .Ok(c) => provide { sessions.Me.Of(c) } { .Said(work(w)) }, .Err(_) => .Elsewhere } })
+    }
+}
+```
+
+- **“我是谁”也写成一件工作**，不要在 `begin` 里从 cookie 算：浏览器里的应用从头开始，读不到这个 cookie，两边画的就不一样。
+- **这些工作只能读，不能改**：别的网站上的一个链接也会让浏览器带着 cookie 来要这一页。
+- 数据库坏了时答 `.Elsewhere`，由浏览器自己去问接口；不要当成没登录。
+- 页面都是 `no-store`，浏览器和代理不留。放进别人网页的那一块不带 cookie，里面谁也没登录。
+- 例子：`e2e/own_pages`。
 
 ## 标准库的 http：能取消什么，什么会超时
 

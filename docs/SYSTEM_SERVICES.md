@@ -10,7 +10,8 @@
 |---|---|---|---|---|---|---|---|
 | `data/database` | `Memory`（真的 SQLite，在内存里） | `data/database_sqlite` | 同左 | 同左 | 同左 | 同左 | 各平台同一份，见 `DATABASE.md` |
 | `caps/clipboard` | `Clipboard.Memory` | `hosts/apple/clipboard_appkit` | `hosts/apple/clipboard_uikit` | `hosts/linux/clipboard` | `hosts/android/clipboard` | `hosts/windows/clipboard` | |
-| `caps/file_panel` | `FilePanels.Scripted([…])` | `hosts/apple/file_panel_appkit` | `hosts/apple/file_panel_uikit` | `hosts/linux/file_panel` | `hosts/android/file_panel` | `hosts/windows/file_panel` | 读文件另用 `Files`，路径能用的平台给 `Files.ByPath`，安卓给 `file_panel_android.ByAddress` |
+| `caps/file_panel` | `FilePanels.Scripted([…])` | `hosts/apple/file_panel_appkit` | `hosts/apple/file_panel_uikit` | `hosts/linux/file_panel` | `hosts/android/file_panel` | `hosts/windows/file_panel` | 读文件另用 `Files`，路径能用的平台给 `Files.ByPath`，安卓给 `file_panel_android.ByAddress`；重开以后再打开、写回原件用 `Originals` 和 `Kept`，见下 |
+| `caps/photo_panel` | `PhotoPanels.Scripted([…])`，`PhotoPanels.Without(为什么)` | `hosts/apple/photo_panel_appkit` | `hosts/apple/photo_panel_uikit` | | | | 从照片库里选，用相机拍一张；读用 `Files` |
 | `caps/notices` | `Notices.Memory`，`Notices.Without(为什么)` | `hosts/apple/notices` | 同左 | `hosts/linux/notices` | `hosts/android/notices` | `hosts/windows/notices` | 通知：发、撤回，和每一条后来怎样了 |
 | `caps/outward` | `Outward.Quiet` | `hosts/apple/outward_appkit` | `hosts/apple/outward_uikit` | `hosts/linux/outward` | `hosts/android/outward` | `hosts/windows/outward` | 交给系统：打开地址，在文件管理器里显示，分享菜单，别熄屏 |
 | `caps/playing` | `Players.Scripted([…])` | `hosts/apple/playing` | `hosts/apple/playing_uikit` | `hosts/linux/playing` | `hosts/android/playing` | `hosts/windows/playing` | 正在播放什么，和媒体键 |
@@ -48,14 +49,31 @@ provide { std.sys.MemFs, clipboard.Clipboard.Memory, file_panel.FilePanels.Scrip
 - 选中的是 `File { name, address }`。只有 `has_paths` 时 `address` 才是路径，所以读要用 `Files.read`，它可以在别的线程上做。
 - 文件可能很大时用 `Files.first(f, 最多多少字节)`；选中的是文件夹时用 `Files.list(文件夹)`，得到 `Item { file, folder, bytes }`，按名字排好，文件夹里的文件夹再列一次。
   两个都会等磁盘，请放到后台：`apps/gallery/abilities` 的 `reading.blood` 是例子。
-- 地址只在这次运行里有效。“最近打开”在 iOS、安卓和 macOS 的沙盒里要另外申请，还没有做。
+- 地址只在这次运行里有效。“最近打开”和写回原件用 `Originals` 和 `Kept`，现在只有 Mac、iPhone 和 iPad 有（`hosts/apple/file_kept` 的 `Mac`、`Phone`）：
+  - `Originals.pick` 和 `choose` 是同一个面板，答案也从 `FilePanels.answer` 来，但给的是原件；iPhone 上 `choose` 给的是副本，留下它或写回它答 `Refused`。别的平台的面板本来就给原件，用 `Originals.OfPanels`。
+  - `Kept.keep` 得到一段文字，存起来；下次启动用 `Kept.again` 打开，文件改了名、搬了家也找得到。返回里有 `renewed` 就换掉旧的那段。文字只在这台机器、这个应用里有用，不要给别人。
+  - `Kept.write` 先写好新文件再替换，失败时原件不变；只读的答 `Refused`。别的程序在这期间改过文件，它不会发现。
+  - `pick` 在主线程；`Kept` 会等磁盘和 iCloud，放到后台。两个都不给 guest。
+  - `scripts/files.py` 在 iPhone 模拟器里用真的触摸试。真机没有试过；模拟器的权限比真机松，所以它不能说明权限在真机上留得住。
 - 几方都要开面板时（应用自己和各个 guest），每一方套一层 `FilePanels.For(编号, owners)`，互相看不到也关不掉；通知同样有 `Notices.For`。见 `GUEST_INTERPRETER.md`。
 - **`Files.ByPath` 不限制路径**：应用能读的任何文件，拿到这个服务的 guest 都能读，不只是用户选的那些。现在没有加限制，所以只给自己写的 guest 用。
 - iPhone、iPad 上，旧面板还在收起、或应用还没到前面时，UIKit 会丢掉新面板；层会等到能显示再显示。第一次打开要几秒。
 - macOS 的沙盒只许写用户选的那一个文件，旁边不能放临时文件。`save` 遇到这种情况原地写，用 `sandbox-exec` 试过。
+- 在输入框里粘贴文件或截图（Mac、iPhone、iPad、网页），外面一层的 `files_dropped` 一样听得到；粘贴的是字就照常进输入框。Linux、Windows、安卓还没有。别的应用和网页给的东西不可信：读之前先看类型和大小。
 - **网页**用浏览器的面板（`hosts/web/ui/src/given.ts`）：只有用户刚按过什么时才打得开，否则失败，种类是 `NotNow`。地址是 `blob:…#/名字`，页面和后台都能读；页面里读会停住，大文件请放到后台。
   拖进来的（`files_dropped`）也是这种地址，用 `File.at` 变成 `File`；文件夹的以 `/` 结尾，可以 `Files.list`。
   没有路径，`place` 答 `Missing`；`button` 和 `from` 不起作用；空文件夹和没选分不出来，都答 `Cancelled`。`save` 在没有保存面板的浏览器里、或在别人的网页里，改成下载，那时浏览器不说写成了没有，直接答 `Saved`。
+
+## 照片
+
+- `PhotoPanels.choose(Wanted { most, largest })` 打开系统的照片库，`take(largest)` 打开相机拍一张。编号、铃（`photo_panel.ANSWERED`）、`answer`、`end`、`PhotoPanels.For` 都和文件面板一样。
+- 选照片不用许可：选择器是系统的，应用只拿到用户选的那几张。相机要许可，还要在 `verx.jsonc` 里写用途（`camera`）；没写、没有相机答 `Missing`，用户不许答 `Refused`。
+- 答案是 `Photos { files, missed }`，照点选的顺序；`missed` 是没取到的张数，例如照片还在 iCloud、又没有网。一张都没取到才答 `Not`。选完到取到之间答 `Waiting`，铃会响好几次。
+- 文件是临时的，`end` 时删掉，应用要留就先拷走。读用 `Files.read`，路径能用的平台给 `Files.ByPath`。
+- 得到的是 JPEG、PNG 或 GIF，HEIC 变成 JPEG。位置、时间、相机型号都去掉，只留方向标记：按它显示就是正的。`largest` 大于 0 而照片更大时重新编码，这时才真的转正；看得透的存成 PNG，会动的 PNG、GIF 不缩。
+- 只有照片，没有影片；实况照片只给静态的那张。
+- Mac 没有拍照的面板，`take` 答 `Missing`，先看 `can_take`。Linux、Windows、安卓还没有真的层，给 `PhotoPanels.Without(trouble.missing(photo_panel.NOT_HERE))`；网页也答 `Missing`。
+- `scripts/photos.py` 在 iPhone 模拟器里用真的触摸试选择、取消和下拉。模拟器没有相机，真的拍还没有试过；Mac 的面板只试过不显示出来的那部分。
 
 ## 剪贴板
 
@@ -70,6 +88,13 @@ provide { std.sys.MemFs, clipboard.Clipboard.Memory, file_panel.FilePanels.Scrip
 - `Notices.post` 发出去就回来，结果之后在 `news()` 里：显示了、点了、按了哪个按钮、关掉、没显示和原因。铃 `notices.NEWS` 响就去取；
   有的系统要几步才显示得出来，下一步就在取的时候走，所以铃响了一定要取。
 - 同一个 `id` 再发一次就是替换。点了通知，应用的窗口会到前面来。
+- `Notices.plan(n, when)` 以后再显示，应用没开着也一样：`After` 过多少秒，`At` 某个时刻，`Daily` 和 `Weekly` 每天每周，按用户当地的钟，换时区、换夏令时都跟着钟走。`planned()` 是还没到的那些。
+  `remove` 和 `remove_all` 也取消它们。时间不对或已经过了，`news()` 里是 `.Not`，不会替你改。现在只有苹果的系统做得到，别处一律答 `.Not`，原因是 `Missing`。
+- 苹果：iPhone 最多留 64 条没到的，再多答 `.Not`。应用没开着时到的，下次打开不一定有 `Shown`；点击和按钮不会丢，在第一次 `news()` 里。iPhone 上按通知的按钮，应用在后台启动，
+  当场就能在 `news()` 里看到，用户看不见它的窗口。层要在开窗口以前就提供，见 `notices_apple.Un`。`scripts/notices.py` 在 iPhone 模拟器里用真的触摸试这些。Mac 上没开着时点击还没有试过。
+- **推送令牌**（`caps/events` 的 `Pushes`，现在只有苹果的有，也是 `notices_apple.Un`）：每次启动调用 `register()`，铃 `events.TOKEN` 响了就用 `token()` 取，得到小写的十六进制，由应用交给自己的服务器。`register` 不问用户，
+  问用户的是 `allow`。没有推送签名和没打包的答 `Not`，种类是 `Missing`；没有网时可以一直是 `Waiting`。令牌算用户数据，不要写进日志，所以 `Token` 没有 `Show`，写 `"$token"` 编译不过；层只把它留在内存里。
+  没签名时的回答在 iPhone 模拟器和 Mac 上都试过，真的令牌和真的推送还没有试过。
 - Windows 走 `Windows.UI.Notifications`，层写成 `notices_toast.Toasts("Tea")`，这个名字是用户看到的。没有安装过的程序要在注册表
   `HKCU\Software\Classes\AppUserModelId\程序名` 里报上名字，层会写，连同程序在哪。程序退出以后留在通知中心里的，点消息或按钮会重新启动它，`news()` 里照样有 `Opened` 或 `Chosen`；
   卸载前调用 `notices_toast.forget_us()` 把登记撤掉。显示、替换、撤回在真机上试过；点击是照系统的做法直接调用激活接口试的，开着和没开都到了，没有用鼠标点过真的横幅（测试机上横幅不弹）。
@@ -242,7 +267,7 @@ safe.Safe.names()?                                           // 只有自己的
 
 ```blood
 // 都在后台的工作里用，不要在窗口的线程上：它们会等。
-let over = lasting.follow(http.ClientRequest.get("https://example.com/news")) { n => …; true }
+let over = lasting.follow(http.ClientRequest.get("https://example.com/news")) { n => …; true }   // 编成 Wasm 的应用和网页也能用，见 e2e/telling
 let over = lasting.keep(lasting.Call { url: "wss://example.com/room" }) { t => …; true }
 ```
 
@@ -253,8 +278,8 @@ let over = lasting.keep(lasting.Call { url: "wss://example.com/room" }) { t => �
 - `keep` 断开时没送到的话两边都没了，每次 `.Open` 后要自己把该说的再说一遍。30 秒没动静会问一声对方还在不在。
   对方用 1000 挂断是 `.Finished`；1002、1003、1007 到 1010 和 3000 以上是 `.Refused`，不再连；其余的会再连。
 - 别的线程可以拿 `.Open` 给的 `Line` 用 `Sockets.say` 说话，它不等。`close` 最多等一秒：iOS 和 macOS 26 只有在这条连接的回答里才肯说再见，所以要先问一声。
-- **试过什么：** Mac 上对着自己写的服务器：两种内容、子协议、对方带号码挂断、突然断、401、503 后再连、不回答 ping，macOS 26 和 27 都过。推送用假的 `http.Client` 试过断开后续接。
-  **没有试过：** `wss://` 对真的服务器、iPhone、切换网络和睡眠醒来、断线时推送走真的网络。
+- **试过什么：** Mac 上对着自己写的服务器：两种内容、子协议、对方带号码挂断、突然断、401、503 后再连、不回答 ping，macOS 26 和 27 都过。推送对着自己写的服务器试过一次次断开（一半断在一条的中间）后续接，不少也不重：官方的 `http`，和 Node 里网页用的那份代码（`scripts/web.py work`）。推送在 Linux 的 Chromium 142 里也试过，有和没有 JSPI 各一遍（`scripts/web.py following`）：离开那页和去别的网页时线真的关了，回来从编号接上，没人看的标签页里照样收。
+  **没有试过：** `wss://` 对真的服务器、iPhone、切换网络和睡眠醒来、推送在 Safari 和 Firefox 里。
 - **安卓：** 系统没有现成的，协议用官方 `http.WsClient`，连接、证书和清单里的规定用系统的；`ws://` 要清单允许，`wss://` 的证书名字不符就连不上。在窗口的线程上也能 `say`，最多晚二十分之一秒发出。
 - **Windows、Linux 的 WebSocket** 用 `lasting.Sockets.Live`（2026-12-29），下面是官方 `http` 的 `WsConn`，不用系统的接口。几个协议只报第一个；TLS 只有 1.3，没有按系统的代理走。在 Mac 上对自己的服务器试过，Linux、Windows 上和真的 `wss` 还没有试。
 - 每个系统的 WebSocket 都跑同一套 `caps/lasting_trial`：来回说话、怎么断的、一边听一边说、断了再接。

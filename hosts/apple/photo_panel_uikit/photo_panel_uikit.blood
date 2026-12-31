@@ -1,0 +1,213 @@
+/// The panels of iPhone and iPad for photos: the library in a sheet, and the camera over the whole screen.
+///
+/// ```blood
+/// provide { photo_panel_uikit.Parts, photo_panel_uikit.UIKit, file_panel.Files.ByPath } { app() }
+/// ```
+///
+/// For the camera the app has to say what for: `camera` in `capabilities.reasons` of its `verx.jsonc`. The library needs nothing.
+namespace photo_panel_uikit
+
+/// Everything the layer asks of the system.
+pub bundle Parts = { uikit.UIKit, photo_panel_apple.Parts, objc.Ios, objc.Runtime }
+
+pub layer UIKit: photo_panel.PhotoPanels needs { Parts } {
+    let desk: std.sync.Mutex<Desk> = std.sync.Mutex.new(Desk {});
+    defer closed(move desk);
+    fn choose(w: photo_panel.Wanted) -> u64 fails { trouble.Trouble } {
+        if w.most == 0 { fail trouble.failed(photo_panel.NONE_WANTED) }
+        put(desk, move chooser(w), w.largest, false)?
+    }
+    fn take(largest: u32) -> u64 fails { trouble.Trouble } {
+        if !pooled({ => has_camera() }) { fail trouble.missing(photo_panel.NO_CAMERA) }
+        if pooled({ => is_shut_out() }) { fail trouble.refused(NOT_ALLOWED) }
+        put(desk, move camera(), largest, true)?
+    }
+    fn can_take() -> bool { pooled({ => has_camera() }) }
+    fn answer(panel: u64) -> photo_panel.Answer { desk.with { mut d => d.answer(panel) } }
+    fn end(panel: u64) { drop_sheet(move desk.with { mut d => d.taken(panel) }) }
+}
+
+const NOT_ALLOWED: str = "The app may not use the camera"
+
+/// The panel that is open, or has an answer nobody has ended yet. `ear` hears what the user did, and keeps the list of it.
+priv linear struct Sheet { panel: objc.Owned<uikit.UiViewController>, ear: objc.Owned<foundation.NsObject>, letters: objc.Owned<foundation.NsMutableArray>, wait: Option<objc.Owned<foundation.NsTimer>>, largest: u32, takes: bool, begun: bool = false, coming: photo_panel_apple.Coming }
+priv linear struct Desk { sheet: Option<Sheet> = .None, last: u64 = 0, cleaned: bool = false }
+
+priv fn pooled<T>(f: || -> T) -> T needs { Parts } {
+    let pool = foundation.NsAutoreleasePool.new()
+    defer pool.release()
+    f()
+}
+priv fn kept<T: objc.Object>(move o: objc.Owned<T>) -> T needs { Parts } { o.autorelease().to<T>() }
+priv fn kept_some<T: objc.Object>(move o: Option<objc.Owned<T>>) -> Option<T> needs { Parts } { match move o { .Some(it) => .Some(kept<T>(move it)), .None => .None } }
+
+priv fn chooser(w: photo_panel.Wanted) -> objc.Owned<uikit.UiViewController> needs { Parts } { objc.adopted<uikit.UiViewController>(photo_panel_apple.picker(w).into_ref()) }
+
+priv fn camera() -> objc.Owned<uikit.UiViewController> needs { Parts } {
+    let c = uikit.UiImagePickerController.new()
+    // It takes photos unless one asks for films.
+    c.get().set_source_type(.Camera)
+    let out = objc.adopted<uikit.UiViewController>(c.into_ref())
+    out.get().set_modal_presentation_style(.FullScreen)
+    out
+}
+
+/// Whether there is one, and the app says what for: UIKit ends an app that does not.
+priv fn has_camera() -> bool needs { Parts } {
+    uikit.UiImagePickerController.is_source_type_available(.Camera) && kept_some(kept(foundation.NsBundle.main_bundle()).object_for_info_dictionary_key(kept(foundation.NsString.from_str("NSCameraUsageDescription")))) is .Some(_)
+}
+/// Whether the user, or whoever looks after the device, has said no. UIKit would show a black picture.
+priv fn is_shut_out() -> bool needs { Parts } {
+    let .Some(kind) = kept_some(avfoundation.av_media_type_video()) else { return false }
+    match avfoundation.AvCaptureDevice.authorization_status_for_media_type(kind) { .Denied | .Restricted => true, _ => false }
+}
+
+/// Shows it, in place of the one before.
+priv fn put(desk: std.sync.Mutex<Desk>, move panel: objc.Owned<uikit.UiViewController>, largest: u32, takes: bool) -> u64 needs { Parts } fails { trouble.Trouble } {
+    drop_sheet(move desk.with { mut d => d.taken(d.last) })
+    if desk.with({ mut d => !std.mem.replace(mut d.cleaned, true) }) { photo_panel_apple.forget_old() }
+    let made = pooled({ => listener() })
+    let .Some(cls) = made else { panel.release(); fail trouble.failed("The device cannot tell the app what was chosen") }
+    if !pooled({ => in_front() is .Some(_) }) { panel.release(); fail trouble.not_now("There is no window to ask in") }
+    let ear = objc.adopted<foundation.NsObject>(foundation.SysO.ns_object_new(objc.Objects.alloc(cls)))
+    let letters = foundation.NsMutableArray.new()
+    ear.handle().set_kept(.Some(letters.handle()))
+    if takes { panel.handle().to<uikit.UiNavigationController>().set_delegate(.Some(ear.get())) } else { panel.handle().to<photosui.PhPickerViewController>().set_delegate(.Some(ear.get())) }
+    // Who draws the sheet down tells neither of the two.
+    pooled({ => if kept_some(panel.get().presentation_controller()) is .Some(p) { p.set_delegate(.Some(ear.get())) } })
+    let it = panel.get()
+    // UIKit forgets a sheet that comes while another one still goes away, or before the app is there. `drop_sheet` ends the timer, and until then the panel lives.
+    let wait: Option<objc.Owned<foundation.NsTimer>> = if pooled({ => show_now(it) }) { .None } else { .Some(later(it)) }
+    let sheet: Option<Sheet> = .Some(Sheet { panel, ear, letters, wait, largest, takes, coming: photo_panel_apple.Coming.new() })
+    let n = desk.with { mut d =>
+        std.mem.swap(mut d.sheet, mut sheet)
+        d.last += 1
+        d.last
+    }
+    drop_sheet(move sheet)
+    n
+}
+
+priv fn later(panel: uikit.UiViewController) -> objc.Owned<foundation.NsTimer> needs { Parts } { foundation.NsTimer.scheduled_timer_with_time_interval_repeats(0.3, true, foundation.Blocks.of_object({ timer => once_more(panel, timer) })) }
+priv fn once_more(panel: uikit.UiViewController, timer: objc.Ref) needs { Parts } { if pooled({ => show_now(panel) }) { timer.to<foundation.NsTimer>().invalidate() } }
+/// Whether the panel is over the window now, and asks UIKit for it if not. It is not while something else comes or goes.
+priv fn show_now(panel: uikit.UiViewController) -> bool needs { Parts } {
+    if kept_some(panel.presenting_view_controller()) is .Some(_) { return true }
+    let .Some(over) = in_front() else { return false }
+    if !is_active() || over.is_being_presented() || over.is_being_dismissed() { return false }
+    over.present_view_controller(panel, true, .None)
+    kept_some(panel.presenting_view_controller()) is .Some(_)
+}
+
+priv fn is_active() -> bool needs { Parts } { kept_some(uikit.UiApplication.shared_application()) is .Some(app) && app.application_state() == .Active }
+
+/// What the user sees: the last that was put over the window with the keyboard.
+priv fn in_front() -> Option<uikit.UiViewController> needs { Parts } {
+    let app = kept_some(uikit.UiApplication.shared_application())?
+    let scenes = kept(kept(app.connected_scenes()).all_objects())
+    let window: Option<uikit.UiWindow> = .None
+    for i in 0..scenes.count() {
+        let .Some(s) = kept_some(uikit.UiWindowScene.downcast(kept(scenes.object_at_index(i)))) else { continue }
+        if kept_some(s.key_window()) is .Some(w) { window = .Some(w); if s.as_ui_scene().activation_state() == .ForegroundActive { break } }
+    }
+    let at = kept_some((window?).root_view_controller())?
+    while kept_some(at.presented_view_controller()) is .Some(over) { at = over }
+    .Some(at)
+}
+
+priv fn listener() -> Option<objc.ObjcClass> needs { Parts } {
+    if objc.Runtime.get_class(c"BloodPhotoPanel") is .Some(cls) { return .Some(cls) }
+    let c = objc.Subclass.new("BloodPhotoPanel", foundation.SysO.ns_object_class())
+    let _ = photosui.PhPickerViewControllerDelegate.adopt(mut c)
+    let _ = uikit.UiImagePickerControllerDelegate.adopt(mut c)
+    let _ = uikit.UiAdaptivePresentationControllerDelegate.adopt(mut c)
+    photosui.PhPickerViewControllerDelegate.on_picker(mut c, photosui.Bodies.of_object_object(|this, panel, results| { note(this, results); go(panel) }))
+    uikit.UiImagePickerControllerDelegate.on_image_picker_controller(mut c, uikit.Bodies.of_object_object(|this, panel, info| { taken(this, info.to<foundation.NsDictionary>()); go(panel) }))
+    uikit.UiImagePickerControllerDelegate.on_image_picker_controller_did_cancel(mut c, uikit.Bodies.of_object(|this, panel| { nothing(this); go(panel) }))
+    uikit.UiAdaptivePresentationControllerDelegate.on_presentation_controller_did_dismiss(mut c, uikit.Bodies.of_object(|this, _| nothing(this)))
+    try { .Some(c.finish()?.class()) } catch { objc.SubclassError { .. } => .None }
+}
+
+/// UIKit calls on the thread of the windows. A letter is the list of what the user chose; only the first counts.
+priv fn note(this: objc.Ref, chosen: objc.Ref) needs { uikit.UIKit, bell.Ringing } {
+    let .Some(list) = this.kept() else { return }
+    let letters = list.to<foundation.NsMutableArray>()
+    if letters.as_ns_array().count() > 0 { return }
+    letters.add_object(chosen.to<foundation.NsObject>())
+    bell.Bell.named(photo_panel.ANSWERED).ring()
+}
+priv fn nothing(this: objc.Ref) needs { uikit.UIKit, bell.Ringing } { let none = foundation.NsArray.new(); note(this, none.handle()); none.release() }
+priv fn taken(this: objc.Ref, info: foundation.NsDictionary) needs { uikit.UIKit, bell.Ringing } {
+    let one = foundation.NsMutableArray.new()
+    if move uikit.ui_image_picker_controller_original_image() is .Some(key) {
+        if move info.object_for_key(key.get()) is .Some(image) { one.get().add_object(image.get()); image.release() }
+        key.release()
+    }
+    note(this, one.handle())
+    one.release()
+}
+/// Neither goes by itself.
+priv fn go(panel: objc.Ref) needs { uikit.UIKit } { panel.to<uikit.UiViewController>().dismiss_view_controller_animated(true, .None) }
+
+fn Desk.taken(mut d: Desk, panel: u64) -> Option<Sheet> {
+    if panel == 0 || panel != d.last { return .None }
+    std.mem.replace<Option<Sheet>>(mut d.sheet, .None)
+}
+
+fn Desk.answer(mut d: Desk, panel: u64) -> photo_panel.Answer needs { Parts } {
+    if panel == 0 || panel != d.last { return .Over }
+    if move std.mem.replace<Option<Sheet>>(mut d.sheet, .None) is .Some(s) {
+        let a = s.answer()
+        let back: Option<Sheet> = .Some(s)
+        std.mem.swap(mut d.sheet, mut back)
+        drop_sheet(move back)
+        return a
+    }
+    .Over
+}
+
+fn Sheet.answer(mut s: Sheet) -> photo_panel.Answer needs { Parts } {
+    let pool = foundation.NsAutoreleasePool.new()
+    defer pool.release()
+    let told = s.letters.get().as_ns_array()
+    if told.count() == 0 { return .Waiting }
+    let chosen = kept(told.object_at_index(0)).handle().to<foundation.NsArray>()
+    if chosen.count() == 0 { return .Not(if s.takes && is_shut_out() { trouble.refused(NOT_ALLOWED) } else { trouble.cancelled() }) }
+    if !s.begun {
+        s.begun = true
+        if s.takes { develop(kept(chosen.object_at_index(0)).handle(), s.coming.place(s.largest)) } else { s.coming.load(chosen, s.largest) }
+    }
+    s.coming.answer()
+}
+
+/// The `UIImage` of the camera into a file, on another thread: it takes a moment. The file says which way is up.
+pub fn develop(image: objc.Ref, place: photo_panel_apple.Place) needs { Parts } {
+    let held = objc.retained<uikit.UiImage>(image).into_ref()
+    let queue = foundation.NsOperationQueue.new()
+    queue.get().add_operation_with_block(foundation.Blocks.plain(|| {
+        let it = objc.adopted<uikit.UiImage>(held)
+        let data = uikit.ui_image_jpeg_representation(it.get(), 0.9)
+        it.release()
+        if move data is .Some(d) { place.fill(.Some(d.handle())); d.release() } else { place.fill(.None) }
+    }))
+    queue.release()
+}
+
+priv fn drop_sheet(move s: Option<Sheet>) needs { Parts } {
+    if move s is .Some(it) {
+        let Sheet { panel, ear, letters, wait, takes, coming, .. } = it
+        if move wait is .Some(t) { t.get().invalidate(); t.release() }
+        if takes { panel.handle().to<uikit.UiNavigationController>().set_delegate(.None) } else { panel.handle().to<photosui.PhPickerViewController>().set_delegate(.None) }
+        // Whoever closes one for the user.
+        if letters.get().as_ns_array().count() == 0 { pooled({ => if kept_some(panel.get().presenting_view_controller()) is .Some(_) { panel.get().dismiss_view_controller_animated(true, .None) } }) }
+        panel.release()
+        ear.release()
+        letters.release()
+        coming.end()
+    }
+}
+
+priv fn closed(move desk: std.sync.Mutex<Desk>) needs { Parts } {
+    let Desk { sheet, .. } = std.sync.Mutex.into_inner(move desk)
+    drop_sheet(move sheet)
+}

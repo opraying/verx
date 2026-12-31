@@ -21,7 +21,7 @@ pub shareable extern service Kernel {
         put: [u8],
         mut state: [u64],
     ) -> i32 = "guest_vm_run"
-    priv fn run_kept_buf(
+    priv fn run_kept(
         buf: [u8],
         code_off: u64,
         words: u64,
@@ -32,25 +32,8 @@ pub shareable extern service Kernel {
         kind: [u32],
         put: [u8],
         mut state: [u64],
-    ) -> i32 = "guest_vm_run_kept_buf"
-    priv fn run_kept_mmap(
-        ptr: u64,
-        len: u64,
-        code_off: u64,
-        words: u64,
-        ent: [u32],
-        mut stack: [u64],
-        mut mem: [u8],
-        table: [u32],
-        kind: [u32],
-        put: [u8],
-        mut state: [u64],
-    ) -> i32 = "guest_vm_run_kept_mmap"
-    priv fn mmap_open(path: [u8], mut out: [u64]) -> i32 = "guest_vm_mmap_open"
-    priv fn mmap_close(ptr: u64, len: u64) = "guest_vm_mmap_close"
-    priv fn mmap_u64(ptr: u64, len: u64, off: u64) -> u64 = "guest_vm_mmap_u64"
-    priv fn mmap_copy_u32(ptr: u64, len: u64, off: u64, mut dst: [u32]) -> i32 = "guest_vm_mmap_copy_u32"
-    priv fn mmap_copy_u64(ptr: u64, len: u64, off: u64, mut dst: [u64]) -> i32 = "guest_vm_mmap_copy_u64"
+    ) -> i32 = "guest_vm_run_kept"
+    priv fn lies_well(buf: [u8], off: u64) -> i32 = "guest_vm_lies_well"
     priv fn copy_u32(src: [u8], off: u64, mut dst: [u32]) -> i32 = "guest_vm_copy_u32"
     priv fn copy_u64(src: [u8], off: u64, mut dst: [u64]) -> i32 = "guest_vm_copy_u64"
     priv fn sum(d: [u8], from: u64, to: u64) -> u64 = "guest_vm_sum"
@@ -103,7 +86,7 @@ pub fn Guest.open_as(move data: Vec<u8>, move kept: Option<Vec<u8>>, how: How) -
     let tr = Translator.new_for(m.of.len(), cap)
     let resumed = if fits {
         match move kept {
-            .Some(k) => tr.resume_zero_copy(move k, use_kernel)
+            .Some(k) => tr.resume(move k, use_kernel)
             .None => false
         }
     } else { false }
@@ -128,39 +111,6 @@ pub fn Guest.open_installed(move data: Vec<u8>, use_kernel: bool) -> Guest needs
     Guest.open_as(move data, .None, How { kernel: use_kernel, installed: true })?
 }
 
-/// Opens a guest with a .kept file mapped directly from disk via POSIX mmap (zero-copy, lazy paging).
-/// Falls back to normal fresh open if the file cannot be mapped or does not match. Call `g.close()` when done.
-pub fn Guest.open_kept_path(move data: Vec<u8>, kept_path: str, how: How) -> Guest needs { Kernel } fails { Unsupported } {
-    let use_kernel = how.kernel && Kernel.available() != 0
-    let mapped: Vec<u64> = Vec.filled(2, 0u64)
-    let has_map = if !kept_path.is_empty() { Kernel.mmap_open(std.bytes.of_str(kept_path).view_of(), mut mapped.slice_mut(0, 2)) != 0 } else { false }
-    let ptr = if has_map { mapped[0] } else { 0u64 }
-    let len = if has_map { mapped[1] } else { 0u64 }
-    if !has_map && !how.installed { validate_bytes(data.view_of())? }
-    let m = Module.read(move data)?
-    m.max_pages = std.num.min(m.max_pages, how.pages)
-    let cap = if has_map { 0u64 } else { std.num.max(4096, std.num.min(m.data.len() >> 3, 1 << 20)) }
-    let tr = Translator.new_for(m.of.len(), cap)
-    let resumed = if has_map { tr.resume_mmap(ptr, len, m.data.view_of(), how.installed, use_kernel) } else { false }
-    if has_map && !resumed {
-        Kernel.mmap_close(ptr, len)
-        tr.code = Vec.with_capacity(std.num.max(4096, std.num.min(m.data.len() >> 3, 1 << 20)))
-        tr.code.push(HALT)
-        if !how.installed { validate_bytes(m.data.view_of())? }
-    }
-    begin(move m, move tr, use_kernel)?
-}
-
-/// Releases any mmap'd kept bytecode mapping held by this guest. Safe to call multiple times.
-pub fn Guest.close(mut g: Guest) needs { Kernel } {
-    if g.tr.kept_mmap_ptr != 0 {
-        Kernel.mmap_close(g.tr.kept_mmap_ptr, g.tr.kept_mmap_len)
-        g.tr.kept_mmap_ptr = 0
-        g.tr.kept_mmap_len = 0
-        g.tr.kept_words = 0
-    }
-}
-
 /// How much was translated so far. It never gets less.
 pub fn Guest.translated(g: Guest) -> u64 { g.tr.code_len() }
 
@@ -170,28 +120,15 @@ pub fn Guest.again(g: Guest) -> Guest needs { Kernel } fails { Unsupported } { g
 pub fn Guest.again_with(g: Guest, pages: u64) -> Guest needs { Kernel } fails { Unsupported } {
     let m = g.m.clone()
     m.max_pages = std.num.min(m.max_pages, pages)
-    let tr = g.tr.clone()
-    if tr.kept_mmap_ptr != 0 {
-        // Avoid sharing raw mmap ownership across clones; copy into owned code Vec.
-        let words = tr.kept_words
-        let code: Vec<u64> = Vec.filled(words + (1 << 16), 0u64)
-        code.truncate(words)
-        let _ = Kernel.mmap_copy_u64(tr.kept_mmap_ptr, tr.kept_mmap_len, HEAD, mut code.slice_mut(0, words))
-        tr.code = code
-        tr.kept_mmap_ptr = 0
-        tr.kept_mmap_len = 0
-        tr.kept_words = 0
-    }
-    begin(move m, move tr, g.use_kernel)?
+    begin(move m, g.tr.clone(), g.use_kernel)?
 }
 
 priv fn begin(move m: Module, move tr: Translator, use_kernel: bool) -> Guest needs { Kernel } fails { Unsupported } {
     // Before it has any, and before its start runs.
     if m.pages > m.max_pages { fail Unsupported { what: "unsupported: initial memory exceeds limit", at: 0 } }
     let mem_bytes = m.pages << 16
-    let cap_bytes = if mem_bytes > (64 << 20) { mem_bytes } else { 64 << 20 }
-    let memory: Vec<u8> = Vec.filled(cap_bytes, 0u8)
-    memory.truncate(mem_bytes)
+    let memory: Vec<u8> = Vec.with_capacity_u8(if mem_bytes > (64 << 20) { mem_bytes } else { 64 << 20 })
+    memory.resize_u8(mem_bytes, 0)
     for s in m.segments {
         let (from, to, at) = s
         let len = to - from
@@ -387,22 +324,8 @@ priv fn run_kernel(
     let limit = stack.len() - WINDOW
     loop {
         state[7] = arm
-        let rc = if tr.kept_mmap_ptr != 0 {
-            Kernel.run_kept_mmap(
-                tr.kept_mmap_ptr,
-                tr.kept_mmap_len,
-                HEAD,
-                tr.kept_words,
-                tr.entry.view_of(),
-                mut stack.slice_mut(0, stack.len()),
-                mut memory.slice_mut(0, memory.len()),
-                m.table.view_of(),
-                m.kind.view_of(),
-                put,
-                mut state.slice_mut(0, 8),
-            )
-        } else if tr.kept_words != 0 {
-            Kernel.run_kept_buf(
+        let rc = if tr.kept_words != 0 {
+            Kernel.run_kept(
                 tr.kept_buf.view_of(),
                 HEAD,
                 tr.kept_words,

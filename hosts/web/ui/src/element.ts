@@ -1,5 +1,5 @@
 // What a node is in html: a tag, attributes, a text or children. The names of tags and attributes are only those written here. What the app says becomes a value.
-import type { Asset } from './assets.ts'
+import type { Asset, Medium } from './assets.ts'
 import { num, svg } from './drawing.ts'
 import { dragged, gripOf } from './drags.ts'
 import { filmed, framed } from './embeds.ts'
@@ -10,7 +10,7 @@ import type { UiHostDrawing, UiHostMark } from './wire.gen.ts'
 
 export type UiHostPixels = Extract<UiHostMark, { is: 'Pixels' }>
 
-export interface Spec { tag: string, attrs: Record<string, string>, kids: Spec[], text?: string | undefined, uid?: bigint, node?: Node, /** Its class says how it goes. */ leaves?: boolean, /** It glides when it gets another place. */ glides?: boolean, /** It looks otherwise until it has been in sight. */ waits?: boolean, /** What is in it is not from here. */ foreign?: boolean, /** Lifted out of the page, as a dialog is. */ over?: boolean, place?: Place, /** Popovers in it that lie beside what is outside of it, as nothing here has a box. */ adrift?: Spec[] }
+export interface Spec { tag: string, attrs: Record<string, string>, kids: Spec[], text?: string | undefined, uid?: bigint, node?: Node, /** What it says is in an element of its own, to be cut in the middle or at the start. */ cut?: boolean, /** Its class says how it goes. */ leaves?: boolean, /** It glides when it gets another place. */ glides?: boolean, /** It looks otherwise until it has been in sight. */ waits?: boolean, /** What is in it is not from here. */ foreign?: boolean, /** Lifted out of the page, as a dialog is. */ over?: boolean, place?: Place, /** The text area it lies beside a letter of: letters.ts. */ letterOf?: bigint, /** Popovers in it that lie beside what is outside of it, as nothing here has a box. */ adrift?: Spec[] }
 
 export interface Context {
   drawings: Map<bigint, UiHostDrawing>
@@ -18,6 +18,8 @@ export interface Context {
   photo(number: bigint): string | null
   /** One that came with the app, by its source. */
   asset(source: string): Asset | null
+  /** The film that came with the app, by the source of its node. */
+  film(source: string): Medium | null
   /** The address of pixels in a drawing. */
   pixels(mark: UiHostPixels): string
   /** Where a link to it leads from this page. */
@@ -29,6 +31,8 @@ export interface Context {
   worn(at: Place, classes: string): string
   leaves(at: Place, classes: string): boolean
   glides(at: Place, classes: string): boolean
+  /** Whether a text with these classes is cut elsewhere than at its end. */
+  cuts(at: Place, classes: string): boolean
   waits(at: Place, classes: string): boolean
   lift?(all: Spec[]): void
   /** It is within a paragraph, where html allows no blocks. */
@@ -100,9 +104,9 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
 
   if (loose) { a.role ??= 'button'; if (!p.disabled) a.tabindex ??= '0' }
   if (tag === 'button') { a.type = 'button'; if (p.disabled) a.disabled = '' }
-  if (tag === 'a') { const to = safeUrl(text(p.value) || text(p.source)); if (to) { a.href = c.href(to); a.rel = 'noopener noreferrer' } }
+  if (tag === 'a') { const to = safeUrl(text(p.value) || text(p.source)); if (to) { a.href = c.href(to); a.rel = 'noopener noreferrer'; if (p.__current && to.includes('#')) a['aria-current'] = 'location' } }
   if (tag === 'input') input(n, a)
-  if (tag === 'textarea') { a.value = text(p.value); a.placeholder = text(p.placeholder); a.rows = num(number(p.__rows) || 3); if (p.disabled) a.disabled = '' }
+  if (tag === 'textarea') { a.value = text(p.value); a.placeholder = text(p.placeholder); a.rows = num(number(p.__rows) || 3); if (p.disabled) a.disabled = ''; if (p.__read_only) a.readonly = '' }
   if (tag === 'progress' && !p.indeterminate) { a.value = num(number(p.num_value)); a.max = num(number(p.max) || 1) }
   if (n.kind === 'menu_button') a['aria-haspopup'] = 'menu'
   if (n.kind === 'segmented') { a.role ??= 'radiogroup'; spec.kids = segments(n); return [spec] }
@@ -114,16 +118,22 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
       if (own.srcset) a.srcset = own.srcset
     }
     const from = own ? own.src : typeof p.photo === 'number' || typeof p.photo === 'bigint' ? c.photo(BigInt(p.photo)) : /^(https?|data:image\/(png|jpeg|gif|webp|avif)[;,])/i.test(text(p.image_source)) ? text(p.image_source) : null
-    if (from) a.src = from
-    else if (p.image_source) c.skipped(`the picture ${text(p.image_source).slice(0, 60)}`)
+    if (from) {
+      // Another site is not told which page shows its picture.
+      if (from === text(p.image_source)) a.referrerpolicy = 'no-referrer'
+      a.src = from
+    } else if (p.image_source) c.skipped(`the picture ${text(p.image_source).slice(0, 60)}`)
     a.alt = text(p['aria-label'])
     return [spec]
   }
   if (tag === 'iframe') { Object.assign(a, framed(text(p.source))); a.title = text(p['aria-label']); return [spec] }
   if (tag === 'video') {
-    const from = filmed(text(p.source))
+    const own = c.film(text(p.source)), from = own ? own.src : filmed(text(p.source))
     if (from) a.src = from
-    a.playsinline = ''; a.preload = 'metadata'
+    else if (text(p.source).startsWith('aasset:')) c.skipped(`the film ${text(p.source).slice(1, 60)}`)
+    if (own) { a['data-asset'] = ''; style(a, `--asset-w:${num(own.width)};--asset-h:${num(own.height)}`) }
+    // How large and how long one of the app is stands in its list, so nothing of it is fetched before somebody plays it.
+    a.playsinline = ''; a.preload = own ? 'none' : 'metadata'
     if (p.__muted === true) a.muted = ''
     if (p.__looping === true) a.loop = ''
     return [spec]
@@ -133,7 +143,7 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   if (n.kind === 'spacer' && p.num_value !== undefined) a.style = `flex:0 0 ${num(number(p.num_value))}px`
   if (n.kind === 'popover') popover(n, a)
   if (p.runs !== undefined) spec.kids = runs(n, c)
-  else if (p.text !== undefined || p.title !== undefined) spec.text = text(p.text) || text(p.title)
+  else if (p.text !== undefined || p.title !== undefined) { spec.text = text(p.text) || text(p.title); if (c.cuts(c.place, text(p.class))) cut(spec) }
 
   const within = pressed || tag === 'button', boxed = n.kids.filter(k => k.props.in_text !== undefined)
   // Html ends a paragraph where a block begins, so there is none in the boxes of a text.
@@ -149,8 +159,8 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   spec.kids.forEach((s, i) => {
     const head = spec.kids[i - 1]
     if (!s.node?.props.__headed || !s.uid || !head?.uid) return
-    head.attrs.id = `h${head.uid.toString(36)}`
-    head.attrs['aria-controls'] = s.attrs.id = `h${s.uid.toString(36)}`
+    head.attrs.id ??= `h${head.uid.toString(36)}`
+    head.attrs['aria-controls'] = s.attrs.id ??= `h${s.uid.toString(36)}`
     s.attrs['aria-labelledby'] = head.attrs.id
   })
   // A popover belongs to the last thing before it, or to what it is in.
@@ -167,6 +177,15 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
   return [spec]
 }
 
+/** Its text is cut in the middle or at the start: `.cut` in ui/html/sheets.blood. */
+function cut(s: Spec) {
+  const whole = s.text
+  if (!whole) return
+  s.text = undefined
+  s.cut = true
+  s.kids = [{ tag: 'span', attrs: { class: 'cut' }, kids: [{ tag: 'span', attrs: { class: 'cut-text', dir: 'auto', 'data-whole': whole }, kids: [], text: whole }] }]
+}
+
 /** `contents`: only what is in it is laid out. Nothing can lie beside such an element, for it is nowhere. */
 const boxless = (s: Spec): boolean => /(^|[\s:])contents(\s|$)/.test(text(s.node?.props.class))
 /** It, or the first in it that has a box. */
@@ -175,7 +194,20 @@ function boxOf(s: Spec): Spec | undefined {
   for (const k of s.kids) { const found = k.uid && k.node?.kind !== 'popover' ? boxOf(k) : undefined; if (found) return found }
   return undefined
 }
+/** The field keeps the focus while the arrows go through the list, so a screen reader hears from the field which one it is. */
+function leads(list: Spec, field: Spec) {
+  const id = (s: Spec) => s.attrs.id ??= `h${s.uid!.toString(36)}`, lit = litIn(list)
+  field.attrs['aria-autocomplete'] = 'list'
+  field.attrs['aria-controls'] = id(list)
+  if (lit) field.attrs['aria-activedescendant'] = id(lit)
+}
+function litIn(s: Spec): Spec | undefined {
+  for (const k of s.kids) { if (k.uid && k.node?.props.chosen) return k; const found = litIn(k); if (found) return found }
+  return undefined
+}
 function moor(popover: Spec, to: Spec) {
+  // Beside one letter of it, where letters.ts puts something to lie beside.
+  if (popover.node?.props.__at_letter !== undefined && to.tag === 'textarea') { popover.letterOf = to.uid; leads(popover, to); popover.attrs.style = `position-anchor:--l${popover.uid!.toString(36)};${popover.attrs.style}`; return }
   const anchor = `--a${to.uid!.toString(36)}`
   if (!to.attrs.style?.includes(anchor)) name(to.attrs, anchor)
   popover.attrs.style = `position-anchor:${anchor};${popover.attrs.style}`
@@ -225,9 +257,16 @@ function lead(mark: Node, to: Node | undefined, among: Spec[]) {
   if (h) style(m.attrs, 'transition-property:none')
 }
 
+/** Names that the page itself has for elements of its own. */
+const OURS = ['app', 'whole', 'told', 'ended']
+/** Whether a name is one that `#name` in an address can lead to: `is_place` in ui/html/element.blood. */
+const isPlace = (id: string): boolean => id !== '' && !/\s/.test(id) && !OURS.includes(id)
+
 function common(n: Node, a: Record<string, string>, tag: string) {
   const p = n.props
   if (n.uid) a['data-u'] = n.uid.toString(36)
+  const id = text(p.id)
+  if (isPlace(id)) a.id = id
   if (p['aria-label']) a['aria-label'] = text(p['aria-label'])
   const grip = gripOf(n)
   if (grip) a['data-drag'] = dragged(grip)
@@ -272,6 +311,7 @@ function input(n: Node, a: Record<string, string>) {
   if (a.type === 'checkbox') { if (n.kind === 'switch') a.role = 'switch'; if (p.checked) a.checked = ''; return }
   if (a.type === 'range') { a.min = num(number(p.min)); a.max = num(number(p.max)); a.step = p.step ? num(number(p.step)) : 'any'; a.value = num(number(p.num_value)); return }
   a.value = text(p.value)
+  if (p.__read_only) a.readonly = ''
   if (p.placeholder) a.placeholder = text(p.placeholder)
   if (keys && keys !== 'text') a.inputmode = keys
   if (enter && enter !== 'enter') a.enterkeyhint = enter
@@ -305,6 +345,7 @@ export const inLine = (classes: string): string => classes.startsWith(BOX) ? cla
 function runs(n: Node, c: Context): Spec[] {
   const links = new Map(items(n.props.links))
   if (c.boxes?.length && /(^|[\s:])(line-clamp-|truncate)/.test(text(n.props.class))) c.clamped(n.uid)
+  if (c.cuts(c.place, text(n.props.class))) c.skipped('the middle or the start of a text that has parts: it is cut at its end')
   return items(n.props.runs).flatMap(([classes, words], i) => {
     if (classes.startsWith(BOX)) {
       const box = c.boxes?.shift()
@@ -326,10 +367,13 @@ const SIDES = [['bottom', 'x'], ['top', 'x'], ['left', 'y'], ['right', 'y']] as 
 /** The browser puts it beside what it belongs to, and on the other side only where it does not fit. */
 function popover(n: Node, a: Record<string, string>) {
   const packed = number(n.props.placement), [side, along] = SIDES[Math.floor(packed / 3)] ?? SIDES[0], align = packed % 3
-  const spans = along === 'x' ? ['span-self-x-end', 'center', 'span-self-x-start'] : ['span-bottom', 'center', 'span-top']
+  const spans = along === 'x' ? ['span-self-x-end', 'span-all', 'span-self-x-start'] : ['span-bottom', 'span-all', 'span-top'], flips = along === 'x' ? 'flip-block' : 'flip-inline'
+  // A place where it is too wide counts as one where it does not fit, above as below: then it lies at the edge of the window, on the side where it is not too high (ui/html/sheets.blood). As many for each: Chrome 148 stands
+  // still for good if the list gets shorter while one behind its new end is in use.
+  const edge = align === 1 ? '' : ` --at-${side}-${align ? 'start' : 'end'}`
   a.popover = 'manual'
   const quiet = n.props.hint ? ';pointer-events:none' : ''
-  a.style = `position-area:${side} ${spans[align]};margin-${{ bottom: 'top', top: 'bottom', left: 'right', right: 'left' }[side]}:${num(number(n.props.gap))}px;position-try-fallbacks:${along === 'x' ? 'flip-block' : 'flip-inline'}${quiet}`
+  a.style = `position-area:${side} ${spans[align]};margin-${{ bottom: 'top', top: 'bottom', left: 'right', right: 'left' }[side]}:${num(number(n.props.gap))}px;position-try-fallbacks:${flips},${edge || ' ' + flips}, ${flips}${edge}${quiet}`
 }
 
 function drawing(n: Node, c: Context, spec: Spec) {

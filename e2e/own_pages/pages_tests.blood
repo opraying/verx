@@ -1,0 +1,89 @@
+namespace own_pages_trial
+
+const SITE: str = "https://notes.example.com"
+
+struct Home { said: str = "" }
+@derive(crossing.Wire)
+enum Heard { Is(str) }
+enum Act { Nothing }
+@derive(crossing.Wire)
+enum Fetch { Who, Follow }
+impl ui.Component<Heard, Act, Fetch> for Home {
+    fn view(m: Home, mut u: ui.Ui) -> Option<Heard> { u.text(if m.said.is_empty() { "waiting" } else { m.said.clone() }, ""); .None }
+    fn update(mut m: Home, move msg: Heard, mut _todo: ui_host.Todo<Act, Fetch>) { let Heard.Is(s) = move msg; m.said = s }
+    fn wants(m: Home) -> Vec<ui_work.Job<Fetch>> { 
+        // A connection is for the browser: the page does not wait for it, and nothing here opens one.
+        let all: Vec<ui_work.Job<Fetch>> = [ui_work.Job { key: "follow", cmd: Fetch.Follow, lasts: true }]
+        if m.said.is_empty() { all.push(ui_work.Job { key: "who", cmd: Fetch.Who }) }
+        all
+    }
+}
+
+/// What the app reads, as any handler does: it asks who is there, and not the page.
+fn greeting() -> str needs { sessions.Me } { match try sessions.Me.session() { .Ok(s) => "Notes of ${s.user}", .Err(_) => "Nobody is signed in" } }
+
+/// Where the cookie becomes a user. `ui_server` only hands it over and knows nothing of `sessions`: an app with another way to know its
+/// visitors changes this layer and `greeting`, and in the test how somebody signs in.
+layer Jobs(site: sessions.Site): ui_server.Works needs { sessions.Sessions } {
+    fn work(t: ui_server.Task) -> ui_server.Answer {
+        let came = try sessions.look_in(t.who.cookie, site)
+        t.done<Heard, Fetch>({ w => if w is .Follow { .Said(.Is("a connection was opened for a page")) } else { match came { .Ok(c) => provide { sessions.Me.Of(c) } { .Said(.Is(greeting())) }, .Err(_) => .Elsewhere } } })
+    }
+}
+layer NoApp: http.App {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(mut _req: http.Request) -> http.Response { http.Response.status(404u16) }
+}
+
+/// The page, or why there is none. Asks again until the server listens.
+fn page(port: u16, token: str) -> (str, str) needs { http.Client, std.sys.Clock } {
+    let r = http.ClientRequest.new(.Get, "http://127.0.0.1:$port/")
+    if !token.is_empty() { r.headers.set("Cookie", "a=1; __Host-session=$token") ?? () }
+    for _ in 0..200 {
+        if (try http.Client.execute(r.clone())) is .Ok(got) { return (got.text() ?? "", got.header("cache-control") ?? "") }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    ("no answer", "")
+}
+
+/// What is wrong.
+fn tried(port: u16, ann: str, bo: str) -> Vec<str> needs { http.Client, sessions.Sessions, std.sys.Clock } {
+    let wrong: Vec<str> = []
+    // Several desks and hands, one after the other for different people.
+    for _ in 0..8 { for (token, mine, not) in [(ann.clone(), "Notes of ann", "Notes of bo"), (bo.clone(), "Notes of bo", "Notes of ann"), ("", "Nobody is signed in", "Notes of"), ("no-such-token", "Nobody is signed in", "Notes of")] {
+        let (text, kept) = page(port, token)
+        if !text.contains(mine) || text.contains(not) { wrong.push("not \"$mine\": $text") }
+        if kept != "no-store" { wrong.push("somebody may keep it: $kept") }
+        if !token.is_empty() && text.contains(token) { wrong.push("the page has the token") }
+    } }
+    sessions.Sessions.end(ann) catch { e => wrong.push(e.why) }
+    if !page(port, ann).0.contains("Nobody is signed in") { wrong.push("signed out, and still there") }
+    if !page(port, bo).0.contains("Notes of bo") { wrong.push("somebody else is signed out too") }
+    wrong
+}
+
+test "a page is written for whoever is signed in, and nobody gets that of another" {
+    provide { std.sys.Host } { provide { std.sys.Stdio.Capture, std.sys.Signals.Test, std.sys.Process.Test, std.tasks.PoolTasks, database_sqlite.Engine } {
+        provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }), database_sqlite.Memory(database_sqlite.Options {}) } { provide { sessions.Sessions.Table(sessions.Rules {}) } {
+            database.Database.exec_script(sessions.TABLE)?
+            let site = sessions.Site.of(SITE)?
+            let ann = sessions.Sessions.start("ann", "", "")?.expose().to_owned()
+            let bo = sessions.Sessions.start("bo", "", "")?.expose().to_owned()
+            // One that is free: `serve` does not say which it took.
+            let port = { let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?; let p = handle.port(); handle.release(); server.close(); p }
+            let o = ui_server.Options { port, folder: "tmp", hold: std.time.seconds(5), address: SITE }
+            let wrong = scope {
+                let asking = fork { let all = tried(port, ann, bo); std.sys.Signals.Test.inject(.Term); all }
+                provide { NoApp, http.WorkerHandler.None, Jobs(site), ui_server.NoAddresses, serving.Always } {
+                    let ran = try ui_server.serve<Home, Heard, Act, Fetch>(o, { _who => Home {} })
+                    let all = asking.join_ok()
+                    if ran is .Err(e) { all.push(e.why) }
+                    all
+                }
+            }
+            assert wrong == []
+            let log = std.sys.Stdio.Capture.stderr_text()?
+            assert !log.contains(ann) && !log.contains(bo)
+        } }
+    } }
+}

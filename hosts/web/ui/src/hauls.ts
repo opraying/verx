@@ -100,7 +100,7 @@ export class Axis {
   }
 }
 
-interface Sledge { x: Axis | null, y: Axis | null, step: number | null, handle: boolean, goes: boolean, moved: number }
+interface Sledge { x: Axis | null, y: Axis | null, step: number | null, handle: boolean, goes: boolean, moved: number, sent: string }
 const TRAILS = ['follow_opacity', 'follow_scale', 'follow_scale_x', 'follow_scale_y', 'follow_x', 'follow_y'] as const
 interface Trail { what: typeof TRAILS[number], lead: string, of: string, stops: [number, number][] }
 export function readTrail(what: Trail['what'], words: string): Trail {
@@ -158,7 +158,7 @@ export class Hauls {
       const id = text(n.props.id)
       if (id) { this.#names.set(id, n.uid); this.#ids.set(n.uid, id) }
       const h = n.props.haul === undefined ? undefined : courses.get(BigInt(number(n.props.haul)))
-      if (h) { there.add(n.uid); this.#take(n.uid, h) }
+      if (h) { there.add(n.uid); this.#take(n.uid, h); this.#send(n.uid, text(n.props.__hauled_to)) }
       const own = TRAILS.flatMap(what => n.props[what] ? [readTrail(what, text(n.props[what]))] : [])
       if (own.length) trails.set(n.uid, own)
       n.kids.forEach(walk)
@@ -205,7 +205,21 @@ export class Hauls {
   #take(uid: bigint, h: UiHostHaul) {
     const had = this.#sledges.get(uid)
     const axis = (rail: UiHostRail | null, was: Axis | null | undefined) => rail && Object.assign(was ?? new Axis(rail), { rail, stiffness: h.stiffness, damping: h.damping })
-    this.#sledges.set(uid, Object.assign(had ?? { goes: false, moved: 0 }, { x: axis(h.x, had?.x), y: axis(h.y, had?.y), step: h.step, handle: h.handle }))
+    this.#sledges.set(uid, Object.assign(had ?? { goes: false, moved: 0, sent: '' }, { x: axis(h.x, had?.x), y: axis(h.y, had?.y), step: h.step, handle: h.handle }))
+  }
+  /** `Scene.glides_on`. True for what is not moved about. */
+  room(uid: bigint, dx: number): boolean {
+    const s = this.#sledges.get(uid), a = s?.x
+    return !s || !!a && (dx > 0 ? a.value < a.high - 0.5 : a.value > a.low + 0.5)
+  }
+  /** `Scene.send_haul`. */
+  #send(uid: bigint, to: string) {
+    const s = this.#sledges.get(uid)!, was = s.sent
+    s.sent = to
+    if (!was || !to || was === to || s.x?.held || s.y?.held) return
+    const [x = 0, y = 0] = to.split(' ').map(Number), off = ([[s.x, x], [s.y, y]] as const).filter(([a, way]) => a && (s.goes || Math.abs(a.value - way) > 0.01))
+    for (const [a, way] of off) a!.go(way)
+    if (off.length) this.#off(s)
   }
 
   /** Whether it is one that is moved about. */

@@ -1227,9 +1227,9 @@ export function takeWebgpuFrame(r: Reader): WebgpuFrame { return { owner: r.u64(
 export function putWebgpuFrame(w: Writer, x: WebgpuFrame) { w.u64(x.owner); w.many(x.setup, x => putWebgpuOp(w, x)); w.many(x.commands, x => putWebgpuCommand(w, x)); w.bool(x.going); w.bool(x.opaque) }
 
 // guest_ui.Order
-export interface GuestUiOrder { key: string, work: Uint8Array, after: bigint }
-export function takeGuestUiOrder(r: Reader): GuestUiOrder { return { key: r.str(), work: r.bytes(), after: r.i64() } }
-export function putGuestUiOrder(w: Writer, x: GuestUiOrder) { w.str(x.key); w.bytes(x.work); w.i64(x.after) }
+export interface GuestUiOrder { key: string, work: Uint8Array, after: bigint, lasts: boolean, broke: Uint8Array | null }
+export function takeGuestUiOrder(r: Reader): GuestUiOrder { return { key: r.str(), work: r.bytes(), after: r.i64(), lasts: r.bool(), broke: r.maybe(() => r.bytes()) } }
+export function putGuestUiOrder(w: Writer, x: GuestUiOrder) { w.str(x.key); w.bytes(x.work); w.i64(x.after); w.bool(x.lasts); w.maybe(x.broke, x => w.bytes(x)) }
 
 // ui_host.Feel
 const namesUiHostFeel = ['Selection', 'Tap', 'Success', 'Warning', 'Failure'] as const
@@ -2178,6 +2178,35 @@ export interface FilePanelItem { file: FilePanelFile, folder: boolean, bytes: bi
 export function takeFilePanelItem(r: Reader): FilePanelItem { return { file: takeFilePanelFile(r), folder: r.bool(), bytes: r.u64() } }
 export function putFilePanelItem(w: Writer, x: FilePanelItem) { putFilePanelFile(w, x.file); w.bool(x.folder); w.u64(x.bytes) }
 
+// photo_panel.Wanted
+export interface PhotoPanelWanted { most: number, largest: number }
+export function takePhotoPanelWanted(r: Reader): PhotoPanelWanted { return { most: r.u32(), largest: r.u32() } }
+export function putPhotoPanelWanted(w: Writer, x: PhotoPanelWanted) { w.u32(x.most); w.u32(x.largest) }
+
+// photo_panel.Answer
+export type PhotoPanelAnswer =
+  | { is: 'Waiting' }
+  | { is: 'Photos', files: Array<FilePanelFile>, missed: number }
+  | { is: 'Not', 0: TroubleTrouble }
+  | { is: 'Over' }
+export function takePhotoPanelAnswer(r: Reader): PhotoPanelAnswer {
+  switch (r.tag()) {
+    case 0: return { is: 'Waiting' }
+    case 1: return { is: 'Photos', files: r.many(() => takeFilePanelFile(r)), missed: r.u32() }
+    case 2: return { is: 'Not', 0: takeTroubleTrouble(r) }
+    case 3: return { is: 'Over' }
+    default: return r.wrong('photo_panel.Answer')
+  }
+}
+export function putPhotoPanelAnswer(w: Writer, x: PhotoPanelAnswer) {
+  switch (x.is) {
+    case 'Waiting': w.tag(0); break
+    case 'Photos': w.tag(1); w.many(x.files, x => putFilePanelFile(w, x)); w.u32(x.missed); break
+    case 'Not': w.tag(2); putTroubleTrouble(w, x[0]); break
+    case 'Over': w.tag(3); break
+  }
+}
+
 // notices.Notice
 export interface NoticesNotice { id: string, title: string, body: string, sound: boolean, actions: Array<[string, string]> }
 export function takeNoticesNotice(r: Reader): NoticesNotice { return { id: r.str(), title: r.str(), body: r.str(), sound: r.bool(), actions: r.many(() => [r.str(), r.str()] as [string, string]) } }
@@ -2207,6 +2236,30 @@ export function putNoticesNews(w: Writer, x: NoticesNews) {
     case 'Chosen': w.tag(2); w.str(x[0]); w.str(x[1]); break
     case 'Dismissed': w.tag(3); w.str(x[0]); break
     case 'Not': w.tag(4); w.str(x[0]); putTroubleTrouble(w, x[1]); break
+  }
+}
+
+// notices.When
+export type NoticesWhen =
+  | { is: 'After', seconds: bigint }
+  | { is: 'At', unix: bigint }
+  | { is: 'Daily', hour: number, minute: number }
+  | { is: 'Weekly', day: number, hour: number, minute: number }
+export function takeNoticesWhen(r: Reader): NoticesWhen {
+  switch (r.tag()) {
+    case 0: return { is: 'After', seconds: r.u64() }
+    case 1: return { is: 'At', unix: r.i64() }
+    case 2: return { is: 'Daily', hour: r.u8(), minute: r.u8() }
+    case 3: return { is: 'Weekly', day: r.u8(), hour: r.u8(), minute: r.u8() }
+    default: return r.wrong('notices.When')
+  }
+}
+export function putNoticesWhen(w: Writer, x: NoticesWhen) {
+  switch (x.is) {
+    case 'After': w.tag(0); w.u64(x.seconds); break
+    case 'At': w.tag(1); w.i64(x.unix); break
+    case 'Daily': w.tag(2); w.u8(x.hour); w.u8(x.minute); break
+    case 'Weekly': w.tag(3); w.u8(x.day); w.u8(x.hour); w.u8(x.minute); break
   }
 }
 
@@ -2469,10 +2522,12 @@ export function putPadsShake(w: Writer, x: PadsShake) { w.f64(x.rumble); w.f64(x
 // guest_ui.Pages. What fails throws `Failed` with the value.
 export interface GuestUiPages {
   call(what: GuestUiCall): GuestUiSaid | Promise<GuestUiSaid>
+  say(msg: Uint8Array): boolean | Promise<boolean>
 }
 export function answersGuestUiPages(s: GuestUiPages): Array<Answers> {
   return [
-    { id: 0xbbb9dfb4d0e67762n, name: 'guest_ui.Pages.call', answer: (r, beside) => { const a = [takeGuestUiCall(r)] as const; return told(() => s.call(...a), (w, x) => putGuestUiSaid(w, x)) } },
+    { id: 0x3c407197e22e08f0n, name: 'guest_ui.Pages.call', answer: (r, beside) => { const a = [takeGuestUiCall(r)] as const; return told(() => s.call(...a), (w, x) => putGuestUiSaid(w, x)) } },
+    { id: 0x83630cf490e17cefn, name: 'guest_ui.Pages.say', answer: (r, beside) => { const a = [r.bytes()] as const; return told(() => s.say(...a), (w, x) => w.bool(x)) } },
   ]
 }
 
@@ -2704,12 +2759,32 @@ export function answersFilePanelFiles(s: FilePanelFiles): Array<Answers> {
   ]
 }
 
+// photo_panel.PhotoPanels. What fails throws `Failed` with the value.
+export interface PhotoPanelPhotoPanels {
+  choose(w_: PhotoPanelWanted): bigint | Promise<bigint>
+  take(largest: number): bigint | Promise<bigint>
+  can_take(): boolean | Promise<boolean>
+  answer(panel: bigint): PhotoPanelAnswer | Promise<PhotoPanelAnswer>
+  end(panel: bigint): void | Promise<void>
+}
+export function answersPhotoPanelPhotoPanels(s: PhotoPanelPhotoPanels): Array<Answers> {
+  return [
+    { id: 0x68c5c458ce246bc7n, name: 'photo_panel.PhotoPanels.choose', answer: (r, beside) => { const a = [takePhotoPanelWanted(r)] as const; return told(() => s.choose(...a), (w, x) => w.u64(x), (w, x: TroubleTrouble) => putTroubleTrouble(w, x)) } },
+    { id: 0x934a5e96b8aba7d0n, name: 'photo_panel.PhotoPanels.take', answer: (r, beside) => { const a = [r.u32()] as const; return told(() => s.take(...a), (w, x) => w.u64(x), (w, x: TroubleTrouble) => putTroubleTrouble(w, x)) } },
+    { id: 0x26a09929141294b0n, name: 'photo_panel.PhotoPanels.can_take', answer: (r, beside) => { const a = [] as const; return told(() => s.can_take(...a), (w, x) => w.bool(x)) } },
+    { id: 0x03524de13912a408n, name: 'photo_panel.PhotoPanels.answer', answer: (r, beside) => { const a = [r.u64()] as const; return told(() => s.answer(...a), (w, x) => putPhotoPanelAnswer(w, x)) } },
+    { id: 0xa376e718d4906a49n, name: 'photo_panel.PhotoPanels.end', answer: (r, beside) => { const a = [r.u64()] as const; return told(() => s.end(...a), (w, x) => undefined) } },
+  ]
+}
+
 // notices.Notices. What fails throws `Failed` with the value.
 export interface NoticesNotices {
   post(n: NoticesNotice): void | Promise<void>
   news(): Array<NoticesNews> | Promise<Array<NoticesNews>>
   remove(id: string): void | Promise<void>
   remove_all(): void | Promise<void>
+  plan(n: NoticesNotice, when: NoticesWhen): void | Promise<void>
+  planned(): Array<string> | Promise<Array<string>>
 }
 export function answersNoticesNotices(s: NoticesNotices): Array<Answers> {
   return [
@@ -2717,6 +2792,8 @@ export function answersNoticesNotices(s: NoticesNotices): Array<Answers> {
     { id: 0xea61c30cd2951999n, name: 'notices.Notices.news', answer: (r, beside) => { const a = [] as const; return told(() => s.news(...a), (w, x) => w.many(x, x => putNoticesNews(w, x))) } },
     { id: 0x255f8c67fda1763en, name: 'notices.Notices.remove', answer: (r, beside) => { const a = [r.str()] as const; return told(() => s.remove(...a), (w, x) => undefined) } },
     { id: 0x03e6591393905e29n, name: 'notices.Notices.remove_all', answer: (r, beside) => { const a = [] as const; return told(() => s.remove_all(...a), (w, x) => undefined) } },
+    { id: 0x338834c25cd01126n, name: 'notices.Notices.plan', answer: (r, beside) => { const a = [takeNoticesNotice(r), takeNoticesWhen(r)] as const; return told(() => s.plan(...a), (w, x) => undefined) } },
+    { id: 0xa3c4482456a0c9b9n, name: 'notices.Notices.planned', answer: (r, beside) => { const a = [] as const; return told(() => s.planned(...a), (w, x) => w.many(x, x => w.str(x))) } },
   ]
 }
 

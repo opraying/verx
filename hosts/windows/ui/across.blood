@@ -1,0 +1,236 @@
+/// Text that is selected across several texts. `ui_host` says what is selected; here is which letter is at a point, the color behind the letters, and
+/// what is copied.
+namespace ui_winui
+
+/// What is selected: its words and how they look, whether all of them are there, and whether the user wants them as soon as they are.
+struct Picks { parts: Vec<(str, str)> = [], whole: bool = true, wanted: bool = false }
+
+/// These bytes of a text are selected, and the mark for it that is among the others of its element.
+@derive(Copy)
+struct Picked { from: u64, to: u64, mark: win32.Ref = win32.Ref.NONE }
+
+/// Letters that follow each other in one element: where it begins, the first of them among all letters of the text, and how many there are.
+@derive(Copy)
+struct Stretch { start: win32.Ref, first: u64, count: u64 }
+
+/// The words of a text as they were written and as they are shown. A box has no letter here, neither to be marked nor to be pointed at.
+fn Host.word_parts(h: Host, node: u32) -> Vec<ui_host.Worded> {
+    let runs = h.runs[node.to_u64()]
+    if runs.is_empty() { let own = h.texts[node.to_u64()].clone(); return [ui_host.Worded { shown: h.looks[node.to_u64()].look.shown(own), own }] }
+    [ui_host.Worded { own: r.text.clone(), shown: r.visuals.look.shown(r.text) } for r in runs if r.room is .None]
+}
+
+/// How many letters there are before the words: an indent is a part of its own.
+fn Host.led_in(h: Host, node: u32) -> u64 {
+    let parts = h.parts_in(node)
+    if parts.is_empty() { return 0 }
+    let n = 0u64
+    for i in 0..parts.len() - std.num.max(h.runs[node.to_u64()].len(), 1) { let shown = parts[i].visuals.look.shown(parts[i].text); n += ui_host.units_before(shown)[shown.len()] }
+    n
+}
+
+/// The parts of a text on the screen, and which of them hold words.
+fn Host.inlines_of(h: Host, node: u32) -> Option<(win32.Owned<winui.InlineCollection>, Vec<bool>)> needs { Kit } fails { win32.Error } {
+    let words = h.items[node.to_u64()].words
+    if h.items[node.to_u64()].boxed {
+        let .Some(flow) = std.Map.lookup(h.flows, node) else { return .None }
+        let blocks = as_a<winui.RichTextBlock>(words).blocks()?
+        defer blocks.release()
+        let first = blocks.get().at(0)?
+        defer first.release()
+        let .Some(p) = win32.cast<winui.Paragraph, winui.Block>(first.get()) else { return .None }
+        defer p.release()
+        return .Some((p.get().inlines()?, [f is .Some(_) for f in flow.parts]))
+    }
+    let all = as_a<winui.TextBlock>(words).inlines()?
+    defer all.release()
+    let before = if h.runs[node.to_u64()].is_empty() && h.looks[node.to_u64()].look.indent <= 0.0 { 0u64 } else { h.parts_in(node).len() - std.num.max(h.runs[node.to_u64()].len(), 1) }
+    let count = all.get().size()?.to_u64()
+    .Some((all.share(), [i >= before for i in 0..count]))
+}
+
+fn Host.stretches(h: Host, node: u32) -> Vec<Stretch> needs { Kit } fails { win32.Error } {
+    let out: Vec<Stretch> = []
+    let .Some((all, words)) = move h.inlines_of(node)? else { return out }
+    defer all.release()
+    let first = 0u64
+    for i in 0..words.len() {
+        if !words[i] { continue }
+        let one = all.get().at(i.to_u32())?
+        defer one.release()
+        let .Some(run) = win32.cast<winui.Run, winui.Inline>(one.get()) else { continue }
+        defer run.release()
+        let e = one.get().as_text_element()
+        let from = e.content_start()?
+        defer from.release()
+        let to = e.content_end()?
+        defer to.release()
+        let count = std.num.max(to.get().offset()? - from.get().offset()?, 0).to_u64()
+        out.push(Stretch { start: from.share().into_ref(), first, count })
+        first += count
+    }
+    out
+}
+
+/// The edge of the letter `at`: where it begins, or where it ends.
+fn edge_in(all: [Stretch], at: u64, end: bool) -> Option<winrt.Rect> needs { Kit } fails { win32.Error } {
+    let side: winui.LogicalDirection = if end { .Backward } else { .Forward }
+    for s in all {
+        if at < s.first || at >= s.first + s.count { continue }
+        let .Some(place) = move as_a<winui.TextPointer>(s.start).position_at_offset((at - s.first).to_i32() + if end { 1i32 } else { 0i32 }, side)? else { return .None }
+        defer place.release()
+        return .Some(place.get().character_rect(side)?)
+    }
+    .None
+}
+
+/// The gap that is nearest to a point of the text, and the letter that is there. `breaks` are the letters that end a line.
+fn aim_in(all: [Stretch], breaks: [u64], x: f64, y: f64) -> Option<(u64, u64)> needs { Kit } fails { win32.Error } {
+    if all.is_empty() { return .None }
+    let count = all[all.len() - 1].first + all[all.len() - 1].count
+    if count == 0 { return .Some((0, 0)) }
+    // The first letter that ends below the point.
+    let (low, high) = (0u64, count - 1)
+    while low < high {
+        let middle = (low + high) / 2
+        let below = edge_in(all, middle, false)? is .Some(r) && (r.y + r.height).to_f64() > y
+        if below { high = middle } else { low = middle + 1 }
+    }
+    let .Some(line) = edge_in(all, low, false)? else { return .None }
+    // Under the last line it is the last letter of all, and where a smaller letter ends the line above, that line begins before it.
+    while low > 0 && edge_in(all, low - 1, false)? is .Some(r) && r.y + r.height / 2.0f32 > line.y { low -= 1 }
+    let (begin, end, near_end) = (low, low, false)
+    let least = 1.0e12f64
+    for at in low..count {
+        if breaks.any({ b => b == at }) { break }
+        let (.Some(a), .Some(b)) = (edge_in(all, at, false)?, edge_in(all, at, true)?) else { break }
+        if a.y + a.height / 2.0f32 > line.y + line.height { break }
+        let (from, to) = (a.x.to_f64(), b.x.to_f64() + b.width.to_f64())
+        // Of what is drawn as one, such as a sign of several letters, the first has all the room.
+        if at > low && (to - from).abs() < 0.01 { if end == at { end = at + 1 }; continue }
+        let far = (from.min(to) - x).max(x - from.max(to)).max(0.0)
+        if far < least { least = far; begin = at; end = at + 1; near_end = (x - to).abs() < (x - from).abs() }
+    }
+    .Some((if near_end { end } else { begin }, begin))
+}
+
+/// The letter at a point of a node.
+fn Host.letter_at(mut h: Host, node: u32, x: f64, y: f64) -> Option<ui_host.Aim> needs { Kit } {
+    if !h.has(node) || h.items[node.to_u64()].role != .Text || h.items[node.to_u64()].words == win32.Ref.NONE { return .None }
+    h.write_waiting()
+    let found: Option<(u64, u64)> = try { h.aim_at(node, x, y)? } catch { win32.Error { code } => { h.report("a letter: ${win32.Error { code }.message()}"); .None } }
+    let .Some((gap, letter)) = found else { return .None }
+    let parts = h.word_parts(node)
+    .Some(ui_host.Aim { gap: ui_host.byte_of(parts, gap), letter: ui_host.byte_of(parts, letter) })
+}
+
+fn Host.aim_at(mut h: Host, node: u32, x: f64, y: f64) -> Option<(u64, u64)> needs { Kit } fails { win32.Error } {
+    let i = h.items[node.to_u64()]
+    let words = as_a<winui.UiElement>(i.words)
+    words.update_layout()?
+    if as_a<winui.FrameworkElement>(i.words).actual_height()? == 0.0 { return .None }
+    // Of a text that is no more than its `Text` WinUI does not say where the letters are.
+    if !i.boxed && h.parts_in(node).is_empty() {
+        let t = as_a<winui.TextBlock>(i.words)
+        let v = h.looks[node.to_u64()].clone()
+        let marks = t.text_highlighters()?
+        defer marks.release()
+        if marks.get().size()? == 0 {
+            h.set_parts(t, [ui_host.Run { text: h.texts[node.to_u64()].clone(), class: "", visuals: v.clone() }], v, false)?
+            words.update_layout()?
+        }
+    }
+    let way = words.transform_to_visual(as_a<winui.UiElement>(i.raw))?
+    defer way.release()
+    let corner = way.get().transform_point(winrt.Point { x: 0.0, y: 0.0 })?
+    let all = h.stretches(node)?
+    let (breaks, before): (Vec<u64>, u64) = ([], 0)
+    for p in h.word_parts(node) {
+        let units = ui_host.units_before(p.shown)
+        for b in 0..p.shown.len() { if p.shown.byte(b) == 10u8 { breaks.push(before + units[b]) } }
+        before += units[p.shown.len()]
+    }
+    let found = try { aim_in(all, breaks, x - corner.x.to_f64(), y - corner.y.to_f64())? }
+    for s in all { let_go(s.start) }
+    match found { .Ok(a) => a, .Err(e) => fail e }
+}
+
+/// Selects these bytes of a text, or nothing of it.
+fn Host.pick(mut h: Host, node: u32, from: u64, to: u64) needs { Kit } {
+    if !h.has(node) { return }
+    let mark = match std.Map.lookup(h.picked, node) { .Some(p) => p.mark, .None => win32.Ref.NONE }
+    if from >= to && mark == win32.Ref.NONE { let _ = h.picked.remove(node); return }
+    let _ = h.picked.insert(node, Picked { from, to, mark })
+    h.write_waiting()
+    try { h.show_picked(node)? } catch { win32.Error { code } => h.report("what is selected: ${win32.Error { code }.message()}") }
+}
+
+/// Puts the color of what is selected behind its letters, in front of the colors that are there. Whatever writes the text anew takes it away.
+fn Host.show_picked(mut h: Host, node: u32) needs { Kit } fails { win32.Error } {
+    let .Some(p) = std.Map.lookup(h.picked, node) else { return }
+    let i = h.items[node.to_u64()]
+    if i.words == win32.Ref.NONE || i.boxed && std.Map.lookup(h.flows, node) is .None { return }
+    let marks = if i.boxed { as_a<winui.RichTextBlock>(i.words).text_highlighters()? } else { as_a<winui.TextBlock>(i.words).text_highlighters()? }
+    defer marks.release()
+    if p.mark != win32.Ref.NONE {
+        let (found, at) = marks.get().index_of(as_a<winui.TextHighlighter>(p.mark))?
+        if found { marks.get().remove_at(at)? }
+        let_go(p.mark)
+        let _ = h.picked.insert(node, Picked { from: p.from, to: p.to })
+    }
+    if p.from >= p.to { let _ = h.picked.remove(node); return }
+    let parts = h.word_parts(node)
+    let (from, to) = (ui_host.unit_of(parts, p.from), ui_host.unit_of(parts, p.to))
+    // What a text has that is selected alone.
+    let color = if i.boxed { as_a<winui.RichTextBlock>(i.words).selection_highlight_color()? } else { as_a<winui.TextBlock>(i.words).selection_highlight_color()? }
+    let c = match move color { .Some(b) => { defer b.release(); b.get().color()? }, .None => color_of(0x0078D4FFu32) }
+    let ground = c.r.to_u32() << 24 | c.g.to_u32() << 16 | c.b.to_u32() << 8 | 0xFFu32
+    // White, but for a light color the user chose for more contrast.
+    let light = c.r.to_u32() * 3u32 + c.g.to_u32() * 6u32 + c.b.to_u32() > 1600u32
+    let mark = winui.TextHighlighter.new()?
+    defer mark.release()
+    mark.get().set_background(as_a<winui.Brush>(h.brush(ground)?))?
+    mark.get().set_foreground(as_a<winui.Brush>(h.brush(if light { 0x000000FFu32 } else { 0xFFFFFFFFu32 })?))?
+    let ranges = mark.get().ranges()?
+    defer ranges.release()
+    ranges.get().append(winui.TextRange { start_index: (h.led_in(node) + from).to_i32(), length: (to - from).to_i32() })?
+    marks.get().append(mark.get())?
+    let _ = h.picked.insert(node, Picked { from: p.from, to: p.to, mark: mark.share().into_ref() })
+}
+
+fn Host.forget_picked(mut h: Host, node: u32) needs { Kit } { if h.picked.remove(node) is .Some(p) { let_go(p.mark) } }
+
+fn Host.pick_words(mut h: Host, parts: [(str, str)], whole: bool) needs { Kit } {
+    let wanted = h.picks.wanted && !whole
+    let late = h.picks.wanted && whole && !parts.is_empty()
+    h.picks = Picks { parts: parts.to_vec(), whole, wanted }
+    if late { let _ = h.copy_picks() }
+}
+
+/// Copy what is selected across texts. False if nothing is.
+fn Host.copy_picks(mut h: Host) -> bool needs { Kit } {
+    if h.picks.parts.is_empty() { return false }
+    if !h.picks.whole { h.picks.wanted = true; return true }
+    try {
+        let parcel = windows_core.DataPackage.new()?
+        defer parcel.release()
+        parcel.get().set_text(std.text.join([p.0.clone() for p in h.picks.parts], ""))?
+        if ui_host.copied_html(h.picks.parts) is .Some(html) { parcel.get().set_html_format(windows_core.HtmlFormatHelper.create_html_format(html)?)? }
+        windows_core.Clipboard.set_content(parcel.get())?
+        // It stays when the app goes.
+        windows_core.Clipboard.flush()?
+    } catch { win32.Error { code } => h.report("copying: ${win32.Error { code }.message()}") }
+    true
+}
+
+/// What the user is offered for what is selected across texts, at this point of a surface, in the words of Windows.
+fn Host.offer_words(mut h: Host, surface: u32, x: f64, y: f64) needs { Kit } {
+    try {
+        let copy = winui.StandardUiCommand.with_kind(.Copy)?
+        defer copy.release()
+        h.open_context_menu(surface, [ui_core.ItemPair { id: COPIES, label: copy.get().as_xaml_ui_command().label()? }], surface, x, y)?
+    } catch { win32.Error { code } => h.report("a menu: ${win32.Error { code }.message()}") }
+}
+
+/// The entry of that menu. No app has one that is called so.
+const COPIES: str = "blood:copy"

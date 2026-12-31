@@ -686,7 +686,7 @@ def reference(p, space, files, name, others, found, pages):
             for (_, name_, h), (_, _, s) in zip(headings, listing([(title, '', all_, '')])):
                 if not isinstance(s, str):
                     words = f'{len(s["all"])} constants' if 'all' in s else told(first(s['doc'], 110)).replace('|', chr(92) + '|')
-                    out.append(f'| [{name_}](/api/{at}?at={h}) | {words} |')
+                    out.append(f'| [{name_}](/api/{at}#{h}) | {words} |')
             out.append('')
         pages[f'api/{name}'] = '\n'.join(out).rstrip() + '\n'
     else:
@@ -703,7 +703,7 @@ def seen(page, all_, space, name, found):
         if isinstance(s, str):
             continue
         for one in s.get('all', [s]):
-            found.append((one['kind'], one['name'] if 'all' in s else title, space, f'/api/{name}?at={at}', first(one['doc'], 110)))
+            found.append((one['kind'], one['name'] if 'all' in s else title, space, f'/api/{name}#{at}', first(one['doc'], 110)))
 
 
 def hosts_page(found):
@@ -717,7 +717,7 @@ def hosts_page(found):
             p = package(os.path.relpath(os.path.dirname(path), ROOT))
             count += 1
             out.append(f'| [{p["name"]}]({REPO}/{p["folder"]}) | {told(first(p["about"], 200)).replace("|", chr(92) + "|")} |')
-            found.append(('package', p['name'], f'hosts/{system}', f'/api/hosts?at={slug(title)}', first(p['about'], 110)))
+            found.append(('package', p['name'], f'hosts/{system}', f'/api/hosts#{slug(title)}', first(p['about'], 110)))
         out.append('')
     return '\n'.join(out), count
 
@@ -819,7 +819,7 @@ def contents():
         for s, h, body in items:
             pages[f'docs/{s}'] = f'# {h["title"]}\n\n{h["description"]}\n\n{with_pieces(re.sub(r"^```blood whole.*$", "```blood", body, flags=re.M))}\n'
             found.append(('guide', h['title'], c, f'/docs/{s}', first(h['description'], 110)))
-            found += [('heading', text, h['title'], f'/docs/{s}?at={at}', '') for _, text, at in anchors(pages[f'docs/{s}'])]
+            found += [('heading', text, h['title'], f'/docs/{s}#{at}', '') for _, text, at in anchors(pages[f'docs/{s}'])]
     posts = {}
     for what in ('blog', 'changelog'):
         posts[what] = []
@@ -857,7 +857,7 @@ def contents():
                 count += sum(len(all_) for _, _, all_ in files)
         api.append({'title': title, 'items': items})
     # Where each public name is described, for the pages of the components.
-    places = {f'{space}.{title}': at for _, title, space, at, _ in found if at.startswith('/api/') and '?at=' in at}
+    places = {f'{space}.{title}': at for _, title, space, at, _ in found if at.startswith('/api/') and '#' in at}
     symbols_ = {f'{space}.{s["name"]}': {**s, 'at': places.get(f'{space}.{s["name"]}', '/api')} for _, all_ in groups for p in all_ for space, files in p['spaces'].items() for _, _, l in files for s in l}
     import site_components
     kit, components = site_components.pages(symbols_, found)
@@ -997,7 +997,7 @@ def lost(pages):
     out = []
     for name, text in pages.items():
         for to in re.findall(r'\]\((/[^)\s]*)\)', text):
-            place, _, at = to.partition('?at=')
+            place, _, at = to.partition('#')
             if place not in known or at and at not in own.get(place, ()):
                 out.append(f'{name}: {to}')
     return out
@@ -1054,7 +1054,7 @@ def sample_consts():
     page = '# box\n\n' + body_of(files, 'box')
     assert [t for _, t, _ in anchors(page)] == ['A', 'More constants'] and page.count('```blood') == 2, page
     seen(page, [s for _, _, s in listing(files)], 'box', 'box', found)
-    assert [(f[1], f[3]) for f in found] == [('A', '/api/box?at=a')] + [(x, '/api/box?at=more-constants') for x in 'BCD'], found
+    assert [(f[1], f[3]) for f in found] == [('A', '/api/box#a')] + [(x, '/api/box#more-constants') for x in 'BCD'], found
 
 
 def bare_sig(sig):
@@ -1126,7 +1126,7 @@ def check():
     wrong = [f'leads nowhere: {x}' for x in lost(pages)] + pieces_wrong() + site_components.wrong()
     own = {name: {at for _, _, at in anchors(text)} for name, text in pages.items()}
     for kind, title, _, at, _ in found:
-        place, _, place_in = at[1:].partition('?at=')
+        place, _, place_in = at[1:].partition('#')
         if place not in own or place_in and place_in not in own[place]:
             wrong.append(f'the search leads nowhere: {title}: {at}')
     files = [name.replace('/', '-') for name in pages]

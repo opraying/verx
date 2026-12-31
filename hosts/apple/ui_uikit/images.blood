@@ -26,6 +26,7 @@ fn load(source: ui_core.ImageSource) -> Option<objc.Owned<uikit.UiImage>> needs 
             uikit.UiImage.with_data(data.get())
         }
         .Symbol(name) => symbol(name)
+        .Address(_) => .None
     }
 }
 
@@ -39,12 +40,19 @@ fn symbol(name: str) -> Option<objc.Owned<uikit.UiImage>> needs { uikit.UIKit } 
 fn UIKitHost.set_image(mut h: UIKitHost, node: u32, source: ui_core.ImageSource) needs { Kit } {
     let v = h.views[node.to_u64()]
     if v.role != .Picture { return }
-    let view = v.control.to<uikit.UiImageView>()
+    h.have_picture(node, h.loader.seat(node, source), source)
+}
+
+/// What `node` shows from now on.
+fn UIKitHost.have_picture(mut h: UIKitHost, node: u32, found: ui_pictures.Found, source: ui_core.ImageSource) needs { Kit } {
+    let view = h.views[node.to_u64()].control.to<uikit.UiImageView>()
     h.sheets[node.to_u64()].width = 0.0
     h.sheets[node.to_u64()].height = 0.0
     h.sheets[node.to_u64()].photo = Photo {}
     h.arrivals.forget(node)
-    match h.loader.seat(node, source) {
+    match found {
+        // Until it is there the box is empty.
+        .Coming => view.set_image(.None)
         .Nothing => { view.set_image(.None); if !source.is_nothing() { h.arrivals.tell(node, .Failed) } }
         .Foreign => h.let_system_read(node, source)
         .Ours(width, height) => {
@@ -73,6 +81,14 @@ fn UIKitHost.let_system_read(mut h: UIKitHost, node: u32, source: ui_core.ImageS
 
 /// What the threads have read since the last call.
 fn UIKitHost.land_pictures(mut h: UIKitHost) needs { Kit } {
+    for (node, bytes, all) in h.loader.strides() { h.arrivals.tell_part(node, ui_host.Arriving { bytes, all }) }
+    for a in h.loader.arrived() {
+        let was = h.sheets[a.node.to_u64()]
+        let size = (was.width, was.height)
+        h.have_picture(a.node, a.found, a.source)
+        // It had no size before, or that of an older one.
+        if size != (h.sheets[a.node.to_u64()].width, h.sheets[a.node.to_u64()].height) { h.told.push((a.node, .Custom(ui_host.OWN_RESIZED, []))) }
+    }
     while h.loader.landed() is .Some(a) {
         let nodes = if a.dots is .Some(p) { h.make_picture(a.key, p) } else if a.job != 0u32 && PictureSys.made(a.job) is .Some(made) { h.loader.keep(a.key, made, a.wide, a.high) } else { h.loader.give_up(a.key) }
         for n in nodes { h.show_image(n) }
@@ -140,19 +156,25 @@ fn UIKitHost.show_image(mut h: UIKitHost, node: u32) needs { Kit } {
     if h.sheets[at].photo.ours { h.show_pixels(node, ui_pictures.shown_in((h.sheets[at].width, h.sheets[at].height), (width, height), s.fit)) }
     let small = h.sheets[at].width <= width && h.sheets[at].height <= height
     let view = v.control.to<uikit.UiView>()
-    view.set_content_mode(match s.fit {
+    let (place, part) = ui_pictures.seen_in((h.sheets[at].width, h.sheets[at].height), (width, height), s.fit, s.fit_at)
+    // The view knows only the middle: elsewhere it is as large as what is seen, and has that part alone.
+    let middle = s.fit_at.is_middle()
+    let filled = middle || place == (0.0, 0.0, width, height)
+    view.set_content_mode(if !middle { .ScaleToFill } else { match s.fit {
         .Fill => .ScaleToFill
         .Contain => .ScaleAspectFit
         .Cover => .ScaleAspectFill
         .None => .Center
         .ScaleDown => if small { .Center } else { .ScaleAspectFit }
-    })
+    } })
     view.set_clips_to_bounds(true)
     let corners = ui_paint_ca.Corners.of(s, v.frame.width, v.frame.height).grown(-e.left.min(e.right).min(e.top.min(e.bottom)))
     let l = layer_of(v.control)
-    l.set_corner_radius(corners.largest())
+    ui_paint_ca.keep_dots(l, s.pixelated)
+    l.set_contents_rect(if middle { objc.CgRect.new(0.0, 0.0, 1.0, 1.0) } else { objc.CgRect.new(part.0, part.1, part.2, part.3) })
+    l.set_corner_radius(if filled { corners.largest() } else { 0.0 })
     l.set_masked_corners(corners.mask())
-    set_frame(v.control, e.left, e.top, width, height)
+    if middle { set_frame(v.control, e.left, e.top, width, height) } else { set_frame(v.control, e.left + place.0, e.top + place.1, place.2, place.3) }
 }
 
 fn symbol_weight(css: i32) -> uikit.UiImageSymbolWeight {
@@ -200,6 +222,7 @@ fn UIKitHost.drop_canvas(mut h: UIKitHost, node: u32) needs { Kit } {
     if at >= h.sheets.len() { return }
     if h.sheets[at].surf_front is .Some(s) { objc.Objects.release(s); h.sheets[at].surf_front = .None }
     for s in std.mem.take(mut h.sheets[at].surf_rest) { objc.Objects.release(s) }
+    h.sheets[at].behind.forget()
     h.sheets[at].surf_w = 0
     h.sheets[at].surf_h = 0
     if h.sheets[at].ctx is .Some(c) { objc.Objects.release(c); h.sheets[at].ctx = .None; h.sheets[at].ctx_w = 0; h.sheets[at].ctx_h = 0 }
@@ -290,6 +313,7 @@ fn UIKitHost.render_to_iosurface(
     height: f64,
     scale: f64,
     s: fabric.NodeVisuals,
+    part: Option<ui_host.Bay>,
 ) -> bool needs { Kit } {
     if IoSurfaceSys.lock(surf, 0u32, .None) != 0 { return false }
     let .Some(base) = IoSurfaceSys.base_address(surf) else {
@@ -301,13 +325,19 @@ fn UIKitHost.render_to_iosurface(
         let _ = IoSurfaceSys.unlock(surf, 0u32, .None)
         return false
     }
-    let _ = IoSurfaceSys.memset(base, 0i32, bpr * h_px)
+    if part is .None { let _ = IoSurfaceSys.memset(base, 0i32, bpr * h_px) }
     let space = h.srgb_space()
     let .Some(cg_ctx_ref) = IoSurfaceSys.bitmap_create(.Some(base), w_px, h_px, 8, bpr, space, BGRA8_PREMUL) else {
         let _ = IoSurfaceSys.unlock(surf, 0u32, .None)
         return false
     }
-    h.paint_canvas_ctx(cg_ctx_ref.to<coregraphics.CgContext>(), drawing, width, height, scale, s, false)
+    let on = cg_ctx_ref.to<coregraphics.CgContext>()
+    let high = h_px.to_f64()
+    let piece: Option<objc.Owned<coregraphics.CgContext>> = match part { .Some(p) => ui_paint_ca.piece_for(p, high, scale), .None => .None }
+    if move piece is .Some(made) {
+        h.paint_canvas_ctx(made.get(), drawing, width, height, scale, s, false)
+        ui_paint_ca.put_piece(on, made, part ?? ui_host.Bay {}, high, scale)
+    } else { h.paint_canvas_ctx(on, drawing, width, height, scale, s, part is .Some(_)) }
     IoSurfaceSys.ctx_flush(cg_ctx_ref)
     objc.Objects.release(cg_ctx_ref)
     let _ = IoSurfaceSys.unlock(surf, 0u32, .None)
@@ -382,7 +412,9 @@ fn UIKitHost.show_drawing(mut h: UIKitHost, node: u32) needs { Kit } {
     let presented_iosurf = match h.sheets[at].surf_front {
         .None => match create_bgra8_srgb_iosurface(w_px, h_px) {
             .Some(fresh) => {
-                if h.render_to_iosurface(fresh, w_px, h_px, drawing, width, height, scale, s) {
+                let part = h.sheets[at].behind.part(fresh, (width, height, scale), s)
+                if h.render_to_iosurface(fresh, w_px, h_px, drawing, width, height, scale, s, part) {
+                    h.sheets[at].behind.is_right(fresh)
                     h.sheets[at].surf_front = .Some(fresh)
                     h.sheets[at].surf_w = w_px
                     h.sheets[at].surf_h = h_px
@@ -398,7 +430,10 @@ fn UIKitHost.show_drawing(mut h: UIKitHost, node: u32) needs { Kit } {
         .Some(front) => {
             match h.spare_surface(at, w_px, h_px) {
                 .Some(back) => {
-                    if h.render_to_iosurface(back, w_px, h_px, drawing, width, height, scale, s) {
+                    let part = h.sheets[at].behind.part(back, (width, height, scale), s)
+                    let right = part is .Some(p) && (p.width <= 0.0 || p.height <= 0.0)
+                    if right || h.render_to_iosurface(back, w_px, h_px, drawing, width, height, scale, s, part) {
+                        h.sheets[at].behind.is_right(back)
                         h.sheets[at].surf_front = .Some(back)
                         h.sheets[at].surf_rest.push(front)
                         h.present_canvas(node, layer, e.left, e.top, width, height, scale, .Some(back))

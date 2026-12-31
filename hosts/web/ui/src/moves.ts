@@ -21,6 +21,8 @@ const LEAVING = 'data-leaving'
 /** For somebody who wants less motion these do not move; colors and what fades do. */
 const PLACES = new Set(['left', 'top', 'right', 'bottom']), SIZES = new Set(['width', 'height'])
 const WAYS = new Set(['transform', 'translate', 'scale', 'rotate', 'left', 'top', 'right', 'bottom', 'width', 'height'])
+/** The same of what is painted: the places in a gradient and a mask, and what is cut off. */
+const strays = (a: string) => WAYS.has(a) || a === 'clip-path' || /^--tw-(gradient|mask)-.*(position|angle)$/.test(a)
 /** Popovers that say nothing about how they go. */
 const FADE = 120
 /** What only slides in or out fades for so long for somebody who wants less motion: `CALM_FADE` in ui/engine/host/marking.blood. */
@@ -137,9 +139,15 @@ export class Moves {
   /** What the style sheet moved as the page changed. */
   #went: Going[] = []
   /** What is on its way out, by node, and whether it goes back into a box. */
-  readonly #left = new Map<bigint, { e: HTMLElement, into: boolean }>()
+  readonly #left = new Map<bigint, { e: HTMLElement, into: boolean, up: bigint | undefined, id: string }>()
+  /** What each node is in, now and in the frame before. */
+  #ups = new Map<bigint, bigint>()
+  #were = new Map<bigint, bigint>()
+  /** Something that was in a node is gone. */
+  readonly #gone: (up: bigint | undefined, id: string) => void
 
-  constructor({ root, tree }: Ground, keyed: () => boolean, style: Style) {
+  constructor({ root, tree }: Ground, keyed: () => boolean, style: Style, gone: (up: bigint | undefined, id: string) => void) {
+    this.#gone = gone
     this.#style = style
     this.#tree = tree
     this.#shares = new Shares(root, style)
@@ -149,7 +157,7 @@ export class Moves {
     tree.addEventListener('transitionrun', e => {
       if ((e as TransitionEvent).propertyName === 'translate' && e.target instanceof Element) this.#glides.yields(e.target)
       // Of what goes, `#calmly` sees to it.
-      if (!calm() || !(e.target instanceof Element) || e.target.hasAttribute(LEAVING) || !WAYS.has((e as TransitionEvent).propertyName)) return
+      if (!calm() || !(e.target instanceof Element) || e.target.hasAttribute(LEAVING) || !strays((e as TransitionEvent).propertyName)) return
       for (const a of e.target.getAnimations()) if (a instanceof CSSTransition && a.transitionProperty === (e as TransitionEvent).propertyName) a.finish()
     })
   }
@@ -165,8 +173,11 @@ export class Moves {
     this.#gates.clear()
     this.#had = calm() ? new Set(at.keys()) : null
     const here = new Set<bigint>()
-    const walk = (n: Node) => {
+    this.#were = this.#ups
+    this.#ups = new Map()
+    const walk = (n: Node, up?: bigint) => {
       here.add(n.uid)
+      if (n.uid && up) this.#ups.set(n.uid, up)
       if (n.props.__zoom_to) this.#gates.set(text(n.props.__zoom_to), n.uid)
       if (n.props.__zoom_from && !at.has(n.uid)) this.#opens.push({ uid: n.uid, name: text(n.props.__zoom_from) })
       const said = n.props.animate_layout
@@ -178,7 +189,7 @@ export class Moves {
       }
       const turns = n.props.__in_turn === undefined || calm() ? null : readTurns(text(n.props.__in_turn))
       if (turns) this.#turns.push({ turns, who: n.kids.map(k => k.uid).filter(uid => !at.has(uid)), were: turns.leaves ? [...at.get(n.uid)?.children ?? []] : [] })
-      n.kids.forEach(walk)
+      for (const k of n.kids) walk(k, n.uid || up)
     }
     walk(tree)
     for (const uid of this.#states.keys()) if (!here.has(uid)) this.#states.delete(uid)
@@ -225,7 +236,7 @@ export class Moves {
       for (const [k, v] of Object.entries({ position: popover ? 'fixed' : 'absolute', 'position-area': 'none', 'position-try-fallbacks': 'none', inset: 'auto', left: box.x + 'px', top: box.y + 'px', width: box.width + 'px', height: box.height + 'px', margin: '0', 'box-sizing': 'border-box' })) e.style.setProperty(k, v)
     }
     for (const x of who) x.setAttribute(LEAVING, '')
-    this.#left.set(s.uid!, { e, into: !!s.node?.props.__zoom_from })
+    this.#left.set(s.uid!, { e, into: !!s.node?.props.__zoom_from, up: this.#were.get(s.uid!), id: text(s.node?.props.id) })
     this.#going.push({ e, who, fades: popover && !who.length, into: text(s.node?.props.__zoom_from) })
     return true
   }
@@ -250,7 +261,7 @@ export class Moves {
       const plays: Animation[] = fades ? [e.animate({ opacity: 0 }, { duration: FADE, easing: 'ease-out', fill: 'forwards' })] : who.flatMap(x => this.#had ? this.#calmly(x, true) : playing(x))
       if (zooms) plays.push(zooms)
       // One that has nothing to play is gone at once.
-      const gone = () => { e.remove(); for (const [uid, l] of this.#left) if (l.e === e) this.#left.delete(uid) }
+      const gone = () => { e.remove(); for (const [uid, l] of this.#left) if (l.e === e) { this.#left.delete(uid); this.#gone(l.up, l.id) } }
       if (!plays.length) gone()
       else void Promise.allSettled(plays.map(a => a.finished)).then(gone)
     }
@@ -273,7 +284,7 @@ export class Moves {
 
   /** One that comes is where it belongs, and one that goes stays where it was. If only that would have shown it, it fades. What plays then. */
   #calmly(e: Element, goes: boolean): Animation[] {
-    const all = playing(e), ways = all.filter(a => WAYS.has((a as CSSTransition).transitionProperty)), rest = all.filter(a => !ways.includes(a))
+    const all = playing(e), ways = all.filter(a => strays((a as CSSTransition).transitionProperty)), rest = all.filter(a => !ways.includes(a))
     if (!ways.length) return rest
     for (const a of ways) if (goes) { a.pause(); a.currentTime = 0 } else a.finish()
     if (rest.some(a => (a as CSSTransition).transitionProperty === 'opacity')) return rest
@@ -335,7 +346,7 @@ export class Moves {
       if (loose && s?.glides && !this.#resized && !calm()) placed.push(e)
       if (loose && (s?.glides || !all)) continue
       const pace = all ?? placePace(e)
-      if (pace) moved.push({ e, was, now, pace, grows: all !== null && !loose && e instanceof HTMLElement && s?.text === undefined && !s?.node?.props.runs })
+      if (pace) moved.push({ e, was, now, pace, grows: all !== null && !loose && e instanceof HTMLElement && s?.text === undefined && !s?.cut && !s?.node?.props.runs })
     }
     this.#place(placed)
     // A box that goes where it went goes on. So does one that gets another size meanwhile without a word of moving: what it still lacks is added to that, as the systems do.

@@ -28,6 +28,8 @@ export class Zooms {
   #last = { scale: 1, rotation: 0 }
   /** Where one finger came down whose way is not known yet. */
   #one: { x: number, y: number, target: Element } | null = null
+  /** What the fingers came down on. */
+  readonly #on = new Set<EventTarget>()
   /** It is on what does not scroll: the browser gets none of its way. */
   #kept = false
 
@@ -105,6 +107,7 @@ export class Zooms {
 
   #touch(e: TouchEvent) {
     const t = e.touches[0]!
+    for (const one of e.changedTouches) this.#stay(one.target)
     this.#kept = false
     this.#one = e.touches.length === 1 && e.target instanceof Element ? { x: t.clientX, y: t.clientY, target: e.target } : null
     if (e.touches.length !== 2) { if (this.#pair) this.#stop('end'); return }
@@ -112,6 +115,20 @@ export class Zooms {
     if (!this.#begin('pinch', p.x, p.y, this.#page.under(p.x, p.y))) return
     this.#pair = p
     if (e.cancelable) e.preventDefault()
+  }
+  /** A finger belongs to what it came down on until it is lifted. If that is drawn anew meanwhile, as the lines of a chart that gets larger, only the old one hears of it, and nothing above. */
+  #stay(at: EventTarget) {
+    if (this.#on.has(at)) return
+    this.#on.add(at)
+    const off = new AbortController()
+    const hear = (e: Event) => {
+      const t = e as TouchEvent, moves = e.type === 'touchmove'
+      if (!(at as Node).isConnected) {
+        if (moves) { this.#move(t); if (this.#page.drags.on && e.cancelable) e.preventDefault() } else this.#lift(t)
+      }
+      if (!moves) { off.abort(); this.#on.delete(at) }
+    }
+    for (const kind of ['touchmove', 'touchend', 'touchcancel']) at.addEventListener(kind, hear, { passive: false, signal: off.signal })
   }
   #move(e: TouchEvent) {
     const was = this.#pair

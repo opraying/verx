@@ -9,8 +9,14 @@ const { js, until } = b, { key, box } = helpers(b)
 /** How many pages there are: each has the bar of the site. */
 const pages = () => js("document.querySelectorAll('#app [role=banner]').length")
 const at = async (where, what = where) => { await until(`window.ui_web?.page.tree && location.pathname === '${where}' && !document.querySelector('#app [data-leaving]')`, what); await sleep(200) }
-const same = async what => assert.deepEqual(await js('window.ui_web.page.dom.differs'), [], what)
+const mac = await js('/Mac/.test(navigator.userAgent)')
+const no_gpu = await js('navigator.gpu?.requestAdapter().then(a => a === null)')
+const plain = "l => l.replace(/ data-u=\"\\w+\"/g, '')", differs = `window.ui_web.page.dom.differs.map(${plain})`
+const same = async what => assert.deepEqual(await js(differs), [], what)
 const scroll = "[...document.querySelectorAll('#app *')].find(e => !e.closest('[data-leaving]') && e.scrollHeight > e.clientHeight + 200 && /auto|scroll/.test(getComputedStyle(e).overflowY))"
+/** The names of the headings, from the list beside the page, and how far one is from where a page begins. */
+const contents = "[...document.querySelectorAll('#app a[href*=\"#\"]:not([aria-label])')].filter(e => e.pathname === location.pathname).map(e => e.hash.slice(1))"
+const place = id => `(document.getElementById('${id}')?.getBoundingClientRect().top ?? 9999) - ${scroll}.getBoundingClientRect().top`
 const top = () => js(`Math.round(${scroll}.scrollTop)`)
 /** The pages of the product are in a menu of the bar. */
 const goes = async to => {
@@ -22,15 +28,19 @@ const goes = async to => {
 await run(b, {
   'every page is taken over as it was written, opened by itself': async () => {
     for (const to of ['pricing', 'features', 'about', 'resources', 'studio-cloud', 'docs']) { await b.tell('Page.navigate', { url: url + to }); await at('/' + to); await same(to) }
+    // The keys in a text have the names of this system as soon as the app has the page.
+    await b.tell('Page.navigate', { url: url + 'features' }); await until(`document.querySelector('#app button[aria-label="Shortcut: ${mac ? 'Shift Command K' : 'Ctrl+Shift+K'}"]')`, 'the name of the keys')
+    await b.tell('Page.navigate', { url: url + 'docs' }); await at('/docs')
   },
   'on a screen for fingers a page is as it was written too': async () => {
     const f = await open('about:blank', folder, { width: 420, height: 860, touch: true })
     try {
       for (const to of ['', 'features', 'pricing', 'docs', 'resources', 'studio-cloud']) {
         await f.tell('Page.navigate', { url: url + to }); await f.until(`location.pathname === '/${to}' && window.ui_web?.page.tree`, to); await sleep(200)
-        assert.deepEqual(await f.js("[matchMedia('(pointer: coarse)').matches, ...window.ui_web.page.dom.differs]"), [true], to)
+        assert.deepEqual([await f.js("matchMedia('(pointer: coarse)').matches"), ...await f.js(differs)], [true], to)
       }
-    } finally { await f.close() }
+    // The other page is drawn again only once it is in front.
+    } finally { await f.close(); await b.tell('Page.bringToFront') }
   },
   'loaded again after other pages it is taken over too, and on the way back and forward': async () => {
     await goes('/features'); await goes('/pricing')
@@ -53,6 +63,53 @@ await run(b, {
     assert.equal(await top(), 0)
     await js('history.back()'); await at('/resources'); near(await top(), 700)
     await b.reload(); await at('/resources', 'again'); near(await top(), 700); await same('scrolled')
+  },
+  'an address that ends in the name of a heading is there before the app, and stays there': async () => {
+    await b.tell('Page.navigate', { url: url + 'docs/fx' }); await at('/docs/fx')
+    const id = (await js(contents)).at(-4)
+    const { identifier } = await b.tell('Page.addScriptToEvaluateOnNewDocument', { source: 'const get = fetch; const wait = new Promise(done => { window.let_go = done }); window.fetch = (...a) => wait.then(() => get(...a))' })
+    await b.tell('Page.navigate', { url: 'about:blank' }); await b.tell('Page.navigate', { url: `${url}docs/fx#${id}` })
+    let before
+    // Whatever comes of it, the pages after this one get their app.
+    try {
+      await until(`location.pathname === '/docs/fx' && document.getElementById('${id}') && !window.ui_web`)
+      // The browser scrolls there smoothly, as the page asks for: until it stands still.
+      await until(`(async () => { const at = () => ${scroll}.scrollTop, was = at(); await new Promise(done => setTimeout(done, 200)); return was > 0 && at() === was })()`, 'it went there without the app')
+      assert.equal(await js('window.ui_web === undefined'), true)
+      before = await js(place(id)); near(before, 0)
+    } finally { await b.tell('Page.removeScriptToEvaluateOnNewDocument', { identifier }) }
+    await js('let_go()')
+    await at('/docs/fx'); await same('with a name')
+    near(await js(place(id)), before); assert.equal(await js('location.hash'), '#' + id)
+    // Though it was scrolled before the app was there.
+    await until(`document.querySelector('#app a[aria-current=location][href$="#${id}"]')`, 'the list beside the page says where one is')
+  },
+  'the contents of a page, the link beside a heading and an old address lead to it, and the browser goes back': async () => {
+    await b.tell('Page.navigate', { url: url + 'docs/fx' }); await at('/docs/fx')
+    const ids = await js(contents), there = async (id, w = '') => { await until(`location.pathname === '/docs/fx' && location.search === '' && location.hash === '#${id}'`, id); await until(`Math.abs(${place(id)}) < 2`, id + ' is at the top ' + w) }
+    const was = await js('history.length')
+    for (const id of ids.slice(1, 3)) { await b.press(`document.querySelector('#app a[href="/docs/fx#${id}"]:not([aria-label])')`); await there(id) }
+    assert.equal(await js('history.length'), was + 2); assert.equal(await js('window.ui_web.page.tree !== undefined'), true)
+    await js('history.back()'); await there(ids[1], 'on the way back'); await js('history.forward()'); await there(ids[2], 'on the way forward')
+    await b.reload(); await at('/docs/fx', 'again'); await there(ids[2], 'once more'); await same('again')
+    await js('history.go(-2)'); await until("location.hash === ''"); await sleep(300); assert.equal(await top(), 0)
+    assert.equal(await js(`document.querySelector('#app a[aria-label][href="/docs/fx#${ids[1]}"]') !== null`), true)
+    // As it was written before there were such.
+    await b.tell('Page.navigate', { url: `${url}docs/fx?at=${ids[2]}` }); await there(ids[2], 'by an old address')
+    // A small window has a bar of its own above the text.
+    await b.tell('Emulation.setDeviceMetricsOverride', { width: 420, height: 860, deviceScaleFactor: 2, mobile: false })
+    try {
+      await b.tell('Page.navigate', { url: `${url}docs/project-structure#images` }); await at('/docs/project-structure')
+      const seen = `(r => document.elementFromPoint(r.x + 5, r.y + r.height / 2)?.textContent)(document.getElementById('images').querySelector('h2').getBoundingClientRect())`
+      await until(`${seen} === 'Images'`, 'the heading is not below the bar')
+    } finally { await b.tell('Emulation.clearDeviceMetricsOverride') }
+  },
+  'the search leads to a heading': async () => {
+    await b.tell('Page.navigate', { url: url + 'pricing' }); await at('/pricing')
+    for (const type of ['rawKeyDown', 'keyUp']) await b.tell('Input.dispatchKeyEvent', { type, key: 'k', code: 'KeyK', windowsVirtualKeyCode: 75, modifiers: await js("/Mac/.test(navigator.userAgent) ? 4 : 2") })
+    await until("document.activeElement?.getAttribute('role') === 'combobox'", 'the search'); await b.tell('Input.insertText', { text: 'run jobs that survive a restart' })
+    await until("document.querySelector('[role=option]')?.textContent.startsWith('Run jobs that survive a restart')", 'found'); await key('Enter', 13)
+    await until("location.pathname + location.hash === '/docs/fx#run-jobs-that-survive-a-restart'", 'there'); await until(`Math.abs(${place('run-jobs-that-survive-a-restart')}) < 2`, 'at the top')
   },
   'the next Tab after a link leads to the first thing of the new page, and the page is said': async () => {
     await goes('/pricing')
@@ -119,9 +176,42 @@ await run(b, {
     await b.mouse('mouseMoved', 700, 800, { button: 'none', clickCount: 0 }); await until(`!(${open('Docs')})`)
     await b.press(head('Product')); await until(open('Product')); await sleep(700); await b.press(head('Docs')); await until(open('Docs'))
     await key('Escape', 27); await until(`!(${open('Docs')})`)
-    await js(head('Docs') + '.focus()'); await key('ArrowDown', 40); await until(`${open('Docs')} && document.activeElement.localName === 'a'`, 'the first link by a key')
+    // Escape left the focus there for a screen reader alone, and what has it already gets none: it is taken away first, so that it comes as by Tab.
+    await js('document.activeElement.blur()'); await js(head('Docs') + '.focus()'); await key('ArrowDown', 40); await until(`${open('Docs')} && document.activeElement.localName === 'a'`, 'the first link by a key')
     await key('Escape', 27); await until(`!(${open('Docs')}) && document.activeElement === ${head('Docs')}`, 'back at its button')
     await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await sleep(400)
+    // Who points at it and presses right away wants it open, however long the button is down; the next press closes it.
+    await over('Product'); await until(open('Product')); const { x, y, width, height } = await box(head('Product')), on = [x + width / 2, y + height / 2]
+    await b.mouse('mousePressed', ...on); await sleep(120); await b.mouse('mouseReleased', ...on); await sleep(400); assert(await js(open('Product')), 'pressed right after it opened')
+    await b.mouse('mousePressed', ...on); await sleep(120); await b.mouse('mouseReleased', ...on); await until(`!(${open('Product')})`, 'closed by the next press')
+    // Escape is no such press.
+    await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await sleep(400)
+    await over('Product'); await until(open('Product')); await key('Escape', 27); await sleep(100); assert(!await js(open('Product')), 'closed by Escape at once')
+    await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await sleep(400)
+  },
+  'a link of a menu is followed while something on the page moves by itself': async () => {
+    // The numbers of this page count up at its beginning, some twenty milliseconds apart: that is no answer of the app to the press.
+    for (let i = 0; i < 3; i++) {
+      await b.tell('Page.navigate', { url: url + 'features' }); await until("location.pathname === '/features' && window.ui_web?.page.tree")
+      const moved = await js(`new Promise(done => { const page = ui_web.page, all = [], end = performance.now() + 3000, find = (what, is) => [...document.querySelectorAll('#app ' + what)].find(e => is(e) && e.checkVisibility())
+        find('[role=banner] button', e => /^Product/.test(e.textContent)).click()
+        const look = () => { all.push(page.turns.length); const last = all.slice(-6), link = find('[popover] a[href$="/resources"], [popover] a[href$="/studio-cloud"]', () => true)
+          if (link && last.length === 6 && last.at(-1) - last[0] >= 3) { const to = link.pathname; link.click(); done(to) } else if (performance.now() > end) done(null); else requestAnimationFrame(look) }
+        look() })`)
+      assert(moved, 'nothing moves here any more, or the menu is another: take another page'); await at(moved, 'the link leads nowhere')
+    }
+  },
+  'a link to the page that is there closes the menu it is in': async () => {
+    await b.tell('Page.navigate', { url: url + 'features' }); await at('/features')
+    const was = await js('history.length'), open = "[...document.querySelectorAll('#app [role=banner] button')].some(e => e.ariaExpanded === 'true')"
+    await goes('/features'); await until(`!${open}`, 'the menu stays')
+    assert.deepEqual([await pages(), await js('history.length')], [1, was])
+    await b.tell('Emulation.setDeviceMetricsOverride', { width: 420, height: 860, deviceScaleFactor: 2, mobile: false })
+    try {
+      await b.press("document.querySelector('#app button[aria-label=Menu]')"); await until(open, 'the menu of a small window'); await sleep(200)
+      const link = "[...document.querySelectorAll('#app [role=banner] a[href$=\"/features\"]')].find(e => e.checkVisibility())"
+      await until(link, 'the link'); await b.press(link); await until(`!${open}`, 'the menu of a small window stays')
+    } finally { await b.tell('Emulation.clearDeviceMetricsOverride') }
   },
   'what is written beforehand comes in once, though the app takes it over meanwhile': async () => {
     const { identifier } = await b.tell('Page.addScriptToEvaluateOnNewDocument', { source: `self.fell = []; { const most = new Map(), look = () => { for (const e of document.querySelectorAll('#app h1, #app h1 ~ *')) { const o = +getComputedStyle(e).opacity, k = e.dataset.u, was = most.get(k) ?? 0; if (o < was - 0.05) fell.push([e.textContent.slice(0, 20), was, o]); most.set(k, Math.max(was, o)) }; requestAnimationFrame(look) }; requestAnimationFrame(look) }` })
@@ -154,10 +244,27 @@ await run(b, {
     await js('let_go()'); await b.tell('Page.removeScriptToEvaluateOnNewDocument', { identifier })
     await until("document.querySelector('[role=dialog] input, [popover] input')", 'the search'); await key('Escape', 27); await sleep(400)
   },
+  'a GPU that is lost again and again is asked for a few times, and the page goes on without': async () => {
+    // One of ours, that a machine without one can lose too: it takes every word, and is gone after a moment.
+    const { identifier } = await b.tell('Page.addScriptToEvaluateOnNewDocument', { source: `{ self.asked = []
+      const some = new Proxy(function () {}, { get: (_, k) => k === 'then' || k === Symbol.toPrimitive ? undefined : some, apply: () => some })
+      const device = () => { const own = { lost: new Promise(done => setTimeout(() => done({ reason: 'unknown', message: 'of the test' }), 100)), limits: { maxTextureDimension2D: 8192 }, popErrorScope: async () => null, createShaderModule: () => ({ getCompilationInfo: async () => ({ messages: [] }) }) }; return new Proxy(own, { get: (o, k) => k in o ? o[k] : k === 'then' ? undefined : some }) }
+      Object.defineProperty(navigator, 'gpu', { value: { getPreferredCanvasFormat: () => 'bgra8unorm', requestAdapter: async () => { asked.push(performance.now()); return { requestDevice: async () => device() } } } }) }` })
+    const before = b.logs.length
+    try {
+      await b.tell('Page.navigate', { url: url + 'about' }); await at('/about'); await until('asked.length === 3', 'twice more'); await until('asked.length === 4', 'three times more'); await sleep(1500)
+      const all = await js('asked'); assert.equal(all.length, 4)
+      for (const [i, least] of [500, 2000, 8000].entries()) assert(all[i + 1] - all[i] >= least, all.join())
+      const said = b.logs.splice(before); assert.deepEqual(said.filter(l => /GPU/.test(l)), ['no GPU any more: it was lost 4 times. of the test']); b.logs.push(...said.filter(l => !/GPU/.test(l)))
+      await goes('/pricing')
+    } finally { await b.tell('Page.removeScriptToEvaluateOnNewDocument', { identifier }) }
+  },
   'an address without a page has the page for that, also one of a guide that is not there, and the closest name': async () => {
     for (const to of ['404', 'nothing-here', 'docs/navigaton']) { await b.tell('Page.navigate', { url: url + to }); await at('/' + to); await same(to); assert.match(await js('document.title'), /^Page Not Found/) }
     const closest = "[...document.querySelectorAll('#app a[href$=\"/docs/navigation\"]')].find(e => !e.closest('[role=contentinfo], [role=banner]'))"
     await until(closest, 'the closest'); await b.press(closest); await at('/docs/navigation')
     assert.equal(await js("document.querySelector('meta[name=robots]')"), null)
   },
-}, folder)
+}, folder, ['/404', '/nothing-here', '/docs/navigaton', '/text/docs/navigaton.md'],
+// The page says so itself, in these words. And a browser on a machine without a GPU says that whenever a page asks for one.
+l => no_gpu && /^Failed to create WebGPU Context Provider( |$)/.test(l))

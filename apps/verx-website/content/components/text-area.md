@@ -14,10 +14,14 @@ related: input, markdown, form
 
 ## Limit the length
 
-The count turns red above the limit, and the text is not cut. Disable the button until it fits.
+`most` is the largest number of characters, as people count them. Of what is typed or pasted only as much is taken as fits, and a screen reader says so. A word that is still being composed is not cut.
 
 ```blood live text_area_send
 ```
+
+## Read-only
+
+With `read_only` the text can be selected and copied, but not changed. See [Text field](/docs/components/input).
 
 ## Keyboard and accessibility
 

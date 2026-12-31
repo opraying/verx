@@ -89,9 +89,92 @@ fn found_in(view: objc.Ref, mut words: Vec<str>, mut buttons: Vec<objc.Ref>) nee
 }
 
 /// Let a button find its words and its actions when VoiceOver asks for them.
-fn teach_button(raw: objc.Ref) needs { Kit } {
+fn teach_button(raw: objc.Ref, offered: Option<objc.Ref> = .None) needs { Kit } {
     let on = raw.to<foundation.NsObject>()
-    uikit.ns_object_set_accessibility_custom_actions_block(on, .Some(uikit.Blocks.to_optional(|| actions_in(raw))))
+    uikit.ns_object_set_accessibility_custom_actions_block(on, .Some(uikit.Blocks.to_optional(|| actions_in(raw, offered))))
+}
+
+/// What VoiceOver offers to do with `node` and each stop in it: an `NSArray` of actions, and what each stands for. It keeps the stops it gave
+/// them to until it took them away again. `number` is no other's, so that nobody takes the action of a row that is gone for that of another.
+struct Offer { node: u32, number: u64, ids: Vec<str>, all: objc.Ref, given: Vec<objc.Ref> = [] }
+
+const ACTED: str = "act:"
+
+fn UIKitHost.set_acts(mut h: UIKitHost, node: u32, acts: [ui_core.ItemPair]) needs { Kit, std.Unsafe } {
+    h.drop_acts(node)
+    if acts.is_empty() { return }
+    h.offered += 1
+    let (ear, number) = (h.target, h.offered)
+    let all = foundation.NsMutableArray.new()
+    for i in 0..acts.len() {
+        let name = foundation.NsString.from_str(acts[i].label)
+        let action = uikit.UiAccessibilityCustomAction.with_name(name.get(), uikit.Blocks.of_object_to_bool({ _ => tell_act(ear, number, i); true }))
+        all.get().add_object(action.get().as_ns_object())
+        action.release()
+        name.release()
+    }
+    h.acts.push(Offer { node, number, ids: [a.id.clone() for a in acts], all: all.into_ref() })
+    h.acts_due = true
+}
+
+fn UIKitHost.drop_acts(mut h: UIKitHost, node: u32) needs { Kit } {
+    for i in 0..h.acts.len() {
+        if h.acts[i].node != node { continue }
+        h.acts[i].take_back()
+        objc.Objects.release(h.acts[i].all)
+    }
+    h.acts.retain({ o => o.node != node })
+}
+
+fn Offer.take_back(mut o: Offer) needs { Kit } {
+    for v in std.mem.take(mut o.given) { offer_at(v, .None); objc.Objects.release(v) }
+}
+
+fn tell_act(ear: objc.Ref, number: u64, which: u64) needs { uikit.UIKit, std.Unsafe } {
+    let said = foundation.NsString.from_str("$ACTED$number:$which")
+    enqueue(ear, said.handle())
+    said.release()
+}
+
+/// What was chosen, if `raw` says that.
+fn UIKitHost.act_in(h: UIKitHost, raw: objc.Ref) -> Option<(u32, ui_core.HostEvent)> needs { Kit } {
+    let said = kept_some(foundation.NsString.downcast(raw.to<foundation.NsObject>()))?.to_str()
+    if !said.starts_with(ACTED) { return .None }
+    for o in h.acts { for i in 0..o.ids.len() { if said == "$ACTED${o.number}:$i" { return .Some((o.node, ui_host.acted(o.ids[i]))) } } }
+    .None
+}
+
+/// After a turn: VoiceOver asks what it stops at, and not the box around that.
+fn UIKitHost.hand_out_acts(mut h: UIKitHost) needs { Kit } {
+    if !h.acts_due { return }
+    h.acts_due = false
+    for i in 0..h.acts.len() { h.acts[i].take_back() }
+    let rows = [o.node for o in h.acts]
+    for i in 0..h.acts.len() {
+        let stops: Vec<objc.Ref> = []
+        h.stops_in(h.views[h.acts[i].node.to_u64()].raw, [h.views[n.to_u64()].raw for n in rows], mut stops)
+        for v in stops { offer_at(v, .Some(h.acts[i].all)); h.acts[i].given.push(objc.Objects.retain(v)) }
+    }
+}
+
+/// What VoiceOver stops at in `view`, itself included, but not in another of `rows`, which has its own.
+fn UIKitHost.stops_in(h: UIKitHost, view: objc.Ref, rows: Vec<objc.Ref>, mut out: Vec<objc.Ref>) needs { Kit } {
+    if uikit.ns_object_is_accessibility_element(view.to<foundation.NsObject>()) { out.push(view); return }
+    let list = view.to<uikit.UiView>().subviews()
+    for i in 0..list.get().count() {
+        let v = kept(list.get().object_at_index(i)).handle()
+        if !rows.contains(v) { h.stops_in(v, rows, mut out) }
+    }
+    list.release()
+}
+
+/// A button of ours finds its own when VoiceOver asks. UIKit goes by that first, but its getter does not, so whatever reads that one gets what
+/// is offered here.
+fn offer_at(view: objc.Ref, all: Option<objc.Ref>) needs { Kit } {
+    let on = view.to<foundation.NsObject>()
+    let button = (uikit.ns_object_accessibility_traits(on) & uikit.ui_accessibility_trait_button()) != 0u64
+    if button && !on.is_kind_of_class(uikit.SysC.ui_control_class()) { teach_button(view, all) }
+    match all { .Some(a) => uikit.ns_object_set_accessibility_custom_actions(on, .Some(a.to<foundation.NsArray>())), .None => uikit.ns_object_set_accessibility_custom_actions(on, .None) }
 }
 
 fn spoken(text: str) -> Option<objc.Ref> needs { Kit } {
@@ -106,11 +189,11 @@ fn words_in(raw: objc.Ref) -> str needs { uikit.UIKit } {
     std.text.join(words, ", ")
 }
 
-fn actions_in(raw: objc.Ref) -> Option<objc.Ref> needs { Kit } {
+fn actions_in(raw: objc.Ref, offered: Option<objc.Ref>) -> Option<objc.Ref> needs { Kit } {
     let words: Vec<str> = []
     let buttons: Vec<objc.Ref> = []
     found_in(raw, mut words, mut buttons)
-    if buttons.is_empty() { return .None }
+    if buttons.is_empty() { return offered }
     let all = foundation.NsMutableArray.new()
     for b in buttons {
         let name = match uikit.ns_object_accessibility_label(b.to<foundation.NsObject>()) { .Some(s) => { let t = s.get().to_str(); s.release(); t }, .None => words_in(b) }
@@ -120,5 +203,6 @@ fn actions_in(raw: objc.Ref) -> Option<objc.Ref> needs { Kit } {
         action.release()
         n.release()
     }
+    if offered is .Some(o) { all.get().add_objects_from_array(o.to<foundation.NsArray>()) }
     .Some(all.autorelease())
 }

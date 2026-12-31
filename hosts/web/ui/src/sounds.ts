@@ -1,4 +1,5 @@
 // Sounds that the browser plays, what it shows of them, and its keys for them.
+import type { Assets } from './assets.ts'
 import type { Turn } from './given.ts'
 import type { PlayingPlayers, PlayingWish, SoundsMicrophone, SoundsNow, SoundsSounds, SoundsState, SoundsUse, TroubleTrouble } from './wire.gen.ts'
 
@@ -8,7 +9,7 @@ const CLOSED: SoundsNow = { state: not('Missing', 'It was closed'), at: 0, lengt
 
 interface Sound { e: HTMLAudioElement, use: SoundsUse, wants: boolean, wrong: SoundsState | null }
 
-export function sounds(turn: Turn): SoundsSounds {
+export function sounds(turn: Turn, assets: Assets): SoundsSounds {
   const all = new Map<bigint, Sound>()
   let last = 0n
   const close = (id: bigint) => { const s = all.get(id); all.delete(id); if (s) { s.e.pause(); s.e.removeAttribute('src'); s.e.load() } }
@@ -30,7 +31,9 @@ export function sounds(turn: Turn): SoundsSounds {
         s.wrong = e.error?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED ? not('Missing', 'There is no sound that this browser can play') : not('Failed', e.error?.message || 'The sound broke off')
         ring()
       })
-      if (/^(https?:|blob:|data:audio\/)/i.test(place)) { e.preload = 'auto'; e.src = place } else s.wrong = not('Missing', 'A page can only play what the user gave it, and what has an address')
+      const own = assets.medium(place)
+      if (own) { e.preload = 'auto'; e.src = own.src } else if (place.startsWith('asset:')) s.wrong = not('Missing', `The app has no sound ${place.slice(6)}`)
+      else if (/^(https?:|blob:|data:audio\/)/i.test(place)) { e.preload = 'auto'; e.src = place } else s.wrong = not('Missing', 'A page can only play what the user gave it, and what has an address')
       return { id }
     },
     play({ id }) {

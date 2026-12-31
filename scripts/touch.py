@@ -9,24 +9,22 @@ The app has to be installed, as `scripts/apple.py app … --on ios --run` does. 
     tap X Y              press X Y SECONDS         drag X1 Y1 X2 Y2 SECONDS (it rests first)
     double X Y           pinch FACTOR NAME (two fingers on what VoiceOver calls so)
     swipe X1 Y1 X2 Y2    find NAME (tap what VoiceOver calls so)
+    part TEXT (tap the picture whose name for VoiceOver begins so)
     answer NAME (press that button of a question of the system, before any other step: those say no to it)
+    notice TEXT (tap the notification that says so, once it is there)     unfold TEXT (press it long, for its buttons; then answer NAME)
+    stop (end the app)
+    keys NAME (another keyboard on the screen, whose Return says so)     spell LETTERS (its keys, one after the other)
     type TEXT (\\n is Return)     key cmd+k, shift+tab, down (of a keyboard with keys)
     hold cmd|ctrl|alt|shift SECONDS (such a key by itself)
     wait SECONDS     home     back (to the app)     turn left|up
-    shot FILE (a picture)         tree FILE (what VoiceOver sees)
+    shot FILE (a picture)         tree FILE (what VoiceOver sees)     desk FILE (the same of the home screen)
 """
-import argparse, json, os, pathlib, subprocess, sys
+import argparse, os, pathlib, subprocess, sys
+
+import in_front
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PROJECT = ROOT / "scripts" / "touch" / "Touch.xcodeproj"
-
-
-def booted():
-    out = subprocess.run(["xcrun", "simctl", "list", "devices", "booted", "-j"], capture_output=True, text=True, check=True).stdout
-    ids = [d["udid"] for name, all in json.loads(out)["devices"].items() if "iOS" in name for d in all]
-    if not ids:
-        sys.exit("no iPhone or iPad simulator is booted")
-    return ids[0]
 
 
 def main():
@@ -38,20 +36,22 @@ def main():
     p.add_argument("--on", metavar="UDID", help="the simulator; the booted one if left out")
     a = p.parse_intermixed_args()
     steps = a.steps + (pathlib.Path(a.file).read_text().splitlines() if a.file else [])
+    on = a.on or in_front.booted()
     work = ROOT / ".scratch" / "touch"
     work.mkdir(parents=True, exist_ok=True)
 
     def absolute(step):
         word, _, rest = step.partition(" ")
-        return f"{word} {pathlib.Path(rest).resolve()}" if word in ("shot", "tree") else step
+        return f"{word} {pathlib.Path(rest).resolve()}" if word in ("shot", "tree", "desk") else step
 
     (work / "steps.txt").write_text("\n".join(absolute(s) for s in steps) + "\n")
     env = dict(os.environ, TEST_RUNNER_STEPS=str(work / "steps.txt"), TEST_RUNNER_APP=a.app, TEST_RUNNER_FRESH="1" if a.fresh else "0")
     # Without this it looks for reasons for minutes when a step fails.
     quick = ["-collect-test-diagnostics", "never"]
-    ran = subprocess.run(
-        ["xcodebuild", "test", "-project", str(PROJECT), "-scheme", "Touch", "-destination", f"id={a.on or booted()}", "-derivedDataPath", str(work / "build")] + quick,
-        env=env, capture_output=True, text=True)
+    with in_front.alone(on):
+        ran = subprocess.run(
+            ["xcodebuild", "test", "-project", str(PROJECT), "-scheme", "Touch", "-destination", f"id={on}", "-derivedDataPath", str(work / "build")] + quick,
+            env=env, capture_output=True, text=True)
     if ran.returncode != 0:
         lines = [l for l in (ran.stdout + ran.stderr).splitlines() if "error:" in l]
         sys.exit("\n".join(lines) or ran.stdout[-2000:])

@@ -31,6 +31,8 @@ export class Style {
   /** The lists that say how something goes, and those with which it glides when it gets another place. */
   readonly #leaves = new Set<string>()
   readonly #glides = new Set<string>()
+  /** Those by which a text is cut elsewhere than at its end. */
+  readonly #cuts = new Set<string>()
   /** Those that say how something looks until it has been in sight. */
   readonly #waits = new Set<string>()
   #parts: GuestUiDress['parts'] = []
@@ -133,6 +135,7 @@ export class Style {
     this.#worn.clear()
     this.#leaves.clear()
     this.#glides.clear()
+    this.#cuts.clear()
     this.#waits.clear()
     this.#dark = dress.dark
     this.#mirrored = dress.mirrored
@@ -200,6 +203,7 @@ export class Style {
       this.#worn.set(own, w.name)
       if (w.css.includes('[data-leaving]')) this.#leaves.add(own)
       if (w.css.includes('[data-unseen]')) this.#waits.add(own)
+      if (w.css.includes('--cut: block')) this.#cuts.add(own)
       if (/transition-property:[^;]*\b(left|top)\b/.test(w.css)) this.#glides.add(own)
       for (const c of w.unknown) this.unknown.add(c)
       for (const rule of this.#ground.css(w.css).split('\n')) if (rule) this.#next.rules.push(rule)
@@ -207,6 +211,7 @@ export class Style {
   }
   leaves(at: Place, list: string): boolean { return this.#leaves.has(key(at, list)) }
   glides(at: Place, list: string): boolean { return this.#glides.has(key(at, list)) }
+  cuts(at: Place, list: string): boolean { return this.#cuts.has(key(at, list)) }
   /** Most apps have none, and then nobody looks for one. */
   waits(at: Place, list: string): boolean { return this.#waits.size > 0 && this.#waits.has(key(at, list)) }
   /** The class that has the rules of a list, or `LACKS` if nobody can make them yet. */

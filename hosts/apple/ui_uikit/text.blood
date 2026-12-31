@@ -143,13 +143,16 @@ fn put<T: objc.Object>(attributes: foundation.NsMutableDictionary, key: str, mov
     value.release()
 }
 
+fn cut_mode(cut: fabric.TextCut) -> uikit.NsLineBreakMode { match cut { .End => .TruncatingTail, .Middle => .TruncatingMiddle, .Start => .TruncatingHead } }
+
 fn paragraph(s: fabric.NodeVisuals) -> objc.Owned<uikit.NsMutableParagraphStyle> needs { uikit.UIKit } {
     let made = uikit.NsMutableParagraphStyle.new()
     let p = made.get()
     p.set_alignment(alignment_of(s))
-    p.set_base_writing_direction(if s.look.rtl { .RightToLeft } else { .LeftToRight })
+    // A text that loses its middle or its start goes by its own letters: a path in an Arabic window still loses its first folders.
+    p.set_base_writing_direction(if ui_host.cuts_inside(s) { .Natural } else if s.look.rtl { .RightToLeft } else { .LeftToRight })
     let whole: uikit.NsLineBreakMode = if s.look.word_break == .All { .CharWrapping } else { .WordWrapping }
-    p.set_line_break_mode(if !ui_host.one_line(s) { whole } else if s.ellipsis { .TruncatingTail } else { .Clipping })
+    p.set_line_break_mode(if !ui_host.one_line(s) { whole } else if s.ellipsis { cut_mode(s.cut) } else { .Clipping })
     // Korean words stay whole. There is no such choice for Chinese and Japanese.
     p.set_line_break_strategy(if s.look.word_break == .KeepAll { std.Flags.of(uikit.NsLineBreakStrategy.HangulWordPriority) } else { std.Flags.default() })
     if s.look.hyphens == .Auto && s.look.wraps() { p.set_hyphenation_factor(1.0) }
@@ -183,8 +186,9 @@ fn color_of(rgba: u32) -> objc.Owned<uikit.UiColor> needs { uikit.UIKit } {
 }
 
 /// `text` as `s` shows it. `back` is the color behind the letters.
-fn piece(text: str, s: fabric.NodeVisuals, font: uikit.UiFont, move lines: objc.Owned<uikit.NsMutableParagraphStyle>, rise: f64, back: u32) -> objc.Owned<foundation.NsAttributedString> needs { uikit.UIKit } {
+fn piece(text: str, s: fabric.NodeVisuals, font: uikit.UiFont, move lines: objc.Owned<uikit.NsMutableParagraphStyle>, rise: f64, back: u32, marks: str = "") -> objc.Owned<foundation.NsAttributedString> needs { uikit.UIKit } {
     let made = attributes_of(s, font, move lines, rise, back)
+    if !marks.is_empty() { put(made.get(), ui_paint_ca.COPIED, foundation.NsString.from_str(marks)) }
     let shown = foundation.NsString.from_str(s.look.shown(text))
     let out = foundation.NsAttributedString.with_string_attributes(shown.get(), .Some(made.get().as_ns_dictionary()))
     shown.release()
@@ -234,7 +238,7 @@ fn attributes_of(s: fabric.NodeVisuals, font: uikit.UiFont, move lines: objc.Own
 fn UIKitHost.composed(mut h: UIKitHost, node: u32, s: fabric.NodeVisuals, font: uikit.UiFont) -> objc.Owned<foundation.NsAttributedString> needs { uikit.UIKit } {
     let at = node.to_u64()
     let rise = rise_of(s, font)
-    if h.runs[at].is_empty() { return piece(h.texts[at], s, font, paragraph(s), rise, 0u32) }
+    if h.runs[at].is_empty() { return piece(h.texts[at], s, font, paragraph(s), rise, 0u32, if s.look.selectable { ui_host.copied_marks(s, is_code(font), "") } else { "" }) }
     let made = foundation.NsMutableAttributedString.new()
     let runs = h.runs[at].clone()
     let boxed = has_boxes(runs)
@@ -243,7 +247,7 @@ fn UIKitHost.composed(mut h: UIKitHost, node: u32, s: fabric.NodeVisuals, font: 
         let lines = paragraph(s)
         // A box may make its line higher.
         if boxed { lines.get().set_maximum_line_height(0.0) }
-        let part = if r.room is .Some(room) { room_piece(room, r.visuals, own.get(), move lines, rise) } else { piece(r.text, r.visuals, own.get(), move lines, rise, r.visuals.background) }
+        let part = if r.room is .Some(room) { room_piece(room, r.visuals, own.get(), move lines, rise) } else { piece(r.text, r.visuals, own.get(), move lines, rise, r.visuals.background, if s.look.selectable { ui_host.copied_marks(r.visuals, is_code(own.get()), r.to) } else { "" }) }
         own.release()
         made.get().append_attributed_string(part.get())
         part.release()
@@ -290,10 +294,11 @@ fn UIKitHost.write(mut h: UIKitHost, node: u32) needs { Kit, std.Unsafe } {
     let words = h.composed(node, s, font.get())
     font.release()
     label.set_kept(.Some(words.handle()))
+    h.offer_words(node, s, words.get())
     words.release()
-    let cut = if s.ellipsis { 2u64 } else { 1u64 }
+    let cut = if s.ellipsis && !ui_host.cuts_inside(s) { 2u64 } else { 1u64 }
     if has_boxes(h.runs[at]) { cut = cut | BOXED | h.views[at].most.to_u64() << LINES_FROM }
-    label.set_tag((label.tag() & THROUGH_BIT) | cut)
+    label.set_tag((label.tag() & (THROUGH_BIT | SHARED)) | cut)
     label.to<uikit.UiView>().set_needs_display()
     h.fill_letters(node)
 }
@@ -348,7 +353,9 @@ fn draw_label(this: objc.Ref) needs { uikit.UIKit } {
 /// Give the letters of `node` the background they show.
 fn UIKitHost.fill_letters(mut h: UIKitHost, node: u32) needs { Kit } {
     let v = h.views[node.to_u64()]
-    let .Some(s) = h.looks[node.to_u64()] else { return }
+    let .Some(look) = h.looks[node.to_u64()] else { return }
+    if look.tint is .None { return }
+    let s = ui_paint_ca.drawn_now(look, h.player, node)
     let .Some(tint) = s.tint else { return }
     let .Some(label) = v.label else { return }
     let .Some(words) = label.kept() else { return }
@@ -397,6 +404,8 @@ fn UIKitHost.place_words(mut h: UIKitHost, node: u32) needs { Kit } {
     label.set_frame(objc.CgRect.new(e.left - m, e.top + above - m, w, t))
     label.set_bounds(objc.CgRect.new(-m, -m, w, t))
     if was.width != w || was.height != t { label.set_needs_display() }
+    // One more, so that the last line is there whatever is rounded.
+    if v.offer is .Some(o) { o.to<uikit.UiView>().set_frame(objc.CgRect.new(e.left, e.top + above, width, height + 1.0)) }
 }
 
 /// Write `t` into the active UIKit graphics context, reusing cached `UIFont`, `UIColor`,

@@ -23,7 +23,9 @@ export class Aloud {
   /** `quiet`: it was on the page already, and is read with that. */
   look(tree: Node, quiet: boolean) {
     const now = new Map<bigint, string>()
-    const walk = (n: Node) => { const said = text(n.props.__announce); if (said) now.set(n.uid, said); n.kids.forEach(walk) }
+    // Of a list beside a letter the field says which one is lit, by `aria-activedescendant`: twice would be one word over the other.
+    const lit = (n: Node): boolean => n.kids.some(k => !!k.props.chosen || lit(k))
+    const walk = (n: Node) => { const said = text(n.props.__announce); if (said && !(n.props.__at_letter !== undefined && lit(n))) now.set(n.uid, said); n.kids.forEach(walk) }
     walk(tree)
     const fresh = quiet ? [] : [...now].filter(([uid, said]) => this.#was.get(uid) !== said).map(([, said]) => said)
     this.#was = now

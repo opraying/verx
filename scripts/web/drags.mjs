@@ -25,9 +25,46 @@ const touch = async (from, to, { rests = 0, steps = 12 } = {}) => {
   for (let i = 1; i <= steps; i++) { await b.tell('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: at(i) }); await sleep(16) }
   await b.tell('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
 }
+/** No finger any more, also if what was tried with one went wrong: the next would be tried with it still down.
+    The pages were written once, for a mouse. Under a finger the app says and draws some things otherwise, and tells of it. */
+const lifts = async before => {
+  await b.tell('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] }).catch(() => {})
+  await b.tell('Emulation.setTouchEmulationEnabled', { enabled: false })
+  await b.tell('Emulation.setDeviceMetricsOverride', { width: 1200, height: 800, deviceScaleFactor: 2, mobile: false })
+  b.logs.push(...b.logs.splice(before).filter(l => !/^the server wrote \d+ things otherwise/.test(l)))
+}
+/** `f` with fingers. */
+const fingers = (f, { points = 1, ...screen } = {}) => async () => {
+  const before = b.logs.length
+  await b.tell('Emulation.setDeviceMetricsOverride', { width: 1200, height: 500, deviceScaleFactor: 2, mobile: true, ...screen })
+  await b.tell('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: points })
+  try { await f() } finally { await lifts(before) }
+}
 const chosen = 'String(getSelection())', stands = "[document.scrollingElement, document.body, document.querySelector('#app')].map(e => e.scrollTop + e.scrollLeft).join()"
 const chart = "document.querySelector('#app [aria-label^=Area][data-points]')"
 const card = button('Card'), puck = button('Puck'), main = "[...document.querySelectorAll('#app .scroll')].find(e => e.getBoundingClientRect().x > 230)"
+
+/** Takes a row of a long list to its edge, and lets go of it there. */
+const rows = async (finger, busy = false) => {
+  const list = "[...document.querySelectorAll('#app .scroll')].find(e => e.clientHeight < 260 && e.scrollHeight > 5000 && /Answer the review/.test(e.innerText))"
+  const held = "[...document.querySelectorAll('#app [role=option]')].filter(e => getComputedStyle(e).zIndex === '50').map(e => e.innerText).join()"
+  await go('list', 'List')
+  await js(`window.list = ${list}; list.scrollIntoView({ block: 'center', behavior: 'instant' }); list.scrollTop = 4000; 0`); await sleep(500)
+  const r = await box('list'), x = r.x + 120, y = r.y + 150, top = 'list.scrollTop'
+  const send = (type, at) => finger ? b.tell('Input.dispatchTouchEvent', { type: { mousePressed: 'touchStart', mouseMoved: 'touchMove', mouseReleased: 'touchEnd' }[type], touchPoints: type === 'mouseReleased' ? [] : [{ x, y: at }] }) : b.mouse(type, x, at, { buttons: 1 })
+  const name = await js(`document.elementFromPoint(${x}, ${y}).closest('[role=option]').innerText`), was = await js(top)
+  // Busy from when the pointer is down until long after it goes on: all of that is heard at once then.
+  if (busy) await js('addEventListener("pointerdown", () => { const end = performance.now() + 1500; while (performance.now() < end); }, { once: true }); 0')
+  // Not one after the other has come: a page that is busy answers late, and the hand does not wait for it.
+  const all = [send('mousePressed', y)]; await sleep(finger ? 600 : 50)
+  for (let i = 1; i <= 7; i++) all.push(send('mouseMoved', y - i * 20))
+  await Promise.all(all)
+  await until(`${top} < ${was - 700}`, 'the list scrolls on')
+  assert.equal(await js(held), name)
+  await send('mouseReleased', r.y + 10); await sleep(600)
+  assert.equal(await js(held), '')
+  assert(await js(`[...list.querySelectorAll('[role=option]')].some(e => e.innerText === ${JSON.stringify(name)} && e.getBoundingClientRect().y < ${r.y + 80})`), 'it lands where it is let go')
+}
 
 const tests = {
   async 'what is dragged down takes neither the page nor a selection along'() {
@@ -89,26 +126,44 @@ const tests = {
     const seen = await during("Math.round([...reel.querySelectorAll('*')].reduce((sum, e) => sum + e.getBoundingClientRect().x, 0))", async () => { for (let i = 0; i < 12; i++) { await b.tell('Input.dispatchMouseEvent', { type: 'mouseWheel', x, y, deltaX: 30, deltaY: 0 }); await sleep(16) } })
     assert(new Set(seen).size > 5, `${new Set(seen).size} places`)
   },
-  async 'a finger that goes along what it drags drags it, and one that goes across scrolls the page'() {
-    await b.tell('Emulation.setDeviceMetricsOverride', { width: 1200, height: 500, deviceScaleFactor: 2, mobile: true })
-    await b.tell('Emulation.setTouchEmulationEnabled', { enabled: true })
+  'a finger that goes along what it drags drags it, and one that goes across scrolls the page': fingers(async () => {
     await go('gestures', 'Gestures')
     const [x, y] = await middle(puck)
     await touch([x, y], [x, y - 150]); await sleep(900)
     assert(await js(main + '.scrollTop') > 60, 'the page scrolls'); near((await middle(puck))[0], x)
-    await js(main + '.scrollTo({ top: 0, behavior: "instant" })'); await sleep(200)
+    // What the finger threw goes on for as long as it does: only then is the page put back.
+    await until(`new Promise(done => { const e = ${main}, was = e.scrollTop; setTimeout(() => done(e.scrollTop === was), 150) })`, 'the page stands still')
+    await js(main + '.scrollTo({ top: 0, behavior: "instant" })'); await until(main + '.scrollTop === 0', 'the page is at its top')
     await touch([x, y], [x + 120, y + 10]); await sleep(1500)
     near((await middle(puck))[0], x + 160); assert.equal(await js(main + '.scrollTop'), 0)
-  },
-  async 'a finger moves what goes anywhere, and the page stays'() {
+  }),
+  'a finger moves what goes anywhere, and the page stays': fingers(async () => {
     await go('gestures', 'Gestures')
     await js(card + ".scrollIntoView({ block: 'center', behavior: 'instant' })"); await sleep(300)
     const [x, y] = await middle(card), was = await js(main + '.scrollTop')
     await touch([x, y], [x + 40, y - 60]); await sleep(1500)
     assert.equal(await js(main + '.scrollTop'), was); assert((await middle(card))[0] > x + 20)
     assert.equal(await js(stands), '0,0,0')
-  },
-  async 'a finger that rests lifts a card, and one that does not scrolls'() {
+  }),
+  'a sheet is pulled down by what scrolls in it once that is at its top, and scrolls until then': fingers(async () => {
+    await go('sheet', 'Dialog & sheet')
+    // Lower than what is in it, as a phone on its side.
+    await b.tell('Emulation.setDeviceMetricsOverride', { width: 1200, height: 200, deviceScaleFactor: 2, mobile: true }); await sleep(300)
+    const sheet = "document.querySelector('#app [role=dialog]')", inner = sheet + ".querySelector('.scroll')", top = inner + '.scrollTop'
+    await press(button('From below')); await until(`${sheet} && ${inner}`, 'the sheet'); await sleep(900)
+    assert(await js(`${inner}.scrollHeight > ${inner}.clientHeight + 20`), 'there is more in it than it is high')
+    const [x, y] = await middle(inner)
+    await touch([x, y], [x, y - 60]); await sleep(500)
+    const far = await js(top); assert(far > 15, `it is scrolled to ${far}`)
+    // Back to the top: that scrolls, and the sheet stays.
+    await touch([x, y - 30], [x, y + 60]); await sleep(900)
+    assert(await js(top) < far); assert(await js(`${sheet} !== null`), 'it is still there')
+    await js(top + ' = 0'); await sleep(200)
+    // Over half of its height: how fast a finger is here goes by what else the machine does, and a slow one that stops before that leaves it open.
+    const { y: edge } = await box(inner), far_enough = await js(`${sheet}.clientHeight / 2 + 10`)
+    await touch([x, edge + 4], [x, edge + 4 + far_enough]); await until(`${sheet} === null`, 'the sheet is gone')
+  }),
+  'a finger that rests lifts a card, and one that does not scrolls': fingers(async () => {
     await go('kanban', 'Kanban')
     const grips = "[...document.querySelectorAll('#app [data-drag=rests]')]", [x, y] = await middle(grips + '[1]'), name = (await js(grips + '[1].innerText')).split('\n')[0]
     const place = () => middle(`${grips}.find(e => e.innerText.startsWith(${JSON.stringify(name)}))`)
@@ -117,11 +172,7 @@ const tests = {
     await js(`${main}.scrollTo({ top: 0, behavior: 'instant' })`); await sleep(200)
     await touch([x, at], [x + 330, at - 10], { rests: 600, steps: 20 }); await sleep(900)
     assert((await place())[0] - x > 200, 'it is in the next column')
-    await b.tell('Emulation.setTouchEmulationEnabled', { enabled: false })
-    // The pages were written once, for a mouse. Under a finger the app says and draws some things otherwise, and tells of it.
-    b.logs.splice(0, Infinity, ...b.logs.filter(l => !/^the server wrote \d+ things otherwise/.test(l)))
-    await b.tell('Emulation.setDeviceMetricsOverride', { width: 1200, height: 800, deviceScaleFactor: 2, mobile: false })
-  },
+  }),
   async 'a chart reads what the pointer is on, and nothing once it is gone'() {
     await go('charts', 'Charts')
     const said = "document.querySelector('#app').innerText.match(/Reading .*/)?.[0] ?? ''", r = await box(chart)
@@ -147,29 +198,10 @@ const tests = {
     assert(await js('kept.length > 3 && kept.every(Boolean)'), 'the browser gets none of it')
     assert.equal(await js('visualViewport.scale'), 1)
   },
-  async 'rows in the hand stay there however far the list scrolls, with a mouse and with a finger'() {
-    const list = "[...document.querySelectorAll('#app .scroll')].find(e => e.clientHeight < 260 && e.scrollHeight > 5000 && /Answer the review/.test(e.innerText))"
-    const held = "[...document.querySelectorAll('#app [role=option]')].filter(e => getComputedStyle(e).zIndex === '50').map(e => e.innerText).join()"
-    for (const finger of [false, true]) {
-      if (finger) await b.tell('Emulation.setTouchEmulationEnabled', { enabled: true })
-      await go('list', 'List')
-      await js(`window.list = ${list}; list.scrollIntoView({ block: 'center', behavior: 'instant' }); list.scrollTop = 4000; 0`); await sleep(500)
-      const r = await box('list'), x = r.x + 120, y = r.y + 150, top = 'list.scrollTop'
-      const send = (type, at) => finger ? b.tell('Input.dispatchTouchEvent', { type: { mousePressed: 'touchStart', mouseMoved: 'touchMove', mouseReleased: 'touchEnd' }[type], touchPoints: type === 'mouseReleased' ? [] : [{ x, y: at }] }) : b.mouse(type, x, at, { buttons: 1 })
-      const name = await js(`document.elementFromPoint(${x}, ${y}).closest('[role=option]').innerText`), was = await js(top)
-      await send('mousePressed', y); await sleep(finger ? 600 : 50)
-      for (let i = 1; i <= 7; i++) await send('mouseMoved', y - i * 20)
-      await until(`${top} < ${was - 700}`, 'the list scrolls on')
-      assert.equal(await js(held), name)
-      await send('mouseReleased', r.y + 10); await sleep(600)
-      assert.equal(await js(held), '')
-      assert(await js(`[...list.querySelectorAll('[role=option]')].some(e => e.innerText === ${JSON.stringify(name)} && e.getBoundingClientRect().y < ${r.y + 80})`), 'it lands where it is let go')
-      if (finger) { await b.tell('Emulation.setTouchEmulationEnabled', { enabled: false }); b.logs.splice(0, Infinity, ...b.logs.filter(l => !/^the server wrote \d+ things otherwise/.test(l))) }
-    }
-  },
-  async 'two fingers make a chart larger, and one on what does not scroll does not move the page about'() {
-    await b.tell('Emulation.setDeviceMetricsOverride', { width: 1180, height: 820, deviceScaleFactor: 2, mobile: true })
-    await b.tell('Emulation.setTouchEmulationEnabled', { enabled: true, maxTouchPoints: 5 })
+  async 'rows in the hand stay there however far the list scrolls'() { await rows(false) },
+  'they do in one that a finger lifted': fingers(() => rows(true), { height: 800, mobile: false }),
+  'a finger that rested has lifted them, though the page was busy and heard of it with all that came after': fingers(() => rows(true, true), { height: 800, mobile: false }),
+  'two fingers make a chart larger, and one on what does not scroll does not move the page about': fingers(async () => {
     await go('command', 'Command')
     await js("window.kept = []; addEventListener('touchmove', e => kept.push(e.defaultPrevented)); 0")
     const rows = "document.querySelector('#app [role=dialog] .scroll')", open = async what => { await js(button(what) + '.click()'); await until(rows, 'the palette'); await sleep(500) }
@@ -197,16 +229,15 @@ const tests = {
 
     // Last: once two fingers were there, Chrome gives the next page none from here.
     await go('charts', 'Charts')
-    const r = await box(chart), days = chart + '?.textContent', was = await js(days), [x, y] = [r.x + r.width / 2, r.y + 150]
+    const r = await box(chart), days = chart + '?.textContent', was = await js(days), many = `Math.max(...[...${chart}.querySelectorAll('path')].map(p => (p.getAttribute('d').match(/[LCQ]/g) ?? []).length))`, before = await js(many), [x, y] = [r.x + r.width / 2, r.y + 150]
     const two = far => [{ x: x - far, y }, { x: x + far, y }]
     await b.tell('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: two(40) })
     for (let i = 1; i <= 10; i++) { await b.tell('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: two(40 + i * 8) }); await sleep(16) }
     await b.tell('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
     await until(`${days} !== ${JSON.stringify(was)}`, 'the chart shows fewer days'); assert.equal(await js('visualViewport.scale'), 1)
-    await b.tell('Emulation.setTouchEmulationEnabled', { enabled: false })
-    b.logs.splice(0, Infinity, ...b.logs.filter(l => !/^the server wrote \d+ things otherwise/.test(l)))
-    await b.tell('Emulation.setDeviceMetricsOverride', { width: 1200, height: 800, deviceScaleFactor: 2, mobile: false })
-  },
+    // To the end of it, though the line the fingers came down on is drawn anew at the first step: they went three times as far apart.
+    await until(`${many} < ${before / 2}`, `less than half of ${before} days`)
+  }, { width: 1180, height: 820, points: 5 }),
   async 'the graphics processor of the browser draws, goes on by itself, and says what is wrong'() {
     if (!await js('navigator.gpu?.requestAdapter().then(a => !!a)')) { console.log('     there is no GPU here'); return }
     await go('shader', 'Shader')

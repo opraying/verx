@@ -1,7 +1,8 @@
 // What a page answers by itself. What takes time is answered in work.ts.
+import type { Assets } from './assets.ts'
 import { Failed, type Answers } from './bytes.ts'
 import { safeUrl } from './element.ts'
-import { clipboard, filesAtOnce, panels, type Turn } from './given.ts'
+import { active, clipboard, filesAtOnce, panels, type Turn } from './given.ts'
 import { notices } from './notices.ts'
 import { formats } from './formats.ts'
 import { location } from './location.ts'
@@ -10,7 +11,7 @@ import { pads } from './pads.ts'
 import { ear, reader } from './spoken.ts'
 import { requestsElsewhere } from './requests.ts'
 import { storeElsewhere } from './store.ts'
-import { answersClipboardClipboard, answersDeviceDevice, answersFilePanelFilePanels, answersFilePanelFiles, answersFormatsFormats, answersFxStoreStore, answersGuestClockTime, answersGuestHttpRequests, answersGuestRandomChance, answersGuestUiPages, answersLocationLocator, answersNoticesNotices, answersOutwardOutward, answersPadsPads, answersPlayingPlayers, answersSoundsMicrophone, answersSoundsSounds, answersSpokenEar, answersSpokenReader, type DeviceDevice, type GuestClockTime, type GuestRandomChance, type OutwardHanded, type OutwardOutward, type TroubleTrouble } from './wire.gen.ts'
+import { answersClipboardClipboard, answersDeviceDevice, answersFilePanelFilePanels, answersFilePanelFiles, answersFormatsFormats, answersFxStoreStore, answersGuestClockTime, answersGuestHttpRequests, answersGuestRandomChance, answersGuestUiPages, answersLocationLocator, answersNoticesNotices, answersOutwardOutward, answersPadsPads, answersPhotoPanelPhotoPanels, answersPlayingPlayers, answersSoundsMicrophone, answersSoundsSounds, answersSpokenEar, answersSpokenReader, type DeviceDevice, type GuestClockTime, type GuestRandomChance, type OutwardHanded, type OutwardOutward, type PhotoPanelPhotoPanels, type TroubleTrouble } from './wire.gen.ts'
 
 /** No more at once, here and in guest/random. */
 const MOST_BYTES = 65536n
@@ -42,6 +43,7 @@ const outward = (turn: Turn): OutwardOutward => ({
   open(address) {
     const to = safeUrl(address)
     if (!to || !/^(https?|mailto|tel):/i.test(to)) return false
+    if (!active()) { console.warn('an address can only be opened when the user presses something, chooses from a menu or types a shortcut'); return false }
     window.open(to, '_blank', 'noopener')
     return true
   },
@@ -76,4 +78,7 @@ const outward = (turn: Turn): OutwardOutward => ({
 /** Only the page has a window to open something from. Work hears that it did not, and goes on. */
 export const outwardElsewhere = (): OutwardOutward => ({ open: () => false, show: () => false, share() { throw no('Missing', 'Only the page can share, and not work') }, shared: () => ({ is: 'Over' }), end_share() {}, stay_awake: () => null, may_sleep() {} })
 
-export const answers = (turn: Turn): Answers[] => [...answersGuestUiPages({ call: () => ({ is: 'Worked', 0: null }) }), ...answersDeviceDevice(device), ...answersOutwardOutward(outward(turn)), ...answersGuestRandomChance(chance), ...answersGuestClockTime(time), ...answersClipboardClipboard(clipboard(turn)), ...answersFilePanelFilePanels(panels(turn)), ...answersFilePanelFiles(filesAtOnce()), ...answersNoticesNotices(notices(turn)), ...answersLocationLocator(location(turn)), ...answersFormatsFormats(formats), ...answersSoundsSounds(sounds(turn)), ...answersSoundsMicrophone(microphone()), ...answersPadsPads(pads(turn)), ...answersPlayingPlayers(players(turn)), ...answersSpokenReader(reader(turn)), ...answersSpokenEar(ear(turn)), ...answersFxStoreStore(storeElsewhere()), ...answersGuestHttpRequests(requestsElsewhere())]
+/** Not made for browsers yet, neither for the page nor for work. */
+export const photoPanels = (): PhotoPanelPhotoPanels => { const none = (): never => { throw no('Missing', 'This system has no panel for photos yet') }; return { choose: none, take: none, can_take: () => false, answer: () => ({ is: 'Over' }), end() {} } }
+
+export const answers = (turn: Turn, assets: Assets): Answers[] => [...answersGuestUiPages({ call: () => ({ is: 'Worked', 0: null }), say: () => false }), ...answersDeviceDevice(device), ...answersOutwardOutward(outward(turn)), ...answersGuestRandomChance(chance), ...answersGuestClockTime(time), ...answersClipboardClipboard(clipboard(turn)), ...answersFilePanelFilePanels(panels(turn)), ...answersFilePanelFiles(filesAtOnce()), ...answersPhotoPanelPhotoPanels(photoPanels()), ...answersNoticesNotices(notices(turn)), ...answersLocationLocator(location(turn)), ...answersFormatsFormats(formats), ...answersSoundsSounds(sounds(turn, assets)), ...answersSoundsMicrophone(microphone()), ...answersPadsPads(pads(turn)), ...answersPlayingPlayers(players(turn)), ...answersSpokenReader(reader(turn)), ...answersSpokenEar(ear(turn)), ...answersFxStoreStore(storeElsewhere()), ...answersGuestHttpRequests(requestsElsewhere())]

@@ -54,10 +54,14 @@ interface Pan {
   /** Where it went down, and the corner of the node then. */
   x: number, y: number, left: number, top: number
   at: [number, number], track: Track, on: boolean, belts: Belt[]
+  /** When it went down. */
+  since: number
   /** A finger is on it and did not rest yet, or may be about to scroll what is around. */
   waits: number, asks: boolean
   /** It rested, and whether it went away since. */
   lifted: boolean, went: boolean
+  /** What scrolls the same way between the finger and it. As long as one of these can go on, the finger is its. */
+  within: Element[]
   cursor: string, frame: number, then: number
 }
 interface Swipe { uid: bigint | null, box: [number, number], at: [number, number], track: Track, timer: number, last: number, fades: number, done: boolean, rolls: boolean }
@@ -67,6 +71,12 @@ export const over = (e: Element, across: boolean) => {
   if (across ? e.scrollWidth <= e.clientWidth + ROOM : e.scrollHeight <= e.clientHeight + ROOM) return false
   const s = getComputedStyle(e)
   return /auto|scroll/.test(across ? s.overflowX : s.overflowY)
+}
+/** Whether `e`, which scrolls, can follow a finger that goes by `way`. */
+const goesOn = (e: Element, across: boolean, way: number) => {
+  // From right to left it counts down from 0.
+  const at = across && getComputedStyle(e).direction === 'rtl' ? e.scrollLeft + e.scrollWidth - e.clientWidth : across ? e.scrollLeft : e.scrollTop
+  return way > 0 ? at > ROOM : (across ? e.scrollWidth - e.clientWidth : e.scrollHeight - e.clientHeight) - at > ROOM
 }
 /** Around `e`, itself first, as far as the finger in it may scroll. */
 export function* around(e: Element | null, root: Element) { for (; e && e !== root; e = e.parentElement) { yield e; if (e instanceof HTMLElement && e.popover) return } }
@@ -107,12 +117,13 @@ export class Drags {
     this.#drawn = e.target.closest('svg.canvas, canvas') !== null
     // A text that says so is selected, wherever it is.
     if (!touch && getComputedStyle(e.target).userSelect === 'text') return
-    let across = false, down = false
+    const across: Element[] = [], down: Element[] = []
     for (const at of around(e.target, dom.root)) {
       const own = dom.specOf(at), grip = own?.uid && dom.at.get(own.uid) === at ? gripOf(own.node) : null
-      if (!grip || grip.mouse && touch) { if (touch) { across ||= over(at, true); down ||= over(at, false) } continue }
-      // What scrolls between the finger and what it would drag comes first.
-      if (!grip.rests && (across && grip.axis !== 'Vertical' || down && grip.axis !== 'Horizontal')) return
+      if (!grip || grip.mouse && touch) { if (touch) { if (over(at, true)) across.push(at); if (over(at, false)) down.push(at) } continue }
+      // What scrolls between the finger and what it would drag comes first. Of what goes any way nobody can tell which of the two is meant.
+      if (!grip.rests && grip.axis === 'Any' && across.length + down.length) return
+      const within = grip.rests ? [] : grip.axis === 'Horizontal' ? across : down
       if (own!.node!.props.disabled) return
       const box = at.getBoundingClientRect(), way = wayOf(grip), belts: Belt[] = []
       const outer = [...around(at.parentElement, dom.root)]
@@ -122,7 +133,7 @@ export class Drags {
       }
       const p: Pan = this.#pan = {
         uid: own!.uid!, id: e.pointerId, grip, touch, x: e.clientX, y: e.clientY, left: box.left, top: box.top, at: [e.clientX, e.clientY], track: new Track(e.clientX, e.clientY, e.timeStamp), on: false, belts,
-        waits: 0, asks: touch && !grip.rests && way !== 'Any' && outer.some(v => v.classList.contains('scroll') && /auto|scroll/.test(way === 'Horizontal' ? getComputedStyle(v).overflowY : getComputedStyle(v).overflowX)),
+        since: e.timeStamp, waits: 0, within, asks: within.length > 0 || touch && !grip.rests && way !== 'Any' && outer.some(v => v.classList.contains('scroll') && /auto|scroll/.test(way === 'Horizontal' ? getComputedStyle(v).overflowY : getComputedStyle(v).overflowX)),
         lifted: false, went: false, cursor: getComputedStyle(e.target).cursor, frame: 0, then: 0,
       }
       if (touch && grip.rests) p.waits = setTimeout(() => this.#lift(p), RESTS)
@@ -136,11 +147,19 @@ export class Drags {
     const p = this.#pan
     if (!p || p.id !== e.pointerId) return false
     const dx = e.clientX - p.x, dy = e.clientY - p.y, far = Math.max(Math.abs(dx), Math.abs(dy))
-    if (p.waits) { if (far >= TELLS) this.#drop(); return false }
+    if (p.waits) {
+      // The moment it went away, and not the one of the last of all that came at once.
+      const went = [...e.getCoalescedEvents?.() ?? [], e].find(x => Math.max(Math.abs(x.clientX - p.x), Math.abs(x.clientY - p.y)) >= TELLS)
+      if (!went) return false
+      if (!this.#rested(p, went)) { this.#drop(); return false }
+    }
     if (p.asks) {
       if (far < TELLS) return false
       // It goes the other way: that scrolls, and this was never touched.
       if ((wayOf(p.grip) === 'Horizontal') !== (Math.abs(dx) >= Math.abs(dy))) { this.#drop(); return false }
+      // What is under the finger has somewhere to go that way. At its end the finger drags what is around it, as a sheet is pulled down by its content.
+      const flat = wayOf(p.grip) === 'Horizontal'
+      if (p.within.some(v => goesOn(v, flat, flat ? dx : dy))) { this.#drop(); return false }
       p.asks = false
       if (p.grip.threshold <= 0 && p.grip.axis === 'Any') this.#start(p)
     }
@@ -162,6 +181,7 @@ export class Drags {
   up(e: PointerEvent, cancelled: boolean): boolean {
     const p = this.#pan
     if (!p || p.id !== e.pointerId) return false
+    if (p.waits && !cancelled) this.#rested(p, e)
     if (p.asks && !cancelled) { p.asks = false; if (p.grip.threshold <= 0 && p.grip.axis === 'Any') this.#start(p) }
     const did = p.on, back = p.lifted && !p.went
     if (did) {
@@ -200,8 +220,15 @@ export class Drags {
     this.grip = null
     this.#page.poke()
   }
+  /** Whether the finger had rested by `e`. On a page that is busy what it did next may be heard before the clock. */
+  #rested(p: Pan, e: Event): boolean {
+    if (e.timeStamp - p.since < RESTS) return false
+    this.#lift(p)
+    return this.#pan === p
+  }
   #lift(p: Pan) {
     if (this.#pan !== p) return
+    clearTimeout(p.waits)
     p.waits = 0
     p.lifted = true
     if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(8)
@@ -228,7 +255,7 @@ export class Drags {
   }
   #say(uid: bigint, phase: Phase, g: UiCorePanGesture) {
     const { hauls } = this.#page
-    if (g.active_touches !== FINGERS && hauls.drag(uid, phase, g)) return
+    if (hauls.drag(uid, phase, g)) return
     this.#page.tell(uid, { is: 'Pan', 0: phase, 1: g })
   }
 
@@ -300,7 +327,7 @@ export class Drags {
     for (const at of around(e.target as Element, this.#page.dom.root)) {
       if (over(at, true)) return null
       const s = this.#page.dom.specOf(at), how = number(s?.node?.props.swipe)
-      if ((how === 1 || how === 3) && !s!.node!.props.disabled && this.#page.dom.at.get(s!.uid!) === at) return s!
+      if ((how === 1 || how === 3) && !s!.node!.props.disabled && this.#page.dom.at.get(s!.uid!) === at && this.#page.hauls.room(s!.uid!, -e.deltaX)) return s!
     }
     return null
   }

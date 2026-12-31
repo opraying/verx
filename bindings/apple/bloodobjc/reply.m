@@ -43,7 +43,7 @@ void blood_objc_reply_finish(Reply *r) {
 }
 
 // On the main thread the run loop goes on meanwhile: many handlers are called from there.
-bool blood_objc_reply_wait(Reply *r, double seconds) {
+static bool waited(Reply *r, double seconds) {
   if (!pthread_main_np()) return !dispatch_semaphore_wait(r->done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * NSEC_PER_SEC)));
   CFAbsoluteTime end = CFAbsoluteTimeGetCurrent() + seconds;
   while (dispatch_semaphore_wait(r->done, DISPATCH_TIME_NOW)) {
@@ -51,6 +51,13 @@ bool blood_objc_reply_wait(Reply *r, double seconds) {
     CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.005, true);
   }
   return true;
+}
+
+// Whoever asks again hears again that it is finished.
+bool blood_objc_reply_wait(Reply *r, double seconds) {
+  bool there = waited(r, seconds);
+  if (there) dispatch_semaphore_signal(r->done);
+  return there;
 }
 
 // The caller owns it from here on.

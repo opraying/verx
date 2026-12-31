@@ -8,17 +8,18 @@ Blood UI 在浏览器里的那一半：`ui/`（TypeScript，跑在浏览器里�
 
 | 浏览器 | 最低版本 | 在这个浏览器上试过没有 |
 |---|---|---|
-| Safari（Mac） | 18 | 没有 |
+| Safari（Mac） | 18 | Safari 自己没有；同内核的 WebKit 18.0、26.0、27.2（Playwright 带的）跑过 `engines`，全过 |
 | Safari（iPhone、iPad） | 18 | iPad 的 26.6 上看过 Reader 的试做版；正式的 Reader 2026-12-28 在 iPad 的浏览器里手动试过，版本没记：能用，收藏在刷新后还在，两个标签页各收藏一篇也都在 |
-| Chrome（Mac、Windows、Linux） | 116 | Mac 上每次自动测试都跑，用的是当时的新版，不是 116 |
+| Chrome（Mac、Windows、Linux） | 116 | Mac 上每次自动测试都跑，用的是当时的新版；Chromium 116、129、143、161 跑过 `engines`，116 上搜索那一项没试成（那一版 Playwright 不认测试用的按键），其余全过 |
 | Edge | 116 | 没有；和 Chrome 同一个内核 |
-| Firefox | 128 | 没有 |
+| Firefox | 128 | 128 和 162（Playwright 带的）跑过 `engines`，全过 |
 
 - 2026-12-28 定的：Safari 18 是 iOS 18 和 macOS 15 自带的，原生应用也只支持到这两个系统，不再往下。
-- **旧版上还没有真的跑过。** 旧浏览器缺的功能，是在新版 Chrome 里拿掉以后测的。
+- `scripts/web.py engines` 在 WebKit 和 Firefox 里用官网和画廊：按、打字、弹窗、拖、前进后退、到标题、中文那样分几步输入。要先装 Playwright，没装它会说怎么装；`web.py test` 不需要它。分步输入是照各引擎的次序发事件模拟的，不是真的输入法。
+- 上表的旧版是 2026-12-31 在 Linux 上、没有窗口地跑的（`engines.mjs`，官网宽窄两种、画廊一种）。要再跑：装带那一版浏览器的旧 Playwright，用 `PLAYWRIGHT=文件夹` 指过去。WebKit 不是 Safari：真的 Safari、手指和真的输入法都不算试过。
 - iPhone 和 iPad 上的 Chrome、Firefox 等，一般用的也是系统的 Safari 内核，看的是系统版本：要 iOS、iPadOS 18。
 - 安卓上的 Chrome 没有单独查过，也没有试过。
-- 版本号取自 MDN 的浏览器兼容数据（2026-12-17 那一版），不是逐个装上旧版试出来的。
+- 各功能从哪一版起，取自 MDN 的浏览器兼容数据（2026-12-17 那一版）；最低版本本身在上表的旧版里跑过。
 - 比这更旧的浏览器：页面底下有一条话，说这个浏览器太旧、要哪一版。
 
 ## 覆盖多少人
@@ -41,7 +42,7 @@ Blood UI 在浏览器里的那一半：`ui/`（TypeScript，跑在浏览器里�
 | 功能 | 做了没有 |
 |---|---|
 | 后台工作原地等答案（JSPI） | 做了：见下表 |
-| 弹层定位、选中标记跟着走（anchor positioning：Safari 26、Chrome 129、Firefox 147） | 做了：`ui/src/moors.ts` 量位置，滚动和改大小时跟着改；先放在要求的一边，放不下才换到另一边 |
+| 弹层定位、选中标记跟着走（anchor positioning：Safari 26.2、Chrome 143、Firefox 147；Chrome 129 到 142、Safari 26.0 和 26.1 认得这个属性，却不认 `span-self-x-end` 这个词，也当作没有） | 做了：`ui/src/moors.ts` 量位置，滚动和改大小时跟着改；先放在要求的一边，放不下才换到另一边 |
 | 后台写文件（`createWritable`，Safari 26） | 做了：先在旁边写一份，再写进原来的文件；写到一半断掉，两份里总有一份是好的 |
 | 随自己的位置动（`ViewTimeline`，`u.follow_view`；Safari 26、Chrome 115 起，Firefox 没有） | 做了：没有时滚动中由脚本算，样子相同 |
 | 图片遮罩、不让选中文字 | 做了：多写一份带 `-webkit-` 的 |
@@ -85,7 +86,7 @@ Blood UI 在浏览器里的那一半：`ui/`（TypeScript，跑在浏览器里�
 
 | 能力 | 包 | 浏览器有没有 |
 |---|---|---|
-| 一直开着的连接（SSE、WebSocket） | `lasting` | 有。缺的在我们这边：编成 Wasm 的应用，后台工作只能在最后答一次，路上说不了话，各平台都一样 |
+| 一直开着的连接（SSE、WebSocket） | `lasting` | SSE 能用：`lasting.follow` 加 `guest_ui.serve_saying`，例子是 `e2e/telling`。每个标签页各连各的，浏览器用 HTTP/1.1 时同一个网站只给大约 6 条，前面的代理要开 HTTP/2。没有接的是 WebSocket（`lasting.keep`）：往上发的用普通请求 |
 | 应用图标上的数字 | `emblem` | 只有装到桌面的网页有 |
 | 密码、令牌 | `safe` | 没有对等的：页面里存的，页面里的脚本都读得到 |
 | 是不是本人 | `identity` | 只有通行密钥，要服务器一起做 |

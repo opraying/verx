@@ -204,7 +204,7 @@ def pages(symbols, found):
         lines += ['## Related components', '', *(f'- [{titles[s]["title"]}](/docs/components/{s}) {titles[s]["description"]}' for s in near), ''] if near else []
         out[f'docs/components/{slug}'] = '\n'.join(lines)
         found.append(('component', head['title'], head['group'], f'/docs/components/{slug}', docs.first(head['description'], 110)))
-        found += [('heading', text, head['title'], f'/docs/components/{slug}?at={at}', '') for level, text, at in docs.anchors(out[f'docs/components/{slug}']) if level == 2 and text not in COMMON]
+        found += [('heading', text, head['title'], f'/docs/components/{slug}#{at}', '') for level, text, at in docs.anchors(out[f'docs/components/{slug}']) if level == 2 and text not in COMMON]
     return out, [g for g in groups if g['items']]
 
 

@@ -231,9 +231,9 @@ async function ran(folder, scratch, addresses, told, program) {
         // The first is opened once more, as by somebody who comes back: then there is what the app kept.
         const visit = async address => {
           // The app may lead on to another address, so that does not tell whether it is the new page.
-          await b.js('window.left = true')
+          await b.js("window['was here'] = true")
           await b.tell('Page.navigate', { url: `http://127.0.0.1:${server.address().port}${address}` })
-          await b.until('!window.left && window.ui_web?.page.tree', address)
+          await b.until("!window['was here'] && window.ui_web?.page.tree", address)
           // What begins by itself, like a picture that comes or something that moves, belongs to it.
           await sleep(width === 390 ? 1000 : 600)
           const lists = await b.js('all_ran()')
@@ -249,7 +249,7 @@ async function ran(folder, scratch, addresses, told, program) {
 }
 
 if (process.argv[1].endsWith('split.mjs')) {
-  const [, , folder, scratch, program, ...asked] = process.argv, groups = asked.map(a => a.split(',')), addresses = groups.flat(), files = ['app.wasm', 'web_kit.wasm'], whole = Object.fromEntries(files.map(n => [n, readFileSync(folder + '/' + n)]))
+  const [, , folder, scratch, program, ...asked] = process.argv, groups = asked.map(a => a.split(',')), addresses = groups.flat(), files = ['app.wasm', 'web_kit.wasm'].filter(n => existsSync(folder + '/' + n)), whole = Object.fromEntries(files.map(n => [n, readFileSync(folder + '/' + n)]))
   if (!addresses.length) { for (const n of files) writeFileSync(folder + '/' + n, named(whole[n])); process.exit() }
   const lists = await ran(folder, scratch, addresses, Object.fromEntries(files.map(n => [n, telling(whole[n])])), program === '-' ? null : program)
   // For the pages that are written beforehand: each asks for its part from the beginning.

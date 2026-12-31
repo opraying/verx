@@ -8,14 +8,14 @@
 
 | 目录 | 放什么 | 可以依赖 |
 |---|---|---|
-| `core/` | 谁都能用的底子：`crossing` `trouble` `platform` `routes` `crashes` `traces` `updates`（更新的说明和签名） `answers` | `std` 和彼此 |
+| `core/` | 谁都能用的底子：`crossing` `trouble` `platform` `routes` `crashes` `traces` `updates`（更新的说明和签名） `answers` `origins`（网址通向哪个主机，在不在名单上） | `std` 和彼此 |
 | `graphics/` | 像素和画图：`pixels` `icc` `decoding` `encoding` `av1enc` `webgpu` `wgsl` `webgpu_bgpu` | `core/`、`vendor/` |
 | `data/` | 存东西，各系统同一份：`database` `database_sqlite` `database_backup`（用着的时候备份） `cached` `blobs` `traces_data` | `core/` |
 | `fx/` | 照 Effect 移植的常用标准库，见 `FX.md`。它自己就是一个包，不要任何权限，任何包都能用 | `core/` |
 | `fx_sys/` | `fx` 里要时钟和文件权限的部分：时区、cron、按日程的流、存进数据库。单独一个包，因为用它的都得给这两种权限 | `core/`、`data/`、`fx/` |
 | `caps/` | 系统能力的接口，每个带一个测试用的层，见 `SYSTEM_SERVICES.md`；还有不碰某个系统的 `shell` `papers` `app_updates`（应用换掉自己，见 `UPDATES.md`） | `core/`、`graphics/`、`data/` |
 | `ui/engine/` | 界面引擎：`reactive` `reconciler` `taffy` `tailwind` `fabric` `colors` `measures`，`base`（包 `ui_core`）、`motion`、`work`，和 `host`（包 `ui_host`：各系统要实现的 `Platform`，测试用的是 `Platform.Fake`） | `core/`、`graphics/` |
-| `ui/` | 写应用直接用的，各平台通用：`core`（包 `ui`，不是 `ui_core`） `kit` `nav` `pictures` `webgpu` `pdf`，写出网页的 `html`，开发时包在应用外面的 `rewind`。改 `ui/html` 要同时改 `hosts/web/ui/src` 的 `element.ts` `ground.ts` `assets.ts` `fonts.ts`：两边写出的必须一样 | `ui/engine/` 和它能用的 |
+| `ui/` | 写应用直接用的，各平台通用：`core`（包 `ui`，不是 `ui_core`） `kit` `nav` `pictures` `web_pictures`（从网上取图片，放在磁盘上） `webgpu` `pdf`，写出网页的 `html`，开发时包在应用外面的 `rewind`。改 `ui/html` 要同时改 `hosts/web/ui/src` 的 `element.ts` `ground.ts` `assets.ts` `fonts.ts`：两边写出的必须一样 | `ui/engine/` 和它能用的 |
 | `ui/looks/` | 各系统控件的词汇，不碰系统：`macos` `ios` `windows` `gnome` `material` | `ui/` 和它能用的 |
 | `ui/parts/` | 大块的组件和它们用的：`agent` `charts` `editor` `dials_view`（包 `ui_dials`） `inspect`（开着的界面里每个框是什么、在哪） `o11y` `terminal` `traces`，`dials` `dials_link` `markdown` `highlight` `formula` | 同上 |
 | `ui/testing/` | 测试用的：`wander` `watch` `steps` `canvas_trial`。别处只能写在 `test_deps` 里 | 同上 |
@@ -28,9 +28,9 @@
 | `data/traces_data/` | 追踪里的数据库那一段：每条语句一行，不带参数的值 | `traces` `database`，Blood 自带的 `otel` `sql` |
 | `ui/parts/traces/` | 把追踪变成 `ui_o11y` 能画的样子 | `traces` `ui_o11y` |
 | `server/serving_data/` | 带数据库的服务器都一样的几步：先升级表再听端口、`/readyz` 问数据库。不知道是哪种数据库 | `serving` `database`，Blood 自带的 `http` `sql` |
-| `server/sessions/` | 谁登录着：令牌、期限、退出，进门时查来源，处理函数问 `Me`。不知道怎么登录。对着真 SQLite 的测试和两个人互相试都在 `e2e/sessions`，改了要跑 `sessions_trial` | `database`，Blood 自带的 `http` `sql` |
+| `server/sessions/` | 谁登录着：令牌、期限、退出，进门时查来源，处理函数问 `Me`。不知道怎么登录。对着真 SQLite 的测试和两个人互相试都在 `e2e/sessions`，改了要跑 `sessions_trial`；`ui_server` 写的页认人的在 `e2e/own_pages`，跑 `own_pages_trial` | `database`，Blood 自带的 `http` `sql` |
 | `server/sign_in/` | 用邮件里的 6 位数字证明邮箱是自己的：发码、查码、限次。发信只有接口和测试、本机两份。对着真 SQLite 的和走真的网络的测试都在 `e2e/sign_in`，改了要跑 `sign_in_trial` | `sessions` `database`，Blood 自带的 `http` `sql` |
-| `guest/` | 编成 Wasm 的应用：`guest_vm`（解释器）、`guest_host` 和 `guest_side`（两头）、`guest_http` `guest_random` `guest_clock` `guest_env` `guest_ui` `guest_ui_host`（网络、随机数、时间、设置和界面过线）、`guest_shell`（窗口后面是 guest 的应用，从打开到收尾，各系统同一份）、`guest_store`（每个 guest 自己的存储）、`guest_server`（服务器编成 Wasm，它的 `hosts/` 是给 Cloudflare、Node、Bun 的 JS，见 `GUEST_SERVERS.md`）、`guest_updates` `guest_release` `guest_ui_updates`（在线更新、它的发布说明、开着窗口时换版本，见 `UPDATES.md`）、`guest_check` `guest_trial`。`crossing` 留在 `core/`，因为服务自己要用它 | `core/`，`guest_ui` 另用通用的 `ui/` |
+| `guest/` | 编成 Wasm 的应用：`guest_vm`（解释器）、`guest_host` 和 `guest_side`（两头）、`guest_hosts`（来宾可以到达哪些主机，由应用写一份）、`guest_acts`（来宾哪些事要等用户动手才准做） `guest_http` `guest_random` `guest_clock` `guest_env` `guest_ui` `guest_ui_host`（网络、随机数、时间、设置和界面过线）、`guest_shell`（窗口后面是 guest 的应用，从打开到收尾，各系统同一份）、`guest_store`（每个 guest 自己的存储）、`guest_server`（服务器编成 Wasm，它的 `hosts/` 是给 Cloudflare、Node、Bun 的 JS，见 `GUEST_SERVERS.md`）、`guest_updates` `guest_release` `guest_ui_updates`（在线更新、它的发布说明、开着窗口时换版本，见 `UPDATES.md`）、`guest_check` `guest_trial`。`crossing` 留在 `core/`，因为服务自己要用它 | `core/`，`guest_ui` 另用通用的 `ui/` |
 | `hosts/web/` | 浏览器这一头：`ui_web`（TypeScript，不是 Blood 的包，由 bun 打包）和 `web_kit`（编成 Wasm）。`ui_html` 不碰浏览器，所以在 `ui/` | `web_kit`：`core/`、`ui_html`、`guest_side`、`guest_ui` |
 | `hosts/apple/` | 苹果的系统能力。名字末尾：`_apple` 是 Mac、iPhone、iPad 都用，`_appkit` 只给 Mac，`_uikit` 只给 iPhone 和 iPad；`bell` `computer` `intl` `pictures` `preview` `sight` `sound` 是没有公共接口的，不带末尾 | `core/` 和 `bindings/apple` |
 | `hosts/linux/` | `clipboard_gtk` `file_panel_gtk` `notices_fdo` `outward_gtk` `playing_mpris` `emblem_dock` `device_upower` `sounds_gst` `spoken_spd` `location_geoclue` `identity_polkit` `formats_icu` `images_pixbuf` `pads_evdev` `around_avahi` | `core/`、`ui_gtk` 和 `bindings/linux`；和 `ui_gtk` 一样只在 Linux 上编译，用 `scripts/linux_ui.py` |
