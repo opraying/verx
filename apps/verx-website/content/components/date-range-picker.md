@@ -14,6 +14,10 @@ The answer comes when both ends are chosen. The order does not matter: the earli
 
 `quick` shows shortcuts such as the last seven days. They need `days.today`.
 
+## Draw in the days
+
+`date_range_picker_with` lets your app draw below the number of each day, such as the price of a night. It works as in a [calendar](/docs/components/calendar#draw-in-the-days).
+
 ## Always visible
 
 `calendar_span` is the calendar without the button. Set `months: 2` for two months side by side.
@@ -37,4 +41,4 @@ After closing, the focus returns to the button.
 
 ## Platform differences
 
-On a phone the picker comes up from the bottom of the screen with one month. In a wide window it shows two.
+On a phone the picker comes up from the bottom of the screen with one month. In a wide window it shows two. In a narrow window on a computer, the shortcuts are below the calendar.

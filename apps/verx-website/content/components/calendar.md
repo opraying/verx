@@ -30,7 +30,8 @@ What your function returns is read by screen readers after the date: "May 14, 20
 
 - `d.ink` is a text color that can be read on the chosen day too.
 - `day_height` sets the height of a day. The calendar is as wide as the box around it.
-- `date_picker_with` does the same in a popup, and `calendar_span_with` for a range of days.
+- `calendar_span_with` does the same for a range of days.
+- `date_picker_with`, `date_field_with`, `date_range_picker_with` and `date_time_picker_with` do it in the calendar that they open.
 
 ## Keyboard and accessibility
 
