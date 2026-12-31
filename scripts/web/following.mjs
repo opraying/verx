@@ -1,5 +1,6 @@
 // Lines to a server that stay open, in a page of a real browser: `scripts/web.py following`. Arguments: the folder of the app, and one for the test. `WITHOUT=new` as elsewhere.
 import assert from 'node:assert/strict'
+import { availableParallelism, loadavg } from 'node:os'
 import { helpers, open, run, sleep } from './browser.mjs'
 import { serve } from './telling_server.mjs'
 
@@ -45,18 +46,25 @@ const tests = {
     const other = await b.tab('about:blank')
     await other.tell('Page.bringToFront')
     await b.until('document.hidden', 'a tab that is hidden')
-    await b.js('window.frames_seen = 0; { const f = () => { window.frames_seen++; requestAnimationFrame(f) }; requestAnimationFrame(f) }; 0')
-    const began = Date.now(), from = await last()
+    // A browser holds back the timers and the frames of a page that nobody sees, so nothing that is said may wait for one.
+    await b.js('window.frames_seen = 0; window.timers = 0; { const f = () => { window.frames_seen++; requestAnimationFrame(f) }; requestAnimationFrame(f); const was = window.setTimeout; window.setTimeout = (...a) => { window.timers++; return was(...a) } } 0')
+    await b.tell('Performance.enable', { timeDomain: 'threadTicks' })
+    const worked = async () => (await b.tell('Performance.getMetrics')).metrics.find(m => m.name === 'TaskDuration').value * 1000
+    const began = Date.now(), from = await last(), before = await worked(), over = async () => (await text()).includes('ended finished')
     try {
       assert(from < 150, 'it was hidden too late')
-      await soon('all of them', async () => (await text()).includes('ended finished'), 60000)
-      const took = Date.now() - began, frames = await b.js('window.frames_seen')
-      assert.equal(await text(), 'last 200, wrong 0, ended finished.')
+      // On a Mac such a page has the lowest priority of all, and gets hardly any time while the machine is busy: 3 ms of work take half a second. Then some of them are enough, and the others come in sight.
+      await soon('as many as show how it goes', async () => await over() || Date.now() - began > 10_000 && await last() - from >= 20, 60000)
+      const took = Date.now() - began, n = await last() - from, { frames, timers } = await b.js('({ frames: window.frames_seen, timers: window.timers })'), work = (await worked() - before) / n
       assert(frames < 3, `it drew ${frames} frames`)
-      // This machine may have much else to do. A browser that holds the page back lets it do something once a second.
-      const most = Math.max(15, seen * 2)
-      assert(took < (200 - from) * most + 1000, `it took ${took} ms for ${200 - from}, and ${seen.toFixed(1)} for each in sight`)
-      console.log(`     ${(took / (200 - from)).toFixed(1)} ms for each, and ${seen.toFixed(1)} in sight`)
+      assert(timers < n / 4, `it waited for ${timers} timers, for ${n}`)
+      assert(work < 10, `${work.toFixed(1)} ms of work for each`)
+      // Only a machine that has time says something by how long it takes.
+      const calm = loadavg()[0] < availableParallelism()
+      if (calm) assert(took < n * Math.max(25, seen * 3) + 1000, `it took ${took} ms for ${n}, and ${seen.toFixed(1)} for each in sight`)
+      console.log(`     ${(took / n).toFixed(1)} ms for each and ${seen.toFixed(1)} in sight, ${work.toFixed(1)} of work, ${timers} timers${calm ? '' : ', on a busy machine'}`)
+      if (!await over()) { await b.tell('Page.bringToFront'); await soon('the others', over, 60000) }
+      assert.equal(await text(), 'last 200, wrong 0, ended finished.')
     } finally { await b.tell('Page.bringToFront'); await other.leave() }
   },
   async 'a line begins anew when somebody comes back to the tab'() {
