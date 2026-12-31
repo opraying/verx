@@ -33,6 +33,12 @@ priv struct TreeNode {
     dirty: bool,
     is_leaf_measured: bool,
     alive: bool,
+    /// Something in it may be elsewhere than `round_changed` left it. Whoever it is in is then stale too.
+    stale: bool = true,
+    /// What `round_changed` made of `layout`, where that begins in the root before rounding, and the last time it went on to the children.
+    rounded: LayoutBox,
+    begins: (f64, f64),
+    opened: u64 = 0,
 }
 
 /// Flat-slab CSS layout tree.
@@ -41,6 +47,9 @@ pub struct LayoutTree {
     free: Vec<u32>,
     pub compute_count: u64,
     pub cache_hits: u64,
+    /// How often `round_changed` ran, and for which ratio it did last.
+    rounds: u64 = 0,
+    ratio: f64 = 0.0,
 }
 
 pub fn LayoutTree.new() -> LayoutTree {
@@ -77,6 +86,8 @@ priv fn alloc_node(mut t: LayoutTree, move style: LayoutStyle, move children: Ve
             children,
             parent: .None,
             layout: LayoutBox.new(),
+            rounded: LayoutBox.new(),
+            begins: (0.0, 0.0),
             cache: LayoutCache.new(),
             lent: [.None, .None],
             dirty: true,
@@ -92,6 +103,8 @@ priv fn alloc_node(mut t: LayoutTree, move style: LayoutStyle, move children: Ve
             children,
             parent: .None,
             layout: LayoutBox.new(),
+            rounded: LayoutBox.new(),
+            begins: (0.0, 0.0),
             cache: LayoutCache.new(),
             lent: [.None, .None],
             dirty: true,
@@ -211,8 +224,29 @@ pub fn LayoutTree.mark_dirty(mut t: LayoutTree, node: NodeId) {
             break
         }
         t.nodes[idx].dirty = true
+        t.nodes[idx].stale = true
         t.nodes[idx].cache.clear()
         cur = t.nodes[idx].parent
+    }
+}
+
+/// `round_changed` is to go through `node` the next time, though nothing is to be laid out again.
+pub fn LayoutTree.touch(mut t: LayoutTree, node: NodeId) {
+    let cur: Option<NodeId> = .Some(node)
+    while cur is .Some(n) {
+        let idx = n.index.to_u64()
+        if t.nodes[idx].stale { return }
+        t.nodes[idx].stale = true
+        cur = t.nodes[idx].parent
+    }
+}
+
+/// `idx` has given its children their places. The rows of a table and what is `Contents` do not do that themselves for theirs.
+priv fn LayoutTree.gave_places(mut t: LayoutTree, idx: u64) {
+    t.touch(NodeId { index: idx.to_u32() })
+    for i in 0..t.nodes[idx].children.len() {
+        let kid = t.nodes[idx].children[i].index.to_u64()
+        if t.nodes[kid].style.display is .Contents | .TableRow | .TableHeaderGroup | .TableRowGroup | .TableFooterGroup { t.gave_places(kid) }
     }
 }
 
@@ -374,6 +408,34 @@ pub fn LayoutTree.round_tree_cumulative(t: LayoutTree, root: NodeId, ratio: f64)
     out
 }
 
+/// As `round_tree_cumulative`, for `rounded`, but goes only into what was laid out since the last time, was touched, or begins elsewhere in the
+/// root, be it by a part of a pixel: where something ends up goes by that. `whole`: into everything.
+pub fn LayoutTree.round_changed(mut t: LayoutTree, root: NodeId, ratio: f64, whole: bool) {
+    let all = whole || t.ratio != ratio
+    t.ratio = ratio
+    t.rounds += 1
+    round_on(mut t, root, 0.0, 0.0, all)
+}
+
+priv fn round_on(mut t: LayoutTree, node: NodeId, parent_x: f64, parent_y: f64, whole: bool) {
+    let idx = node.index.to_u64()
+    let raw = t.unrounded_layout(node)
+    let is_text = t.nodes[idx].children.len() == 0 && t.nodes[idx].is_leaf_measured
+    t.nodes[idx].rounded = if is_text { round_text_box_cumulative(raw, parent_x, parent_y, t.ratio) } else { round_box_cumulative(raw, parent_x, parent_y, t.ratio) }
+    let begins = (parent_x + raw.x, parent_y + raw.y)
+    if !whole && !t.nodes[idx].stale && t.nodes[idx].begins == begins { return }
+    t.nodes[idx].begins = begins
+    t.nodes[idx].stale = false
+    t.nodes[idx].opened = t.rounds
+    for i in 0..t.nodes[idx].children.len() { round_on(mut t, t.nodes[idx].children[i], begins.0, begins.1, whole) }
+}
+
+/// Where `round_changed` put `node`.
+pub fn LayoutTree.rounded(t: LayoutTree, node: NodeId) -> LayoutBox { t.nodes[node.index.to_u64()].rounded }
+
+/// Whether the last `round_changed` went on to the children of `node`.
+pub fn LayoutTree.was_opened(t: LayoutTree, node: NodeId) -> bool { t.nodes[node.index.to_u64()].opened == t.rounds }
+
 priv fn round_walk(
     t: LayoutTree,
     nid: NodeId,
@@ -419,6 +481,9 @@ priv fn pinned_size(lo: Option<f64>, hi: Option<f64>) -> Option<f64> {
 /// Zero the boxes of a `display: none` subtree.
 priv fn hide_subtree(mut t: LayoutTree, nid: NodeId) {
     let idx = nid.index.to_u64()
+    let was = t.nodes[idx].layout
+    // One that was hidden before is as it was.
+    if was.x != 0.0 || was.y != 0.0 || was.width != 0.0 || was.height != 0.0 || was.content_width != 0.0 || was.content_height != 0.0 { t.touch(nid) }
     t.nodes[idx].layout = LayoutBox.new()
     t.nodes[idx].cache.clear()
     t.nodes[idx].dirty = false
@@ -523,6 +588,7 @@ priv fn compute_node(
     t.nodes[idx].cache.store(input, out, if input.run_mode == .PerformLayout { t.lacks_baseline(idx, out) } else { !input.wants_baseline })
     if (input.run_mode == .PerformLayout) {
         t.nodes[idx].dirty = false
+        t.gave_places(idx)
     }
     out
 }

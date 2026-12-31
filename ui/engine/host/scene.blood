@@ -201,6 +201,9 @@ struct SceneNode {
     sticks: Option<taffy.DimEdges> = .None,
     pinned: bool = false,
     natural: Frame = Frame {},
+    /// What `place` told its children of it, and whether it is in `Scene.odd`.
+    passed: Option<(f64, f64, f64, f64)> = .None,
+    is_odd: bool = false,
     /// Its `z-index`, what one inside makes of it, and the outcome; see `stacking`.
     z: i32 = 0,
     raised: i64 = 0,
@@ -242,6 +245,10 @@ pub struct Scene {
     pub took: Took = Took {},
     /// Whether `took` and `Window.drawn_ns` are counted. Only who measures asks for it: an app that is told the time by a test reads no other.
     pub timed: bool = false,
+    /// For tests: after what has changed was placed, everything is placed once more, and what that finds elsewhere is a mistake for `problems`.
+    pub checks_places: bool = false,
+    /// Those whose place goes by more than their box: `place` comes to them every time.
+    odd: Vec<u32> = [],
     /// Whether somebody looks at `rounds`, and whether this one only shows them.
     watched: bool = false,
     aside: bool = false,
@@ -1958,9 +1965,27 @@ fn Scene.find_collapsed(mut s: Scene) {
 }
 
 fn Scene.place_all(mut s: Scene) {
-    let boxes = s.layout.round_tree_cumulative(nid(ROOT), s.scale)
-    s.place(ROOT, s.env.window_width, 0.0, boxes)
+    let odd: Vec<u32> = []
+    for node in std.mem.take(mut s.odd) {
+        if !s.contains(node) || !s.nodes[node.to_u64()].is_odd { continue }
+        s.nodes[node.to_u64()].is_odd = s.goes_by_more(node)
+        // Also when it no longer does: then it goes to where its box is.
+        s.layout.touch(nid(node))
+        if s.nodes[node.to_u64()].is_odd { odd.push(node) }
+    }
+    s.odd = odd
+    let whole = s.resized || s.rescaled || s.moving is .Some(_)
+    s.layout.round_changed(nid(ROOT), s.scale, whole)
+    s.place(ROOT, s.env.window_width, 0.0, whole)
     s.cling()
+    // Where all of it was placed there is nothing to compare.
+    if s.checks_places && !whole { s.check_places() }
+}
+
+/// Whether the place of `node` goes by something else than its box and what it is in.
+fn Scene.goes_by_more(s: Scene, node: u32) -> bool {
+    let at = node.to_u64()
+    s.nodes[at].marks is .Some(_) || s.nodes[at].in_text || s.nodes[at].link_of is .Some(_) || s.nodes[at].hand != .Off || s.is_sticky(node)
 }
 
 /// How high it is without its padding and border.
@@ -1972,12 +1997,12 @@ pub fn Scene.inner_height(s: Scene, node: u32) -> f64 {
 }
 
 /// How far what is in `node` sticks out of it to the left: 0, or less. What cuts off or scrolls keeps its own to itself.
-fn Scene.reach_left(s: Scene, node: u32, boxes: [taffy.LayoutBox]) -> f64 {
+fn Scene.reach_left(s: Scene, node: u32) -> f64 {
     let left: f64 = 0.0
     for kid in s.box_kids(node) {
         if s.is_surface(kid) { continue }
         let out = !s.nodes[kid.to_u64()].visuals.clips && !(s.nodes[kid.to_u64()].kind is .Scroll)
-        left = left.min(boxes[kid.to_u64()].x + (if out { s.reach_left(kid, boxes) } else { 0.0 }))
+        left = left.min(s.layout.rounded(nid(kid)).x + (if out { s.reach_left(kid) } else { 0.0 }))
     }
     left
 }
@@ -1985,19 +2010,19 @@ fn Scene.reach_left(s: Scene, node: u32, boxes: [taffy.LayoutBox]) -> f64 {
 /// How large the content of `node`, a `Scroll`, is: not smaller than the view, and as large where it does not scroll. The
 /// padding goes around all of it, and what sticks out of a child counts, as in a browser. From right to left `x` is how much
 /// of it is to the left of the view when that is at the start.
-fn Scene.content_of(s: Scene, node: u32, parent_width: f64, frame: Frame, boxes: [taffy.LayoutBox]) -> Frame {
+fn Scene.content_of(s: Scene, node: u32, parent_width: f64, frame: Frame) -> Frame {
     let at = node.to_u64()
     let pad = s.layout.insets(nid(node), parent_width)
     let (width, height) = (0.0f64, 0.0f64)
     let left: f64 = 0.0
     for kid in s.box_kids(node) {
         if s.is_surface(kid) { continue }
-        let c = boxes[kid.to_u64()]
+        let c = s.layout.rounded(nid(kid))
         let (right, bottom): (f64, f64) = if s.nodes[kid.to_u64()].in_flow { (pad.right, pad.bottom) } else { (0.0, 0.0) }
         let before: f64 = if s.nodes[kid.to_u64()].in_flow { pad.left } else { 0.0 }
         let out = !s.nodes[kid.to_u64()].visuals.clips && !(s.nodes[kid.to_u64()].kind is .Scroll)
         // Taffy only says how far it goes to the right.
-        let more: f64 = if out && s.nodes[at].across && s.nodes[at].visuals.look.rtl { s.reach_left(kid, boxes) } else { 0.0 }
+        let more: f64 = if out && s.nodes[at].across && s.nodes[at].visuals.look.rtl { s.reach_left(kid) } else { 0.0 }
         left = left.min(c.x + more - before)
         width = width.max(c.x + (if out { c.width.max(c.content_width) } else { c.width }) + right)
         height = height.max(c.y + (if out { c.height.max(c.content_height) } else { c.height }) + bottom)
@@ -2015,9 +2040,10 @@ fn Scene.content_of(s: Scene, node: u32, parent_width: f64, frame: Frame, boxes:
     }
 }
 
-/// `shift`: how much further to the right than laid out, in a `Scroll` from right to left.
-fn Scene.place(mut s: Scene, node: u32, parent_width: f64, shift: f64, boxes: [taffy.LayoutBox]) {
-    let b = boxes[node.to_u64()]
+/// `shift`: how much further to the right than laid out, in a `Scroll` from right to left. What is in `node` is left as it is where neither its boxes
+/// nor what it goes by are others than before, unless it is to be the `whole`.
+fn Scene.place(mut s: Scene, node: u32, parent_width: f64, shift: f64, whole: bool) {
+    let b = s.layout.rounded(nid(node))
     let frame = Frame { x: b.x + shift, y: b.y, width: b.width, height: b.height }
     // The platform knows where.
     if s.is_surface(node) { frame.x = 0.0; frame.y = 0.0 }
@@ -2031,7 +2057,7 @@ fn Scene.place(mut s: Scene, node: u32, parent_width: f64, shift: f64, boxes: [t
     let chosen: Option<u32> = if s.nodes[at].marks is .Some(_) { s.marked_by(node) } else { .None }
     if s.nodes[at].marks is .Some(_) {
         // With nothing to mark it stays where it was; its class says whether it is seen then.
-        frame = match chosen { .Some(to) => { let there = s.mark_frame(node, to, frame, boxes); there.x += shift; there }, .None => s.nodes[at].frame }
+        frame = match chosen { .Some(to) => { let there = s.mark_frame(node, to, frame); there.x += shift; there }, .None => s.nodes[at].frame }
     }
     if s.is_sticky(node) {
         // As far from there as it is now, until `cling` has a look.
@@ -2069,7 +2095,7 @@ fn Scene.place(mut s: Scene, node: u32, parent_width: f64, shift: f64, boxes: [t
     s.nodes[at].insets = insets
     let inner = 0.0
     if s.nodes[at].kind is .Scroll {
-        let content = s.content_of(node, parent_width, frame, boxes)
+        let content = s.content_of(node, parent_width, frame)
         if s.rescaled || s.nodes[at].content != content { s.ops.push(.ContentSize { node, width: content.width, height: content.height }) }
         // As far from the start as before.
         let gone = s.nodes[at].content.x - s.nodes[at].offset_x
@@ -2080,7 +2106,13 @@ fn Scene.place(mut s: Scene, node: u32, parent_width: f64, shift: f64, boxes: [t
     }
     // Without a box it says neither how wide it is around what is in it, nor where that begins.
     let (wide, on) = if s.nodes[at].boxless { (parent_width, shift) } else { (frame.width, inner) }
-    for i in 0..count { s.place(s.layout.child_at(nid(node), i).index, wide, on, boxes) }
+    if !s.nodes[at].is_odd && s.goes_by_more(node) { s.nodes[at].is_odd = true; s.odd.push(node) }
+    // One without a box is as large as this, which a stretched box can become with nothing in it laid out again.
+    let room = if s.nodes[at].kind is .Scroll { s.nodes[at].content } else { frame }
+    let passed = (wide, on, room.width, room.height)
+    if !whole && s.nodes[at].passed == .Some(passed) && !s.layout.was_opened(nid(node)) { return }
+    s.nodes[at].passed = .Some(passed)
+    for i in 0..count { s.place(s.layout.child_at(nid(node), i).index, wide, on, whole) }
 }
 
 /// What is on its way out in `parent` is no part of the layout. When `parent` moves because of that, it stays where it was seen.
@@ -2344,6 +2376,8 @@ fn Scene.style_own(mut s: Scene, node: u32, mut ctx: tailwind.TwContext, mask: u
     s.nodes[at].fades = move fades
     s.nodes[at].transition = move next.transition
     s.nodes[at].visuals = move next.visuals
+    // Its insets and how far it reaches go by that too, where its box stays the same.
+    s.layout.touch(nid(node))
     if restuck { s.stickiness_changed(node) }
     if z != s.nodes[at].z || kept != s.keeps_layers(node) {
         s.nodes[at].z = z
