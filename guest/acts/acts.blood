@@ -1,0 +1,129 @@
+/// Some things a guest may do only when the user did something: open an address or the system settings, which can carry away what the guest knows, and
+/// read the clipboard, which can hold what the user copied elsewhere. Each press, shortcut or choice from a menu allows one of both, for five seconds, so
+/// that work can get the address first. Offering a service in the local network is refused unless the app allows it.
+///
+/// `guest_shell` does all this. An app that calls `guest_ui_host.Stand.perform` itself does what `House.turn` does there:
+///
+/// ```blood
+/// acts.hear(turn)
+/// let got = stand.perform(mut keeper, act) { id, mut ask, beside => acts.answer(id, mut ask, beside, { i, mut a, b => reader_host.answer(i, mut a, b) }) }
+/// for p in acts.problems() { … }
+/// ```
+///
+/// What the user did is taken from the events of the window, which the guest cannot write.
+namespace guest_acts
+
+/// What the guest may do by itself. Without a word nothing of it.
+@derive(Copy, Eq)
+pub struct Freely {
+    /// Opening an address, a file or the system settings.
+    pub opens: bool = false
+    /// Reading the clipboard.
+    pub reads_clipboard: bool = false
+    /// Offering a service in the local network, `around.Around.stand`.
+    pub offers_nearby: bool = false
+}
+
+/// For so long after the user did something, in nanoseconds.
+const GRACE: u64 = 5_000_000_000
+
+/// Of what the user did last: when, and whether it was used up.
+struct Last { at: Option<u64> = .None, opened: bool = false, read: bool = false, said: Vec<str> = [] }
+
+/// What the user did. Every thread may ask it.
+pub struct Acts { last: std.sync.Shared<std.sync.Mutex<Last>>, freely: Freely }
+/// Before the first turn the user did nothing.
+pub fn Acts.new(freely: Freely = Freely {}) -> Acts { Acts { last: std.sync.Shared.new_mutex<Last>(Last {}), freely } }
+/// When the guest is over.
+pub fn Acts.release(move a: Acts) { let Acts { last, .. } = move a; std.sync.Shared.release_mutex(move last) }
+
+/// Whether the user did this, and not the clock, the layout or a page: a press, a key, a choice, a shortcut. Moving, scrolling and typing are not enough, and
+/// neither is a control of the app itself, `u.own`, for nobody knows why it said something.
+pub fn is_of_user(p: guest_ui.Poke) -> bool {
+    match p {
+        .Chord(_) => true
+        .Heard(.Key(_, how)) => how is .Pressed
+        .Heard(.Chosen(_, _)) => true
+        .Event { event, .. } => match event {
+            .Press | .PointerUp(_, _, _) => true
+            // A notice that goes by itself says false, and a menu that closes says nothing.
+            .ChangeBool(on) => on
+            .ChangeStr(id) => !id.is_empty()
+            .KeyDown(key) => key != "Escape"
+            .Custom(name, args) => if name == ui_host.FILES { args.len() > 0 && args[0] is .Str(how) && how == "dropped" } else { [ui_host.CONTEXT_CHOICE, ui_host.READER_ACT, ui_host.LINK, ui_host.PAGE_HIT, ui_host.TEXT_KEY, ui_host.TOOL_USED].any({ n => n == name }) }
+            _ => false
+        }
+        _ => false
+    }
+}
+
+/// Before each turn of the guest that has the page.
+pub fn Acts.hear(a: Acts, turn: guest_ui.Turn) { a.hear_at(turn.pokes, std.perf.now_ns()) }
+fn Acts.hear_at(a: Acts, pokes: [guest_ui.Poke], now: u64) {
+    if !pokes.any({ p => is_of_user(p) }) { return }
+    std.sync.Shared.with_mutex<Last, ()>(a.last, |mut l: Last| { l.at = .Some(now); l.opened = false; l.read = false })
+}
+
+/// What was refused since the last call, for `Scene.problems`.
+pub fn Acts.problems(a: Acts) -> Vec<str> { std.sync.Shared.with_mutex<Last, Vec<str>>(a.last, |mut l: Last| std.mem.take(mut l.said)) }
+
+enum Wish { Open, Read, Offer }
+fn wish_of(id: u64) -> Option<(Wish, str)> {
+    for (ops, name, w) in [(outward.Outward.ops(), "outward.Outward.open", Wish.Open), (outward.Outward.ops(), "outward.Outward.show", .Open), (permissions.Permissions.ops(), "permissions.Permissions.open_settings", .Open)
+        (clipboard.Clipboard.ops(), "clipboard.Clipboard.read", .Read), (around.Around.ops(), "around.Around.stand", .Offer)] {
+        for o in ops { if o.id == id && o.name == name { return .Some((w, name.clone())) } }
+    }
+    .None
+}
+
+/// Whether it may, which uses up what the user did.
+fn Acts.may(a: Acts, w: Wish, now: u64) -> bool {
+    let free = match w { .Open => a.freely.opens, .Read => a.freely.reads_clipboard, .Offer => return a.freely.offers_nearby }
+    if free { return true }
+    std.sync.Shared.with_mutex<Last, bool>(a.last, |mut l: Last| {
+        let .Some(at) = l.at else { return false }
+        if now > at && now - at > GRACE { return false }
+        match w {
+            .Open => { let fresh = !l.opened; l.opened = true; fresh }
+            _ => { let fresh = !l.read; l.read = true; fresh }
+        }
+    })
+}
+
+/// What `answer` says, unless the guest may not ask that now: then what a system says that does not do it.
+pub fn Acts.answer(a: Acts, id: u64, mut ask: crossing.Reader, beside: [u8], answer: |u64, mut crossing.Reader, [u8]| -> Vec<u8>) -> Vec<u8> { a.answer_at(id, mut ask, beside, std.perf.now_ns(), answer) }
+fn Acts.answer_at(a: Acts, id: u64, mut ask: crossing.Reader, beside: [u8], now: u64, answer: |u64, mut crossing.Reader, [u8]| -> Vec<u8>) -> Vec<u8> {
+    let .Some((w, name)) = wish_of(id) else { return answer(id, mut ask, beside) }
+    if a.may(w, now) { return answer(id, mut ask, beside) }
+    let why = match w {
+        .Open => "a guest may open something outside of the app only when the user pressed something, once and within 5 seconds: $name was refused. guest_acts.Freely { opens: true } allows it"
+        .Read => "a guest may read the clipboard only when the user pressed something, once and within 5 seconds: $name was refused. guest_acts.Freely { reads_clipboard: true } allows it"
+        .Offer => "a guest may not offer a service in the local network: $name was refused. guest_acts.Freely { offers_nearby: true } allows it"
+    }
+    std.sync.Shared.with_mutex<Last, ()>(a.last, |mut l: Last| { if !l.said.contains(why) { l.said.push(why.clone()) } })
+    let no = trouble.refused(why)
+    try {
+        match w {
+            .Open => if permissions.Permissions.answers(id) { provide { Settled } { permissions.Permissions.reply(id, mut ask, beside)? } } else { provide { outward.Outward.Without(no) } { outward.Outward.reply(id, mut ask, beside)? } }
+            .Read => provide { clipboard.Clipboard.Memory } { clipboard.Clipboard.reply(id, mut ask, beside)? }
+            .Offer => provide { Alone(no) } { around.Around.reply(id, mut ask, beside)? }
+        }
+    } catch { _ => [] }
+}
+
+/// Opens no settings.
+layer Settled: permissions.Permissions {
+    fn standing(_what: permissions.Permission) -> permissions.Standing { .Refused }
+    fn ask(_what: permissions.Permission) -> bool { false }
+    fn open_settings(_what: permissions.Permission) -> bool { false }
+}
+/// Offers nothing, and says why at once.
+layer Alone(no: trouble.Trouble): around.Around {
+    fn look(_kind: str) fails { trouble.Trouble } { fail no.clone() }
+    fn now(_kind: str) -> Option<Vec<around.Offer>> fails { trouble.Trouble } { fail no.clone() }
+    fn find_out(_kind: str, _name: str) {}
+    fn look_away(_kind: str) {}
+    fn stand(_o: around.Offer) fails { trouble.Trouble } { fail no.clone() }
+    fn standing(_kind: str) -> around.Standing { .Nothing }
+    fn withdraw(_kind: str) {}
+}

@@ -225,6 +225,7 @@ const tests = {
     await load(url + 'shared'); await at('/shared', 'Shared')
     const said = "document.querySelector('#app [aria-label=\"Heard\"]').textContent"
     await js(`{ let has = []; Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { write: async all => { await new Promise(d => setTimeout(d, 50)); has = all }, read: () => new Promise((d, no) => { window.agrees = () => d(has); window.refuses = () => no(new DOMException('no', 'NotAllowedError')) }) } }) } 0`)
+    await js('window.open = (...a) => { (window.opened ??= []).push(a[0]); return null }; 0')
     await press(button('Copy')); await until(said + " === 'copied.'")
     await press(button('Paste')); await sleep(200); assert.equal(await js(said), 'copied.')
     // What is pressed meanwhile comes after it.
@@ -236,6 +237,11 @@ const tests = {
     const warned = b.logs.length
     await press(button('Paste')); await until(said + ".endsWith('.no text no html 0.no text no html 0.')")
     assert.equal(b.logs.splice(warned).length, 1)
+    // And no address is opened, but when somebody did.
+    await press(button('Visit')); await until(said + ".endsWith('.stayed.')"); assert.equal(await js('window.opened?.length ?? 0'), 0)
+    assert.equal(b.logs.splice(warned).length, 1)
+    await js("Object.defineProperty(navigator, 'userActivation', { configurable: true, value: window.was }); 0")
+    await press(button('Visit')); await until(said + ".endsWith('.left.')"); assert.deepEqual(await js('window.opened'), ['https://example.org/'])
   },
   async 'files that are chosen are read by the page and by work, a folder is listed, and one is saved'() {
     await load(url + 'shared'); await at('/shared', 'Shared')

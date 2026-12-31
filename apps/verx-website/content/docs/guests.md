@@ -88,13 +88,23 @@ These are all the ways by which something can leave a guest in a host app:
 | Web pages, `u.web_page` | Refused by default. With `WithWebPages`, the list holds for the address and for where the page goes, not for what is on it. On Android, a form that the page sends is not checked |
 | WebSockets | Not available in guests |
 | Sharing, saving a file, dragging something out | The user chooses where it goes |
-| Opening an address in the browser, `Outward.open` | **Nothing.** A guest can do it without a press of the user, who sees the browser open |
+| Opening an address, a file or the system settings: `Outward.open`, `Outward.show`, `Permissions.open_settings` | Only when the user did something: once for each action, within 5 seconds. Not the list |
+| Offering a service in the local network, `Around.stand` | Refused by default |
 | Copying to the clipboard | **Nothing.** The system may pass it on to other devices of the user |
-| Offering a service in the local network, `Around.stand` | **Nothing**, except that some systems ask the user first |
 | Listening to speech, `spoken.Ear` | The user allows the microphone. The system may send the speech to its own servers |
 | Notifications, media controls | Text only. It stays on the device |
 
-The last five need a service that the host app gives to the guest. Leave out what your guest does not need, or provide a layer that refuses.
+Reading the clipboard is held in the same way as opening an address, because it can contain what the user copied in another app.
+
+An action of the user is a press, a key other than Escape, a shortcut, a choice in a control or a menu, or files dropped on the app. Typing text, scrolling and moving the pointer are not. A control that the host app brings, `u.own`, and a pressed notification do not count either. The 5 seconds are for work that has to get the address first.
+
+What is refused does nothing: `open` returns `false`, `read` returns an empty clip, `stand` fails, and `app.scene.problems` says why. The host app can allow each of them:
+
+```blood
+guest_shell.show(guest_shell.Opening { file, kept, freely: guest_acts.Freely { opens: true, reads_clipboard: true, offers_nearby: true } }, has)
+```
+
+`guest_shell` does this for you. If you call `guest_ui_host.Stand.perform` yourself, see [guest_acts](/api/guest_acts). In a browser, the browser itself decides what an action is, and `Outward.open` returns `false` without one.
 
 ## Pitfalls
 
