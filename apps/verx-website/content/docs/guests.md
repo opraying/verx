@@ -96,7 +96,7 @@ These are all the ways by which something can leave a guest in a host app:
 
 Reading the clipboard is held in the same way as opening an address, because it can contain what the user copied in another app.
 
-An action of the user is a press, a key other than Escape, a shortcut, a choice in a control or a menu, or files dropped on the app. Typing text, scrolling and moving the pointer are not. A control that the host app brings, `u.own`, and a pressed notification do not count either. The 5 seconds are for work that has to get the address first.
+An action of the user is a press, a key other than Escape, a shortcut, a choice in a control or a menu, going back or forward, or something that was dragged and let go, also files dropped on the app. Typing text, scrolling and moving the pointer are not. A control that the host app brings, `u.own`, and a pressed notification do not count either. The 5 seconds are for work that has to get the address first.
 
 What is refused does nothing: `open` returns `false`, `read` returns an empty clip, `stand` fails, and `app.scene.problems` says why. The host app can allow each of them:
 

@@ -438,6 +438,7 @@ What one has to know:
   `data:video/` address; everything else is refused, files above all, however it is written (`Source.is_harmless`, `Scene.guarded`), and since 2026-12-31 so are hosts that the app does not name and, without `Rights.web_pages`, every web page. That WebKit takes no link from such a page to a file is left to WebKit and was not tried.
   With one answer a guest gets four pictures at most, and 16 MB together; for the others it hears that they could not be drawn. A film that nobody asks about with `Ui.played` wakes no guest.
 - Not over the line yet: `Ui.classes`. It is reported as a problem of the scene.
+- `scripts/acts.py mac` and `phone` do in real windows everything that counts as an act of the user, with `e2e/acts` as the guest, and see that it may open an address and read the clipboard then, and not by a clock, a message or as it opens. After a change to `guest_acts`, or a new kind of event.
 - `scripts/guest.py gallery` is how we know that a page looks the same: `e2e/gallery_twin` does the same things to every page natively and in a guest (36 steps: pressing, typing, scrolling, dragging) and
   compares every view after each. There are no exceptions. `apps/gallery/cmd/macos_guest` is the same guest in a window.
 - `scripts/guest.py gallery speed [PAGE [HIGH]]` says how long a frame takes while the longest list of a page is scrolled, or the longest that is `HIGH` high: natively and in a guest, in time of this
