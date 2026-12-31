@@ -15,8 +15,8 @@ The innermost loop may be a small kernel in C, written by the same generator. No
 | `scripts/pack.py` | makes an app with its guests, and finds what does not fit: "To pack an app" below |
 | `e2e/field/cmd/run`, `field_plain`, `field_check` | the hard cases in a terminal: with the network of Apple, with only Blood's own things (Linux, Windows), and what `pack.py` asks for both |
 | `guest/check` | what `pack.py` asks an app before that |
-| `guest/vm/natives.tsv` | which functions of a guest the interpreter does itself, and the prints of those that its C was written after. `verx` reads it in the workspace of the app, so what changes here needs no other `verx`; its `format` says whether a `verx` can read it |
-| `scripts/guest_pack.py` | what is done to a guest after the compiler, for `scripts/pack.py`: names out, our section `blood.native` in. It still has a table of its own: change both |
+| `guest/vm/natives.tsv` | which functions of a guest the interpreter does itself, and the prints of those that its C was written after. `verx` reads it in the workspace of the app, so what changes here needs no other `verx`; its `format` says whether a `verx` can read it. Before a print goes in: `scripts/guest.py natives`, which makes the same calls to the C and to the function of a guest and compares both memories |
+| `scripts/guest_pack.py` | what is done to a guest after the compiler, for `scripts/pack.py`: names out, our section `blood.native` in. |
 | `scripts/guest_reference.mjs` | the same work in Node; what it draws is what ours has to draw |
 
 ## Working on it
@@ -345,7 +345,8 @@ value is refused by the compiler.
   without a list neither `ForGuest` nor `guest_shell.show` compiles, `[]` is none and `["*"]` every one. `show` gives the same list to `Rights.picture_hosts`. `ForGuest` follows redirects by itself and holds every step to the list, so `http.Client.Redirects`
   must not be between it and the client of the system: it would go on without asking, and nothing here can tell. Names are compared, not where they lead. Server-sent events come through the same client; WebSockets do not cross. Films, sounds (`Sounds.For` takes the list) and web pages are held to it by their address;
   a web page is shown at all only with `guest_hosts.WithWebPages`, and where it goes by itself is asked by each platform (`ui_host.page_may_go`, sent as `PAGE_HOSTS`): on Linux for the frames in it too, for WebKitGTK does not tell them apart, and on Android not for a form that is sent.
-  What is on a page, and where the players of the systems go from the address of a film or a sound, is held by nothing. `apps/verx-website/content/docs/guests.md` has a table of every way out; `Outward.open`, the clipboard and `Around.stand` are open.
+  What is on a page, and where the players of the systems go from the address of a film or a sound, is held by nothing. `apps/verx-website/content/docs/guests.md` has a table of every way out; `guest_acts`, asked by `guest_shell.House` for every answer, lets a guest open something and read the clipboard once for each
+  action of the user (`is_of_user` of the events of the window, which the guest cannot write), for 5 seconds, and refuses `Around.stand`; `Opening.freely` allows them. Writing to the clipboard is open.
   It adds about 50 KB of code to a guest, more than a quarter of it texts for errors, besides JSON if the app reads that.
 - **Failures with many shapes** are read anew in every operation that has them. Give such a type a `Wire` of its own with `@derive(crossing.Wire)` and a private field, as `guest_http.Failure`: that was 25 KB.
 

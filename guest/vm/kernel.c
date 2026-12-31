@@ -12,6 +12,7 @@ enum {
     STOP_UNREACHABLE = 5,
     STOP_TRAPPED = 6,
     STOP_INTERRUPTED = 7,
+    STOP_ASKS = 8,
     STOP_PREPARE = 16,
     STOP_GROW = 17,
     STOP_COLD = 18,
@@ -39,11 +40,16 @@ typedef struct {
     uint64_t kind_len;
     uint64_t global;
     uint64_t heap;
+    uint64_t drop_q;
     uint64_t out_pc;
     uint64_t out_base;
     uint64_t out_arg;
     uint64_t out_aux;
     uint64_t out_fuel;
+    const uint8_t *put_ptr;
+    uint64_t put_len;
+    uint64_t take_import;
+    uint64_t put_taken;
 } GuestCtx;
 
 #define ARGS const uint64_t *ip, uint64_t *fp, uint8_t *mem, uint64_t memlen, GuestCtx *ctx, const void *const *tb, uint64_t W, uint64_t fuel
@@ -230,6 +236,243 @@ static __attribute__((noinline)) uint64_t heap_free(uint8_t *mem, uint64_t len, 
     heap_insert(&h, block, size);
     return h.bad ? HEAP_TRAP : 0u;
 }
+
+static inline uint64_t heap_malloc(uint8_t *mem, uint64_t len, uint64_t at, uint32_t size) {
+    if (__builtin_expect((int32_t)size < 0, 0)) return 0u;
+    return heap_alloc(mem, len, at, size, 16u);
+}
+
+/* The address, or HEAP_BODY, or HEAP_TRAP. Sets *copied to bytes moved (for fuel). */
+static __attribute__((noinline)) uint64_t heap_realloc(uint8_t *mem, uint64_t len, uint64_t at, uint32_t user, uint32_t size, uint64_t *copied) {
+    *copied = 0u;
+    if (__builtin_expect((int32_t)size < 0, 0)) return 0u;
+    if (user == 0u) return heap_alloc(mem, len, at, size, 16u);
+    Heap h = { mem, len, at, 0 };
+    uint32_t start = hget(&h, at), top = hget(&h, at + 4u);
+    if (user < 32u || (user & 15u) != 0u || user >= top || user - 16u < start) return HEAP_BODY;
+    uint32_t head = user - 16u, block = head, least = 32u;
+    if (hget(&h, (uint64_t)head + 12u) != HEAP_MAGIC) return HEAP_BODY;
+    uint32_t tag = hget(&h, head);
+    if (tag == 4u) {
+        if (head <= start) return HEAP_BODY;
+        block = head - 16u;
+        tag = hget(&h, block);
+        least = 48u;
+    }
+    uint32_t bsize = tag & ~15u;
+    if (block == 0u || (tag & 13u) != 1u || bsize < least || bsize > top - block || h.bad) return HEAP_BODY;
+    uint32_t lead = user - block;
+    uint32_t old_pay = bsize - lead;
+    if (__builtin_expect(size == 0u, 0)) return HEAP_BODY;
+    if (__builtin_expect(size > 2147483631u, 0)) return 0u;
+    uint32_t flags = tag & 3u;
+    uint32_t pay = (size + 15u) & 2147483632u;
+    uint32_t need = lead + pay;
+    /* Case 1: shrink or fits in place */
+    if (old_pay >= size) {
+        uint32_t rem = bsize - need;
+        if (rem < 32u) return user;
+        hput(&h, block, need | flags);
+        uint32_t split = user + pay;
+        uint32_t end = block + bsize;
+        if (end < hget(&h, at + 4u)) {
+            uint32_t nt = hget(&h, end);
+            if ((nt & 1u) == 0u) {
+                uint32_t ns = nt & ~15u;
+                heap_unlink(&h, end, ns);
+                rem += ns;
+            }
+        }
+        heap_insert(&h, split, rem);
+        return h.bad ? HEAP_TRAP : user;
+    }
+    /* Case 2: grow in place into next free block */
+    uint32_t next = block + bsize;
+    uint32_t next_free = 0u;
+    if (next < top) {
+        uint32_t nt = hget(&h, next);
+        if ((nt & 1u) == 0u) next_free = nt & ~15u;
+    }
+    uint32_t combined = bsize + next_free;
+    if (combined >= need) {
+        heap_unlink(&h, next, next_free);
+        uint32_t rem = combined - need;
+        if (rem >= 32u) {
+            hput(&h, block, need | flags);
+            heap_insert(&h, user + pay, rem);
+        } else {
+            hput(&h, block, combined | flags);
+            heap_mark_next(&h, block + combined, 0u);
+        }
+        return h.bad ? HEAP_TRAP : user;
+    }
+    /* Case 3: grow at bump top without memory.grow */
+    if (block + combined == top) {
+        uint64_t new_end = (uint64_t)block + (uint64_t)need;
+        if (new_end <= 4294967280ULL) {
+            if (new_end > len) return HEAP_BODY;
+            if (next_free != 0u) heap_unlink(&h, next, next_free);
+            hput(&h, at + 4u, (uint32_t)new_end);
+            hput(&h, at + 8u, 0u);
+            hput(&h, block, need | flags);
+            return h.bad ? HEAP_TRAP : user;
+        }
+    }
+    /* Case 4: allocate new block, copy, free old */
+    uint64_t dst = heap_alloc(mem, len, at, size, 16u);
+    if (dst >= HEAP_BODY) return dst;
+    uint32_t copy = old_pay < size ? old_pay : size;
+    if (copy > 0u) {
+        if ((uint64_t)dst + copy > len || (uint64_t)user + copy > len) return HEAP_TRAP;
+        __builtin_memcpy(mem + dst, mem + user, (size_t)copy);
+        *copied = copy;
+    }
+    uint64_t fr = heap_free(mem, len, at, user);
+    if (fr == HEAP_TRAP) return HEAP_TRAP;
+    return dst;
+}
+
+/* Fast path for blood$std.text.push_u64(s_ptr: i32, val: i64) -> i32.
+   Writes decimal digits directly into Blood's str buffer when capacity suffices; else HEAP_BODY. */
+static inline uint64_t text_push_u64(uint8_t *mem, uint64_t len, uint32_t s_ptr, uint64_t val) {
+    if (__builtin_expect((uint64_t)s_ptr + 24u > len, 0)) return HEAP_BODY;
+    uint32_t data = ld32(mem + s_ptr);
+    uint64_t slen = ld64(mem + s_ptr + 8u);
+    uint64_t cap = ld64(mem + s_ptr + 16u);
+    if (__builtin_expect(data == 0u || (int64_t)cap < 1 || cap < slen, 0)) return HEAP_BODY;
+    char tmp[20];
+    uint32_t n = 0u;
+    uint64_t v = val;
+    do {
+        tmp[n++] = (char)('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u);
+    if (__builtin_expect((uint64_t)n > cap - slen, 0)) return HEAP_BODY;
+    uint64_t dst = (uint64_t)data + slen;
+    if (__builtin_expect(dst + n > len, 0)) return HEAP_TRAP;
+    for (uint32_t i = 0u; i < n; i++) mem[dst + i] = (uint8_t)tmp[n - 1u - i];
+    st64(mem + s_ptr + 8u, slen + n);
+    return 0u;
+}
+
+/* Fast path for blood$std.map_case(out_ptr: i32, in_ptr: i32, mode: i32) -> ().
+   Handles pure-ASCII strings up to 23 bytes (SSO) in place with zero allocations; else HEAP_BODY. */
+static inline uint64_t text_map_case(uint8_t *mem, uint64_t len, uint32_t out_ptr, uint32_t in_ptr, uint32_t mode, uint64_t *done) {
+    *done = 0u;
+    if (__builtin_expect((uint64_t)out_ptr + 24u > len || (uint64_t)in_ptr + 24u > len, 0)) return HEAP_BODY;
+    uint64_t w2 = ld64(mem + in_ptr + 16u);
+    int is_sso = (int64_t)w2 < -6917529027641081856LL;
+    uint64_t slen = is_sso ? ((w2 >> 56) & 31u) : ld64(mem + in_ptr + 8u);
+    if (__builtin_expect(slen == 0u || slen > 23u, 0)) return HEAP_BODY;
+    uint32_t src = is_sso ? in_ptr : ld32(mem + in_ptr);
+    if (__builtin_expect((uint64_t)src + slen > len, 0)) return HEAP_BODY;
+    uint8_t buf[24];
+    __builtin_memset(buf, 0, 24u);
+    const uint8_t *sp = mem + src;
+    uint32_t n = (uint32_t)slen;
+    if (mode & 1u) {
+        for (uint32_t i = 0u; i < n; i++) {
+            uint8_t c = sp[i];
+            if (__builtin_expect(c >= 128u, 0)) return HEAP_BODY;
+            if ((uint8_t)(c - (uint8_t)'a') < 26u) c = (uint8_t)(c - 32u);
+            buf[i] = c;
+        }
+    } else {
+        for (uint32_t i = 0u; i < n; i++) {
+            uint8_t c = sp[i];
+            if (__builtin_expect(c >= 128u, 0)) return HEAP_BODY;
+            if ((uint8_t)(c - (uint8_t)'A') < 26u) c = (uint8_t)(c + 32u);
+            buf[i] = c;
+        }
+    }
+    buf[23] = (uint8_t)(0x80u | n);
+    __builtin_memcpy(mem + out_ptr, buf, 24u);
+    *done = n;
+    return 0u;
+}
+
+/* Fast path for __blood_schedule_drop(item_ptr: i32, drop_fn: i32) -> ().
+   When the drop queue is already draining (re-entrant drop) and has room,
+   enqueues the 24-byte item + 4-byte drop_fn directly in C without Wasm call overhead. */
+static inline uint64_t drop_schedule(uint8_t *mem, uint64_t len, uint64_t q, uint32_t item, uint32_t fn_idx) {
+    if (__builtin_expect(q == 0u || q + 2073u > len, 0)) return HEAP_BODY;
+    if (__builtin_expect(mem[q + 2072u] == 0u, 0)) return HEAP_BODY;
+    uint64_t qlen = ld64(mem + q + 8u);
+    uint64_t cap = ld64(mem + q + 16u);
+    uint64_t limit = cap == 0u ? 64u : cap;
+    if (__builtin_expect(qlen >= limit || qlen >= (1ULL << 26), 0)) return HEAP_BODY;
+    uint64_t buf = cap == 0u ? (q + 24u) : (uint64_t)ld32(mem + q);
+    uint64_t dst = buf + (qlen << 5);
+    if (__builtin_expect((uint64_t)item + 24u > len || dst + 28u > len, 0)) return HEAP_BODY;
+    __builtin_memcpy(mem + dst, mem + item, 24u);
+    st32(mem + dst + 24u, fn_idx);
+    st64(mem + q + 8u, qlen + 1u);
+    return 0u;
+}
+
+/* Fast path for blood$std.rt.str_copy_bytes(out_ptr: i32, src_ptr: i64, src_len: i64, flags: i64) -> ().
+   Constructs 1..23 byte SSO str directly in C with zero Wasm overhead; len==0 or >23 falls back to HEAP_BODY. */
+static inline uint64_t text_str_copy_bytes(uint8_t *mem, uint64_t len, uint32_t out_ptr, uint64_t src_ptr, uint64_t src_len, uint64_t *done) {
+    *done = 0u;
+    if (__builtin_expect(src_len == 0u || src_len > 23u, 0)) return HEAP_BODY;
+    uint64_t sp = (uint32_t)src_ptr;
+    if (__builtin_expect((uint64_t)out_ptr + 24u > len || sp + src_len > len, 0)) return HEAP_BODY;
+    uint8_t buf[24];
+    __builtin_memset(buf, 0, 24u);
+    __builtin_memcpy(buf, mem + sp, (size_t)src_len);
+    buf[23] = (uint8_t)(0x80u | src_len);
+    __builtin_memcpy(mem + out_ptr, buf, 24u);
+    *done = src_len;
+    return 0u;
+}
+
+/* Fast path for blood$std.push_f64_ryu(s_ptr: i32, val: f64, mode: i32) -> i32.
+   Handles exact 0, exact integers < 1e6, and exact eighths (.125/.25/.375/.5/.625/.75/.875)
+   when the target str buffer has sufficient unique capacity; everything else falls back to HEAP_BODY. */
+static inline uint64_t text_push_f64_ryu(uint8_t *mem, uint64_t len, uint32_t s_ptr, uint64_t bits, uint32_t mode) {
+    uint32_t m = mode & 255u;
+    if (__builtin_expect(m > 1u || (uint64_t)s_ptr + 24u > len, 0)) return HEAP_BODY;
+    uint32_t data = ld32(mem + s_ptr);
+    uint64_t slen = ld64(mem + s_ptr + 8u);
+    uint64_t cap = ld64(mem + s_ptr + 16u);
+    if (__builtin_expect(data == 0u || (int64_t)cap < 1 || cap < slen, 0)) return HEAP_BODY;
+    uint64_t sign = bits >> 63;
+    uint64_t abs_bits = bits & 0x7fffffffffffffffULL;
+    if (__builtin_expect((abs_bits >> 52) == 2047u, 0)) return HEAP_BODY;
+    char tmp[32];
+    uint32_t n = 0u;
+    if (abs_bits == 0u) {
+        if (sign) tmp[n++] = '-';
+        tmp[n++] = '0';
+        if (m == 0u) { tmp[n++] = '.'; tmp[n++] = '0'; }
+    } else {
+        double a = f64_of(abs_bits);
+        if (__builtin_expect(a >= 1000000.0, 0)) return HEAP_BODY;
+        double a8 = a * 8.0;
+        uint64_t i8 = (uint64_t)a8;
+        if (__builtin_expect((double)i8 != a8, 0)) return HEAP_BODY;
+        uint64_t iv = i8 >> 3;
+        uint32_t frac = (uint32_t)(i8 & 7u);
+        if (sign) tmp[n++] = '-';
+        char d[16];
+        uint32_t dn = 0u;
+        do { d[dn++] = (char)('0' + (iv % 10u)); iv /= 10u; } while (iv != 0u);
+        for (uint32_t i = 0u; i < dn; i++) tmp[n++] = d[dn - 1u - i];
+        if (frac == 0u) {
+            if (m == 0u) { tmp[n++] = '.'; tmp[n++] = '0'; }
+        } else {
+            static const char *const FRAC[8] = {"", ".125", ".25", ".375", ".5", ".625", ".75", ".875"};
+            const char *fs = FRAC[frac];
+            while (*fs) tmp[n++] = *fs++;
+        }
+    }
+    if (__builtin_expect((uint64_t)n > cap - slen, 0)) return HEAP_BODY;
+    uint64_t dst = (uint64_t)data + slen;
+    if (__builtin_expect(dst + n > len, 0)) return HEAP_TRAP;
+    __builtin_memcpy(mem + dst, tmp, n);
+    st64(mem + s_ptr + 8u, slen + n);
+    return 0u;
+}
 /* Two functions of Blood's library that read JSON (std/json/parse.blood and std/json/derive_runtime.blood), on the guest's own memory. Written by hand; gen.py puts
    them into kernel.c. As in heap.c, only what happens often is here: a mistake in the text, a key with an escape or a table with long names answers HEAP_BODY before
    anything was changed, and the guest's own function runs. The packer has compared those functions with the ones these were written after, see scripts/guest_pack.py. */
@@ -344,6 +587,12 @@ DEF_TRAP(exit_interrupted, STOP_INTERRUPTED)
 DEF_YIELD(exit_prepare, STOP_PREPARE)
 DEF_YIELD(exit_grow, STOP_GROW)
 DEF_YIELD(exit_cold, STOP_COLD)
+static __attribute__((noinline, preserve_none)) int32_t exit_asks(ARGS) {
+    (void)ip; (void)mem; (void)memlen; (void)tb; (void)W;
+    ctx->out_base = (uint64_t)(fp - ctx->stack);
+    ctx->out_fuel = fuel;
+    return STOP_ASKS;
+}
 
 #define TRAP(fn_) do { __attribute__((musttail)) return fn_(ip, fp, mem, memlen, ctx, tb, W, fuel); } while (0)
 /* As spent in guest.blood: n bytes were read or written in one instruction. */
@@ -1830,6 +2079,64 @@ DEF_OP(native_free) {
     fp = nf;
     GOTO(target + 1);
 }
+DEF_OP(native_malloc) {
+    UNUSED_ARGS;
+    uint64_t *q = &fp[((uint16_t)(W >> 16))], stop = 0;
+    (void)stop;
+    uint64_t got = heap_malloc(mem, memlen, ctx->heap, (uint32_t)q[0]);
+    SPEND_TO(0u, 2u);
+    if (__builtin_expect(got < HEAP_BODY, 1)) {
+        q[0] = got;
+        NEXT(1);
+    }
+    if (got == HEAP_TRAP) TRAP(exit_oob);
+    uint64_t f = W >> 32;
+    if (__builtin_expect(--fuel == 0u, 0)) PAUSE(ip + 0);
+    uint32_t t = ctx->ent[f];
+    uint64_t slot = ((uint16_t)(W >> 16));
+    if (__builtin_expect(t == 0u, 0)) YIELD(exit_prepare, (uint64_t)(ip + 1 - ctx->code), f, slot);
+    const uint64_t *target = ctx->code + t;
+    uint64_t h = *target;
+    uint64_t *nf = fp + slot;
+    if (__builtin_expect(nf + ((h >> 16) & 65535u) > ctx->limit, 0)) TRAP(exit_overflow);
+    uint64_t p = h & 65535u;
+    nf[p] = (uint64_t)(ip + 1 - ctx->code);
+    nf[p + 1] = (uint64_t)(fp - ctx->stack);
+    uint64_t z = (h >> 32) & 65535u;
+    uint64_t k = h >> 48;
+    while (k--) { nf[z & 65535u] = 0; z++; }
+    fp = nf;
+    GOTO(target + 1);
+}
+DEF_OP(native_realloc) {
+    UNUSED_ARGS;
+    uint64_t *q = &fp[((uint16_t)(W >> 16))], stop = 0;
+    (void)stop;
+    uint64_t got = heap_realloc(mem, memlen, ctx->heap, (uint32_t)q[0], (uint32_t)q[1], &stop);
+    SPEND_TO(stop, 2u);
+    if (__builtin_expect(got < HEAP_BODY, 1)) {
+        q[0] = got;
+        NEXT(1);
+    }
+    if (got == HEAP_TRAP) TRAP(exit_oob);
+    uint64_t f = W >> 32;
+    if (__builtin_expect(--fuel == 0u, 0)) PAUSE(ip + 0);
+    uint32_t t = ctx->ent[f];
+    uint64_t slot = ((uint16_t)(W >> 16));
+    if (__builtin_expect(t == 0u, 0)) YIELD(exit_prepare, (uint64_t)(ip + 1 - ctx->code), f, slot);
+    const uint64_t *target = ctx->code + t;
+    uint64_t h = *target;
+    uint64_t *nf = fp + slot;
+    if (__builtin_expect(nf + ((h >> 16) & 65535u) > ctx->limit, 0)) TRAP(exit_overflow);
+    uint64_t p = h & 65535u;
+    nf[p] = (uint64_t)(ip + 1 - ctx->code);
+    nf[p + 1] = (uint64_t)(fp - ctx->stack);
+    uint64_t z = (h >> 32) & 65535u;
+    uint64_t k = h >> 48;
+    while (k--) { nf[z & 65535u] = 0; z++; }
+    fp = nf;
+    GOTO(target + 1);
+}
 DEF_OP(native_json_next) {
     UNUSED_ARGS;
     uint64_t *q = &fp[((uint16_t)(W >> 16))], stop = 0;
@@ -1867,6 +2174,151 @@ DEF_OP(native_json_stop) {
     SPEND_TO(stop > q[2] ? stop - q[2] : 0u, 2u);
     if (__builtin_expect(got < HEAP_BODY, 1)) {
         q[0] = stop;
+        NEXT(1);
+    }
+    if (got == HEAP_TRAP) TRAP(exit_oob);
+    uint64_t f = W >> 32;
+    if (__builtin_expect(--fuel == 0u, 0)) PAUSE(ip + 0);
+    uint32_t t = ctx->ent[f];
+    uint64_t slot = ((uint16_t)(W >> 16));
+    if (__builtin_expect(t == 0u, 0)) YIELD(exit_prepare, (uint64_t)(ip + 1 - ctx->code), f, slot);
+    const uint64_t *target = ctx->code + t;
+    uint64_t h = *target;
+    uint64_t *nf = fp + slot;
+    if (__builtin_expect(nf + ((h >> 16) & 65535u) > ctx->limit, 0)) TRAP(exit_overflow);
+    uint64_t p = h & 65535u;
+    nf[p] = (uint64_t)(ip + 1 - ctx->code);
+    nf[p + 1] = (uint64_t)(fp - ctx->stack);
+    uint64_t z = (h >> 32) & 65535u;
+    uint64_t k = h >> 48;
+    while (k--) { nf[z & 65535u] = 0; z++; }
+    fp = nf;
+    GOTO(target + 1);
+}
+DEF_OP(native_push_u64) {
+    UNUSED_ARGS;
+    uint64_t *q = &fp[((uint16_t)(W >> 16))], stop = 0;
+    (void)stop;
+    uint64_t got = text_push_u64(mem, memlen, (uint32_t)q[0], q[1]);
+    SPEND_TO(0u, 2u);
+    if (__builtin_expect(got < HEAP_BODY, 1)) {
+        q[0] = got;
+        NEXT(1);
+    }
+    if (got == HEAP_TRAP) TRAP(exit_oob);
+    uint64_t f = W >> 32;
+    if (__builtin_expect(--fuel == 0u, 0)) PAUSE(ip + 0);
+    uint32_t t = ctx->ent[f];
+    uint64_t slot = ((uint16_t)(W >> 16));
+    if (__builtin_expect(t == 0u, 0)) YIELD(exit_prepare, (uint64_t)(ip + 1 - ctx->code), f, slot);
+    const uint64_t *target = ctx->code + t;
+    uint64_t h = *target;
+    uint64_t *nf = fp + slot;
+    if (__builtin_expect(nf + ((h >> 16) & 65535u) > ctx->limit, 0)) TRAP(exit_overflow);
+    uint64_t p = h & 65535u;
+    nf[p] = (uint64_t)(ip + 1 - ctx->code);
+    nf[p + 1] = (uint64_t)(fp - ctx->stack);
+    uint64_t z = (h >> 32) & 65535u;
+    uint64_t k = h >> 48;
+    while (k--) { nf[z & 65535u] = 0; z++; }
+    fp = nf;
+    GOTO(target + 1);
+}
+DEF_OP(native_map_case) {
+    UNUSED_ARGS;
+    uint64_t *q = &fp[((uint16_t)(W >> 16))], stop = 0;
+    (void)stop;
+    uint64_t got = text_map_case(mem, memlen, (uint32_t)q[0], (uint32_t)q[1], (uint32_t)q[2], &stop);
+    SPEND_TO(stop, 2u);
+    if (__builtin_expect(got < HEAP_BODY, 1)) {
+        q[0] = got;
+        NEXT(1);
+    }
+    if (got == HEAP_TRAP) TRAP(exit_oob);
+    uint64_t f = W >> 32;
+    if (__builtin_expect(--fuel == 0u, 0)) PAUSE(ip + 0);
+    uint32_t t = ctx->ent[f];
+    uint64_t slot = ((uint16_t)(W >> 16));
+    if (__builtin_expect(t == 0u, 0)) YIELD(exit_prepare, (uint64_t)(ip + 1 - ctx->code), f, slot);
+    const uint64_t *target = ctx->code + t;
+    uint64_t h = *target;
+    uint64_t *nf = fp + slot;
+    if (__builtin_expect(nf + ((h >> 16) & 65535u) > ctx->limit, 0)) TRAP(exit_overflow);
+    uint64_t p = h & 65535u;
+    nf[p] = (uint64_t)(ip + 1 - ctx->code);
+    nf[p + 1] = (uint64_t)(fp - ctx->stack);
+    uint64_t z = (h >> 32) & 65535u;
+    uint64_t k = h >> 48;
+    while (k--) { nf[z & 65535u] = 0; z++; }
+    fp = nf;
+    GOTO(target + 1);
+}
+DEF_OP(native_schedule_drop) {
+    UNUSED_ARGS;
+    uint64_t *q = &fp[((uint16_t)(W >> 16))], stop = 0;
+    (void)stop;
+    uint64_t got = drop_schedule(mem, memlen, ctx->drop_q, (uint32_t)q[0], (uint32_t)q[1]);
+    SPEND_TO(0u, 2u);
+    if (__builtin_expect(got < HEAP_BODY, 1)) {
+        q[0] = got;
+        NEXT(1);
+    }
+    if (got == HEAP_TRAP) TRAP(exit_oob);
+    uint64_t f = W >> 32;
+    if (__builtin_expect(--fuel == 0u, 0)) PAUSE(ip + 0);
+    uint32_t t = ctx->ent[f];
+    uint64_t slot = ((uint16_t)(W >> 16));
+    if (__builtin_expect(t == 0u, 0)) YIELD(exit_prepare, (uint64_t)(ip + 1 - ctx->code), f, slot);
+    const uint64_t *target = ctx->code + t;
+    uint64_t h = *target;
+    uint64_t *nf = fp + slot;
+    if (__builtin_expect(nf + ((h >> 16) & 65535u) > ctx->limit, 0)) TRAP(exit_overflow);
+    uint64_t p = h & 65535u;
+    nf[p] = (uint64_t)(ip + 1 - ctx->code);
+    nf[p + 1] = (uint64_t)(fp - ctx->stack);
+    uint64_t z = (h >> 32) & 65535u;
+    uint64_t k = h >> 48;
+    while (k--) { nf[z & 65535u] = 0; z++; }
+    fp = nf;
+    GOTO(target + 1);
+}
+DEF_OP(native_str_copy) {
+    UNUSED_ARGS;
+    uint64_t *q = &fp[((uint16_t)(W >> 16))], stop = 0;
+    (void)stop;
+    uint64_t got = text_str_copy_bytes(mem, memlen, (uint32_t)q[0], q[1], q[2], &stop);
+    SPEND_TO(stop, 2u);
+    if (__builtin_expect(got < HEAP_BODY, 1)) {
+        q[0] = got;
+        NEXT(1);
+    }
+    if (got == HEAP_TRAP) TRAP(exit_oob);
+    uint64_t f = W >> 32;
+    if (__builtin_expect(--fuel == 0u, 0)) PAUSE(ip + 0);
+    uint32_t t = ctx->ent[f];
+    uint64_t slot = ((uint16_t)(W >> 16));
+    if (__builtin_expect(t == 0u, 0)) YIELD(exit_prepare, (uint64_t)(ip + 1 - ctx->code), f, slot);
+    const uint64_t *target = ctx->code + t;
+    uint64_t h = *target;
+    uint64_t *nf = fp + slot;
+    if (__builtin_expect(nf + ((h >> 16) & 65535u) > ctx->limit, 0)) TRAP(exit_overflow);
+    uint64_t p = h & 65535u;
+    nf[p] = (uint64_t)(ip + 1 - ctx->code);
+    nf[p + 1] = (uint64_t)(fp - ctx->stack);
+    uint64_t z = (h >> 32) & 65535u;
+    uint64_t k = h >> 48;
+    while (k--) { nf[z & 65535u] = 0; z++; }
+    fp = nf;
+    GOTO(target + 1);
+}
+DEF_OP(native_push_f64) {
+    UNUSED_ARGS;
+    uint64_t *q = &fp[((uint16_t)(W >> 16))], stop = 0;
+    (void)stop;
+    uint64_t got = text_push_f64_ryu(mem, memlen, (uint32_t)q[0], q[1], (uint32_t)q[2]);
+    SPEND_TO(0u, 2u);
+    if (__builtin_expect(got < HEAP_BODY, 1)) {
+        q[0] = got;
         NEXT(1);
     }
     if (got == HEAP_TRAP) TRAP(exit_oob);
@@ -2099,21 +2551,6 @@ DEF_OP(f_load128__store128) {
     }
     NEXT(2);
 }
-DEF_OP(f_load8u__load8u) {
-    UNUSED_ARGS;
-    {
-        uint64_t e = (uint64_t)(uint32_t)(fp[((uint16_t)(W >> 32))]) + (W >> 48);
-        if (__builtin_expect(e + 1u > memlen, 0)) TRAP(exit_oob);
-        fp[((uint16_t)(W >> 16))] = (uint64_t)((uint64_t)mem[e]);
-    }
-    uint64_t w1 = ip[1];
-    {
-        uint64_t e = (uint64_t)(uint32_t)(fp[((uint16_t)(w1 >> 32))]) + (w1 >> 48);
-        if (__builtin_expect(e + 1u > memlen, 0)) TRAP(exit_oob);
-        fp[((uint16_t)(w1 >> 16))] = (uint64_t)((uint64_t)mem[e]);
-    }
-    NEXT(2);
-}
 DEF_OP(f_copy__call) {
     UNUSED_ARGS;
     {
@@ -2161,27 +2598,6 @@ DEF_OP(f_load8u__i32_add_ri__br_table) {
         uint64_t d = ip[3 + (i >> 1)] >> ((i & 1u) << 5);
         int64_t _d = (int64_t)((int64_t)(int32_t)d); if (_d < 0 && __builtin_expect(--fuel == 0u, 0)) PAUSE(ip + 3 + _d); GOTO(ip + 3 + _d);
     }
-}
-DEF_OP(f_i32_add_ri__i32_add_ri__i32_add_ri) {
-    UNUSED_ARGS;
-    {
-        uint32_t x = (uint32_t)(fp[((uint16_t)(W >> 32))]);
-        uint32_t y = (uint32_t)((int64_t)W >> 48);
-        fp[((uint16_t)(W >> 16))] = (uint64_t)((uint32_t)(x + y));
-    }
-    uint64_t w1 = ip[1];
-    {
-        uint32_t x = (uint32_t)(fp[((uint16_t)(w1 >> 32))]);
-        uint32_t y = (uint32_t)((int64_t)w1 >> 48);
-        fp[((uint16_t)(w1 >> 16))] = (uint64_t)((uint32_t)(x + y));
-    }
-    uint64_t w2 = ip[2];
-    {
-        uint32_t x = (uint32_t)(fp[((uint16_t)(w2 >> 32))]);
-        uint32_t y = (uint32_t)((int64_t)w2 >> 48);
-        fp[((uint16_t)(w2 >> 16))] = (uint64_t)((uint32_t)(x + y));
-    }
-    NEXT(3);
 }
 DEF_OP(f_store64__store64) {
     UNUSED_ARGS;
@@ -2384,19 +2800,6 @@ DEF_OP(f_i32_add_ri__load64) {
     }
     NEXT(2);
 }
-DEF_OP(f_const32__load32) {
-    UNUSED_ARGS;
-    {
-        fp[((uint16_t)(W >> 16))] = (uint64_t)(W >> 32);
-    }
-    uint64_t w1 = ip[1];
-    {
-        uint64_t e = (uint64_t)(uint32_t)(fp[((uint16_t)(w1 >> 32))]) + (w1 >> 48);
-        if (__builtin_expect(e + 4u > memlen, 0)) TRAP(exit_oob);
-        fp[((uint16_t)(w1 >> 16))] = (uint64_t)((uint64_t)ld32(mem + e));
-    }
-    NEXT(2);
-}
 DEF_OP(f_i32_add_rr__i32_add_ri) {
     UNUSED_ARGS;
     {
@@ -2588,55 +2991,6 @@ DEF_OP(f_const32__const32__call) {
         fp = nf;
         GOTO(target + 1);
     }
-}
-DEF_OP(f_i32_add_ri__load8u) {
-    UNUSED_ARGS;
-    {
-        uint32_t x = (uint32_t)(fp[((uint16_t)(W >> 32))]);
-        uint32_t y = (uint32_t)((int64_t)W >> 48);
-        fp[((uint16_t)(W >> 16))] = (uint64_t)((uint32_t)(x + y));
-    }
-    uint64_t w1 = ip[1];
-    {
-        uint64_t e = (uint64_t)(uint32_t)(fp[((uint16_t)(w1 >> 32))]) + (w1 >> 48);
-        if (__builtin_expect(e + 1u > memlen, 0)) TRAP(exit_oob);
-        fp[((uint16_t)(w1 >> 16))] = (uint64_t)((uint64_t)mem[e]);
-    }
-    NEXT(2);
-}
-DEF_OP(f_load32__store32) {
-    UNUSED_ARGS;
-    {
-        uint64_t e = (uint64_t)(uint32_t)(fp[((uint16_t)(W >> 32))]) + (W >> 48);
-        if (__builtin_expect(e + 4u > memlen, 0)) TRAP(exit_oob);
-        fp[((uint16_t)(W >> 16))] = (uint64_t)((uint64_t)ld32(mem + e));
-    }
-    uint64_t w1 = ip[1];
-    {
-        uint64_t e = (uint64_t)(uint32_t)(fp[((uint16_t)(w1 >> 32))]) + (w1 >> 48);
-        if (__builtin_expect(e + 4u > memlen, 0)) TRAP(exit_oob);
-        uint64_t v = fp[((uint16_t)(w1 >> 16))];
-        st32(mem + e, (uint32_t)v);
-    }
-    NEXT(2);
-}
-DEF_OP(f_const64__i64_and_rr__const64) {
-    UNUSED_ARGS;
-    uint64_t t = 0;
-    {
-        t = (uint64_t)(ip[1]);
-    }
-    uint64_t w1 = ip[2];
-    {
-        uint64_t x = fp[((uint16_t)(w1 >> 32))];
-        uint64_t y = t;
-        fp[((uint16_t)(w1 >> 16))] = (uint64_t)(x & y);
-    }
-    uint64_t w2 = ip[3];
-    {
-        fp[((uint16_t)(w2 >> 16))] = (uint64_t)(ip[4]);
-    }
-    NEXT(5);
 }
 DEF_OP(c_f32_demote_f64) {
     UNUSED_ARGS;
@@ -4061,6 +4415,27 @@ DEF_OP(c_f32_sqrt) {
 
 DEF_OP(bad_code) { UNUSED_ARGS; TRAP(exit_bad_code); }
 DEF_OP(back) { UNUSED_ARGS; YIELD(exit_cold, (uint64_t)(ip + 1 - ctx->code), W, 0u); }
+DEF_OP(ask) {
+    UNUSED_ARGS;
+    uint64_t f = W >> 32;
+    if (__builtin_expect(f == ctx->take_import, 1)) {
+        uint64_t at = fp[0] & 0xffffffffu;
+        uint64_t n = fp[1] & 0xffffffffu;
+        if (__builtin_expect(n == ctx->put_len && n <= memlen && at <= memlen - n, 1)) {
+            if (n > 0u) __builtin_memcpy(mem + at, ctx->put_ptr, (size_t)n);
+            ctx->take_import = UINT64_MAX;
+            ctx->put_len = 0u;
+            ctx->put_taken = 1u;
+            uint64_t ret_pc = fp[2];
+            uint64_t ret_base = fp[3];
+            ip = ctx->code + ret_pc;
+            fp = ctx->stack + ret_base;
+            W = *ip;
+            __attribute__((musttail)) return ((Handler)tb[W & 255u])(ip, fp, mem, memlen, ctx, tb, W, fuel);
+        }
+    }
+    YIELD(exit_asks, 0u, f, 0u);
+}
 DEF_OP(cold) { UNUSED_ARGS; __attribute__((musttail)) return ((Handler)tb[256u + (W >> 8 & 255u)])(ip, fp, mem, memlen, ctx, tb, W, fuel); }
 DEF_OP(cold2) { UNUSED_ARGS; __attribute__((musttail)) return ((Handler)tb[512u + (W >> 8 & 255u)])(ip, fp, mem, memlen, ctx, tb, W, fuel); }
 
@@ -4267,8 +4642,15 @@ static const void *const HANDLERS[768] = {
     (const void *)h_native_multi3,
     (const void *)h_native_alloc,
     (const void *)h_native_free,
+    (const void *)h_native_malloc,
+    (const void *)h_native_realloc,
     (const void *)h_native_json_next,
     (const void *)h_native_json_stop,
+    (const void *)h_native_push_u64,
+    (const void *)h_native_map_case,
+    (const void *)h_native_schedule_drop,
+    (const void *)h_native_str_copy,
+    (const void *)h_native_push_f64,
     (const void *)h_f64_add,
     (const void *)h_f64_sub,
     (const void *)h_f64_mul,
@@ -4289,10 +4671,8 @@ static const void *const HANDLERS[768] = {
     (const void *)h_f_i32_add_rr__load8u,
     (const void *)h_f_const32__store32,
     (const void *)h_f_load128__store128,
-    (const void *)h_f_load8u__load8u,
     (const void *)h_f_copy__call,
     (const void *)h_f_load8u__i32_add_ri__br_table,
-    (const void *)h_f_i32_add_ri__i32_add_ri__i32_add_ri,
     (const void *)h_f_store64__store64,
     (const void *)h_f_const64__i64_lt_s_rr__select,
     (const void *)h_f_copy__const32__call,
@@ -4305,7 +4685,6 @@ static const void *const HANDLERS[768] = {
     (const void *)h_f_i64_shr_u_ri__i64_and_ri,
     (const void *)h_f_i32_add_ri__i64_add_ri,
     (const void *)h_f_i32_add_ri__load64,
-    (const void *)h_f_const32__load32,
     (const void *)h_f_i32_add_rr__i32_add_ri,
     (const void *)h_f_load64__br_i64_eq_ri,
     (const void *)h_f_load8u__br_i32_ne_ri,
@@ -4316,10 +4695,6 @@ static const void *const HANDLERS[768] = {
     (const void *)h_f_copy__copy__call,
     (const void *)h_f_copy__br,
     (const void *)h_f_const32__const32__call,
-    (const void *)h_f_i32_add_ri__load8u,
-    (const void *)h_f_load32__store32,
-    (const void *)h_f_const64__i64_and_rr__const64,
-    (const void *)h_bad_code,
     (const void *)h_cold2,
     (const void *)h_cold,
     (const void *)ON_ARM(h_c_f64_ceil),
@@ -4611,7 +4986,7 @@ static const void *const HANDLERS[768] = {
     (const void *)h_back,
     (const void *)h_c_global_set,
     (const void *)h_back,
-    (const void *)h_back,
+    (const void *)h_ask,
     (const void *)h_back,
     (const void *)h_back,
     (const void *)h_back,
@@ -4845,10 +5220,11 @@ int32_t guest_vm_run(
     uint8_t *mem, size_t mem_len,
     const uint32_t *table, size_t table_len,
     const uint32_t *kind, size_t kind_len,
+    const uint8_t *put, size_t put_len,
     uint64_t *state, size_t state_len
 ) {
     (void)ent_len;
-    if (state_len < 7u || code_len == 0u || stack_len < GUESTVM_WINDOW || kind_len > ent_len) return STOP_BAD_CODE;
+    if (state_len < 8u || code_len == 0u || stack_len < GUESTVM_WINDOW || kind_len > ent_len) return STOP_BAD_CODE;
     uint64_t pc = state[0];
     uint64_t base = state[1];
     if (pc >= code_len || base > stack_len - GUESTVM_WINDOW) return STOP_BAD_CODE;
@@ -4862,11 +5238,16 @@ int32_t guest_vm_run(
     ctx.kind = kind;
     ctx.kind_len = (uint64_t)kind_len;
     ctx.global = state[2];
-    ctx.heap = state[5];
+    ctx.heap = state[5] & 0xffffffffULL;
+    ctx.drop_q = state[5] >> 32;
     ctx.out_pc = pc;
     ctx.out_base = base;
     ctx.out_arg = 0u;
     ctx.out_aux = 0u;
+    ctx.put_ptr = put;
+    ctx.put_len = (uint64_t)put_len;
+    ctx.take_import = state[7];
+    ctx.put_taken = 0u;
     const uint64_t *ip = code + pc;
     uint64_t *fp = stack + base;
     uint64_t w = *ip;
@@ -4877,6 +5258,7 @@ int32_t guest_vm_run(
     state[3] = ctx.out_arg;
     state[4] = ctx.out_aux;
     state[6] = ctx.out_fuel;
+    state[7] = ctx.put_taken;
     return rc;
 }
 
@@ -4891,11 +5273,13 @@ int32_t guest_vm_run(
     uint8_t *mem, size_t mem_len,
     const uint32_t *table, size_t table_len,
     const uint32_t *kind, size_t kind_len,
+    const uint8_t *put, size_t put_len,
     uint64_t *state, size_t state_len
 ) {
     (void)code; (void)code_len; (void)ent; (void)ent_len;
     (void)stack; (void)stack_len; (void)mem; (void)mem_len;
     (void)table; (void)table_len; (void)kind; (void)kind_len;
+    (void)put; (void)put_len;
     (void)state; (void)state_len;
     return STOP_UNAVAILABLE;
 }

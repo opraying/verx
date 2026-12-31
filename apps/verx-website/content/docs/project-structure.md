@@ -119,7 +119,7 @@ Use H.264 and AAC, which every system plays; `verx check` warns about others. In
 ```sh
 cd framework
 git fetch --tags
-git checkout v0.16.1        # the version you want
+git checkout v0.16.2        # the version you want
 cd ..
 blood pkg update
 blood check

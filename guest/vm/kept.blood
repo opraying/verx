@@ -6,10 +6,17 @@ namespace guest_vm
 //   MADE_BY      who translated: another state of the translator or of its instructions makes other code
 //   sum          of all that follows
 //   length, sum  of the file of the guest
-//   functions    how many there are, then for each, in 32 bits, where its code begins; 0: it was not needed yet and is translated when it is
-//   words        how many, then the code
+//   functions    how many there are
+//   words        how many
+//   code         the words, where the loop of kernel.c runs them without a copy
+//   entries      for each function, in 32 bits, where its code begins; 0: it was not needed yet and is translated when it is
 //
 // The loops trust code. So this comes from a place where only the app writes, and never with a guest from elsewhere. If anything does not fit it is as good as not there.
+
+/// The order of the parts is in it as well.
+priv const KEPT_BY: u64 = MADE_BY ^ 0x4b45_5054_0000_0004
+/// Up to where the code begins.
+priv const HEAD: u64 = 48
 
 @inline(always)
 @overflow(wrap)
@@ -18,7 +25,7 @@ priv fn stir(h: u64, w: u64) -> u64 {
     x ^ x >> 29
 }
 
-/// Four sums side by side, as it reads a few megabytes at every start. It finds damage, not malice.
+/// `guest_vm_sum` of kept.c, which is what a start uses. Four sums side by side, as it reads a few megabytes at every start. It finds damage, not malice.
 @overflow(wrap)
 priv fn sum(d: [u8], from: u64, to: u64) -> u64 {
     let a: u64 = 1
@@ -43,61 +50,103 @@ priv fn sum(d: [u8], from: u64, to: u64) -> u64 {
 /// All that has been translated until now, fused: for `Guest.open_as`, with the same file. Best after the first frame, or after what is done often.
 pub fn Guest.keep(mut g: Guest) -> Vec<u8> {
     g.tr.settle_down()
+    if g.tr.kept_words != 0 && g.tr.kept_buf.len() > HEAD {
+        return g.tr.kept_buf.clone()
+    }
+    if g.tr.kept_words != 0 { g.tr.materialize_in_blood() }
     let n = g.tr.entry.len()
     let words = g.tr.code.len()
-    let size = HEAD + n * 4 + 8 + words * 8
+    let size = HEAD + words * 8 + n * 4
     let out: Vec<u8> = Vec.with_capacity_u8(size)
     out.resize_u8(size, 0)
     let d: [u8] = out.slice_mut(0, size)
-    std.bytes.store_u64_le_slice(mut d, 0, MADE_BY)
+    std.bytes.store_u64_le_slice(mut d, 0, KEPT_BY)
     std.bytes.store_u64_le_slice(mut d, 16, g.m.data.len())
     std.bytes.store_u64_le_slice(mut d, 24, sum(g.m.data.view_of(), 0, g.m.data.len()))
     std.bytes.store_u64_le_slice(mut d, 32, n)
+    std.bytes.store_u64_le_slice(mut d, 40, words)
     let p = HEAD
-    for e in g.tr.entry {
-        std.bytes.store_u32_le_slice(mut d, p, e)
-        p += 4
-    }
-    std.bytes.store_u64_le_slice(mut d, p, words)
-    p += 8
     for w in g.tr.code {
         std.bytes.store_u64_le_slice(mut d, p, w)
         p += 8
+    }
+    for e in g.tr.entry {
+        std.bytes.store_u32_le_slice(mut d, p, e)
+        p += 4
     }
     let all = sum(d, 16, p)
     std.bytes.store_u64_le_slice(mut d, 8, all)
     out
 }
-/// Up to where the functions begin.
-priv const HEAD: u64 = 40
 
 /// Whether `d` was kept of this file, by this translator, and is whole.
-fn is_kept_of(d: [u8], file: [u8]) -> bool {
-    d.len() > HEAD && std.bytes.load_u64_le(d, 0) == MADE_BY && std.bytes.load_u64_le(d, 16) == file.len() && std.bytes.load_u64_le(d, 8) == sum(d, 16, d.len())
-        && std.bytes.load_u64_le(d, 24) == sum(file, 0, file.len())
+fn is_kept_of(d: [u8], file: [u8]) -> bool needs { Kernel } {
+    d.len() > HEAD && std.bytes.load_u64_le(d, 0) == KEPT_BY && std.bytes.load_u64_le(d, 16) == file.len()
+        && std.bytes.load_u64_le(d, 8) == Kernel.sum(d, 16, d.len())
+        && std.bytes.load_u64_le(d, 24) == Kernel.sum(file, 0, file.len())
 }
 
-/// Takes over what was kept, after `is_kept_of`. False if there is nothing in it.
+/// How many words of code there are.
+fn Translator.code_len(t: Translator) -> u64 {
+    if t.kept_words != 0 { t.kept_words } else { t.code.len() }
+}
+
+/// Word i of the code, wherever it lies.
+fn Translator.code_at(t: Translator, i: u64) -> u64 {
+    if t.kept_words == 0 { return t.code[i] }
+    if i >= t.kept_words { return HALT }
+    std.bytes.load_u64_le(t.kept_buf.view_of(), HEAD + i * 8)
+}
+
+/// Copies the code out of what was kept, so that more can be added. Without kernel.c, for those that have no `Kernel`.
 @overflow(wrap)
-fn Translator.resume(mut t: Translator, d: [u8]) -> bool {
-    let n = std.bytes.load_u64_le(d, 32)
-    if n != t.entry.len() || HEAD + n * 4 + 8 > d.len() { return false }
-    let at = HEAD + n * 4
-    let words = std.bytes.load_u64_le(d, at)
-    if words == 0 || words > 0xffff_ffff || at + 8 + words * 8 != d.len() { return false }
-    let some = false
-    let entry: [u32] = t.entry.slice_mut(0, n)
-    for i in 0..n { entry[i] = std.bytes.load_u32_le(d, HEAD + i * 4); if entry[i] != 0 { some = true } }
-    if !some { return false }
-    // With room for what is translated later.
+fn Translator.materialize_in_blood(mut t: Translator) {
+    if t.kept_words == 0 { return }
+    let words = t.kept_words
     let code: Vec<u64> = Vec.filled(words + (1 << 16), 0u64)
     code.truncate(words)
     let c: [u64] = code.slice_mut(0, words)
-    let p = at + 8
+    let d = t.kept_buf.view_of()
+    let p = HEAD
     for i in 0..words {
         c[i] = std.bytes.load_u64_le(d, p)
         p += 8
     }
     t.code = code
+    t.kept_buf = []
+    t.kept_words = 0
+}
+
+/// The same with `Kernel`.
+@overflow(wrap)
+fn Translator.materialize(mut t: Translator) needs { Kernel } {
+    if t.kept_words == 0 { return }
+    let words = t.kept_words
+    let code: Vec<u64> = Vec.filled(words + (1 << 16), 0u64)
+    code.truncate(words)
+    let dst: [u64] = code.slice_mut(0, words)
+    let _ = Kernel.copy_u64(t.kept_buf.view_of(), HEAD, mut dst)
+    t.kept_buf = []
+    t.code = code
+    t.kept_words = 0
+}
+
+/// Takes over what was kept, after `is_kept_of`. False if there is nothing in it. kernel.c runs the code where it lies, until something has to be translated.
+@overflow(wrap)
+fn Translator.resume(mut t: Translator, move buf: Vec<u8>, use_kernel: bool) -> bool needs { Kernel } {
+    let d = buf.view_of()
+    if d.len() <= HEAD { return false }
+    let n = std.bytes.load_u64_le(d, 32)
+    let words = std.bytes.load_u64_le(d, 40)
+    if n != t.entry.len() || words == 0 || words > 0xffff_ffff || HEAD + words * 8 + n * 4 != d.len() { return false }
+    let ent_off = HEAD + words * 8
+    let entry: [u32] = t.entry.slice_mut(0, n)
+    if Kernel.copy_u32(d, ent_off, mut entry) == 0 { return false }
+    let some = false
+    for i in 0..n { if entry[i] != 0 { some = true; break } }
+    if !some { return false }
+    t.kept_buf = buf
+    t.kept_words = words
+    if !use_kernel || Kernel.lies_well(t.kept_buf.view_of(), HEAD) == 0 { t.materialize() }
     true
 }

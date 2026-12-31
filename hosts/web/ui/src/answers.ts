@@ -2,7 +2,7 @@
 import type { Assets } from './assets.ts'
 import { Failed, type Answers } from './bytes.ts'
 import { safeUrl } from './element.ts'
-import { clipboard, filesAtOnce, panels, type Turn } from './given.ts'
+import { active, clipboard, filesAtOnce, panels, type Turn } from './given.ts'
 import { notices } from './notices.ts'
 import { formats } from './formats.ts'
 import { location } from './location.ts'
@@ -43,6 +43,7 @@ const outward = (turn: Turn): OutwardOutward => ({
   open(address) {
     const to = safeUrl(address)
     if (!to || !/^(https?|mailto|tel):/i.test(to)) return false
+    if (!active()) { console.warn('an address can only be opened when the user presses something, chooses from a menu or types a shortcut'); return false }
     window.open(to, '_blank', 'noopener')
     return true
   },

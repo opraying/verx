@@ -366,8 +366,15 @@ def by_heap(name, tried, answer="got", read="0u"):
          lambda x: "uint64_t *q = &fp[%s], stop = 0;\n(void)stop;\nuint64_t got = %s;\nSPEND_TO(%s, 2u);\nif (__builtin_expect(got < HEAP_BODY, 1)) {\nq[0] = %s;\nNEXT(1);\n}\nif (got == HEAP_TRAP) TRAP(exit_oob);\nuint64_t f = %s >> 32;\n" % (x.f("a"), tried, read, answer, x.W) + C_ENTER % (x.off, x.f("a"), 1 + x.off, 1 + x.off))
 by_heap("native_alloc", "heap_alloc(mem, memlen, ctx->heap, (uint32_t)q[0], (uint32_t)q[1])")
 by_heap("native_free", "heap_free(mem, memlen, ctx->heap, (uint32_t)q[0])")
+by_heap("native_malloc", "heap_malloc(mem, memlen, ctx->heap, (uint32_t)q[0])")
+by_heap("native_realloc", "heap_realloc(mem, memlen, ctx->heap, (uint32_t)q[0], (uint32_t)q[1], &stop)", read="stop")
 by_heap("native_json_next", "json_next(mem, memlen, q, &stop)", read="stop")
 by_heap("native_json_stop", "json_stop_at(mem, memlen, q, &stop)", "stop", "stop > q[2] ? stop - q[2] : 0u")
+by_heap("native_push_u64", "text_push_u64(mem, memlen, (uint32_t)q[0], q[1])")
+by_heap("native_map_case", "text_map_case(mem, memlen, (uint32_t)q[0], (uint32_t)q[1], (uint32_t)q[2], &stop)", read="stop")
+by_heap("native_schedule_drop", "drop_schedule(mem, memlen, ctx->drop_q, (uint32_t)q[0], (uint32_t)q[1])")
+by_heap("native_str_copy", "text_str_copy_bytes(mem, memlen, (uint32_t)q[0], q[1], q[2], &stop)", read="stop")
+by_heap("native_push_f64", "text_push_f64_ryu(mem, memlen, (uint32_t)q[0], q[1], (uint32_t)q[2])")
 
 for n, o in [("add", "+"), ("sub", "-"), ("mul", "*"), ("div", "/")]:
     op("f64_" + n, lambda x, o=o: ftwo(x, "b", "c") + x.Sf("x %s y" % o))
@@ -676,7 +683,7 @@ assert all(n in cold for n in [*CC, *CC_ARM])
 def cold_c(n, body):
     return "DEF_OP(c_%s) {\n    UNUSED_ARGS;\n    COLD_ARGS;\n%s\n}" % (n, ind(body + "\nNEXT(%d);" % LEN[n], 1))
 
-nf = int(os.environ.get("FORMS", "40"))
+nf = min(len(forms), int(os.environ.get("FORMS", "40")))
 for f in forms[:nf]:
     n = "f_" + "__".join(f); hot.append(n)
     b_body, ln = fused(f, B, XB)
@@ -747,7 +754,7 @@ L = ["namespace guest_vm", "", "// Written by gen/guest_vm/gen.py: the portable 
  "    let pc = start", "    let base = first", "    let limit = stack.len() - WINDOW", "    let r: [u64] = stack.slice_mut(base, base + WINDOW)", "    let mem: [u8] = memory.slice_mut(0, memory.len())", "    let code: [u64] = tr.code.view_of()", "    let ent: [u32] = tr.entry.view_of()",
  "    while pc < code.len() {", "        let w = code[pc]", "        pc += 1", "        match (w & 255).to_u8() {"]
 L += [ind(arm_blood(n).replace(n.upper() + " =>", "%d =>" % num[n], 1), 3) + " // " + n for n in hot]
-L += [ind("254 | 255 => {\nlet k = cold(w, code, pc, mut stack, base, mut memory)\nif k == 255 { return stop_trapped() }\nif k == 254 { return stop_oob() }\nif k == 253 {\ntr.asked = w >> 32\ntr.asked_base = base\nreturn stop_asks()\n}\nmem = memory.slice_mut(0, memory.len())\nr = stack.slice_mut(base, base + WINDOW)\npc += k.to_u64()\n}", 3), "            " + " | ".join(str(i) for i in range(len(hot), 254)) + " => return stop_bad_code()", "        }", "    }", "    .BadCode", "}", ""]
+L += [ind("254 | 255 => {\nlet k = cold(w, code, pc, mut stack, base, mut memory)\nif k == 255 { return stop_trapped() }\nif k == 254 { return stop_oob() }\nif k == 253 {\ntr.asked = w >> 32\ntr.asked_base = base\nreturn stop_asks()\n}\nmem = memory.slice_mut(0, memory.len())\nr = stack.slice_mut(base, base + WINDOW)\npc += k.to_u64()\n}", 3), *(["            " + " | ".join(str(i) for i in range(len(hot), 254)) + " => return stop_bad_code()"] if len(hot) < 254 else []), "        }", "    }", "    .BadCode", "}", ""]
 L += ["/// Rare instructions. Returns how many more words the instruction has; 255 is a trap, 254 an address outside the memory, 253 a question to the host.", "@overflow(wrap)", "@cold", "priv fn cold(w: u64, code: [u64], pc: u64, mut stack: Vec<u64>, base: u64, mut memory: Vec<u8>) -> u8 {", "    let r: [u64] = stack.slice_mut(base, base + WINDOW)", "    let mem: [u8] = memory.slice_mut(0, memory.len())", "    let a = w >> 16 & 65535", "    let b = w >> 32 & 65535", "    let c = w >> 48", "    if pc >= code.len() { return 255 }", "    let x0 = r[b]", "    let x1 = r[b + 1]", "    let y0 = r[c]", "    let y1 = r[c + 1]", "    let more = code[pc]", "    // 255 in the low byte: the first 256 of them, 254: the others.", "    match (w >> 8 & 255 | (~w & 1) << 8).to_u16() {"]
 L += [("        %d => 253" % i if B[n] is None else ind("%d => {\n%s\n%d\n}" % (i, B[n], LEN[n] - 1), 2)) + " // " + n for i, n in enumerate(cold)]
 L += ["        _ => 255", "    }", "}", ""]
@@ -769,6 +776,7 @@ enum {
     STOP_UNREACHABLE = 5,
     STOP_TRAPPED = 6,
     STOP_INTERRUPTED = 7,
+    STOP_ASKS = 8,
     STOP_PREPARE = 16,
     STOP_GROW = 17,
     STOP_COLD = 18,
@@ -796,11 +804,16 @@ typedef struct {
     uint64_t kind_len;
     uint64_t global;
     uint64_t heap;
+    uint64_t drop_q;
     uint64_t out_pc;
     uint64_t out_base;
     uint64_t out_arg;
     uint64_t out_aux;
     uint64_t out_fuel;
+    const uint8_t *put_ptr;
+    uint64_t put_len;
+    uint64_t take_import;
+    uint64_t put_taken;
 } GuestCtx;
 
 #define ARGS const uint64_t *ip, uint64_t *fp, uint8_t *mem, uint64_t memlen, GuestCtx *ctx, const void *const *tb, uint64_t W, uint64_t fuel
@@ -890,6 +903,12 @@ DEF_TRAP(exit_interrupted, STOP_INTERRUPTED)
 DEF_YIELD(exit_prepare, STOP_PREPARE)
 DEF_YIELD(exit_grow, STOP_GROW)
 DEF_YIELD(exit_cold, STOP_COLD)
+static __attribute__((noinline, preserve_none)) int32_t exit_asks(ARGS) {
+    (void)ip; (void)mem; (void)memlen; (void)tb; (void)W;
+    ctx->out_base = (uint64_t)(fp - ctx->stack);
+    ctx->out_fuel = fuel;
+    return STOP_ASKS;
+}
 
 #define TRAP(fn_) do { __attribute__((musttail)) return fn_(ip, fp, mem, memlen, ctx, tb, W, fuel); } while (0)
 /* As spent in guest.blood: n bytes were read or written in one instruction. */
@@ -916,6 +935,27 @@ DEF_YIELD(exit_cold, STOP_COLD)
 C_TAIL = """
 DEF_OP(bad_code) { UNUSED_ARGS; TRAP(exit_bad_code); }
 DEF_OP(back) { UNUSED_ARGS; YIELD(exit_cold, (uint64_t)(ip + 1 - ctx->code), W, 0u); }
+DEF_OP(ask) {
+    UNUSED_ARGS;
+    uint64_t f = W >> 32;
+    if (__builtin_expect(f == ctx->take_import, 1)) {
+        uint64_t at = fp[0] & 0xffffffffu;
+        uint64_t n = fp[1] & 0xffffffffu;
+        if (__builtin_expect(n == ctx->put_len && n <= memlen && at <= memlen - n, 1)) {
+            if (n > 0u) __builtin_memcpy(mem + at, ctx->put_ptr, (size_t)n);
+            ctx->take_import = UINT64_MAX;
+            ctx->put_len = 0u;
+            ctx->put_taken = 1u;
+            uint64_t ret_pc = fp[2];
+            uint64_t ret_base = fp[3];
+            ip = ctx->code + ret_pc;
+            fp = ctx->stack + ret_base;
+            W = *ip;
+            __attribute__((musttail)) return ((Handler)tb[W & 255u])(ip, fp, mem, memlen, ctx, tb, W, fuel);
+        }
+    }
+    YIELD(exit_asks, 0u, f, 0u);
+}
 DEF_OP(cold) { UNUSED_ARGS; __attribute__((musttail)) return ((Handler)tb[256u + (W >> 8 & 255u)])(ip, fp, mem, memlen, ctx, tb, W, fuel); }
 DEF_OP(cold2) { UNUSED_ARGS; __attribute__((musttail)) return ((Handler)tb[512u + (W >> 8 & 255u)])(ip, fp, mem, memlen, ctx, tb, W, fuel); }
 
@@ -933,10 +973,11 @@ int32_t guest_vm_run(
     uint8_t *mem, size_t mem_len,
     const uint32_t *table, size_t table_len,
     const uint32_t *kind, size_t kind_len,
+    const uint8_t *put, size_t put_len,
     uint64_t *state, size_t state_len
 ) {
     (void)ent_len;
-    if (state_len < 7u || code_len == 0u || stack_len < GUESTVM_WINDOW || kind_len > ent_len) return STOP_BAD_CODE;
+    if (state_len < 8u || code_len == 0u || stack_len < GUESTVM_WINDOW || kind_len > ent_len) return STOP_BAD_CODE;
     uint64_t pc = state[0];
     uint64_t base = state[1];
     if (pc >= code_len || base > stack_len - GUESTVM_WINDOW) return STOP_BAD_CODE;
@@ -950,11 +991,16 @@ int32_t guest_vm_run(
     ctx.kind = kind;
     ctx.kind_len = (uint64_t)kind_len;
     ctx.global = state[2];
-    ctx.heap = state[5];
+    ctx.heap = state[5] & 0xffffffffULL;
+    ctx.drop_q = state[5] >> 32;
     ctx.out_pc = pc;
     ctx.out_base = base;
     ctx.out_arg = 0u;
     ctx.out_aux = 0u;
+    ctx.put_ptr = put;
+    ctx.put_len = (uint64_t)put_len;
+    ctx.take_import = state[7];
+    ctx.put_taken = 0u;
     const uint64_t *ip = code + pc;
     uint64_t *fp = stack + base;
     uint64_t w = *ip;
@@ -965,6 +1011,7 @@ int32_t guest_vm_run(
     state[3] = ctx.out_arg;
     state[4] = ctx.out_aux;
     state[6] = ctx.out_fuel;
+    state[7] = ctx.put_taken;
     return rc;
 }
 
@@ -979,11 +1026,13 @@ int32_t guest_vm_run(
     uint8_t *mem, size_t mem_len,
     const uint32_t *table, size_t table_len,
     const uint32_t *kind, size_t kind_len,
+    const uint8_t *put, size_t put_len,
     uint64_t *state, size_t state_len
 ) {
     (void)code; (void)code_len; (void)ent; (void)ent_len;
     (void)stack; (void)stack_len; (void)mem; (void)mem_len;
     (void)table; (void)table_len; (void)kind; (void)kind_len;
+    (void)put; (void)put_len;
     (void)state; (void)state_len;
     return STOP_UNAVAILABLE;
 }
@@ -1001,7 +1050,7 @@ for i in range(256):
     tbl_entries.append("    (const void *)%s," % nm)
 for i in range(512):
     n = cold[i] if i < len(cold) else ""
-    tbl_entries.append("    (const void *)%s," % ("h_c_" + n if n in CC else "ON_ARM(h_c_%s)" % n if n in CC_ARM else "h_back"))
+    tbl_entries.append("    (const void *)%s," % ("h_ask" if n == "ask" else "h_c_" + n if n in CC else "ON_ARM(h_c_%s)" % n if n in CC_ARM else "h_back"))
 c_handlers += [cold_c(n, CC[n]) for n in cold if n in CC]
 c_handlers += ["#if defined(__aarch64__)", *[cold_c(n, CC_ARM[n]) for n in cold if n in CC_ARM], "#define ON_ARM(h) h", "#else", "#define ON_ARM(h) h_back", "#endif"]
 with open(os.path.join(H, "heap.c")) as f:

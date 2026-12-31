@@ -271,57 +271,182 @@ fn Leaves.put_in(mut l: Leaves, i: u64, move now: Leaves) {
 const SIZE_AT: u64 = 3
 fn put_size(mut bytes: Vec<u8>, from: u64, size: u64) { for i in 0..4 { bytes[from + SIZE_AT + i] = (size >> (8 * i) & 255).to_u8() } }
 
+/// Fast word-at-a-time byte slice equality (avoids byte-by-byte `std.slice_eq_nonempty`).
+@inline
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    let n = a.len()
+    n == b.len() && std.bytes.common_prefix_len(a, b) == n
+}
+
+/// Stack-buffered byte writer: batches hundreds of small node/prop writes into a single `Vec.push_bytes`.
+struct ByteBuf {
+    bytes: Vec<u8>
+    tmp: [u8; 512] = [0u8; 512]
+    pos: u64 = 0
+}
+@inline(always) fn ByteBuf.len(b: ByteBuf) -> u64 { b.bytes.len() + b.pos }
+@inline(never) fn ByteBuf.flush(mut b: ByteBuf) {
+    if b.pos > 0 { b.bytes.push_bytes(b.tmp[0..b.pos]); b.pos = 0 }
+}
+@inline(always) fn ByteBuf.ensure(mut b: ByteBuf, need: u64) {
+    if b.pos + need > 512 { b.flush() }
+}
+@inline(always) @overflow(wrap) fn ByteBuf.u8(mut b: ByteBuf, v: u8) {
+    let p = b.pos; b.tmp[p] = v; b.pos = p + 1
+}
+@inline(always) @overflow(wrap) fn ByteBuf.u16(mut b: ByteBuf, v: u16) {
+    let p = b.pos; b.tmp[p] = (v & 255).to_u8(); b.tmp[p + 1] = (v >> 8).to_u8(); b.pos = p + 2
+}
+@inline(always) @overflow(wrap) fn ByteBuf.u32(mut b: ByteBuf, v: u32) {
+    let p = b.pos
+    b.tmp[p] = (v & 255).to_u8(); b.tmp[p + 1] = (v >> 8 & 255).to_u8()
+    b.tmp[p + 2] = (v >> 16 & 255).to_u8(); b.tmp[p + 3] = (v >> 24).to_u8()
+    b.pos = p + 4
+}
+@inline(always) @overflow(wrap) fn ByteBuf.u64(mut b: ByteBuf, v: u64) {
+    let p = b.pos
+    b.tmp[p] = (v & 255).to_u8(); b.tmp[p + 1] = (v >> 8 & 255).to_u8()
+    b.tmp[p + 2] = (v >> 16 & 255).to_u8(); b.tmp[p + 3] = (v >> 24 & 255).to_u8()
+    b.tmp[p + 4] = (v >> 32 & 255).to_u8(); b.tmp[p + 5] = (v >> 40 & 255).to_u8()
+    b.tmp[p + 6] = (v >> 48 & 255).to_u8(); b.tmp[p + 7] = (v >> 56).to_u8()
+    b.pos = p + 8
+}
+@inline(always) fn ByteBuf.tag(mut b: ByteBuf, n: u64) {
+    b.ensure(5)
+    if n < 255 { b.u8(n.to_u8()) } else { b.u8(255u8); b.u32(n.to_u32()) }
+}
+@inline(always) fn ByteBuf.str(mut b: ByteBuf, s: str) {
+    let n = s.len()
+    if n <= 256 {
+        b.ensure(4 + n)
+        b.u32(n.to_u32())
+        if n > 0 { let p = b.pos; let _ = std.slice.copy_bytes(mut b.tmp[p..p + n], std.bytes.of_str(s)); b.pos = p + n }
+    } else {
+        b.flush()
+        b.bytes.push_u32_le(n.to_u32())
+        b.bytes.push_bytes(std.bytes.of_str(s))
+    }
+}
+@inline(always) fn ByteBuf.slice(mut b: ByteBuf, src: [u8]) {
+    let n = src.len()
+    if n <= 256 {
+        b.ensure(n)
+        if n > 0 { let p = b.pos; let _ = std.slice.copy_bytes(mut b.tmp[p..p + n], src); b.pos = p + n }
+    } else {
+        b.flush()
+        b.bytes.push_bytes(src)
+    }
+}
+
+
+/// If `now` differs from `old` solely inside one `LASTS` subtree (other than the root itself), returns `(key, subtree_bytes)`
+/// so `Paper.grow` can emit a partial update via `Frame.parts` instead of sending the whole tree.
+fn single_part_diff(mut old: Leaves, mut now: Leaves, first_diff: u64) -> Option<(u64, Vec<u8>)> {
+    let l_old = old.bytes.len()
+    let l_new = now.bytes.len()
+    if l_old == 0 || l_new == 0 || old.keys.is_empty() { return .None }
+    now.at = reconciler.Seek {}
+    for i in 0..old.keys.len() {
+        let p_old = old.places[i]
+        // What ends before the first difference does not hold it.
+        if p_old.to <= first_diff || p_old.from == 0 && p_old.to == l_old { continue }
+        let tail_len = l_old - p_old.to
+        if tail_len > l_new { continue }
+        let new_to = l_new - tail_len
+        let k = old.keys[i]
+        let .Some(j) = now.find(k) else { continue }
+        let p_new = now.places[j]
+        if p_new.from != p_old.from || p_new.to != new_to { continue }
+        if !bytes_eq(old.bytes[p_old.to..l_old], now.bytes[new_to..l_new]) { continue }
+        // Collect enclosing LASTS ancestors of i (post-order gives innermost first, so walk backwards for ascending from).
+        let ancs: Vec<u64> = []
+        for a in i + 1..old.keys.len() {
+            let pa = old.places[a]
+            if pa.from < p_old.from && pa.to >= p_old.to { ancs.push(pa.from) }
+        }
+        let pos: u64 = 0
+        let ok = true
+        let ai = ancs.len()
+        while ai > 0 {
+            ai -= 1
+            let af = ancs[ai]
+            let end_pre = af + SIZE_AT
+            if end_pre > p_old.from { ok = false; break }
+            if end_pre > first_diff {
+                let s = if pos < first_diff { first_diff } else { pos }
+                if !bytes_eq(old.bytes[s..end_pre], now.bytes[s..end_pre]) { ok = false; break }
+            }
+            pos = end_pre + 4
+        }
+        if !ok { continue }
+        if p_old.from > first_diff {
+            let s = if pos < first_diff { first_diff } else { pos }
+            if !bytes_eq(old.bytes[s..p_old.from], now.bytes[s..p_old.from]) { continue }
+        }
+        // Confirm host's Seek lookup will resolve `k` to the exact same index `i`.
+        old.at = reconciler.Seek {}
+        if old.find(k) != .Some(i) { continue }
+        return .Some((k, now.bytes[p_new.from..p_new.to].to_vec()))
+    }
+    .None
+}
+
 /// The tree in full; what is `Same` in it is taken from the one before, `old`. The others are what `LiveTree.note` wants to hear.
 pub fn leaves_of(n: reconciler.SpecNode, mut old: Leaves) -> (Leaves, bool, Vec<u64>) {
     let out = Leaves {}
-    let w = crossing.Writer { bytes: Vec.with_capacity(old.bytes.len() + 64) }
+    let b = ByteBuf { bytes: Vec.with_capacity(old.bytes.len() + 1024) }
     let changed: Vec<u64> = []
     let lost = false
     old.at = reconciler.Seek {}
-    write_node(n, mut w, mut old, mut out, mut lost, mut changed)
-    out.bytes = crossing.done(move w)
+    write_node(n, mut b, mut old, mut out, mut lost, mut changed)
+    b.flush()
+    out.bytes = move b.bytes
     (out, lost, changed)
 }
 
-fn write_node(n: reconciler.SpecNode, mut w: crossing.Writer, mut old: Leaves, mut out: Leaves, mut lost: bool, mut changed: Vec<u64>) {
-    let from = w.bytes.len()
+@overflow(wrap)
+fn write_node(n: reconciler.SpecNode, mut b: ByteBuf, mut old: Leaves, mut out: Leaves, mut lost: bool, mut changed: Vec<u64>) {
+    let from = b.len()
     // Also what can be declared without the rest.
-    let lasts = (n.again != .No || n.kind == ui_host.FRAGMENT) && n.key is .Some(_)
+    let lasts = (n.again != .No || n.kind == ui_host.FRAGMENT || n.kind.raw == 6u16) && n.key is .Some(_)
     if n.again == .Same && n.key is .Some(k) {
         match old.find(k) {
-            .Some(i) => { w.bytes.push_bytes(old.bytes[old.places[i].from..old.places[i].to]); out.keep(old, i, from, 0); return }
+            .Some(i) => { b.slice(old.bytes[old.places[i].from..old.places[i].to]); out.keep(old, i, from, 0); return }
             .None => lost = true
         }
     }
-    crossing.put(n.kind.raw, mut w)
+    let raw = n.kind.raw
     let has: u8 = (if n.key is .Some(_) { KEYED } else { 0 }) | (if n.keep_alive { KEPT } else { 0 }) | (if n.ref_name is .Some(_) { NAMED } else { 0 })
         | (if n.slot is .Some(_) { SLOT } else { 0 }) | (if n.portal_target is .Some(_) { PORTAL } else { 0 }) | (if n.tab_index is .Some(_) { TAB } else { 0 }) | (if lasts { LASTS } else { 0 })
-    crossing.put(has, mut w)
-    if lasts { crossing.put(0u32, mut w) }
-    if n.key is .Some(k) { crossing.put(k, mut w) }
-    if n.ref_name is .Some(k) { crossing.put(k, mut w) }
-    if n.slot is .Some(k) { crossing.put(k, mut w) }
-    if n.portal_target is .Some(k) { crossing.put(k, mut w) }
-    if n.tab_index is .Some(k) { crossing.put(k, mut w) }
-    crossing.put_tag(n.props.len(), mut w)
+    b.ensure(24)
+    b.u16(raw)
+    b.u8(has)
+    if lasts { b.u32(0u32) }
+    if n.key is .Some(k) { b.u64(k) }
+    if n.ref_name is .Some(k) { b.str(k) }
+    if n.slot is .Some(k) { b.str(k) }
+    if n.portal_target is .Some(k) { b.ensure(4); b.u32(k) }
+    if n.tab_index is .Some(k) { b.ensure(4); b.u32(k.to_u32()) }
+    b.tag(n.props.len())
     for p in n.props {
-        crossing.put(p.name.raw, mut w)
+        let pn = p.name.raw
         match p.value {
-            .Str(s) => { crossing.put_tag(0, mut w); crossing.put(s, mut w) }
-            .Int(i) => { crossing.put_tag(1, mut w); crossing.put(i, mut w) }
-            .Float(f) => { crossing.put_tag(2, mut w); crossing.put(f, mut w) }
-            .Bool(on) => crossing.put_tag(if on { 4 } else { 3 }, mut w)
-            .Color(c) => { crossing.put_tag(5, mut w); crossing.put(c, mut w) }
+            .Str(s) => { b.ensure(3); b.u16(pn); b.u8(0u8); b.str(s) }
+            .Int(i) => { b.ensure(11); b.u16(pn); b.u8(1u8); b.u64(i.to_u64()) }
+            .Float(f) => { b.ensure(11); b.u16(pn); b.u8(2u8); b.u64(f.to_bits()) }
+            .Bool(on) => { b.ensure(3); b.u16(pn); b.u8(if on { 4u8 } else { 3u8 }) }
+            .Color(c) => { b.ensure(7); b.u16(pn); b.u8(5u8); b.u32(c) }
         }
     }
-    crossing.put_tag(n.children.len(), mut w)
-    for c in n.children { write_node(c, mut w, mut old, mut out, mut lost, mut changed) }
+    b.tag(n.children.len())
+    for c in n.children { write_node(c, mut b, mut old, mut out, mut lost, mut changed) }
     if lasts && n.key is .Some(k) {
-        let to = w.bytes.len()
-        put_size(mut w.bytes, from, to - from)
+        b.flush()
+        let to = b.bytes.len()
+        put_size(mut b.bytes, from, to - from)
         out.add(k, Leaf { from, to })
         if n.again == .Check {
-            let same = match old.find(k) { .Some(i) => old.bytes[old.places[i].from..old.places[i].to] == w.bytes[from..to], .None => false }
+            let same = match old.find(k) { .Some(i) => bytes_eq(old.bytes[old.places[i].from..old.places[i].to], b.bytes[from..to]), .None => false }
             if !same { changed.push(k) }
         }
     }
