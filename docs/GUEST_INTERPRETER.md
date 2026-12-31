@@ -341,8 +341,9 @@ value is refused by the compiler.
   a layer of its own, `Events.Of(board)`. The network is told as it is now, not how it got there; a bell once, however often it rang; pushes in order, 100 at most, then the oldest go and `Lost(n)` says how
   many. A guest that does not listen costs the host no memory beyond that.
 - **HTTP.** The app needs `http.Client` as ever; its guest target provides `guest_http.ToHost`, the host `guest_http.ForGuest` around each guest. Bodies are streamed, and only as fast as the guest reads.
-  Those left open (64 at most) are closed with the guest, also when it crashed. A guest reaches whatever the host's client reaches, unless the host puts `guest_http.Only(HOSTS.to_vec())` right around that client, inside of `http.Client.Redirects`:
-  then only the hosts on the list, at every step to another address. Write the list once and give it to `Rights.picture_hosts` too: neither holds for the other's way out. It compares names, not where they lead.
+  Those left open (64 at most) are closed with the guest, also when it crashed. A guest reaches only the hosts that the app names in `guest_hosts.Only(["api.example.com"])`, by the user's word of 2026-12-31:
+  without a list neither `ForGuest` nor `guest_shell.show` compiles, `[]` is none and `["*"]` every one. `show` gives the same list to `Rights.picture_hosts`. `ForGuest` follows redirects by itself and holds every step to the list, so `http.Client.Redirects`
+  must not be between it and the client of the system: it would go on without asking, and nothing here can tell. Names are compared, not where they lead. Server-sent events come through the same client; WebSockets do not cross. Web pages and films (`u.web_page`, `u.film`) are held to no list.
   It adds about 50 KB of code to a guest, more than a quarter of it texts for errors, besides JSON if the app reads that.
 - **Failures with many shapes** are read anew in every operation that has them. Give such a type a `Wire` of its own with `@derive(crossing.Wire)` and a private field, as `guest_http.Failure`: that was 25 KB.
 
@@ -411,7 +412,7 @@ what is kept, all of it without a network too. It is an app of `ui` like any oth
 layout and views are the host's. What a view may ask of the window (`ui_host.Shown`: sizes, scrolling, what is focused) comes along as a `Sight`, only if it changed.
 
 What else a guest may do is in `Scene.rights` (`ui_host.Rights`): from which files its pictures are read, shortcuts of the whole system, items in the menu bar, the menu in the Dock, filling the screen and keeping the window
-open. **Without a word all of it is allowed**, but for one thing: pictures from the web, whose address could carry away what the guest knows. Those come only from the hosts in `Rights.picture_hosts`, `["a.example", "localhost:8080"]`, or
+open. **Without a word all of it is allowed**, but for one thing: pictures from the web, whose address could carry away what the guest knows. Those come only from the hosts in `Rights.picture_hosts`, which `guest_shell.show` takes from `guest_hosts.Only`, `["a.example", "localhost:8080"]`, or
 `["*"]` for any, and by default from none; every address that a server sends on to is held to the same list. In a browser no scene of ours stands between the guest and the page, so there it is `img-src` in the `Content-Security-Policy`: `serving.POLICY` lets in only the site itself, and the pages of `ui_server` say nothing of pictures. An app takes away what it does not want, `w.scene.rights = ui_host.Rights { full_screen: true, ..ui_host.Rights.none() }`. What is refused does not happen, and `Scene.problems`
 says so once. It holds on every platform, as all of them hear of it from the scene. Not in it yet: copying, coming to the front and quitting.
 
