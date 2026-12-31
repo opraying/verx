@@ -495,8 +495,8 @@ CALLS
     }
 }
 
-/// A method in C, for only such a function may have the GPU itself: see `start_opens`.
-@c_fn("app_opens")
+/// What `app_opens` in `main.c` calls. A function in C, for only such a one may have the GPU itself: see `start_opens`.
+@c_fn("tests_open")
 fn opens(_this: Option<std.ffi.Ptr<u8>>, _name: Option<std.ffi.Ptr<u8>>, _window: Option<std.ffi.Ptr<u8>>) {
     provide { std.Unsafe, Kit, std.sys.Host, std.tasks.PoolTasks, WakeSys, bell.Ringing, Leave } { provide { std.Log.Null, webgpu_bgpu.Kit, photo_panel_uikit.Parts, ui_pictures.Errands } { provide { webgpu_bgpu.Native } {
         run_all()
@@ -507,6 +507,47 @@ fn opens(_this: Option<std.ffi.Ptr<u8>>, _name: Option<std.ffi.Ptr<u8>>, _window
 @export("app_main")
 pub fn app_main() -> i32 { provide { std.Unsafe, Kit, objc.ClassRuntime, Entry } { start_opens() } }
 '''
+
+
+# Where a check or a bound in the code itself does not hold, Blood goes back to whoever called from C and says nothing. That is here, and else the
+# app would stay as it is until the time is up.
+TESTS_MAIN = '''#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+extern int32_t app_main(void);
+extern void tests_open(void *, void *, void *);
+void app_opens(void *self, void *name, void *window) {
+    tests_open(self, name, window);
+    fprintf(stderr, "STOPPED\\n");
+    exit(3);
+}
+int main(void) { return app_main(); }
+'''
+STOPPED = 'STOPPED: a check or a bound in the code that this test calls does not hold; what comes after it did not run'
+
+
+def where_it_stopped(device):
+    """Runs the app again in the debugger, up to where Blood gives up, for it does not say where that was. Empty if that cannot be found out."""
+    if 'enabled' not in subprocess.run(['DevToolsSecurity', '-status'], capture_output=True, text=True).stdout:
+        return ''
+    with in_front.alone(device):
+        said = subprocess.run(['xcrun', 'simctl', 'launch', '--wait-for-debugger', '--terminate-running-process', device, 'dev.blood.tests'],
+                              capture_output=True, text=True).stdout
+        if not (pid := re.search(r': (\d+)', said)):
+            return ''
+        stops = 'assertion_failed|bounds|bounds_check|division_by_zero|integer_overflow|shift_out_of_bounds|utf8_boundary|requires_violation|ensures_violation|arena_out_of_memory'
+        try:
+            seen = subprocess.run(['xcrun', 'lldb', '-b', '-p', pid[1], '-o', f'breakpoint set -r ^__blood_trap_({stops})$', '-o', 'continue', '-o', 'bt 16', '-o', 'kill'],
+                                  capture_output=True, text=True, errors='replace', timeout=300, stdin=subprocess.DEVNULL).stdout
+        except subprocess.TimeoutExpired:
+            return ''
+        finally:
+            subprocess.run(['xcrun', 'simctl', 'terminate', device, 'dev.blood.tests'], capture_output=True)
+    # blood$PACKAGE.NAME_HASH$HASH + 44
+    seen = seen[seen.rfind('stop reason = breakpoint'):]
+    calls = re.findall(r'frame #\d+: 0x\w+ \w+`(?:blood\$)?(.+?)(?:_[0-9a-f]{16,})?(?:\$[0-9a-f]+)?(?: \+ \d+)?$', seen, re.M)
+    calls = [c for c in calls if not c.startswith('__blood_trap')]
+    return ''.join(f'  in {c}\n' for c in calls[:next((i for i, c in enumerate(calls) if re.search(r'\.run_(\d+|all)$', c)), 16)])
 
 
 def helpers_that_count(pages):
@@ -568,10 +609,10 @@ def ui_tests(package, only, build, udid=None):
     more = re.search(r'    test_deps: \[(.*)\]\n', code)
     code = code.replace(more[0], '').replace('    deps: [\n', '    deps: [\n' + ''.join(f'        {d}\n' for d in re.findall(r'Dep \{.*?\}', more[1])), 1)
     with open(folder + '/package.blood', 'w') as f:
-        f.write(code.replace('        symbols: [\n', '        symbols: [\n            "app_main"\n            "exit"\n', 1))
+        f.write(code.replace('        symbols: [\n', '        symbols: [\n            "app_main"\n            "exit"\n            "tests_open"\n', 1))
     static_library(package + '/', target, work + '/entry.a', workspace=work + '/ws')
     with open(work + '/main.c', 'w') as f:
-        f.write('#include <stdint.h>\nextern int32_t app_main(void);\nint main(void) { return app_main(); }\n')
+        f.write(TESTS_MAIN)
     link(work + '/entry.a', [work + '/main.c'], 'ios', target, sdk, work + '/program', 'dev.blood.tests')
     made = bundle('BloodTests', 'dev.blood.tests', 'ios', sdk, work + '/program', os.path.abspath(build) if build else work)
     if build:
@@ -579,7 +620,10 @@ def ui_tests(package, only, build, udid=None):
         return
     device = simulator('ios', udid)
     said = in_the_app(device, made)
-    print(said, end='')
+    stopped = re.search(r'(?m)^STOPPED$', said)
+    print(said.replace('STOPPED\n', STOPPED + '\n') if stopped else said, end='')
+    if stopped:
+        print(where_it_stopped(device), end='')
     sys.exit(0 if f'all done: {len(chosen)} of' in said else 1)
 
 

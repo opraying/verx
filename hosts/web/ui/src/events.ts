@@ -88,6 +88,11 @@ export class Events {
     return this.#page.poke({ is: 'Event', path: this.#page.way(s.uid!, spot), event, held: e ? held(e, clicks) : NOBODY, lands: false })
   }
 
+  /** The same, and whether the app did something about just this. */
+  #ask(s: Spec, event: UiCoreHostEvent, e: MouseEvent, spot: [number, number] | null = null): boolean {
+    return this.#page.ask({ is: 'Event', path: this.#page.way(s.uid!, spot), event, held: held(e, e.detail), lands: false })
+  }
+
   #click(e: MouseEvent) {
     if (this.#dragged) { this.#dragged = false; e.preventDefault(); return }
     this.#page.layers.clicked(e.target)
@@ -100,7 +105,7 @@ export class Events {
     if (link) {
       const to = link.getAttribute('data-link')!
       if (!link.hasAttribute('href')) e.preventDefault()
-      const did = this.#send(s, { is: 'Custom', 0: 'link', 1: [{ is: 'Str', 0: to }] }, e, e.detail)
+      const did = this.#ask(s, { is: 'Custom', 0: 'link', 1: [{ is: 'Str', 0: to }] }, e)
       this.#lead(link, e, did)
       return
     }
@@ -112,7 +117,7 @@ export class Events {
       if (typeof id === 'string' && id !== own.props.selected) this.#page.tell(own.uid, { is: 'ChangeStr', 0: id })
       return
     }
-    const did = this.#hears(s, PRESS) && this.#send(s, { is: 'Press' }, e, e.detail, this.#in(s, e))
+    const did = this.#hears(s, PRESS) && this.#ask(s, { is: 'Press' }, e, this.#in(s, e))
     this.#lead(e.target instanceof Element ? e.target.closest('a[href]') : null, e, did)
   }
   /** A link to a page of the app does not load everything again. One that is to open elsewhere is the browser's. */
@@ -166,7 +171,7 @@ export class Events {
     // What a letter does in a field is told once it is there.
     if (field && plain && e.key.length === 1) return false
     const name = NAMES[e.key] ?? e.key
-    const tell = (uid: bigint) => page.way(uid).some(h => h.hears & KEY) && page.tell(uid, { is: 'KeyDown', 0: name }, held(e))
+    const tell = (uid: bigint) => page.way(uid).some(h => h.hears & KEY) && page.ask({ is: 'Event', path: page.way(uid), event: { is: 'KeyDown', 0: name }, held: held(e), lands: false })
     if (own !== null && tell(own)) return true
     const to = focus ?? layers.outermost()
     return (to !== null && tell(to)) || page.hauls.key(e, focus) || layers.walk(e) || (!e.metaKey && !e.ctrlKey && !e.altKey && this.#reads(e))
