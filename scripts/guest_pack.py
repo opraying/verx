@@ -1,8 +1,8 @@
 """What is done to a guest after the compiler, for our interpreter. Used by scripts/guest.py.
 
 Blood's runtime has functions whose meaning is fixed and which run very often. A build with symbols says which they are: their numbers go
-into a section of our own, `blood.native` (pairs of the number of a function and its place in `guest/vm/natives.tsv`, then where the allocator keeps its list and,
-if that function is among them, where what is still to be dropped waits),
+into a section of our own, `blood.native` (pairs of the number of a function and its place in `guest/vm/natives.tsv`, then where the allocator keeps its list), and into another, `blood.drops`,
+where what is still to be dropped waits,
 and the names are taken out again. The functions stay in the file, so any other engine runs it as before, and ours too, if it does not know the number.
 """
 import hashlib
@@ -345,6 +345,8 @@ def pack(data):
             raise SystemExit(f'{name} has another type than it should')
         content += packed(f) + packed(place)
         found.append(name)
-    ours = section('blood.native', packed(len(found)) + content + packed(heap_base) + (packed(drop_base) if drop_base else b''))
+    ours = section('blood.native', packed(len(found)) + content + packed(heap_base))
     kept = b''.join(whole for kind, _, whole, _ in parts if kind != 0)
-    return data[:8] + kept + ours, found
+    # In a section of its own: an interpreter from before 0.17.0 refuses a `blood.native` with more in it than it knows.
+    drops = section('blood.drops', packed(drop_base)) if drop_base else b''
+    return data[:8] + kept + ours + drops, found

@@ -45,7 +45,7 @@ def with_callers(data):
         if kind != 0:
             out += whole
     content = b''.join(g.packed(f) + g.packed(g.NATIVE[name]) for name, f in own.items())
-    return out + g.section('blood.native', g.packed(len(own)) + content + g.packed(heap) + (g.packed(drop) if drop else b'')), own
+    return out + g.section('blood.native', g.packed(len(own)) + content + g.packed(heap)) + (g.section('blood.drops', g.packed(drop)) if drop else b''), own
 
 
 if __name__ == '__main__':
