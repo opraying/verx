@@ -145,6 +145,24 @@ const tests = {
     assert.equal(await js(main + '.scrollTop'), was); assert((await middle(card))[0] > x + 20)
     assert.equal(await js(stands), '0,0,0')
   }),
+  'a sheet is pulled down by what scrolls in it once that is at its top, and scrolls until then': fingers(async () => {
+    await go('sheet', 'Dialog & sheet')
+    // Lower than what is in it, as a phone on its side.
+    await b.tell('Emulation.setDeviceMetricsOverride', { width: 1200, height: 200, deviceScaleFactor: 2, mobile: true }); await sleep(300)
+    const sheet = "document.querySelector('#app [role=dialog]')", inner = sheet + ".querySelector('.scroll')", top = inner + '.scrollTop'
+    await press(button('From below')); await until(`${sheet} && ${inner}`, 'the sheet'); await sleep(900)
+    assert(await js(`${inner}.scrollHeight > ${inner}.clientHeight + 20`), 'there is more in it than it is high')
+    const [x, y] = await middle(inner)
+    await touch([x, y], [x, y - 60]); await sleep(500)
+    const far = await js(top); assert(far > 15, `it is scrolled to ${far}`)
+    // Back to the top: that scrolls, and the sheet stays.
+    await touch([x, y - 30], [x, y + 60]); await sleep(900)
+    assert(await js(top) < far); assert(await js(`${sheet} !== null`), 'it is still there')
+    await js(top + ' = 0'); await sleep(200)
+    // Over half of its height: how fast a finger is here goes by what else the machine does, and a slow one that stops before that leaves it open.
+    const { y: edge } = await box(inner), far_enough = await js(`${sheet}.clientHeight / 2 + 10`)
+    await touch([x, edge + 4], [x, edge + 4 + far_enough]); await until(`${sheet} === null`, 'the sheet is gone')
+  }),
   'a finger that rests lifts a card, and one that does not scrolls': fingers(async () => {
     await go('kanban', 'Kanban')
     const grips = "[...document.querySelectorAll('#app [data-drag=rests]')]", [x, y] = await middle(grips + '[1]'), name = (await js(grips + '[1].innerText')).split('\n')[0]
