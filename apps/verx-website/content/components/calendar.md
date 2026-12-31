@@ -4,7 +4,7 @@ group: Display
 order: 4
 description: A month that is always visible, to choose a day from.
 symbol: ui_kit.calendar
-options: ui_kit.Calendar, ui_kit.Date
+options: ui_kit.Calendar, ui_kit.CalendarDay, ui_kit.Date
 related: date-picker, date-range-picker, timeline
 ---
 ```blood play calendar_play monday&no_weekends&bare&~control:Corners=0..24_px&~primary:Color
@@ -18,6 +18,19 @@ Press the title to choose a month, and once more for the year. `bare` removes th
 ```
 
 For a range of days use `calendar_span`, see [Date range picker](/docs/components/date-range-picker).
+
+## Draw in the days
+
+`calendar_with` lets your app draw below the number of each day, such as a price, dots or the date of another calendar.
+
+```blood live calendar_prices
+```
+
+What your function returns is read by screen readers after the date: "May 14, 2027, 38 euros". Return `""` if there is nothing to say. What you draw is not read by itself.
+
+- `d.ink` is a text color that can be read on the chosen day too.
+- `day_height` sets the height of a day. The calendar is as wide as the box around it.
+- `date_picker_with` does the same in a popup, and `calendar_span_with` for a range of days.
 
 ## Keyboard and accessibility
 
