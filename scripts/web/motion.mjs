@@ -94,9 +94,22 @@ const tests = {
     await js(`${paint}.click()`)
     const back = await at(0)
     assert.deepEqual(back, half, 'it jumps when it turns round')
-    await js('for (const a of document.getAnimations()) if (a instanceof CSSTransition) a.finish(); 0'); await sleep(300)
+    await js('for (const a of document.getAnimations()) if (a instanceof CSSTransition) a.finish(); 0')
+    const rested = () => js(`${paint}.parentElement.innerText.match(/Came to rest \\d+ times/)[0]`)
+    for (let i = 0; i < 100 && await rested() === 'Came to rest 0 times'; i++) await sleep(50)
     // The first of them says so once, however often it was turned round.
-    assert(await js(`${paint}.parentElement.innerText.includes('Came to rest 1 times')`))
+    await sleep(300); assert.equal(await rested(), 'Came to rest 1 times')
+  },
+  async 'what begins and ends within one slow frame has come to rest once'() {
+    await go('animations'); const paint = button('Repaint'); await see(paint)
+    const rested = () => js(`Number(${paint}.parentElement.innerText.match(/Came to rest (\\d+) times/)[1])`)
+    const before = await rested()
+    // The browser tells of the beginning only with the next frame, and by then it is over.
+    await js(`(async () => { ${paint}.click(); let all = []; const late = performance.now() + 5000
+      do { all = document.getAnimations().filter(a => a instanceof CSSTransition); if (!all.length) await new Promise(requestAnimationFrame) } while (!all.length && performance.now() < late)
+      for (const a of all) a.finish() })()`)
+    for (let i = 0; i < 100 && await rested() === before; i++) await sleep(50)
+    await sleep(300); assert.equal(await rested(), before + 1)
   },
   async 'a box hears of each thing in it that is gone, and not of what came back'() {
     await go('animations'); const away = button('Take them away'); await see(away)

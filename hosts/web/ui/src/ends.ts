@@ -10,6 +10,7 @@ export class Ends {
   readonly #page: Page
   /** Those that are on their way. */
   readonly #on = new Set<Element>()
+  #asked = false
 
   constructor(page: Page) {
     this.#page = page
@@ -34,10 +35,15 @@ export class Ends {
 
   #hears(uid: bigint): boolean { const e = this.#page.dom.at.get(uid); return !!e && (Number(this.#page.dom.specOf(e)?.node?.props.events ?? 0) & HANDLES_ENDS) !== 0 }
   #heard(e: Element): bigint | undefined { const uid = this.#page.dom.specOf(e)?.uid; return uid !== undefined && this.#page.dom.at.get(uid) === e && this.#hears(uid) ? uid : undefined }
+  /** After a slow frame the beginning and the end of each property come one after the other, all before the next frame is drawn: only then is it known. */
   #rests(e: Element) {
-    if (!this.#on.has(e) || under(e).length) return
-    this.#on.delete(e)
-    const uid = this.#heard(e)
-    if (uid !== undefined) this.#page.tell(uid, { is: 'Custom', 0: 'ended', 1: [] })
+    if (this.#asked || !this.#on.has(e)) return
+    this.#asked = true
+    requestAnimationFrame(() => {
+      this.#asked = false
+      const still = [...this.#on].filter(e => !under(e).length)
+      for (const e of still) this.#on.delete(e)
+      for (const e of still) { const uid = this.#heard(e); if (uid !== undefined) this.#page.tell(uid, { is: 'Custom', 0: 'ended', 1: [] }) }
+    })
   }
 }
