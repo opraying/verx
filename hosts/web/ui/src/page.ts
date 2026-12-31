@@ -249,6 +249,8 @@ export class Page {
   }
   /** Whether it has only the rows in sight. */
   isList(uid: bigint): boolean { return this.#rowed.has(uid) }
+  /** The same on what is selected, where the app has something for that; without a point it is by a key. That menu goes before the one of the node. */
+  menuOfChosen(at: [x: number, y: number] | null): boolean { return this.#chosen.menu(at) }
   /** The user asks for the menu of a node at this point of the window. */
   menu(uid: bigint, x: number, y: number, held: UiHostHeld = NOBODY): boolean {
     const own = this.nodes(uid).find(n => Number(n.props.events ?? 0) & CONTEXT_MENU || FIELDS.has(n.kind)), box = own && this.dom.at.get(own.uid)?.getBoundingClientRect()

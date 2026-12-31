@@ -51,6 +51,28 @@ if u.text_selected() is .Some(s) { msg = .Some(.Picked(s)) }
 
 It reports once the user is done, with the `text`, where it is in the box, and in a `u.list` the keys of the rows it begins and ends in. When nothing is selected any more, it reports once more with an empty `text`. To show a button beside the text, put it into the box, `absolute` at `x` and `y`, with `select-none`. In a list, put it into the row `from_row` or `to_row`. On iPhone and iPad the system shows its own menu there, so put your button elsewhere, such as at the lower edge of the screen. Android does not report it yet.
 
+To add your own entries to the menu for selected text, write `u.selection_menu` after the box:
+
+```blood
+if u.selection_menu([.Item("quote", "Quote")]) is .Some((id, s)) { msg = .Some(.Quote(s)) }
+```
+
+You get the entry that the user chose, and the selection as `text_selected` reports it, with the same words that Copy gives. The text stays selected. If the selection goes over rows of a list that are out of sight, the entry waits up to three seconds for their words.
+
+A right click on the selected text opens this menu, and a right click elsewhere opens your `u.context_menu`. The menu key, or Control and Return on a Mac, opens it too while nothing has the focus. How it looks depends on the platform:
+
+| | Your entries | Shortcuts of `Keys` | `Destroys` |
+| --- | --- | --- | --- |
+| iPhone, iPad | after Copy and Select All | not shown | in red |
+| Mac, Linux, Windows | after Copy | shown | like any other |
+| Web page, with a mouse | after Copy | shown | in red |
+| Web page, with a finger | not shown | | |
+| Android | not shown yet | | |
+
+On iPhone and iPad the menu begins as a bar, and an arrow opens the entries that do not fit. A check mark is seen only in there.
+
+A web page cannot add to the menu of the browser, so a menu with Copy and your entries opens instead of it. Search, Translate and the other entries of the browser are missing there. In Firefox, Shift and a right click always open the menu of the browser. For fingers in a browser and for Android, offer the same in another way, such as with a button that `text_selected` shows.
+
 ## Add keyboard shortcuts
 
 ```blood whole

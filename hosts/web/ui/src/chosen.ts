@@ -4,6 +4,8 @@
 import type { Page } from './page.ts'
 import { items, type Node as Declared, text } from './tree.ts'
 import { isField } from './layers.ts'
+import { reads } from './languages.ts'
+import { entries } from './menus.ts'
 
 /** So much of a line between two texts leaves an empty line between them. */
 const APART = 0.3
@@ -21,9 +23,21 @@ interface Piece extends Part { of: bigint, at: Element, row: Row | null }
 /** `HANDLES_TEXT_SELECTED` of ui/engine/host. */
 const HANDLES_TEXT_SELECTED = 131072
 
+/** The entry that is always there. No app has one that is called so. */
+const COPIES = 'blood:copy'
+/** No browser says what it calls that. */
+const COPY: Record<string, string> = { en: 'Copy', zh: '复制', ja: 'コピー', ko: '복사', de: 'Kopieren', fr: 'Copier', es: 'Copiar', pt: 'Copiar', it: 'Copia', nl: 'Kopiëren', ru: 'Копировать', uk: 'Копіювати', pl: 'Kopiuj', tr: 'Kopyala', ar: 'نسخ', he: 'העתקה' }
+function copyWord(): string {
+  for (const l of reads()) { if (/^zh-(hant|tw|hk|mo)/i.test(l)) return '複製'; const w = COPY[l.split('-')[0]!.toLowerCase()]; if (w) return w }
+  return COPY.en!
+}
+
 const nth = (n: Declared | undefined): [at: number, of: number] => { const w = text(n?.props.__place).split(' '); return w.length === 2 ? [Number(w[0]), Number(w[1])] : [0, 0] }
 const escaped = (words: string) => words.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/\n/g, '<br>').replace(/ {2}/g, ' &nbsp;')
 const cased = (words: string, how: string) => how === 'uppercase' ? words.toUpperCase() : how === 'lowercase' ? words.toLowerCase() : how === 'capitalize' ? words.replace(/(^|[^\p{L}\p{N}'’])(\p{L})/gu, (_, a: string, b: string) => a + b.toUpperCase()) : words
+
+/** What an event says is selected. */
+const toldOf = (words: string, from: bigint, to: bigint, at: number[]) => [...[words, String(from), String(to)].map(s => ({ is: 'Str' as const, 0: s })), ...at.map(n => ({ is: 'Num' as const, 0: n }))]
 
 /** Whether a text can be selected where it is: the first around it that says something of that. */
 function readable(e: Element | null, within: Element): boolean {
@@ -199,8 +213,38 @@ export class Chosen {
     return fills
   }
 
-  /** Whether the box around several texts wants to know. A text that is selected alone is the browser's. */
-  #hears(area: bigint): boolean { const n = this.#page.nodes(area)[0]; return !!n?.kids.length && (Number(n.props.events ?? 0) & HANDLES_TEXT_SELECTED) !== 0 }
+  /** The box around several texts. A text that is selected alone is the browser's. */
+  #box(area: bigint | undefined): Declared | undefined { const n = area === undefined ? undefined : this.#page.nodes(area)[0]; return n?.kids.length ? n : undefined }
+  /** Whether it wants to know. */
+  #hears(area: bigint): boolean { return (Number(this.#box(area)?.props.events ?? 0) & HANDLES_TEXT_SELECTED) !== 0 }
+
+  /**
+   * Opens the menu for what is selected, if the app adds something to that: at a point that has to be on it, or by a key below it. A page cannot
+   * add to the menu of the browser, so this one is instead of it, with Copy and then what the app has.
+   */
+  menu(at: [x: number, y: number] | null): boolean {
+    const s = this.#selection(), area = s ? this.#area(s) : undefined, all = entries(items(this.#box(area)?.props.__selection_items)), within = area === undefined ? undefined : this.#page.dom.at.get(area)
+    if (!s || !within || !all.length) return false
+    const lines = this.#lines(s, within)
+    if (at && !lines.some(b => at[0] >= b.left && at[0] <= b.right && at[1] >= b.top && at[1] <= b.bottom)) return false
+    const last = lines.at(-1), frame = within.getBoundingClientRect(), first = lines[0]
+    // It may be scrolled away.
+    const [x, y] = at ?? [Math.min(Math.max(first ? first.left + Math.min((first.right - first.left) / 2, 24) : frame.left, frame.left), frame.right), Math.min(Math.max(last?.bottom ?? frame.bottom, frame.top), frame.bottom)]
+    this.#page.menus.offer([{ id: COPIES, label: copyWord(), off: false, on: false, destroys: false, keys: '', inner: null }, null, ...all], x, y, id => {
+      // As the browser copies, which asks `#copy` what that is.
+      if (id === COPIES) document.execCommand('copy'); else this.#act(area!, id)
+    })
+    return true
+  }
+  /** An entry of the app was chosen. It hears it with what is selected, as a copy has it. */
+  #act(area: bigint, id: string) {
+    this.#settle()
+    this.#said = { of: '', fills: new Map() }
+    this.#tellApp()
+    const now = this.#now(false)
+    // It may be gone since the menu opened.
+    if (now && now.area === area) this.#page.tell(area, { is: 'Custom', 0: 'selection_act', 1: [{ is: 'Str', 0: id }, ...toldOf(now.text, now.from, now.to, now.at)] })
+  }
   /** Tells the box around what is selected, if it asked, and the one that has nothing selected any more. */
   #tellApp() {
     // An answer of a list is a frame too.
@@ -220,10 +264,10 @@ export class Chosen {
       this.#tellBox(now.area, now.text, now.from, now.to, now.at)
     } finally { this.#telling = false }
   }
-  #now() {
+  #now(asked = true) {
     let s = this.#selection()
     const area = s ? this.#area(s) : undefined
-    if (!s || area === undefined || !this.#hears(area)) return null
+    if (!s || area === undefined || !(asked ? this.#hears(area) : this.#box(area))) return null
     const of = this.#lists(area).map(l => [l, ...this.#held.get(l) ?? [], nth(this.#page.nodes(l)[0]?.kids.find(k => nth(k)[0]))[1]].join(' ')).join()
     if (of !== this.#said.of) this.#said = { of, fills: this.#fills(area) }
     const within = this.#page.dom.at.get(area)
@@ -235,10 +279,10 @@ export class Chosen {
     return { area, text, place: [one, first.startOffset, two, last.endOffset].join(), from: this.#row(one, area)?.cell ?? 0n, to: this.#row(two, area)?.cell ?? 0n, at: this.#around(s, within) }
   }
   #tellBox(area: bigint, words: string, from: bigint, to: bigint, at: number[]) {
-    this.#page.tell(area, { is: 'Custom', 0: 'text_selected', 1: [...[words, String(from), String(to)].map(s => ({ is: 'Str' as const, 0: s })), ...at.map(n => ({ is: 'Num' as const, 0: n }))] })
+    this.#page.tell(area, { is: 'Custom', 0: 'text_selected', 1: toldOf(words, from, to, at) })
   }
-  /** Where the selected lines are in what the box holds: x, y, width and height. Of what a scroll in it holds only that counts which is seen. */
-  #around(s: Selection, within: Element): number[] {
+  /** Where the selected lines are in the window. Of what a scroll in the box holds only that counts which is seen. */
+  #lines(s: Selection, within: Element): { left: number, top: number, right: number, bottom: number }[] {
     const clips = new Map<Element, number[]>(), clip = (e: Element): number[] => {
       if (e === within) return [-Infinity, -Infinity, Infinity, Infinity]
       const known = clips.get(e)
@@ -248,7 +292,7 @@ export class Chosen {
       clips.set(e, out)
       return out
     }
-    let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity]
+    const out = []
     for (let i = 0; i < s.rangeCount; i++) {
       const r = s.getRangeAt(i), part = document.createRange()
       for (const t of this.#texts(r.commonAncestorContainer, within)) {
@@ -258,11 +302,16 @@ export class Chosen {
         const [x, y, far, low] = clip(t.parentElement!) as [number, number, number, number]
         for (const c of part.getClientRects()) {
           const b = { left: Math.max(c.left, x), top: Math.max(c.top, y), right: Math.min(c.right, far), bottom: Math.min(c.bottom, low) }
-          if (b.left >= b.right || b.top >= b.bottom) continue
-          left = Math.min(left, b.left); top = Math.min(top, b.top); right = Math.max(right, b.right); bottom = Math.max(bottom, b.bottom)
+          if (b.left < b.right && b.top < b.bottom) out.push(b)
         }
       }
     }
+    return out
+  }
+  /** Around them in what the box holds: x, y, width and height. */
+  #around(s: Selection, within: Element): number[] {
+    let [left, top, right, bottom] = [Infinity, Infinity, -Infinity, -Infinity]
+    for (const b of this.#lines(s, within)) { left = Math.min(left, b.left); top = Math.min(top, b.top); right = Math.max(right, b.right); bottom = Math.max(bottom, b.bottom) }
     if (left > right) return [0, 0, 0, 0]
     const own = within.getBoundingClientRect()
     return [left - own.left + within.scrollLeft, top - own.top + within.scrollTop, right - left, bottom - top]

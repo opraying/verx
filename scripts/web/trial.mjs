@@ -541,6 +541,40 @@ const tests = {
     // The place in the box does not depend on where the page is scrolled to, and what the box is not around says nothing.
     await select('Outside', 0, 'Outside', 3); await sleep(300); assert.equal(await js(told), 'nothing')
   },
+  async 'the menu for what is selected has the entries of the app, and that of the app opens elsewhere'() {
+    await load(url + 'across'); await at('/across', 'Across')
+    const word = text => `[...document.querySelectorAll('#app *')].find(e => !e.children.length && e.textContent === '${text}').firstChild`
+    const select = (a, i, b, j) => js(`getSelection().setBaseAndExtent(${word(a)}, ${i}, ${word(b)}, ${j})`)
+    const rows = "[...document.querySelectorAll('.platform-menu [role^=menuitem] .says')].map(e => e.textContent)", none = "!document.querySelector('.platform-menu')"
+    const right = async (x, y) => { await b.mouse('mousePressed', x, y, { button: 'right' }); await b.mouse('mouseReleased', x, y, { button: 'right' }) }
+    const press = async name => { const r = await box(`[...document.querySelectorAll('.platform-menu [role^=menuitem]')].find(e => e.textContent.includes('${name}'))`); await b.mouse('mouseMoved', r.x + 12, r.y + 7); await b.mouse('mouseMoved', r.x + 14, r.y + 8); await b.mouse('mousePressed', r.x + 14, r.y + 8); await b.mouse('mouseReleased', r.x + 14, r.y + 8) }
+    const told = `${named('Told')}?.textContent`, chose = `${named('Chose')}?.textContent`
+    await js(`${named('Lines')}.scrollTo({ top: 0, behavior: 'instant' })`)
+    await js("document.addEventListener('copy', e => { window.copied = e.clipboardData.getData('text/plain') })")
+    // Over all of the list, with the rows that are not there.
+    await select('First', 0, 'last', 4)
+    const length = 'First\n\nGo bold there\nleft RIGHT\none 0\ttwo 0\none 1\ttwo 1\n'.length + Array.from({ length: 1200 }, (_, i) => `row ${i}`).join('\n').length + '\nlast'.length
+    await until(`(${told} ?? '').startsWith('${length} ')`, 'what is selected')
+    const first = await box(named('Before')), said = await js(told)
+    await right(first.x + 8, first.y + 10); await until(`!(${none})`, 'the menu')
+    const all = await js(rows); assert.deepEqual(all.slice(1), ['Quote', 'Mark', 'Share']); assert(await js("document.querySelectorAll('.platform-menu [aria-disabled=true]').length === 1"))
+    await press('Quote'); await until(`(${chose} ?? '').endsWith('quote ${length} from - to -.')`, 'the entry')
+    // It is still selected, and nobody was told otherwise.
+    assert.equal(await js(told), said); assert(await js("!getSelection().isCollapsed && " + none))
+    // The entry of the browser has what the browser would have copied.
+    await right(first.x + 8, first.y + 10); await until(`!(${none})`, 'the menu again'); await press(all[0]); await until('window.copied !== undefined', 'a copy'); assert.equal(await js('window.copied.length'), length)
+    // On what is not selected it is the one of the app.
+    await select('First', 0, 'First', 3); await sleep(300)
+    const last = await box(named('After'))
+    await right(last.x + 5, last.y + 10); await until(`!(${none})`, 'the menu of the app'); assert.deepEqual(await js(rows), ['Own'])
+    await js("document.querySelector('.platform-menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))"); await until(none, 'no menu')
+    // The key for a menu, which a browser tells as a press somewhere.
+    await select('First', 0, 'First', 3); await sleep(300)
+    const asks = `(() => { document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'ContextMenu', bubbles: true })); const e = new MouseEvent('contextmenu', { bubbles: true, cancelable: true }); document.body.dispatchEvent(e); return e.defaultPrevented })()`
+    assert.equal(await js(asks), true); assert.deepEqual((await js(rows)).slice(1), ['Quote', 'Mark', 'Share'])
+    await js("document.querySelector('.platform-menu').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))"); await until(none, 'no menu')
+    await js('getSelection().removeAllRanges()'); assert.equal(await js(asks), false)
+  },
 }
 const entries = await js('history.length')
 await run(b, tests, folder)

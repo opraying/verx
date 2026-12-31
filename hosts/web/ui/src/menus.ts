@@ -6,7 +6,7 @@ import { items, type Node, text } from './tree.ts'
 
 /** The marks of ui/engine/host/protocol.blood. */
 const LINE = '---', OPENS = '__menu', ENDS = '__end', MARKS = { off: '__disabled:', on: '__on:', keys: '__keys:', destroys: '__destroys:' } as const
-interface Entry { id: string, label: string, off: boolean, on: boolean, destroys: boolean, keys: string, inner: Entry[] | null }
+export interface Entry { id: string, label: string, off: boolean, on: boolean, destroys: boolean, keys: string, inner: Entry[] | null }
 
 /** Entries as they are written, one after the other; between `OPENS` and `ENDS` are those of a menu in the menu. Null is a line. */
 export function entries(all: [string, string][]): (Entry | null)[] {
@@ -92,6 +92,12 @@ export class Menus {
     if (!all.length) return false
     this.#show(all, x, y, y, false, id => this.#page.tell(n.uid, { is: 'Custom', 0: 'context', 1: [{ is: 'Str', 0: id }] }))
     return true
+  }
+  /** That for what is selected, at a point of the window. */
+  offer(all: (Entry | null)[], x: number, y: number, chose: (id: string) => void) {
+    this.#show(all, x, y, y, false, chose)
+    // What is selected has to stay so while its menu is used.
+    this.#open[0]!.e.addEventListener('mousedown', e => e.preventDefault())
   }
   close() {
     if (!this.#open.length) return

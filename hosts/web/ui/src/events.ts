@@ -35,6 +35,7 @@ export class Events {
   #over: bigint[] = []
   /** Where the pointer was last said to be on those that asked. */
   #points = new Map<bigint, [number, number]>()
+  #menuKey = false
   /** A drag does not press what it ends on. */
   #dragged = false
 
@@ -42,6 +43,15 @@ export class Events {
     this.#page = page
     const root = page.dom.root, { keys, whole, top, ends: signal } = page.ground
     root.addEventListener('click', e => this.#click(e))
+    // A key for the menu is told as a press on what has the focus, and without one it may be outside of the app.
+    addEventListener('keydown', e => { this.#menuKey = e.key === 'ContextMenu' || e.key === 'F10' && e.shiftKey }, { capture: true, signal })
+    addEventListener('pointerdown', () => { this.#menuKey = false }, { capture: true, signal })
+    addEventListener('contextmenu', e => {
+      const key = this.#menuKey, on = e.composedPath()
+      this.#menuKey = false
+      if (key ? page.layers.focused !== null || ![null, document.body, top].includes(document.activeElement as HTMLElement | null) && !on.includes(root) : !on.includes(root) || (e as PointerEvent).pointerType === 'touch') return
+      if (page.menuOfChosen(key ? null : [e.clientX, e.clientY])) { e.preventDefault(); e.stopPropagation() }
+    }, { capture: true, signal })
     root.addEventListener('contextmenu', e => { const s = this.#at(e); if (s && page.menu(s.uid!, e.clientX, e.clientY, held(e))) e.preventDefault() })
     root.addEventListener('input', e => this.#input(e))
     // A word of an input method is told when it is there, and until then the app does not touch the field.
@@ -167,6 +177,7 @@ export class Events {
     const own = layers.listening(), focus = layers.focused
     // The key for the menu of what has the focus. Elsewhere than on a Mac the browser has one, and says so.
     if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Enter' && focus !== null && own === null && /Mac/.test(navigator.userAgent)) { const r = page.dom.at.get(focus)?.getBoundingClientRect(); if (r && page.menu(focus, r.x + Math.min(r.width / 2, 24), r.bottom)) return true }
+    if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Enter' && focus === null && own === null && /Mac/.test(navigator.userAgent) && page.menuOfChosen(null)) return true
     if ((!plain || (focus === null && own === null)) && this.#chord(e)) return true
     // What a letter does in a field is told once it is there.
     if (field && plain && e.key.length === 1) return false
