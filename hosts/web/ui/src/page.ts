@@ -7,6 +7,7 @@ import { type Context, page, type UiHostPixels, inLine } from './element.ts'
 import { Drags } from './drags.ts'
 import { Assets } from './assets.ts'
 import { Boxes } from './boxes.ts'
+import { Chosen } from './chosen.ts'
 import type { Thread } from './thread.ts'
 import { hrefIn, type Languages, NONE } from './languages.ts'
 import { Zooms } from './zooms.ts'
@@ -209,6 +210,7 @@ export class Page {
     this.#gpu = new Gpu(this, () => { this.poke(); if (this.#unseen) this.#draw() })
     this.menus = new Menus(this)
     new Events(this)
+    new Chosen(this)
     new Files(this)
     style.complete = () => this.#draw()
     this.history.begin(this.#written)
@@ -244,6 +246,8 @@ export class Page {
     for (let at = this.#up.get(uid); at; at = at.up ? this.#up.get(at.up.uid) : undefined) out.push(at.node)
     return out
   }
+  /** Whether it has only the rows in sight. */
+  isList(uid: bigint): boolean { return this.#rowed.has(uid) }
   /** The user asks for the menu of a node at this point of the window. */
   menu(uid: bigint, x: number, y: number, held: UiHostHeld = NOBODY): boolean {
     const own = this.nodes(uid).find(n => Number(n.props.events ?? 0) & CONTEXT_MENU || FIELDS.has(n.kind)), box = own && this.dom.at.get(own.uid)?.getBoundingClientRect()
