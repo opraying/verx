@@ -19,7 +19,7 @@ const both = `(() => {
     const s = specs(e).attrs.style, side = /position-area:(\\w+)/.exec(s)?.[1], to = document.querySelector('[data-u="' + /position-anchor:--a(\\w+)/.exec(s)?.[1] + '"]')
     if (!e.hasAttribute('popover') || !to) return null
     const a = to.getBoundingClientRect(), gap = parseFloat(/margin-\\w+:(-?[\\d.]+)px/.exec(s)?.[1] ?? '0'), room = { top: a.top, bottom: innerHeight - a.bottom, left: a.left, right: innerWidth - a.right }, other = { top: 'bottom', bottom: 'top', left: 'right', right: 'left' }[side]
-    return { fits: room[side] - gap >= (side === 'top' || side === 'bottom' ? h : w), there: { top: y + h <= a.top + 1, bottom: y >= a.bottom - 1, left: x + w <= a.left + 1, right: x >= a.right - 1 }[side], more: room[other] > room[side] }
+    return { fits: room[side] - gap - 8 >= (side === 'top' || side === 'bottom' ? h : w), there: { top: y + h <= a.top + 1, bottom: y >= a.bottom - 1, left: x + w <= a.left + 1, right: x >= a.right - 1 }[side], more: room[other] > room[side] }
   }
   const ours = all.map(lies), by = all.map(e => /^-?[\\d.]+px$/.test(e.style.left + e.style.top) || (/^-?[\\d.]+px$/.test(e.style.left) && /^-?[\\d.]+px$/.test(e.style.top)))
   CSS.supports = can
@@ -31,7 +31,7 @@ let asked = 0
 const same = all => {
   for (const x of all) assert.ok(x.by, 'not placed by us: ' + x.what)
   // Chrome 148 stands still for good where the list of places gets shorter while one behind its new end is in use, so all are as long.
-  for (const x of all) if (x.popover) assert.equal(x.tries, 3, x.what)
+  for (const x of all) if (x.popover) assert.equal(x.tries, 5, x.what)
   const bad = all.filter(x => x.theirs.some((n, i) => Math.abs(n - x.ours[i]) > 1.5))
   assert.equal(bad.length, 0, JSON.stringify(bad.slice(0, 4)))
   for (const { what, chose } of all) if (chose?.fits) { assert.ok(chose.there, 'not on the side it asks for, though it fits: ' + what); if (chose.more) asked++ }
@@ -82,6 +82,8 @@ tests['one that is wider than the room beside its button lies above it or below 
     assert.ok(lies.wide > 330 && lies.above > lies.bottom - lies.top, 'not the one this is about: ' + JSON.stringify(lies))
     assert.ok(lies.over <= 0, 'it lies over its button: ' + JSON.stringify(lies))
     assert.ok(lies.left >= -0.5 && lies.right <= lies.within[0] + 0.5 && lies.top >= -0.5 && lies.bottom <= lies.within[1] + 0.5, 'partly outside: ' + JSON.stringify(lies))
+    // As in the windows of the systems.
+    if (width > lies.right - lies.left + 16) assert.ok(lies.left >= 7.5 && lies.right <= width - 7.5, 'it is not clear of the edge of the window: ' + JSON.stringify(lies))
     if (width === 1200) assert.ok(lies.room < lies.wide, 'there is room beside it: ' + JSON.stringify(lies))
     // The one it was placed by last is gone from its style as it leaves.
     await b.tell('Input.dispatchKeyEvent', { type: 'rawKeyDown', key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27 })
