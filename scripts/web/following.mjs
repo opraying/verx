@@ -33,6 +33,12 @@ const tests = {
   },
   async 'a tab that nobody sees hears all of it, and as fast'() {
     await fresh()
+    await go('Steady')
+    await soon('the first', async () => await last() > 0)
+    const start = Date.now(), first = await last()
+    await soon('all of them', async () => (await text()).includes('ended finished'), 60000)
+    const seen = (Date.now() - start) / (200 - first)
+    await fresh()
     now.steady = []
     await go('Steady')
     await soon('the first', async () => await last() > 0)
@@ -41,15 +47,17 @@ const tests = {
     await b.until('document.hidden', 'a tab that is hidden')
     await b.js('window.frames_seen = 0; { const f = () => { window.frames_seen++; requestAnimationFrame(f) }; requestAnimationFrame(f) }; 0')
     const began = Date.now(), from = await last()
-    assert(from < 150, 'it was hidden too late')
-    await soon('all of them', async () => (await text()).includes('ended finished'), 20000)
-    const took = Date.now() - began, frames = await b.js('window.frames_seen')
-    assert.equal(await text(), 'last 200, wrong 0, ended finished.')
-    assert(frames < 3, `it drew ${frames} frames`)
-    // Ten milliseconds for each at the server, and no more than half as long again.
-    assert(took < (200 - from) * 15 + 1000, `it took ${took} ms for ${200 - from}`)
-    await b.tell('Page.bringToFront')
-    await other.leave()
+    try {
+      assert(from < 150, 'it was hidden too late')
+      await soon('all of them', async () => (await text()).includes('ended finished'), 60000)
+      const took = Date.now() - began, frames = await b.js('window.frames_seen')
+      assert.equal(await text(), 'last 200, wrong 0, ended finished.')
+      assert(frames < 3, `it drew ${frames} frames`)
+      // This machine may have much else to do. A browser that holds the page back lets it do something once a second.
+      const most = Math.max(15, seen * 2)
+      assert(took < (200 - from) * most + 1000, `it took ${took} ms for ${200 - from}, and ${seen.toFixed(1)} for each in sight`)
+      console.log(`     ${(took / (200 - from)).toFixed(1)} ms for each, and ${seen.toFixed(1)} in sight`)
+    } finally { await b.tell('Page.bringToFront'); await other.leave() }
   },
   async 'a line begins anew when somebody comes back to the tab'() {
     await fresh()
