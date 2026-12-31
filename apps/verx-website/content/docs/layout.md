@@ -112,6 +112,7 @@ A prefix says when a class applies:
 | `@md:`, `@lg:` | Width of the nearest `@container` |
 | `ios:`, `macos:`, `desktop:` | The system |
 | `pointer-coarse:`, `pointer-fine:` | Touch, or a mouse |
+| `large-text:` | The user made text at least a fifth larger in the settings of the system. Use it where a height is for one line of the usual size: `h-9 large-text:h-auto large-text:min-h-9` |
 | `starting:`, `leaving:` | When the element appears or disappears, for [motion](/docs/motion) |
 
 Colors are named by purpose, such as `text-foreground`, `bg-card` and `border-line`. If you use only these, dark mode works without more code. [Themes](/docs/themes) lists them.
