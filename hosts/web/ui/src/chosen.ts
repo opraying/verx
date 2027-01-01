@@ -17,7 +17,8 @@ const MARKS = [['c', 'code'], ['s', 's'], ['u', 'u'], ['i', 'em'], ['b', 'strong
 
 interface Row { list: bigint, cell: bigint }
 /** Words that look the same. `gap` is what stands before them, if anything does. */
-interface Part { gap: string, words: string, marks: string, to: string, cell: boolean }
+/** `x` is how far in it stands from where a line begins, if that is known. */
+interface Part { gap: string, words: string, marks: string, to: string, cell: boolean, x?: number }
 interface Piece extends Part { of: bigint, at: Element, row: Row | null }
 
 /** `HANDLES_TEXT_SELECTED` of ui/engine/host. */
@@ -84,13 +85,19 @@ function between(a: Element, b: Element): string {
   return !cells && two.top - one.bottom > line * APART ? '\n\n' : '\n'
 }
 
-/** As HTML. Lines with cells are a table. */
+/** What stands before an entry of a list, as `is_entry_sign` of ui/engine/host/copied.blood says it. */
+const SIGN = /^([•◦▪‣☐☑]|\d{1,4}\.)$/
+/** Entries that stand in by no more than this are in the same list. */
+const SAME_LIST = 2
+
+/** As HTML. Lines with cells are a table, and those that begin with the sign of an entry a list. */
 function asHtml(parts: Part[]): string {
   const lines: Part[][] = [[]], apart = [false]
   for (const p of parts) { if (p.gap.startsWith('\n')) { lines.push([]); apart.push(p.gap.length > 1) } lines.at(-1)!.push(p) }
   const shown = (p: Part) => { let out = escaped(p.words); for (const [mark, tag] of MARKS) if (p.marks.includes(mark)) out = `<${tag}>${out}</${tag}>`; return p.to ? `<a href="${escaped(p.to)}">${out}</a>` : out }
   let out = '', open = ''
-  const close = (next: string) => { if (open) out += `</${open}>`; if (next) out += `<${next}>`; open = next }
+  const lists: { x: number, tag: string }[] = [], end = () => { out += `</li></${lists.pop()!.tag}>` }
+  const close = (next: string) => { while (lists.length) end(); if (open) out += `</${open}>`; if (next) out += `<${next}>`; open = next }
   lines.forEach((line, i) => {
     if (line.some(p => p.cell || p.gap === '\t')) {
       if (open !== 'table') close('table')
@@ -99,7 +106,24 @@ function asHtml(parts: Part[]): string {
       out += `<tr>${cells.map(c => `<td>${c}</td>`).join('')}</tr>`
       return
     }
-    if (open !== 'p' || apart[i]) close('p'); else out += '<br>'
+    const sign = line[0]!
+    if (SIGN.test(sign.words) && line[1]?.gap === ' ') {
+      if (open) close('')
+      const x = sign.x ?? lists.at(-1)?.x ?? 0, tag = sign.words.endsWith('.') ? 'ol' : 'ul'
+      while (lists.length && lists.at(-1)!.x > x + SAME_LIST) end()
+      const same = lists.length > 0 && lists.at(-1)!.x >= x - SAME_LIST
+      if (same && lists.at(-1)!.tag === tag) out += '</li><li>'
+      else {
+        if (same) end()
+        out += `<${tag}${tag === 'ol' && sign.words !== '1.' ? ` start="${parseInt(sign.words)}"` : ''}><li>`
+        lists.push({ x, tag })
+      }
+      // No list has boxes of its own.
+      if (/[☐☑]/.test(sign.words)) out += sign.words + ' '
+      line.slice(1).forEach((p, k) => { out += (k && p.gap === ' ' ? ' ' : '') + shown(p) })
+      return
+    }
+    if (open !== 'p' || apart[i] || lists.length) close('p'); else out += '<br>'
     for (const p of line) out += (p.gap === ' ' ? ' ' : '') + shown(p)
   })
   close('')
@@ -424,7 +448,7 @@ export class Chosen {
         if (/^(normal|nowrap)/.test(style.whiteSpace)) words = words.replace(/\s+/g, ' ')
         if (!words) continue
         const at = this.#whole(e), last = out.at(-1), [marks, to] = looks(e, within)
-        out.push({ of, at, row: this.#row(of, area), gap: !last || last.of === of ? '' : between(last.at, at), words: cased(words, style.textTransform), marks, to, cell: !!e.closest(CELL) })
+        out.push({ of, at, row: this.#row(of, area), gap: !last || last.of === of ? '' : between(last.at, at), words: cased(words, style.textTransform), marks, to, cell: !!e.closest(CELL), x: ((r, rtl) => rtl ? -r.right : r.left)(at.getBoundingClientRect(), style.direction === 'rtl') })
       }
     }
     return out
