@@ -70,6 +70,25 @@ def check(rows, data):
     return ''
 
 
+def pressed(a):
+    how = ['type', a.type] if a.type else ['press', a.press]
+    said = subprocess.run([f'{a.keep}/guest_scroll', f'{a.keep}/named.wasm', a.page, a.step, a.frames, *how], stdout=subprocess.PIPE, text=True, check=True).stdout
+    with open(f'{a.keep}/said.txt', 'w') as f:
+        f.write(said)
+    rows = [l.split() for l in said.splitlines()]
+    turns = [r for r in rows if r[0] == 'turn']
+    presses = {r[1] for r in turns}
+    print(f'{a.page}, {" ".join(how)}: {len(presses)} times, {len(turns) / max(1, len(presses)):.1f} turns after each')
+    for nth in sorted({int(r[2]) for r in turns}):
+        some = [r for r in turns if int(r[2]) == nth]
+        mid = lambda at: statistics.median(float(r[at]) for r in some)
+        why = collections.Counter(' '.join(r[9:]) for r in some).most_common(1)[0][0]
+        print(f'  turn {nth + 1}: {len(some)} times, frame {mid(3):.0f} after it, {why}, {mid(4) / 1e6:.2f} ms, the work {mid(5):.0f}, whole trees {mid(6):.0f}, parts {mid(7):.0f}, {mid(8):.0f} bytes')
+        mine = sorted(((float(r[2]), float(r[1]), ' '.join(r[3:])) for r in rows if r[0] == f'nth{nth}'), reverse=True)
+        for all_, own, name in mine[:25]:
+            print(f'    {own:6.1f} {all_:6.1f}  {name[:110]}')
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--page', default='Data table')
@@ -78,11 +97,15 @@ def main():
     p.add_argument('--keep', default=f'{ROOT}/.scratch/guest_scroll')
     p.add_argument('--check', action='store_true', help='only whether a frame that needs no other rows declares something again, or one does far more than the others: that is wrong, however long it takes')
     p.add_argument('--whole', action='store_true', help='all of the page is declared in each frame, as after a press')
+    p.add_argument('--press', help='instead of scrolling: press what has this label, --frames times, and say what each turn of the guest after it did')
+    p.add_argument('--type', help='the same with one letter more in the field that has this label')
     p.add_argument('--no-build', action='store_true', help='what was built the last time')
     a = p.parse_args()
     os.makedirs(a.keep, exist_ok=True)
     if not a.no_build:
         build(a.keep)
+    if a.press or a.type:
+        return pressed(a)
     said = subprocess.run([f'{a.keep}/guest_scroll', f'{a.keep}/named.wasm', a.page, a.step, a.frames, *(['whole'] if a.whole else [])], stdout=subprocess.PIPE, text=True, check=True).stdout
     with open(f'{a.keep}/said.txt', 'w') as f:
         f.write(said)
