@@ -14,6 +14,8 @@ final class Touch: XCTestCase {
             switch w[0] {
             case "tap": at(w[1], w[2]).tap()
             case "double": at(w[1], w[2]).doubleTap()
+            case "hover": at(w[1], w[2]).hover()
+            case "click": at(w[1], w[2]).click()
             case "pinch":
                 let by = Double(w[1])!
                 app.descendants(matching: .any)[w.dropFirst(2).joined(separator: " ")].firstMatch.pinch(withScale: by, velocity: by > 1 ? 2 : -1)
@@ -59,7 +61,9 @@ final class Touch: XCTestCase {
             case "key":
                 let parts = w[1].components(separatedBy: "+")
                 let named: [String: XCUIKeyboardKey] = ["tab": .tab, "return": .return, "escape": .escape, "space": .space, "delete": .delete, "forwardDelete": .forwardDelete,
-                    "up": .upArrow, "down": .downArrow, "left": .leftArrow, "right": .rightArrow, "home": .home, "end": .end, "pageUp": .pageUp, "pageDown": .pageDown]
+                    "up": .upArrow, "down": .downArrow, "left": .leftArrow, "right": .rightArrow, "home": .home, "end": .end, "pageUp": .pageUp, "pageDown": .pageDown,
+                    // XCTest presses the one before, seen with Xcode 27.2.
+                    "f1": .F2, "f2": .F3, "f5": .F6, "f10": .F11, "f11": .F12]
                 let held: [String: XCUIElement.KeyModifierFlags] = ["cmd": .command, "ctrl": .control, "alt": .option, "shift": .shift]
                 let flags = parts.dropLast().reduce(into: XCUIElement.KeyModifierFlags()) { $0.formUnion(held[$1]!) }
                 if let k = named[parts.last!] { app.typeKey(k, modifierFlags: flags) } else { app.typeKey(parts.last!, modifierFlags: flags) }
