@@ -236,6 +236,35 @@ const tests = {
   async 'rows in the hand stay there however far the list scrolls'() { await rows(false) },
   'they do in one that a finger lifted': fingers(() => rows(true), { height: 800, mobile: false }),
   'a finger that rested has lifted them, though the page was busy and heard of it with all that came after': fingers(() => rows(true, true), { height: 800, mobile: false }),
+  'a list that is pulled down with a finger tells how far, and asks for more once it is let go': fingers(async () => {
+    await go('scroll', 'Scroll')
+    const list = "[...document.querySelectorAll('#app .scroll')].find(e => /A parcel|Photos from Sunday/.test(e.innerText) && e.clientHeight < 400)", said = "document.querySelector('#app').innerText.match(/Looking for mail|\\d+ messages/)?.[0]"
+    await until(list)
+    await js(list + ".scrollIntoView({ block: 'center' })"); await sleep(200)
+    const r = await box(list), x = r.x + r.width / 2, y = r.y + 40, first = list + '.children[1].getBoundingClientRect().y - ' + list + '.getBoundingClientRect().y'
+    const mark = list + ".children[0]", rest = await js(first)
+    // Not far enough: nothing is asked for, and it goes back.
+    await touch([x, y], [x, y + 40]); await sleep(700)
+    assert.equal(await js(said), '9 messages'); near(await js(first), rest)
+    const at = i => [{ x, y: y + i * 10 }]
+    await b.tell('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: at(0) })
+    for (let i = 1; i <= 16; i++) { await b.tell('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: at(i) }); await sleep(16) }
+    await sleep(100)
+    const way = await js(first) - rest
+    assert.ok(way > 56 && way < 160, 'pulled ' + way)
+    assert.ok(Number(await js(`getComputedStyle(${mark}).opacity`)) > 0.95, 'the arrow is not seen')
+    assert.equal(await js(said), '9 messages')
+    await b.tell('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await until(said + " === 'Looking for mail'"); await until(said + " === '11 messages'")
+    await sleep(600)
+    near(await js(first), rest)
+    // Up again, and a list that is not at its top, scroll as they always do.
+    await touch([x, y + 120], [x, y + 20]); await sleep(300)
+    const far = await js(list + '.scrollTop')
+    assert.ok(far > 40, 'scrolled ' + far)
+    await touch([x, y], [x, y + 30]); await sleep(300)
+    assert.ok(await js(list + '.scrollTop') < far); assert.equal(await js(said), '11 messages')
+  }),
   'two fingers make a chart larger, and one on what does not scroll does not move the page about': fingers(async () => {
     await go('command', 'Command')
     await js("window.kept = []; addEventListener('touchmove', e => kept.push(e.defaultPrevented)); 0")

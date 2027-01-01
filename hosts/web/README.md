@@ -48,6 +48,7 @@ Blood UI 在浏览器里的那一半：`ui/`（TypeScript，跑在浏览器里�
 | 图片遮罩、不让选中文字 | 做了：多写一份带 `-webkit-` 的 |
 | 边写边上色（`u.stretches`，代码和 Markdown 编辑器） | 做了：`ui/src/inks.ts` 在输入框上盖一层同样的字，只显示颜色和下划线、删除线；字号、粗细和底色不显示，因为会让字移位。输入法组字时显示原来的字 |
 | 输入框随内容变高（`u.grows`） | 做了：`ui/src/grown.ts` 量文字有几行，改 `rows`。不用 `field-sizing`：它没有最多几行，也不是每个浏览器都有 |
+| 下拉刷新（`u.pulls_down`、`ui_kit.pull_to_refresh`） | 做了：`ui/src/pulls.ts`，手指在最上面往下拉才算；鼠标和触控板拉不动，所以应用要另配一个按钮 |
 
 ### JS 补不了的，只能定底线或者明说
 

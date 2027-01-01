@@ -31,6 +31,7 @@ import { Layers } from './layers.ts'
 import { hasOwn, Owns } from './own.ts'
 import { Moves } from './moves.ts'
 import { Letters } from './letters.ts'
+import { Pulls } from './pulls.ts'
 import { TextSize } from './size.ts'
 import { Moors } from './moors.ts'
 import { boxIn } from './shares.ts'
@@ -134,6 +135,7 @@ export class Page {
   readonly menus: Menus
   readonly inks: Inks
   readonly grown: Grown
+  readonly #pulls: Pulls
   readonly #selections: Selections
   readonly #keyboard: Keyboard
   readonly history: History
@@ -212,6 +214,7 @@ export class Page {
     this.#owns = new Owns(this, this.#belongings)
     this.layers = new Layers(this)
     this.hauls = new Hauls(this)
+    this.#pulls = new Pulls(this)
     this.#keyboard = new Keyboard(this)
     new Zooms(this)
     this.drags = new Drags(this)
@@ -582,6 +585,7 @@ export class Page {
     this.#aloud.look(this.tree, this.dom.taken)
     this.#embeds.look(this.tree)
     this.#owns.look(this.tree)
+    this.#pulls.look(this.dom.at)
     this.hauls.look(this.tree, this.#courses)
     this.drags.carries.look(this.tree)
     this.#gpu.look(this.tree, this.#easels)
