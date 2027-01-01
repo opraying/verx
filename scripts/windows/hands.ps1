@@ -1,5 +1,6 @@
 # What a hand does in the windows of a program that show.ps1 started, step by step, each a line of a file:
 #   click X Y, right X Y, double X Y, move X Y, drag X Y X Y, wheel X Y N    the mouse; from the corner of the first window, as a picture shows it
+#   down X Y, move X Y, up                                                   a drag in parts, for a picture on the way
 #   press NAME, press NAME, open NAME    a click in the middle of what a screen reader calls so; "NAME #2" for the second of them; right NAME as well
 #   tap X Y, swipe X Y DX DY, hold X Y MS, carry X Y DX DY                   a finger; carry rests before it goes
 #   type TEXT, key NAME                                                      as "key ctrl+a", "key escape"
@@ -52,6 +53,8 @@ public static class Hand {
         Move(x, y); for (var i = 0; i < times; i++) { Do(right ? 8u : 2u, 0); Thread.Sleep(50); Do(right ? 16u : 4u, 0); } }
     public static void Drag(int x, int y, int to, int down) {
         Move(x, y); Do(2, 0); for (var i = 1; i <= 12; i++) Move(x + (to - x) * i / 12, y + (down - y) * i / 12); Thread.Sleep(100); Do(4, 0); }
+    public static void Down(int x, int y) { Move(x, y); Do(2, 0); }
+    public static void Up() { Do(4, 0); }
     public static void Wheel(int x, int y, int n) { Move(x, y); for (var i = 0; i < Math.Abs(n); i++) Do(0x800, n > 0 ? -120 : 120); }
     static Input Code(ushort code, ushort scan, uint flags) { var i = new Input(); i.Kind = 1; i.What.K.Code = code; i.What.K.Scan = scan; i.What.K.Flags = flags; return i; }
     public static void Type(string s) { foreach (var c in s) { Send(Code(0, c, 4)); Send(Code(0, c, 6)); Thread.Sleep(15); } }
@@ -132,6 +135,8 @@ foreach ($line in Get-Content -Encoding UTF8 $Steps) {
             "double" { [Hand]::Click($at[0], $at[1], $false, 2) }
             { $_ -in "move", "over" } { [Hand]::Move($at[0], $at[1]) }
             "drag" { [Hand]::Drag($at[0], $at[1], $f.L + $n[2], $f.T + $n[3]) }
+            "down" { [Hand]::Down($at[0], $at[1]) }
+            "up" { [Hand]::Up() }
             "wheel" { [Hand]::Wheel($at[0], $at[1], $n[2]) }
             "film" { [Hand]::Film($Of.Id, $Of.MainWindowHandle, $at[0], $at[1], $To) }
             "tap" { [Hand]::Slide($at[0], $at[1], 0, 0, 0) }
