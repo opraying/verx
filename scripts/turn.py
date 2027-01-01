@@ -28,6 +28,16 @@ ENOUGH = 900.0
 LEFT = 7.0
 
 
+def spare():
+    """In the child, before it begins: it can start no more processes once the user has three quarters of those allowed. A test that started itself again and again once took them all,
+    and then nobody could start anything, not even what ends it."""
+    most = resource.getrlimit(resource.RLIMIT_NPROC)
+    top = most[1] if most[1] != resource.RLIM_INFINITY else most[0]
+    if top != resource.RLIM_INFINITY:
+        few = top * 3 // 4
+        resource.setrlimit(resource.RLIMIT_NPROC, (few, few))
+
+
 def folder() -> str:
     here = os.path.dirname(os.path.abspath(__file__))
     common = subprocess.run(["git", "rev-parse", "--path-format=absolute", "--git-common-dir"], cwd=here, capture_output=True, text=True, check=True).stdout.strip()
@@ -150,7 +160,7 @@ def main() -> int:
     if told:
         print(f"turn: waited {time.monotonic() - began:.0f} s", file=sys.stderr, flush=True)
     # A check takes all processors that there are, and waits for nobody's clock. The tests beside it do.
-    child = subprocess.Popen((['nice', '-n', '10'] if checks(args) else []) + args, env=dict(os.environ, **{HELD: "1"}))
+    child = subprocess.Popen((['nice', '-n', '10'] if checks(args) else []) + args, env=dict(os.environ, **{HELD: "1"}), preexec_fn=spare)
     for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(s, lambda n, _: child.send_signal(n))
     code = child.wait()
