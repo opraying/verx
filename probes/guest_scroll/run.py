@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Where the time of the gallery as a guest goes while a list is scrolled: python3 probes/guest_scroll/run.py [--page "Data table"] [--step 15] [--frames 300] [--keep FOLDER]
+"""Where the time of the gallery as a guest goes while a list is scrolled: python3 probes/guest_scroll/run.py [--page "Data table"] [--step 15] [--frames 300] [--keep FOLDER] [--check]
 
 Builds the guest and the program, both as for a release, and runs it on this machine. The guest keeps its names, and has what the packer gives it, so that the interpreter does the
 same functions itself as in an app. Put scripts/turn.py before it.
@@ -39,12 +39,30 @@ def build(keep):
     subprocess.run(['blood', 'build', 'guest_scroll.main', '-o', f'{keep}/guest_scroll', '--release'], cwd=ROOT, check=True)
 
 
+# What runs wherever something is declared, all of the view or a part of it.
+DECLARES = ('Program.show_in', 'Program.show_part', 'Ui.list_rows')
+
+
+def check(rows):
+    def ran(what):
+        names = [' '.join(r[3:]) for r in rows if r[0] == what]
+        return {d for d in DECLARES for n in names if re.search(rf'\.{re.escape(d)}[_$]', n)}
+
+    # Where other rows come they all run. If not, they have other names by now, and nothing was looked at.
+    if ran('new') != set(DECLARES):
+        return f'of {", ".join(DECLARES)} only {", ".join(sorted(ran("new"))) or "none"} ran where other rows came: do they have other names now?'
+    if ran('same'):
+        return f'{", ".join(sorted(ran("same")))} ran in frames that needed no other rows'
+    return ''
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--page', default='Data table')
     p.add_argument('--step', default='15')
     p.add_argument('--frames', default='300')
     p.add_argument('--keep', default=f'{ROOT}/.scratch/guest_scroll')
+    p.add_argument('--check', action='store_true', help='only whether a frame that needs no other rows declares something again: that is wrong, however long it takes')
     p.add_argument('--no-build', action='store_true', help='what was built the last time')
     a = p.parse_args()
     os.makedirs(a.keep, exist_ok=True)
@@ -54,6 +72,10 @@ def main():
     with open(f'{a.keep}/said.txt', 'w') as f:
         f.write(said)
     rows = [l.split() for l in said.splitlines()]
+    if a.check:
+        wrong = check(rows)
+        print(wrong or 'a frame that needs no other rows declares nothing')
+        sys.exit(1 if wrong else 0)
     for new in ('false', 'true'):
         some = [r for r in rows if r[0] == 'frame' and r[4] == new]
         if some:
