@@ -63,7 +63,7 @@ Some mistakes do not stop the app, but are reported on standard error with the p
 | Report | What it means |
 | --- | --- |
 | Two rows with one key | Two `u.item` in the same list have the same key. Use an id, not the text |
-| `unless_same was given the same, and what is in it is not` | The part depends on a value that is not in the key. See [performance](/docs/performance) |
+| `unless_same was given the same, and what is in it is not`, or `…, and the part "staff" in it is not what it was` | The part depends on a value that is not in the key. See [performance](/docs/performance) |
 | An unknown class | A typo in a class, or one that the platform cannot do |
 
 A window in a test has them in `w.scene.problems`, and `ui_wander` fails when there is one.
