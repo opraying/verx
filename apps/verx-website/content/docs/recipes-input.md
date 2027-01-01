@@ -169,6 +169,46 @@ pub fn card(mut u: ui.Ui) {
 
 [Motion](/docs/motion) shows how the card continues with the speed of the hand when it is released.
 
+## Draw by hand
+
+With `threshold: 0.0` a line begins where the finger or pen touches, and every point of a fast stroke arrives. Keep the lines, and take the last one away at `.Cancel`:
+
+```blood whole
+namespace ink_pad
+
+@derive(bind.Pack)
+struct Stroke { points: Vec<(f64, f64, f64)> }
+
+@derive(bind.Pack)
+struct Sheet { strokes: Vec<Stroke> = [] }
+
+pub fn pad(mut u: ui.Ui) {
+    u.with_state(Sheet {}) { mut u, mut sheet =>
+        u.col("w-80 h-60 bg-white") { mut u =>
+            if u.drag(ui_host.Grip { threshold: 0.0 }) is .Some(d) {
+                let width = match u.held().pen { .Some(p) => 1.0 + 5.0 * p.pressure, .None => 3.0 }
+                let at = (d.gesture.x0 + d.gesture.dx, d.gesture.y0 + d.gesture.dy, width)
+                match d.phase {
+                    .Start => sheet.strokes.push(Stroke { points: [at] })
+                    .Cancel => if sheet.strokes.len() > 0 { sheet.strokes.truncate(sheet.strokes.len() - 1) }
+                    _ => if sheet.strokes.len() > 0 { sheet.strokes[sheet.strokes.len() - 1].points.push(at) }
+                }
+            }
+            u.canvas("size-full pointer-events-none") { mut c =>
+                for s in sheet.strokes {
+                    for i in 1..s.points.len() {
+                        let (from, to) = (s.points[i - 1], s.points[i])
+                        c.line(from.0, from.1, to.0, to.1, ui_host.Pen { width: to.2, paint: .Color(0x0f172affu32), cap: .Round })
+                    }
+                }
+            }
+        }
+    }
+}
+```
+
+`.Cancel` also comes when a pen touches the pad after the hand did: on iPhone, iPad and Android the pen is then the one that draws, and the line that the hand began has to go. While the pen writes, other fingers on the pad do nothing. If two fingers are zooming the pad with `u.zoom()`, the zoom ends where it is and the pen draws.
+
 ## Define commands once, with shortcuts and a palette
 
 A list of `ui_kit.Command` serves the keyboard shortcuts, a searchable palette and a cheat sheet:
