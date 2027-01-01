@@ -1,5 +1,6 @@
 // Dragging, by the rules of ui/engine/host/drag.blood: who is dragged, from when on, and what scrolls along. What a browser would do with the same movement, as to select text,
 // to carry a picture away or to scroll the page, it does not do meanwhile.
+import { Carries } from './carries.ts'
 import type { Page } from './page.ts'
 import { jump } from './jumps.ts'
 import type { Spec } from './element.ts'
@@ -48,12 +49,15 @@ class Track {
   rest(t: number) { if (t - this.#trail.at(-1)![2] > STILL) this.v = [0, 0] }
 }
 
-interface Belt { view: Element, from: number, across: boolean }
+/** `free`: it is not around what is dragged, which may have come over it from anywhere. */
+interface Belt { view: Element, from: number, across: boolean, free?: boolean }
 interface Pan {
   uid: bigint, id: number, grip: Grip, touch: boolean
   /** Where it went down, and the corner of the node then. */
   x: number, y: number, left: number, top: number
   at: [number, number], track: Track, on: boolean, belts: Belt[]
+  /** It goes to another node, and is not moved itself. */
+  carried: boolean
   /** When it went down. */
   since: number
   /** A finger is on it and did not rest yet, or may be about to scroll what is around. */
@@ -85,6 +89,7 @@ export class Drags {
   readonly #page: Page
   #pan: Pan | null = null
   #swipe: Swipe | null = null
+  readonly carries: Carries
   /** The pointer went down on something that is drawn. */
   #drawn = false
   /** What is dragged, until it has heard that it is no more: a list keeps the row in the hand, however far away it scrolls. */
@@ -92,6 +97,7 @@ export class Drags {
 
   constructor(page: Page) {
     this.#page = page
+    this.carries = new Carries(page)
     const root = page.dom.root, { ends: signal } = page.ground
     // Whoever drags does not select. What is drawn is no text to begin with either, though a browser begins with the nearest one.
     root.addEventListener('selectstart', e => { if (this.#pan || this.#drawn) e.preventDefault() })
@@ -132,7 +138,7 @@ export class Drags {
         if (view) belts.push({ view, across: side, from: side ? view.scrollLeft : view.scrollTop })
       }
       const p: Pan = this.#pan = {
-        uid: own!.uid!, id: e.pointerId, grip, touch, x: e.clientX, y: e.clientY, left: box.left, top: box.top, at: [e.clientX, e.clientY], track: new Track(e.clientX, e.clientY, e.timeStamp), on: false, belts,
+        uid: own!.uid!, id: e.pointerId, grip, touch, x: e.clientX, y: e.clientY, left: box.left, top: box.top, at: [e.clientX, e.clientY], track: new Track(e.clientX, e.clientY, e.timeStamp), on: false, belts, carried: false,
         since: e.timeStamp, waits: 0, within, asks: within.length > 0 || touch && !grip.rests && way !== 'Any' && outer.some(v => v.classList.contains('scroll') && /auto|scroll/.test(way === 'Horizontal' ? getComputedStyle(v).overflowY : getComputedStyle(v).overflowX)),
         lifted: false, went: false, cursor: getComputedStyle(e.target).cursor, frame: 0, then: 0,
       }
@@ -204,6 +210,9 @@ export class Drags {
     return true
   }
 
+  /** What was dragged is there no more. */
+  lost() { const p = this.#pan; if (p?.on) { this.#letGo(); this.grip = null } }
+
   #drop() {
     const p = this.#pan
     this.#pan = null
@@ -211,11 +220,14 @@ export class Drags {
     clearTimeout(p.waits)
     cancelAnimationFrame(p.frame)
   }
-  #end(p: Pan, phase: Phase) {
+  #letGo() {
     this.#drop()
     const root = this.#page.dom.root
     root.style.removeProperty('cursor')
     root.toggleAttribute('data-drags', false)
+  }
+  #end(p: Pan, phase: Phase) {
+    this.#letGo()
     this.#tell(p, phase)
     this.grip = null
     this.#page.poke()
@@ -248,6 +260,9 @@ export class Drags {
 
   /** What the views around it were scrolled counts as movement. */
   #tell(p: Pan, phase: Phase) {
+    if (phase === 'Start') p.carried = this.carries.start(p.uid, p.at, [p.x - p.left, p.y - p.top])
+    else if (p.carried) { if (phase === 'Move') { this.carries.move(p.at); this.#under(p) } else this.carries.end(p.at, phase === 'End') }
+    if (p.carried) return
     let [bx, by] = [0, 0]
     for (const b of p.belts) if (b.view.isConnected) { if (b.across) bx = b.view.scrollLeft - b.from; else by = b.view.scrollTop - b.from }
     const x0 = p.x - p.left, y0 = p.y - p.top, dx = p.at[0] - p.x + bx, dy = p.at[1] - p.y + by
@@ -259,13 +274,22 @@ export class Drags {
     this.#page.tell(uid, { is: 'Pan', 0: phase, 1: g })
   }
 
+  /** Near its edge what is under the pointer scrolls, and not what is around the place it came from. */
+  #under(p: Pan) {
+    const own = [...around(this.#page.dom.at.get(p.uid) ?? null, this.#page.dom.root)]
+    p.belts = [false, true].flatMap(across => {
+      const view = this.carries.view(across), was = p.belts.find(b => b.across === across)
+      return !view ? [] : was?.view === view ? [was] : [{ view, across, from: 0, free: !own.includes(view) }]
+    })
+  }
+
   /** Points a millisecond that the view goes on now, negative towards its start. Only the way the drag went, and as far as there is something. */
   #speed(p: Pan, b: Belt): number {
     const f = b.view.getBoundingClientRect(), i = b.across ? 0 : 1, at = p.at[i], began = b.across ? p.x : p.y
     const from = b.across ? f.left : f.top, room = b.across ? f.width : f.height, edge = Math.min(EDGE, room / 4), now = b.across ? b.view.scrollLeft : b.view.scrollTop
     const most = b.across ? b.view.scrollWidth - b.view.clientWidth : b.view.scrollHeight - b.view.clientHeight, above = from + edge - at, below = at - (from + room - edge)
-    if (above > 0 && at < began && now > 0) return -Math.min(above / edge, 2) * EDGE_SPEED
-    if (below > 0 && at > began && now < most) return Math.min(below / edge, 2) * EDGE_SPEED
+    if (above > 0 && (b.free || at < began) && now > 0) return -Math.min(above / edge, 2) * EDGE_SPEED
+    if (below > 0 && (b.free || at > began) && now < most) return Math.min(below / edge, 2) * EDGE_SPEED
     return 0
   }
   #roll(p: Pan) {
