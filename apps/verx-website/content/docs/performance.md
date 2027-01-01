@@ -124,6 +124,14 @@ impl ui.Component<Msg, ()> for Model {
 
 This works for timers that only change a state of the part. A timer that sends a message runs the whole view. A long list beside a lot of other content belongs into a part too: then only the list runs again while it is scrolled. What a part can do is in the [reference](/api/ui).
 
+After a message the whole view runs, and every part with it. Put `u.unless_same` around a part to leave it out while what it reads of the model is the same:
+
+```blood
+u.unless_same(m.staff) { mut u => if u.part(m, "staff") is .Some(got) { msg = .Some(got) } }
+```
+
+Inside a part, timers, lists and dialogs do not prevent this, as they do directly in `u.unless_same`. The part still runs when something happens in it. If it reads something that is not in the value, it shows what is old until Verx notices and reports the part by its name.
+
 ## Compute once
 
 Avoid sorting or filtering a large list in every render. Do it in `update` when the data changes and keep the result in the model, or use `u.kept`, which computes a value again only when its key changes.
