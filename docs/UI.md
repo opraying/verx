@@ -199,7 +199,8 @@ if u.linked_text([("继续即表示同意", "", ""), ("使用条款", "text-prim
 
 - 一段的字号可以按外面的文字算：`text-[0.875em]`，或 `text-[90%]`。盒子里也行。
 - 格子放不下很大的字时，给字号封顶：`text-[min(0.875rem,22px)]` 跟着用户选的字号变大，但不超过 22px。日历的日子就是这样写的。
-- 高度写死的一行，用户把字号调大（1.2 倍起）时让它长高：`h-9 large-text:h-auto large-text:min-h-9`；截断的字用 `truncate large-text:whitespace-normal large-text:line-clamp-none` 换行。网页上不起作用，浏览器自己放大整页。组件库的字段已经这样写了。
+- 高度写死的一行，用户把字号调大（1.2 倍起）时让它长高：`h-9 large-text:h-auto large-text:min-h-9`；截断的字用 `truncate large-text:whitespace-normal large-text:line-clamp-none` 换行。网页上也起作用：跟着浏览器设置里的默认字号，Safari 只放大文字时也算；整页放大不算，那时页面只是变窄。组件库的字段已经这样写了。
+- 网页上跟着用户字号走的字和行高写成 `rem`，写死的像素不动。应用从根元素的字号知道放大了几倍（`u.text_scale()`，`hosts/web/ui/src/size.ts`）。预先写好的页面，控件第一眼就是对的；表格和树的行高是应用算的，要等它接手才长高。在 Chrome 和 WKWebView 里量过；Firefox、安卓的 Chrome 和 iPhone 的 Safari 没有试过。
 - 去处是应用自己的字符串，框架不打开它；网址用 `Outward.open` 交给系统。`ui_editor.markdown_view` 也这样回答，只会是 `https`、`http`、`mailto`。
 - 链接断成几行时每行都能按；鼠标在上面是手形；手指可以偏出 12 点。能选中的文字拖过链接是选中，不是按。按在链接旁边算按在外面那一层。
 - Tab 走到每个链接，回车跟着去；读屏在文字之后把它们一个个读成链接。文字外面因此多一个盒子，`class` 在盒子上；每个链接是盒子里一个指针穿过去的节点，盖在它的第一行上。放不下、被截掉的链接不会得到焦点。浏览器里就是 `<a>`。

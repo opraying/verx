@@ -30,6 +30,7 @@ import { Layers } from './layers.ts'
 import { hasOwn, Owns } from './own.ts'
 import { Moves } from './moves.ts'
 import { Letters } from './letters.ts'
+import { TextSize } from './size.ts'
 import { Moors } from './moors.ts'
 import { boxIn } from './shares.ts'
 import { isNear, pageOf, Unseen } from './unseen.ts'
@@ -90,6 +91,7 @@ export class Page {
   readonly #embeds: Embeds
   readonly #ends: Ends
   readonly #chosen: Chosen
+  readonly #size: TextSize
   #watched: bigint[] = []
   #rowed: Set<bigint> = new Set()
   /** What boxes lead to, for pages that come out of them. */
@@ -210,6 +212,7 @@ export class Page {
     this.drags = new Drags(this)
     this.#gpu = new Gpu(this, () => { this.poke(); if (this.#unseen) this.#draw() })
     this.menus = new Menus(this)
+    this.#size = new TextSize(ground, () => this.poke())
     new Events(this)
     this.#chosen = new Chosen(this)
     new Files(this)
@@ -685,7 +688,7 @@ export class Page {
     const root = this.dom.root
     return {
       width: root.clientWidth, height: root.clientHeight, safe: [0, 0, this.#keyboard.high, 0], platform: { os: 'Web', kind: by_touch ? (Math.min(screen.width, screen.height) < 600 ? 'Phone' : 'Tablet') : 'Desktop', version: { major: 0n, minor: 0n, patch: 0n }, build: 0n, desk: 'Unknown' },
-      calm: matchMedia('(prefers-reduced-motion: reduce)').matches, strong: matchMedia('(prefers-contrast: more)').matches, text: 1, by_touch,
+      calm: matchMedia('(prefers-reduced-motion: reduce)').matches, strong: matchMedia('(prefers-contrast: more)').matches, text: this.#written && !this.#taken ? 1 : this.#size.times, by_touch,
       // A server does not know what the keys are called here and writes signs. They get their names as soon as the app has the page.
       keycaps: this.#written && !this.#taken || /Mac|iPhone|iPad/.test(navigator.userAgent) ? 'Signs' : 'Words',
       holding: NOBODY, screens: [], keyboard: this.#keyboard.high ? 0 : null, keys_room: null, buttons: 0, buttons_after: 0, bars: false, heads: false, sent: 0n, count: 0n,
