@@ -1,6 +1,7 @@
 // Things the user moves about, and what goes by how far they or something that scrolls are: ui/engine/host/haul.blood and follow.blood, with the numbers of ui/engine/base/drag.blood.
 // It moves what is shown and lays nothing out: an animation that stands still, on top of what the class says.
 import { calm } from './moves.ts'
+import { pulledBy } from './pulls.ts'
 import type { Page } from './page.ts'
 import { boxIn } from './shares.ts'
 import { scrollAround } from './unseen.ts'
@@ -286,8 +287,10 @@ export class Hauls {
     if (by === undefined) return 0
     if (t.lead !== 's') return this.#sledges.get(by)?.[t.lead === 'y' ? 'y' : 'x']?.value ?? 0
     const at = dom.at.get(by), e = leads(by) ? at : at?.querySelector('.scroll')
-    return !e ? 0 : e.scrollHeight <= e.clientHeight && e.scrollWidth > e.clientWidth ? e.scrollLeft : e.scrollTop
+    return !e ? 0 : e.scrollHeight <= e.clientHeight && e.scrollWidth > e.clientWidth ? e.scrollLeft : e.scrollTop - pulledBy(e)
   }
+  /** Something is pulled past its start, of which no scroll tells. */
+  moved() { this.#follow() }
   /** Shows everything where it is now. */
   #follow() {
     for (const uid of new Set([...this.#sledges.keys(), ...this.#trails.keys()])) {
@@ -315,6 +318,6 @@ export class Hauls {
 /** As `stays` of follow.blood. */
 const stays = (at: number, size: number, room: number) => Math.abs(size - room) < 0.5 ? (at > 0.5 ? 0 : 1) : size > room ? -at / (size - room) : (room - at - size) / (room - size)
 /** Shown for as long as nobody takes it back. */
-function stand(e: Element, frames: Keyframe[]): Animation { const a = e.animate(frames, { id: STANDS, duration: 1, fill: 'both' }); a.pause(); return a }
+export function stand(e: Element, frames: Keyframe[]): Animation { const a = e.animate(frames, { id: STANDS, duration: 1, fill: 'both' }); a.pause(); return a }
 /** The name of what stands still, for those who wait until everything has come to an end. */
 export const STANDS = 'stands'

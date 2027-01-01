@@ -34,11 +34,11 @@ test "what is copied can be pasted" {
 }
 ```
 
-Text that is written in Markdown, such as the answer of a model, can go there with its lists, tables and links. A mail or a document takes the HTML, and a code editor the text:
+To only copy, `todo.copy_text` in `update` is enough and needs no service. Text that is written in Markdown, such as the answer of a model, can go there with its lists, tables and links. A mail or a document takes the HTML, and a code editor the text, which has no marks of Markdown:
 
 ```blood
-let html = markdown.to_html(markdown.parse(answer))
-let _ = clipboard.Clipboard.write(clipboard.Clip { text: .Some(answer.clone()), html: .Some(html) }, false)
+let blocks = markdown.parse(answer)
+todo.copy_text(markdown.to_text(blocks), markdown.to_html(blocks))
 ```
 
 On a Mac, the entry package provides the real one:

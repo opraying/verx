@@ -20,6 +20,7 @@ import { Events } from './events.ts'
 import { Ended, type Guest } from './guest.ts'
 import type { Ground } from './ground.ts'
 import { Gpu } from './gpu.ts'
+import { Grown } from './grown.ts'
 import { Hauls } from './hauls.ts'
 import { Later, type Rest } from './rest.ts'
 import type { Turn } from './given.ts'
@@ -30,6 +31,7 @@ import { Layers } from './layers.ts'
 import { hasOwn, Owns } from './own.ts'
 import { Moves } from './moves.ts'
 import { Letters } from './letters.ts'
+import { Pulls } from './pulls.ts'
 import { TextSize } from './size.ts'
 import { Moors } from './moors.ts'
 import { boxIn } from './shares.ts'
@@ -132,6 +134,8 @@ export class Page {
   readonly drags: Drags
   readonly menus: Menus
   readonly inks: Inks
+  readonly grown: Grown
+  readonly #pulls: Pulls
   readonly #selections: Selections
   readonly #keyboard: Keyboard
   readonly history: History
@@ -184,6 +188,7 @@ export class Page {
     this.#ends = new Ends(this)
     this.#waits = new Unseen(this.dom, ground)
     this.inks = new Inks(() => this.dom.composing)
+    this.grown = new Grown(ground.ends)
     this.#selections = new Selections(ground.root)
     this.moors = new Moors(ground.root, ground.ends)
     this.#letters = new Letters(ground.ends, () => this.moors.again())
@@ -209,6 +214,7 @@ export class Page {
     this.#owns = new Owns(this, this.#belongings)
     this.layers = new Layers(this)
     this.hauls = new Hauls(this)
+    this.#pulls = new Pulls(this)
     this.#keyboard = new Keyboard(this)
     new Zooms(this)
     this.drags = new Drags(this)
@@ -566,6 +572,7 @@ export class Page {
     this.#style.put()
     this.dom.show(all)
     this.#waits.take()
+    this.grown.look(this.dom.at, specs)
     this.#letters.look(this.dom.at, specs)
     this.moors.look(this.dom.at, specs)
     this.inks.look(this.dom.at, specs, (at, look) => this.#style.worn(at, look))
@@ -578,6 +585,7 @@ export class Page {
     this.#aloud.look(this.tree, this.dom.taken)
     this.#embeds.look(this.tree)
     this.#owns.look(this.tree)
+    this.#pulls.look(this.dom.at)
     this.hauls.look(this.tree, this.#courses)
     this.drags.carries.look(this.tree)
     this.#gpu.look(this.tree, this.#easels)
@@ -605,8 +613,12 @@ export class Page {
       else this.#jobs.set(j.key, setTimeout(() => this.#ask(j.work, j.key, j.lasts, j.broke), Number(j.after) / 1e6))
     }
     for (const w of f.once) this.#ask(w, null)
+    let beside = ''
     for (const w of f.wishes) {
-      if (w.is === 'Copy') navigator.clipboard.writeText(w[0]).catch(() => {})
+      if (w.is === 'SizeLines' && !w[1].length && w[0].startsWith(COPIED_HTML)) { beside = w[0].slice(COPIED_HTML.length); continue }
+      const html = beside
+      beside = ''
+      if (w.is === 'Copy') copies(w[0], html)
       else if (w.is === 'ScrollTo') this.#asks.scrollTo(w[0], w[1], w[2])
       else if (w.is === 'ScrollToRow') this.#toRow(w[0], w[1], f.lists)
       else if (w.is === 'Select') this.#asks.select(w[0], Number(w[1]), Number(w[2]))
@@ -748,6 +760,14 @@ export function ended(why: string, on: HTMLElement) {
 }
 
 /** From right to left a browser counts below 0. */
+/** `COPIED_HTML` of guest/ui/line.blood, where it says why: what comes behind it goes along with the copy that is the very next wish. */
+const COPIED_HTML = '\u0001guest_ui copies as HTML\n'
+function copies(text: string, html: string) {
+  const plain = () => { navigator.clipboard.writeText(text).catch(() => {}) }
+  if (!html || !navigator.clipboard.write || typeof ClipboardItem === 'undefined') return plain()
+  navigator.clipboard.write([new ClipboardItem({ 'text/plain': new Blob([text], { type: 'text/plain' }), 'text/html': new Blob([html], { type: 'text/html' }) })]).catch(plain)
+}
+
 const fromStart = (e: Element, x: number) => getComputedStyle(e).direction === 'rtl' ? -x : x
 /** With the parts of a pixel that `offsetWidth` leaves out. */
 function sizeOf(e: HTMLElement): { width: number, height: number } {

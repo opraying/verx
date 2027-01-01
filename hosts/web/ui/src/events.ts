@@ -143,6 +143,7 @@ export class Events {
   }
   #input(e: Event) {
     const s = this.#at(e), t = e.target
+    this.#page.grown.typed(t)
     if (!s || this.#page.dom.composing === t) return
     if (t instanceof HTMLInputElement && t.type === 'checkbox') this.#send(s, { is: 'ChangeBool', 0: t.checked })
     else if (t instanceof HTMLInputElement && t.type === 'range') this.#send(s, { is: 'ChangeNum', 0: t.valueAsNumber })

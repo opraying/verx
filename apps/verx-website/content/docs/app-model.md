@@ -115,7 +115,7 @@ pub fn details(mut u: ui.Ui, title: str, text: str) {
 | --- | --- |
 | `todo.work.push(x)` | One piece of background work that must finish, such as saving. You define `x` as an enum |
 | `todo.cmds.push(x)` | A quick command for the main thread, handled in the entry package of the system |
-| `todo.copy_text(text)` | Copy to the clipboard |
+| `todo.copy_text(text, html)` | Copy to the clipboard. `html` may be left out: it is the same text with its formatting, for apps that take that |
 | `todo.scroll_to(…)`, `scroll_to_end(…)` | Scroll a container |
 | `todo.tone(.Dark)` | Switch to dark, light or the setting of the system |
 | `todo.quit()` | Close the app |

@@ -47,7 +47,8 @@ Blood UI 在浏览器里的那一半：`ui/`（TypeScript，跑在浏览器里�
 | 随自己的位置动（`ViewTimeline`，`u.follow_view`；Safari 26、Chrome 115 起，Firefox 没有） | 做了：没有时滚动中由脚本算，样子相同 |
 | 图片遮罩、不让选中文字 | 做了：多写一份带 `-webkit-` 的 |
 | 边写边上色（`u.stretches`，代码和 Markdown 编辑器） | 做了：`ui/src/inks.ts` 在输入框上盖一层同样的字，只显示颜色和下划线、删除线；字号、粗细和底色不显示，因为会让字移位。输入法组字时显示原来的字 |
-| 输入框随内容变高（`field-sizing`） | 没做，不做也能用 |
+| 输入框随内容变高（`u.grows`） | 做了：`ui/src/grown.ts` 量文字有几行，改 `rows`。不用 `field-sizing`：它没有最多几行，也不是每个浏览器都有 |
+| 下拉刷新（`u.pulls_down`、`ui_kit.pull_to_refresh`） | 做了：`ui/src/pulls.ts`，手指在最上面往下拉才算；鼠标和触控板拉不动，所以应用要另配一个按钮 |
 
 ### JS 补不了的，只能定底线或者明说
 
@@ -64,7 +65,6 @@ Blood UI 在浏览器里的那一半：`ui/`（TypeScript，跑在浏览器里�
 |---|---|---|
 | 后台工作原地等答案（JSPI） | Safari 27、Chrome 137、Firefox 153 | 照样能用：这一次先作废，答案到了从头重算，已有的答案直接给，不会做两遍。分很多段读的长回答会慢 |
 | 显卡画面（WebGPU） | Safari 26；Chrome 和 Firefox 要看系统和显卡 | 应用会知道没有显卡，由应用决定画什么。一帧最多 1600 万个顶点、100 万个计算组，间接绘制不行，和各系统的 guest 一样 |
-| 输入框随内容变高（`field-sizing`） | Safari 26.2、Firefox 152 | 高度不变，字多了在里面滚 |
 | 选整个文件夹 | iPhone、iPad 要 18.4 | 只能选文件 |
 | 挪动元素时里面的状态不丢（`moveBefore`） | Chrome 133、Firefox 144，Safari 没有 | 用普通的办法挪，里面的影片和嵌入的网页可能重新开始；正在用的那一个（焦点在里面）不动，别的让开，所以焦点和写了一半的字都在 |
 | 系统的分享菜单 | Firefox 没有 | 应用得到“没有”的回答 |
