@@ -43,16 +43,30 @@ def build(keep):
 DECLARES = ('Program.show_in', 'Program.show_part', 'Ui.list_rows')
 
 
-def check(rows):
+# So much more may the frame with the most work do than the one in the middle of those where other rows come. All of a page is ten times as much and more.
+MOST = 2
+
+
+def check(rows, data):
     def ran(what):
         names = [' '.join(r[3:]) for r in rows if r[0] == what]
         return {d for d in DECLARES for n in names if re.search(rf'\.{re.escape(d)}[_$]', n)}
 
-    # Where other rows come they all run. If not, they have other names by now, and nothing was looked at.
-    if ran('new') != set(DECLARES):
-        return f'of {", ".join(DECLARES)} only {", ".join(sorted(ran("new"))) or "none"} ran where other rows came: do they have other names now?'
+    gone = [d for d in DECLARES if f'.{d}'.encode() not in data]
+    if gone:
+        return f'the guest has no {", ".join(gone)}: do they have other names now?'
+    # Where other rows come the part with the list is declared, and if not, nothing was looked at.
+    if not {'Program.show_part', 'Ui.list_rows'} <= ran('new'):
+        return 'no rows were declared where other rows came'
+    if 'Program.show_in' in ran('new'):
+        return 'all of the page was declared while a part of it was scrolled'
     if ran('same'):
         return f'{", ".join(sorted(ran("same")))} ran in frames that needed no other rows'
+    frames = [r for r in rows if r[0] == 'frame']
+    usual = statistics.median(int(r[5]) for r in frames if r[4] == 'true')
+    most = max(frames, key=lambda r: int(r[5]))
+    if int(most[5]) > MOST * usual:
+        return f'frame {most[1]} did {int(most[5]) / usual:.1f} times the work of a usual one with other rows, and may do {MOST} times: {" ".join(most[8:])}'
     return ''
 
 
@@ -62,7 +76,7 @@ def main():
     p.add_argument('--step', default='15')
     p.add_argument('--frames', default='300')
     p.add_argument('--keep', default=f'{ROOT}/.scratch/guest_scroll')
-    p.add_argument('--check', action='store_true', help='only whether a frame that needs no other rows declares something again: that is wrong, however long it takes')
+    p.add_argument('--check', action='store_true', help='only whether a frame that needs no other rows declares something again, or one does far more than the others: that is wrong, however long it takes')
     p.add_argument('--no-build', action='store_true', help='what was built the last time')
     a = p.parse_args()
     os.makedirs(a.keep, exist_ok=True)
@@ -73,15 +87,16 @@ def main():
         f.write(said)
     rows = [l.split() for l in said.splitlines()]
     if a.check:
-        wrong = check(rows)
-        print(wrong or 'a frame that needs no other rows declares nothing')
+        with open(f'{a.keep}/named.wasm', 'rb') as f:
+            wrong = check(rows, f.read())
+        print(wrong or f'a frame that needs no other rows declares nothing, and none does more than {MOST} times the work of a usual one')
         sys.exit(1 if wrong else 0)
     for new in ('false', 'true'):
         some = [r for r in rows if r[0] == 'frame' and r[4] == new]
         if some:
             ns = sorted(int(r[3]) / 1e6 for r in some)
             print(f"{'other rows' if new == 'true' else 'same rows'}: {len(some)} frames, the guest {statistics.median(ns):.2f} ms in the middle, {ns[int(len(ns) * .95)]:.2f} at 95 %, asked {statistics.mean(int(r[2]) for r in some):.2f} times")
-    for what in ('same', 'new'):
+    for what in ('same', 'new', 'heavy'):
         mine = [(float(r[1]), float(r[2]), ' '.join(r[3:])) for r in rows if r[0] == what]
         by = collections.Counter()
         for own, _, name in mine:

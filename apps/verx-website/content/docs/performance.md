@@ -90,6 +90,38 @@ Everything the part reads must be in that value. If a row also shows whether it 
 
 Do not use it everywhere: comparing costs something too. It helps for many similar rows, and for parts with a lot of content.
 
+## Keep what moves apart
+
+A card that changes by itself, such as a clock, a progress bar or a table of live readings, makes the whole view run each time. Put it into a part with `u.part`, and the rest of the page stays as it is:
+
+```blood whole
+namespace moves_apart
+
+pub struct Model {}
+pub enum Msg {}
+
+impl ui.Component<Msg, ()> for Model {
+    fn view(m: Model, mut u: ui.Ui) -> Option<Msg> {
+        u.text("Everything else on the page", "text-sm")
+        u.part(m, "clock")
+    }
+
+    fn part(_m: Model, mut u: ui.Ui, name: str) -> Option<Msg> {
+        if name == "clock" {
+            u.with_state(0u64) { mut u, mut seconds =>
+                if u.every(1000) { seconds += 1 }
+                u.text("Open for $seconds s", "text-sm tabular-nums")
+            }
+        }
+        .None
+    }
+
+    fn update(mut _m: Model, move msg: Msg, mut _todo: ui_host.Todo<()>) { match msg {} }
+}
+```
+
+This works for timers that only change a state of the part. A timer that sends a message runs the whole view. A long list beside a lot of other content belongs into a part too: then only the list runs again while it is scrolled. What a part can do is in the [reference](/api/ui).
+
 ## Compute once
 
 Avoid sorting or filtering a large list in every render. Do it in `update` when the data changes and keep the result in the model, or use `u.kept`, which computes a value again only when its key changes.
