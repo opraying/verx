@@ -178,7 +178,7 @@ export class Drags {
     if (!p.on) {
       const { axis, threshold } = p.lifted ? { axis: 'Any', threshold: 0 } as const : p.grip, [x, y] = [Math.abs(dx), Math.abs(dy)]
       if (!(axis === 'Any' ? Math.hypot(dx, dy) >= threshold : axis === 'Horizontal' ? x >= threshold && x > y : y >= threshold && y > x)) return true
-      this.#start(p)
+      this.#start(p, [e.clientX, e.clientY])
       if (this.#pan !== p) return true
     }
     p.at = [e.clientX, e.clientY]
@@ -250,7 +250,8 @@ export class Drags {
     if (navigator.userActivation?.hasBeenActive) navigator.vibrate?.(8)
     this.#start(p)
   }
-  #start(p: Pan) {
+  /** `at`: how far it went until it was one, which an app hears with the start, to tell its way. */
+  #start(p: Pan, at: [number, number] = [p.x, p.y]) {
     p.on = true
     this.grip = p.uid
     const root = this.#page.dom.root
@@ -258,7 +259,7 @@ export class Drags {
     // The pointer is the page's from here on, so its look is too.
     if (p.cursor !== 'auto') root.style.cursor = p.cursor
     root.toggleAttribute('data-drags', true)
-    p.at = [p.x, p.y]
+    p.at = at
     p.beyond = Beyond.of(this.#page, this.#page.dom.at.get(p.uid))
     this.#tell(p, 'Start')
   }

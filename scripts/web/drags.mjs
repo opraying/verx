@@ -295,6 +295,15 @@ const tests = {
     await touch([x, y], [x, y + 30]); await sleep(300)
     assert.ok(await js(list + '.scrollTop') < far); assert.equal(await js(said), '11 messages')
   }),
+  'a finger turns a large picture to the side, and pulls it away downwards': fingers(async () => {
+    await go('photos', 'Photos')
+    const large = "document.querySelector('[role=dialog]')", which = large + "?.innerText.match(/(\\d+) \\/ \\d+/)?.[1]", swipe = async (x, y) => { await touch([450, 300], [450 + x, 300 + y]); await sleep(700) }
+    await js("document.querySelector('#app [aria-label=\"Picture 2\"]').click()"); await until(which + " === '2'"); await sleep(600)
+    await swipe(-350, 10); assert.equal(await js(which), '3')
+    await swipe(350, 10); assert.equal(await js(which), '2')
+    await swipe(0, 60); assert.equal(await js(which), '2', 'a little is not enough')
+    await swipe(0, 450); assert(await js(large + ' === null'), 'more than half of its height is')
+  }, { width: 900, height: 800 }),
   'two fingers make a chart larger, and one on what does not scroll does not move the page about': fingers(async () => {
     await go('command', 'Command')
     await js("window.kept = []; addEventListener('touchmove', e => kept.push(e.defaultPrevented)); 0")
