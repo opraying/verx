@@ -169,6 +169,36 @@ pub fn card(mut u: ui.Ui) {
 
 [Motion](/docs/motion) shows how the card continues with the speed of the hand when it is released.
 
+## A sheet that rests at several heights
+
+Give the window `stops`, and say with `u.window_stop` which one it is at:
+
+```blood whole
+namespace places
+
+@derive(bind.Pack)
+struct Shown { open: bool = false, stop: u64 = 0 }
+
+pub fn places(mut u: ui.Ui, names: [str]) {
+    u.with_state(Shown {}) { mut u, mut s =>
+        if ui_kit.button(mut u, ui_kit.Button { label: "Places" }) { s.open = true }
+        let look = ui_host.WindowLook { title: "Places", width: 390.0, attached: true, stops: [0.3, 0.6, 1.0] }
+        let done = u.drawer(s.open, look, "flex-col bg-background") { mut u =>
+            if u.window_stop(s.stop) is .Some(at) { s.stop = at }
+            u.scroll("w-full flex-1 min-h-0") { mut u =>
+                u.col("w-full") { mut u => for name in names { u.item(name) { mut u => u.text(name, "p-3 shrink-0") } } }
+            }
+            u.row("w-full h-12 shrink-0 px-4 items-center") { mut u => u.text("${names.len()} places", "") }
+        }
+        if done { s.open = false }
+    }
+}
+```
+
+The user drags it on iPhone, iPad and Android, and `window_stop` returns the new stop once the sheet rests there. If you do not keep it, the sheet goes back. To move the sheet yourself, pass another number. What is at the lower edge, such as the last row here, stays there at each height. While a finger drags the sheet on Android it is out of sight.
+
+On other systems the window opens with the height of the stop, and the user cannot drag it from one to the other.
+
 ## Draw by hand
 
 With `threshold: 0.0` a line begins where the finger or pen touches, and every point of a fast stroke arrives. Keep the lines, and take the last one away at `.Cancel`:
