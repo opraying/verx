@@ -31,6 +31,12 @@ A cell is copied as it is written. A spreadsheet takes one that begins with `=`,
 
 Set the same `over` on columns beside each other, such as `"Address"` for the street and the town.
 
+## Many rows
+
+Sorting and filtering go through all rows, and the view runs after every event. From about a thousand rows on, set `version` to a text that changes whenever the rows change. The table then sorts again only when it has to.
+
+If a server sorts, filters and pages the rows, pass only its page and the `total`. `TableState.answer` makes such a page: call it on the server, not in the view.
+
 ## More rows than fit in memory
 
 With `fetched` you pass only a part of the rows and the `total`. The table answers `.Wanted(from, to)` when the user scrolls to rows that are missing. `rows_fetched` adds the new rows.
