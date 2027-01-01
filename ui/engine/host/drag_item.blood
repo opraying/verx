@@ -1,0 +1,183 @@
+/// Things that are dragged from one node to another: `Ui.drag_item` and `Ui.drop_target`.
+namespace ui_host
+
+/// What is dragged. The words are the app's own: what kind of thing it is, and which one.
+@derive(Eq, Show)
+pub struct DragItem { pub kind: str, pub id: str = "" }
+
+/// What happens at a `Ui.drop_target`. Positions are from its top left corner.
+@derive(Eq, Show)
+pub enum DropStep { Over(f64, f64), Left, Dropped(DragItem, f64, f64) }
+
+/// The name of the event for the node that is dragged: "start" or "end".
+pub const DRAG_STEP: str = "drag_step"
+/// The name of the event for a target: "over" with the position, "left", or "dropped" with the position, the kind and the id.
+pub const DROP_STEP: str = "drop_step"
+
+/// Encodes the item as the value of `DRAG_ITEM`.
+pub fn DragItem.written(i: DragItem) -> str { "${i.kind.replace("\n", " ")}\n${i.id}" }
+
+/// Decodes `DragItem.written`.
+pub fn DragItem.read(text: str) -> Option<DragItem> {
+    let parts: Vec<str> = [p.clone() for p in text.split("\n")]
+    if parts.len() < 2 { return .None }
+    let kind = parts[0].clone()
+    let id = text[kind.len() + 1..text.len()].clone()
+    .Some(DragItem { kind, id })
+}
+
+/// Whether the event says that the current node begins to be dragged, or that this is over.
+pub fn drag_step(event: ui_core.HostEvent) -> Option<bool> {
+    if event is .Custom(name, args) && name == DRAG_STEP && args.len() == 1 && args[0] is .Str(how) { .Some(how == "start") } else { .None }
+}
+
+/// Decodes the event, or returns `.None` for another one.
+pub fn DropStep.read(event: ui_core.HostEvent) -> Option<DropStep> {
+    let .Custom(name, args) = event else { return .None }
+    if name != DROP_STEP || args.is_empty() { return .None }
+    let .Str(how) = args[0] else { return .None }
+    if how == "left" { return .Some(.Left) }
+    if args.len() < 3 { return .None }
+    let .Num(x) = args[1] else { return .None }
+    let .Num(y) = args[2] else { return .None }
+    if how == "over" { return .Some(.Over(x, y)) }
+    if how != "dropped" || args.len() != 5 { return .None }
+    let .Str(kind) = args[3] else { return .None }
+    let .Str(id) = args[4] else { return .None }
+    .Some(.Dropped(DragItem { kind: kind.clone(), id: id.clone() }, x, y))
+}
+
+/// How a node takes what is dropped, as the number in `DROP_TARGET`.
+@derive(Copy, Eq)
+enum Takes { Nothing, Drops, Moves }
+
+fn takes_of(n: i64) -> Takes { match n { 1 => .Drops, 2 => .Moves, _ => .Nothing } }
+
+/// Something is on its way.
+struct Carrying {
+    item: DragItem
+    from: Spot
+    surface: u32
+    /// Where the pointer is on the surface.
+    x: f64
+    y: f64
+    /// Where in its box it was taken.
+    dx: f64
+    dy: f64
+    over: Option<Spot> = .None
+    /// The targets do not know of it before the app was shown with it.
+    fresh: bool = true
+}
+
+/// Where the picture of it goes: on this surface, its top left corner there.
+@derive(Copy)
+struct ItemPlace { surface: u32, x: f64, y: f64 }
+
+/// The innermost of `spots` that takes it. What is dragged, and what is in it, does not.
+fn Window.taker_at<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>, c: Carrying) -> Option<Spot> {
+    let spots = w.spots(c.surface, c.x, c.y)
+    let first: u64 = 0
+    for i in 0..spots.len() { if spots[i] == c.from { first = i + 1 } }
+    for i in first..spots.len() {
+        let n = spots[i].node
+        if w.scene.nodes[n.to_u64()].takes != .Nothing && !w.scene.is_disabled(n) { return .Some(spots[i]) }
+    }
+    .None
+}
+
+/// Report a phase of the drag, if `who` is an item: where the pointer is, and where in `who` it went down. Returns whether it is one; then it hears of no movement.
+fn Window.carry_item<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, who: Spot, surface: u32, phase: ui_core.PanPhase, at: (f64, f64), pressed: (f64, f64)) -> bool {
+    let (x, y) = at
+    if phase == .Start {
+        let .Some(item) = w.scene.nodes[who.node.to_u64()].item.clone() else { return false }
+        let (dx, dy) = pressed
+        w.scene.shade = .Some(ItemPlace { surface, x: x - dx, y: y - dy })
+        w.carrying = .Some(Carrying { item, from: who, surface, x, y, dx, dy })
+        let _ = w.event(who.node, .Custom(DRAG_STEP.clone(), [.Str("start")]))
+        return true
+    }
+    let .Some(c) = move std.mem.replace(mut w.carrying, .None) else { return false }
+    if c.from != who { w.carrying = .Some(move c); return false }
+    if phase == .Move {
+        c.x = x
+        c.y = y
+        w.scene.shade = .Some(ItemPlace { surface, x: x - c.dx, y: y - c.dy })
+        w.scene.trail()
+        w.led = true
+        let waits = c.fresh
+        w.carrying = .Some(move c)
+        if !waits { w.seek_target(false) }
+        w.take_belts()
+        return true
+    }
+    w.scene.shade = .None
+    let to: Option<Spot> = if phase == .End { c.x = x; c.y = y; w.taker_at(c) } else { .None }
+    if c.over is .Some(was) && c.over != to && w.alive(was) { let _ = w.event(was.node, .Custom(DROP_STEP.clone(), [.Str("left")])) }
+    if to is .Some(t) {
+        let (px, py) = w.scene.within(t.node, x, y)
+        let _ = w.event(t.node, .Custom(DROP_STEP.clone(), [.Str("dropped"), .Num(px), .Num(py), .Str(c.item.kind.clone()), .Str(c.item.id.clone())]))
+    }
+    if w.alive(who) { let _ = w.event(who.node, .Custom(DRAG_STEP.clone(), [.Str("end")])) }
+    true
+}
+
+/// Tell the target under the pointer, and the one that it left.
+fn Window.seek_target<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, first: bool) {
+    let .Some(c) = move std.mem.replace(mut w.carrying, .None) else { return }
+    if first { c.fresh = false }
+    let was = c.over
+    let now = w.taker_at(c)
+    c.over = now
+    let (x, y) = (c.x, c.y)
+    w.carrying = .Some(move c)
+    if was is .Some(s) && was != now && w.alive(s) { let _ = w.event(s.node, .Custom(DROP_STEP.clone(), [.Str("left")])) }
+    let .Some(s) = now else { return }
+    if was == now && w.scene.nodes[s.node.to_u64()].takes != .Moves { return }
+    let (px, py) = w.scene.within(s.node, x, y)
+    let _ = w.event(s.node, .Custom(DROP_STEP.clone(), [.Str("over"), .Num(px), .Num(py)]))
+}
+
+/// What is under the pointer scrolls when it is near an edge of that, and not only what is around the place it came from.
+fn Window.take_belts<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) {
+    let .Some(c) = w.carrying else { return }
+    let (from, x, y) = (c.from.node, c.x, c.y)
+    let spots = w.spots(c.surface, x, y)
+    let around = w.scene.path(from)
+    let found: Vec<Option<Spot>> = [.None, .None]
+    for s in spots {
+        let v = w.scene.nodes[s.node.to_u64()]
+        if !(v.kind is .Scroll) { continue }
+        if found[0] is .None && v.down && v.content.height > v.frame.height { found[0] = .Some(s) }
+        if found[1] is .None && v.across && v.content.width > v.frame.width { found[1] = .Some(s) }
+    }
+    let now = w.now
+    let .Some(d) = move std.mem.replace(mut w.drag, .None) else { return }
+    for across in [false, true] {
+        let to = found[if across { 1 } else { 0 }]
+        let was = d.belt_of(across)
+        if was is .Some(b) && to is .Some(t) && t == b.view { continue }
+        let next: Option<Belt> = match to { .Some(view) => .Some(Belt { view, from: 0.0, moved: now, free: !around.contains(view.node) }), .None => .None }
+        if across { d.aside = next } else { d.belt = next }
+    }
+    w.drag = .Some(move d)
+}
+
+/// After the app was shown: the targets know by now what is coming, and what was dragged may be gone.
+fn Window.tell_item<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) {
+    let (gone, fresh) = match w.carrying { .Some(c) => (!w.alive(c.from) || w.scene.nodes[c.from.node.to_u64()].item is .None, c.fresh), .None => (false, false) }
+    if gone { w.lose_item() } else if fresh { w.seek_target(true) }
+}
+
+/// Nobody is left to hear of the end but the target.
+fn Window.lose_item<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) {
+    let .Some(c) = move std.mem.replace(mut w.carrying, .None) else { return }
+    w.scene.shade = .None
+    w.drag = .None
+    if c.over is .Some(s) && w.alive(s) { let _ = w.event(s.node, .Custom(DROP_STEP.clone(), [.Str("left")])) }
+}
+
+fn Scene.set_drag_image(mut s: Scene, node: u32, on: bool) {
+    s.nodes[node.to_u64()].shades = on
+    if !s.trailing.contains(node) { s.trailing.push(node) }
+    s.unstack(node)
+}

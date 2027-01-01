@@ -36,6 +36,8 @@ export class Events {
   /** Where the pointer was last said to be on those that asked. */
   #points = new Map<bigint, [number, number]>()
   #menuKey = false
+  /** A field gets the focus back at once. */
+  #ending = false
   /** A drag does not press what it ends on. */
   #dragged = false
 
@@ -238,9 +240,22 @@ export class Events {
     if (isField(e.target)) return
     const s = this.#at(e)
     const button = s && this.#page.nodes(s.uid!).find(n => n.kind === 'button' || n.kind === 'row_button' || n.kind === 'segmented')
-    if (button && button.props.focus_on_press !== true) e.preventDefault()
+    if (!button || button.props.focus_on_press === true) return
+    e.preventDefault()
+    this.#endWord()
+  }
+  /**
+   * A word that an input method is in the middle of is taken as it stands, as where the focus goes away: what the button does is done with it, and no browser
+   * ends it as long as the field has the focus. That is why the field is without it for a moment, of which nobody hears.
+   */
+  #endWord() {
+    const field = this.#page.dom.composing
+    if (!(field instanceof HTMLElement)) return
+    this.#ending = true
+    try { field.blur(); field.focus({ preventScroll: true }) } finally { this.#ending = false }
   }
   #focus(e: FocusEvent, on: boolean) {
+    if (this.#ending) return
     const s = this.#at(e)
     if (this.#page.layers.passes(e.target, on) || !s) return
     if (on) { this.#page.layers.went(s.uid!); this.#page.enters(e.target as Element, s.uid!) }

@@ -34,6 +34,13 @@ test "what is copied can be pasted" {
 }
 ```
 
+Text that is written in Markdown, such as the answer of a model, can go there with its lists, tables and links. A mail or a document takes the HTML, and a code editor the text:
+
+```blood
+let html = markdown.to_html(markdown.parse(answer))
+let _ = clipboard.Clipboard.write(clipboard.Clip { text: .Some(answer.clone()), html: .Some(html) }, false)
+```
+
 On a Mac, the entry package provides the real one:
 
 ```blood

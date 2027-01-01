@@ -504,6 +504,9 @@ const tests = {
     await select('First', 2, 'last', 4)
     const [all, html] = await copy()
     assert.equal(all, [above, ...rows(0, 1200), 'last'].join('\n')); assert(html.includes('<br>row 699<br><strong>row 700</strong><br>row 701<br>'))
+    // Entries with a sign before them, two of them further in.
+    await select('last', 0, 'Go', 2)
+    assert.deepEqual(await copy(), ['last\n1. Take\n• boots\n• a map\n2. Go', '<p>last</p><ol><li>Take<ul><li>boots</li><li>a map</li></ul></li><li>Go</li></ol>'])
     // By hand, from a row that goes out of sight to one that is not there yet.
     const list = named('Lines'), r = await box(list), drag = async (y, to, far) => {
       await b.mouse('mousePressed', r.x + 1, r.y + y); await b.mouse('mouseReleased', r.x + 1, r.y + y); await sleep(600)
