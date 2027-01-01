@@ -168,7 +168,7 @@ database_sqlite.Options { plugins: [database_sqlite.Plugin { run: Vec0.plugin() 
   | Mac 自带的磁盘 | 中位数 0.01 毫秒 | 中位数 0.07 毫秒 | 中位数 5.4 到 6.4 毫秒，平均 7.7 到 9.1 毫秒 |
 
   Mac 上 `full` 这么快，是因为 macOS 的 `fsync` 不等磁盘自己的缓存写完；Mac 上要防断电得两句都写。同时只有一个事务，所以这也是每秒能提交几次的上限。真的服务器的磁盘没有量过，也没有真的断过电。
-- `query_as`、`query_one` 这些只读。会写又要返回行的语句用 `returning_one`、`returning_opt`、`returning_all`，否则是 `sql.Error.Usage`，内存里的数据库也一样。事务里不管这个。
+- `query_as`、`query_one` 这些只读。会写又要返回行的语句用 `returning_one`、`returning_opt`、`returning_all`，否则是 `sql.Error.Usage`，内存里的数据库也一样。`explain` 不执行，所以后面跟什么语句都算只读。事务里不管这个。
 - 带 `returning` 的语句，如果返回的文本不是 UTF-8，会报 `Decode`，但写入已经生效。
 - C 直接读写文件，所以这个包没有申报 `.Fs`；要用它，得写 `allow_ffi: true`。
 
