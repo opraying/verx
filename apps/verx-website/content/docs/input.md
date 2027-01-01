@@ -38,9 +38,11 @@ pub fn tile(mut u: ui.Ui, title: str, detail: str) -> bool {
 
 ## Let the user select text
 
-Add `select-text` to a text, or to the box around several. The user can then select and copy it with what the system has for that. A selection goes from one text into the next in a box that says `select-text`; on Android each text is selected by itself. `select-none` takes it back for a part. Without either class, text can be selected in a browser and nowhere else. The title of a button can never be selected.
+Add `select-text` to a text, or to the box around several. The user can then select and copy it with what the system has for that. A selection goes from one text into the next in a box that says `select-text`. `select-none` takes it back for a part. Without either class, text can be selected in a browser and nowhere else. The title of a button can never be selected.
 
 On iPhone and iPad a long press on such a text selects a word. Where the text, or what it is in, has a `u.context_menu`, the long press opens that menu, and two taps select a word. Not everybody finds the two taps, so put Copy in the menu yourself, as for the messages of a chat. A tap elsewhere lets go of what is selected.
+
+On Android a long press or two taps select a word, and the grips, the magnifier and the bar with Copy and Select all are those of the system. In a box that says `select-text`, the bar has no Share, Translate, search or other entries of the system and of other apps. Put `select-text` on a single text itself to have them; its selection then stays in that text. Going back lets go of what is selected before it leaves the page.
 
 To do something with what the user selected, such as quoting it in a reply, ask the box with `u.text_selected()`:
 
@@ -49,7 +51,7 @@ u.col("relative select-text") { mut u => for m in messages { u.text(m.text, "") 
 if u.text_selected() is .Some(s) { msg = .Some(.Picked(s)) }
 ```
 
-It reports once the user is done, with the `text`, where it is in the box, and in a `u.list` the keys of the rows it begins and ends in. When nothing is selected any more, it reports once more with an empty `text`. To show a button beside the text, put it into the box, `absolute` at `x` and `y`, with `select-none`. In a list, put it into the row `from_row` or `to_row`. On iPhone and iPad the system shows its own menu there, so put your button elsewhere, such as at the lower edge of the screen. Android does not report it yet.
+It reports once the user is done, with the `text`, where it is in the box, and in a `u.list` the keys of the rows it begins and ends in. When nothing is selected any more, it reports once more with an empty `text`. To show a button beside the text, put it into the box, `absolute` at `x` and `y`, with `select-none`. In a list, put it into the row `from_row` or `to_row`. On iPhone and iPad the system shows its own menu there, so put your button elsewhere, such as at the lower edge of the screen. Android shows its bar there too.
 
 To add your own entries to the menu for selected text, write `u.selection_menu` after the box:
 
@@ -67,11 +69,13 @@ A right click on the selected text opens this menu, and a right click elsewhere 
 | Mac, Linux, Windows | after Copy | shown | like any other |
 | Web page, with a mouse | after Copy | shown | in red |
 | Web page, with a finger | not shown | | |
-| Android | not shown yet | | |
+| Android | after Copy and Select all | not shown | like any other |
 
 On iPhone and iPad the menu begins as a bar, and an arrow opens the entries that do not fit. A check mark is seen only in there.
 
-A web page cannot add to the menu of the browser, so a menu with Copy and your entries opens instead of it. Search, Translate and the other entries of the browser are missing there. In Firefox, Shift and a right click always open the menu of the browser. For fingers in a browser and for Android, offer the same in another way, such as with a button that `text_selected` shows.
+The bar on Android has your plain entries while all of them are plain. If one is a submenu, a separator, has a check mark or is turned off, all of them open from "More" at its end, which Android writes in the user's language.
+
+A web page cannot add to the menu of the browser, so a menu with Copy and your entries opens instead of it. Search, Translate and the other entries of the browser are missing there. In Firefox, Shift and a right click always open the menu of the browser. For fingers in a browser, offer the same in another way, such as with a button that `text_selected` shows.
 
 ## Add keyboard shortcuts
 
