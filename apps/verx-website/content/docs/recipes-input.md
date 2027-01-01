@@ -242,7 +242,7 @@ pub fn places(mut u: ui.Ui, names: [str]) {
 }
 ```
 
-The user drags it on iPhone, iPad and Android, and `window_stop` returns the new stop once the sheet rests there. If you do not keep it, the sheet goes back. To move the sheet yourself, pass another number. What is at the lower edge, such as the last row here, stays there at each height, also while the sheet moves.
+The user drags it on iPhone, iPad and Android, and `window_stop` returns the new stop once the sheet rests there. Call it before anything else in the body: it is about the node it is called in, and in another than the sheet it is reported as a problem. If you do not keep it, the sheet goes back. To move the sheet yourself, pass another number. What is at the lower edge, such as the last row here, stays there at each height, also while the sheet moves.
 
 On other systems the window opens with the height of the stop, and the user cannot drag it from one to the other.
 
