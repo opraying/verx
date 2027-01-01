@@ -423,7 +423,7 @@ fn first_activity() -> jni.Ref needs { Kit, std.sys.Stdio } {
     }
 }
 
-pub fn all_live() needs { Kit, std.sys.Stdio } {
+pub fn all_live() needs { Kit, std.sys.Stdio, std.tasks.Tasks } {
     let raw = first_activity()
     provide { Here(raw), Count } {
 CALLS
@@ -450,7 +450,7 @@ LIVE_PACKAGE = '''Package {
 LIVE_MAIN = '''namespace live_ui
 
 @export("app_main")
-pub fn app_main() -> i32 { provide { ui_android.Kit, std.sys.Host } { ui_android.all_live() }; 0 }
+pub fn app_main() -> i32 { provide { ui_android.Kit, std.sys.Host, std.tasks.PoolTasks } { ui_android.all_live() }; 0 }
 '''
 
 
@@ -462,7 +462,7 @@ def tests_to_functions(package, only, walk=None):
 
     def head(title, _):
         names.append((title, os.path.basename(path)))
-        return f"fn run_{len(names)}() needs {{ Kit, std.sys.Stdio, Phone, Tally }} {{"
+        return f"fn run_{len(names)}() needs {{ Kit, std.sys.Stdio, std.tasks.Tasks, Phone, Tally }} {{"
     paths = sorted(glob.glob(os.path.join(WS, home, "live", "*.blood")))
     if walk:
         paths.append(os.path.join(ROOT, "scripts", "android", "walk.blood"))
