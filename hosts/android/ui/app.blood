@@ -56,6 +56,11 @@ struct Desk { here: platform.Platform = platform.Platform { os: .Android, kind: 
     mouse: Option<(u32, f64, f64)> = .None
     shape: str = "default"
     back: Retreat = Retreat {}
+    /// What is selected across texts was so far when it was shown last, and whether the user is offered something for it.
+    chosen: Option<((u32, u64), (u32, u64))> = .None
+    offers: bool = false
+    /// The magnifier is to look again in so many frames.
+    looks: u32 = 0
     /// The page the user is on, and who was heard on those before.
     listening: Listening = Listening {}
 }
@@ -76,6 +81,11 @@ struct Finger {
     held: bool = false
     /// The app drags something with it, and Android's views do not hear of it.
     taken: bool = false
+    /// It rested on a text, and selects across texts from there.
+    leads: bool = false
+    /// It leads one of the grips, and is so far beside the letters; and where it is among them.
+    holds: Option<(f64, f64)> = .None
+    aims: Option<f64> = .None
     /// How it is held, if it is a pen.
     pen: Option<ui_host.Stylus> = .None
     /// A tap soon after another one close by is the second of a double tap.
@@ -216,6 +226,7 @@ fn present<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Wind
     while perform_all(mut app, perform) { fit(mut app, at); app.render() }
     look_at_screens(mut app, mut at)
     if app.needs_render() { app.render() }
+    grips(app, mut at)
     if at.instead is .None { at.typed = app.scene.focused() is .Some(_) }
     let other = heeds_keys(app, mut at)
     if gives_up(mut at, clock().to_f64()) || other { fit(mut app, at); app.render() }
@@ -278,7 +289,7 @@ fn plays<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window
 fn rest<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Desk) needs { Kit, ui_host.Platform, Views } {
     if !at.activity { return }
     at.back.heed(app.scene)
-    if !at.asked && (Views.is_playing() || Views.has_new_easel() || ui_host.Platform.gpu_plays() || app.scene.is_going() || at.hand.is_rolling() || at.tug is .Some(_) || (at.haul is .Some(g) && g.freed is .Some(_) && g.hand is .Some(_)) || at.slides is .Some(_) || (at.coasts is .Some(_) && at.finger.first is .None)) {
+    if !at.asked && (Views.is_playing() || Views.has_new_easel() || ui_host.Platform.gpu_plays() || app.scene.is_going() || at.hand.is_rolling() || at.tug is .Some(_) || (at.haul is .Some(g) && g.freed is .Some(_) && g.hand is .Some(_)) || at.slides is .Some(_) || at.looks > 0 || (at.coasts is .Some(_) && at.finger.first is .None)) {
         at.asked = true
         let c = android.view.Choreographer.instance()
         c.get().post_frame_callback(jni.Handle.wrap<android.view.ChoreographerFrameCallback>(at.beat))
@@ -342,7 +353,7 @@ fn take<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<
             if width > 0 && height > 0 { at.width = width; at.height = height; at.new_screens = true; wake() }
         }
         INSET => { let was = (at.edges.bottom, at.bar); at.clear_of(android.view.View.on_apply_window_insets_from(signal)); at.heads(was); Views.ride_to(at.low()); wake() }
-        FRAME => { at.asked = false; at.idle += 1; plays(mut app, android.view.ChoreographerFrameCallback.do_frame_from(signal).to_f64() / 1.0e9); at.hand.run(mut app, clock().to_f64()); settles(mut at, clock().to_f64()); runs_on(mut at, clock().to_f64()); slides_on(mut at, clock().to_f64()) }
+        FRAME => { at.asked = false; at.idle += 1; if at.looks > 0 { at.looks -= 1 }; plays(mut app, android.view.ChoreographerFrameCallback.do_frame_from(signal).to_f64() / 1.0e9); at.hand.run(mut app, clock().to_f64()); settles(mut at, clock().to_f64()); runs_on(mut at, clock().to_f64()); slides_on(mut at, clock().to_f64()) }
         RUNG => { at.alarm = .None; splashes(mut at); at.hand.run(mut app, clock().to_f64()) }
         WOKEN => if signal.token / KINDS == SHORT.to_u64() {
             // `TRIM_MEMORY_RUNNING_LOW` and all that is worse, and that the app is not seen any more.
@@ -363,6 +374,8 @@ fn take<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<
         AIMED => at.aim = aim_of(android.app.Activity.dispatch_touch_event_from(signal))
         AIMED_ABOVE => at.aim = aim_of(android.app.Activity.dispatch_generic_motion_event_from(signal))
         KEYED => { let e = android.app.Activity.dispatch_key_event_from(signal); if Views.pad_key(e) || key_down(mut app, e) { signal.answer(.bool(true)) } }
+        BAR_PICKED => picks(mut app, mut at, signal)
+        BAR_ENDED => if Views.bar_ended(signal) { at.offers = false }
         BACK => { at.away = at.instead is .Some(_); if backs(mut app, mut at.back) { signal.done() } }
         LEANS => {
             let e = android.window.OnBackAnimationCallback.on_back_progressed_from(signal)
@@ -553,11 +566,25 @@ fn edges_of(i: android.view.WindowInsets, density: f64) -> taffy.Edges needs { K
 
 /// A finger that rested long enough opens the context menu there, or lifts what is under it. What it pressed is not pressed then.
 fn ask<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window<A, Msg, Cmd, Work>, mut at: Desk, now: f64) needs { Kit, ui_host.Platform, Views } {
-    let .Some((_, _, since)) = at.finger.resting else { return }
+    let .Some((x, y, since)) = at.finger.resting else { return }
     if now < since + at.long { return }
     at.finger.resting = .None
     app.note(now, ui_host.Held { pen: at.finger.pen })
-    if !at.hand.rested(mut app) { return }
+    if !at.hand.rested(mut app) {
+        if !app.ask_text(at.finger.surface, x, y) { return }
+        at.hand.gone(mut app)
+        at.finger.leads = true
+        at.offers = false
+        at.finger.held = true
+        at.finger.taken = true
+        Views.take_finger()
+        Views.unselect()
+        Views.knock()
+        // As a mouse that pressed twice: the word there, and more words where it goes.
+        app.note(now, ui_host.Held { clicks: 2 })
+        let _ = app.down_on(at.finger.surface, x, y)
+        return
+    }
     if app.drags_on() is .None { at.finger.first = .None }
     if !at.finger.taken { at.finger.taken = true; Views.take_finger() }
 }
@@ -579,11 +606,22 @@ fn touch<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window
         let mouse = e.as_input_event().source() & 0x2002 == 0x2002
         app.scene.by_touch = !mouse
         Views.points(true)
+        if !mouse && Views.grip_at(x, y) is .Some((first, hx, hy)) && at.chosen is .Some(((node, _), _)) {
+            let surface = app.scene.surface_of(node)
+            let (gx, gy) = Views.within(surface, hx, hy)
+            at.mouse = .None
+            at.pinch = .None
+            at.finger = Finger { first: .Some(e.pointer_id(0)), surface, from_x: x, from_y: y, last: now, held: true, taken: true, holds: .Some((hx - x, hy - y)) }
+            app.note(now, ui_host.Held {})
+            let _ = app.take_end(first, gx, gy)
+            signal.answer(.bool(true))
+            return
+        }
         at.mouse = if mouse { .Some((surface, px, py)) } else { .None }
         at.pinch = .None
         if mouse && e.button_state() & android.view.MotionEvent.BUTTON_SECONDARY != 0 {
             app.moved_on(surface, px, py)
-            let _ = app.ask_on(surface, px, py)
+            if !app.ask_on(surface, px, py) && app.ask_text(surface, px, py) { at.offers = true }
             at.finger = Finger { taken: true }
             signal.answer(.bool(true))
             return
@@ -613,7 +651,8 @@ fn touch<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window
         return
     }
     if at.finger.taken { signal.answer(.bool(true)) }
-    if pinches(mut app, mut at, e, what) { signal.answer(.bool(true)); return }
+    let leading = at.finger.leads || at.finger.holds is .Some(_)
+    if !leading && pinches(mut app, mut at, e, what) { signal.answer(.bool(true)); return }
     let .Some(id) = at.finger.first else { return }
     let place = -1
     for i in 0..e.pointer_count() { if e.pointer_id(i) == id { place = i } }
@@ -627,6 +666,8 @@ fn touch<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window
     let moved = (x - at.finger.from_x).abs().max((y - at.finger.from_y).abs())
     let last = what == android.view.MotionEvent.ACTION_UP || (what == android.view.MotionEvent.ACTION_POINTER_UP && e.action_index() == place)
     if what == android.view.MotionEvent.ACTION_MOVE {
+        if at.finger.holds is .Some((dx, dy)) { at.finger.aims = .Some(x + dx); app.lead_end(surface, px + dx, py + dy, -dy); return }
+        if at.finger.leads { if moved > SLACK { at.finger.aims = .Some(x) }; app.moved_on(surface, px, py); return }
         if moved > NEAR { at.finger.resting = .None; soaks(mut at) }
         hauls(mut at, y, now)
         if tugs(mut app, mut at, x, y) || lugs(mut app, mut at, x, y, now) { signal.answer(.bool(true)); return }
@@ -642,17 +683,23 @@ fn touch<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Window
     if last || what == android.view.MotionEvent.ACTION_CANCEL { soaks(mut at) }
     if last {
         let selects = app.is_selecting()
-        let pressed = if at.mouse is .Some(_) { app.moved_on(surface, px, py); app.up_on(surface, px, py); moved <= NEAR } else { at.hand.up(mut app, px, py) }
+        let pressed = if at.finger.holds is .Some(_) { app.leave_end(); false } else if at.finger.leads { app.moved_on(surface, px, py); app.up_on(surface, px, py); false } else if at.mouse is .Some(_) { app.moved_on(surface, px, py); app.up_on(surface, px, py); moved <= NEAR } else { at.hand.up(mut app, px, py) }
         // A touch beside a field ends typing, but not one that scrolled, nor one on a button: the user goes on after "Bold" or "Send".
         if pressed && !at.finger.held && app.scene.focused() is .Some(f) && app.scene.surface_of(f) == surface { Views.unfocus() }
         if pressed && !selects { Views.unselect() }
+        // As in Android's own texts two taps select the word.
+        if pressed && at.mouse is .None && at.finger.taps == 2 && app.ask_text(surface, px, py) { at.offers = true }
         // A field has its keyboard again, and beside everything nothing is typed any more.
         if pressed && at.instead is .Some((node, _)) && node != surface {
             let on_field = app.scene.hit_on(surface, px, py) is .Some(n) && Views.is_typed(n)
             if on_field || !at.finger.held { at.away = !on_field; let _ = app.event(node, .Dismiss) }
         }
-    } else if what == android.view.MotionEvent.ACTION_CANCEL { if at.mouse is .Some(_) { let _ = app.cancel() } else { at.hand.gone(mut app) } } else { return }
+    } else if what == android.view.MotionEvent.ACTION_CANCEL { if at.finger.holds is .Some(_) { app.leave_end() } else if at.finger.leads || at.mouse is .Some(_) { let _ = app.cancel() } else { at.hand.gone(mut app) } } else { return }
     at.finger.first = .None
+    if leading { at.offers = true }
+    at.finger.leads = false
+    at.finger.holds = .None
+    at.finger.aims = .None
     // The view hears of this only after the app, and would end what was begun now.
     at.idle = 0
     at.finger.resting = .None
@@ -774,7 +821,7 @@ fn key_down<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Win
     let chord = ui_host.Chord { cmd: held.cmd, ctrl: false, alt: held.alt, shift: held.shift, key: std.text.lower(key) }
     app.note(clock().to_f64(), held)
     let plain = !(chord.cmd || chord.alt)
-    if plain && key == "Escape" && (app.cancel() || app.dismiss()) { return true }
+    if plain && key == "Escape" && (app.cancel() || app.dismiss() || app.choose_none()) { return true }
     if app.text_key(chord) || chord.as_ctrl() is .Some(c) && app.text_key(c) { return true }
     if (!plain || (app.scene.focused() is .None && !app.has_key_popover())) && (app.chord(chord) || chord.as_ctrl() is .Some(c) && app.chord(c)) { return true }
     if chord.cmd && chord.key == "w" && app.scene.front() != ui_host.ROOT { let _ = app.event(app.scene.front(), .Dismiss); return true }
@@ -786,5 +833,9 @@ fn key_down<A: ui_host.App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut app: ui_host.Win
     if plain && key == "Enter" && app.scene.focused() is .Some(f) && app.scene.is_button(f) { let _ = app.activate(); return true }
     // From a button the arrows of a remote lead on to the next one.
     if app.scene.focused() is .Some(_) && key.starts_with("Arrow") { return false }
+    if chord.cmd && !chord.alt && !chord.shift && chord.key == "c" && app.scene.focused() is .None && Views.copy_picks() { return true }
+    // By words with Control, which is Alt for the engine.
+    let steps = if chord.shift && chord.cmd && !chord.alt { ui_host.Chord { cmd: false, alt: true, ..chord.clone() } } else { chord.clone() }
+    if app.choice_key(steps) { return true }
     app.scroll_by_key(key)
 }

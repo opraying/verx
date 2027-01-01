@@ -1,0 +1,101 @@
+/// Text that is selected across several texts. `ui_host` says what is selected; here is which letter is at a point, the ground behind the letters, and
+/// what is copied.
+namespace ui_android
+
+/// What is selected: its words and how they look, whether all of them are there, and whether the user wants them as soon as they are.
+struct Picks { parts: Vec<(str, str)> = [], whole: bool = true, wanted: bool = false }
+
+/// The words of a text as they were written and as they are shown.
+fn AndroidHost.word_parts(h: AndroidHost, node: u32) -> Vec<ui_host.Worded> {
+    let n = h.nodes[node.to_u64()]
+    if n.runs.is_empty() { return [ui_host.Worded { own: n.text.clone(), shown: h.look_of(node).look.shown(n.text) }] }
+    [ui_host.Worded { own: r.text.clone(), shown: r.visuals.look.shown(r.text), box: r.room is .Some(_) } for r in n.runs]
+}
+
+fn AndroidHost.unit_at(h: AndroidHost, node: u32, byte: u64) -> i32 { ui_host.unit_of(h.word_parts(node), byte).to_i32() }
+
+fn AndroidHost.byte_at(h: AndroidHost, node: u32, unit: i32) -> u64 { ui_host.byte_of(h.word_parts(node), std.num.max(unit, 0).to_u64()) }
+
+/// The gap between two letters nearest to a point of a layout, and the letter it is on.
+fn aim_in(l: android.text.Layout, lines: i32, x: f64, y: f64) -> (i32, i32) needs { Kit } {
+    let line = std.num.min(l.line_for_vertical(y.to_i32()), lines - 1)
+    let gap = l.offset_for_horizontal(line, x.to_f32())
+    // The other end of the letter. In a line that goes to the left it is before the gap where one that goes to the right has it after.
+    let other = if x < l.primary_horizontal(gap).to_f64() { l.offset_to_left_of(gap) } else { l.offset_to_right_of(gap) }
+    (gap, if l.line_for_offset(other) == line { std.num.min(gap, other) } else { gap })
+}
+
+fn AndroidHost.letter_at(mut h: AndroidHost, node: u32, x: f64, y: f64) -> Option<ui_host.Aim> needs { Kit } {
+    let at = node.to_u64()
+    if at >= h.nodes.len() || !h.nodes[at].live || h.nodes[at].role != .Text { return .None }
+    let s = h.letters_of(node)
+    let .Some(w) = std.mem.replace(mut h.nodes[at].words, .None) else { return .None }
+    let (left, top) = h.settle_lines(node, s, mut w)
+    let found: Option<(i32, i32)> = match w.layout { .Some(raw) => .Some(aim_in(jni.Handle.wrap(raw), w.lines, x * h.density - left, y * h.density - top)), .None => .None }
+    h.nodes[at].words = .Some(move w)
+    let .Some((gap, letter)) = found else { return .None }
+    .Some(ui_host.Aim { gap: h.byte_at(node, gap), letter: h.byte_at(node, letter) })
+}
+
+/// From where to where the word goes that has the letter at this byte. Android knows those of Chinese and Japanese, which nothing stands between.
+fn AndroidHost.word_at(h: AndroidHost, node: u32, byte: u64) -> Option<(u64, u64)> needs { Kit } {
+    let at = node.to_u64()
+    if at >= h.nodes.len() || !h.nodes[at].live || h.nodes[at].role != .Text { return .None }
+    let all = std.text.join([if p.box { ui_host.BOX.clone() } else { p.shown.clone() } for p in h.word_parts(node)], "")
+    let units = units_before(all, all.len())
+    if units == 0 { return .None }
+    let unit = std.num.min(h.unit_at(node, byte), units - 1)
+    let words = android.icu.text.BreakIterator.word_instance()
+    words.get().set_text(all)
+    let to = words.get().following(unit)
+    let from = words.get().previous()
+    words.release()
+    if from < 0 || to <= from { return .None }
+    .Some((h.byte_at(node, from), h.byte_at(node, to)))
+}
+
+fn AndroidHost.choose_part(mut h: AndroidHost, node: u32, from: u64, to: u64) needs { Kit } {
+    let at = node.to_u64()
+    if at >= h.nodes.len() || !h.nodes[at].live { return }
+    h.nodes[at].picked = if from < to { .Some((from, to)) } else { .None }
+    view_of(h.nodes[at].raw).invalidate()
+}
+
+/// The ground behind what is selected of a text, in the color a label has for it, on a canvas of pixels.
+fn AndroidHost.draw_picked(mut h: AndroidHost, node: u32, on: android.graphics.Canvas) needs { Kit } {
+    let at = node.to_u64()
+    let .Some((from, to)) = h.nodes[at].picked else { return }
+    let s = h.letters_of(node)
+    let (first, last) = (h.unit_at(node, from), h.unit_at(node, to))
+    let .Some(w) = std.mem.replace(mut h.nodes[at].words, .None) else { return }
+    let (x, y) = h.settle_lines(node, s, mut w)
+    if w.layout is .Some(raw) {
+        let pen = android.graphics.Paint.new()
+        pen.get().set_color(argb(faded(s.accent ?? BLUE, 0.3)))
+        for b in boxes_of(jni.Handle.wrap(raw), w.lines, w.line, first, last, s.look.rtl) {
+            let (left, top) = (std.f64.round(x) + b.x, std.f64.round(y) + b.y)
+            on.draw_rect_with_left_top_right_bottom(left.to_f32(), top.to_f32(), (left + b.width).to_f32(), (top + b.height).to_f32(), pen.get())
+        }
+        pen.release()
+    }
+    h.nodes[at].words = .Some(move w)
+}
+
+fn AndroidHost.choose_words(mut h: AndroidHost, parts: [(str, str)], whole: bool) needs { Kit } {
+    let wanted = h.picks.wanted && !whole
+    let late = h.picks.wanted && whole && !parts.is_empty()
+    h.picks = Picks { parts: parts.to_vec(), whole, wanted }
+    if late { let _ = h.copy_picks() }
+}
+
+/// Copy what is selected across texts. False if nothing is.
+fn AndroidHost.copy_picks(mut h: AndroidHost) -> bool needs { Kit } {
+    if h.picks.parts.is_empty() { return false }
+    if !h.picks.whole { h.picks.wanted = true; return true }
+    let words = std.text.join([p.0.clone() for p in h.picks.parts], "")
+    let .Some(html) = ui_host.copied_html(h.picks.parts) else { h.to_clipboard(words); return true }
+    let c = android.content.ClipData.new_html_text("", words, html)
+    h.give_clip(c.get())
+    c.release()
+    true
+}
