@@ -69,4 +69,20 @@ await run(b, Object.fromEntries([...FIELDS.map(([what, field, dropped]) => [`${w
   await b.js(`${roomy}.select()`)
   const much = await during(roomy, () => b.tell('Input.insertText', { text: long }))
   assert.deepEqual([much.heard.length, much.value.length], [1, long.length])
-}]), ...(process.platform === 'linux' ? FIELDS.map(([what, field, dropped]) => [`${what}: ${field === LINE ? 'an empty clipboard, ' : ''}cut, and lines pasted by keys`, byKeys(field, dropped)]) : [])]), folder)
+}]), ['a picture or a file that is pasted or let go in the field of a chat goes along, and words stay in the field', async () => {
+  await b.js("ui_web.page.history.open(new URL('/chat', location.href).href)")
+  const field = "[...document.querySelectorAll('textarea')].find(e => e.placeholder === 'Ask something')", gone = "[...document.querySelectorAll('[role=list][aria-label=Attachments] button')].map(e => e.getAttribute('aria-label')).join()"
+  await b.until(field)
+  await write(field, 'look')
+  const send = (kind, name, type, words) => b.js(`(e => { const d = new DataTransfer(), r = e.getBoundingClientRect(), at = { bubbles: true, cancelable: true, composed: true, clientX: r.x + 5, clientY: r.y + 5 }; if (${JSON.stringify(words)}) d.setData('text/plain', ${JSON.stringify(words)}); d.items.add(new File(['x'], '${name}', { type: '${type}' })); return e.dispatchEvent('${kind}' === 'paste' ? new ClipboardEvent('paste', { clipboardData: d, ...at }) : new DragEvent('${kind}', { dataTransfer: d, ...at })) })(${field})`)
+  const first = await during(field, () => send('paste', 'image.png', 'image/png', ''))
+  assert.deepEqual([first.heard, first.value, await b.js(gone)], [[], 'look', 'Remove image.png'])
+  // A file has its name beside it as words, and is a file all the same.
+  await send('paste', 'plan b.pdf', 'application/pdf', 'plan b.pdf'); await sleep(250)
+  assert.equal(await b.js(gone), 'Remove image.png,Remove plan b.pdf')
+  assert.equal(await send('dragover', 'c.txt', 'text/plain', ''), false)
+  const let_go = await during(field, () => send('drop', 'c.txt', 'text/plain', ''))
+  assert.deepEqual([let_go.heard, let_go.value, await b.js(gone)], [[], 'look', 'Remove image.png,Remove plan b.pdf,Remove c.txt'])
+  // What a spreadsheet copies has a picture beside the words.
+  assert.equal(await send('paste', 'image.png', 'image/png', '1 2'), true)
+}], ...(process.platform === 'linux' ? FIELDS.map(([what, field, dropped]) => [`${what}: ${field === LINE ? 'an empty clipboard, ' : ''}cut, and lines pasted by keys`, byKeys(field, dropped)]) : [])]), folder)
