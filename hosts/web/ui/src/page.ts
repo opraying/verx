@@ -579,6 +579,7 @@ export class Page {
     this.#embeds.look(this.tree)
     this.#owns.look(this.tree)
     this.hauls.look(this.tree, this.#courses)
+    this.drags.carries.look(this.tree)
     this.#gpu.look(this.tree, this.#easels)
     this.#isDrawn()
     if (this.#style.whole) this.#isStyled()

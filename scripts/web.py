@@ -510,6 +510,7 @@ def check():
     run('tsc', '-p', HOST)
     if scripts():
         raise pack.Wrong('hosts/web/ui/built was not as its sources give it; now it is')
+    run('node', 'scripts/web/names.mjs')
     run('node', 'scripts/web/torn.mjs')
     run('node', 'scripts/web/languages.mjs')
     run('node', 'scripts/web/filed.mjs')

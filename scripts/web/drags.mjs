@@ -44,6 +44,16 @@ const chosen = 'String(getSelection())', stands = "[document.scrollingElement, d
 const chart = "document.querySelector('#app [aria-label^=Area][data-points]')"
 const card = button('Card'), puck = button('Puck'), main = "[...document.querySelectorAll('#app .scroll')].find(e => e.getBoundingClientRect().x > 230)"
 
+/** Card "From one place to another" of the gestures: one of its crates, what shows it at the pointer, and how many sides are lit as its target. */
+const crates = "[...document.querySelectorAll('#app [data-drag=rests]')].filter(e => /^(Apples|Pears|Plums)/.test(e.innerText))", pears = crates + ".find(e => e.innerText.startsWith('Pears'))"
+const picture = `[...document.querySelectorAll('.label')].filter(e => e.textContent === 'Pears' && !${pears}.contains(e)).map(e => e.parentElement.getBoundingClientRect().x)`
+const lit = `[...${pears}.closest('.hstack').parentElement.children, ...${pears}.parentElement.parentElement.children].filter(e => / border-accent/.test(e.className)).length`
+const crate = async () => {
+  await js(pears + ".scrollIntoView({ block: 'center', behavior: 'instant' })"); await sleep(300)
+  const r = await box(pears), wide = await js(pears + '.parentElement.getBoundingClientRect().width') + 12
+  return { ...r, x: r.x, y: r.y, height: r.height, wide }
+}
+
 /** Takes a row of a long list to its edge, and lets go of it there. */
 const rows = async (finger, busy = false) => {
   const list = "[...document.querySelectorAll('#app .scroll')].find(e => e.clientHeight < 260 && e.scrollHeight > 5000 && /Answer the review/.test(e.innerText))"
@@ -108,6 +118,31 @@ const tests = {
     assert.equal(await js(stands), '0,0,0')
     await up(); await js('getSelection().empty()')
   },
+  async 'something is dragged to another place with its picture, and Escape leaves it where it was'() {
+    await go('gestures', 'Gestures')
+    const at = await crate(), [x, y] = [at.x + 30, at.y + at.height / 2], wide = at.wide
+    let up = await drag([x, y], [x + 40, y + 10], [x + wide, y + 20])
+    await until(picture + '.length === 1', 'the picture'); near((await js(picture))[0], at.x + wide); near(await js(lit), 1)
+    assert.equal(await js(chosen), ''); assert.equal(await js(stands), '0,0,0')
+    await key('Escape', 27); await until(picture + '.length === 0', 'the picture is gone'); await up()
+    near((await box(pears)).x, at.x); near(await js(lit), 0)
+    up = await drag([x, y], [x + 40, y + 10], [x + wide, y + 20]); await up()
+    await until(`${pears}.getBoundingClientRect().x > ${at.x + 100}`, 'the crate is on the other side')
+    assert.equal(await js(picture + '.length'), 0); near(await js(lit), 0)
+  },
+  'a finger that rested takes it there, and the page does not scroll': fingers(async () => {
+    await go('gestures', 'Gestures')
+    const at = await crate(), [x, y] = [at.x + 30, at.y + at.height / 2], was = await js(main + '.scrollTop')
+    await touch([x, y], [x + at.wide, y + 20], { rests: 600, steps: 20 })
+    await until(`${pears}.getBoundingClientRect().x > ${at.x + 100}`, 'the crate is on the other side')
+    assert.equal(await js(main + '.scrollTop'), was); assert.equal(await js(stands), '0,0,0'); assert.equal(await js(picture + '.length'), 0)
+  }),
+  'one that did not rest scrolls the page, and takes nothing along': fingers(async () => {
+    await go('gestures', 'Gestures')
+    const at = await crate(), [x, y] = [at.x + 30, at.y + at.height / 2], was = await js(main + '.scrollTop')
+    await touch([x, y], [x, y - 120]); await sleep(900)
+    assert(await js(main + '.scrollTop') > was + 40, 'the page scrolls'); near((await box(pears)).x, at.x)
+  }),
   async 'a row that is dragged to the edge scrolls its list, and lands there'() {
     await go('kanban', 'Kanban')
     const grips = "[...document.querySelectorAll('#app [data-drag=rests]')]"
