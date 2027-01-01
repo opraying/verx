@@ -209,6 +209,8 @@ pub fn pad(mut u: ui.Ui) {
 
 `.Cancel` also comes when a pen touches the pad after the hand did: on iPhone, iPad and Android the pen is then the one that draws, and the line that the hand began has to go. While the pen writes, other fingers on the pad do nothing. If two fingers are zooming the pad with `u.zoom()`, the zoom ends where it is and the pen draws.
 
+On iPhone and iPad, `u.ahead()` says where the system expects the pen to go next. A line drawn up to there stays closer to a fast pen. Keep these points beside the strokes, never in them: replace them at each event of the drag, and draw them after the last point of the line.
+
 ## Define commands once, with shortcuts and a palette
 
 A list of `ui_kit.Command` serves the keyboard shortcuts, a searchable palette and a cheat sheet:
