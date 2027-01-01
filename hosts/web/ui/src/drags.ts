@@ -117,6 +117,7 @@ export class Drags {
     const { dom } = this.#page
     // Another finger: what the first one had in the hand goes back, as in the systems.
     if (!this.cancel()) this.#drop()
+    this.carries.put(false)
     if (!e.isPrimary) return
     if (e.button !== 0 || !(e.target instanceof Element)) return
     const touch = e.pointerType === 'touch'

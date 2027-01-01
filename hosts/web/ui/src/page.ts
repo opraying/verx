@@ -125,7 +125,7 @@ export class Page {
   /** The shortcuts for all apps that were refused, by their ids. */
   #refused = new Map<bigint, string>()
   readonly #asks: Asks
-  readonly #aloud: Aloud
+  readonly aloud: Aloud
   readonly #moves: Moves
   readonly #waits: Unseen
   readonly ground: Ground
@@ -209,7 +209,7 @@ export class Page {
     worker.failed = why => { scouts?.failed(why); this.#failed(`work.js: ${why}`) }
     if (!('popover' in HTMLElement.prototype) || !CSS.supports('color', 'color-mix(in oklab, red, blue)')) told(this.#over, OLD)
     this.#asks = new Asks(this)
-    this.#aloud = new Aloud(ground)
+    this.aloud = new Aloud(ground)
     this.#embeds = new Embeds(this)
     this.#owns = new Owns(this, this.#belongings)
     this.layers = new Layers(this)
@@ -582,7 +582,7 @@ export class Page {
     this.#chosen.look()
     this.#waits.look()
     this.layers.look(this.tree, had, this.#asks.look(this.tree))
-    this.#aloud.look(this.tree, this.dom.taken)
+    this.aloud.look(this.tree, this.dom.taken)
     this.#embeds.look(this.tree)
     this.#owns.look(this.tree)
     this.#pulls.look(this.dom.at)

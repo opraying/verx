@@ -143,6 +143,22 @@ const tests = {
     await touch([x, y], [x, y - 120]); await sleep(900)
     assert(await js(main + '.scrollTop') > was + 40, 'the page scrolls'); near((await box(pears)).x, at.x)
   }),
+  async 'the keyboard takes it there too, and it has the focus where it is then'() {
+    await go('gestures', 'Gestures')
+    const at = await crate(), focused = "document.activeElement?.innerText.split('\\n')[0] ?? ''", read = "document.querySelector('[aria-live=polite]')?.textContent ?? ''"
+    // Only a key that was pressed before makes the focus one of the keyboard.
+    await key('Tab', 9); await js(pears + '.focus()')
+    await key(' ', 32); await until(picture + '.length === 1', 'the picture'); near(await js(lit), 1)
+    await until(read + ".includes('The right side')", 'the side is read aloud'); assert.match(await js(read), /^Picked up\. Tab goes/)
+    // There is only one that fits. The focus stays.
+    await key('Tab', 9); near(await js(lit), 1); assert.equal(await js(focused), 'Pears')
+    await key('Escape', 27); await until(picture + '.length === 0', 'the picture is gone'); near((await box(pears)).x, at.x); near(await js(lit), 0)
+    await key(' ', 32); await until(picture + '.length === 1', 'the picture'); await key(' ', 32)
+    await until(`${pears}.getBoundingClientRect().x > ${at.x + 100}`, 'the crate is on the other side'); await sleep(200)
+    assert.equal(await js(focused), 'Pears'); assert.equal(await js(picture + '.length'), 0)
+    // Enter presses it, which takes it back.
+    await js(pears + '.click()'); await until(`${pears}.getBoundingClientRect().x < ${at.x + 10}`, 'the crate is back')
+  },
   async 'a row that is dragged to the edge scrolls its list, and lands there'() {
     await go('kanban', 'Kanban')
     const grips = "[...document.querySelectorAll('#app [data-drag=rests]')]"

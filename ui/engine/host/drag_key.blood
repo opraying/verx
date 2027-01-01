@@ -1,0 +1,257 @@
+/// A `Ui.drag_item` is moved with the keyboard: Space picks up what has the focus, Tab goes from one target to the next, Space or Enter drops it there, and Escape
+/// puts it back. The focus stays where it is meanwhile, and what was dropped has it after that. A screen reader on a phone has no such keys: there it offers
+/// to pick it up, and then to put it in one of the targets.
+namespace ui_host
+
+/// By the keyboard: which target it is at is in `Carrying.over`, and not where a pointer is.
+@derive(Copy)
+struct ByKeys {
+    /// Space was let go since it was picked up. One that is held down comes again and again.
+    free: bool = false
+    /// It was said that it is picked up, and how the target is called that was read aloud last.
+    said: bool = false
+    /// A screen reader picked it up: it is at no target until the user chose one.
+    reader: bool = false
+}
+
+/// The lines of `DRAG_WORDS`.
+const PICK_UP: u64 = 0
+const PICKED: u64 = 1
+const DROPPED: u64 = 2
+const WENT_BACK: u64 = 3
+const PUT_IN: u64 = 4
+const PUT_BACK: u64 = 5
+const PICKED_BY_READER: u64 = 6
+
+/// What a screen reader offers, as ids of `READER_ACTS`. The one for a target goes on with its node and its uid.
+const PICKS: str = "__pick"
+const BRINGS_BACK: str = "__back"
+const PUTS: str = "__put "
+
+/// What was dropped with the keyboard, and where it was: it gets the focus where it is now.
+struct Landed { item: DragItem, from: Spot }
+
+/// A key that is for what is moved with the keyboard, or for what can be. Whether it was.
+fn Window.carry_by_key<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, key: str) -> bool {
+    let (space, held) = (key == "Space" || key == " ", w.scene.held)
+    if held.cmd || held.ctrl || held.alt { return false }
+    if w.carrying is .Some(c) {
+        let .Some(by) = c.by_keys else { return false }
+        match key {
+            "Tab" => w.next_target(held.shift)
+            "ArrowDown" | "ArrowRight" => w.next_target(false)
+            "ArrowUp" | "ArrowLeft" => w.next_target(true)
+            "Escape" => w.put_by_key(false)
+            _ => if key == "Enter" || (space && by.free) { w.put_by_key(true) } else if !space { return false }
+        }
+        return true
+    }
+    if !space { return false }
+    let .Some(f) = w.scene.focused() else { return false }
+    w.scene.is_button(f) && w.pick_up(f, false)
+}
+
+/// No pointer has it from now on. Whether it is something to be dragged.
+fn Window.pick_up<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, f: u32, reader: bool) -> bool {
+    let .Some(item) = w.scene.nodes[f.to_u64()].item.clone() else { return false }
+    let uid = w.scene.nodes[f.to_u64()].uid
+    if w.scene.is_disabled(f) { return false }
+    let _ = w.cancel()
+    let (from, surface) = (Spot { node: f, uid }, w.scene.surface_of(f))
+    w.scene.drag_words = ""
+    w.scene.drag_acts = ""
+    w.carrying = .Some(Carrying { item, from, surface, x: 0.0, y: 0.0, dx: 0.0, dy: 0.0, by_keys: .Some(ByKeys { reader }) })
+    let _ = w.event(f, .Custom(DRAG_STEP.clone(), [.Str("start")]))
+    w.dirty = true
+    true
+}
+
+fn Window.note_keys<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, by: ByKeys) {
+    let .Some(c) = move std.mem.replace(mut w.carrying, .None) else { return }
+    c.by_keys = .Some(by)
+    w.carrying = .Some(move c)
+}
+
+/// Every target that takes it now, in the order of the declaration: in the dialog in front, or in its window.
+fn Window.takers<A, Msg, Cmd, Work>(w: Window<A, Msg, Cmd, Work>, c: Carrying) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    w.scene.takers_in(w.scene.dialog() ?? w.scene.window_of(c.from.node), c.from.node, mut out)
+    out
+}
+
+fn Scene.takers_in(s: Scene, node: u32, but: u32, mut out: Vec<Spot>) {
+    let n = s.nodes[node.to_u64()]
+    if node == but || n.visuals.hidden { return }
+    if n.takes != .Nothing && !s.is_disabled(node) { out.push(Spot { node, uid: n.uid }) }
+    for k in s.children(node) { if !s.is_surface(k) && !s.lies_below(node, k) { s.takers_in(k, but, mut out) } }
+}
+
+/// On to the next target or the one before, round its ends. At first that is the one that comes after where it is from.
+fn Window.next_target<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, back: bool) {
+    let .Some(c) = w.carrying else { return }
+    let all = w.takers(c)
+    if all.is_empty() { return }
+    let count = all.len()
+    let at: Option<u64> = .None
+    for i in 0..count { if c.over == .Some(all[i]) { at = .Some(i) } }
+    let to = match at {
+        .Some(i) => if back { (i + count - 1) % count } else { (i + 1) % count }
+        .None => {
+            let first = 0u64
+            for i in 0..count { if w.scene.comes_before(all[i].node, c.from.node) { first = i + 1 } }
+            if back { (first + count - 1) % count } else { first % count }
+        }
+    }
+    w.lead_item(.Some(all[to]))
+}
+
+/// Whether `a` is declared before `b`. What is around something comes before it.
+fn Scene.comes_before(s: Scene, a: u32, b: u32) -> bool {
+    let (up, down) = (s.path(a), s.path(b))
+    if down.contains(a) { return true }
+    if up.contains(b) { return false }
+    // The two in the same box that they are in.
+    let (x, y) = (a, b)
+    let shared: u32 = ROOT
+    for n in up { if down.contains(n) { shared = n; break }; x = n }
+    for n in down { if n == shared { break }; y = n }
+    for k in s.children(shared) { if k == x { return true }; if k == y { return false } }
+    false
+}
+
+/// It is at this target from now on, which hears of that as if a pointer was over its middle.
+fn Window.lead_item<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, to: Option<Spot>) {
+    let .Some(c) = move std.mem.replace(mut w.carrying, .None) else { return }
+    let was = std.mem.replace(mut c.over, to)
+    w.carrying = .Some(move c)
+    w.dirty = true
+    if was == to { return }
+    if was is .Some(s) && w.alive(s) { let _ = w.event(s.node, .Custom(DROP_STEP.clone(), [.Str("left")])) }
+    let .Some(t) = to else { return }
+    w.scene.reveals.push(Reveal { who: .Some((t.node, t.uid)), id: "", margin: .None })
+    let name = w.scene.called(t.node)
+    if !name.is_empty() { w.scene.say_aloud(t.node, name) }
+    let f = w.scene.nodes[t.node.to_u64()].frame
+    let _ = w.event(t.node, .Custom(DROP_STEP.clone(), [.Str("over"), .Num(f.width / 2.0), .Num(f.height / 2.0)]))
+}
+
+/// What a node is called: as the app says, or the first words in it.
+fn Scene.called(s: Scene, node: u32) -> str {
+    let n = s.nodes[node.to_u64()]
+    if !n.label.is_empty() { return n.label.clone() }
+    let own = s.words_in(node)
+    if !own.is_empty() { return own }
+    for k in s.children(node) { if !s.is_surface(k) && !s.nodes[k.to_u64()].visuals.hidden { let found = s.called(k); if !found.is_empty() { return found } } }
+    ""
+}
+
+/// A screen reader says this, as with `Ui.announces`.
+fn Scene.say_aloud(mut s: Scene, node: u32, what: str) { s.ops.push(.Prop { node, prop: .CustomProp("__announce", .Str(what.clone())) }) }
+
+/// One of the lines of `DRAG_WORDS`, and what it is about.
+fn Scene.say_of_item(mut s: Scene, node: u32, line: u64, of: str) {
+    let lines: Vec<str> = [l.clone() for l in s.drag_words.split("\n")]
+    if line >= lines.len() || lines[line].is_empty() { return }
+    s.say_aloud(node, if of.is_empty() { lines[line].clone() } else { "${lines[line]}: $of" })
+}
+
+/// It is dropped on the target that it is at, or put back.
+fn Window.put_by_key<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, drops: bool) {
+    let .Some(c) = move std.mem.replace(mut w.carrying, .None) else { return }
+    w.dirty = true
+    let to: Option<Spot> = match c.over { .Some(s) if drops && w.alive(s) && w.scene.nodes[s.node.to_u64()].takes != .Nothing => .Some(s), _ => .None }
+    let (x, y): (f64, f64) = match to { .Some(s) => { let f = w.scene.nodes[s.node.to_u64()].frame; (f.width / 2.0, f.height / 2.0) }, .None => (0.0, 0.0) }
+    let (item, from) = (c.item.clone(), c.from)
+    if to is .Some(s) { let name = w.scene.called(s.node); w.scene.say_of_item(s.node, DROPPED, name) } else if w.alive(from) { w.scene.say_of_item(from.node, WENT_BACK, "") }
+    let keys = !(c.by_keys is .Some(by) && by.reader)
+    w.finish_item(move c, to, (x, y))
+    if keys && to is .Some(_) { w.landed = .Some(Landed { item, from }) }
+}
+
+/// What is moved with the keyboard goes back. Whether something was.
+fn Window.cancel_by_key<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) -> bool {
+    let on = match w.carrying { .Some(c) => c.by_keys is .Some(_), .None => false }
+    if on { w.put_by_key(false) }
+    on
+}
+
+/// After the app was shown: it goes to the first target once one is there, its picture is in the middle of where it is now, and a focus that went elsewhere ends it.
+fn Window.follow_by_key<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) {
+    let .Some(c) = w.carrying else { return }
+    let .Some(by) = c.by_keys else { return }
+    let (from, over, said, free, reader) = (c.from, c.over, by.said, by.free, by.reader)
+    if !reader && w.scene.focused() != .Some(from.node) { w.put_by_key(false); return }
+    if !said && !w.scene.drag_words.is_empty() {
+        w.scene.say_of_item(from.node, if reader { PICKED_BY_READER } else { PICKED }, "")
+        w.note_keys(ByKeys { free, said: true, reader })
+    }
+    let there = match over { .Some(s) => w.alive(s) && w.scene.nodes[s.node.to_u64()].takes != .Nothing, .None => false }
+    if reader { w.offer_targets() } else if !there { if over is .Some(_) { w.lead_item(.None) }; w.next_target(false) }
+    let at = match w.carrying { .Some(now) => now.over, .None => return }
+    let (mine, to) = (w.scene.seen_box(from.node).1, w.scene.seen_box(match at { .Some(s) => s.node, .None => from.node }))
+    let (surface, b) = to
+    let place = ItemPlace { surface, x: b.x + (b.width - mine.width) / 2.0, y: b.y + (b.height - mine.height) / 2.0 }
+    if w.scene.shade is .Some(p) && p.surface == place.surface && p.x == place.x && p.y == place.y { return }
+    w.scene.shade = .Some(place)
+    w.scene.trail()
+    w.led = true
+}
+
+/// What was dropped with the keyboard has the focus where it is now, unless the user gave that to something else. A guest may show it there only later.
+fn Window.focus_landed<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) {
+    let .Some(l) = w.landed else { return }
+    if w.alive(l.from) && w.scene.is_shown(l.from.node) { return }
+    if w.scene.focused() is .Some(_) { w.landed = .None; return }
+    for i in 0..w.scene.nodes.len() {
+        let node = i.to_u32()
+        if w.scene.nodes[i].live && w.scene.nodes[i].item is .Some(it) && it == l.item && w.scene.is_button(node) && w.scene.can_focus((node, w.scene.nodes[i].uid)) {
+            w.scene.ops.push(.Focus(node))
+            w.led = true
+            w.landed = .None
+            return
+        }
+    }
+}
+
+/// The screen reader offers each target that takes it now, and to put it back.
+fn Window.offer_targets<A, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>) {
+    let .Some(c) = w.carrying else { return }
+    let lines: Vec<str> = [l.clone() for l in w.scene.drag_words.split("\n")]
+    if lines.len() <= PUT_BACK { return }
+    let node = c.from.node
+    let pairs: Vec<ui_core.ItemPair> = []
+    for t in w.takers(c) {
+        let name = w.scene.called(t.node)
+        pairs.push(ui_core.ItemPair { id: "${PUTS}${t.node} ${t.uid}", label: lines[PUT_IN].replace("{0}", if name.is_empty() { "${pairs.len() + 1}" } else { name }) })
+    }
+    pairs.push(ui_core.ItemPair { id: BRINGS_BACK.clone(), label: lines[PUT_BACK].clone() })
+    let acts = ui_core.encode_items(pairs)
+    if acts == w.scene.drag_acts { return }
+    w.scene.drag_acts = acts.clone()
+    w.scene.offer(node, acts)
+}
+
+fn Scene.offer(mut s: Scene, node: u32, acts: str) { s.ops.push(.Prop { node, prop: .CustomProp("__acts", .Str(acts.clone())) }) }
+
+/// `DRAG_WORDS`. The first line is there as long as it is not dragged, and the others once it is. What the app itself offers there counts instead.
+fn Scene.set_drag_words(mut s: Scene, node: u32, words: str) {
+    if words.contains("\n") { s.drag_words = words.clone(); return }
+    if s.nodes[node.to_u64()].has_acts { return }
+    s.offer(node, if words.is_empty() { "" } else { ui_core.encode_items([ui_core.ItemPair { id: PICKS.clone(), label: words.clone() }]) })
+}
+
+/// The user chose one of those. Whether it was one.
+fn Window.act_on_item<A: App<Msg, Cmd, Work>, Msg, Cmd, Work>(mut w: Window<A, Msg, Cmd, Work>, node: u32, id: str) -> bool {
+    if id == PICKS { return w.scene.is_shown(node) && w.pick_up(node, true) }
+    if id != BRINGS_BACK && !id.starts_with(PUTS) { return false }
+    let to: Option<Spot> = .None
+    if w.carrying is .Some(c) { for t in w.takers(c) { if id == "${PUTS}${t.node} ${t.uid}" { to = .Some(t) } } }
+    if id == BRINGS_BACK { let _ = w.cancel_by_key(); return true }
+    // One that takes it no more is offered no more after the next frame.
+    if to is .None { return true }
+    let .Some(c) = move std.mem.replace(mut w.carrying, .None) else { return true }
+    c.over = to
+    w.carrying = .Some(move c)
+    w.put_by_key(true)
+    true
+}

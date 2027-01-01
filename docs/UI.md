@@ -281,7 +281,7 @@ u.with_state(ui_kit.Zoomed {}) { mut u, mut s =>
 - 手指过了 `least`、`most` 或拖过边缘，跟得越来越少，松手滑回来。滚轮和按钮到头就停。
 - 没放大时手指归外面，页面照常滚。放大后拖到边上，剩下的交给外面：页面或列表接着滚（松手有惯性，有 `snap-*` 就停在吸附点），`carousel` 这类能拖的接着翻。往回拖时外面先退回去。外面没有能动的，才像橡皮筋那样让一让。
 - 触控板两指也这样移动放大的内容。那边已经到头时，这一下整个归外面：页面滚动或翻页。
-- **从一处拖到另一处**（原生各端一份，在 `ui/engine/host/drag_item.blood`；网页照它写，在 `hosts/web/ui/src/carries.ts`）：`u.drag_item(DragItem { kind, id })` 拿起，`u.dragged_item()` 问手里是什么，`u.drop_target(能不能放)` 接住，`u.drag_image` 是跟手的影子，跟手时视图不重跑。目标套目标时归最里面能放的那个；指针下能滚的在边上自己滚。开始和结束时整个视图重跑，所以 `part` 里问也行。Esc 或拿起的没了，目标听到 `.Left`。只在一个窗口里；弹层里没有影子；还不能用键盘和读屏。
+- **从一处拖到另一处**（原生各端一份，在 `ui/engine/host/drag_item.blood`；网页照它写，在 `hosts/web/ui/src/carries.ts`）：`u.drag_item(DragItem { kind, id })` 拿起，`u.dragged_item()` 问手里是什么，`u.drop_target(能不能放)` 接住，`u.drag_image` 是跟手的影子，跟手时视图不重跑。目标套目标时归最里面能放的那个；指针下能滚的在边上自己滚。开始和结束时整个视图重跑，所以 `part` 里问也行。Esc 或拿起的没了，目标听到 `.Left`。写在 `pressable` 里的能用键盘（`drag_key.blood`）：空格拿起，Tab 在能放的目标之间走，空格或回车放下，Esc 放回；这时只有回车算按下。读屏给“拿起”这个动作，拿起后每个目标一个，节点自己有 `reader_acts` 时不加（网页没有这种动作）。焦点留在原处，放下后给新位置上的那个。列表还没造出来的行不算目标。只在一个窗口里；弹层里没有影子。
 - 自己写的拖动也能这样：`u.drag_room(ui_host.DragRoom { left, right, up, down })` 说这次每边还能走多远，`u.drag` 只听到自己那一份，超出的归外面。不写就全归自己。
 - 有焦点时 `+`、`-`、`0` 和方向键也行；方向键到边上就归外面。`s.by` 是现在几倍，到头时把按钮变灰。
 - 只要手势、自己画的（图表、画布）仍用 `u.zoom()`；`u.zoom(turns: true)` 还给出两指转了多少度（`turn`，顺时针），和缩放、移动是同一个手势。`zoom_view` 里写 `turns: true`，松手后回正。`u.press_spot()` 说按在节点的哪里，和 `u.pressed()`、`u.double_pressed()` 一起用。

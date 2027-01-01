@@ -181,7 +181,7 @@ struct Boxes { done: Vec<str> = [], over: bool = false }
 
 fn task(mut u: ui.Ui, name: str) {
     u.item(name) { mut u =>
-        u.col("") { mut u =>
+        let _ = u.pressable("") { mut u =>
             let away = u.drag_item(ui_host.DragItem { kind: "task", id: name.clone() })
             u.text(name, "px-3 py-2 rounded-lg bg-card cursor-grab ${if away { "opacity-40" } else { "" }}")
         }
@@ -212,7 +212,9 @@ pub fn boxes(mut u: ui.Ui, names: [str]) {
 - A finger has to rest on the item first; a mouse drags at once. Near the edge of a list, the list scrolls.
 - Of several targets around each other the innermost that fits gets it. `.Over` comes once, or with every movement if you pass `moves: true`; then the view runs each time.
 - It works within one window. For files from other apps see [Accept files dropped on the app](#accept-files-dropped-on-the-app).
-- It does not work with the keyboard or a screen reader yet. Offer the same with a button or a menu.
+- In a `pressable` it works with the keyboard too: Space picks up the one that has the focus, Tab goes from one target that fits to the next, Space drops it and Escape puts it back. Only Enter presses it then. A screen reader says the `label` of each target, or the first words in it.
+- VoiceOver and TalkBack offer "Pick up" as an action, and then an action for each target that fits. A node with `reader_acts` of its own offers only those.
+- Rows that a list has not made yet, because they are out of sight, are no targets for the keyboard or a screen reader.
 
 To move rows within a list, use `ui_kit.sortable` as above, and for columns of cards `ui_kit.kanban`. Both also work with the keyboard.
 

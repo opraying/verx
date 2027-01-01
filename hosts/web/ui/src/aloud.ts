@@ -29,8 +29,10 @@ export class Aloud {
     walk(tree)
     const fresh = quiet ? [] : [...now].filter(([uid, said]) => this.#was.get(uid) !== said).map(([, said]) => said)
     this.#was = now
-    if (!fresh.length) return
-    this.#words.push(...fresh)
+    if (fresh.length) this.say(...fresh)
+  }
+  say(...words: string[]) {
+    this.#words.push(...words)
     this.#place.textContent = ''
     clearTimeout(this.#wait)
     this.#wait = setTimeout(() => { this.#place.textContent = this.#words.join('. '); this.#words = [] }, EMPTY)

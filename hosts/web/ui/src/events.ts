@@ -175,6 +175,8 @@ export class Events {
   }
   #keyed(e: KeyboardEvent): boolean {
     const page = this.#page, layers = page.layers, plain = !(e.metaKey || e.ctrlKey || e.altKey), field = isField(focusIn(page.dom.root))
+    // What is in the hand has its keys before anything else.
+    if (page.drags.carries.byKeys) return page.drags.carries.key(e, layers.focused)
     if (field && this.#takes(e, layers.focused)) return true
     if (plain && e.key === 'Escape' && (this.#cancel() || layers.close())) return true
     const own = layers.listening(), focus = layers.focused
@@ -188,7 +190,7 @@ export class Events {
     const tell = (uid: bigint) => page.way(uid).some(h => h.hears & KEY) && page.ask({ is: 'Event', path: page.way(uid), event: { is: 'KeyDown', 0: name }, held: held(e), lands: false })
     if (own !== null && tell(own)) return true
     const to = focus ?? layers.outermost()
-    return (to !== null && tell(to)) || page.hauls.key(e, focus) || layers.walk(e) || (!e.metaKey && !e.ctrlKey && !e.altKey && this.#reads(e))
+    return (to !== null && tell(to)) || page.drags.carries.key(e, focus) || page.hauls.key(e, focus) || layers.walk(e) || (!e.metaKey && !e.ctrlKey && !e.altKey && this.#reads(e))
   }
   /** Nothing has the focus, as after a page was opened: the keys that move through a document move through the largest part that scrolls. The document itself never does. */
   #reads(e: KeyboardEvent): boolean {
