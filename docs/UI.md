@@ -251,11 +251,18 @@ if u.scrolled() is .Some(s) { far = s.y > 400.0 }                               
 if u.scrolling() is .Some(s) { if s.going { … } else { msg = .Some(.KeepPlace(s.y)) } }   // 开始一次，停下一次
 ```
 
+只想在按键、按下那一刻知道滚到了哪，用 `u.scroll_offset()`，别把 `u.scrolled()` 的位置记进状态：那样每滚一帧整块都要重新声明。它只读，位置变了不重跑；单位和方向跟 `u.scrolled()` 的 `y` 一样，从右到左时也一样。要和 `u.size()` 一样每次都写，不能只在出了事的分支里问。要跟着滚动变的，用 `u.scrolled()`。
+
+```blood
+let far = u.scroll_offset()
+if u.key() is .Some("m") { msg = .Some(.Mark(far)) }
+```
+
 `u.scrolling()` 说的是整个一段：从动之前的位置开始，到停下为止，手指、滚轮、按键、`scroll-smooth` 都算。手指按住不动、松手后的惯性、滑去吸附点、半路又被手指接住，都还是同一段；0.15 秒没有动静才算停。应用直接跳过去的（没有 `scroll-smooth` 的 `scroll_to`）没有开始和停下，只有 `u.scrolled()` 会说。整个滚动区没了，就不会再说停下。
 
 **直接放在 `u.scroll` 里的东西不会被压扁**，该多高就多高，不用写 `shrink-0`；放不下就滚动。窗口里和网页里一样。
 
-**滚动时视图不一定重跑。** 只有视图问过的东西变了才重跑：列表要露新行，`u.at_end()`、`u.near_end()`、`u.near_start()`、`u.top_header()`（带组头的列表停在哪一组）、`u.visible_rows()`（看得见第几行到第几行，每滚过一行就变，所以和列表一起放进 `u.part`）变了，或者写了 `u.scrolled()`。所以别指望靠滚动顺带更新视图里直接读的时钟、随机数；要按时更新的，写 `u.every()`。
+**滚动时视图不一定重跑。** 只有视图问过的东西变了才重跑：列表要露新行，`u.at_end()`、`u.near_end()`、`u.near_start()`、`u.top_header()`（带组头的列表停在哪一组）、`u.visible_rows()`（看得见第几行到第几行，每滚过一行就变，所以和列表一起放进 `u.part`）变了，或者 `u.scrolled()` 听到之后真的做了什么：发了消息、改了状态、`u.feel()`、`u.take()`。听到了却什么都没变，只问一遍，不重新声明。所以别指望靠滚动顺带更新视图里直接读的时钟、随机数；要按时更新的，写 `u.every()`。
 
 ## 放大、缩小
 
