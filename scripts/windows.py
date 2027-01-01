@@ -302,7 +302,8 @@ def sync(*folders, more=()):
     for part in FOLDERS:
         os.makedirs(os.path.join(COPY, part), exist_ok=True)
     # What is always there needs others in turn, too.
-    parts = SHARED + sorted({p for f in [os.path.join(ROOT, *s.split("/")) for s in SHARED] + list(folders) for p in asked_by(f)} | set(more))
+    always = [os.path.join(ROOT, *s.split("/")) for s in SHARED] + [os.path.dirname(p) for p in glob.glob(os.path.join(UPPER, "*", "package.blood"))]
+    parts = SHARED + sorted({p for f in always + list(folders) for p in asked_by(f) if not p.startswith("hosts/windows/")} | set(more))
     for part in ["bindings/windows", "hosts/windows"] + parts:
         os.makedirs(os.path.join(COPY, part), exist_ok=True)
         subprocess.run(["rsync", "-a", "--checksum", "--delete", os.path.join(ROOT, part) + "/", os.path.join(COPY, part) + "/"], check=True)

@@ -1,6 +1,10 @@
 // Threads of the system that call Blood. In C because Blood starts threads only inside a scope, and an app that asks for no background
 // work has none around its event loop.
 #define _CRT_SECURE_NO_WARNINGS
+#ifdef __linux__
+// For pthread_setname_np.
+#define _GNU_SOURCE
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
