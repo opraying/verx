@@ -1,0 +1,68 @@
+/// For threads that wait as long as the app is open, such as those that stand ready for work.
+///
+/// `Channel.recv` and `WaitFlag.wait_cancel` also end when the scope is cancelled. In a program that is built as a library, and an app for a phone is one, they look every
+/// 20 ms whether it is, and the phone never rests: docs/blood_issues/038-waits-in-a-library.md. A `Bell` is woken instead. It does not hear the scope, so somebody has to:
+///
+/// ```blood
+/// scope {
+///     // `CancelToken.wait` and `std.tasks.sleep` are woken everywhere.
+///     let ear = fork { scope { std.tasks.scope_token().wait() }; bell.stop() }
+///     while waits.next(channel, bell) is .Some(x) { does(move x) }
+///     // Cancels all that runs in this scope: other tasks belong in one of their own.
+///     std.tasks.Task.cancel(move ear)
+/// }
+/// ```
+///
+/// Once 038 is mended, `recv` does all this.
+namespace waits
+
+/// Ring it after everything you send into the channel, and after closing it.
+pub struct Bell {
+    /// A flag is told once, so each ring puts a new one in its place.
+    priv flag: std.sync.Shared<std.sync.Mutex<std.sync.Shared<std.sync.WaitFlag>>>
+    priv over: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+pub fn Bell.new() -> Bell { Bell { flag: std.sync.Shared.new_mutex<std.sync.Shared<std.sync.WaitFlag>>(std.sync.Shared.new(std.sync.WaitFlag.new())), over: std.sync.Shared.new(std.sync.Atomic.new(false)) } }
+
+/// The same bell, for somebody who may still ring it when you are done with it. Each of them is closed.
+pub fn Bell.share(b: Bell) -> Bell { Bell { flag: b.flag.share(), over: b.over.share() } }
+pub fn Bell.close(move b: Bell) {
+    let Bell { flag, over } = move b
+    std.sync.Shared.release_with(move flag) { move m => std.sync.Shared.release(std.sync.Mutex.into_inner(move m)) }
+    std.sync.Shared.release(move over)
+}
+/// What is waited for now.
+priv fn Bell.now(b: Bell) -> std.sync.Shared<std.sync.WaitFlag> { b.flag.with() { m => m.with(|mut f: std.sync.Shared<std.sync.WaitFlag>| -> std.sync.Shared<std.sync.WaitFlag> { f.share() }) } }
+
+/// Wakes all who wait, to look again.
+pub fn Bell.ring(b: Bell) {
+    let told = b.flag.with() { m => m.with(|mut f: std.sync.Shared<std.sync.WaitFlag>| -> std.sync.Shared<std.sync.WaitFlag> { std.mem.replace(mut f, std.sync.Shared.new(std.sync.WaitFlag.new())) }) }
+    told.with() { f => f.notify_all() }
+    std.sync.Shared.release(move told)
+}
+
+/// `next` gives nothing from now on, whatever is still in the channel.
+pub fn Bell.stop(b: Bell) { b.over.with() { o => o.store(true, .SeqCst) }; b.ring() }
+pub fn Bell.is_stopped(b: Bell) -> bool { b.over.with() { o => o.load(.SeqCst) } }
+
+/// The next thing, as soon as there is one. None once the channel is closed and empty, or the bell stopped.
+pub fn next<T: ?Discard + std.Portable>(ch: std.sync.Channel<T>, bell: Bell) -> Option<T> {
+    loop {
+        // Before looking: what comes after the look tells this very flag.
+        let flag = bell.now()
+        if bell.is_stopped() { std.sync.Shared.release(move flag); return .None }
+        match move ch.try_recv() {
+            .Ok(x) => { std.sync.Shared.release(move flag); return .Some(move x) }
+            .Err(e) => {
+                let more = e is .Empty
+                if more { let _ = flag.with() { f => f.wait_timeout(LONG) } }
+                std.sync.Shared.release(move flag)
+                if !more { return .None }
+            }
+        }
+    }
+}
+
+/// A day, and then it looks once. The wait without an end is the one that looks all the time.
+const LONG: u64 = 86_400_000_000_000

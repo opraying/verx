@@ -8,7 +8,7 @@
 
 | 目录 | 放什么 | 可以依赖 |
 |---|---|---|
-| `core/` | 谁都能用的底子：`crossing` `trouble` `platform` `routes` `crashes` `traces` `updates`（更新的说明和签名） `answers` `origins`（网址通向哪个主机，在不在名单上） | `std` 和彼此 |
+| `core/` | 谁都能用的底子：`crossing` `trouble` `platform` `routes` `crashes` `traces` `updates`（更新的说明和签名） `answers` `origins`（网址通向哪个主机，在不在名单上） `waits`（常驻的任务等下一件事，等的时候不醒） | `std` 和彼此 |
 | `graphics/` | 像素和画图：`pixels` `icc` `decoding` `encoding` `av1enc` `webgpu` `wgsl` `webgpu_bgpu` | `core/`、`vendor/` |
 | `data/` | 存东西，各系统同一份：`database` `database_sqlite` `database_backup`（用着的时候备份） `cached` `blobs` `traces_data` | `core/` |
 | `fx/` | 照 Effect 移植的常用标准库，见 `FX.md`。它自己就是一个包，不要任何权限，任何包都能用 | `core/` |
