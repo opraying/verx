@@ -95,6 +95,14 @@ struct Memory {
     /// such a one since all was declared.
     quiet: bool = false
     hushed: bool = false
+    /// The parts in which something waits for any event to write something down, 0 for what is in none: see `Ui.probing`.
+    waiters: Vec<u32> = []
+    /// The nodes of which an event was a message the last time, and which one: then all of the view has to hear it, and is asked at once.
+    telling: Vec<(u64, u8)> = []
+    /// How often a part was asked alone what an event means.
+    asked_alone: u64 = 0
+    /// Which keys were held when all of it was declared.
+    held: ui_host.Held = ui_host.Held {}
     /// How often `kept` made something again.
     remade: u64 = 0
     /// The parts that heard a scroll or a timer since a window was last shown. More than one may come before that, so they are kept until `settle_in`.
@@ -355,6 +363,7 @@ fn Memory.open(mut m: Memory) {
     m.ui_scale = 1.0
     m.scales = .None
     m.mixed = false
+    m.waiters.clear()
     for p in mut m.parts { p.seen = false }
     m.since = 0
     m.hushed = false
@@ -435,6 +444,17 @@ fn Memory.find_slot(mut m: Memory, id: u64) -> Option<u64> {
     .None
 }
 
+/// The state is the one of the part that is being run. One of `moving_item` may have been in another, and nothing else may: then neither of
+/// the two can be asked or declared without the other.
+fn Memory.claims(mut m: Memory, at: u64) {
+    let was = m.states[at].part
+    if was == m.part { return }
+    for p in mut m.parts { if p.number == was { p.alone = false } }
+    m.states[at].part = m.part
+    m.lifted = true
+    m.mixed = true
+}
+
 /// Inserts a new state slot for `id` with its initial packed bytes.
 fn Memory.add_slot(mut m: Memory, id: u64, kind: u64, move bytes: Vec<u8>) -> u64 {
     let at = m.states.len()
@@ -487,7 +507,10 @@ pub fn Ui.with_state<T: bind.Pack + std.Storable, R>(mut u: Ui, move start: T, b
     let id = u.next(mix(STATE, kind))
     u.enter(id)
     let (at, state): (u64, T) = match u.memory.find_slot(id) {
-        .Some(at) => (at, try { unpacked<T>(u.memory.states[at].bytes.view_of())? } catch { std.Malformed { .. } => start })
+        .Some(at) => {
+            u.memory.claims(at)
+            (at, try { unpacked<T>(u.memory.states[at].bytes.view_of())? } catch { std.Malformed { .. } => start })
+        }
         .None => {
             let bytes = packed(start)
             (u.memory.add_slot(id, kind, move bytes), start)
@@ -498,7 +521,7 @@ pub fn Ui.with_state<T: bind.Pack + std.Storable, R>(mut u: Ui, move start: T, b
     let now = packed_cap(state, old_len)
     if now.len() != old_len || std.bytes.common_prefix_len(now.view_of(), u.memory.states[at].bytes.view_of()) != old_len {
         u.changed = true
-        if !u.probing() && u.strayed == 0 { u.strayed = id }
+        if !u.only_asks() && u.strayed == 0 { u.strayed = id }
         u.memory.states[at].bytes = move now
     }
     u.leave()
@@ -561,7 +584,7 @@ fn Ui.timer(mut u: Ui, ms: u64, every: bool) -> bool {
         for one in u.turns { if one == id { u.turned.push(id); return true } }
         return false
     }
-    if u.probing() { return u.signal == id }
+    if u.only_asks() { return u.signal == id }
     if ms == NEVER { return false }
     let wait = if ms == 0 { 1u64 } else { ms }
     let fresh = Timer { id, ms: wait, every, due: u.memory.now + wait, done: false, seen: true, part: u.memory.part }
@@ -591,7 +614,7 @@ pub fn Ui.rested(mut u: Ui, ms: u64) -> Option<bool> {
     if u.current == 0 { return .None }
     u.handles(ui_host.HANDLES_HOVER | ui_host.HANDLES_FOCUS)
     let id = mix(REST, u.current)
-    if !u.probing() {
+    if !u.only_asks() {
         if u.memory.resting is .Some(r) && r.id == id { u.memory.resting = .Some(Rest { seen: true, ..r }) }
         if u.memory.rested is .Some(r) && r.id == id { u.memory.rested = .Some(Rest { seen: true, ..r }) }
         return .None
@@ -642,7 +665,7 @@ pub fn Ui.likely(mut u: Ui) -> bool {
     if u.current == 0 { return false }
     u.handles(ui_host.HANDLES_HOVER | ui_host.HANDLES_FOCUS)
     let id = mix(LEAN, u.current)
-    if !u.probing() {
+    if !u.only_asks() {
         if u.memory.leaning is .Some(r) && r.id == id { u.memory.leaning = .Some(Rest { seen: true, ..r }) }
         return false
     }
@@ -666,7 +689,7 @@ pub fn Ui.comes_near(mut u: Ui, stamp: str) -> bool {
     u.own = true
     if u.current == 0 { return false }
     let id = mix(MARK, u.current)
-    if u.probing() { return u.signal == id }
+    if u.only_asks() { return u.signal == id }
     for k in mut u.memory.marks {
         if k.id != u.current { continue }
         k.seen = true
@@ -713,7 +736,7 @@ pub fn Ui.rounds(mut u: Ui) -> ui_host.LastRounds {
 /// the same, the one declared last gets it.
 pub fn Ui.shortcut(mut u: Ui, chord: str) -> bool {
     let id = u.next(SHORTCUT)
-    if u.probing() { return u.signal == id }
+    if u.only_asks() { return u.signal == id }
     match move ui_host.Chord.parse(chord) {
         .Some(c) => u.memory.shortcuts.push(Shortcut { id, chord: move c })
         .None => u.unread.push(chord.clone())
@@ -731,7 +754,7 @@ pub fn Ui.shortcut(mut u: Ui, chord: str) -> bool {
 /// ```
 pub fn Ui.rang(mut u: Ui, name: str) -> bool {
     let id = u.next(EAR)
-    if u.probing() { return u.signal == id }
+    if u.only_asks() { return u.signal == id }
     u.memory.ears.push(Ear { id, name: name.clone() })
     false
 }
@@ -744,7 +767,7 @@ pub fn Ui.rang(mut u: Ui, name: str) -> bool {
 /// ```
 pub fn Ui.rendered(mut u: Ui, name: str) -> Option<Option<pixels.Pixels>> {
     let id = u.next(EAR)
-    if u.probing() { return if u.signal == id && u.news is .Some(.Rendered(_, all)) { .Some(all.clone()) } else { .None } }
+    if u.only_asks() { return if u.signal == id && u.news is .Some(.Rendered(_, all)) { .Some(all.clone()) } else { .None } }
     u.memory.ears.push(Ear { id, name: name.clone(), of: .Pixels })
     .None
 }
@@ -752,7 +775,7 @@ pub fn Ui.rendered(mut u: Ui, name: str) -> Option<Option<pixels.Pixels>> {
 /// Returns the line sizes that `Todo.size_lines` with this name measured, once.
 pub fn Ui.sized(mut u: Ui, name: str) -> Option<Vec<ui_host.LineSize>> {
     let id = u.next(EAR)
-    if u.probing() { return if u.signal == id && u.news is .Some(.Sized(_, all)) { .Some(all.clone()) } else { .None } }
+    if u.only_asks() { return if u.signal == id && u.news is .Some(.Sized(_, all)) { .Some(all.clone()) } else { .None } }
     u.memory.ears.push(Ear { id, name: name.clone(), of: .Lines })
     .None
 }
@@ -761,7 +784,7 @@ pub fn Ui.sized(mut u: Ui, name: str) -> Option<Vec<ui_host.LineSize>> {
 /// the address started the app, it is returned after the start.
 pub fn Ui.opened(mut u: Ui) -> Option<str> {
     let id = u.next(DOOR)
-    if u.probing() { return if u.signal == id && u.news is .Some(.Opened(url)) { .Some(url.clone()) } else { .None } }
+    if u.only_asks() { return if u.signal == id && u.news is .Some(.Opened(url)) { .Some(url.clone()) } else { .None } }
     u.memory.doors.push(id)
     .None
 }
@@ -775,7 +798,7 @@ pub fn Ui.opened(mut u: Ui) -> Option<str> {
 /// ```
 pub fn Ui.from_page(mut u: Ui) -> Option<str> {
     let id = u.next(EAR)
-    if u.probing() { return if u.signal == id && u.news is .Some(.Given(json)) { .Some(json.clone()) } else { .None } }
+    if u.only_asks() { return if u.signal == id && u.news is .Some(.Given(json)) { .Some(json.clone()) } else { .None } }
     u.memory.ears.push(Ear { id, name: "", of: .Around })
     .None
 }
@@ -791,7 +814,7 @@ pub fn Ui.from_page(mut u: Ui) -> Option<str> {
 /// ```
 pub fn Ui.presence(mut u: Ui) -> Option<ui_host.Presence> {
     let id = u.next(WATCH)
-    if u.probing() { return if u.signal == id && u.news is .Some(.Presence(now)) { .Some(now) } else { .None } }
+    if u.only_asks() { return if u.signal == id && u.news is .Some(.Presence(now)) { .Some(now) } else { .None } }
     u.memory.watchers.push(id)
     .None
 }
@@ -804,7 +827,7 @@ pub fn Ui.presence(mut u: Ui) -> Option<ui_host.Presence> {
 /// ```
 pub fn Ui.short_of_memory(mut u: Ui) -> bool {
     let id = u.next(TIGHT)
-    if u.probing() { return u.signal == id && u.news is .Some(.ShortOfMemory) }
+    if u.only_asks() { return u.signal == id && u.news is .Some(.ShortOfMemory) }
     u.memory.savers.push(id)
     false
 }
@@ -830,7 +853,7 @@ pub fn Ui.screens(mut u: Ui) -> Vec<ui_host.Screen> {
 pub fn Ui.screens_changed(mut u: Ui) -> Option<Vec<ui_host.Screen>> {
     let id = u.next(SCREENS)
     u.memory.reads_screens = true
-    if u.probing() { return if u.signal == id && u.news is .Some(.Screens(now)) { .Some(now.clone()) } else { .None } }
+    if u.only_asks() { return if u.signal == id && u.news is .Some(.Screens(now)) { .Some(now.clone()) } else { .None } }
     u.memory.screeners.push(id)
     .None
 }
@@ -871,7 +894,7 @@ pub fn Ui.look_again(mut u: Ui, online: bool, every: u64 = 0) -> bool {
 /// ```
 pub fn Ui.full_screen(mut u: Ui, on: bool) -> Option<bool> {
     let id = u.next(FULL)
-    if u.probing() { return if u.signal == id && u.news is .Some(.FullScreen(now)) { .Some(now) } else { .None } }
+    if u.only_asks() { return if u.signal == id && u.news is .Some(.FullScreen(now)) { .Some(now) } else { .None } }
     u.memory.outside.fill(id, on)
     .None
 }
@@ -887,7 +910,7 @@ pub fn Ui.full_screen(mut u: Ui, on: bool) -> Option<bool> {
 /// ```blood
 /// u.ui_scale(m.larger)
 /// ```
-pub fn Ui.ui_scale(mut u: Ui, times: f64) { u.memory.lifted = true; if !u.probing() { u.memory.ui_scale = times } }
+pub fn Ui.ui_scale(mut u: Ui, times: f64) { u.memory.lifted = true; if !u.only_asks() { u.memory.ui_scale = times } }
 
 /// While `on`, closing the first window or quitting does not end the app. It returns that the user wants to leave, and
 /// your app decides, for example whether to save first.
@@ -903,7 +926,7 @@ pub fn Ui.ui_scale(mut u: Ui, times: f64) { u.memory.lifted = true; if !u.probin
 /// ```
 pub fn Ui.holds_open(mut u: Ui, on: bool) -> Option<ui_host.Leaving> {
     let id = u.next(LEAVES)
-    if u.probing() { return if u.signal == id && u.news is .Some(.Leaving(what)) { .Some(what) } else { .None } }
+    if u.only_asks() { return if u.signal == id && u.news is .Some(.Leaving(what)) { .Some(what) } else { .None } }
     u.memory.outside.hold(id, on)
     .None
 }
@@ -917,7 +940,7 @@ pub fn Ui.holds_open(mut u: Ui, on: bool) -> Option<ui_host.Leaving> {
 /// ```
 pub fn Ui.resumes(mut u: Ui, text: str) -> Option<str> {
     let id = u.next(RESUME)
-    if u.probing() { return if u.signal == id && u.news is .Some(.Resumed(was)) { .Some(was.clone()) } else { .None } }
+    if u.only_asks() { return if u.signal == id && u.news is .Some(.Resumed(was)) { .Some(was.clone()) } else { .None } }
     u.memory.outside.resume_with(id, text.clone())
     .None
 }
@@ -928,7 +951,7 @@ pub fn Ui.resumes(mut u: Ui, text: str) -> Option<str> {
 /// you, with an address if `Look.site` is set.
 pub fn Ui.here(mut u: Ui, title: str, url: str) {
     u.memory.lifted = true
-    if !u.probing() { u.memory.outside.be_at(ui_host.Here { title: title.clone(), url: url.clone() }) }
+    if !u.only_asks() { u.memory.outside.be_at(ui_host.Here { title: title.clone(), url: url.clone() }) }
 }
 
 /// Marks the current page as not found. The view still shows what you declare. A server that renders the page answers
@@ -937,7 +960,7 @@ pub fn Ui.here(mut u: Ui, title: str, url: str) {
 /// ```blood
 /// if m.missing { u.nowhere(); u.text("This article is gone.") }
 /// ```
-pub fn Ui.nowhere(mut u: Ui) { u.memory.lifted = true; if !u.probing() { u.memory.outside.nowhere = true } }
+pub fn Ui.nowhere(mut u: Ui) { u.memory.lifted = true; if !u.only_asks() { u.memory.outside.nowhere = true } }
 
 /// Sets the metadata of a web page for search engines and link previews, see docs/WEB_SERVER.md. If declared several
 /// times, the last one counts.
@@ -947,7 +970,7 @@ pub fn Ui.nowhere(mut u: Ui) { u.memory.lifted = true; if !u.probing() { u.memor
 /// ```
 pub fn Ui.about(mut u: Ui, about: ui_host.About) {
     u.memory.lifted = true
-    if u.probing() { return }
+    if u.only_asks() { return }
     if !about.picture.is_empty() && !about.picture.starts_with(ui_host.ASSET) && !ui_host.is_web_place(about.picture) { u.mistake("\"${about.picture}\" is no address for the picture of a page: it begins with / or https://") }
     if !about.counts_as.is_empty() && !ui_host.is_web_place(about.counts_as) { u.mistake("\"${about.counts_as}\" is no address that a page counts as: it begins with / or https://") }
     u.memory.outside.about = .Some(about.clone())
@@ -959,7 +982,7 @@ pub struct PageSaid { nowhere: bool, about: Option<ui_host.About> }
 /// Returns the metadata set so far.
 pub fn Ui.page_said(u: Ui) -> PageSaid { PageSaid { nowhere: u.memory.outside.nowhere, about: u.memory.outside.about.clone() } }
 /// Restores earlier metadata.
-pub fn Ui.unsay_page(mut u: Ui, move was: PageSaid) { if !u.probing() { u.memory.outside.nowhere = was.nowhere; u.memory.outside.about = was.about } }
+pub fn Ui.unsay_page(mut u: Ui, move was: PageSaid) { if !u.only_asks() { u.memory.outside.nowhere = was.nowhere; u.memory.outside.about = was.about } }
 
 /// Registers a global shortcut, such as "ctrl+alt+k", that also works while another app is in front. It is active as
 /// long as it is declared. Returns `.Pressed` each time, or `.Refused` once if the shortcut is not available. If
@@ -970,7 +993,7 @@ pub fn Ui.unsay_page(mut u: Ui, move was: PageSaid) { if !u.probing() { u.memory
 /// ```
 pub fn Ui.hotkey(mut u: Ui, chord: str) -> Option<ui_host.Hotkey> {
     let id = u.next(HOTKEY)
-    if u.probing() { return if u.signal == id && u.news is .Some(.Key(_, what)) { .Some(what) } else { .None } }
+    if u.only_asks() { return if u.signal == id && u.news is .Some(.Key(_, what)) { .Some(what) } else { .None } }
     match move ui_host.Chord.parse(chord) {
         .Some(c) => u.memory.outside.key(id, move c)
         .None => u.unread.push(chord.clone())
@@ -987,7 +1010,7 @@ pub fn Ui.hotkey(mut u: Ui, chord: str) -> Option<ui_host.Hotkey> {
 /// ```
 pub fn Ui.tray(mut u: Ui, tray: ui_host.Tray, entries: [Entry]) -> Option<str> {
     let id = u.next(TRAY)
-    if u.probing() { return u.chosen_out_there(id) }
+    if u.only_asks() { return u.chosen_out_there(id) }
     u.memory.outside.tray(id, tray, written(entries))
     .None
 }
@@ -996,7 +1019,7 @@ pub fn Ui.tray(mut u: Ui, tray: ui_host.Tray, entries: [Entry]) -> Option<str> {
 /// the last one counts.
 pub fn Ui.dock_menu(mut u: Ui, entries: [Entry]) -> Option<str> {
     let id = u.next(DOCK)
-    if u.probing() { return u.chosen_out_there(id) }
+    if u.only_asks() { return u.chosen_out_there(id) }
     u.memory.outside.dock(id, written(entries))
     .None
 }
@@ -1013,7 +1036,7 @@ pub fn Ui.dock_menu(mut u: Ui, entries: [Entry]) -> Option<str> {
 /// ```
 pub fn Ui.menu_bar(mut u: Ui, menus: [BarMenu]) -> Option<str> {
     let id = u.next(MENUS)
-    if u.probing() { return u.chosen_out_there(id) }
+    if u.only_asks() { return u.chosen_out_there(id) }
     u.memory.outside.menus(id, [ui_host.OwnMenu { place: m.place, title: m.title.clone(), entries: written(m.entries) } for m in menus])
     .None
 }
