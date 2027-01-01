@@ -524,6 +524,49 @@ const tests = {
     await js('getSelection().removeAllRanges()'); await sleep(300)
     assert(!(await js(`${list}.textContent`)).includes('row 1row'), 'the row at the beginning may go again')
   },
+  async 'what is selected is dragged away as it is copied, and what the app drags goes first'() {
+    const word = text => `[...document.querySelectorAll('#app *')].find(e => !e.children.length && e.textContent === '${text}').firstChild`
+    const select = (a, i, b, j) => js(`getSelection().setBaseAndExtent(${word(a)}, ${i}, ${word(b)}, ${j})`)
+    // Chrome stays in a drag that a test took from it until the page is another.
+    const again = async () => {
+      await load(url + 'across'); await at('/across', 'Across')
+      await js("document.addEventListener('dragstart', e => { const d = e.dataTransfer; window.carried = e.defaultPrevented ? null : [d.getData('text/plain'), d.getData('text/html'), d.effectAllowed, d.types.length] })")
+    }
+    const copied = () => js("(() => { const d = new DataTransfer(); document.querySelector('#app [data-u]').dispatchEvent(new ClipboardEvent('copy', { clipboardData: d, bubbles: true, cancelable: true })); return [d.getData('text/plain'), d.getData('text/html')] })()")
+    /** Presses on it and goes away. On a Mac a browser drags only after a moment. */
+    const carry = async (on, done = true) => {
+      const r = await box(on), [x, y] = [r.x + 6, r.y + 10]
+      await js('window.carried = undefined')
+      await b.mouse('mousePressed', x, y); await sleep(400)
+      for (let i = 1; i < 6; i++) { await b.mouse('mouseMoved', x + 5 * i, y + 2 * i, { buttons: 1 }); await sleep(30) }
+      if (done) { await b.mouse('mouseReleased', x + 25, y + 10); await sleep(200) }
+      return js('window.carried')
+    }
+    await b.tell('Input.setInterceptDrags', { enabled: true })
+    try {
+      await again(); await select('First', 0, 'last', 4); await sleep(300)
+      const whole = await copied(), got = await carry(named('Before'), false)
+      assert.deepEqual(got, [...whole, 'copy', 2]); assert(got[0].endsWith('\nrow 1198\nrow 1199\nlast') && got[0].includes('left RIGHT\none 0\ttwo 0'), got[0].slice(0, 99))
+      // Into a field of the app. What was selected is still there, and still selected.
+      const field = await box(named('Here')), to = { x: field.x + 20, y: field.y + 10 }
+      for (const type of ['dragEnter', 'dragOver', 'drop']) await b.tell('Input.dispatchDragEvent', { type, ...to, data: { items: [{ mimeType: 'text/plain', data: 'rst left' }], dragOperationsMask: 1 } })
+      await until(`${named('Here')}.value === 'rst left'`, 'the words in the field'); assert.equal(await js(`${named('Before')}.textContent`), 'First')
+      // A list that does not say what is in its rows: rather nothing than something with a hole in it.
+      await again(); await select('First', 0, 'last', 4); await sleep(300)
+      await js("{ const p = window.ui_web.page, was = p.tell.bind(p); p.tell = (uid, e) => e[0] === 'chosen_rows' && e[1][2][0] !== '0' ? undefined : was(uid, e) }")
+      assert.equal(await carry(named('Before')), null)
+      // Not moved, it is a press, and nothing is selected any more.
+      await again(); await select('First', 0, 'left', 4); await sleep(300)
+      const r = await box(named('Before')); await b.mouse('mousePressed', r.x + 6, r.y + 10); await b.mouse('mouseReleased', r.x + 6, r.y + 10); await sleep(200)
+      assert(await js('getSelection().isCollapsed'))
+      // In something that the app drags: words are selected first, and then go along with it.
+      await again()
+      const heard = `${named('Chose')}?.textContent ?? ''`, was = await js(heard)
+      await carry(named('Carried')); assert.equal(await js(heard), was); assert((await js('String(getSelection())')).length > 1, 'it is selected')
+      await select('Carried along', 0, 'Carried along', 13); await sleep(300)
+      assert.equal(await carry(named('Carried')) ?? null, null); await until(`(${heard}) !== ${JSON.stringify(was)}`, 'the app drags')
+    } finally { await b.tell('Input.setInterceptDrags', { enabled: false }) }
+  },
   async 'an app hears what was selected across texts, and when nothing is any more'() {
     await load(url + 'across'); await at('/across', 'Across')
     const word = text => `[...document.querySelectorAll('#app *')].find(e => !e.children.length && e.textContent === '${text}').firstChild`

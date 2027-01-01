@@ -115,8 +115,8 @@ export class Drags {
     if (e.button !== 0 || !(e.target instanceof Element)) return
     const touch = e.pointerType === 'touch'
     this.#drawn = e.target.closest('svg.canvas, canvas') !== null
-    // A text that says so is selected, wherever it is.
-    if (!touch && getComputedStyle(e.target).userSelect === 'text') return
+    // A text that says so is selected, wherever it is. Only what is selected already goes along with what the app drags.
+    if (!touch && getComputedStyle(e.target).userSelect === 'text' && !this.#page.isChosen(e.clientX, e.clientY)) return
     const across: Element[] = [], down: Element[] = []
     for (const at of around(e.target, dom.root)) {
       const own = dom.specOf(at), grip = own?.uid && dom.at.get(own.uid) === at ? gripOf(own.node) : null

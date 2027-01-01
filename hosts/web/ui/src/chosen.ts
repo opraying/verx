@@ -106,6 +106,11 @@ function asHtml(parts: Part[]): string {
   return out
 }
 
+function put(to: DataTransfer, parts: Part[]) {
+  to.setData('text/plain', parts.map(p => p.gap + p.words).join(''))
+  to.setData('text/html', asHtml(parts))
+}
+
 export class Chosen {
   readonly #page: Page
   /** The rows that each list keeps. */
@@ -113,6 +118,8 @@ export class Chosen {
   #down = false
   #wait: ReturnType<typeof setTimeout> | undefined
   #asked = 0
+  /** A list did not say what is in the rows that are gone. */
+  #lacks = false
   /** What a box was told last that is selected in it (ui/engine/host/across_told.blood). */
   #told: { area: bigint, text: string, place: string } | null = null
   /** What the lists said for that, and of which rows. */
@@ -127,6 +134,8 @@ export class Chosen {
     root.addEventListener('pointerdown', () => { this.#down = true }, true)
     for (const name of ['pointerup', 'pointercancel']) addEventListener(name, () => { this.#down = false; this.#changed() }, { capture: true, signal })
     root.addEventListener('copy', e => this.#copy(e))
+    // After `Drags`, which keeps the pointer for what the app drags.
+    root.addEventListener('dragstart', e => this.#carry(e))
     signal.addEventListener('abort', () => { clearTimeout(this.#wait); clearTimeout(this.#again) })
   }
 
@@ -192,23 +201,49 @@ export class Chosen {
 
   #copy(e: ClipboardEvent) {
     if (e.defaultPrevented || !e.clipboardData || isField(e.target)) return
+    const parts = this.#parts()
+    if (!parts) return
+    put(e.clipboardData, parts)
+    e.preventDefault()
+  }
+  /**
+   * What is selected is dragged away, with what a copy has. The browser takes it now or never, and the app answers at once. If a list does not, nothing is dragged: whoever gets the words
+   * could not see that some are missing.
+   */
+  #carry(e: DragEvent) {
+    // A link or a picture that is dragged by itself is an element, and what is selected a text.
+    if (e.defaultPrevented || !e.dataTransfer || !(e.target instanceof Text)) return
+    const parts = this.#parts()
+    if (!parts) return
+    if (this.#lacks) { e.preventDefault(); return }
+    e.dataTransfer.clearData()
+    put(e.dataTransfer, parts)
+    // Nothing is taken out of a text that is only read.
+    e.dataTransfer.effectAllowed = 'copy'
+  }
+
+  /** What is selected in a box with `select-text`, with the rows that are gone. */
+  #parts(): Part[] | null {
     let s = this.#selection()
     const area = s && this.#area(s)
-    if (!s || area === undefined || area === null) return
+    if (!s || area === undefined || area === null) return null
     this.#settle()
     const fills = this.#fills(area), within = this.#page.dom.at.get(area)
     s = this.#selection()
-    if (!within || !s) return
+    if (!within || !s) return null
     const parts = this.#filled(this.#pieces(s, within, area), fills)
-    if (!parts.length) return
-    e.clipboardData.setData('text/plain', parts.map(p => p.gap + p.words).join(''))
-    e.clipboardData.setData('text/html', asHtml(parts))
-    e.preventDefault()
+    return parts.length ? parts : null
+  }
+  /** Whether a point of the window is on words that are selected in a box with `select-text`. */
+  on(x: number, y: number): boolean {
+    const s = this.#selection(), area = s ? this.#area(s) : undefined, within = area === undefined ? undefined : this.#page.dom.at.get(area)
+    return !!s && !!within && this.#lines(s, within).some(b => x >= b.left && x <= b.right && y >= b.top && y <= b.bottom)
   }
 
   /** What the app says is in the rows that are gone, by their list. */
   #fills(area: bigint): Map<bigint, Part[]> {
     const fills = new Map<bigint, Part[]>()
+    this.#lacks = false
     for (const list of this.#lists(area)) { const all = this.#ask(list); if (all) fills.set(list, all) }
     return fills
   }
@@ -337,7 +372,7 @@ export class Chosen {
     for (let skip = 0; ;) {
       this.#tell(list, from, to, number, skip)
       const said = items(this.#page.nodes(list)[0]?.props.__chosen_words), [which, next] = (said[0]?.[0] ?? '').split(' ').map(Number)
-      if (which !== number || next === undefined || next && next <= skip) { this.#tell(list, from, to); return null }
+      if (which !== number || next === undefined || next && next <= skip) { this.#lacks = true; this.#tell(list, from, to); return null }
       const looks: ReturnType<typeof looksOf>[] = []
       let due: string | null = null
       for (const [id, words] of said.slice(1)) {
