@@ -46,13 +46,14 @@ const WITHOUT = process.env.WITHOUT !== 'new' ? null : `${DROPS}; ${PLACES}; { c
 const PATIENCE = 60_000
 /** What a test ends with if Chrome itself fell over, for `scripts/web.py`. */
 const CHROME_FELL = 3
-export async function open(url, scratch, { width = 1200, height = 800, touch = false, profile: own } = {}) {
+/** `glides`: it scrolls smoothly where a page asks for that, also on a Mac whose settings say that nothing does. */
+export async function open(url, scratch, { width = 1200, height = 800, touch = false, glides = false, profile: own } = {}) {
   const notes = resolve(scratch, 'browsers')
   mkdirSync(notes, { recursive: true })
   closeLeft(notes)
   // One of the test's own stays, to be opened again.
   const profile = resolve(own ?? mkdtempSync(scratch + '/profile-'))
-  const chrome = spawn(CHROME, ['--headless=new', '--remote-debugging-port=0', '--user-data-dir=' + profile, '--no-first-run', '--hide-scrollbars', '--mute-audio', `--window-size=${width},${height}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'], detached: true })
+  const chrome = spawn(CHROME, ['--headless=new', '--remote-debugging-port=0', '--user-data-dir=' + profile, '--no-first-run', '--hide-scrollbars', '--mute-audio', ...(glides ? ['--enable-smooth-scrolling'] : []), `--window-size=${width},${height}`, 'about:blank'], { stdio: ['ignore', 'ignore', 'pipe'], detached: true })
   const note = `${notes}/${chrome.pid}.json`, clean = () => { if (!own) rmSync(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }); rmSync(note, { force: true }) }
   const stays = alsoEnds(() => { endGroup(chrome.pid); clean() })
   const waiting = new Map(), gone = new Promise(done => { chrome.on('exit', done); chrome.on('error', done) })

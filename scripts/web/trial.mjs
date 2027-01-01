@@ -5,7 +5,7 @@ import { helpers, near, open, run, sleep } from './browser.mjs'
 
 const [url, folder] = process.argv.slice(2)
 mkdirSync(folder, { recursive: true })
-const b = await open(url, folder)
+const b = await open(url, folder, { glides: true })
 const { js, press, until } = b, { button, box, during, key } = helpers(b)
 const named = name => `document.querySelector('#app [data-u][aria-label="${name}"]')`
 const PICTURE = "(p => p && (r => [r.x, r.y, r.width])(p.getBoundingClientRect()))(document.querySelector('[data-flight]'))"
@@ -489,6 +489,41 @@ const tests = {
       const [a, b] = [await of(name), await of('of ' + name)]
       assert(Math.abs(a.x - b.x) < 1 && Math.abs(b.y - a.bottom - 4) < 1, `${name}: ${JSON.stringify([a, b])}`)
     }
+  },
+  async 'an upright slider has its lowest at the bottom, for the pointer and for keys, and is found by its name for tests'() {
+    await load(url + 'boxes'); await at('/boxes', 'Boxes')
+    const mast = "document.querySelector('[data-testid=mast]')", r = await box(mast)
+    assert.deepEqual([await js(mast + ".getAttribute('aria-orientation')"), r.height > 100 && r.height > 3 * r.width], ['vertical', true], JSON.stringify(r))
+    const press = async y => { for (const kind of ['mousePressed', 'mouseReleased']) await b.mouse(kind, r.x + r.width / 2, r.y + y); await sleep(200); return js(mast + '.valueAsNumber') }
+    const low = await press(r.height - 12), high = await press(12)
+    assert(low < 15 && high > 85, `${low} below, ${high} above`)
+    await key('ArrowDown', 40); await sleep(200); assert.equal(await js(mast + '.valueAsNumber'), high - 1)
+  },
+  async 'the header of a group stays at the top until the next one takes its place, and a list goes back to where it begins'() {
+    const list = named('Groups') + ".closest('.scroll')", head = n => js(`${named('Head ' + n)}.getBoundingClientRect().y - ${list}.getBoundingClientRect().y`), go = y => js(`${list}.scrollTo({ top: ${y}, behavior: 'instant' })`)
+    await go(400); await sleep(100); near(await head(0), 0); assert(await head(1) > 120)
+    await go(1000); await sleep(100); near(await head(1), 0)
+    // It is over the one before, and over the rows.
+    assert.equal(await js(`(r => document.elementFromPoint(r.x + 20, r.y + 10).closest('[aria-label]').ariaLabel)(${list}.getBoundingClientRect())`), 'Head 1')
+    const seen = (await during(list + '.scrollTop', () => press(button('Again'))))
+    assert.equal(seen.at(-1), 0); assert(new Set(seen).size > 5, 'it is seen on its way: ' + [...new Set(seen)].join())
+    // Who takes hold of it stays there.
+    await go(1000); await press(button('Again')); await until(list + '.scrollTop < 350', 'that it goes')
+    const at = await box(list); await b.mouse('mouseWheel', at.x + 20, at.y + 60, { deltaX: 0, deltaY: 40 }); await sleep(1000)
+    assert(await js(list + '.scrollTop') > 0, 'the wheel has the last word')
+  },
+  async 'what a drag has no room for goes to what scrolls around it'() {
+    const shelf = named('Shelf') + ".closest('.scroll')", held = named('Held') + '.textContent', r = await box(shelf), [x, y] = [r.x + 170, r.y + 40]
+    await b.mouse('mousePressed', x, y)
+    for (let i = 1; i <= 15; i++) { await b.mouse('mouseMoved', x - i * 10, y, { buttons: 1 }); await sleep(16) }
+    await sleep(150)
+    const own = Number(await js(held)), on = await js(shelf + '.scrollLeft')
+    // 150 in all: 30 are its own, and the 10 or so after which the other one has it are not made up for with a jump.
+    near(own, -30); assert(on > 80 && on < 121, 'scrolled ' + on)
+    // Back: first what went last.
+    for (let i = 14; i >= 0; i--) { await b.mouse('mouseMoved', x - i * 10, y, { buttons: 1 }); await sleep(16) }
+    await sleep(150); near(await js(shelf + '.scrollLeft'), 0); near(Number(await js(held)), 0)
+    await b.mouse('mouseReleased', x, y)
   },
   async 'what is selected across texts is copied as in a window of ours, with the rows of a list that are gone'() {
     await load(url + 'across'); await at('/across', 'Across')
