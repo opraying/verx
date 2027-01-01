@@ -41,7 +41,7 @@ import { Reader, Writer } from './bytes.ts'
 import type { Scout, Scouted, Scouts } from './scout.ts'
 import { breath } from './breath.ts'
 import type { Spec } from './element.ts'
-import { type UiCoreHostEvent, putGuestUiCall, putGuestUiSight, takeGuestUiSaid, type GuestUiCall, type GuestUiDress, type GuestUiFrame, type GuestUiHop, type GuestUiPoke, type GuestUiSight, type UiHostChord, type UiHostDrawing, type UiHostHaul, type UiHostHeld, type UiHostRowGoal, type UiHostSurroundings } from './wire.gen.ts'
+import { type UiCoreHostEvent, putGuestUiCall, putGuestUiSight, takeGuestUiSaid, type GuestUiCall, type GuestUiDress, type GuestUiFrame, type GuestUiHop, type GuestUiPoke, type GuestUiSight, type UiHostChord, type UiHostDrawing, type UiHostHaul, type UiHostHeld, type UiHostOwnKey, type UiHostRowGoal, type UiHostSurroundings } from './wire.gen.ts'
 
 export const NOBODY: UiHostHeld = { cmd: false, ctrl: false, alt: false, shift: false, clicks: 0n, pen: null }
 /** So often the app is asked again because what it showed has another size than before. */
@@ -120,6 +120,8 @@ export class Page {
   #wishes: GuestUiFrame['wishes'] = []
   #jobs = new Map<string, number>()
   #holds = false
+  /** The shortcuts for all apps that were refused, by their ids. */
+  #refused = new Map<bigint, string>()
   readonly #asks: Asks
   readonly #aloud: Aloud
   readonly #moves: Moves
@@ -621,8 +623,16 @@ export class Page {
     }
     // Only while something would be lost: a browser keeps a page for the way back if nobody asks.
     if ((f.outside.holds !== null) !== this.#holds) { this.#holds = !this.#holds; if (this.#holds) addEventListener('beforeunload', hold, { signal: this.ground.ends }); else removeEventListener('beforeunload', hold) }
+    this.#refuse(f.outside.keys)
     this.history.told(f.outside)
     for (const p of f.problems) console.warn(p)
+  }
+
+  /** No page hears of keys while another app is in front. Said once for each, as on a phone. */
+  #refuse(keys: UiHostOwnKey[]) {
+    const now = new Map(keys.map(k => [k.id, JSON.stringify(k.chord)]))
+    for (const [id, chord] of now) if (this.#refused.get(id) !== chord) queueMicrotask(() => this.poke({ is: 'Heard', 0: { is: 'Key', 0: id, 1: 'Refused' } }))
+    this.#refused = now
   }
 
   /** Only a list knows where its rows are; what merely scrolls has an end. */
