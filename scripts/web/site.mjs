@@ -181,8 +181,18 @@ await run(b, {
     await key('Escape', 27); await until(`!(${open('Docs')}) && document.activeElement === ${head('Docs')}`, 'back at its button')
     await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await sleep(400)
     // Who points at it and presses right away wants it open, however long the button is down; the next press closes it.
-    await over('Product'); await until(open('Product')); const { x, y, width, height } = await box(head('Product')), on = [x + width / 2, y + height / 2]
-    await b.mouse('mousePressed', ...on); await sleep(120); await b.mouse('mouseReleased', ...on); await sleep(400); assert(await js(open('Product')), 'pressed right after it opened')
+    const { x, y, width, height } = await box(head('Product')), on = [x + width / 2, y + height / 2]
+    // Right away is half a second (ui/kit/by_itself.blood). On a busy machine the press may come later than that, and is none of these: then once more.
+    let late = Infinity
+    for (let i = 0; i < 8 && late > 400; i++) {
+      if (i) { await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await until(`!(${open('Product')})`); await sleep(400) }
+      await js(`(e => { const opened = () => { if (e.ariaExpanded === 'true') { window.opened_at ??= performance.now(); seen.disconnect() } }, seen = new MutationObserver(opened); window.opened_at = window.late = undefined
+        seen.observe(e, { attributes: true }); addEventListener('pointerdown', () => { window.late = performance.now() - window.opened_at }, { capture: true, once: true }) })(${head('Product')})`)
+      await over('Product'); await until(open('Product'))
+      await b.mouse('mousePressed', ...on); await sleep(120); await b.mouse('mouseReleased', ...on); await sleep(400)
+      late = await js('window.late')
+    }
+    assert(late <= 400, `no press came right after it opened: ${late} ms`); assert(await js(open('Product')), `pressed ${Math.round(late)} ms after it opened`)
     await b.mouse('mousePressed', ...on); await sleep(120); await b.mouse('mouseReleased', ...on); await until(`!(${open('Product')})`, 'closed by the next press')
     // Escape is no such press.
     await b.mouse('mouseMoved', 700, 700, { button: 'none', clickCount: 0 }); await sleep(400)

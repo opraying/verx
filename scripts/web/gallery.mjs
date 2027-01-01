@@ -27,6 +27,13 @@ const tests = {
     await until("window.ui_web?.page.tree && document.querySelector('h1')?.textContent === 'Week calendar'")
     assert.equal(await js('location.pathname'), '/week-calendar')
   },
+  async 'a shortcut for all apps is refused at once, and again when it is asked for again'() {
+    await go('Keyboard')
+    const listen = "document.querySelector('[role=switch][aria-label=\"Listen for it\"]')", refused = "[...document.querySelectorAll('#app *')].some(e => !e.children.length && e.textContent.startsWith('The system did not take it'))"
+    assert.equal(await js(refused), false)
+    await press(listen); await until(refused, 'the refusal'); assert.equal(await js(listen + '.ariaChecked'), 'false')
+    await press(listen); await sleep(500); assert.equal(await js(listen + '.ariaChecked'), 'false'); assert.equal(await js(refused), true)
+  },
   async 'a text cut in the middle or at the start is copied and read aloud as a whole'() {
     await go('Text'); await cuts(js)
     const { nodes } = await b.tell('Accessibility.getFullAXTree'), said = nodes.filter(n => !n.ignored && n.role?.value === 'StaticText').map(n => n.name.value).filter(n => /\.jpg/.test(n))
