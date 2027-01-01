@@ -34,6 +34,7 @@ printf 'extern int app_main(void);\nint main(void) { return app_main(); }\n' > "
 xcrun clang "$out/main.c" "$out/lib.a" -o "$out/library" -lobjc -framework Foundation -Wl,-dead_strip -Wl,-dead_strip_dylibs
 xcrun dsymutil "$out/library" -o "$out/library.dSYM"
 strip -S -x "$out/library"
+if xcrun nm -u "$out/library" | grep -Eq ' ?_snprintf$'; then echo "WRONG: traps go past ending"; exit 1; fi
 "$out/library" "$verx" "$out/library.dSYM"
 
 echo "-- for iPhone"
@@ -42,5 +43,5 @@ phone="$app/.verx/ios-arm64-release/crashes-trial"
 id=$(xcrun dwarfdump --uuid "$phone" | awk '{ print tolower($2) }')
 # Its names lie under its UUID, and it takes our functions instead of those of the system.
 xcrun dwarfdump --debug-line "$app/.verx/symbols/$id.dSYM" | grep -q dies.blood
-if xcrun nm -u "$phone" | grep -Eq ' ?_(dprintf|_exit|_longjmp)$'; then echo "WRONG: traps go past crashes_apple"; exit 1; fi
+if xcrun nm -u "$phone" | grep -Eq ' ?_(dprintf|snprintf|_exit|_longjmp)$'; then echo "WRONG: traps go past crashes_apple"; exit 1; fi
 rm -rf "$app/.verx"

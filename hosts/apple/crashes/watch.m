@@ -240,7 +240,7 @@ __attribute__((visibility("hidden"))) int dprintf(int fd, const char *restrict f
   return r;
 }
 
-static _Noreturn void trap(const char *why, size_t len, const void *fp) {
+static void told(const char *why, size_t len, const void *fp) {
   if (mine()) {
     Out o = {.fd = file};
     // The rest is a hint, or a second trap.
@@ -255,10 +255,16 @@ static _Noreturn void trap(const char *why, size_t len, const void *fp) {
     put_images(&o, &found);
     finish(&o);
   }
+}
+static _Noreturn void trap(const char *why, size_t len, const void *fp) {
+  told(why, len, fp);
   // Ended like any other crash, so that the system writes its report too.
   signal(SIGABRT, SIG_DFL);
   abort();
 }
+
+// An app with `ending`, as all with a loop of ours, hears of it from there, and ends a little later.
+void blood_ending_told(const char *why, const void *frame) { told(why, strnlen(why, 1024), frame); }
 
 __attribute__((visibility("hidden"), noreturn, noinline)) void _exit(int code) {
   size_t len = atomic_load(&message_len);

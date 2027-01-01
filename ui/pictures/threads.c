@@ -340,7 +340,18 @@ int blood_loads_start(void (*call)(void *), void *what) {
 }
 static int processors(void) { SYSTEM_INFO i; GetSystemInfo(&i); return (int)i.dwNumberOfProcessors; }
 #else
-static void *begin(void *of) { begun b = *(begun *)of; free(of); b.call(b.what); return 0; }
+static void *begin(void *of) {
+    begun b = *(begun *)of;
+    free(of);
+    // `core/ending` knows them by it: a trap here spoils one picture and does not end an app for a phone.
+#ifdef __APPLE__
+    pthread_setname_np("blood pictures");
+#else
+    pthread_setname_np(pthread_self(), "blood pictures");
+#endif
+    b.call(b.what);
+    return 0;
+}
 int blood_loads_start(void (*call)(void *), void *what) {
     begun *b = malloc(sizeof *b);
     if (!b) return 0;

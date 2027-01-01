@@ -57,6 +57,7 @@ scripts/blood_issues.py --blood 0.0.23   # 换一个装好的版本
 | [036](036-objc-block-holds-text.md) | 交给 Objective-C 的块里用了外面的 `str`：`invalid BIR: rule 4` | 检查通过，编译或测试拒绝 | 0.0.25 | 还在 | 块里只用数、`bool` 和 `objc.Ref`，见 `ui_uikit/field_tests.blood` 的 `change` |
 | [037](037-calls-itself-in-closure.md) | 函数在自己交出去的闭包里调用自己：`bad_callback` | 检查通过，编译或测试拒绝 | 0.0.25 | 还在 | `ui/kit/menu.blood` 的 `deeper`：中间隔一个函数 |
 | [038](038-waits-in-a-library.md) | 编成库的程序（iPhone 和安卓的应用）里，任务等频道或标志时每 20 ms 醒一次 | 工具链和缓存 | 0.0.25 | 还在 | `core/waits` 的 `Bell`，`ui_work` 的 `serve`；只等取消的用 `CancelToken.wait` |
+| [039](039-break-in-a-library.md) | 编成库的程序（iPhone 和安卓的应用）里，一个任务出错，外面各层作用域里的任务都被取消，应用照常开着 | 工具链和缓存 | 0.0.25 | 还在 | `core/ending` 让出错的线程停住，等保存做完再结束；换版本还要跑 `scripts/crashes.sh` |
 
 ## 可以去掉的绕法
 

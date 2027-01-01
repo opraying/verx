@@ -86,9 +86,13 @@ struct Shape {
     rung: std.sync.Atomic<bool>
     /// Commands sent once that are not done.
     owed: std.sync.Atomic<u64>
+    /// The threads that do one right now, by `std.tasks.job_id`.
+    saving: std.sync.Mutex<Vec<u64>>
     /// Told when `serve` returns.
     over: std.sync.WaitFlag
 }
+
+fn Shape.release(move s: std.sync.Shared<Shape>) { std.sync.Shared.release_with(move s) { move v => { let Shape { saving, .. } = move v; let _ = std.sync.Mutex.into_inner(move saving) } } }
 
 /// Between the event loop and the threads that work for it. In `main`:
 ///
@@ -115,7 +119,7 @@ pub struct Line<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Share
 }
 
 pub fn Line.new<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>() -> Line<Cmd, Msg> {
-    Line { orders: std.sync.Channel.unbounded(), answers: std.sync.Channel.unbounded(), shape: std.sync.Shared.new(Shape { rung: std.sync.Atomic.new(false), owed: std.sync.Atomic.new(0u64), over: std.sync.WaitFlag.new() }), bell: waits.Bell.new() }
+    Line { orders: std.sync.Channel.unbounded(), answers: std.sync.Channel.unbounded(), shape: std.sync.Shared.new(Shape { rung: std.sync.Atomic.new(false), owed: std.sync.Atomic.new(0u64), saving: std.sync.Mutex.new([]), over: std.sync.WaitFlag.new() }), bell: waits.Bell.new() }
 }
 
 /// Once `serve` is over.
@@ -123,7 +127,7 @@ pub fn Line.close<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Sha
     let Line { orders, answers, shape, bell } = move l
     std.sync.Channel.close_drain(move orders) { move o => Order.release(move o) }
     std.sync.Channel.close_drain(move answers) { move a => Answer.release(move a) }
-    std.sync.Shared.release(move shape)
+    Shape.release(move shape)
     bell.close()
 }
 
@@ -137,10 +141,12 @@ pub struct Desk<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Share
     taken: std.sync.Channel<Stop>
     shape: std.sync.Shared<Shape>
     bell: waits.Bell
+    /// A job broke: no other begins.
+    broke: bool
 }
 
 pub fn Line.desk<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>) -> Desk<Cmd, Msg> {
-    Desk { live: [], next: ONCE + 1, orders: l.orders.sink(), answers: l.answers.with_receiver() { r => r.share() }, taken: std.sync.Channel.unbounded(), shape: l.shape.share(), bell: l.bell.share() }
+    Desk { live: [], next: ONCE + 1, orders: l.orders.sink(), answers: l.answers.with_receiver() { r => r.share() }, taken: std.sync.Channel.unbounded(), shape: l.shape.share(), bell: l.bell.share(), broke: false }
 }
 
 /// How long to wait for work when the app ends, counted from the same moment.
@@ -175,7 +181,7 @@ pub fn Desk.leave<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Sha
     std.sync.Sink.release(move orders)
     std.sync.Receiver.release(move answers)
     let left = shape.with() { s => s.wait(patience) }
-    std.sync.Shared.release(move shape)
+    Shape.release(move shape)
     left
 }
 
@@ -209,7 +215,7 @@ pub fn Desk.want<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shar
     dismiss(move gone)
     for j in move jobs {
         let Job { key, cmd, after, lasts } = move j
-        if d.live.any({ e => e.key == key }) { continue }
+        if d.broke || d.live.any({ e => e.key == key }) { continue }
         let stop = Stop.new()
         d.order(Order { id: d.next, cmd: move cmd, after, stop: stop.share(), lasts })
         d.live.push(Entry { key: move key, id: d.next, stop: move stop })
@@ -222,6 +228,15 @@ pub fn Desk.once<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shar
     let _ = d.shape.with() { s => s.owed.fetch_add(1u64, .SeqCst) }
     d.order(Order { id: ONCE, cmd: move cmd, after: std.time.millis(0), stop: Stop.new(), lasts: false })
 }
+
+/// The thread of the job with this number, a `std.tasks.job_id`, stands still for good, and the app is about to end: no more jobs begin, but what is sent once is still done. If it was doing
+/// such a thing itself, nobody waits for that.
+pub fn Desk.breaks<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(mut d: Desk<Cmd, Msg>, job: u64) {
+    d.broke = true
+    d.shape.with() { s => if s.saved(job) { let _ = s.owed.fetch_sub(1u64, .SeqCst) } }
+}
+/// Whether that thread was doing something sent once. It no longer is.
+fn Shape.saved(s: Shape, job: u64) -> bool { s.saving.with() { mut all => { let before = all.len(); all.retain({ j => j != job }); all.len() < before } } }
 
 /// Whether something that was sent once is not done yet.
 pub fn Desk.owes<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(d: Desk<Cmd, Msg>) -> bool { d.shape.with() { s => s.owed.load(.SeqCst) > 0u64 } }
@@ -408,13 +423,14 @@ fn Lane.put<Cmd>(l: Lane<Cmd>, move o: Order<Cmd>) {
 /// Waits until it is time. Nobody has to listen for its stop meanwhile, which saves a thread.
 fn Order.begins<Cmd>(o: Order<Cmd>) -> bool { !(o.after.ns > 0 && o.stop.comes_within(o.after)) && !o.stop.is_told() }
 fn Line.done<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, lane: Lane<Cmd>, move o: Order<Cmd>) {
-    if o.id == ONCE { let _ = l.shape.with() { s => s.owed.fetch_sub(1u64, .SeqCst) } }
+    if o.id == ONCE { l.shape.with() { s => if s.saved(std.tasks.job_id()) { let _ = s.owed.fetch_sub(1u64, .SeqCst) } } }
     Order.release(move o)
     let _ = lane.free.fetch_add(1, .AcqRel)
 }
 
 fn Line.run<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, lane: Lane<Cmd>, perform: |Cmd| -> Option<Msg> from {}, wake: || -> ()) needs { std.tasks.Tasks } {
     while waits.next(lane.orders, lane.bell) is .Some(o) {
+        if o.id == ONCE { l.shape.with() { s => s.saving.with() { mut all => all.push(std.tasks.job_id()) } } }
         if o.begins() {
             let answer = if o.id == ONCE { perform(o.cmd) } else { o.stop.around({ => perform(o.cmd) }) }
             if move answer is .Some(m) { l.reply(o.id, move m, .None, wake) }
@@ -424,6 +440,7 @@ fn Line.run<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable
 }
 fn Line.run_saying<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, lane: Lane<Cmd>, perform: |Cmd, (|move Msg| -> bool)| -> Option<Msg> from {}, wake: || -> ()) needs { std.tasks.Tasks } {
     while waits.next(lane.orders, lane.bell) is .Some(o) {
+        if o.id == ONCE { l.shape.with() { s => s.saving.with() { mut all => all.push(std.tasks.job_id()) } } }
         if o.begins() {
             let answer = if o.id == ONCE { perform(o.cmd, { move m => l.say(ONCE, o.stop, move m, wake) }) } else { o.stop.around({ => perform(o.cmd, { move m => l.say(o.id, o.stop, move m, wake) }) }) }
             if move answer is .Some(m) { l.reply(o.id, move m, .None, wake) }

@@ -53,3 +53,33 @@ static void *broken(void *_) {
   return _;
 }
 void blood_dies_twice(void) { run(broken, NULL); }
+
+__attribute__((weak)) int blood_cdylib_last_trap(void) { return -1; }
+int32_t blood_dies_is_library(void) { return blood_cdylib_last_trap() != -1; }
+
+// With `ending` the one in this program is not that of the system. The first three look like what a trap writes, but are not written where it does.
+#undef snprintf
+extern const char *blood_last_trap_msg(void);
+void blood_dies_in_pieces(void) {
+  char *to = (char *)blood_last_trap_msg();
+  int n = snprintf(to, 1024, "trap: %s in %.*s (%s", "integer_overflow", 4, "adds", "here");
+  n += snprintf(to + n, 1024 - (size_t)n, " or %s", "there");
+  snprintf(to + n, 1024 - (size_t)n, ": one of these overflowed first; a build without delayed overflow traps names which)");
+  fprintf(stderr, "went on\n");
+}
+int32_t blood_dies_prints(void) {
+  char to[64], as[64];
+  int wrong = 0;
+  const char *formats[] = {"trap: %s in %.*s at %s", "trap: %s", ": one of these overflowed %s", "%s: %d", "t", ":", ""};
+  for (int k = 0; k < 7; k++) for (size_t room = 0; room < 40; room += 13) {
+    memset(to, 7, 64), memset(as, 7, 64);
+    int n, m;
+    if (k == 0) n = snprintf(to, room, formats[k], "a", 3, "bcdef", "here"), m = [[NSString stringWithFormat:@"trap: a in bcd at here"] length];
+    else if (k == 3) n = snprintf(to, room, formats[k], "abc", -42), m = 8;
+    else n = snprintf(to, room, formats[k], "word"), m = (int)[[NSString stringWithFormat:[NSString stringWithUTF8String:formats[k]], "word"] length];
+    NSString *whole = k == 0 ? @"trap: a in bcd at here" : k == 3 ? @"abc: -42" : [NSString stringWithFormat:[NSString stringWithUTF8String:formats[k]], "word"];
+    if (room) { strlcpy(as, whole.UTF8String, room); if (strcmp(to, as)) wrong++; } else if (to[0] != 7) wrong++;
+    if (n != m) wrong++;
+  }
+  return wrong;
+}

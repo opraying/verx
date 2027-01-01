@@ -32,6 +32,7 @@
 - **有默认值的参数后面只能再跟一个闭包**：两个闭包的函数（`hover_card_with`）加不了默认参数，只好另开一个名字。
 - **`copy`、`clone` 不能做方法名；`type 名字 = 别的类型` 不是别名**，后面要有 `where`。`Map` 不能直接 `for`，用 `.keys()`。
 - **编成 `staticlib` 时，`app_main` 里的 trap 不结束程序**：它跳回入口，入口返回 0，iPhone 的应用看上去是正常退出，系统也没有报告。在 `@c_fn` 里（点击、回调）才是 `_exit(101)`，也没有信号。
+  任务里的 trap 也不结束，还取消所有后台工作：[039](blood_issues/039-break-in-a-library.md)，`core/ending` 让应用存完再结束。
   `hosts/apple/crashes` 换掉应用自己的 `dprintf`、`_exit`、`_longjmp` 来补，见 `CRASHES.md`；换版本后跑 `scripts/crashes.sh`。
 - **`staticlib` 不收写了 `frameworks` 的包**（`static archive cannot embed a package's … -framework`）。在 `.m` 里写 `__asm__(".linker_option \"-framework\", \"Foundation\"");`，两种都能链接。
 - **layer 里的 `let`** 要写类型、以 `;` 结尾，而且只能放一个有名字的结构；在那里算一个 `str` 报 `layer_step`。放进函数里算，见 `guest_store`。

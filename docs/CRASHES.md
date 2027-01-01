@@ -53,6 +53,23 @@ C 和 Objective-C 的代码只有函数名，没有行：Blood 编译它们时�
 
 以后换掉这些信号处理的库（另一个收集崩溃的 SDK）会让我们收不到；两个不要一起用。
 
+## 手机应用出错时，正在做的保存
+
+Blood 把 iPhone 和安卓的应用编成库，一处 trap 不结束它，而是取消所有后台工作，应用半死不活地开着：[039](blood_issues/039-break-in-a-library.md)。`core/ending` 改成这样：
+
+1. 出错的线程停在原地，什么也没有被取消。
+2. 有 `crashes_apple.watch` 的，先把报告写完，再等。
+3. 不再开始新的任务（`Desk.want`）；用 `Desk.once` 交代的保存照做，包括这时才交代的。
+4. 保存都做完就结束，最多等 2 秒：出错的线程可能拿着保存要的锁。出错的本身是保存时不等它。
+5. 原因写进系统的日志和标准错误，再用 `abort` 结束，系统也有报告。
+
+`ui_uikit.run_with` 和 `ui_android.run_with` 已经接上，**没有用 `crashes_apple.watch` 的应用也一样**，不用写什么。自己写事件循环的：在那条线程上先 `ending.holds(wake)`，每一轮 `if ending.breaks(desk.owes()) is .Some(job) { desk.breaks(job) }`。
+
+- 事件循环那条线程自己出错时，没有人能说保存何时做完：还欠着就等满 2 秒，不欠就立刻结束。
+- 读图片的线程（`ui_pictures`）出错只坏一张图，应用不结束。有 `watch` 时照旧结束。
+- 信号和 Objective-C 异常不等：那时内存已经不可信。
+- Mac、Linux、Windows 的程序还是一出错就结束，正在做的保存会丢。
+
 ## 怎么做到的
 
 - 信号处理里只用备好的内存和早就打开的文件，只调 `write` 之类许可的函数。写完放回原来的处理，让它重新发生一次，所以 Blood 自己的打印和系统的报告都还在。
