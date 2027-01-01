@@ -94,6 +94,22 @@ await run(b, Object.fromEntries([...FIELDS.map(([what, field, dropped]) => [`${w
   await b.press(button); await b.until('put.length')
   const [text, html, ...more] = await b.js('put')
   assert.equal(more.length, 0); assert.ok(!text.includes('**') && /<(p|ul|ol)>/.test(html), text + html)
+}], ['a field is as high as its text, up to its most lines, and low again once that is gone', async () => {
+  await b.js("ui_web.page.history.open(new URL('/input', location.href).href)")
+  const field = `document.querySelector('textarea[aria-label="Message"]')`
+  await b.until(field)
+  const lines = () => b.js(`(e => { const s = getComputedStyle(e), line = parseFloat(s.lineHeight); return [Math.round((e.clientHeight - parseFloat(s.paddingTop) - parseFloat(s.paddingBottom)) / line), e.scrollHeight > e.clientHeight + 1] })(${field})`)
+  const told = []
+  for (const text of ['', 'one', 'one\ntwo', 'one\ntwo\n', 'word '.repeat(60), 'a\n'.repeat(12), 'one']) { await write(field, text || ' '); if (!text) { await b.js(field + '.select()'); await b.tell('Input.insertText', { text: '' }); await sleep(150) }; told.push(await lines()) }
+  assert.deepEqual([told[0], told[1], told[2], told[3], told[5], told[6]], [[1, false], [1, false], [2, false], [3, false], [5, true], [1, false]])
+  assert.ok(told[4][0] > 1 && (told[4][1] === false || told[4][0] === 5), JSON.stringify(told[4]))
+  // Narrower, the same words take more lines.
+  await write(field, 'word '.repeat(16))
+  const wide = (await lines())[0]
+  await b.js(`${field}.style.maxWidth = '120px'`); await sleep(100)
+  const narrow = (await lines())[0]
+  await b.js(`${field}.style.maxWidth = ''`); await sleep(100)
+  assert.ok(narrow > wide && (await lines())[0] === wide, `${wide} ${narrow}`)
 }], ['a word of an input method in a chat is sent once it is there, and nobody waits for one whose field is gone', async () => {
   await b.js("ui_web.page.history.open(new URL('/chat', location.href).href)")
   const field = "[...document.querySelectorAll('textarea')].find(e => e.placeholder === 'Ask something')", composing = '!!ui_web.page.dom.composing'

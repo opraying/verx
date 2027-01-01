@@ -20,6 +20,7 @@ import { Events } from './events.ts'
 import { Ended, type Guest } from './guest.ts'
 import type { Ground } from './ground.ts'
 import { Gpu } from './gpu.ts'
+import { Grown } from './grown.ts'
 import { Hauls } from './hauls.ts'
 import { Later, type Rest } from './rest.ts'
 import type { Turn } from './given.ts'
@@ -132,6 +133,7 @@ export class Page {
   readonly drags: Drags
   readonly menus: Menus
   readonly inks: Inks
+  readonly grown: Grown
   readonly #selections: Selections
   readonly #keyboard: Keyboard
   readonly history: History
@@ -184,6 +186,7 @@ export class Page {
     this.#ends = new Ends(this)
     this.#waits = new Unseen(this.dom, ground)
     this.inks = new Inks(() => this.dom.composing)
+    this.grown = new Grown(ground.ends)
     this.#selections = new Selections(ground.root)
     this.moors = new Moors(ground.root, ground.ends)
     this.#letters = new Letters(ground.ends, () => this.moors.again())
@@ -566,6 +569,7 @@ export class Page {
     this.#style.put()
     this.dom.show(all)
     this.#waits.take()
+    this.grown.look(this.dom.at, specs)
     this.#letters.look(this.dom.at, specs)
     this.moors.look(this.dom.at, specs)
     this.inks.look(this.dom.at, specs, (at, look) => this.#style.worn(at, look))
