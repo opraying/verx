@@ -119,6 +119,7 @@ pub shareable extern service Engine {
     priv fn finalize(stmt: u64) -> i32 = "sqlite3_finalize"
     priv fn reset(stmt: u64) -> i32 = "sqlite3_reset"
     priv fn clear(stmt: u64) -> i32 = "sqlite3_clear_bindings"
+    priv fn only_reads(stmt: u64) -> i32 = "sqlite3_stmt_readonly"
     priv fn holes(stmt: u64) -> i32 = "sqlite3_bind_parameter_count"
     priv fn put_null(stmt: u64, at: i32) -> i32 = "sqlite3_bind_null"
     priv fn put_int(stmt: u64, at: i32, v: i64) -> i32 = "sqlite3_bind_int64"
@@ -244,19 +245,20 @@ fn Conn.script(mut c: Conn, s: str) needs { Engine } fails { sql.Error } {
     if code != OK { fail c.wrong() }
 }
 
-fn Conn.run(mut c: Conn, kind: sql.BatchKind, s: str, params: [sql.Val], id: u64) -> sql.BatchOut needs { Engine } fails { sql.Error } {
+/// `asks`: outside of a transaction, where a question goes to a connection that cannot write, if there is one. Without one, as in memory, it must not write either: a test would not see the mistake.
+fn Conn.run(mut c: Conn, kind: sql.BatchKind, s: str, params: [sql.Val], id: u64, asks: bool = false) -> sql.BatchOut needs { Engine } fails { sql.Error } {
     c.begins()?
     let keep = id != 0 && c.most > 0
     if keep && c.find(id, s) is .Some(at) {
         c.uses += 1
         c.kept[at].used = c.uses
         let stmt = c.kept[at].stmt
-        let out = try c.through(stmt, kind, params)
+        let out = try c.goes(stmt, s, kind, params, asks)
         again(stmt)
         return out?
     }
     let stmt = c.prepare(s, keep)?
-    let out = try c.through(stmt, kind, params)
+    let out = try c.goes(stmt, s, kind, params, asks)
     if keep && out.is_ok() { again(stmt); c.keep(id, s, stmt) } else { let _ = Engine.finalize(stmt) }
     out?
 }
@@ -282,6 +284,14 @@ fn Conn.prepare(mut c: Conn, s: str, keep: bool) -> u64 needs { Engine } fails {
     if code == -1 { fail c.misused("That is not one statement") }
     if code != OK { fail c.wrong() }
     stmt
+}
+
+fn Conn.goes(mut c: Conn, stmt: u64, s: str, kind: sql.BatchKind, params: [sql.Val], asks: bool) -> sql.BatchOut needs { Engine } fails { sql.Error } {
+    // To SQLite, a pragma such as `journal_mode` writes even when it only asks.
+    if asks && Engine.only_reads(stmt) == 0 && !s.trim().lower().starts_with("pragma") {
+        fail c.misused("A query cannot write. Use returning_one, returning_opt or returning_all for a statement that writes and returns rows")
+    }
+    c.through(stmt, kind, params)?
 }
 
 /// Fills in, and goes through to the end.
@@ -502,7 +512,7 @@ fn Pool.run(p: Pool, tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.
             let to_read = p.readers > 0 && kind is .Query
             let c = p.take(to_read)?
             p.look(mut c, kind, true)
-            let out = try c.run(kind, s, params, id)
+            let out = try c.run(kind, s, params, id, kind is .Query)
             p.look(mut c, kind, false)
             // A `begin` as text would keep everyone else out.
             let left_open = p.give(mut c, to_read)
