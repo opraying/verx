@@ -88,6 +88,8 @@ pub fn rows(mut u: ui.Ui, tasks: [Task]) {
 
 Everything the part reads must be in that value. If a row also shows whether it is selected, include the selection. Verx checks this from time to time and reports a part that should have changed. The type of the value needs `@derive(bind.Pack)`.
 
+The part may have icons, buttons and state of its own (`u.with_state`): it runs again when that state changes. With a timer, a list or a dialog in it, it runs every time.
+
 Do not use it everywhere: comparing costs something too. It helps for many similar rows, and for parts with a lot of content.
 
 ## Keep what moves apart
