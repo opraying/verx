@@ -23,17 +23,35 @@ pub struct Job<Cmd> {
 
 /// Tells a job to stop. Unlike the token of a `CancelSource`, waiting for it also ends when the
 /// scope around the wait is cancelled.
-struct Stop { flag: std.sync.Shared<std.sync.WaitFlag> }
+struct Stop { told: std.sync.Shared<Told> }
 
-fn Stop.new() -> Stop { Stop { flag: std.sync.Shared.new(std.sync.WaitFlag.new()) } }
-fn Stop.share(s: Stop) -> Stop { Stop { flag: s.flag.share() } }
-fn Stop.release(move s: Stop) { std.sync.Shared.release(move s.flag) }
-fn Stop.tell(s: Stop) { s.flag.with() { f => f.notify_all() } }
-fn Stop.is_told(s: Stop) -> bool { s.flag.with() { f => f.is_set() } }
-/// True once told, false when `d` is over or the scope is cancelled.
-fn Stop.wait(s: Stop, d: Option<std.time.Duration>) -> bool {
-    let ns: Option<u64> = match d { .Some(t) => .Some(std.num.max(t.ns, 0).to_u64()), .None => .None }
-    s.flag.with() { f => f.wait_cancel(ns) }
+/// `flag` is also told when the work is done, so that nobody listens any longer.
+struct Told { flag: std.sync.WaitFlag, stop: std.sync.Atomic<bool> }
+
+/// A wait that hears its scope at once looks every 20 ms in an app for a phone, see `waits`. Nothing here needs to hear it at once: the work does that itself.
+const SECOND: u64 = 1_000_000_000
+
+fn Stop.new() -> Stop { Stop { told: std.sync.Shared.new(Told { flag: std.sync.WaitFlag.new(), stop: std.sync.Atomic.new(false) }) } }
+fn Stop.share(s: Stop) -> Stop { Stop { told: s.told.share() } }
+fn Stop.release(move s: Stop) { std.sync.Shared.release(move s.told) }
+fn Stop.tell(s: Stop) { s.told.with() { t => t.stop.store(true, .SeqCst); t.flag.notify_all() } }
+fn Stop.is_told(s: Stop) -> bool { s.told.with() { t => t.stop.load(.SeqCst) } }
+/// True once told, false when `d` is over or, a second later at most, the scope is cancelled.
+fn Stop.comes_within(s: Stop, d: std.time.Duration) -> bool {
+    let left = std.num.max(d.ns, 0).to_u64()
+    while left > 0 && !std.tasks.scope_cancelled() {
+        let some = std.num.min(left, SECOND)
+        if s.told.with({ t => t.flag.wait_timeout(some) }) { return true }
+        left -= some
+    }
+    false
+}
+/// True once told, false when the scope is cancelled: at once, so only for a wait that is soon over.
+fn Stop.wait(s: Stop) -> bool { s.told.with() { t => t.flag.wait_cancel(.None) } }
+/// Until it is told or the work done. Looks at the scope now and then, for work that broke off: then nobody says that it is done.
+fn Stop.listens(s: Stop) -> bool {
+    while !s.told.with({ t => t.flag.wait_timeout(10 * SECOND) }) { if std.tasks.scope_cancelled() { return false } }
+    s.is_told()
 }
 
 /// Runs `work` on this thread. Once told to stop, whatever it waits for ends.
@@ -41,10 +59,10 @@ fn Stop.around<R>(s: Stop, work: || -> R from {}) -> R needs { std.tasks.Tasks }
     scope {
         let job = std.tasks.scope_token()
         scope {
-            let ear = fork { if s.wait(.None) { job.cancel() } }
+            let ear = fork { if s.listens() { job.cancel() } }
             let out = work()
-            // Ends the wait of `ear`, and nothing else is left in this scope.
-            std.tasks.Task.cancel(move ear)
+            s.told.with() { t => t.flag.notify_all() }
+            ear.join_ok()
             out
         }
     }
@@ -92,18 +110,21 @@ pub struct Line<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Share
     orders: std.sync.Channel<Order<Cmd>>
     answers: std.sync.Channel<Answer<Msg>>
     shape: std.sync.Shared<Shape>
+    /// For the orders.
+    bell: waits.Bell
 }
 
 pub fn Line.new<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>() -> Line<Cmd, Msg> {
-    Line { orders: std.sync.Channel.unbounded(), answers: std.sync.Channel.unbounded(), shape: std.sync.Shared.new(Shape { rung: std.sync.Atomic.new(false), owed: std.sync.Atomic.new(0u64), over: std.sync.WaitFlag.new() }) }
+    Line { orders: std.sync.Channel.unbounded(), answers: std.sync.Channel.unbounded(), shape: std.sync.Shared.new(Shape { rung: std.sync.Atomic.new(false), owed: std.sync.Atomic.new(0u64), over: std.sync.WaitFlag.new() }), bell: waits.Bell.new() }
 }
 
 /// Once `serve` is over.
 pub fn Line.close<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(move l: Line<Cmd, Msg>) {
-    let Line { orders, answers, shape } = move l
+    let Line { orders, answers, shape, bell } = move l
     std.sync.Channel.close_drain(move orders) { move o => Order.release(move o) }
     std.sync.Channel.close_drain(move answers) { move a => Answer.release(move a) }
     std.sync.Shared.release(move shape)
+    bell.close()
 }
 
 /// The side of the event loop. It never waits for a job.
@@ -115,10 +136,11 @@ pub struct Desk<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Share
     /// Who waits until the app has had what `answer` gave.
     taken: std.sync.Channel<Stop>
     shape: std.sync.Shared<Shape>
+    bell: waits.Bell
 }
 
 pub fn Line.desk<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>) -> Desk<Cmd, Msg> {
-    Desk { live: [], next: ONCE + 1, orders: l.orders.sink(), answers: l.answers.with_receiver() { r => r.share() }, taken: std.sync.Channel.unbounded(), shape: l.shape.share() }
+    Desk { live: [], next: ONCE + 1, orders: l.orders.sink(), answers: l.answers.with_receiver() { r => r.share() }, taken: std.sync.Channel.unbounded(), shape: l.shape.share(), bell: l.bell.share() }
 }
 
 /// How long to wait for work when the app ends, counted from the same moment.
@@ -144,10 +166,12 @@ pub enum Left {
 /// Unless it answers `.All`, end the process: the scope around `serve` would go on waiting. The window
 /// should be gone before this is called. Needs a `serve` that is running.
 pub fn Desk.leave<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(move d: Desk<Cmd, Msg>, patience: Patience) -> Left {
-    let Desk { live, orders, answers, taken, shape, .. } = move d
+    let Desk { live, orders, answers, taken, shape, bell, .. } = move d
     dismiss(move live)
     std.sync.Channel.close_drain(move taken) { move h => Stop.release(move h) }
     orders.close()
+    bell.ring()
+    bell.close()
     std.sync.Sink.release(move orders)
     std.sync.Receiver.release(move answers)
     let left = shape.with() { s => s.wait(patience) }
@@ -204,7 +228,7 @@ pub fn Desk.owes<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shar
 
 fn Desk.order<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(d: Desk<Cmd, Msg>, move o: Order<Cmd>) {
     match move d.orders.send(move o) {
-        .Ok(()) => ()
+        .Ok(()) => d.bell.ring()
         .Err(e) => match move e { .Full { item } => Order.release(move item), .Closed { item } => Order.release(move item) }
     }
 }
@@ -259,7 +283,7 @@ fn Line.say<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable
     if stop.is_told() { return false }
     let heard = Stop.new()
     l.reply(id, move msg, .Some(heard.share()), wake)
-    let has = heard.wait(.None)
+    let has = heard.wait()
     Stop.release(move heard)
     has
 }
@@ -283,23 +307,34 @@ pub fn Line.serve<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Sha
     // `serve_saying` cannot do this for it: what works on other threads cannot be a closure around a closure.
     let (short, long): (Lane<Cmd>, Lane<Cmd>) = (Lane.new(), Lane.new())
     scope {
-        let runners: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        let (some, some_long) = (0u64, 0u64)
-        loop {
-            let o = try { l.orders.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-            let lasts = o.lasts
-            let more = if lasts { long.lacks(mut some_long, LASTING) } else { short.lacks(mut some, limit) }
-            // One `fork` for both: `perform` cannot go to a second one, see docs/blood_issues/001.
-            if more { runners.push(fork { if lasts { l.run(long, perform, wake) } else { l.run(short, perform, wake) } }) }
-            if lasts { long.put(move o) } else { short.put(move o) }
+        let ear = fork { l.hears() }
+        scope {
+            let runners: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            let (some, some_long) = (0u64, 0u64)
+            while waits.next(l.orders, l.bell) is .Some(o) {
+                let lasts = o.lasts
+                let more = if lasts { long.lacks(mut some_long, LASTING) } else { short.lacks(mut some, limit) }
+                // One `fork` for both: `perform` cannot go to a second one, see docs/blood_issues/001.
+                if more { runners.push(fork { if lasts { l.run(long, perform, wake) } else { l.run(short, perform, wake) } }) }
+                if lasts { long.put(move o) } else { short.put(move o) }
+            }
+            let at_once = l.bell.is_stopped()
+            short.ends(at_once)
+            long.ends(at_once)
+            for r in move runners { r.join_ok() }
         }
-        short.orders.close()
-        long.orders.close()
-        for r in move runners { r.join_ok() }
+        // This cancels the whole scope around `ear`, so the runners have one of their own.
+        std.tasks.Task.cancel(move ear)
     }
     short.close()
     long.close()
     l.shape.with() { s => s.over.notify_all() }
+}
+
+/// `serve` also ends when its task is cancelled, and this hears that for it.
+fn Line.hears<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>) needs { std.tasks.Tasks } {
+    scope { std.tasks.scope_token().wait() }
+    l.bell.stop()
 }
 
 /// How many jobs with `lasts` go on at a time if nobody says it.
@@ -320,19 +355,24 @@ pub const LASTING: u64 = 8
 pub fn Line.serve_saying<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, limit: u64, lasting: u64, perform: |Cmd, (|move Msg| -> bool)| -> Option<Msg> from {}, wake: || -> ()) needs { std.tasks.Tasks } {
     let (short, long): (Lane<Cmd>, Lane<Cmd>) = (Lane.new(), Lane.new())
     scope {
-        let runners: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-        let (some, some_long) = (0u64, 0u64)
-        loop {
-            let o = try { l.orders.recv()? } catch { std.sync.ChannelClosed { .. } => break }
-            let lasts = o.lasts
-            let more = if lasts { long.lacks(mut some_long, lasting) } else { short.lacks(mut some, limit) }
-            // One `fork` for both: `perform` cannot go to a second one, see docs/blood_issues/001.
-            if more { runners.push(fork { if lasts { l.run_saying(long, perform, wake) } else { l.run_saying(short, perform, wake) } }) }
-            if lasts { long.put(move o) } else { short.put(move o) }
+        let ear = fork { l.hears() }
+        scope {
+            let runners: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            let (some, some_long) = (0u64, 0u64)
+            while waits.next(l.orders, l.bell) is .Some(o) {
+                let lasts = o.lasts
+                let more = if lasts { long.lacks(mut some_long, lasting) } else { short.lacks(mut some, limit) }
+                // One `fork` for both: `perform` cannot go to a second one, see docs/blood_issues/001.
+                if more { runners.push(fork { if lasts { l.run_saying(long, perform, wake) } else { l.run_saying(short, perform, wake) } }) }
+                if lasts { long.put(move o) } else { short.put(move o) }
+            }
+            let at_once = l.bell.is_stopped()
+            short.ends(at_once)
+            long.ends(at_once)
+            for r in move runners { r.join_ok() }
         }
-        short.orders.close()
-        long.orders.close()
-        for r in move runners { r.join_ok() }
+        // This cancels the whole scope around `ear`, so the runners have one of their own.
+        std.tasks.Task.cancel(move ear)
     }
     short.close()
     long.close()
@@ -344,10 +384,13 @@ struct Lane<Cmd> {
     orders: std.sync.Channel<Order<Cmd>>
     /// Runners without work; below zero, orders without a runner.
     free: std.sync.Atomic<i64>
+    bell: waits.Bell
 }
 
-fn Lane.new<Cmd>() -> Lane<Cmd> { Lane { orders: std.sync.Channel.unbounded(), free: std.sync.Atomic.new(0i64) } }
-fn Lane.close<Cmd>(move l: Lane<Cmd>) { let Lane { orders, .. } = move l; std.sync.Channel.close_drain(move orders) { move o => Order.release(move o) } }
+fn Lane.new<Cmd>() -> Lane<Cmd> { Lane { orders: std.sync.Channel.unbounded(), free: std.sync.Atomic.new(0i64), bell: waits.Bell.new() } }
+fn Lane.close<Cmd>(move l: Lane<Cmd>) { let Lane { orders, bell, .. } = move l; std.sync.Channel.close_drain(move orders) { move o => Order.release(move o) }; bell.close() }
+/// No more orders. `at_once`: those that are here are left as well.
+fn Lane.ends<Cmd>(l: Lane<Cmd>, at_once: bool) { l.orders.close(); if at_once { l.bell.stop() } else { l.bell.ring() } }
 /// Whether one more order needs one more runner; it is counted then.
 fn Lane.lacks<Cmd>(l: Lane<Cmd>, mut runners: u64, limit: u64) -> bool {
     if l.free.fetch_sub(1, .AcqRel) > 0 || runners >= limit { return false }
@@ -357,13 +400,13 @@ fn Lane.lacks<Cmd>(l: Lane<Cmd>, mut runners: u64, limit: u64) -> bool {
 }
 fn Lane.put<Cmd>(l: Lane<Cmd>, move o: Order<Cmd>) {
     match move l.orders.send(move o) {
-        .Ok(()) => ()
+        .Ok(()) => l.bell.ring()
         .Err(e) => match move e { .Full { item } => Order.release(move item), .Closed { item } => Order.release(move item) }
     }
 }
 
 /// Waits until it is time. Nobody has to listen for its stop meanwhile, which saves a thread.
-fn Order.begins<Cmd>(o: Order<Cmd>) -> bool { !(o.after.ns > 0 && o.stop.wait(.Some(o.after))) && !o.stop.is_told() }
+fn Order.begins<Cmd>(o: Order<Cmd>) -> bool { !(o.after.ns > 0 && o.stop.comes_within(o.after)) && !o.stop.is_told() }
 fn Line.done<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, lane: Lane<Cmd>, move o: Order<Cmd>) {
     if o.id == ONCE { let _ = l.shape.with() { s => s.owed.fetch_sub(1u64, .SeqCst) } }
     Order.release(move o)
@@ -371,8 +414,7 @@ fn Line.done<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareabl
 }
 
 fn Line.run<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, lane: Lane<Cmd>, perform: |Cmd| -> Option<Msg> from {}, wake: || -> ()) needs { std.tasks.Tasks } {
-    loop {
-        let o = try { lane.orders.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+    while waits.next(lane.orders, lane.bell) is .Some(o) {
         if o.begins() {
             let answer = if o.id == ONCE { perform(o.cmd) } else { o.stop.around({ => perform(o.cmd) }) }
             if move answer is .Some(m) { l.reply(o.id, move m, .None, wake) }
@@ -381,8 +423,7 @@ fn Line.run<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable
     }
 }
 fn Line.run_saying<Cmd: std.Portable + std.Shareable, Msg: std.Portable + std.Shareable>(l: Line<Cmd, Msg>, lane: Lane<Cmd>, perform: |Cmd, (|move Msg| -> bool)| -> Option<Msg> from {}, wake: || -> ()) needs { std.tasks.Tasks } {
-    loop {
-        let o = try { lane.orders.recv()? } catch { std.sync.ChannelClosed { .. } => break }
+    while waits.next(lane.orders, lane.bell) is .Some(o) {
         if o.begins() {
             let answer = if o.id == ONCE { perform(o.cmd, { move m => l.say(ONCE, o.stop, move m, wake) }) } else { o.stop.around({ => perform(o.cmd, { move m => l.say(o.id, o.stop, move m, wake) }) }) }
             if move answer is .Some(m) { l.reply(o.id, move m, .None, wake) }
