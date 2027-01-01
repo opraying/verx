@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Where the time of the gallery as a guest goes while a list is scrolled: python3 probes/guest_scroll/run.py [--page "Data table"] [--step 15] [--frames 300] [--keep FOLDER] [--check]
+"""Where the time of the gallery as a guest goes while a list is scrolled: python3 probes/guest_scroll/run.py [--page "Data table"] [--step 15] [--frames 300] [--keep FOLDER] [--whole] [--check]
 
 Builds the guest and the program, both as for a release, and runs it on this machine. The guest keeps its names, and has what the packer gives it, so that the interpreter does the
 same functions itself as in an app. Put scripts/turn.py before it.
@@ -77,12 +77,13 @@ def main():
     p.add_argument('--frames', default='300')
     p.add_argument('--keep', default=f'{ROOT}/.scratch/guest_scroll')
     p.add_argument('--check', action='store_true', help='only whether a frame that needs no other rows declares something again, or one does far more than the others: that is wrong, however long it takes')
+    p.add_argument('--whole', action='store_true', help='all of the page is declared in each frame, as after a press')
     p.add_argument('--no-build', action='store_true', help='what was built the last time')
     a = p.parse_args()
     os.makedirs(a.keep, exist_ok=True)
     if not a.no_build:
         build(a.keep)
-    said = subprocess.run([f'{a.keep}/guest_scroll', f'{a.keep}/named.wasm', a.page, a.step, a.frames], stdout=subprocess.PIPE, text=True, check=True).stdout
+    said = subprocess.run([f'{a.keep}/guest_scroll', f'{a.keep}/named.wasm', a.page, a.step, a.frames, *(['whole'] if a.whole else [])], stdout=subprocess.PIPE, text=True, check=True).stdout
     with open(f'{a.keep}/said.txt', 'w') as f:
         f.write(said)
     rows = [l.split() for l in said.splitlines()]
@@ -95,7 +96,7 @@ def main():
         some = [r for r in rows if r[0] == 'frame' and r[4] == new]
         if some:
             ns = sorted(int(r[3]) / 1e6 for r in some)
-            print(f"{'other rows' if new == 'true' else 'same rows'}: {len(some)} frames, the guest {statistics.median(ns):.2f} ms in the middle, {ns[int(len(ns) * .95)]:.2f} at 95 %, asked {statistics.mean(int(r[2]) for r in some):.2f} times")
+            print(f"{'other rows' if new == 'true' else 'same rows'}: {len(some)} frames, the guest {statistics.median(ns):.2f} ms in the middle, {ns[int(len(ns) * .95)]:.2f} at 95 %, asked {statistics.mean(int(r[2]) for r in some):.2f} times, the work {statistics.median(int(r[5]) for r in some):.0f}")
     for what in ('same', 'new', 'heavy'):
         mine = [(float(r[1]), float(r[2]), ' '.join(r[3:])) for r in rows if r[0] == what]
         by = collections.Counter()
