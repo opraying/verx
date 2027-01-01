@@ -43,6 +43,7 @@ let gap = p.select(platform.Choice { or: 8.0f64, ios: .Some(20.0), tablet: .Some
 - `select` 的先后：系统，设备（`phone`、`tablet`），`apple`，`desktop` 或 `mobile`，最后 `or`。
 - 类名：`ios:`、`apple:`、`mobile:`、`desktop:`、`tablet:`、`ios-26:`、`macos-26.1:`、`liquid-glass:`、`mica:`，都可以加 `not-`。说得越细越优先，和书写顺序无关。iOS 26 以前写 `ios:not-ios-26:`。
 - 安全区：`pt-safe` 一类，或 `u.safe_area()`。`p-4 pt-safe` 是两者相加，和先后无关；按行首行尾写的 `ps-safe`、`pe-safe` 也一样。
+- 手机上没有、写了也不起作用的，先问：`.Hotkeys`（别的应用在前面时的快捷键；没有就马上回 `.Refused`）、`.Tray`、`.FullScreen`、`.ToFront`、`.HoldsOpen`（关窗前先问应用，和 `todo.quit`）、`.WindowSteps`（`todo.window`）。Linux 还没有后两项，网页只有 `.ToFront`。
 - 视图以外（文件、网络）用服务 `platform.Here`；入口给 `platform.Here.On(ui_appkit.here())`，测试随便给一个。
 - 要调新系统才有的接口，照旧由编译器把关：`needs { objc.Os26 }`、`provide { objc.Os26.Checked } { … }`。
 - 应用能用哪些系统能力（通知、分享等）还不能这样问，等系统能力那一轮一起做。
