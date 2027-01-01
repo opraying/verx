@@ -178,7 +178,7 @@ export class Events {
     // The key for the menu of what has the focus. Elsewhere than on a Mac the browser has one, and says so.
     if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Enter' && focus !== null && own === null && /Mac/.test(navigator.userAgent)) { const r = page.dom.at.get(focus)?.getBoundingClientRect(); if (r && page.menu(focus, r.x + Math.min(r.width / 2, 24), r.bottom)) return true }
     if (e.ctrlKey && !e.metaKey && !e.altKey && e.key === 'Enter' && focus === null && own === null && /Mac/.test(navigator.userAgent) && page.menuOfChosen(null)) return true
-    if ((!plain || (focus === null && own === null)) && this.#chord(e)) return true
+    if ((!plain || /^F\d+$/.test(e.key) || (focus === null && own === null)) && this.#chord(e)) return true
     // What a letter does in a field is told once it is there.
     if (field && plain && e.key.length === 1) return false
     const name = NAMES[e.key] ?? e.key
