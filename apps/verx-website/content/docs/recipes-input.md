@@ -211,7 +211,8 @@ pub fn boxes(mut u: ui.Ui, names: [str]) {
 
 - A finger has to rest on the item first; a mouse drags at once. Near the edge of a list, the list scrolls.
 - Of several targets around each other the innermost that fits gets it. `.Over` comes once, or with every movement if you pass `moves: true`; then the view runs each time.
-- It works within one window. For files from other apps see [Accept files dropped on the app](#accept-files-dropped-on-the-app).
+- What lies in a popover can be dragged onto the window under it, and back; the popover stays open. Nothing under a modal dialog is a target while that is open. Declare `drag_image` in the window and not in the popover, and it is shown over both.
+- From one window of the app to another it does not work. For files from other apps see [Accept files dropped on the app](#accept-files-dropped-on-the-app).
 - In a `pressable` it works with the keyboard too: Space picks up the one that has the focus, Tab goes from one target that fits to the next, Space drops it and Escape puts it back. Only Enter presses it then. A screen reader says the `label` of each target, or the first words in it.
 - VoiceOver and TalkBack offer "Pick up" as an action, and then an action for each target that fits. A node with `reader_acts` of its own offers only those.
 - Rows that a list has not made yet, because they are out of sight, are no targets for the keyboard or a screen reader.

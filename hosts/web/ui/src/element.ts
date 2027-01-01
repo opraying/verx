@@ -207,6 +207,7 @@ function litIn(s: Spec): Spec | undefined {
 }
 function moor(popover: Spec, to: Spec) {
   // Beside one letter of it, where letters.ts puts something to lie beside.
+  if (popover.node?.props.__drag_image) return
   if (popover.node?.props.__at_letter !== undefined && to.tag === 'textarea') { popover.letterOf = to.uid; leads(popover, to); popover.attrs.style = `position-anchor:--l${popover.uid!.toString(36)};${popover.attrs.style}`; return }
   const anchor = `--a${to.uid!.toString(36)}`
   if (!to.attrs.style?.includes(anchor)) name(to.attrs, anchor)
@@ -366,6 +367,8 @@ function runs(n: Node, c: Context): Spec[] {
 const SIDES = [['bottom', 'x'], ['top', 'x'], ['left', 'y'], ['right', 'y']] as const
 /** The browser puts it beside what it belongs to, and on the other side only where it does not fit. */
 function popover(n: Node, a: Record<string, string>) {
+  // It lies by the pointer: carries.ts.
+  if (n.props.__drag_image) { a.popover = 'manual'; a.style = 'position:fixed;inset:0 auto auto 0;margin:0;pointer-events:none'; return }
   const packed = number(n.props.placement), [side, along] = SIDES[Math.floor(packed / 3)] ?? SIDES[0], align = packed % 3
   const spans = along === 'x' ? ['span-self-x-end', 'span-all', 'span-self-x-start'] : ['span-bottom', 'span-all', 'span-top'], flips = along === 'x' ? 'flip-block' : 'flip-inline'
   // A place where it is too wide counts as one where it does not fit, above as below: then it lies at the edge of the window, on the side where it is not too high (ui/html/sheets.blood). It stays 8 pixels from that edge as in

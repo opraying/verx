@@ -76,7 +76,7 @@ export class Layers {
     if (this.#quiet && this.#active !== this.#quiet) this.#leave()
     const popovers = new Map<bigint, Node>(), dialogs = new Map<bigint, Node>(), groups: Node[] = []
     const walk = (n: Node, group: boolean) => {
-      if (n.kind === 'popover') { popovers.set(n.uid, n); group = false }
+      if (n.kind === 'popover' && !n.props.__drag_image) { popovers.set(n.uid, n); group = false }
       if (n.props.__modal === true) dialogs.set(n.uid, n)
       if (n.props.walks && !group) { groups.push(n); group = true }
       for (const k of n.kids) walk(k, group)

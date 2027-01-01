@@ -130,6 +130,20 @@ const tests = {
     await until(`${pears}.getBoundingClientRect().x > ${at.x + 100}`, 'the crate is on the other side')
     assert.equal(await js(picture + '.length'), 0); near(await js(lit), 0)
   },
+  async 'something is dragged out of a popover, over which its picture lies, and that stays open'() {
+    await go('gestures', 'Gestures')
+    const at = await crate(), all = "[...document.querySelectorAll('#app [data-drag=rests]')]", figs = all + ".find(e => e.innerText.startsWith('Figs'))"
+    await js(button('The store') + '.click()'); await until(figs + "?.closest(':popover-open') != null", 'the store is open'); await sleep(400)
+    const [x, y] = await middle(figs), shown = "[...document.querySelectorAll(':popover-open')].filter(e => /^Figs/.test(e.innerText) && !e.contains(" + figs + "))"
+    const up = await drag([x, y], [x + 20, y + 4], [at.x + 40, at.y + 20])
+    await until(shown + '.length === 1', 'the picture'); near(await js(lit), 1)
+    // It opened after the store, so it is over that.
+    const r = await js(shown + "[0].getBoundingClientRect().toJSON()"), from = await box(figs)
+    near(r.x, from.x + at.x + 40 - x); near(r.y, from.y + at.y + 20 - y)
+    await up(); await until(shown + '.length === 0', 'the picture is gone')
+    await until(figs + "?.closest(':popover-open') === null", 'it is on the side'); near((await box(figs)).x, at.x)
+    assert.equal(await js(all + ".find(e => e.innerText.startsWith('Cherries')).closest(':popover-open') !== null"), true)
+  },
   'a finger that rested takes it there, and the page does not scroll': fingers(async () => {
     await go('gestures', 'Gestures')
     const at = await crate(), [x, y] = [at.x + 30, at.y + at.height / 2], was = await js(main + '.scrollTop')
