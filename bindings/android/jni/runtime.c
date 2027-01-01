@@ -67,7 +67,10 @@ static void forward_all(void) {
 
 // A program of Blood's that cannot go on says why, and calls this. An app that just ends is started again by Android, for
 // ever; one that fails is not, and the report has the reason. This one is found before that of the system.
+__attribute__((weak)) void blood_ending_waits(void);
 HIDDEN __attribute__((noreturn)) void _exit(int status) {
+    // Of `core/ending`, if the app has it: what is being saved is saved first.
+    if (status == 101 && blood_ending_waits) blood_ending_waits();
     if (reading) {
         // The end of what there is to read.
         close(1);

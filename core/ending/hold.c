@@ -1,23 +1,29 @@
-// Ends an app for a phone after a trap, and lets what is being saved be saved first.
+// Ends an app after a trap, and lets what is being saved be saved first.
 //
-// Blood builds such an app as a library. A trap is caught there: the scopes around it are cancelled, all the way out, and the app goes on without any work in the background. What was being
+// A program writes down what happened and calls `_exit(101)`, which ends it with all its threads. The one here waits before that.
+//
+// Blood builds an app for a phone as a library. A trap is caught there: the scopes around it are cancelled, all the way out, and the app goes on without any work in the background. What was being
 // saved is broken off, and what is to be saved later never is. See docs/blood_issues/039.
 //
 // Before all that the runtime writes down what happened, with `snprintf`. This one is for the code of this program, and lets the thread go no further: nothing is cancelled then, and the others
 // save. They have two seconds, for the thread may hold a lock that they want. Then the program ends, and says why.
-#include <pthread.h>
-#include <signal.h>
-#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <pthread.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#endif
 #ifdef __APPLE__
-#include <objc/message.h>
+#include <dlfcn.h>
 #include <objc/runtime.h>
 #include <os/log.h>
 #endif
@@ -35,14 +41,22 @@
 
 // In Blood: the number of the job on this thread.
 extern uint64_t blood_ending_job(void);
-// Of the runtime: where it writes the message, one place for each thread. A program has none, and writes with `dprintf`.
-__attribute__((weak)) const char *blood_last_trap_msg(void) { return ""; }
-
 enum { WAIT = 2000, LOOK = 20 }; // milliseconds
 enum { NOTHING, NEWS, KNOWN, SAVED };
 
 static atomic_bool on, owed;
+#ifdef _WIN32
+static DWORD loop;
+static bool in_loop(void) { return GetCurrentThreadId() == loop; }
+static uint64_t ms(void) { return GetTickCount64(); }
+static void rests(void) { Sleep(LOOK); }
+#else
 static pthread_t loop;
+static pid_t owner;
+static bool in_loop(void) { return pthread_equal(pthread_self(), loop); }
+static uint64_t ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+static void rests(void) { usleep(LOOK * 1000); }
+#endif
 static void (*wake)(void);
 static _Atomic(uint64_t) job;
 static atomic_int state;
@@ -50,7 +64,12 @@ static atomic_int state;
 // The thread of the loop, once it runs. Before that a trap goes its own way.
 // `wakes` ends its wait, from any thread; without one it is that of UIKit.
 void blood_ending_hold(void (*wakes)(void)) {
+#ifdef _WIN32
+  loop = GetCurrentThreadId();
+#else
   loop = pthread_self();
+  owner = getpid();
+#endif
   wake = wakes;
   atomic_store(&on, true);
 }
@@ -64,7 +83,67 @@ int32_t blood_ending_round(int32_t owes, uint64_t *which) {
   return 0;
 }
 
-static uint64_t ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
+static void wakes(void) {
+  if (wake) { wake(); return; }
+#ifdef __APPLE__
+  // Any call that does nothing will do; the loop goes on after it. It is of Foundation: a program without that has no loop of the system that waits.
+  // Looked up, as a static library may not say that it wants libobjc.
+  Class (*named)(const char *) = (Class (*)(const char *))dlsym(RTLD_DEFAULT, "objc_getClass");
+  SEL (*selector)(const char *) = (SEL (*)(const char *))dlsym(RTLD_DEFAULT, "sel_registerName");
+  Method (*has)(Class, SEL) = (Method (*)(Class, SEL))dlsym(RTLD_DEFAULT, "class_getClassMethod");
+  void (*send)(Class, SEL, SEL, id, BOOL) = (void (*)(Class, SEL, SEL, id, BOOL))dlsym(RTLD_DEFAULT, "objc_msgSend");
+  if (!named || !selector || !has || !send) return;
+  Class any = named("NSObject");
+  SEL asks = selector("performSelectorOnMainThread:withObject:waitUntilDone:");
+  if (any && has(any, asks)) send(any, asks, selector("class"), nil, NO);
+#endif
+}
+
+// A second one only has to stand still: the first ends the program.
+static void first_only(void) {
+  static atomic_flag first = ATOMIC_FLAG_INIT;
+  if (atomic_flag_test_and_set(&first)) for (;;) rests();
+}
+
+static void waits(void) {
+  uint64_t end = ms() + WAIT;
+  if (in_loop()) {
+    // Nobody can say when it is done.
+    if (atomic_load(&owed)) while (ms() < end) rests();
+    return;
+  }
+  atomic_store(&job, blood_ending_job());
+  atomic_store(&state, NEWS);
+  while (atomic_load(&state) != SAVED && ms() < end) { wakes(); rests(); }
+}
+
+// ---- A program, and in a library what the system itself calls. The message is written by now.
+
+// For those that have an `_exit` of their own, before they end the program. A child that was forked has nobody who saves.
+void blood_ending_waits(void) {
+  if (!atomic_load(&on)) return;
+#ifndef _WIN32
+  if (getpid() != owner) return;
+#endif
+  first_only();
+  waits();
+}
+
+#ifdef _WIN32
+__declspec(noreturn) void _exit(int code) {
+  if (code == 101) blood_ending_waits();
+  ExitProcess((UINT)code);
+}
+#else
+__attribute__((weak, noinline, noreturn)) HIDDEN void _exit(int code) {
+  if (code == 101) blood_ending_waits();
+  _Exit(code);
+}
+
+// ---- A library.
+
+// Of the runtime: where it writes the message, one place for each thread. A program has none, and writes with `dprintf`.
+__attribute__((weak)) const char *blood_last_trap_msg(void) { return ""; }
 
 // For who writes a report, such as `crashes_apple`: it is written before anybody is waited for.
 __attribute__((weak)) void blood_ending_told(const char *why, const void *frame) { (void)why, (void)frame; }
@@ -80,29 +159,11 @@ static void says(const char *why) {
 #endif
 }
 
-static void wakes(void) {
-  if (wake) { wake(); return; }
-#ifdef __APPLE__
-  // Any call that does nothing will do; the loop goes on after it.
-  ((void (*)(Class, SEL, SEL, id, BOOL))objc_msgSend)(objc_getClass("NSObject"), sel_registerName("performSelectorOnMainThread:withObject:waitUntilDone:"), sel_registerName("class"), nil, NO);
-#endif
-}
-
 static _Noreturn void stands(const char *why, const void *frame) {
-  static atomic_flag first = ATOMIC_FLAG_INIT;
-  // A second one only has to stand still: the first ends the program.
-  if (atomic_flag_test_and_set(&first)) for (;;) pause();
+  first_only();
   blood_ending_told(why, frame);
   says(why);
-  uint64_t end = ms() + WAIT;
-  if (pthread_equal(pthread_self(), loop)) {
-    // Nobody can say when it is done.
-    if (atomic_load(&owed)) while (ms() < end) usleep(LOOK * 1000);
-  } else {
-    atomic_store(&job, blood_ending_job());
-    atomic_store(&state, NEWS);
-    while (atomic_load(&state) != SAVED && ms() < end) { wakes(); usleep(LOOK * 1000); }
-  }
+  waits();
   // Like any other crash, so that the system writes its report too, with the steps of this thread.
   signal(SIGABRT, SIG_DFL);
   abort();
@@ -139,3 +200,4 @@ HIDDEN __attribute__((noinline)) int snprintf(char *restrict to, size_t room, co
   if (!apart()) stands(why + 6, __builtin_frame_address(0));
   return n;
 }
+#endif

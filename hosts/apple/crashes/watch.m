@@ -256,8 +256,12 @@ static void told(const char *why, size_t len, const void *fp) {
     finish(&o);
   }
 }
+// Of `ending`, if the app has it: what is being saved is saved first.
+__attribute__((weak)) void blood_ending_waits(void) {}
+
 static _Noreturn void trap(const char *why, size_t len, const void *fp) {
   told(why, len, fp);
+  blood_ending_waits();
   // Ended like any other crash, so that the system writes its report too.
   signal(SIGABRT, SIG_DFL);
   abort();
@@ -269,6 +273,8 @@ void blood_ending_told(const char *why, const void *frame) { told(why, strnlen(w
 __attribute__((visibility("hidden"), noreturn, noinline)) void _exit(int code) {
   size_t len = atomic_load(&message_len);
   if (code == 101 && file >= 0 && getpid() == owner && len) trap(message + 12, len - 12, __builtin_frame_address(0));
+  // This one is taken before that of `ending`, also where nobody watches.
+  if (code == 101) blood_ending_waits();
   _Exit(code);
 }
 

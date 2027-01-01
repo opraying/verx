@@ -53,7 +53,7 @@ C 和 Objective-C 的代码只有函数名，没有行：Blood 编译它们时�
 
 以后换掉这些信号处理的库（另一个收集崩溃的 SDK）会让我们收不到；两个不要一起用。
 
-## 手机应用出错时，正在做的保存
+## 应用出错时，正在做的保存
 
 Blood 把 iPhone 和安卓的应用编成库，一处 trap 不结束它，而是取消所有后台工作，应用半死不活地开着：[039](blood_issues/039-break-in-a-library.md)。`core/ending` 改成这样：
 
@@ -63,12 +63,14 @@ Blood 把 iPhone 和安卓的应用编成库，一处 trap 不结束它，而是
 4. 保存都做完就结束，最多等 2 秒：出错的线程可能拿着保存要的锁。出错的本身是保存时不等它。
 5. 原因写进系统的日志和标准错误，再用 `abort` 结束，系统也有报告。
 
-`ui_uikit.run_with` 和 `ui_android.run_with` 已经接上，**没有用 `crashes_apple.watch` 的应用也一样**，不用写什么。自己写事件循环的：在那条线程上先 `ending.holds(wake)`，每一轮 `if ending.breaks(desk.owes()) is .Some(job) { desk.breaks(job) }`。
+各系统的 `run_with` 都已经接上，**没有用 `crashes_apple.watch` 的应用也一样**，不用写什么。自己写事件循环的：在那条线程上先 `ending.holds(wake)`，每一轮 `if ending.breaks(desk.owes()) is .Some(job) { desk.breaks(job) }`。
 
 - 事件循环那条线程自己出错时，没有人能说保存何时做完：还欠着就等满 2 秒，不欠就立刻结束。
 - 读图片的线程（`ui_pictures`）出错只坏一张图，应用不结束。有 `watch` 时照旧结束。
 - 信号和 Objective-C 异常不等：那时内存已经不可信。
-- Mac、Linux、Windows 的程序还是一出错就结束，正在做的保存会丢。
+- Mac、Linux、Windows 的程序也一样，由 `ui_appkit`、`ui_gtk`、`ui_winui` 的 `run_with` 接上。Blood 在那里先写说明，再用 `_exit(101)` 结束整个程序；`core/ending` 的 `_exit` 在那之前等。结束的方式不变：没有 `watch` 时还是 101。读图片的线程出错也结束程序，同样先等。
+- 菜单开着、正在拖窗口时，事件循环可能不转，那就等满 2 秒。安卓上还在画第一屏时也是：保存照样做完，只是结束得晚。
+- `scripts/ending.py` 在 Mac、Linux、Windows 上试这些（`e2e/ending`），不要窗口；带报告的和编成库的在 `e2e/crashes`。
 
 ## 怎么做到的
 
