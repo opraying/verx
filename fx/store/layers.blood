@@ -22,6 +22,9 @@ priv fn names_in(m: Map<str, Vec<u8>>, prefix: str) -> Vec<str> {
 ///
 /// The file name is the key, with characters other than small letters, digits, `-`, `_` and `.` written as `%` and two
 /// digits. If it is longer than 200 bytes, it fails with `BadKey`. Other files in the directory are not changed.
+///
+/// A program that is killed while it writes leaves an unfinished file, whose name begins with a dot. It is never read, and `keys` removes
+/// it a day later.
 pub layer Store.Files(move dir: str): Store needs { std.sys.Fs } {
     fn read(key: str) -> Option<Vec<u8>> fails { StoreError } {
         let path = path_of(dir, key, .Read)?
@@ -38,7 +41,12 @@ pub layer Store.Files(move dir: str): Store needs { std.sys.Fs } {
     fn keys(prefix: str) -> Vec<str> fails { StoreError } {
         let found = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { kind: .NotFound, .. } => return [], e => fail told(.Keys, prefix, e) }
         let out: Vec<str> = []
-        for f in found { if f.kind is .File && key_of(f.name) is .Some(k) && k.starts_with(prefix) { out.push(k) } }
+        let begun: Vec<str> = []
+        for f in found {
+            if !(f.kind is .File) { continue }
+            if key_of(f.name) is .Some(k) { if k.starts_with(prefix) { out.push(k) } } else if is_begun(f.name) { begun.push(f.name.clone()) }
+        }
+        if !begun.is_empty() { sweep(dir, found, begun) }
         out.sort()
         out
     }
@@ -77,6 +85,38 @@ priv fn key_of(name: str) -> Option<str> {
     try { std.url.decode_component(name, mut text)? } catch { std.Malformed { .. } => return .None }
     if text != "" && file_of(text) == name { .Some(text) } else { .None }
 }
+/// What a program leaves when it is killed while it writes a value: the name that `write_durable` gives a file until it is whole,
+/// `.KEY.blood-tmp-PROCESS-NUMBER`.
+priv fn is_begun(name: str) -> bool {
+    if !name.starts_with(".") { return false }
+    let at = name.rfind(BEGUN) ?? 0
+    if at < 2 { return false }
+    let digits = false
+    let parts = 1u64
+    for i in at + BEGUN.len..name.len {
+        let b = name.byte(i)
+        if b >= 48u8 && b <= 57u8 { digits = true } else if b == 45u8 && digits { parts += 1; digits = false } else { return false }
+    }
+    parts == 2 && digits && key_of(name[1..at]) is .Some(_)
+}
+priv const BEGUN: str = ".blood-tmp-"
+priv const DAY: i64 = 86_400_000_000_000
+/// Removes those that nobody writes any more. Another program may be writing one right now, also on another machine, so its process says
+/// nothing. What counts is that a day has passed since it was written to: not by the clock here, but by the times of the directory and
+/// of a value in it, which the same disk has given. If they are not to be relied on, it stays. And should its program only have slept for so long, it
+/// finds it gone and writes the value once more, see `put`.
+priv fn sweep(dir: str, found: Vec<std.sys.DirEntry>, begun: Vec<str>) needs { std.sys.Fs } {
+    let newest: i64 = 0
+    for f in found { if f.kind is .File && key_of(f.name) is .Some(_) { newest = std.num.max(newest, written_at("${dir}/${f.name}")) } }
+    let now = std.num.min(newest, written_at(dir))
+    for name in begun {
+        let path = "${dir}/${name}"
+        let then = written_at(path)
+        if then > 0 && now > then && now - then > DAY { let _ = try std.sys.Fs.remove(path) }
+    }
+}
+/// 0 if nobody knows.
+priv fn written_at(path: str) -> i64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.modified.ns } catch { _ => 0 } }
 /// Saves in the surrounding store, with `prefix` before every key. Other keys are not visible.
 pub layer Store.Under(move prefix: str): Store needs { Store } {
     fn read(key: str) -> Option<Vec<u8>> fails { StoreError } { Store.read("${prefix}${key}")? }

@@ -128,7 +128,9 @@ without its job. The tests of the package do the same in memory, where a point f
 
 The points are layers around `Store` and `Fs` in that package. `fx` doesn't know them, so there is nothing to switch off in an app. It kills
 the program, not the machine: what a loss of power does to the disk is not tried. A kill within a write leaves its unfinished file, whose name
-begins with a dot, beside the others; `Files` never reads those, and never removes them either.
+begins with a dot, beside the others. `Files` never reads those, and `keys` removes them once they are a day older than the directory and than
+a value in it. Another program may still be writing one, also on another machine, so neither its process nor the clock here is asked. Had that
+program only slept for so long, it writes the value once more.
 
 ## Other than in Effect
 
