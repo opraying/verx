@@ -785,24 +785,48 @@ pub struct StyleEngine {
     priv shadows: Vec<Vec<TextShadow>>,
     /// Which of several compilers is in `compiler` now, for one that puts another there: what one resolved is not for the others.
     pub worn: u64,
-    /// Bounded memo of context-independent `resolve_within` results.
+    /// What `resolve_within` found, for all that does not go by what `STYLE_MEMO_UNSAFE_DEPS` names.
     priv memo: std.Map<StyleKey, ResolvedNodeStyle>,
 }
 
 const STYLE_MEMO_LIMIT: u64 = 2048u64
 
 const STYLE_MEMO_UNSAFE_DEPS: u32 =
-    tailwind.TW_DEP_WIDTH
-    | tailwind.TW_DEP_HEIGHT
-    | tailwind.TW_DEP_GROUP
+    tailwind.TW_DEP_GROUP
     | tailwind.TW_DEP_CONTAINER
     | tailwind.TW_DEP_PEER
     | tailwind.TW_DEP_SAFE_AREA
     | tailwind.TW_DEP_DATA
-    | tailwind.TW_DEP_PLATFORM
-    | tailwind.TW_DEP_WINDOW_ACTIVE
+
+/// What only some classes go by: see `Whereabouts`.
+const PLACE_DEPS: u32 =
+    tailwind.TW_DEP_WIDTH
+    | tailwind.TW_DEP_HEIGHT
     | tailwind.TW_DEP_TEXT_SCALE
+    | tailwind.TW_DEP_PLATFORM
     | tailwind.TW_DEP_CONTRAST
+
+/// Of the size of the window, of the letters and of the device what a class goes by, and nothing in place of the rest: one that asks for none
+/// of it is known in a window of any size.
+@derive(Eq, Copy)
+struct Whereabouts {
+    width: f64 = 0.0,
+    height: f64 = 0.0,
+    text_scale: f64 = 0.0,
+    platform: Option<(platform.Platform, bool)> = .None,
+    high_contrast: bool = false,
+}
+
+fn Whereabouts.of(deps: u32, ctx: tailwind.TwContext) -> Whereabouts {
+    let s = Whereabouts {}
+    if deps & PLACE_DEPS == 0u32 { return s }
+    if deps & tailwind.TW_DEP_WIDTH != 0u32 { s.width = ctx.window_width }
+    if deps & tailwind.TW_DEP_HEIGHT != 0u32 { s.height = ctx.window_height }
+    if deps & tailwind.TW_DEP_TEXT_SCALE != 0u32 { s.text_scale = ctx.text_scale }
+    if deps & tailwind.TW_DEP_PLATFORM != 0u32 { s.platform = .Some((ctx.platform, ctx.touch)) }
+    if deps & tailwind.TW_DEP_CONTRAST != 0u32 { s.high_contrast = ctx.high_contrast }
+    s
+}
 
 /// All that a style is read with besides its class, but for what `STYLE_MEMO_UNSAFE_DEPS` names.
 @derive(Eq, Copy)
@@ -813,7 +837,7 @@ struct StyleLook {
     dark: bool,
     rtl: bool,
     reduce_motion: bool,
-    touch: bool,
+    place: Whereabouts = Whereabouts {},
     states: u32,
     position: u32,
     current_color: u32,
@@ -838,7 +862,8 @@ fn style_hash(cls: str, look: StyleLook) -> u64 {
         look.current_color.to_u64() | (if look.dark { 1u64 << 32 } else { 0u64 }),
         (look.base.width ?? 0.0).to_bits() ^ (look.base.height ?? 0.0).to_bits().rotate_left(17),
         (look.inherited.font_size ?? 0.0).to_bits() ^ (look.inherited.line_height ?? 0.0).to_bits().rotate_left(17),
-        (look.inherited.font_weight ?? 0).to_u64(),
+        (look.inherited.font_weight ?? 0).to_u64() ^ look.place.text_scale.to_bits(),
+        look.place.width.to_bits() ^ look.place.height.to_bits().rotate_left(17),
     ]
     let h = std.Hash.hash(cls)
     for x in more { h = (h.rotate_left(5) ^ x).wrapping_mul(0x517CC1B727220A95u64) }
@@ -900,22 +925,38 @@ pub fn StyleEngine.resolve_within(
     chrome_override: Option<ChromeKind>,
 ) -> ResolvedNodeStyle {
     let look = StyleLook {
-        worn: eng.worn, version: eng.compiler.design_version, dark: ctx.dark, rtl: ctx.rtl, reduce_motion: ctx.reduce_motion, touch: ctx.touch,
+        worn: eng.worn, version: eng.compiler.design_version, dark: ctx.dark, rtl: ctx.rtl, reduce_motion: ctx.reduce_motion,
         states: ctx.states, position: ctx.position, current_color: ctx.current_color, appearance_hint, chrome_override,
         default_chrome: eng.default_chrome, base, inherited,
     }
-    // Looked up before a key is made: that would copy the class.
-    try {
-        let at = eng.memo.find(style_hash(cls, look), |k: StyleKey| -> bool { k.cls == cls && k.look == look })?
-        return eng.memo.values_view()[at].clone()
-    } catch { std.NotFound { .. } => () }
+    if eng.compiler.deps_of(cls) is .Some(deps) {
+        look.place = Whereabouts.of(deps, ctx)
+        // Looked up before a key is made: that would copy the class.
+        try {
+            let at = eng.memo.find(style_hash(cls, look), |k: StyleKey| -> bool { k.cls == cls && k.look == look })?
+            return eng.memo.values_view()[at].clone()
+        } catch { std.NotFound { .. } => () }
+    }
     eng.read(cls, ctx, base, inherited, look)
+}
+
+/// What goes by another size of the window than `ctx` has goes first: while a window is resized there is no end to that.
+@inline(never)
+fn StyleEngine.make_room(mut eng: StyleEngine, ctx: tailwind.TwContext) {
+    let old: Vec<StyleKey> = []
+    for k in eng.memo.keys_view() {
+        let s = k.look.place
+        if s.width != 0.0 && s.width != ctx.window_width || s.height != 0.0 && s.height != ctx.window_height { old.push(k.clone()) }
+    }
+    for k in old { let _ = std.Map.remove(mut eng.memo, k) }
+    if eng.memo.len() > STYLE_MEMO_LIMIT / 2 { eng.memo.clear() }
 }
 
 /// Read a class that is not known yet. Apart from `resolve_within`: a function clears all it has on the stack whenever it is called, and this is much of it.
 @inline(never)
 fn StyleEngine.read(mut eng: StyleEngine, cls: str, ctx: tailwind.TwContext, base: StyleBase, inherited: InheritedText, look: StyleLook) -> ResolvedNodeStyle {
-    let (rs, deps) = eng.compiler.resolve_with_deps(cls, ctx)
+    let (rs, own) = eng.compiler.resolve_with_deps(cls, ctx)
+    let deps = own
     base.under(mut rs)
     let vis = NodeVisuals.default()
     if (rs.background_color.a() > 0) { vis.background = rs.background_color.raw }
@@ -1005,10 +1046,12 @@ fn StyleEngine.read(mut eng: StyleEngine, cls: str, ctx: tailwind.TwContext, bas
     let layout = to_taffy_style(rs, opts)
     let animations = eng.animations(rs, vis, ctx, mut deps)
     let out = ResolvedNodeStyle { visuals: vis, layout, deps, text, transition: rs.transition.clone(), animations, rule: Rule.of(rs, text.color ?? 0x000000FFu32), clears_bottom: if rs.safe_area_bottom { ctx.safe_area_bottom } else { 0.0 }, scrolls_smoothly: rs.scrolls_smoothly, overscroll: rs.overscroll, hides_bars: rs.hides_bars, snap: rs.snap, corner_fits: rs.corner_fits, corner_least: rs.border_radius.min(eng.compiler.design.resolve_number("radius-xs") ?? 2.0) }
-    if (deps & STYLE_MEMO_UNSAFE_DEPS) == 0u32
-        && !cls.contains("screen") && !cls.contains("vh") && !cls.contains("vw") && !cls.contains("safe") {
-        if eng.memo.len() >= STYLE_MEMO_LIMIT { eng.memo.clear() }
-        let _ = eng.memo.insert(StyleKey { cls: cls.clone(), look }, out.clone())
+    // The steps of an animation may go by more than the class, and that is not in the key.
+    if deps & STYLE_MEMO_UNSAFE_DEPS == 0u32 && deps & PLACE_DEPS == own & PLACE_DEPS {
+        let full = look
+        full.place = Whereabouts.of(own, ctx)
+        if eng.memo.len() >= STYLE_MEMO_LIMIT { eng.make_room(ctx) }
+        let _ = eng.memo.insert(StyleKey { cls: cls.clone(), look: full }, out.clone())
     }
     out
 }
