@@ -685,7 +685,7 @@ export class Page {
     const root = this.dom.root
     return {
       width: root.clientWidth, height: root.clientHeight, safe: [0, 0, this.#keyboard.high, 0], platform: { os: 'Web', kind: by_touch ? (Math.min(screen.width, screen.height) < 600 ? 'Phone' : 'Tablet') : 'Desktop', version: { major: 0n, minor: 0n, patch: 0n }, build: 0n, desk: 'Unknown' },
-      calm: matchMedia('(prefers-reduced-motion: reduce)').matches, strong: matchMedia('(prefers-contrast: more)').matches, by_touch,
+      calm: matchMedia('(prefers-reduced-motion: reduce)').matches, strong: matchMedia('(prefers-contrast: more)').matches, text: 1, by_touch,
       // A server does not know what the keys are called here and writes signs. They get their names as soon as the app has the page.
       keycaps: this.#written && !this.#taken || /Mac|iPhone|iPad/.test(navigator.userAgent) ? 'Signs' : 'Words',
       holding: NOBODY, screens: [], keyboard: this.#keyboard.high ? 0 : null, keys_room: null, buttons: 0, buttons_after: 0, bars: false, heads: false, sent: 0n, count: 0n,
