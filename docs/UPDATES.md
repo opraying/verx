@@ -10,10 +10,11 @@ const APP: str = "org.example.notes"
 const KEY: str = "ea4a6c63e29c520abef5507b132ec5f9954776aebebe7b92421eea691446d22c"
 const NEWEST: str = "https://example.com/notes/notes.release"
 
-fn run_app(folder: str, move own: Vec<u8>, has: [crossing.Op]) needs { guest_vm.Kernel, http.Client, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } fails { guest_host.Refused } {
+fn run_app(folder: str, move own: Vec<u8>, has: [crossing.Op]) needs { guest_vm.Kernel, http.Client, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { guest_host.Refused } {
     let limits = guest_host.Limits {}
     let place = guest_updates.Place.new(folder, guest_updates.App { id: APP, version: "1.4.0", key: KEY, number: 7 })
     let (guest, trial) = guest_updates.open(place, move own, .None, has, limits)?
+    for s in trial.skipped() { std.sys.Stdio.eprintln("the update ${s.number} does not fit this app: ${s.why}") }
     scope {
         let looks = fork { trial.serve(place, guest_updates.ALIVE_MS) }
         let news = fork { guest_updates.follow(place, guest_updates.Source { url: NEWEST }, has, limits, { _ => () }) }
@@ -34,6 +35,7 @@ fn window(mut guest: guest_host.Runner, trial: guest_updates.Trial) needs { gues
 这一段就是 `guest/updates/example_tests.blood`，编译、运行、逐字比对都在测试里。应用给 `http.Client`（`http.Client.Live` 就行，它本来就只许 https）和 `guest_vm.Kernel`。
 
 - `KEY` 是 `updates.keys` 的最后一行的第一个词。`number` 是自带 guest 的号码，每次发布应用都要不小于线上已发的最大号码。
+- `trial.skipped()`：这次启动跳过了哪几版、各为什么。多半是应用更新后，客体和宿主之间的接口变了，以前下载的 guest 打不开，于是用回自带的那个。用户看不出来，所以要打印或写进日志。该做的：为新版应用重新编译并发布 guest；发布时用 `--least` 写上能用它的最低应用版本，旧应用就不会去拿。
 - `trial.shown()`：出了一页。`trial.ended()`：guest 自己结束了。漏了前一个，版本永远不会记为好，两次之后就被换掉。
 - `trial.leaves(place)`：用户关掉应用，**或应用退到后台**时叫一次。出过页面的，这次启动就不算失败。漏了它，用户两次很快关掉应用，好的版本也会被换掉。
 - guest 结束而 `trial.is_on()` 时，可以当场再调一次 `open`：先是第二次机会，再下一次就是前一个。不当场做，下次启动也会这样。
@@ -44,6 +46,7 @@ fn window(mut guest: guest_host.Runner, trial: guest_updates.Trial) needs { gues
 不必自己调 `shown`、`ended`、`leaves`：`guest/ui_updates` 的 `Updates` 都做了，写法在 `updates.blood` 开头。
 
 - 窗口线程用 `updates.perform`、后台工作用 `updates.work`，代替 `guest_ui_host.Stand` 的同名函数。出页面、崩溃（页面里或后台工作里）、退到看不见的地方，都从这里记下。
+- `updates.skipped()`：启动以来跳过了哪几版、各为什么，同 `trial.skipped()`。`open` 以后打印一次。
 - `updates.serve` 放在能等的线程上。试用中的版本一崩，就**当场**换：先第二次机会，再是前一个。窗口不关，用户填的东西按 `guest_ui.serve_kept` 留下来。
 - 关窗口以后叫一次 `updates.leaves()`，最后 `updates.release()`。
 - 还是要自己开 `guest_updates.follow`：它下载的，下次启动才用。
