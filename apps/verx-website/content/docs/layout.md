@@ -127,6 +127,7 @@ A component should depend on the width of its place, not on the device. `@contai
 | You want to know | Use |
 | --- | --- |
 | How much space there is here | `@container` with `@md:`, or `u.size()` if the structure changes |
+| How high the highest of several things is | `u.highest()`, and `u.counts_for()` in each of them |
 | Which system it is | `u.platform()`, or `ios:` and `macos:` |
 | Whether the user uses touch now | `u.by_touch()` |
 | How large a target should be | `pointer-coarse:` and `pointer-fine:` |
