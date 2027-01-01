@@ -1,13 +1,14 @@
 // Dragging, by the rules of ui/engine/host/drag.blood: who is dragged, from when on, and what scrolls along. What a browser would do with the same movement, as to select text,
 // to carry a picture away or to scroll the page, it does not do meanwhile.
 import { Carries } from './carries.ts'
+import { Beyond } from './handing.ts'
 import type { Page } from './page.ts'
 import { jump } from './jumps.ts'
 import type { Spec } from './element.ts'
 import { type Node, number } from './tree.ts'
 import type { UiCorePanGesture } from './wire.gen.ts'
 
-type Phase = 'Start' | 'Move' | 'End' | 'Cancel'
+export type Phase = 'Start' | 'Move' | 'End' | 'Cancel'
 type Axis = 'Any' | 'Horizontal' | 'Vertical'
 const AXES = ['Any', 'Horizontal', 'Vertical'] as const
 /** `Grip.packed`. */
@@ -18,7 +19,7 @@ export function gripOf(n: Node | undefined): Grip | null {
   const p = number(n.props.drag)
   return { axis: AXES[p % 4] ?? 'Any', scrolls: (p >> 2) % 2 === 1, rests: (p >> 3) % 2 === 1, along: AXES[(p >> 4) % 4] ?? 'Any', threshold: Math.floor(p % MOUSE / 64) / 8, mouse: p >= MOUSE }
 }
-const wayOf = (g: Grip): Axis => g.axis === 'Any' ? g.along : g.axis
+export const wayOf = (g: Grip): Axis => g.axis === 'Any' ? g.along : g.axis
 /** For the style sheet, which says what is left to the browser of a finger on it. ui/html/element.blood has the same. */
 export const dragged = (g: Grip): string => g.mouse ? 'mouse' : g.rests ? 'rests' : { Any: 'xy', Horizontal: 'x', Vertical: 'y' }[wayOf(g)]
 
@@ -58,6 +59,8 @@ interface Pan {
   at: [number, number], track: Track, on: boolean, belts: Belt[]
   /** It goes to another node, and is not moved itself. */
   carried: boolean
+  /** What becomes of the rest, if it says how far it goes. */
+  beyond: Beyond | null
   /** When it went down. */
   since: number
   /** A finger is on it and did not rest yet, or may be about to scroll what is around. */
@@ -77,7 +80,7 @@ export const over = (e: Element, across: boolean) => {
   return /auto|scroll/.test(across ? s.overflowX : s.overflowY)
 }
 /** Whether `e`, which scrolls, can follow a finger that goes by `way`. */
-const goesOn = (e: Element, across: boolean, way: number) => {
+export const goesOn = (e: Element, across: boolean, way: number) => {
   // From right to left it counts down from 0.
   const at = across && getComputedStyle(e).direction === 'rtl' ? e.scrollLeft + e.scrollWidth - e.clientWidth : across ? e.scrollLeft : e.scrollTop
   return way > 0 ? at > ROOM : (across ? e.scrollWidth - e.clientWidth : e.scrollHeight - e.clientHeight) - at > ROOM
@@ -141,7 +144,7 @@ export class Drags {
       const p: Pan = this.#pan = {
         uid: own!.uid!, id: e.pointerId, grip, touch, x: e.clientX, y: e.clientY, left: box.left, top: box.top, at: [e.clientX, e.clientY], track: new Track(e.clientX, e.clientY, e.timeStamp), on: false, belts, carried: false,
         since: e.timeStamp, waits: 0, within, asks: within.length > 0 || touch && !grip.rests && way !== 'Any' && outer.some(v => v.classList.contains('scroll') && /auto|scroll/.test(way === 'Horizontal' ? getComputedStyle(v).overflowY : getComputedStyle(v).overflowX)),
-        lifted: false, went: false, cursor: getComputedStyle(e.target).cursor, frame: 0, then: 0,
+        lifted: false, went: false, beyond: null, cursor: getComputedStyle(e.target).cursor, frame: 0, then: 0,
       }
       if (touch && grip.rests) p.waits = setTimeout(() => this.#lift(p), RESTS)
       else if (!p.asks && grip.threshold <= 0 && grip.axis === 'Any') this.#start(p)
@@ -256,6 +259,7 @@ export class Drags {
     if (p.cursor !== 'auto') root.style.cursor = p.cursor
     root.toggleAttribute('data-drags', true)
     p.at = [p.x, p.y]
+    p.beyond = Beyond.of(this.#page, this.#page.dom.at.get(p.uid))
     this.#tell(p, 'Start')
   }
 
@@ -267,7 +271,8 @@ export class Drags {
     let [bx, by] = [0, 0]
     for (const b of p.belts) if (b.view.isConnected) { if (b.across) bx = b.view.scrollLeft - b.from; else by = b.view.scrollTop - b.from }
     const x0 = p.x - p.left, y0 = p.y - p.top, dx = p.at[0] - p.x + bx, dy = p.at[1] - p.y + by
-    this.#say(p.uid, phase, { x0, y0, move_x: x0 + dx, move_y: y0 + dy, dx, dy, vx: p.track.v[0], vy: p.track.v[1], active_touches: phase === 'End' || phase === 'Cancel' ? 0 : 1 })
+    const all = { x0, y0, move_x: x0 + dx, move_y: y0 + dy, dx, dy, vx: p.track.v[0], vy: p.track.v[1], active_touches: phase === 'End' || phase === 'Cancel' ? 0 : 1 }
+    this.#say(p.uid, phase, p.beyond ? p.beyond.take(phase, all, (uid, phase, g) => this.#say(uid, phase, g)) : all)
   }
   #say(uid: bigint, phase: Phase, g: UiCorePanGesture) {
     const { hauls } = this.#page
