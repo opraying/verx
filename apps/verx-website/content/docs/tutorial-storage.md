@@ -68,8 +68,8 @@ fn done(w: Work) -> Option<Msg> needs { sql.Db } fails { sql.Error } {
     match w {
         .Load => .Some(.Loaded(sql"select id, title, note, done from tasks order by id".query_as<Task>()?))
         .Add(title) => {
-            let added = sql"insert into tasks (title) values (${title}) returning id, title, note, done".query_as<Task>()?
-            .Some(.Added(added[0].clone()))
+            let added = sql"insert into tasks (title) values (${title}) returning id, title, note, done".returning_one<Task>()?
+            .Some(.Added(move added))
         }
         .Save(t) => { let _ = sql"update tasks set title = ${t.title}, note = ${t.note}, done = ${t.done} where id = ${t.id}".exec()?; .None }
         .Remove(id) => { let _ = sql"delete from tasks where id = ${id}".exec()?; .None }
@@ -78,6 +78,7 @@ fn done(w: Work) -> Option<Msg> needs { sql.Db } fails { sql.Error } {
 ```
 
 - **`sql"…"` is not string concatenation.** What you write as `${title}` is passed to SQLite as a parameter, so a title can contain quotes and cannot inject SQL.
+- **`returning_one`** is for a statement that writes and answers with the row. `query_as` only reads: with a database in a file, a statement that writes fails there.
 - **`@derive(sql.Row)`** reads a row into the struct by the names of the columns.
 - **`sql.migrate`** remembers in the database which versions have run. To change the table later, add `Migration { version: 2, … }` and never edit the first.
 - **`fails { sql.Error }`** means that the function can fail with this error. `?` passes the error on, and `work` turns it into the message `.Failed`.
