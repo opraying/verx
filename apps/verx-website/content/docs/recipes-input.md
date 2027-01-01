@@ -169,6 +169,53 @@ pub fn card(mut u: ui.Ui) {
 
 [Motion](/docs/motion) shows how the card continues with the speed of the hand when it is released.
 
+## Drag something from one place to another
+
+Give what can be dragged a `drag_item`: two words that say what kind of thing it is, and which one. Where it can go, ask `dragged_item` whether it fits, and hear of it with `drop_target`:
+
+```blood whole
+namespace boxes
+
+@derive(bind.Pack)
+struct Boxes { done: Vec<str> = [], over: bool = false }
+
+fn task(mut u: ui.Ui, name: str) {
+    u.item(name) { mut u =>
+        u.col("") { mut u =>
+            let away = u.drag_item(ui_host.DragItem { kind: "task", id: name.clone() })
+            u.text(name, "px-3 py-2 rounded-lg bg-card cursor-grab ${if away { "opacity-40" } else { "" }}")
+        }
+    }
+}
+
+pub fn boxes(mut u: ui.Ui, names: [str]) {
+    u.with_state(Boxes {}) { mut u, mut s =>
+        u.row("gap-4") { mut u =>
+            u.col("w-40 h-60 p-2 gap-2 rounded-xl bg-muted") { mut u => for n in names { if !s.done.contains(n) { task(mut u, n) } } }
+            u.col("w-40 h-60 p-2 gap-2 rounded-xl ${if s.over { "bg-accent" } else { "bg-muted" }}") { mut u =>
+                let fits = u.dragged_item() is .Some(i) && !s.done.contains(i.id)
+                match u.drop_target(fits) {
+                    .Some(.Over(_, _)) => s.over = true
+                    .Some(.Left) => s.over = false
+                    .Some(.Dropped(i, _, _)) => { s.over = false; s.done.push(i.id.clone()) }
+                    .None => {}
+                }
+                for n in s.done { task(mut u, n) }
+            }
+        }
+        let held = u.dragged_item()
+        u.drag_image("px-3 py-2 rounded-lg bg-card shadow-lg") { mut u => if held is .Some(i) { u.text(i.id, "") } }
+    }
+}
+```
+
+- A finger has to rest on the item first; a mouse drags at once. Near the edge of a list, the list scrolls.
+- Of several targets around each other the innermost that fits gets it. `.Over` comes once, or with every movement if you pass `moves: true`; then the view runs each time.
+- It works within one window. For files from other apps see [Accept files dropped on the app](#accept-files-dropped-on-the-app).
+- It does not work with the keyboard or a screen reader yet. Offer the same with a button or a menu.
+
+To move rows within a list, use `ui_kit.sortable` as above, and for columns of cards `ui_kit.kanban`. Both also work with the keyboard.
+
 ## A sheet that rests at several heights
 
 Give the window `stops`, and say with `u.window_stop` which one it is at:
