@@ -85,6 +85,15 @@ await run(b, Object.fromEntries([...FIELDS.map(([what, field, dropped]) => [`${w
   assert.deepEqual([let_go.heard, let_go.value, await b.js(gone)], [[], 'look', 'Remove image.png,Remove plan b.pdf,Remove c.txt'])
   // What a spreadsheet copies has a picture beside the words.
   assert.equal(await send('paste', 'image.png', 'image/png', '1 2'), true)
+}], ['a copied answer has its HTML beside it, and no marks of Markdown', async () => {
+  await b.js("ui_web.page.history.open(new URL('/chat', location.href).href)")
+  const button = "document.querySelector('[role=group][aria-label^=\"The answer of\"] button')"
+  await b.until(button)
+  // The real clipboard is that of whoever runs this.
+  await b.js("window.put = []; navigator.clipboard.write = async all => { for (const i of all) put.push(await (await i.getType('text/plain')).text(), await (await i.getType('text/html')).text()) }; navigator.clipboard.writeText = async t => { put.push(t) }; 0")
+  await b.press(button); await b.until('put.length')
+  const [text, html, ...more] = await b.js('put')
+  assert.equal(more.length, 0); assert.ok(!text.includes('**') && /<(p|ul|ol)>/.test(html), text + html)
 }], ['a word of an input method in a chat is sent once it is there, and nobody waits for one whose field is gone', async () => {
   await b.js("ui_web.page.history.open(new URL('/chat', location.href).href)")
   const field = "[...document.querySelectorAll('textarea')].find(e => e.placeholder === 'Ask something')", composing = '!!ui_web.page.dom.composing'

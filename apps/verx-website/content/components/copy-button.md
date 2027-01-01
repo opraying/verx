@@ -32,4 +32,4 @@ The check mark is visual only. If the copy matters, also declare `u.announces("C
 
 ## Platform differences
 
-`todo.copy_text` uses the clipboard of the system it runs on. The button looks the same everywhere.
+`todo.copy_text` uses the clipboard of the system it runs on. A second argument is the same as HTML: [an example with Markdown](/docs/platform-services). The button looks the same everywhere.
