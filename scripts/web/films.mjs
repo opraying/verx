@@ -12,12 +12,16 @@ for (const bad of [{ path: '../a.mp4' }, { path: '' }, { width: 0 }, { height: '
 
 // What is on the page: its place at once, and nothing fetched before it plays.
 const skipped = [], place = {}
-const c = { film: s => all.film(s), asset: () => null, photo: () => null, drawings: new Map(), pixels: () => '', href: to => to, place, within: at => at, worn: (_, names) => names, leaves: () => false, glides: () => false, cuts: () => false, waits: () => false, clamped() {}, skipped: what => skipped.push(what) }
+const c = { film: s => all.film(s), asset: () => null, photo: () => null, drawings: new Map(), pixels: () => '', href: to => to, place, within: at => at, worn: (_, names) => names, leaves: () => false, glides: () => false, cuts: () => false, waits: () => false, clamped() {}, skipped: what => skipped.push(what), warns: why => skipped.push(why) }
 const shown = source => page({ uid: 1n, kind: 'film', props: { source, class: '' }, kids: [] }, c).flatMap(function deep(s) { return [s, ...s.kids.flatMap(deep)] }).find(s => s.tag === 'video').attrs
 const own = shown('aasset:a b.mp4'), far = shown('ahttps://a.example/x.mp4'), none = shown('aasset:none.mp4')
 assert.deepEqual([own.src, own.preload, far.src, far.preload, none.src], ['/assets/a%20b.mp4?v=0123456789abcdef', 'none', 'https://a.example/x.mp4', 'metadata', undefined])
 assert.match(own.style, /--asset-w:1280;--asset-h:720/)
 assert.deepEqual(skipped, ['the film asset:none.mp4'])
+// A web page that an app wants to talk with is shown, and it is said that it will hear nothing.
+const embedded = talks => page({ uid: 2n, kind: 'web_page', props: { source: 'uhttps://a.example/', class: '', ...talks }, kids: [] }, c)
+embedded({}); assert.equal(skipped.length, 1)
+embedded({ talks: 'x' }); assert.match(skipped[1], /^u\.talks does nothing in a browser/)
 
 const heard = []
 globalThis.Audio = class { addEventListener() {} pause() {} removeAttribute() {} load() {} set src(to) { heard.push(to) } }

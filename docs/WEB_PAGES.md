@@ -1,6 +1,6 @@
 # 网页和应用互发消息
 
-Mac、iPhone、iPad 上有（`ui_web_wk`）。没有的系统上用到 `u.talks` 会报告“web pages cannot talk with the app on this system yet”。
+Mac、iPhone、iPad 上有（`ui_web_wk`）。没有的系统上用到 `u.talks` 会报告“web pages cannot talk with the app on this system yet”。装在别的应用里的应用（客体）不能和网页说话，在浏览器里也一样：网页照常显示，用到 `u.talks` 会报告一次，浏览器里写在控制台。
 
 ```blood
 pub const TALK: ui_host.Talk<ToPage, FromPage> = ui_host.Talk.named("dev.example.map")

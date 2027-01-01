@@ -43,6 +43,8 @@ export interface Context {
   clamped(uid: bigint): void
   /** What is not shown yet, for the one who works on this. */
   skipped(what: string): void
+  /** What the app asked for and does not get here. It is told once. */
+  warns(why: string): void
 }
 
 const TAGS: Record<string, string> = {
@@ -126,7 +128,12 @@ function elements(n: Node, c: Context, pressed = false): Spec[] {
     a.alt = text(p['aria-label'])
     return [spec]
   }
-  if (tag === 'iframe') { Object.assign(a, framed(text(p.source))); a.title = text(p['aria-label']); return [spec] }
+  if (tag === 'iframe') {
+    // Every other host says so too, for an app that it does not trust: `Scene.talk`.
+    if (p.talks) c.warns('u.talks does nothing in a browser: an app in a guest does not talk with web pages')
+    Object.assign(a, framed(text(p.source))); a.title = text(p['aria-label'])
+    return [spec]
+  }
   if (tag === 'video') {
     const own = c.film(text(p.source)), from = own ? own.src : filmed(text(p.source))
     if (from) a.src = from
@@ -269,6 +276,9 @@ function common(n: Node, a: Record<string, string>, tag: string) {
   const id = text(p.id)
   if (isPlace(id)) a.id = id
   if (p['aria-label']) a['aria-label'] = text(p['aria-label'])
+  if (p.testid) a['data-testid'] = text(p.testid)
+  if (p.vertical === true) a['aria-orientation'] = 'vertical'
+  if (p.sticky === true) a['data-sticky'] = ''
   const grip = gripOf(n)
   if (grip) a['data-drag'] = dragged(grip)
   if (Number(p.events ?? 0) & 16) a['data-points'] = ''
