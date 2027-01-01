@@ -61,10 +61,13 @@ def trials(on, app):
         """In the first look at the news, and in no other."""
         return once(lines, what) and any(l.startswith("look 1 ") and what in l for l in lines)
 
+    def before(lines, what, other):
+        return [what in l for l in lines if what in l or l == other] == [True, False]
+
     trial("one question to the user is for all that wait, and what is wrong is refused", "plan", ["find Begin", "wait 3", "answer Allow", "wait 16"],
           lambda s: len(s) == 1 and once(s[0], "Shown { 0: soon }") and once(s[0], "Not { 0: past") and once(s[0], "Not { 0: never") and sum("Not {" in l for l in s[0]) == 2 and s[0][-1] == "planned 2")
-    trial("a click that starts the app is in the first news", "plan", ["find Begin", "wait 2", "stop", "notice Tea soon", "wait 5"],
-          lambda s: len(s) == 2 and first(s[1], "Opened { 0: soon }") and s[1][-1] == "planned 2")
+    trial("a click that starts the app is in the first news, before the app is shown", "plan", ["find Begin", "wait 2", "stop", "notice Tea soon", "wait 5"],
+          lambda s: len(s) == 2 and first(s[1], "Opened { 0: soon }") and before(s[1], "Opened { 0: soon }", "shown") and "planned 2" in s[1])
     trial("a button starts the app behind the others, and is in its first news", "plan", ["find Begin", "wait 2", "stop", "unfold Tea soon", "wait 1", "answer One more minute", "wait 4", "stop", "wait 1", "back", "wait 3"],
           lambda s: len(s) == 3 and first(s[1], "Chosen { 0: soon, 1: more }") and not any("Chosen" in l for l in s[2]))
     trial("a click while the app is behind others is told once", "plan", ["find Begin", "wait 2", "home", "notice Tea soon", "wait 4"],
