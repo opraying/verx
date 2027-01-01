@@ -62,7 +62,7 @@ export function inside(host: HTMLElement, ends: AbortSignal, tell: (json: string
   tree.adoptedStyleSheets = [sheet(GROUND)]
   return { whole: false, root, top, tree, keys: top, ends, tell, get late() { return late }, css: text => {
     properties(text)
-    return text.replace(/@property [^}]*\}/g, '').replace(/(^|[\s,}])(?:html|body|:host|:root)(?=[\s,:{])/g, '$1.ground').replace(/(?<![\w.-])(\d*\.?\d+)[dsl]?v([wh])\b/g, '$1cq$2')
+    return text.replace(/@property [^}]*\}/g, '').replace(/(^|[\s,}])(?:html|body|:host|:root)(?=[\s,:{])/g, '$1.ground').replace(/(?<![\w.-])(\d*\.?\d+)[dsl]?v([wh])\b(?!\\)/g, '$1cq$2')
   }, put(part) {
     const all = document.createElement('template')
     all.innerHTML = part
