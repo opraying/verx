@@ -92,6 +92,17 @@ SERVICE = """    <service android:name="blood.sub.android.app.Service" android:e
 """
 RECEIVER = """    <receiver android:name="blood.sub.android.content.BroadcastReceiver" android:exported="false"/>
 """
+#: For an app that wants to be told when Android forgot its alarms or the clock shows another time, which it does by naming the permission
+#: for it: `notices_android.ThroughRestarts`. `verx` has the same.
+AFTER_RESTART = """    <receiver android:name="blood.sub.android.content.BroadcastReceiver" android:exported="false">
+      <intent-filter>
+        <action android:name="android.intent.action.BOOT_COMPLETED"/>
+        <action android:name="android.intent.action.MY_PACKAGE_REPLACED"/>
+        <action android:name="android.intent.action.TIMEZONE_CHANGED"/>
+        <action android:name="android.intent.action.TIME_SET"/>
+      </intent-filter>
+    </receiver>
+"""
 #: Services of libraries that Android makes itself, by what they are asked for with.
 MADE = {
     "com.google.firebase.messaging.FirebaseMessagingService": """    <service android:name="{name}" android:exported="false">
@@ -112,7 +123,7 @@ def asked_by(library, identifier):
     with open(library, "rb") as f:
         code = f.read()
     names = {n.decode() for n in re.findall(rb"android\.permission\.[A-Z_]+", code)} | {"android.permission.INTERNET"}
-    parts = (PROVIDER.format(id=escape(identifier)) if b"blood.runtime.BloodFiles" in code else "") + (RECEIVER if b"blood.sub.android.content.BroadcastReceiver" in code else "")
+    parts = (PROVIDER.format(id=escape(identifier)) if b"blood.runtime.BloodFiles" in code else "") + ((AFTER_RESTART if "android.permission.RECEIVE_BOOT_COMPLETED" in names else RECEIVER) if b"blood.sub.android.content.BroadcastReceiver" in code else "")
     kinds = [n[len("android.permission.FOREGROUND_SERVICE_"):].split("_") for n in sorted(names) if n.startswith("android.permission.FOREGROUND_SERVICE_")]
     if b"blood.sub.android.app.Service" in code and kinds:
         parts += SERVICE.format(kinds="|".join(k[0].lower() + "".join(p.capitalize() for p in k[1:]) for k in kinds))
@@ -836,7 +847,7 @@ def check(options):
     sync(places.entries(ROOT, "android") + [os.path.join(ROOT, "scripts", "android", n) for n in ("live", "libraries")], all_there_is=True)
     print(blood("check").strip())
     pretend_log()
-    for folder in sorted(glob.glob(os.path.join(COPY, "bindings/android/*")) + [os.path.join(COPY, "hosts/android", n) for n in ("ui", "assets")]):
+    for folder in sorted(glob.glob(os.path.join(COPY, "bindings/android/*")) + [os.path.join(COPY, "hosts/android", n) for n in ("ui", "assets", "notices")]):
         if glob.glob(os.path.join(folder, "*_tests.blood")):
             print(blood("test", os.path.relpath(folder, COPY)).strip())
     # Last, as it changes the copy.
