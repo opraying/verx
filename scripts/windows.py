@@ -4,7 +4,7 @@
     scripts/windows.py metadata          fetches what the bindings are made from into .scratch/windows
     scripts/windows.py check [package…]  blood check, over there; on this machine if WINDOWS_SSH is not set. A folder of a program
                                          counts as well, and all programs for Windows if there is no name
-    scripts/windows.py test [package…]   blood test
+    scripts/windows.py test [package…] [-k TEXT]…  blood test; with -k only the tests that have one of these texts in their name
     scripts/windows.py verify            both for all of them, and the structs against the headers of the SDK
     scripts/windows.py run DIR [PNG]     builds the program in DIR, as probes/windows/d2d_demo, runs it for some seconds with a
                                          window of its own, writes a picture of that, and closes it
@@ -387,12 +387,17 @@ ONLY = set(os.environ.get("WINDOWS_TAGS", "").split())
 RELEASE = "--release " if os.environ.get("WINDOWS_RELEASE") == "1" else ""
 
 
-def test(package):
+def test(package, only=()):
+    titles = titles_of(package)
+    if only and not chosen(titles, only):
+        return 0
+    words = "".join(f' -k "{t}"' for t in only)
     if package not in ON_SCREEN:
-        return there(FETCH + "blood test " + member(package))
-    tags = [t for t in tags_of(package) if not ONLY or t in ONLY]
+        return there(FETCH + "blood test " + member(package) + words)
+    tags = [t for t in tags_of(package) if (not ONLY or t in ONLY) and (not only or chosen([x for x in titles if x[0] == t], only))]
     # Those without a tag need no screen, and are over in a moment.
-    plain = 0 if ONLY and "plain" not in ONLY or not has_plain(package) else there(FETCH + f"blood test {member(package)} " + " ".join("--skip-tag " + t for t in tags_of(package)))
+    none = ONLY and "plain" not in ONLY or not has_plain(package) or only and not chosen([x for x in titles if not x[0]], only)
+    plain = 0 if none else there(FETCH + f"blood test {member(package)}{words} " + " ".join("--skip-tag " + t for t in tags_of(package)))
     return max([plain] + [ssh(f"powershell -NoProfile -ExecutionPolicy Bypass -File {THERE}\\show.ps1 {THERE}\\test.cmd none 600 {member(package)},{t}") for t in tags])
 
 
@@ -401,16 +406,32 @@ def tags_of(package):
     return list(dict.fromkeys(t for n in sorted(os.listdir(folder)) if n.endswith("_tests.blood") for t in re.findall(r'^@tag\("(\w+)"\)$', open(os.path.join(folder, n)).read(), re.M)))
 
 
+def titles_of(package):
+    """The tag and the name of each test, and no tag where there is none."""
+    folder = folder_of(package)
+    return [found for n in sorted(os.listdir(folder)) if n.endswith(".blood") for found in re.findall(r'^(?:@tag\("(\w+)"\)\n)?test "(.*)" \{', open(os.path.join(folder, n)).read(), re.M)]
+
+
+def chosen(titles, only):
+    return [name for _, name in titles if any(t in name for t in only)]
+
+
 def has_plain(package):
     folder = folder_of(package)
     text = "\n".join(open(os.path.join(folder, n)).read() for n in os.listdir(folder) if n.endswith(".blood"))
     return len(re.findall(r'^test "', text, re.M)) > len(re.findall(r"^@tag\(", text, re.M))
 
 
-def tests(names=()):
+def tests(names=(), only=()):
+    if wrong := [n for n in names if n not in packages()]:
+        fail("no package for Windows is called " + " ".join(wrong))
+    if any(set(t) & set('"%^&|<>') for t in only):
+        fail("-k does not take these signs there: \" % ^ & | < >")
+    if only and not any(chosen(titles_of(p), only) for p in packages(names)):
+        fail("no test has this in its name: " + ", ".join(only))
     if missing := ONLY - {"plain"} - {t for p in packages(names) if p in ON_SCREEN for t in tags_of(p)}:
         fail("no test is tagged " + " ".join(sorted(missing)))
-    failed = [p for p in packages(names) if has_tests(p) and test(p)]
+    failed = [p for p in packages(names) if has_tests(p) and test(p, only)]
     if failed:
         print("failed:", *failed)
     return 1 if failed else 0
@@ -636,9 +657,18 @@ def main():
         sync(*folders)
         return check(([member(p) for p in packages([r for r in rest if "/" not in r])] if not rest or len(folders) < len(rest) else []) + ["programs/" + places.name_of(f) for f in folders])
     elif what == "test":
+        names, only = [], []
+        while rest:
+            word = rest.pop(0)
+            if word == "-k" and rest:
+                only.append(rest.pop(0))
+            elif word.startswith("-"):
+                fail(f"test does not know {word}")
+            else:
+                names.append(word)
         sync()
         send_all()
-        return tests(rest)
+        return tests(names, only)
     elif what == "layout":
         return layout_check()
     elif what == "verify":
