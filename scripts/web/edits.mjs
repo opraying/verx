@@ -85,4 +85,31 @@ await run(b, Object.fromEntries([...FIELDS.map(([what, field, dropped]) => [`${w
   assert.deepEqual([let_go.heard, let_go.value, await b.js(gone)], [[], 'look', 'Remove image.png,Remove plan b.pdf,Remove c.txt'])
   // What a spreadsheet copies has a picture beside the words.
   assert.equal(await send('paste', 'image.png', 'image/png', '1 2'), true)
+}], ['a word of an input method in a chat is sent once it is there, and nobody waits for one whose field is gone', async () => {
+  await b.js("ui_web.page.history.open(new URL('/chat', location.href).href)")
+  const field = "[...document.querySelectorAll('textarea')].find(e => e.placeholder === 'Ask something')", composing = '!!ui_web.page.dom.composing'
+  const compose = text => b.tell('Input.imeSetComposition', { text, selectionStart: text.length, selectionEnd: text.length }), value = () => b.js(field + '.value')
+  const enter = async (key, windowsVirtualKeyCode, more) => { await b.tell('Input.dispatchKeyEvent', { type: 'keyDown', key, code: 'Enter', windowsVirtualKeyCode, ...more }); await b.tell('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13 }); await sleep(250) }
+  const sent = text => `[...document.querySelectorAll('#app *')].some(e => !e.children.length && e.textContent === '${text}')`
+  await b.until(field)
+  await write(field, 'so ')
+  await compose('nihao')
+  // This Return chooses a word, and the input method has it.
+  await enter('Process', 229)
+  assert.deepEqual([await value(), await b.js(composing)], ['so nihao', true])
+  await compose(''); await sleep(150)
+  assert.deepEqual([await value(), await b.js(composing)], ['so ', false])
+  await compose('nihao'); await b.tell('Input.insertText', { text: '你好' }); await sleep(150)
+  await enter('Enter', 13, { text: '\r' })
+  await b.until(sent('so 你好')); assert.equal(await value(), '')
+  // The button is pressed in the middle of a word: what stands there goes.
+  const button = "[...document.querySelectorAll('button')].find(e => !e.disabled && /^Send/.test(e.getAttribute('aria-label') ?? e.textContent))"
+  await b.press("[...document.querySelectorAll('button')].find(e => e.textContent.trim() === 'Stop')"); await sleep(250)
+  await write(field, 'and '); await compose('zaijian'); await b.until(button); await b.press(button)
+  await b.until(sent('and zaijian')); assert.equal(await value(), '')
+  await b.press(field); await compose('ni'); await sleep(150)
+  assert.equal(await b.js(composing), true)
+  await b.js("ui_web.page.history.open(new URL('/input', location.href).href)")
+  await b.until(LINE)
+  assert.equal(await b.js(composing), false)
 }], ...(process.platform === 'linux' ? FIELDS.map(([what, field, dropped]) => [`${what}: ${field === LINE ? 'an empty clipboard, ' : ''}cut, and lines pasted by keys`, byKeys(field, dropped)]) : [])]), folder)

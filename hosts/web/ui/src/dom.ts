@@ -35,8 +35,10 @@ function says(e: HTMLInputElement | HTMLTextAreaElement, next: string) {
 }
 
 export class Dom {
-  /** The field in which an input method is in the middle of a word. */
-  composing: Element | null = null
+  #composing: Element | null = null
+  /** The field in which an input method is in the middle of a word. Of one that is taken away meanwhile no browser says here that the word ended. */
+  get composing(): Element | null { return this.#composing?.isConnected ? this.#composing : null }
+  set composing(e: Element | null) { this.#composing = e }
   readonly root: HTMLElement
   /** The elements of the nodes, by `uid`. */
   readonly at = new Map<bigint, Drawn>()
