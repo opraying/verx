@@ -32,6 +32,7 @@ import { hasOwn, Owns } from './own.ts'
 import { Moves } from './moves.ts'
 import { Letters } from './letters.ts'
 import { Pulls } from './pulls.ts'
+import { Rewinds } from './rewinds.ts'
 import { TextSize } from './size.ts'
 import { Moors } from './moors.ts'
 import { boxIn } from './shares.ts'
@@ -136,6 +137,7 @@ export class Page {
   readonly inks: Inks
   readonly grown: Grown
   readonly #pulls: Pulls
+  readonly #rewinds: Rewinds
   readonly #selections: Selections
   readonly #keyboard: Keyboard
   readonly history: History
@@ -215,6 +217,7 @@ export class Page {
     this.layers = new Layers(this)
     this.hauls = new Hauls(this)
     this.#pulls = new Pulls(this)
+    this.#rewinds = new Rewinds(this)
     this.#keyboard = new Keyboard(this)
     new Zooms(this)
     this.drags = new Drags(this)
@@ -586,6 +589,7 @@ export class Page {
     this.#embeds.look(this.tree)
     this.#owns.look(this.tree)
     this.#pulls.look(this.dom.at)
+    this.#rewinds.look(this.tree, id => this.#asks.named(id))
     this.hauls.look(this.tree, this.#courses)
     this.drags.carries.look(this.tree)
     this.#gpu.look(this.tree, this.#easels)
@@ -622,7 +626,7 @@ export class Page {
       else if (w.is === 'ScrollTo') this.#asks.scrollTo(w[0], w[1], w[2])
       else if (w.is === 'ScrollToRow') this.#toRow(w[0], w[1], f.lists)
       else if (w.is === 'Select') this.#asks.select(w[0], Number(w[1]), Number(w[2]))
-      else if (w.is === 'Scroll') { const at = this.dom.at.get(w[0]), [e, start] = at && pageOf(at) || [at, 0]; if (e && this.#lies(e)) jump(e, () => e.scrollTo({ left: fromStart(e, w[1]), behavior: w[2] === 2 ? 'auto' : 'instant' })); else if (e) { const was = e.scrollTop; jump(e, () => e.scrollTo({ top: start + w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })); this.#asks.went(w[0], e, w[2] === 2 ? start + w[1] : null, e.scrollTop - was) } }
+      else if (w.is === 'Scroll') { const at = this.dom.at.get(w[0]), [e, start] = at && pageOf(at) || [at, 0]; if (e && this.#lies(e)) jump(e, () => e.scrollTo({ left: fromStart(e, w[1]), behavior: w[2] === 2 ? 'auto' : 'instant' })); else if (e) { const was = e.scrollTop; jump(e, () => e.scrollTo({ top: start + w[1], behavior: w[2] === 2 ? 'auto' : 'instant' })); this.#asks.went(w[0], e, w[2] === 2 ? start + w[1] : null, e.scrollTop - was); this.#rewinds.went(e, w[2] === 2) } }
       else if (w.is === 'Browse') this.#embeds.browse(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Film') this.#embeds.film(this.#asks.named(w[0]), w[0], w[1])
       else if (w.is === 'Render') void render(this.ground.top, w[1], w[2], w[3], w[4]).then(got => this.poke({ is: 'Heard', 0: { is: 'Rendered', 0: w[0], 1: got } }))
