@@ -119,7 +119,9 @@ export async function open(url, scratch, { width = 1200, height = 800, touch = f
         let why = ''
         // While one page makes way for another there is nobody to ask.
         for (let i = 0; i < 200; i++) { try { if (await js(`(async () => !!await (${words}))()`)) return; why = '' } catch (e) { if (e.hangs) throw e; why = e.message }; await sleep(50) }
-        throw new Error(`never: ${what} ${why}\n${logs.join('\n')}`)
+        // Whether the app began at all, and what it waits for if it did not get on: hosts/web/ui/src/stalls.ts.
+        const waits = await js("window.ui_web || !window.ui_waits && !document.querySelector('script[data-app]') ? '' : `the app has not begun: ${[...window.ui_waits ?? ['its script never ran']].join(', ')}`").catch(() => '')
+        throw new Error(`never: ${what} ${why}\n${[waits, ...logs].filter(Boolean).join('\n')}`)
       }
       const shot = async file => writeFileSync(file, Buffer.from((await tell('Page.captureScreenshot')).data, 'base64'))
       const mouse = (type, x, y, more = {}) => tell('Input.dispatchMouseEvent', { type, x, y, button: 'left', clickCount: 1, ...more })
