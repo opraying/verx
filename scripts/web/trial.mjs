@@ -91,6 +91,19 @@ const tests = {
     await js('history.forward()'); await at('/find?text=a%20b', 'Find')
     assert.equal(await js(field('Words') + '.value'), 'a b')
   },
+  async 'a field of one line tells its caret and what is selected, and suggestions lie beside their letter'() {
+    await load(url + 'find'); await at('/find', 'Find')
+    const words = field('Words'), said = "document.querySelector('#app [aria-label=\"Heard\"]').textContent"
+    await press(words); await b.tell('Input.insertText', { text: 'né ok' }); await until(words + ".value === 'né ok'"); await sleep(100)
+    // In bytes, as the app counts.
+    await js(words + '.setSelectionRange(1, 4)'); await until(said + ".endsWith('1 to 5.')")
+    const list = () => js(`(() => { const e = ${words}, l = document.getElementById(e.getAttribute('aria-controls')); return l && l.role === 'listbox' ? l.getBoundingClientRect().x - e.getBoundingClientRect().x : null })()`)
+    await js(words + '.select()'); await b.tell('Input.insertText', { text: '@' }); await sleep(300)
+    const first = await list(); assert(first !== null, 'no list')
+    await js(words + '.select()'); await b.tell('Input.insertText', { text: 'a long way @a' }); await sleep(300)
+    const later = await list(); assert(later !== null && later - first > 50, `${first} ${later}`)
+    await key('Enter', 13, '\r'); await until(words + ".value === 'a long way @ann '")
+  },
   async 'an address opens its page, with the way back there, and loading again stays'() {
     await load(url + 'notes/3'); await at('/notes/3', 'Note 3')
     await press(front('Notes')); await at('/notes', 'Notes')
@@ -267,6 +280,33 @@ const tests = {
     await gives('null'); await press(button('Open')); await has('It was left without an answer.')
     await js("window.showSaveFilePicker = async o => ({ name: o.suggestedName, createWritable: async () => ({ write: async b => { window.wrote = await b.text() }, close: async () => {} }) })")
     await press(button('Save')); await has('salt.txt.', 'read salted.'); assert.equal(await js('wrote'), 'salted')
+  },
+  async 'photos come without what is written beside them, upright, and no larger than the app wants them'() {
+    await load(url + 'shared'); await at('/shared', 'Shared')
+    const said = "document.querySelector('#app [aria-label=\"Heard\"]').textContent"
+    // A JPEG of 60 by 40 that lies on its side, with a place, a comment and a film behind it; a PNG with a text; and one that is none.
+    await js(`(async () => {
+      const on = new OffscreenCanvas(60, 40), pen = on.getContext('2d'); pen.fillStyle = '#e11d48'; pen.fillRect(0, 0, 60, 40)
+      const bytes = async type => new Uint8Array(await (await on.convertToBlob({ type })).arrayBuffer()), words = s => [...s].map(c => c.charCodeAt(0))
+      const part = (kind, all) => [0xff, kind, all.length + 2 >> 8, all.length + 2 & 255, ...all], j = await bytes('image/jpeg'), p = await bytes('image/png')
+      const exif = [...words('Exif'), 0, 0, ...words('II'), 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, ...words('SECRET place')]
+      const shot = [0xff, 0xd8, ...part(0xe1, exif), ...part(0xfe, words('SECRET words')), ...j.subarray(2), ...words('SECRET film')]
+      const text = [0, 0, 0, 12, ...words('tEXtSECRET place'), 0, 0, 0, 0], drawn = [...p.subarray(0, 33), ...text, ...p.subarray(33)]
+      window.shots = [new File([new Uint8Array(shot)], 'IMG 1.JPEG'), new File([new Uint8Array(drawn)], 'b.png'), new File(['none'], 'c.heic')]
+      window.picks = (...which) => { HTMLInputElement.prototype.click = function () { window.asked = [this.multiple, this.accept, this.getAttribute('capture')]; const d = new DataTransfer(); for (const i of which) d.items.add(shots[i]); Object.defineProperty(this, 'files', { value: d.files }); setTimeout(() => this.dispatchEvent(new Event(which.length ? 'change' : 'cancel'))) } }
+      window.seen = async () => Promise.all(${said}.split(/ missed [0-9]+\./).at(-2).split('blob:').slice(1).map(async a => { const b = await (await fetch('blob:' + a.split('#')[0])).blob(), m = await createImageBitmap(b, { imageOrientation: 'from-image' }); return [b.type, m.width, m.height, (await b.text()).includes('SECRET')].join() }))
+    })()`)
+    await js('picks(0, 1, 2)'); await press(button('Photos')); await until(said + ".endsWith(' missed 0.')")
+    assert.deepEqual(await js('asked'), [true, 'image/*', null])
+    assert(/^IMG 1\.jpg blob:\S+ 1\.jpg b\.png blob:\S+\/b\.png missed 0\.$/.test(await js(said)), await js(said))
+    assert.deepEqual(await js('seen()'), ['image/jpeg,40,60,false', 'image/png,60,40,false'])
+    await js('picks(0, 2, 1)'); await press(button('Small photos')); await until(said + ".endsWith(' missed 1.')")
+    assert.deepEqual(await js('seen()'), ['image/jpeg,13,20,false', 'image/png,20,13,false'])
+    await js('picks()'); await press(button('Photos')); await until(said + ".endsWith('It was left without an answer.')")
+    // A computer opens no camera for a page, a phone does.
+    await js('delete HTMLInputElement.prototype.capture; 0'); await press(button('Take')); await until(said + ".endsWith('no camera.')")
+    await js("Object.defineProperty(HTMLInputElement.prototype, 'capture', { value: '', configurable: true, writable: true }); picks(1)"); await press(button('Take')); await until(said + ".endsWith(' missed 0.')")
+    assert.deepEqual([await js('asked'), await js('seen()')], [[false, 'image/*', 'environment'], ['image/jpeg,60,40,false']])
   },
   async 'messages are shown once the user agrees, and the app hears what became of them'() {
     await load(url + 'shared'); await at('/shared', 'Shared')
@@ -536,6 +576,31 @@ const tests = {
     for (let i = 14; i >= 0; i--) { await b.mouse('mouseMoved', x - i * 10, y, { buttons: 1 }); await sleep(16) }
     await sleep(150); near(await js(shelf + '.scrollLeft'), 0); near(Number(await js(held)), 0)
     await b.mouse('mouseReleased', x, y)
+  },
+  async 'an app hears which keys are held, and how a pen is pressed at each point'() {
+    await load(url + 'boxes'); await at('/boxes', 'Boxes')
+    const keys = named('Keys') + '.textContent', ink = named('Ink') + '.textContent'
+    const shift = (type, modifiers) => b.tell('Input.dispatchKeyEvent', { type, key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16, modifiers })
+    assert.equal(await js(keys), 'keys ')
+    await shift('rawKeyDown', 8); await until(keys + " === 'keys shift '")
+    await shift('keyUp', 0); await until(keys + " === 'keys '")
+    await shift('rawKeyDown', 8); await until(keys + " === 'keys shift '")
+    await js("window.dispatchEvent(new Event('blur'))"); await until(keys + " === 'keys '")
+    await shift('keyUp', 0)
+    await js(named('Ink') + ".scrollIntoView({ block: 'center' })"); await sleep(100)
+    const r = await box(named('Ink')), pen = (type, x, more) => b.mouse(type, r.x + x, r.y + 30, { pointerType: 'pen', buttons: 1, ...more })
+    await pen('mousePressed', 20, { force: 0.25, tiltX: 10, tiltY: -20 }); await pen('mouseMoved', 40, { force: 0.5, modifiers: 8 })
+    await until(ink + ".endsWith('shift 50.0/0.0/0.0')")
+    assert((await js(ink)).startsWith('25.0/10.0/-20.0, '), await js(ink))
+    await b.mouse('mouseReleased', r.x + 40, r.y + 30, { pointerType: 'pen' })
+    await b.mouse('mousePressed', r.x + 20, r.y + 30); await b.mouse('mouseMoved', r.x + 30, r.y + 30, { buttons: 1 }); await until(ink + " === 'none, none'")
+    await b.mouse('mouseReleased', r.x + 30, r.y + 30)
+    // All points between two frames, of a pen that was turned around. Of the class that is none somebody is told once.
+    const before = b.logs.length
+    await js(`(() => { const e = ${named('Ink')}, at = (type, x, more) => new PointerEvent(type, { pointerId: 7, isPrimary: true, pointerType: 'pen', bubbles: true, composed: true, cancelable: true, buttons: 33, clientX: ${r.x} + x, clientY: ${r.y + 30}, pressure: x / 100, ...more })
+      e.dispatchEvent(at('pointerdown', 10)); e.dispatchEvent(at('pointermove', 40, { coalescedEvents: [at('pointermove', 20), at('pointermove', 30), at('pointermove', 40)] })); e.dispatchEvent(at('pointerup', 40)) })()`)
+    await until(ink + " === '10.0/0.0/0.0, 20.0/0.0/0.0, 30.0/0.0/0.0, 40.0/0.0/0.0'"); await sleep(100)
+    assert.deepEqual(b.logs.splice(before), ['there is no class "truncte", in "text-sm truncte"'])
   },
   async 'what is selected across texts is copied as in a window of ours, with the rows of a list that are gone'() {
     await load(url + 'across'); await at('/across', 'Across')

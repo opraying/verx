@@ -72,7 +72,8 @@ provide { std.sys.MemFs, clipboard.Clipboard.Memory, file_panel.FilePanels.Scrip
 - 文件是临时的，`end` 时删掉，应用要留就先拷走。读用 `Files.read`，路径能用的平台给 `Files.ByPath`。
 - 得到的是 JPEG、PNG 或 GIF，HEIC 变成 JPEG。位置、时间、相机型号都去掉，只留方向标记：按它显示就是正的。`largest` 大于 0 而照片更大时重新编码，这时才真的转正；看得透的存成 PNG，会动的 PNG、GIF 不缩。
 - 只有照片，没有影片；实况照片只给静态的那张。
-- Mac 没有拍照的面板，`take` 答 `Missing`，先看 `can_take`。Linux、Windows、安卓还没有真的层，给 `PhotoPanels.Without(trouble.missing(photo_panel.NOT_HERE))`；网页也答 `Missing`。
+- Mac 没有拍照的面板，`take` 答 `Missing`，先看 `can_take`。Linux、Windows、安卓还没有真的层，给 `PhotoPanels.Without(trouble.missing(photo_panel.NOT_HERE))`。
+- 网页（`hosts/web/ui/src/photos.ts`）打开浏览器自己的选择框，只在用户点按或按键时能开；选多了只取前 `most` 张。JPEG 和 PNG 去掉位置、时间和文字，不重新压缩；要缩小的才重画，`take` 总给 JPEG。会动的 PNG 和 WebP 也去掉这些，仍然会动；GIF 原样给。只有手机的浏览器能直接开相机（`can_take`）。
 - `scripts/photos.py` 在 iPhone 模拟器里用真的触摸试选择、取消和下拉。模拟器没有相机，真的拍还没有试过；Mac 的面板只试过不显示出来的那部分。
 
 ## 剪贴板

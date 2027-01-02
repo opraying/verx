@@ -215,7 +215,7 @@ function litIn(s: Spec): Spec | undefined {
 function moor(popover: Spec, to: Spec) {
   // Beside one letter of it, where letters.ts puts something to lie beside.
   if (popover.node?.props.__drag_image) return
-  if (popover.node?.props.__at_letter !== undefined && to.tag === 'textarea') { popover.letterOf = to.uid; leads(popover, to); popover.attrs.style = `position-anchor:--l${popover.uid!.toString(36)};${popover.attrs.style}`; return }
+  if (popover.node?.props.__at_letter !== undefined && (to.tag === 'textarea' || to.tag === 'input')) { popover.letterOf = to.uid; leads(popover, to); popover.attrs.style = `position-anchor:--l${popover.uid!.toString(36)};${popover.attrs.style}`; return }
   const anchor = `--a${to.uid!.toString(36)}`
   if (!to.attrs.style?.includes(anchor)) name(to.attrs, anchor)
   popover.attrs.style = `position-anchor:${anchor};${popover.attrs.style}`

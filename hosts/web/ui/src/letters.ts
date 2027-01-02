@@ -1,10 +1,10 @@
-// What lies beside a letter of a text area, as `Ui.at_letter` says: suggestions after an "@". A browser does not say where the letters of a field are, so the same text is laid out once more,
+// What lies beside a letter of a field, as `Ui.at_letter` says: suggestions after an "@". A browser does not say where the letters of a field are, so the same text is laid out once more,
 // out of sight, and something empty is put where that letter is. The popover lies beside that, by CSS or by moors.ts.
 import type { Spec } from './element.ts'
-import { INKS, SAME, unitsOf } from './inks.ts'
+import { INKS, SAME, tellsCaret, unitsOf, type Field } from './inks.ts'
 import { number } from './tree.ts'
 
-interface Spot { spot: HTMLElement, field: HTMLTextAreaElement, byte: number, key: string, x: number, y: number, high: number }
+interface Spot { spot: HTMLElement, field: Field, byte: number, key: string, x: number, y: number, high: number }
 
 export class Letters {
   readonly #all = new Map<HTMLElement, Spot>()
@@ -22,7 +22,7 @@ export class Letters {
     const now = new Set<HTMLElement>()
     for (const e of at.values()) {
       const s = specs(e), field = s?.letterOf === undefined ? undefined : at.get(s.letterOf)
-      if (!(e instanceof HTMLElement) || !s?.uid || !(field instanceof HTMLTextAreaElement)) continue
+      if (!(e instanceof HTMLElement) || !s?.uid || !tellsCaret(field)) continue
       now.add(e)
       let it = this.#all.get(e)
       if (!it) {
@@ -59,12 +59,15 @@ export class Letters {
 }
 
 /** Where the letter that begins at this byte is in the field, before that is scrolled. */
-function placeOf(field: HTMLTextAreaElement, looks: CSSStyleDeclaration, byte: number): { x: number, y: number, high: number } {
+function placeOf(field: Field, looks: CSSStyleDeclaration, byte: number): { x: number, y: number, high: number } {
   const twin = document.createElement('div'), letter = document.createElement('span'), at = unitsOf(field.value)(byte), rest = field.value.slice(at), first = String.fromCodePoint(rest.codePointAt(0) ?? 0x200b)
   twin.setAttribute(INKS, '')
   twin.className = 'inks'
   for (const name of SAME) twin.style.setProperty(name, looks.getPropertyValue(name))
   Object.assign(twin.style, { visibility: 'hidden', left: '0', top: '0', height: 'auto', boxSizing: 'border-box', width: `${field.offsetWidth - bar(field, looks)}px` })
+  const one = field instanceof HTMLInputElement
+  // One line, however long, and a field has it in the middle of its height.
+  if (one) twin.style.whiteSpace = 'pre'
   letter.textContent = first === '\n' ? '\u200b' : first
   // The rest of the word too: it is what breaks the line.
   twin.append(field.value.slice(0, at), letter, first === '\n' ? rest : rest.slice(first.length))
@@ -72,7 +75,7 @@ function placeOf(field: HTMLTextAreaElement, looks: CSSStyleDeclaration, byte: n
   const box = twin.getBoundingClientRect(), r = letter.getClientRects()[0] ?? box, k = box.width / twin.offsetWidth || 1, line = parseFloat(looks.lineHeight) || r.height / k
   const x = ((looks.direction === 'rtl' ? r.right : r.left) - box.left) / k, middle = (r.top + r.height / 2 - box.top) / k
   twin.remove()
-  return { x, y: middle - line / 2, high: line }
+  return { x, y: (one ? field.offsetHeight / 2 : middle) - line / 2, high: line }
 }
 /** A bar that takes room away from the lines. */
 const bar = (e: HTMLElement, looks: CSSStyleDeclaration) => Math.max(0, e.offsetWidth - e.clientWidth - parseFloat(looks.borderLeftWidth) - parseFloat(looks.borderRightWidth))
