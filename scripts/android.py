@@ -34,6 +34,7 @@
 It needs the SDK (ANDROID_HOME) with build-tools, a platform and the NDK, and a JDK for the signature. ANDROID_NDK_HOME names another NDK than the newest one there.
 """
 import argparse
+import fcntl
 import glob
 import hashlib
 import json
@@ -51,11 +52,16 @@ import android_libraries
 import places
 import official
 import there
+import turn
 from test_program import as_functions
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.environ.get("ANDROID_WORK", os.path.join(ROOT, ".scratch", "android"))
 COPY = os.path.join(WORK, "ws")
+# The devices that a program which started this one has to itself.
+HELD = "BLOOD_ANDROID_HELD"
+# What the tests say once they are not on the screen. Android stops such a program after a while.
+BEHIND = "note: another app is in front"
 SDK = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or "/opt/homebrew/share/android-commandlinetools"
 # Blood makes programs for 28 and later. What the app is written for decides how newer systems treat it.
 OLDEST, WRITTEN_FOR = 28, 35
@@ -750,6 +756,25 @@ class Device:
         self.folder = there_place() if there else None
         # Which of several, as adb itself wants it told.
         self.serial = os.environ.get("ANDROID_SERIAL", "")
+        self.take()
+
+    # What this program, or one that it started, has to itself.
+    TAKEN = {}
+
+    def take(self):
+        """One program at a time, among all checkouts on this machine, until it ends: what installs another app, or presses the button for the
+        first screen, takes the one that is tested from the screen."""
+        name = ("there" if self.host else "here") + "-" + (self.serial or "only")
+        if name in Device.TAKEN or name in os.environ.get(HELD, "").split(" "):
+            return
+        f = open(os.path.join(turn.folder(), "android-" + re.sub(r"[^A-Za-z0-9-]", "_", name)), "a")
+        try:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("android: another program has the device, waiting for it", file=sys.stderr, flush=True)
+            fcntl.flock(f, fcntl.LOCK_EX)
+        Device.TAKEN[name] = f
+        os.environ[HELD] = (os.environ.get(HELD, "") + " " + name).strip()
 
     def adb(self, *words, raw=False):
         if self.host:
@@ -804,8 +829,10 @@ def start(options, apk, identifier, activity):
         for _ in range(300):
             time.sleep(2)
             log = device.log()
-            if "live: done" in log or "beginning of crash" in log:
+            if "live: done" in log or "beginning of crash" in log or BEHIND in log:
                 break
+        if BEHIND in log:
+            fail("another app came in front of the tests, which then say nothing about ours: run them again\n" + log)
         lines = [line.split("live: ", 1)[1] for line in log.split("\n") if "live: " in line]
         failed = [line for line in lines if line.startswith("FAILED")]
         if failed:
