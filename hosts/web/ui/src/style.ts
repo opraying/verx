@@ -1,9 +1,11 @@
 // The style sheets of the page: one that all have, and one that grows with the classes that come up.
+import { type Beforehand, dressOf } from './beforehand.ts'
 import { Reader, Writer } from './bytes.ts'
+import type { Dresser } from './dresser.ts'
 import type { Ground } from './ground.ts'
 import type { Guest } from './guest.ts'
 import { Later } from './rest.ts'
-import type { Scout } from './scout.ts'
+import type { Asked } from './scout.ts'
 import { type GuestUiDress, putGuestUiDress, putWebKitAsk, takeWebKitSaid, type UiHostTone, type WebKitAsk, type WebKitSaid } from './wire.gen.ts'
 
 /** Where on the page something is: in a part with a design of its own, by its number, and dark or light if a part says so. */
@@ -12,19 +14,26 @@ export const PAGE: Place = { part: 0, dark: null }
 /** Where a browser keeps what the user wants of dark and light. `ui/html/document.blood` reads it too, before anything is seen. */
 const TONE = 'ui_tone'
 const kept = (): boolean | null => { try { const t = localStorage.getItem(TONE); return t ? t === 'dark' : null } catch { return null } }
-async function kitBy(kit: Scout, what: WebKitAsk): Promise<WebKitSaid> { const w = new Writer(); putWebKitAsk(w, what); const r = new Reader(await kit.call(w.done())), said = takeWebKitSaid(r); r.done(); return said }
+async function kitBy(kit: Asked, what: WebKitAsk): Promise<WebKitSaid> { const w = new Writer(); putWebKitAsk(w, what); const r = new Reader(await kit.call(w.done())), said = takeWebKitSaid(r); r.done(); return said }
 const key = (at: Place, list: string) => `${at.part} ${at.dark} ${list}`
 
 /** Instead of a class whose rules are still missing. An element that has another keeps that until then: see `Dom`. */
 export const LACKS = 'lacks'
+/** So long what was pressed may wait for the rules of what it opens, in milliseconds. Then it is shown without them. */
+const PATIENCE = 2000
+/** For `scripts/web/split.mjs`, which has the page say what it asked. */
+const notes = () => (globalThis as { kit_said?: unknown[] }).kit_said
 
 export class Style {
-  readonly #kit: Guest
+  /** Not here yet, if the page began without it: `#dresser`. */
+  #kit: Guest | null
+  #before: Beforehand | null
+  readonly #dresser: Dresser | null
   readonly #ground: Ground
   readonly #base = new CSSStyleSheet()
   readonly #rules = new CSSStyleSheet()
   #desk = 0n
-  get dressed(): boolean { return this.#desk !== 0n }
+  dressed = false
   /** Whether nothing that was asked for is missing. */
   get whole(): boolean { return this.dressed && !this.#lacks }
   #worn = new Map<string, string>()
@@ -46,18 +55,21 @@ export class Style {
   complete: () => void = () => {}
   #later(e: unknown) {
     if (!(e instanceof Later)) throw e
-    void this.#kit.rest?.load(e.part, 'high')
+    void this.#kit!.rest?.load(e.part, 'high')
     if (this.#lacks) return
     this.#lacks = true
-    this.#kit.has(e.part).then(() => { this.#lacks = false; const d = this.#dress; this.#dress = null; if (d) this.dress(d); this.complete() }, () => {})
+    this.#kit!.has(e.part).then(() => { this.#lacks = false; const d = this.#dress; this.#dress = null; if (d) this.dress(d); this.complete() }, () => {})
   }
 
-  get rest() { return this.#kit.rest }
-  get did() { return this.#kit.did }
-  get size() { return this.#kit.size }
+  get rest() { return this.#kit ? this.#kit.rest : this.#dresser?.rest ?? null }
+  get did() { return this.#kit?.did ?? { calls: 0, asks: 0, bytes: 0 } }
+  get size() { return this.#kit?.size ?? 0 }
 
-  constructor(kit: Guest, ground: Ground) {
+  /** Either `kit`, or what it said beforehand and who brings it later. */
+  constructor(kit: Guest | null, ground: Ground, before: Beforehand | null = null, dresser: Dresser | null = null) {
     this.#kit = kit
+    this.#before = before
+    this.#dresser = dresser
     this.#ground = ground
     this.#given = ground.whole ? document.querySelector('style[data-server]') : null
     if (ground.whole) {
@@ -105,31 +117,58 @@ export class Style {
     putGuestUiDress(w, { ...dress, dark: null, mirrored: false })
     const now = w.done(), was = this.#said
     this.#said = now
+    this.#is = this.#before || notes() ? dressOf(now) : ''
     return was !== null && was.length === now.length && was.every((b, i) => b === now[i])
   }
   /** The last `Dress`, as `#isAsIt` compares it. */
   #said: Uint8Array | null = null
+  /** The same, as `Beforehand` knows it. */
+  #is = ''
+  #last: GuestUiDress | null = null
+  #base_is = ''
+  /** What was known beforehand and taken from there, to be asked once more: `land`. */
+  #took: [Place, string, string][] = []
+  #beforehand(dress: GuestUiDress): boolean {
+    const css = this.#before?.css(this.#is)
+    if (css !== undefined) this.#dressed(dress, { is: 'Dressed', desk: this.#desk, css })
+    return css !== undefined
+  }
   dress(dress: GuestUiDress) {
     if (this.#isAsIt(dress) && this.dressed && !this.#dress) { this.#dark = dress.dark; this.#mirrored = dress.mirrored; this.#show(); return }
     this.#dress = null
+    this.#last = dress
+    if (this.#beforehand(dress)) { this.#show(); return }
+    if (!this.#kit) { this.#dress = dress; this.#lacks = true; this.#base_is = ''; void this.land('high'); return }
     let said
     try { said = this.#kit.kit({ is: 'Dress', desk: this.#desk, dress }) } catch (e) { this.#dress = dress; this.#later(e); return }
     this.#dressed(dress, said)
     this.#show()
   }
   /** The same while `kit` is asked elsewhere. Nothing of it is seen before `took`. */
-  async dressBy(kit: Scout, dress: GuestUiDress) {
+  async dressBy(kit: Asked, dress: GuestUiDress) {
     this.#isAsIt(dress)
+    this.#last = dress
+    if (this.#beforehand(dress)) return
     try { this.#dressed(dress, await kitBy(kit, { is: 'Dress', desk: this.#desk, dress })) } catch (e) { if (!(e instanceof Later)) throw e; this.dress(dress) }
   }
-  async prepareBy(kit: Scout, lists: Iterable<[Place, string]>) {
+  async prepareBy(kit: Asked, lists: [Place, string][]) {
+    if (this.#before) {
+      this.#remember(lists)
+      if (!this.#lacking(lists)) return
+      // Without a part of it `land` goes on.
+      try { await this.#again(kit) } catch (e) { if (e instanceof Later) return; throw e }
+    }
     for (const [at, fresh] of this.#fresh(lists)) try { this.#wore(at, fresh, await kitBy(kit, { is: 'Wear', desk: this.#desk, part: at.part, dark: at.dark, lists: fresh })) } catch (e) { if (!(e instanceof Later)) throw e }
   }
   /** The page is ours from now on. */
-  took() { this.#show() }
+  took() { if (this.#dresser?.guest && !this.#before) this.#kit = this.#dresser.guest; this.#show() }
   #dressed(dress: GuestUiDress, said: WebKitSaid) {
     if (said.is !== 'Dressed') return
     this.#desk = said.desk
+    this.dressed = true
+    this.#base_is = said.css
+    this.#took = []
+    notes()?.push([this.#is, said.css])
     this.#parts = dress.parts
     this.#next = { base: this.#ground.css(said.css), rules: [] }
     this.#worn.clear()
@@ -173,7 +212,8 @@ export class Style {
   }
 
   /** Asks for all that are new at once. `put` is to follow. */
-  prepare(lists: Iterable<[Place, string]>) {
+  prepare(lists: [Place, string][]) {
+    this.#remember(lists)
     for (const [at, all] of this.#fresh(lists)) this.#wear(at, all)
   }
   /** Those nobody asked for yet, by where they are. */
@@ -187,6 +227,7 @@ export class Style {
     return [...places.values()].map(([at, all]) => [at, [...all]])
   }
   #wear(at: Place, fresh: string[]) {
+    if (!this.#kit) { this.#lacks = true; void this.land('high'); return }
     let said
     try { said = this.#kit.kit({ is: 'Wear', desk: this.#desk, part: at.part, dark: at.dark, lists: fresh }) } catch (e) {
       this.#later(e)
@@ -200,6 +241,7 @@ export class Style {
     if (said.is !== 'Worn') return
     said[0].forEach((w, i) => {
       const own = key(at, fresh[i]!)
+      notes()?.push([this.#is, at.part, at.dark, fresh[i], w.name, w.css, w.unknown])
       this.#worn.set(own, w.name)
       if (w.css.includes('[data-leaving]')) this.#leaves.add(own)
       if (w.css.includes('[data-unseen]')) this.#waits.add(own)
@@ -212,6 +254,69 @@ export class Style {
       }
       for (const rule of this.#ground.css(w.css).split('\n')) if (rule) this.#next.rules.push(rule)
     })
+  }
+  /** What was said beforehand of those nobody asked for yet. */
+  #remember(lists: Iterable<[Place, string]>) {
+    if (!this.#before || !this.dressed) return
+    for (const [at, all] of this.#fresh(lists)) for (const l of all) {
+      const w = this.#before.worn(this.#is, key(at, l))
+      if (!w) continue
+      this.#wore(at, [l], { is: 'Worn', 0: [w] })
+      this.#took.push([at, l, w.name + w.css])
+    }
+  }
+  /** `kit` learns what the page looks like, which it never heard, and is asked once more what was taken from before: that warms it, too. If it says anything else nothing of that counts. */
+  async #again(kit: Asked) {
+    const dress = this.#last
+    if (!dress || !this.#before) return
+    const said = await kitBy(kit, { is: 'Dress', desk: this.#desk, dress })
+    if (said.is !== 'Dressed') return
+    this.#desk = said.desk
+    let same = said.css === this.#base_is
+    const places = new Map<string, [Place, string[], string[]]>()
+    for (const [at, l, was] of this.#took) { const of = key(at, ''), had = places.get(of) ?? [at, [], []]; had[1].push(l); had[2].push(was); places.set(of, had) }
+    for (const [at, lists, was] of places.values()) {
+      const now = same && await kitBy(kit, { is: 'Wear', desk: this.#desk, part: at.part, dark: at.dark, lists })
+      if (now && (now.is !== 'Worn' || now[0].some((w, i) => w.name + w.css !== was[i]))) same = false
+    }
+    // Themes that came meanwhile are heard of where `kit` is here.
+    if (dress !== this.#last) return
+    this.#before = null
+    if (same) return
+    if (this.#base_is) console.warn('what this app was built with is not what web_kit.wasm says: build them together')
+    this.#dressed(dress, said)
+  }
+  #landing: Promise<void> | null = null
+  /** Brings `web_kit` here, if it is not. */
+  land(priority: 'high' | 'low'): Promise<void> { return this.#landing ??= this.#land(priority) }
+  async #land(priority: 'high' | 'low') {
+    const d = this.#dresser
+    if (!d || this.#kit) return
+    await d.bring(priority)
+    const dress = this.#last, was = this.#worn.size
+    let whole = true
+    try { await this.#again(d) } catch (e) { if (!(e instanceof Later)) throw e; whole = false }
+    await d.home()
+    if (this.#ground.ends.aborted) return
+    this.#kit = d.guest
+    this.#before = null
+    const lacked = this.#lacks || this.#worn.size < was
+    this.#lacks = false
+    this.#dress = null
+    const other = !whole || dress !== this.#last
+    if (other && this.#last) { this.#said = null; this.dress(this.#last) } else if (this.dressed) this.#show()
+    if (lacked || other) this.complete()
+  }
+  /** For tests: how many lists of classes nobody had asked for beforehand when the page was to begin, and of how many. */
+  readonly began = { lacks: 0, of: 0 }
+  #lacking(all: [Place, string][]): boolean { const n = this.#fresh(all).reduce((n, [, l]) => n + l.length, 0); this.began.lacks = n; this.began.of = this.#worn.size + n; return n > 0 }
+  #gave = false
+  /** When the rules are there for all of these, if some are missing and come: until then the page is better left as it is. Not for long, but the `first` has nothing before it. */
+  comes(lists: () => [Place, string][], first: boolean): Promise<void> | null {
+    const d = this.#dresser
+    if (!d || this.#kit || this.#gave && !first) return null
+    if (!this.#dress) { const all = lists(); this.#remember(all); if (first ? !this.#lacking(all) : !this.#fresh(all).length) return null }
+    return Promise.race([this.land('high'), Promise.race([d.missed, ...first ? [] : [new Promise<void>(done => setTimeout(done, PATIENCE))]]).then(() => { this.#gave = true })])
   }
   leaves(at: Place, list: string): boolean { return this.#leaves.has(key(at, list)) }
   glides(at: Place, list: string): boolean { return this.#glides.has(key(at, list)) }
@@ -231,6 +336,8 @@ export class Style {
   }
   /** Where something with these classes is while it glides home, let go `by` from there at `fast` points a second. */
   thrown(at: Place, list: string, by: [number, number], fast: [number, number]): { ms: number, way: [number, number][] } | null {
+    // It goes as its class says then, without the speed it had.
+    if (!this.#kit) return null
     let said
     try { said = this.#kit.kit({ is: 'Throw', desk: this.#desk, part: at.part, classes: list, by, fast }) } catch (e) { this.#later(e); return null }
     return said.is === 'Thrown' && said.ms > 0 ? said : null

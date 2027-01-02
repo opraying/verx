@@ -41,9 +41,7 @@ PAGE = """<!doctype html>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>%s</title>
 <link rel="icon" href="data:,">
-<link rel="preload" as="fetch" crossorigin href="%s">
-<link rel="preload" as="fetch" crossorigin href="%s">
-<div id="app"></div>
+%s<div id="app"></div>
 <script type="module" src="%s" data-app="app.wasm" data-marks='%s'></script>
 </html>
 """
@@ -174,7 +172,8 @@ def weighed(out):
     def of(*names):
         return sum(os.path.getsize(f'{out}/{name}.br') for name in names) / 1024
     parts = [os.path.basename(p) for p in glob.glob(glob.escape(out) + '/*.wasm')]
-    return of('app.wasm', 'web_kit.wasm', 'ui_web.js'), of('ui_web.js', 'work.js', *parts)
+    first = ['app.wasm', 'ui_web.js'] if begins_alone(out) else ['app.wasm', 'web_kit.wasm', 'ui_web.js']
+    return of(*first), of('ui_web.js', 'work.js', *parts)
 
 
 def too_heavy(app, out):
@@ -286,6 +285,12 @@ def put_apart(out, marks):
             shutil.copyfile(path, f'{folder}/{os.path.basename(path)}')
 
 
+def begins_alone(out):
+    """Whether the Wasm of the app has in it what web_kit said of its pages, so that they begin without that: hosts/web/ui/src/beforehand.ts."""
+    with open(out + '/app.wasm', 'rb') as f:
+        return b'blood.worn' in f.read()
+
+
 def say(out, marks, apart, served):
     """For whoever writes the pages, ui_html.Files, and for blood_app.js, which is the same for every app. `apart`: they lie in f/MARK. `served`: a server writes the pages."""
     parts = {}
@@ -293,16 +298,18 @@ def say(out, marks, apart, served):
         with open(out + '/parts.json', encoding='utf-8') as f:
             parts = json.load(f)
     os.makedirs(out + '/f', exist_ok=True)
+    later = ['web_kit.wasm'] if begins_alone(out) else []
     with open(out + '/f/marks.json', 'w') as f:
-        json.dump({'apart': apart, 'served': served, 'files': [{'name': name, 'mark': sum_, 'parts': parts.get(name, [])} for name, sum_ in marks.items()]}, f)
+        json.dump({'apart': apart, 'served': served, 'files': [{'name': name, 'mark': sum_, 'parts': parts.get(name, []), **({'later': True} if name in later else {})} for name, sum_ in marks.items()]}, f)
 
 
 def front(out, app, marks, apart):
     """The page that the browser fills. It is asked for each time, so what it names is always what is there now."""
     all_ = {**marks, 'ui_web.js': mark(out + '/ui_web.js')} if marks else {}
     at = [f'/f/{all_[name]}/{name}' if apart else f'/{name}' + (f'?v={all_[name]}' if all_ else '') for name in ('app.wasm', 'web_kit.wasm', 'ui_web.js')]
+    first = ''.join(f'<link rel="preload" as="fetch" crossorigin href="{to}">\n' for to in at[:1 if begins_alone(out) else 2])
     with open(out + '/index.html', 'w') as f:
-        f.write(PAGE % (app, *at, json.dumps(marks)))
+        f.write(PAGE % (app, first, at[2], json.dumps(marks)))
 
 
 SCRIPTS = (('main', 'ui_web.js'), ('embed', 'blood_app.js'), ('work', 'work.js'))
@@ -427,7 +434,7 @@ def test(half=None):
     tried('env', 'WITHOUT=new', 'node', 'scripts/web/following.mjs', out, f'{ROOT}/.scratch/web/test')
     for app, script in (('gallery', 'gallery'), ('web', 'trial'), ('own_controls', 'own'), ('verx-website', 'site')):
         # The one that is large is divided, and every one of its pages has to go all the same.
-        out = build(app, ['/', '/charts', '/motion', '/agent-fleet', '/data-table,/list,/tree', '/image'] if app == 'gallery' else ())
+        out = build(app, ['/', '/charts', '/motion', '/agent-fleet', '/data-table,/list,/tree', '/image', '/menu,/sheet'] if app == 'gallery' else ())
         failed += too_heavy(app, out)
         # Before anything is opened: those of the last time are of another app by now.
         written = pages(app, out) if app in ('gallery', 'verx-website') else []
@@ -453,6 +460,7 @@ def test(half=None):
             tried('node', 'scripts/web/toll.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('env', 'WITHOUT=new', 'node', 'scripts/web/gallery.mjs', url, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/rest.mjs', out, f'{ROOT}/.scratch/web/test')
+            tried('node', 'scripts/web/beforehand.mjs', out, f'{ROOT}/.scratch/web/test')
             tried('node', 'scripts/web/pages.mjs', url, f'{ROOT}/.scratch/web/test', *written)
     print('How long each took: ' + ', '.join(f'{name} {seconds:.0f} s' for seconds, name in sorted(took, reverse=True)))
     if failed:

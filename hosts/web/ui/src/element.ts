@@ -299,6 +299,7 @@ function common(n: Node, a: Record<string, string>, tag: string) {
   if (n.kind === 'glass' && text(p.__glass).startsWith('clear')) a['data-clear'] = ''
   if (p.__unheard) a['aria-hidden'] = 'true'
   if (typeof p.__expanded === 'boolean') a['aria-expanded'] = String(p.__expanded)
+  if (p.__opens_dialog) a['aria-haspopup'] = 'dialog'
   if (typeof p.__pressed === 'boolean') a['aria-pressed'] = String(p.__pressed)
   if (p.__wrong) { a['aria-invalid'] = 'true'; a['aria-description'] = text(p.__wrong) }
   if (p.__current) a['aria-current'] = 'page'
