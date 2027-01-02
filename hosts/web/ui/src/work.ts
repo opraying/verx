@@ -13,7 +13,7 @@ import type { Scouted, Who } from './scout.ts'
 import { requests, requestsElsewhere } from './requests.ts'
 import { store, storeElsewhere } from './store.ts'
 import { folderOf } from './marks.ts'
-import { chance, device, outwardElsewhere, photoPanels, time } from './answers.ts'
+import { chance, device, outwardElsewhere, photosElsewhere, time } from './answers.ts'
 import { answersClipboardClipboard, answersDeviceDevice, answersFilePanelFilePanels, answersFilePanelFiles, answersFormatsFormats, answersFxStoreStore, answersGuestClockTime, answersGuestHttpRequests, answersGuestRandomChance, answersGuestUiPages, answersLocationLocator, answersNoticesNotices, answersOutwardOutward, answersPadsPads, answersPhotoPanelPhotoPanels, answersPlayingPlayers, answersSoundsMicrophone, answersSoundsSounds, answersSpokenEar, answersSpokenReader } from './wire.gen.ts'
 
 /** Where what a guest says before it is done goes: to the page, for the work it does now. */
@@ -41,7 +41,7 @@ const answers = (asks: Worker['asks'], says: Says) => [
   // Only a page can ask the browser not to throw it away when the disk gets full.
   ...answersFxStoreStore(store(here.origin === location.origin ? here.pathname : here.href, () => self.postMessage({ keeps: true }))),
   ...answersGuestHttpRequests(asks), ...answersGuestRandomChance(chance), ...answersGuestClockTime(time),
-  ...answersFilePanelFiles(files()), ...answersClipboardClipboard(clipboardElsewhere()), ...answersFilePanelFilePanels(panelsElsewhere()), ...answersPhotoPanelPhotoPanels(photoPanels()), ...answersNoticesNotices(noticesElsewhere()), ...answersOutwardOutward(outwardElsewhere()), ...answersLocationLocator(locationElsewhere()), ...answersFormatsFormats(formats),
+  ...answersFilePanelFiles(files()), ...answersClipboardClipboard(clipboardElsewhere()), ...answersFilePanelFilePanels(panelsElsewhere()), ...answersPhotoPanelPhotoPanels(photosElsewhere()), ...answersNoticesNotices(noticesElsewhere()), ...answersOutwardOutward(outwardElsewhere()), ...answersLocationLocator(locationElsewhere()), ...answersFormatsFormats(formats),
   ...answersSoundsSounds(soundsElsewhere()), ...answersSoundsMicrophone(microphone()), ...answersPlayingPlayers(playersElsewhere()), ...answersPadsPads(padsElsewhere()), ...answersSpokenReader(readerElsewhere()), ...answersSpokenEar(earElsewhere()),
   ...answersDeviceDevice(device),
 ]

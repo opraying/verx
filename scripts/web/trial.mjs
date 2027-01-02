@@ -281,6 +281,33 @@ const tests = {
     await js("window.showSaveFilePicker = async o => ({ name: o.suggestedName, createWritable: async () => ({ write: async b => { window.wrote = await b.text() }, close: async () => {} }) })")
     await press(button('Save')); await has('salt.txt.', 'read salted.'); assert.equal(await js('wrote'), 'salted')
   },
+  async 'photos come without what is written beside them, upright, and no larger than the app wants them'() {
+    await load(url + 'shared'); await at('/shared', 'Shared')
+    const said = "document.querySelector('#app [aria-label=\"Heard\"]').textContent"
+    // A JPEG of 60 by 40 that lies on its side, with a place, a comment and a film behind it; a PNG with a text; and one that is none.
+    await js(`(async () => {
+      const on = new OffscreenCanvas(60, 40), pen = on.getContext('2d'); pen.fillStyle = '#e11d48'; pen.fillRect(0, 0, 60, 40)
+      const bytes = async type => new Uint8Array(await (await on.convertToBlob({ type })).arrayBuffer()), words = s => [...s].map(c => c.charCodeAt(0))
+      const part = (kind, all) => [0xff, kind, all.length + 2 >> 8, all.length + 2 & 255, ...all], j = await bytes('image/jpeg'), p = await bytes('image/png')
+      const exif = [...words('Exif'), 0, 0, ...words('II'), 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, ...words('SECRET place')]
+      const shot = [0xff, 0xd8, ...part(0xe1, exif), ...part(0xfe, words('SECRET words')), ...j.subarray(2), ...words('SECRET film')]
+      const text = [0, 0, 0, 12, ...words('tEXtSECRET place'), 0, 0, 0, 0], drawn = [...p.subarray(0, 33), ...text, ...p.subarray(33)]
+      window.shots = [new File([new Uint8Array(shot)], 'IMG 1.JPEG'), new File([new Uint8Array(drawn)], 'b.png'), new File(['none'], 'c.heic')]
+      window.picks = (...which) => { HTMLInputElement.prototype.click = function () { window.asked = [this.multiple, this.accept, this.getAttribute('capture')]; const d = new DataTransfer(); for (const i of which) d.items.add(shots[i]); Object.defineProperty(this, 'files', { value: d.files }); setTimeout(() => this.dispatchEvent(new Event(which.length ? 'change' : 'cancel'))) } }
+      window.seen = async () => Promise.all(${said}.split(/ missed [0-9]+\./).at(-2).split('blob:').slice(1).map(async a => { const b = await (await fetch('blob:' + a.split('#')[0])).blob(), m = await createImageBitmap(b, { imageOrientation: 'from-image' }); return [b.type, m.width, m.height, (await b.text()).includes('SECRET')].join() }))
+    })()`)
+    await js('picks(0, 1, 2)'); await press(button('Photos')); await until(said + ".endsWith(' missed 0.')")
+    assert.deepEqual(await js('asked'), [true, 'image/*', null])
+    assert(/^IMG 1\.jpg blob:\S+ 1\.jpg b\.png blob:\S+\/b\.png missed 0\.$/.test(await js(said)), await js(said))
+    assert.deepEqual(await js('seen()'), ['image/jpeg,40,60,false', 'image/png,60,40,false'])
+    await js('picks(0, 2, 1)'); await press(button('Small photos')); await until(said + ".endsWith(' missed 1.')")
+    assert.deepEqual(await js('seen()'), ['image/jpeg,13,20,false', 'image/png,20,13,false'])
+    await js('picks()'); await press(button('Photos')); await until(said + ".endsWith('It was left without an answer.')")
+    // A computer opens no camera for a page, a phone does.
+    await js('delete HTMLInputElement.prototype.capture; 0'); await press(button('Take')); await until(said + ".endsWith('no camera.')")
+    await js("Object.defineProperty(HTMLInputElement.prototype, 'capture', { value: '', configurable: true, writable: true }); picks(1)"); await press(button('Take')); await until(said + ".endsWith(' missed 0.')")
+    assert.deepEqual([await js('asked'), await js('seen()')], [[false, 'image/*', 'environment'], ['image/jpeg,60,40,false']])
+  },
   async 'messages are shown once the user agrees, and the app hears what became of them'() {
     await load(url + 'shared'); await at('/shared', 'Shared')
     const said = "document.querySelector('#app [aria-label=\"Heard\"]').textContent"

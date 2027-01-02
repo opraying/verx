@@ -88,7 +88,7 @@ match photo_panel.PhotoPanels.answer(m.panel) {
 - They are temporary. Copy what you keep, then call `end`.
 - `missed` counts photos that could not be loaded, for example from iCloud without a network. Tell the user.
 - Show the button for the camera only if `can_take()` is true. The app has to say in `verx.jsonc` what it needs the camera for: see [platform services](/docs/platform-services).
-- It works on iPhone, iPad and Mac so far; the Mac has no camera panel. Elsewhere provide `PhotoPanels.Without`, and let the user [choose a file](/docs/recipes-input#let-the-user-choose-a-file) instead.
+- It works on iPhone, iPad, Mac and in browsers so far; the Mac has no camera panel, and a browser opens the camera only on a phone. In a browser, call it from a click or a key press. Elsewhere provide `PhotoPanels.Without`, and let the user [choose a file](/docs/recipes-input#let-the-user-choose-a-file) instead.
 
 ## Accept files dropped on the app
 

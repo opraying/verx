@@ -56,7 +56,7 @@ Call services from the function that handles your commands (`todo.cmds`, on the 
 | Service | What for | Missing on |
 | --- | --- | --- |
 | [file_panel](/api/file_panel) | Let the user choose files and folders, save, and read them | |
-| [photo_panel](/api/photo_panel) | Let the user choose photos, or take one | iPhone, iPad and Mac only; no camera on the Mac |
+| [photo_panel](/api/photo_panel) | Let the user choose photos, or take one | iPhone, iPad, Mac and browsers only; no camera on the Mac |
 | [clipboard](/api/clipboard) | Text, HTML, images and files | |
 | [notices](/api/notices) | Notifications with buttons | |
 | [outward](/api/outward) | Open an address, share, keep the screen on | No share sheet on Linux |

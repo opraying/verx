@@ -3,6 +3,7 @@ import type { Assets } from './assets.ts'
 import { Failed, type Answers } from './bytes.ts'
 import { safeUrl } from './element.ts'
 import { active, clipboard, filesAtOnce, panels, type Turn } from './given.ts'
+import { photos } from './photos.ts'
 import { notices } from './notices.ts'
 import { formats } from './formats.ts'
 import { location } from './location.ts'
@@ -78,7 +79,7 @@ const outward = (turn: Turn): OutwardOutward => ({
 /** Only the page has a window to open something from. Work hears that it did not, and goes on. */
 export const outwardElsewhere = (): OutwardOutward => ({ open: () => false, show: () => false, share() { throw no('Missing', 'Only the page can share, and not work') }, shared: () => ({ is: 'Over' }), end_share() {}, stay_awake: () => null, may_sleep() {} })
 
-/** Not made for browsers yet, neither for the page nor for work. */
-export const photoPanels = (): PhotoPanelPhotoPanels => { const none = (): never => { throw no('Missing', 'This system has no panel for photos yet') }; return { choose: none, take: none, can_take: () => false, answer: () => ({ is: 'Over' }), end() {} } }
+/** Only the page has a window to open one from. */
+export const photosElsewhere = (): PhotoPanelPhotoPanels => { const none = (): never => { throw no('Missing', 'Only the page can ask for photos, and not work') }; return { choose: none, take: none, can_take: () => false, answer: () => ({ is: 'Over' }), end() {} } }
 
-export const answers = (turn: Turn, assets: Assets): Answers[] => [...answersGuestUiPages({ call: () => ({ is: 'Worked', 0: null }), say: () => false }), ...answersDeviceDevice(device), ...answersOutwardOutward(outward(turn)), ...answersGuestRandomChance(chance), ...answersGuestClockTime(time), ...answersClipboardClipboard(clipboard(turn)), ...answersFilePanelFilePanels(panels(turn)), ...answersFilePanelFiles(filesAtOnce()), ...answersPhotoPanelPhotoPanels(photoPanels()), ...answersNoticesNotices(notices(turn)), ...answersLocationLocator(location(turn)), ...answersFormatsFormats(formats), ...answersSoundsSounds(sounds(turn, assets)), ...answersSoundsMicrophone(microphone()), ...answersPadsPads(pads(turn)), ...answersPlayingPlayers(players(turn)), ...answersSpokenReader(reader(turn)), ...answersSpokenEar(ear(turn)), ...answersFxStoreStore(storeElsewhere()), ...answersGuestHttpRequests(requestsElsewhere())]
+export const answers = (turn: Turn, assets: Assets): Answers[] => [...answersGuestUiPages({ call: () => ({ is: 'Worked', 0: null }), say: () => false }), ...answersDeviceDevice(device), ...answersOutwardOutward(outward(turn)), ...answersGuestRandomChance(chance), ...answersGuestClockTime(time), ...answersClipboardClipboard(clipboard(turn)), ...answersFilePanelFilePanels(panels(turn)), ...answersFilePanelFiles(filesAtOnce()), ...answersPhotoPanelPhotoPanels(photos(turn)), ...answersNoticesNotices(notices(turn)), ...answersLocationLocator(location(turn)), ...answersFormatsFormats(formats), ...answersSoundsSounds(sounds(turn, assets)), ...answersSoundsMicrophone(microphone()), ...answersPadsPads(pads(turn)), ...answersPlayingPlayers(players(turn)), ...answersSpokenReader(reader(turn)), ...answersSpokenEar(ear(turn)), ...answersFxStoreStore(storeElsewhere()), ...answersGuestHttpRequests(requestsElsewhere())]
