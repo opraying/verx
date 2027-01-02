@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync, spawn } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { loadavg } from 'node:os'
 import { resolve } from 'node:path'
 
 const CHROME = process.env.CHROME ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
@@ -46,6 +47,8 @@ const WITHOUT = process.env.WITHOUT !== 'new' ? null : `${DROPS}; ${PLACES}; { c
 const PATIENCE = 60_000
 /** What a test ends with if Chrome itself fell over, for `scripts/web.py`. */
 const CHROME_FELL = 3
+/** How far a page is: what the app waits for, and whether the script for its work came. */
+const LOOKS = `[location.pathname, document.readyState, document.visibilityState, window.ui_web ? 'the app is there' : 'it waits for ' + ([...window.ui_waits ?? ['its script, which never ran']].join(' and ') || 'nothing'), 'work.js ' + (performance.getEntriesByType('resource').some(e => /work\\.js/.test(e.name)) ? 'came' : 'did not come')].join(', ')`
 /** `glides`: it scrolls smoothly where a page asks for that, also on a Mac whose settings say that nothing does. */
 export async function open(url, scratch, { width = 1200, height = 800, touch = false, glides = false, profile: own } = {}) {
   const notes = resolve(scratch, 'browsers')
@@ -92,10 +95,21 @@ export async function open(url, scratch, { width = 1200, height = 800, touch = f
       }
       else if (d.method === 'Log.entryAdded' && ['error', 'warning'].includes(d.params.entry.level)) logs.push(d.params.entry.text + (d.params.entry.url ? ` ${d.params.entry.url}` : ''))
     }
+    /** What there is to see when a page does not answer: whether the browser does, and its other pages, and who works. Nobody waits for any of it for long. */
+    const scene = async silent => {
+      const soon = (sessionId, method, params) => Promise.race([ask(sessionId, method, params).catch(e => ({ why: e.message })), sleep(3000).then(() => null)])
+      const targets = await soon(undefined, 'Target.getTargets', { filter: [{}] }), out = [`the browser ${targets?.targetInfos ? 'answers' : 'does not answer either'}, the load of the machine is ${loadavg()[0].toFixed(0)}`]
+      const threads = targets?.targetInfos?.filter(t => t.type === 'worker').length
+      if (threads !== undefined) out.push(`${threads} threads of pages`)
+      out.push(...await Promise.all([...at.keys()].map(async id => { const r = await soon(id, 'Runtime.evaluate', { expression: LOOKS, returnByValue: true }); return `${id === silent ? 'that page' : 'another page'}: ${r?.result?.value ?? r?.why ?? 'no answer'}` })))
+      const all = execFileSync('ps', ['-axww', '-o', 'pgid=,pid=,stat=,%cpu=,time=,command='], { encoding: 'utf8', maxBuffer: 1 << 26 }).split('\n').map(l => l.trim().split(/\s+/)).filter(l => l[0] === String(chrome.pid))
+      for (const [, pid, stat, cpu, time, ...words] of all) out.push(`${/--type=(\S+)/.exec(words.join(' '))?.[1] ?? 'browser'} ${pid}: ${stat}, ${cpu} % of a processor, ${time} in all`)
+      return out.join('\n')
+    }
     const ask = (sessionId, method, params = {}) => new Promise((well, badly) => { if (chrome.exitCode !== null || chrome.signalCode !== null) return badly(new Error('the browser is gone')); const id = ++last, why = died.get(at.get(sessionId))
       if (why) return badly(Object.assign(new Error(why), { hangs: true }))
       // One that hangs would hold up all that waits for its turn on this machine.
-      const late = setTimeout(() => { if (waiting.delete(id)) badly(Object.assign(new Error(`no answer to ${method} in ${PATIENCE / 1000} s: ${JSON.stringify(params).slice(0, 300)}`), { hangs: true })) }, PATIENCE), ends = f => x => { clearTimeout(late); f(x) }
+      const late = setTimeout(async () => { if (waiting.delete(id)) badly(Object.assign(new Error(`no answer to ${method} in ${PATIENCE / 1000} s: ${JSON.stringify(params).slice(0, 300)}\n${await scene(sessionId).catch(e => 'nothing is known of it: ' + e.message)}`), { hangs: true })) }, PATIENCE), ends = f => x => { clearTimeout(late); f(x) }
       waiting.set(id, { well: ends(well), badly: ends(badly), sessionId }); line.send(JSON.stringify({ id, method, params, sessionId })) })
     /** Another page in the same browser, which has the same files. `logs` are those of all of them. It hides the one before, and Chrome gives a hidden page the lowest priority there is: on a machine that is busy
      *  it may not answer for minutes. `beside`: in a window of its own, and both are seen. */
@@ -120,7 +134,7 @@ export async function open(url, scratch, { width = 1200, height = 800, touch = f
         // While one page makes way for another there is nobody to ask.
         for (let i = 0; i < 200; i++) { try { if (await js(`(async () => !!await (${words}))()`)) return; why = '' } catch (e) { if (e.hangs) throw e; why = e.message }; await sleep(50) }
         // Whether the app began at all, and what it waits for if it did not get on: hosts/web/ui/src/stalls.ts.
-        const waits = await js("window.ui_web || !window.ui_waits && !document.querySelector('script[data-app]') ? '' : `the app has not begun: ${[...window.ui_waits ?? ['its script never ran']].join(', ')}`").catch(() => '')
+        const waits = await js(`window.ui_web || !window.ui_waits && !document.querySelector('script[data-app]') ? '' : 'the app has not begun: ' + ${LOOKS}`).catch(() => '')
         throw new Error(`never: ${what} ${why}\n${[waits, ...logs].filter(Boolean).join('\n')}`)
       }
       const shot = async file => writeFileSync(file, Buffer.from((await tell('Page.captureScreenshot')).data, 'base64'))
