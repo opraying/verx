@@ -1,0 +1,111 @@
+/// Texts far out of sight are drawn a moment after those in sight. A page that opens has most of its text further down, and drawing that is
+/// a good part of what the page waits for. AppKit would draw all of it at once: `visibleRect` of a label says more than what is seen.
+///
+/// Once a label was drawn it is as any other, so nothing that scrolls, grows or moves later has to know of this.
+namespace ui_appkit
+
+/// In the tag of a label: its letters are still to come. Above all that `inline.blood` keeps there.
+const LATER: u64 = 1 << 40
+
+/// Fewer than that are not worth a second round. A list that scrolls makes a few rows at a time, which are wanted soon.
+const LATER_FROM: u64 = 24
+/// How far off a text has to be, in heights or widths of what scrolls.
+const LATER_BEYOND: f64 = 0.5
+/// How many are drawn in one turn, which takes 2 to 3 ms, and the seconds to the next ones. What is in sight has to be on the screen first.
+const LATER_AT_ONCE: u64 = 24
+const LATER_BEGINS: f64 = 0.02
+const LATER_GOES_ON: f64 = 0.008
+/// How long nobody has to have done anything.
+const LATER_RESTS: f64 = 0.1
+
+/// How far a node is out of sight of all that scrolls around it, in heights or widths of that. None if that cannot be told from where the
+/// views are: a transform or an animation shows it elsewhere.
+fn AppKitHost.distance(h: AppKitHost, node: u32) -> Option<f64> needs { Kit } {
+    let raw = h.views[node.to_u64()].raw.to<appkit.NsView>()
+    let box = raw.bounds()
+    let out = 0.0f64
+    let at: Option<u32> = .Some(node)
+    while at is .Some(n) {
+        let i = n.to_u64()
+        if h.turnings[i] is .Some(_) { return .None }
+        if h.looks[i] is .Some(s) && s.transform != (fabric.Transform {}) { return .None }
+        if h.views[i].role == .Scroll && n != node {
+            let clip = kept(h.views[i].raw.to<appkit.NsScrollView>().content_view()).as_ns_view()
+            let seen = clip.bounds()
+            if seen.size.width <= 0.0 || seen.size.height <= 0.0 { return .None }
+            let f = raw.convert_rect_to_view(box, .Some(clip))
+            let down = (f.origin.y - seen.origin.y - seen.size.height).max(seen.origin.y - f.origin.y - f.size.height) / seen.size.height
+            let across = (f.origin.x - seen.origin.x - seen.size.width).max(seen.origin.x - f.origin.x - f.size.width) / seen.size.width
+            out = out.max(down).max(across)
+        }
+        at = h.kin[i].parent
+    }
+    .Some(out)
+}
+
+fn AppKitHost.owes_letters(h: AppKitHost, node: u32) -> bool needs { Kit } {
+    let v = h.views[node.to_u64()]
+    v.live && v.role == .Text && v.drawn && (v.control.tag() & LATER) != 0
+}
+
+/// After a batch of operations: which of the new texts can wait.
+fn AppKitHost.put_off(mut h: AppKitHost) needs { Kit } {
+    let fresh = std.mem.take(mut h.fresh)
+    if fresh.len() >= LATER_FROM {
+        let far: Vec<u32> = []
+        for n in fresh {
+            let v = h.views[n.to_u64()]
+            if v.live && v.role == .Text && v.drawn && h.distance(n) is .Some(d) && d > LATER_BEYOND { far.push(n) }
+        }
+        if far.len() >= LATER_FROM {
+            for n in far { let c = h.views[n.to_u64()].control; c.set_tag(c.tag() | LATER); h.later.push(n) }
+            h.later_at = quartzcore.ca_current_media_time() + LATER_BEGINS
+        }
+    }
+    h.draw_later(0)
+}
+
+/// Draws those that have come near, and so many of the others, the nearest first.
+fn AppKitHost.draw_later(mut h: AppKitHost, most: u64) needs { Kit } {
+    if h.later.is_empty() { return }
+    let rest: Vec<(i64, u32)> = []
+    for n in std.mem.take(mut h.later) {
+        if !h.owes_letters(n) { continue }
+        match h.distance(n) { .Some(d) if d > LATER_BEYOND => rest.push(((d * 1000.0).to_i64(), n)), _ => draw_now(h.views[n.to_u64()].control) }
+    }
+    rest.sort_by_key { r => r.0 }
+    for i in 0..rest.len() { if i < most { draw_now(h.views[rest[i].1.to_u64()].control) } else { h.later.push(rest[i].1) } }
+}
+
+fn draw_now(label: objc.Ref) needs { appkit.AppKit } {
+    label.set_tag(label.tag() & (0xFFFFFFFFFFFFFFFFu64 ^ LATER))
+    label.to<appkit.NsView>().set_needs_display(true)
+}
+
+/// A turn of the event loop. In a `busy` one somebody scrolled or used a control.
+fn AppKitHost.pay_letters(mut h: AppKitHost, busy: bool) needs { Kit } {
+    if h.later.is_empty() { return }
+    let now = quartzcore.ca_current_media_time()
+    // While somebody scrolls or types, only what comes near.
+    if busy { h.later_at = h.later_at.max(now + LATER_RESTS) }
+    if now < h.later_at { h.draw_later(0); return }
+    h.draw_later(LATER_AT_ONCE)
+    h.later_at = now + LATER_GOES_ON
+}
+
+/// In how many seconds the next ones are to be drawn.
+fn AppKitHost.letters_due(h: AppKitHost) -> Option<f64> needs { Kit } {
+    if h.later.is_empty() { .None } else { .Some((h.later_at - quartzcore.ca_current_media_time()).max(0.0)) }
+}
+
+/// Whether a label that is drawn now leaves its letters for later. A picture of it or a print has them.
+fn waits_to_draw(label: objc.Ref) -> bool needs { appkit.AppKit } {
+    if (label.tag() & LATER) == 0 { return false }
+    let .Some(c) = appkit.NsGraphicsContext.current_context() else { return true }
+    let on = c.get().cg_context()
+    // A picture that is taken of a view says that it is the screen too, but is made in memory. That of a layer is not.
+    let waits = c.get().is_drawing_to_screen() && coregraphics.cg_bitmap_context_get_width(.Some(on.get())) == 0
+    on.release()
+    c.release()
+    waits
+}
