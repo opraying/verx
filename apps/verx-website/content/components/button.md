@@ -26,6 +26,10 @@ Use one `.Primary` button for the main action of a view and quieter kinds for th
 ```blood live button_icons
 ```
 
+## Opening a dialog
+
+Set `opens_dialog: true` on a button that opens a dialog and does nothing else. In a browser, screen readers say so, and the dialog opens without a download the first time. Do not set it if the press also changes or sends data: the build of a divided web app presses such buttons.
+
 ## Loading
 
 `loading` replaces the leading icon with a spinner and ignores presses. The button keeps its width. Set `busy` instead if it should stay pressable while something runs.

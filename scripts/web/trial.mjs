@@ -134,6 +134,11 @@ const tests = {
     assert.deepEqual(await js('[...ui_waits]'), ['the guests'])
     await load(url + 'notes/2'); await at('/notes/2', 'Note 2')
   },
+  async 'an app that is not divided has web_kit compiled beside it, and not after it'() {
+    const { identifier } = await b.tell('Page.addScriptToEvaluateOnNewDocument', { source: "window.compiled = false; const { compile, compileStreaming } = WebAssembly; WebAssembly.compile = (...a) => compile.apply(WebAssembly, a).finally(() => { compiled = true }); WebAssembly.compileStreaming = got => { if (!got.url.includes('web_kit')) return new Promise(() => {}); window.beside = !compiled; return compileStreaming.call(WebAssembly, got) }" })
+    try { await b.tell('Page.navigate', { url: url + 'notes/2' }); await until("'beside' in window") } finally { await b.tell('Page.removeScriptToEvaluateOnNewDocument', { identifier }) }
+    assert(await js('beside')); await load(url + 'notes/2'); await at('/notes/2', 'Note 2')
+  },
   async 'who would lose something is asked before the page goes'() {
     const asked = "(e => { dispatchEvent(e); return e.defaultPrevented })(new Event('beforeunload', { cancelable: true }))"
     assert.equal(await js(asked), false)

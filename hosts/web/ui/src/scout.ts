@@ -18,12 +18,16 @@ export class Scouts {
   /** Why they did not do it, if they did not. */
   why = ''
   readonly #begins: Promise<void>
-  constructor(by: Thread<any>, kit: WebAssembly.Module, url: string) {
+  /** `app`: whether that begins there too, and not only `web_kit`. */
+  constructor(by: Thread<any>, app: boolean) {
     this.#by = by
-    by.tell({ kit, url, origin: performance.timeOrigin })
+    if (app) by.tell({ origin: performance.timeOrigin })
     this.#begins = new Promise((done, not) => { setTimeout(() => not(new Error('the thread takes too long')), PATIENCE); void by.ready.then(done) })
     this.#begins.catch(() => {})
   }
+  /** The module of `web_kit`, and a part of it. */
+  kit(kit: WebAssembly.Module, url: string) { this.#by.tell({ kit, url }) }
+  part(part: number, of: WebAssembly.Module) { this.#by.tell({ part, of, kit: true }) }
   heard(m: Scouted) {
     const [well, badly] = this.#waits.get(m.scouted) ?? []
     this.#waits.delete(m.scouted)
@@ -40,8 +44,10 @@ export class Scouts {
   }
 }
 
+/** Who is asked elsewhere as long as it is `away`. */
+export interface Asked { readonly away: boolean, call(bytes: Uint8Array): Promise<Uint8Array>, home(): Promise<void> }
 /** One of the two. */
-export class Scout {
+export class Scout implements Asked {
   readonly #all: Scouts
   readonly #who: Who
   readonly #guest: Guest

@@ -42,7 +42,8 @@ import { bytes, Late, type Said } from './late.ts'
 import { file, render, sizes } from './picture.ts'
 import { items, type Node, putIn, readTree, text } from './tree.ts'
 import { Reader, Writer } from './bytes.ts'
-import type { Scout, Scouted, Scouts } from './scout.ts'
+import { meanwhile } from './meanwhile.ts'
+import type { Asked, Scout, Scouted, Scouts } from './scout.ts'
 import { breath } from './breath.ts'
 import type { Spec } from './element.ts'
 import { type UiCoreHostEvent, putGuestUiCall, putGuestUiSight, takeGuestUiSaid, type GuestUiCall, type GuestUiDress, type GuestUiFrame, type GuestUiHop, type GuestUiPoke, type GuestUiSight, type UiHostChord, type UiHostDrawing, type UiHostHaul, type UiHostHeld, type UiHostOwnKey, type UiHostRowGoal, type UiHostSurroundings } from './wire.gen.ts'
@@ -170,12 +171,12 @@ export class Page {
   readonly #boxes: Boxes
   /** Who begins with the app elsewhere, as long as it is there: `#begins`. */
   readonly scouts: Scouts | null
-  #scouted: Record<'app' | 'kit', Scout> | null
+  #scouted: { app: Scout, kit: Asked } | null
   /** Whether everything of the app is loaded. */
   get whole(): boolean { return this.#guest.rest === null }
   get #over(): HTMLElement { return this.ground.whole ? document.body : this.ground.top }
 
-  constructor(guest: Guest, ground: Ground, style: Style, worker: Thread<Told>, entries: Entries, base: string, turn: Turn, assets = Assets.none, languages: Languages = NONE, scouts: Scouts | null = null, scouted: Record<'app' | 'kit', Scout> | null = null) {
+  constructor(guest: Guest, ground: Ground, style: Style, worker: Thread<Told>, entries: Entries, base: string, turn: Turn, assets = Assets.none, languages: Languages = NONE, scouts: Scouts | null = null, scouted: { app: Scout, kit: Asked } | null = null) {
     this.ground = ground
     this.scouts = scouts
     this.#scouted = scouted
@@ -343,16 +344,34 @@ export class Page {
           this.#wishes.push(...f.wishes)
           this.#follow({ ...f, wishes: [] })
           if (this.#again()) { round = -1; continue }
+          if (this.#holds_back(() => this.#take(f), true)) break
           this.#take(f)
         } else {
-          if (stale) this.#draw()
-          this.#follow(f)
+          const shows = () => { if (stale) this.#draw(); this.#follow(f) }
+          if (stale && this.#holds_back(shows)) break
+          shows()
         }
         this.turns.push(performance.now() - began)
       }
     } catch (e) { this.#end(e) } finally { this.#busy = waits }
-    if (!waits) { try { if (this.#taken) this.history.taken(); this.history.follow(); this.history.shown() } finally { this.#hears() } }
+    if (!waits && !this.stands) this.#settles()
     return heard
+  }
+  #settles() { try { if (this.#taken) this.history.taken(); this.history.follow(); this.history.shown() } finally { this.#hears() } }
+  /** Whether the page stays as it is for now, for what it is to show has no rules yet: that would be seen. All that happens meanwhile comes after it, in order. */
+  #holds_back(shows: () => void, first = false): boolean {
+    const comes = this.tree && this.#style.comes(() => this.#lists().all, first)
+    if (!comes) return false
+    this.stands = true
+    const pressed = meanwhile(this.ground)
+    void comes.then(() => {
+      if (this.ground.ends.aborted) return
+      this.stands = false
+      try { shows(); this.#settles() } catch (e) { this.#end(e); return }
+      this.poke()
+      pressed()
+    })
+    return true
   }
   /** The app had its turn with all that work said, and that may go on. Not after it is drawn: in a page that nobody looks at that is never. */
   #hears() {
@@ -380,7 +399,7 @@ export class Page {
     this.#follow({ ...f, once: [], wishes: this.#wishes })
   }
   /** The first turns of a page that somebody wrote beforehand, up to where the app takes it over: what works for that is elsewhere, and here it is only waited for. */
-  async #begins({ app, kit }: Record<'app' | 'kit', Scout>) {
+  async #begins({ app, kit }: { app: Scout, kit: Asked }) {
     let what: GuestUiCall & { is: 'Turn' } | null = null
     try {
       // All that there is to say at the beginning is said at once.
@@ -412,7 +431,7 @@ export class Page {
           await breath()
           // The server may have said more meanwhile.
           if (this.#again()) continue
-        }
+        } else await this.#style.prepareBy(kit, this.#lists().all)
         const made = this.#made()
         await breath()
         if (this.#again()) continue
@@ -440,8 +459,8 @@ export class Page {
       const said = await this.#guest.callWaiting(what)
       if (this.ground.ends.aborted) return
       if (said.is !== 'Frame') throw new Ended('it did not show its page')
-      if (this.#absorb(said[0])) this.#draw()
-      this.#follow(said[0])
+      const f = said[0], stale = this.#absorb(f), shows = () => { if (stale) this.#draw(); this.#follow(f) }
+      if (!stale || !this.#holds_back(shows)) shows()
       this.turns.push(performance.now() - began)
     } catch (e) { if (e instanceof Later) this.#repeat(what, e); else if (!this.ground.ends.aborted) this.#end(e) } finally { this.#turn.waits = false; this.#busy = false }
     this.poke()

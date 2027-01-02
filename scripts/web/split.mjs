@@ -111,8 +111,8 @@ function telling(data) {
   return Buffer.concat(out)
 }
 
-/** `ran`: for each address the numbers of the functions that ran there, without those of the host. `groups`: the addresses that have one file, by `ran` each its own. */
-export function split(data, ran, together = [...ran.keys()].map(a => [a])) {
+/** `ran`: for each address the numbers of the functions that ran there, without those of the host. `together`: the addresses that have one file, by `ran` each its own. `worn`: what `answers` says. */
+export function split(data, ran, together = [...ran.keys()].map(a => [a]), worn = () => null) {
   const m = read(data), host = m.imports.length, found = m.codes.map(calls), type = f => f < host ? m.imports[f].type : m.own[f - host], size = f => m.codes[f - host].length
   const all = m.codes.map((_, i) => i + host), kb = l => l.reduce((n, f) => n + size(f), 0) >> 10
 
@@ -171,6 +171,7 @@ export function split(data, ran, together = [...ran.keys()].map(a => [a])) {
   one.push(section(10, leb(first.length + stands.length), ...first.map(f => renumbered(m.codes[f - host], found[f - host].found, g => number.get(g))), ...stands.map(standing)))
   if (m.parts.has(11)) one.push(section(11, m.parts.get(11)))
   for (const [name, said] of m.customs) if (name === 'blood.needs' || name === 'blood.may') one.push(custom(name, said))
+  const told = worn(parts.map(p => p.address))
   const files = parts.map((p, i) => {
     const from = new Map([...outside[i], ...p.all].map((f, n) => [f, n])), puts = p.all.flatMap(f => slot.has(f) ? [slot.get(f), ...places.get(f) ?? []].map(at => [at, f]) : [])
     return Buffer.concat([HEAD, section(1, leb(types.length), ...types),
@@ -179,24 +180,72 @@ export function split(data, ran, together = [...ran.keys()].map(a => [a])) {
         ...outside[i].map(f => f < host ? m.imports[f].whole : [...text(id), ...text('rest.' + f), 0, ...leb(type(f))])),
       section(3, leb(p.all.length), ...p.all.map(f => leb(type(f)))),
       section(9, leb(puts.length), ...puts.map(([at, f]) => [0, 0x41, ...sleb(at), 0x0b, 1, ...leb(from.get(f))])),
-      section(10, leb(p.all.length), ...p.all.map(f => renumbered(m.codes[f - host], found[f - host].found, g => from.get(g))))])
+      section(10, leb(p.all.length), ...p.all.map(f => renumbered(m.codes[f - host], found[f - host].found, g => from.get(g)))), ...told?.parts[i] ? [custom('blood.worn', told.parts[i])] : []])
   })
   // Which file is for which address, what is in it as `hosts/web/ui/src/marks.ts` has it, and in which files each function is that somebody stands for.
   one.push(custom('blood.rest', JSON.stringify({ id, parts: parts.map(p => p.address), marks: files.map(markOf), groups: groups.map(g => JSON.parse(g)) })))
+  if (told) one.push(custom('blood.worn', told.first))
   return { first: Buffer.concat(one), files, addresses: parts.map(p => p.address), stands: stands.length }
+}
+
+/** What the page asked of `web_kit` and heard, for `beforehand.ts`: what a third of the files of pages would have, all get with the first. `said`: for each address the notes of `style.ts`. */
+export const answers = (said, together, mark) => files => {
+  const groups = together.map(g => ({ is: JSON.stringify(g.length > 1 ? g : g[0]), all: new Set(g.flatMap(a => [...said.get(a)])) })), times = new Map()
+  for (const g of groups) for (const n of g.all) times.set(n, (times.get(n) ?? 0) + 1)
+  const at = files.map(a => JSON.stringify(a)), first = new Set([...times].filter(([, n]) => n >= Math.max(2, groups.length / 3)).map(([n]) => n))
+  // One without a file of its own has all in the first.
+  for (const g of groups) if (!at.includes(g.is)) for (const n of g.all) first.add(n)
+  const told = all => {
+    const dresses = {}
+    for (const n of all) { const [is, ...rest] = JSON.parse(n), d = dresses[is] ??= { css: '', worn: [] }; if (rest.length === 1) d.css = rest[0]; else d.worn.push(rest) }
+    return JSON.stringify({ mark, dresses })
+  }
+  return { first: told(first), parts: at.map(a => { const own = [...groups.find(g => g.is === a)?.all ?? []].filter(n => !first.has(n)); return own.length ? told(own) : null }) }
 }
 
 const TYPES = { js: 'text/javascript', wasm: 'application/wasm', html: 'text/html' }
 /** Runs before all else in the page, and in the threads that it starts: keeps what every Wasm there exports, to ask it. */
-const KEEPS = `self.told = []; { const was = WebAssembly.instantiate; WebAssembly.instantiate = async (m, i) => { const r = await was(m, i); self.told.push(r.exports); return r } }
+const KEEPS = `self.told = []; self.kit_said = []; { const was = WebAssembly.instantiate; WebAssembly.instantiate = async (m, i) => { const r = await was(m, i); self.told.push(r.exports); return r } }
   self.ran = () => self.told.map(e => { const out = []; let i = 0; for (; 'ran' + i in e; i++) if (e['ran' + i].value) out.push(i); return [i, out] })`
 const THREADS = `{ const Was = self.Worker, all = self.threads = [], own = URL.createObjectURL(new Blob([${JSON.stringify(KEEPS + "; self.addEventListener('message', e => { if (!e.data?.ran) return; e.stopImmediatePropagation(); e.ports[0].postMessage(self.ran()) })")}], { type: 'text/javascript' }))
   self.Worker = function (url, how) { const w = new Was(URL.createObjectURL(new Blob(['import ' + JSON.stringify(own) + '; import ' + JSON.stringify(String(url))], { type: 'text/javascript' })), how), end = w.terminate.bind(w); all.push(w); w.terminate = () => { all.splice(all.indexOf(w), 1); end() }; return w }
   self.all_ran = async () => [...self.ran(), ...(await Promise.all(all.map(w => new Promise(done => { const c = new MessageChannel(); c.port1.onmessage = e => done(e.data); w.postMessage({ ran: true }, [c.port2]) })))).flat()] }`
 
+/** Opens what says of itself that it opens something, one after the other, and closes it again: a menu that somebody presses first is not to wait for its code. **Nothing else is ever pressed**: the
+ *  app may have its real server behind it, and another button may send something, or delete it. Of those with the same looks three are enough. Returns how many it opened, how many of those it did
+ *  not come to, and whether the page is still as it was. In a dialog nothing is pressed at all but Escape, and no arrow in a panel, where it may move a slider: only menus and lists are walked through. */
+const OPENS = (most, ms) => `(async () => {
+  // What slides away is closed already.
+  const OPEN = ':is(#app [popover]:popover-open, #app [role=dialog], #app [role=alertdialog]):not([data-leaving], [data-leaving] *)', marked = ':is([aria-expanded=false], [aria-haspopup], [role=combobox]):not([aria-disabled=true], [disabled], [href], [aria-expanded=true])', here = location.href, ends = performance.now() + ${ms}
+  const rests = async () => { for (let i = 0; i < 40 && (ui_web.page.stands || i === 0); i++) await new Promise(done => setTimeout(done, 150)) }
+  const done = new Set(), looks = new Map(), key = e => e.getAttribute('data-u') ?? e.id, look = e => [e.localName, e.getAttribute('role'), e.className].join(' ')
+  const next = () => [...document.querySelectorAll('#app ' + marked)].find(e => !done.has(key(e)) && (looks.get(look(e)) ?? 0) < 3 && e.checkVisibility({ visibilityProperty: true }))
+  const press = async key => { (document.activeElement ?? document.body).dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, composed: true })); await rests() }
+  const shut = async () => { for (let i = 0; i < 3; i++) { const open = document.querySelector(OPEN); if (!open && i) break; await press('Escape') } }
+  let opened = 0, e
+  while ((e = next()) && opened < ${most} && performance.now() < ends) {
+    done.add(key(e)); looks.set(look(e), (looks.get(look(e)) ?? 0) + 1)
+    const lists = () => [...document.querySelectorAll('#app [popover]:is([role=menu], [role=listbox]), #app [popover] :is([role=menu], [role=listbox])')].filter(x => !x.closest('[role=dialog], [role=alertdialog]')), had = new Set(lists())
+    e.focus(); e.click(); opened++; await rests()
+    // Whoever opens it walks through it next. No letter: that may be a shortcut of the app.
+    const list = lists().find(x => !had.has(x))
+    if (list) for (const key of ['ArrowDown', 'ArrowDown', 'ArrowUp', 'End', 'Home']) await press(key)
+    // One in it that leads further, as a menu in a menu.
+    const inside = list?.matches('[role=menu]') && [...list.querySelectorAll('[role=menuitem]' + marked)][0]
+    if (inside) { done.add(key(inside)); inside.click(); await rests() }
+    await shut()
+    if (document.querySelector(OPEN)) return { opened, left: 0, here: true, stays: look(e) }
+    if (location.href !== here) return { opened, left: 0, here: false }
+  }
+  let left = 0
+  for (; (e = next()); left++) done.add(key(e))
+  return { opened, left, here: true }
+})()`
+
 /** What ran in each of the two until the page stood and its first work was done, at each address, wide and light and then narrow and dark. `program`: the server of the app if it has one.
- *  Then each page is taken in two ways, once as the server writes it and once as the browser makes it alone. */
-async function ran(folder, scratch, addresses, told, program) {
+ *  Then each page is taken in two ways, once as the server writes it and once as the browser makes it alone. `wider`: the addresses at which it is also looked what the page asks of `web_kit` in
+ *  other widths, for which an app may show something else. */
+async function ran(folder, scratch, addresses, told, program, wider) {
   let of = null
   if (program) {
     const port = await new Promise(done => { const s = createServer().listen(0, '127.0.0.1', () => { const { port } = s.address(); s.close(() => done(port)) }) })
@@ -219,9 +268,11 @@ async function ran(folder, scratch, addresses, told, program) {
     a.end(Buffer.from(await r.arrayBuffer()))
   })
   await new Promise(done => server.listen(0, '127.0.0.1', done))
+  const said = new Map(addresses.map(a => [a, new Set()]))
   const all = Object.fromEntries(Object.keys(told).map(n => [n, new Map(addresses.map(a => [a, new Set()]))])), sizes = Object.entries(told).map(([n, data]) => [n, read(data).codes.length])
   try {
-    for (const width of [1200, 390]) {
+    for (const width of [1200, 390, 768, 430, 1024]) {
+      const more = width !== 1200 && width !== 390
       const b = await open('about:blank', scratch, { width })
       try {
         await b.tell('Emulation.setEmulatedMedia', { features: [{ name: 'prefers-color-scheme', value: width === 390 ? 'dark' : 'light' }] })
@@ -236,26 +287,33 @@ async function ran(folder, scratch, addresses, told, program) {
           await b.until("!window['was here'] && window.ui_web?.page.tree", address)
           // What begins by itself, like a picture that comes or something that moves, belongs to it.
           await sleep(width === 390 ? 1000 : 600)
+          if (!more) {
+            const { opened, left, here, stays } = await b.js(OPENS(40, 30_000))
+            if (stays) console.log(`${address}: Escape does not close what this opens, so the rest was not tried: ${stays}`)
+            if (left || !here) console.log(`${address}: ${here ? `${left} more things could be opened` : 'something that says it opens led to another page'}, after ${opened} at ${width}`)
+          }
+          for (const n of await b.js('kit_said.map(n => JSON.stringify(n))')) said.get(address).add(n)
+          if (more) return
           const lists = await b.js('all_ran()')
           for (const [name, size] of sizes) { const found = lists.filter(l => l[0] === size); if (!found.length) throw new Error(name + ' did not run at ' + address); for (const [, ran] of found) ran.forEach(i => all[name].get(address).add(i)) }
         }
         // A thread that ended before it told what ran in it: the page is opened again.
         const visited = async (address, more = 2) => { try { await visit(address) } catch (e) { if (!e.gone || !more) throw e; await visited(address, more - 1) } }
-        for (alone of of ? [true, false] : [true]) for (const address of [addresses[0], ...addresses]) await visited(address)
+        for (alone of of ? [true, false] : [true]) for (const address of more ? wider : [addresses[0], ...addresses]) await visited(address)
       } finally { await b.close() }
     }
   } finally { server.close(); of?.end() }
-  return all
+  return { all, said }
 }
 
 if (process.argv[1].endsWith('split.mjs')) {
-  const [, , folder, scratch, program, ...asked] = process.argv, groups = asked.map(a => a.split(',')), addresses = groups.flat(), files = ['app.wasm', 'web_kit.wasm'].filter(n => existsSync(folder + '/' + n)), whole = Object.fromEntries(files.map(n => [n, readFileSync(folder + '/' + n)]))
+  const [, , folder, scratch, program, ...asked] = process.argv, groups = asked.map(a => a.split(',')), addresses = groups.flat(), files = ['web_kit.wasm', 'app.wasm'].filter(n => existsSync(folder + '/' + n)), whole = Object.fromEntries(files.map(n => [n, readFileSync(folder + '/' + n)]))
   if (!addresses.length) { for (const n of files) writeFileSync(folder + '/' + n, named(whole[n])); process.exit() }
-  const lists = await ran(folder, scratch, addresses, Object.fromEntries(files.map(n => [n, telling(whole[n])])), program === '-' ? null : program)
+  const { all: lists, said } = await ran(folder, scratch, addresses, Object.fromEntries(files.map(n => [n, telling(whole[n])])), program === '-' ? null : program, groups.map(g => g[0]))
   // For the pages that are written beforehand: each asks for its part from the beginning.
   const parts = {}
   for (const n of files) {
-    const { first, files: others, addresses, stands } = split(whole[n], lists[n], groups)
+    const { first, files: others, addresses, stands } = split(whole[n], lists[n], groups, n === 'app.wasm' && files[0] === 'web_kit.wasm' ? answers(said, groups, markOf(readFileSync(folder + '/web_kit.wasm'))) : undefined)
     // A browser makes no larger one at once on the thread of the page, and that has to be possible if something of it is wanted before it is there.
     if (others.some(o => o.length > 8 << 20)) throw new Error(`${n}: one of its parts is larger than 8 MB`)
     writeFileSync(folder + '/' + n, first)
