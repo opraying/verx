@@ -89,7 +89,12 @@ provide { std.sys.MemFs, clipboard.Clipboard.Memory, file_panel.FilePanels.Scrip
   有的系统要几步才显示得出来，下一步就在取的时候走，所以铃响了一定要取。
 - 同一个 `id` 再发一次就是替换。点了通知，应用的窗口会到前面来。
 - `Notices.plan(n, when)` 以后再显示，应用没开着也一样：`After` 过多少秒，`At` 某个时刻，`Daily` 和 `Weekly` 每天每周，按用户当地的钟，换时区、换夏令时都跟着钟走。`planned()` 是还没到的那些。
-  `remove` 和 `remove_all` 也取消它们。时间不对或已经过了，`news()` 里是 `.Not`，不会替你改。现在只有苹果的系统做得到，别处一律答 `.Not`，原因是 `Missing`。
+  `remove` 和 `remove_all` 也取消它们。时间不对或已经过了，`news()` 里是 `.Not`，不会替你改。苹果的系统和安卓做得到，Linux、Windows 和网页一律答 `.Not`，原因是 `Missing`：
+  Linux 的桌面没有这样的接口，应用没开着就没人来发；网页关了也一样。
+- 安卓上由应用自己记着还没到的，只向系统要最近一条的闹钟，到点系统在后台把应用叫起来发，没有窗口。为了省电会晚几分钟；应用自己在清单里要了准点闹钟的许可、用户也给了，就准时。错过几次只补一次。
+  到点时铃照样响，应用要照常去取 `news()`，不取就不发，也不挂下一条。用户在设置里强行停止应用以后，要再打开一次才接着来。
+  重启手机、更新应用以后闹钟就没了，再打开一次应用才接着来；改了时区也要打开一次才跟上。要一直准（比如闹钟应用）就用 `notices_android.ThroughRestarts` 代替 `System`：多一项不问用户的许可 `RECEIVE_BOOT_COMPLETED`，
+  每次开机、更新、改时间时应用在后台被叫起来一次，只重新挂闹钟。没用它的应用没有这项许可。`scripts/android_notices.py` 在安卓 13 以后的手机或模拟器上试这些，`--made` 只查许可。
 - 苹果：iPhone 最多留 64 条没到的，再多答 `.Not`。应用没开着时到的，下次打开不一定有 `Shown`；点击和按钮不会丢，在第一次 `news()` 里。iPhone 上按通知的按钮，应用在后台启动，
   当场就能在 `news()` 里看到，用户看不见它的窗口。层要在开窗口以前就提供，见 `notices_apple.Un`。`scripts/notices.py` 在 iPhone 模拟器里用真的触摸试这些。Mac 上没开着时点击还没有试过。
 - **推送令牌**（`caps/events` 的 `Pushes`，现在只有苹果的有，也是 `notices_apple.Un`）：每次启动调用 `register()`，铃 `events.TOKEN` 响了就用 `token()` 取，得到小写的十六进制，由应用交给自己的服务器。`register` 不问用户，

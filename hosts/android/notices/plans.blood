@@ -1,0 +1,203 @@
+/// What is still to come. Android has alarms and no notifications with a time, so the app keeps its plans, has one alarm for the next of
+/// them, and shows it itself: Android starts the app for that if it does not run, without a window.
+namespace notices_android
+
+/// `next` is in milliseconds since 1970.
+@derive(Eq)
+struct Plan { notice: notices.Notice, when: notices.When, next: i64 }
+
+/// Where they are kept, and under which name. Another way to write them down gets another name.
+const SHELF: str = "blood.notices"
+const PLANS: str = "plans.1"
+/// What the alarm is called beside a click and the names of the buttons.
+const DUE: str = "due"
+/// Between two plans, and between the parts of one: no text needs them.
+const PLAN_ENDS: str = "\x1e"
+const PART_ENDS: str = "\x1f"
+
+fn plain(text: str) -> str { std.text.replace(std.text.replace(text, PLAN_ENDS, " "), PART_ENDS, " ") }
+
+fn written(plans: [Plan]) -> str {
+    let all: Vec<str> = []
+    for p in plans {
+        let (kind, a, b, c): (str, i64, u8, u8) = match p.when {
+            .After { seconds } => ("after", seconds.to_i64(), 0, 0)
+            .At { unix } => ("at", unix, 0, 0)
+            .Daily { hour, minute } => ("daily", 0, hour, minute)
+            .Weekly { day, hour, minute } => ("weekly", day.to_i64(), hour, minute)
+        }
+        let n = p.notice
+        let parts: Vec<str> = [plain(n.id), plain(n.title), plain(n.body), if n.sound { "1" } else { "0" }, kind, "$a", "$b", "$c", "${p.next}"]
+        for (id, label) in n.actions { parts.push(plain(id)); parts.push(plain(label)) }
+        all.push(std.text.join(parts, PART_ENDS))
+    }
+    std.text.join(all, PLAN_ENDS)
+}
+
+/// What cannot be read is left out.
+fn read(text: str) -> Vec<Plan> {
+    let out: Vec<Plan> = []
+    if text.is_empty() { return out }
+    for one in text.split(PLAN_ENDS) { if read_one(one) is .Some(p) { out.push(move p) } }
+    out
+}
+
+fn number(text: str) -> Option<i64> { (try std.num.parse_i64(text)).ok() }
+
+fn read_one(text: str) -> Option<Plan> {
+    let w = text.split(PART_ENDS)
+    if w.len() < 9 || w.len() % 2 == 0 { return .None }
+    let (a, b, c, next) = (number(w[5])?, number(w[6])?, number(w[7])?, number(w[8])?)
+    if a < 0 || b < 0 || c < 0 || b > 23 || c > 59 { return .None }
+    let (hour, minute) = (b.to_u8(), c.to_u8())
+    let when: notices.When = match w[4] {
+        "after" => .After { seconds: a.to_u64() }
+        "at" => .At { unix: a }
+        "daily" => .Daily { hour, minute }
+        "weekly" => if a < 1 || a > 7 { return .None } else { .Weekly { day: a.to_u8(), hour, minute } }
+        _ => return .None
+    }
+    let actions: Vec<(str, str)> = []
+    for i in 0..(w.len() - 9) / 2 { actions.push((w[9 + i * 2].clone(), w[10 + i * 2].clone())) }
+    .Some(Plan { notice: notices.Notice { id: w[0].clone(), title: w[1].clone(), body: w[2].clone(), sound: w[3] == "1", actions }, when, next })
+}
+
+fn now() -> i64 needs { ui_android.Kit } {
+    let c = android.java.util.Calendar.instance()
+    let at = c.get().time_in_millis()
+    c.release()
+    at
+}
+
+/// When it comes next after `from`. By the calendar of Android, which knows the zone and summer time.
+fn next_of(when: notices.When, from: i64) -> i64 needs { ui_android.Kit } {
+    match when {
+        .After { seconds } => from + seconds.to_i64() * 1000
+        .At { unix } => unix * 1000
+        .Daily { hour, minute } => clock_shows(from, .None, hour, minute)
+        .Weekly { day, hour, minute } => clock_shows(from, .Some(day), hour, minute)
+    }
+}
+
+// The fields of `Calendar`.
+const DAY_OF_MONTH: i32 = 5
+const DAY_OF_WEEK: i32 = 7
+const HOUR_OF_DAY: i32 = 11
+const MINUTE: i32 = 12
+const SECOND: i32 = 13
+const MILLISECOND: i32 = 14
+
+fn clock_shows(from: i64, day: Option<u8>, hour: u8, minute: u8) -> i64 needs { ui_android.Kit } {
+    let own = android.java.util.Calendar.instance()
+    defer own.release()
+    let c = own.get()
+    c.set_time_in_millis(from)
+    set_clock(c, hour, minute)
+    // Sunday is 1 there, and 7 with us.
+    if day is .Some(d) { c.add(DAY_OF_MONTH, (d.to_i32() % 7 + 1 - c.get(DAY_OF_WEEK) + 7) % 7) }
+    if c.time_in_millis() <= from { c.add(DAY_OF_MONTH, if day is .Some(_) { 7 } else { 1 }) }
+    // On the day on which the clocks change there may be no such time, and the calendar moved it: the day after has it again.
+    set_clock(c, hour, minute)
+    c.time_in_millis()
+}
+
+fn set_clock(c: android.java.util.Calendar, hour: u8, minute: u8) needs { ui_android.Kit } {
+    c.set(HOUR_OF_DAY, hour.to_i32())
+    c.set(MINUTE, minute.to_i32())
+    c.set(SECOND, 0)
+    c.set(MILLISECOND, 0)
+}
+
+/// What is due at `at`, each once however often it was missed, and the others.
+fn part_due(plans: [Plan], at: i64) -> (Vec<Plan>, Vec<Plan>) { ([p.clone() for p in plans if p.next <= at], [p.clone() for p in plans if p.next > at]) }
+
+fn earliest(plans: [Plan]) -> Option<i64> {
+    let out: Option<i64> = .None
+    for p in plans { if out is .Some(o) && o <= p.next { continue }; out = .Some(p.next) }
+    out
+}
+
+fn kept_plans() -> Vec<Plan> needs { ui_android.Kit, ui_android.Views } {
+    let p = ui_android.here().shared_preferences(SHELF, 0)
+    let text = if p is .Some(it) { it.get().string(PLANS, .Some("")) ?? "" } else { "" }
+    let _ = jni.release_some(move p)
+    read(text)
+}
+
+fn keep_plans(plans: [Plan]) needs { ui_android.Kit, ui_android.Views } {
+    let p = ui_android.here().shared_preferences(SHELF, 0)
+    if p is .Some(it) {
+        let e = it.get().edit()
+        if e is .Some(pen) {
+            pen.get().put_string(PLANS, .Some(written(plans)))
+            // At once: Android may end an app that has no window as soon as it has nothing to do.
+            let _ = pen.get().commit()
+        }
+        let _ = jni.release_some(move e)
+    }
+    let _ = jni.release_some(move p)
+}
+
+/// Have Android call at `at`, or not at all. Android moves it by some minutes to save the battery, unless the app may have exact alarms: that is
+/// a permission the app asks for in its own manifest, and the user gives.
+fn set_alarm(at: Option<i64>) needs { ui_android.Kit, ui_android.Views } {
+    let all = ui_android.here().service<android.app.AlarmManager>()
+    if all is .Some(m) {
+        let call = ui_android.later(notices.NEWS, "", DUE, false)
+        if at is .Some(ms) {
+            // 0: `RTC_WAKEUP`.
+            if may_be_exact(m.get()) { m.get().set_exact_and_allow_while_idle(0, ms, call.get()) } else { m.get().set_and_allow_while_idle(0, ms, call.get()) }
+        } else { m.get().cancel(call.get()) }
+        call.release()
+    }
+    let _ = jni.release_some(move all)
+}
+
+fn may_be_exact(m: android.app.AlarmManager) -> bool needs { ui_android.Kit } {
+    try { provide { jni.Api31.Checked } { m.can_schedule_exact_alarms() } } catch { jni.TooOld { .. } => true }
+}
+
+fn Board.plan(mut b: Board, n: notices.Notice, when: notices.When) needs { ui_android.Kit, ui_android.Views } {
+    if when.problem(now() / 1000) is .Some(why) { b.out.push(.Not(n.id.clone(), why)); ui_android.ring(notices.NEWS); return }
+    b.waiting.retain { w => w.id != n.id }
+    b.plans.retain { p => p.notice.id != n.id }
+    b.plans.push(Plan { notice: n.clone(), when: when.clone(), next: next_of(when, now()) })
+    b.keep()
+    if !b.asked && !must_ask() { return }
+    // The user is asked now: nobody is there for that when it comes.
+    b.unsure.push(n.id.clone())
+    if b.asked { return }
+    b.asked = ui_android.ask_leave(notices.NEWS, [LEAVE])
+    if !b.asked { b.give_up(trouble.not_now("there is no window to ask the user in")); ui_android.ring(notices.NEWS) }
+}
+
+/// Write them down, and have Android call for the next one.
+fn Board.keep(b: Board) needs { ui_android.Kit, ui_android.Views } {
+    keep_plans(b.plans)
+    set_alarm(earliest(b.plans))
+    // Android forgets alarms, and a day begins at another time, when the phone was restarted or its clock was changed.
+    ui_android.Views.heeds_clock(if b.plans.is_empty() { .None } else { .Some(notices.NEWS) })
+}
+
+/// Show what is due, and have Android call for the next one. Without any plan nothing is done.
+fn Board.look_at_clock(mut b: Board) needs { ui_android.Kit, ui_android.Views } {
+    if b.plans.is_empty() { return }
+    let at = now()
+    let (due, later) = part_due(b.plans, at)
+    b.plans = later
+    // By the clock as it is now.
+    for i in 0..b.plans.len() { if b.plans[i].when.repeats() { b.plans[i].next = next_of(b.plans[i].when, at) } }
+    for p in due {
+        if p.when.repeats() { b.plans.push(Plan { next: next_of(p.when, at), ..p.clone() }) }
+        b.show(p.notice)
+    }
+    b.keep()
+}
+
+/// Forget the plan for this one.
+fn Board.unplan(mut b: Board, id: str) needs { ui_android.Kit, ui_android.Views } {
+    b.unsure.retain { u => u != id }
+    let before = b.plans.len()
+    b.plans.retain { p => p.notice.id != id }
+    if b.plans.len() != before { b.keep() }
+}

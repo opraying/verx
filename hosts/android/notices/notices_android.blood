@@ -6,6 +6,9 @@
 ///
 /// Since Android 13 the user is asked with the first message, and what was sent waits for that. A click brings the app to the front; a button does not,
 /// and starts the app if it does not run any more. There are two channels, one of them silent: the user can change what they do in the settings.
+///
+/// What is planned comes also if the app does not run, some minutes late at times. After the phone was restarted it comes again once the app was
+/// opened, or from the start with `ThroughRestarts` in place of `System`.
 namespace notices_android
 
 const LEAVE: str = "android.permission.POST_NOTIFICATIONS"
@@ -19,13 +22,40 @@ const BUTTON: str = "do "
 const PICTURE: i32 = 17301659
 
 pub layer System: notices.Notices needs { ui_android.Kit, ui_android.Views } {
-    let board: std.sync.Mutex<Board> = std.sync.Mutex.new(Board {});
+    let board: std.sync.Mutex<Board> = board_of();
     fn post(n: notices.Notice) { board.with { mut b => b.post(n) } }
     fn news() -> Vec<notices.News> { board.with { mut b => b.news() } }
     fn remove(id: str) { board.with { mut b => b.remove(id) } }
     fn remove_all() { board.with { mut b => b.remove_all() } }
-    fn plan(n: notices.Notice, _: notices.When) { board.with { mut b => b.out.push(.Not(n.id.clone(), trouble.missing("Notifications cannot be planned on this system yet"))) }; ui_android.ring(notices.NEWS) }
-    fn planned() -> Vec<str> { [] }
+    fn plan(n: notices.Notice, when: notices.When) { board.with { mut b => b.plan(n, when) } }
+    fn planned() -> Vec<str> { board.with { mut b => b.planned() } }
+}
+
+/// `System`, for an app whose plans have to be on time after the phone was restarted too, such as an alarm clock. Android then starts the
+/// app without a window each time the phone is started, its clock is changed or the app is updated, and the app has one more permission,
+/// `RECEIVE_BOOT_COMPLETED`, of which the user is not asked. Only an app that names this layer has that.
+pub layer ThroughRestarts: notices.Notices needs { ui_android.Kit, ui_android.Views } {
+    let board: std.sync.Mutex<Board> = board_through_restarts();
+    fn post(n: notices.Notice) { board.with { mut b => b.post(n) } }
+    fn news() -> Vec<notices.News> { board.with { mut b => b.news() } }
+    fn remove(id: str) { board.with { mut b => b.remove(id) } }
+    fn remove_all() { board.with { mut b => b.remove_all() } }
+    fn plan(n: notices.Notice, when: notices.When) { board.with { mut b => b.plan(n, when) } }
+    fn planned() -> Vec<str> { board.with { mut b => b.planned() } }
+}
+
+/// The plans of earlier runs are seen to at once: Android may have started the app for one of them.
+fn board_of() -> std.sync.Mutex<Board> needs { ui_android.Kit, ui_android.Views } {
+    let b = Board { plans: kept_plans() }
+    b.look_at_clock()
+    if !b.out.is_empty() { ui_android.ring(notices.NEWS) }
+    std.sync.Mutex.new(move b)
+}
+
+/// The manifest is made by what a program names, so this is named here and nowhere else.
+fn board_through_restarts() -> std.sync.Mutex<Board> needs { ui_android.Kit, ui_android.Views } {
+    let _ = ui_android.has_leave("android.permission.RECEIVE_BOOT_COMPLETED")
+    board_of()
 }
 
 struct Board {
@@ -35,7 +65,12 @@ struct Board {
     asked: bool = false
     /// The channels are there.
     ready: bool = false
+    plans: Vec<Plan> = []
+    /// Those planned since the user was asked, until there is an answer.
+    unsure: Vec<str> = []
 }
+
+fn Board.planned(b: Board) -> Vec<str> { [p.notice.id.clone() for p in b.plans] }
 
 fn manager() -> Option<jni.Owned<android.app.NotificationManager>> needs { ui_android.Kit, ui_android.Views } { ui_android.here().service<android.app.NotificationManager>() }
 
@@ -45,20 +80,22 @@ fn must_ask() -> bool needs { ui_android.Kit, ui_android.Views } {
 }
 
 fn Board.post(mut b: Board, n: notices.Notice) needs { ui_android.Kit, ui_android.Views } {
-    if !b.asked && !must_ask() { b.show(n); return }
+    b.unplan(n.id)
+    if !b.asked && !must_ask() { b.show(n); ui_android.ring(notices.NEWS); return }
     b.waiting.retain { w => w.id != n.id }
     b.waiting.push(n.clone())
     if b.asked { return }
     b.asked = ui_android.ask_leave(notices.NEWS, [LEAVE])
-    if !b.asked { b.give_up(trouble.not_now("there is no window to ask the user in")) }
+    if !b.asked { b.give_up(trouble.not_now("there is no window to ask the user in")); ui_android.ring(notices.NEWS) }
 }
 
 fn Board.give_up(mut b: Board, why: trouble.Trouble) needs { ui_android.Kit, ui_android.Views } {
     for n in b.waiting { b.out.push(.Not(n.id.clone(), why.clone())) }
     b.waiting.clear()
-    ui_android.ring(notices.NEWS)
+    for id in move std.mem.take(mut b.unsure) { b.unplan(id); b.out.push(.Not(id.clone(), why.clone())) }
 }
 
+/// Without ringing: `news`, which shows what was planned, tells of it itself.
 fn Board.show(mut b: Board, n: notices.Notice) needs { ui_android.Kit, ui_android.Views } {
     let m = manager()
     if m is .Some(all) {
@@ -71,7 +108,6 @@ fn Board.show(mut b: Board, n: notices.Notice) needs { ui_android.Kit, ui_androi
         } else { b.out.push(.Not(n.id.clone(), trouble.refused("the user wants none from this app"))) }
     }
     let _ = jni.release_some(move m)
-    ui_android.ring(notices.NEWS)
 }
 
 /// `IMPORTANCE_DEFAULT` makes a sound, `IMPORTANCE_LOW` does not.
@@ -119,21 +155,30 @@ fn Board.news(mut b: Board) -> Vec<notices.News> needs { ui_android.Kit, ui_andr
             jni.release_ref(raw)
         } else {
             b.asked = false
-            if s.allowed { for n in move std.mem.take(mut b.waiting) { b.show(n) } } else { b.give_up(trouble.refused("the user does not allow it")) }
+            if s.allowed { b.unsure.clear(); for n in move std.mem.take(mut b.waiting) { b.show(n) } } else { b.give_up(trouble.refused("the user does not allow it")) }
         }
     }
+    b.look_at_clock()
     std.mem.take(mut b.out)
 }
 
 fn Board.hear(mut b: Board, id: str, what: str) needs { ui_android.Kit, ui_android.Views } {
+    // The alarm, and `news` looks at the clock in any case.
+    if what == DUE { return }
     if what == CLICK { b.out.push(.Opened(id.clone())); return }
     if what == SWIPE { b.out.push(.Dismissed(id.clone())); return }
     // It stays there for a button, unlike elsewhere.
-    b.remove(id)
+    b.take_down(id)
     b.out.push(.Chosen(id.clone(), what[BUTTON.len()..].clone()))
 }
 
 fn Board.remove(mut b: Board, id: str) needs { ui_android.Kit, ui_android.Views } {
+    b.unplan(id)
+    b.take_down(id)
+}
+
+/// Off the list of the user. What repeats comes again.
+fn Board.take_down(mut b: Board, id: str) needs { ui_android.Kit, ui_android.Views } {
     b.waiting.retain { w => w.id != id }
     let m = manager()
     if m is .Some(all) { all.get().cancel_with_tag(.Some(id.clone()), 1) }
@@ -142,6 +187,8 @@ fn Board.remove(mut b: Board, id: str) needs { ui_android.Kit, ui_android.Views 
 
 fn Board.remove_all(mut b: Board) needs { ui_android.Kit, ui_android.Views } {
     b.waiting.clear()
+    b.unsure.clear()
+    if !b.plans.is_empty() { b.plans.clear(); b.keep() }
     let m = manager()
     if m is .Some(all) { all.get().cancel_all() }
     let _ = jni.release_some(move m)
