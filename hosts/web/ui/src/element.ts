@@ -296,6 +296,7 @@ function common(n: Node, a: Record<string, string>, tag: string) {
     a['aria-valuemin'] = num(number(p.min)); a['aria-valuemax'] = num(number(p.max)); a['aria-valuenow'] = num(number(p.num_value))
     if (p.__value_said) a['aria-valuetext'] = text(p.__value_said)
   }
+  if (n.kind === 'glass' && text(p.__glass).startsWith('clear')) a['data-clear'] = ''
   if (p.__unheard) a['aria-hidden'] = 'true'
   if (typeof p.__expanded === 'boolean') a['aria-expanded'] = String(p.__expanded)
   if (typeof p.__pressed === 'boolean') a['aria-pressed'] = String(p.__pressed)

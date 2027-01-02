@@ -14,7 +14,7 @@ const WIDE = { width: 1440, height: 900 }, NARROW = { width: 420, height: 860 }
 const place = id => { const e = document.getElementById(id); if (!e) return 9999; let up = e; while (up && !(up.scrollHeight > up.clientHeight + 200 && /auto|scroll/.test(getComputedStyle(up).overflowY))) up = up.parentElement; return Math.abs(e.getBoundingClientRect().top - (up ? up.getBoundingClientRect().top + (parseFloat(getComputedStyle(up).scrollPaddingTop) || 0) : 0)) }
 
 /** Each: its name, and what is done with `p`, a page of Playwright. They come one after the other in one page. */
-const website = (p, go, size) => {
+const website = (p, go, size, said) => {
   const button = name => p.getByRole('button', { name }).first(), heading = async (id, hash = '#' + id) => { await p.waitForFunction(h => location.hash === h && !location.search, hash); await p.waitForFunction(`(${place})(${JSON.stringify(id)}) < 2`).catch(async () => assert.fail(`${id} is ${await p.evaluate(`(${place})(${JSON.stringify(id)})`)} away in ${p.url()}`)) }
   return {
     async 'a button is pressed'() { await go('docs/components/button'); await button('Save changes').click(); await p.getByText('Pressed 1 times').first().waitFor() },
@@ -57,11 +57,55 @@ const website = (p, go, size) => {
       if (!await p.getByRole('dialog').count()) await button(/search/i).click()
       await p.getByRole('dialog').first().waitFor(); await p.keyboard.type('number roller', { delay: 30 }); await p.getByRole('dialog').getByText('Number roller').first().waitFor()
     },
+    // Whether a script that did not come tells its element so is up to the engine: nothing asks for it again otherwise.
+    async 'a page whose script was lost on the way asks for it once more, and no more than that'() {
+      const which = /\/ui_web\.js/, again = []
+      let found = true
+      await p.route(which, r => { const more = r.request().url().endsWith('?again'); if (more) again.push(r.request().url()); return more && found ? r.continue() : r.abort('connectionreset') })
+      try {
+        await go('docs/components/button'); await button('Save changes').click(); await p.getByText('Pressed 1 times').first().waitFor(); assert.equal(again.length, 1)
+        found = false; again.length = 0
+        await p.goto(site + 'docs/components/button'); await p.waitForTimeout(3500); assert.equal(again.length, 1); assert.equal(await p.evaluate(() => window.ui_web), undefined)
+        // Firefox tells of the second time too, and so it should.
+        said.splice(0, said.length, ...said.filter(s => !/dynamically imported module|module script failed/.test(s)))
+      } finally { await p.unroute(which) }
+    },
   }
 }
+/** What is left of fine stripes behind the glass whose text begins so: how far the lightest point of a line above its words is from the darkest, of 255. */
+const stripes = async (p, title) => {
+  const e = p.locator('#app .glass', { hasText: title }).first()
+  await e.evaluate(e => { e.parentElement.style.backgroundImage = 'repeating-linear-gradient(90deg, #000 0 4px, #fff 4px 8px)'; e.scrollIntoView({ block: 'center', behavior: 'instant' }) }); await p.waitForTimeout(300)
+  const r = await e.boundingBox(), shot = await p.screenshot({ clip: { x: r.x + r.width / 4, y: r.y + 3, width: r.width / 2, height: 2 } })
+  return p.evaluate(async data => {
+    const i = new Image(); i.src = 'data:image/png;base64,' + data; await i.decode()
+    const c = Object.assign(document.createElement('canvas'), { width: i.width, height: 1 }).getContext('2d'); c.drawImage(i, 0, 0)
+    const all = [...c.getImageData(0, 0, i.width, 1).data].filter((_, n) => n % 4 === 1)
+    return Math.max(...all) - Math.min(...all)
+  }, shot.toString('base64'))
+}
+/** The ground of each glass by its first words, as red, green, blue and how much of it there is, of 255. */
+const grounds = p => p.evaluate(() => Object.fromEntries([...document.querySelectorAll('#app .glass')].map(e => {
+  const c = document.createElement('canvas').getContext('2d'); c.fillStyle = getComputedStyle(e).backgroundColor; c.fillRect(0, 0, 1, 1)
+  return [e.innerText.split('\n')[0], [...c.getImageData(0, 0, 1, 1).data]]
+})))
+const like = (got, want, what) => assert(got?.every((n, i) => Math.abs(n - want[i]) < 4), `${what} is ${got}, not ${want}`)
 const examples = (p, go) => {
   const button = name => p.getByRole('button', { name }).first(), middle = async e => { const r = await e.boundingBox(); return [r.x + r.width / 2, r.y + r.height / 2] }
   const drag = async (x, y, dx, dy) => { await p.mouse.move(x, y); await p.mouse.down(); await p.mouse.move(x + dx, y + dy, { steps: 8 }) }
+  /** Down at the first place, and over the others. */
+  const way = async ([x, y], ...rest) => { await p.mouse.move(x, y); await p.mouse.down(); for (const to of rest) await p.mouse.move(...to, { steps: 6 }) }
+  /** Card "From one place to another" of the gestures: where its pears are, how far it is to the other side, what shows them at the pointer, and how many sides are lit as its target. */
+  const crates = async () => {
+    const pears = "[...document.querySelectorAll('#app [data-drag=rests]')].find(e => e.innerText.startsWith('Pears'))", x = pears + '.getBoundingClientRect().x'
+    await p.evaluate(pears + ".scrollIntoView({ block: 'center', behavior: 'instant' })"); await p.waitForTimeout(300)
+    return {
+      x, at: await p.evaluate(pears + '.getBoundingClientRect().toJSON()'), wide: await p.evaluate(pears + '.parentElement.getBoundingClientRect().width') + 12,
+      picture: `[...document.querySelectorAll('.label')].filter(e => e.textContent === 'Pears' && !${pears}.contains(e)).map(e => e.parentElement.getBoundingClientRect())`,
+      // The names of classes are short in what is published, so by the color of their edges.
+      lit: `new Set([...${pears}.parentElement.parentElement.children].map(e => getComputedStyle(e).borderTopColor)).size - 1`,
+    }
+  }
   return {
     async 'a dialog has the focus, what is behind it cannot be reached, and Return saves'() {
       await go('sheet'); await button(/^Rename/).click()
@@ -81,6 +125,40 @@ const examples = (p, go) => {
       const [there, down] = await middle(card); assert(Math.abs(there - x - 60) < 2 && Math.abs(down - y - 90) < 2, `it is at ${there - x}, ${down - y}`)
       assert.equal(await p.evaluate(() => String(getSelection())), '')
       await p.keyboard.press('Escape'); await p.waitForTimeout(1500); const [back] = await middle(card); assert(Math.abs(back - x) < 2, `it is ${back - x} away`); await p.mouse.up()
+    },
+    async 'something is dragged to another place with its picture, and Escape leaves it where it was'() {
+      await go('gestures'); const { at, wide, picture, lit, x } = await crates()
+      await way([at.x + 30, at.y + 18], [at.x + 70, at.y + 28], [at.x + 30 + wide, at.y + 38])
+      await p.waitForFunction(picture + '.length === 1'); assert.equal(await p.evaluate(lit), 1); assert.equal(await p.evaluate(() => String(getSelection())), '')
+      const shown = await p.evaluate(picture + '[0].x'); assert(Math.abs(shown - at.x - wide) < 2, `the picture is at ${shown - at.x}, not ${wide}`)
+      await p.keyboard.press('Escape'); await p.waitForFunction(picture + '.length === 0'); await p.mouse.up(); assert(Math.abs(await p.evaluate(x) - at.x) < 2); assert.equal(await p.evaluate(lit), 0)
+      await way([at.x + 30, at.y + 18], [at.x + 70, at.y + 28], [at.x + 30 + wide, at.y + 38]); await p.mouse.up()
+      await p.waitForFunction(`${x} > ${at.x + 100}`); assert.equal(await p.evaluate(picture + '.length'), 0); assert.equal(await p.evaluate(lit), 0)
+    },
+    async 'something is dragged out of a popover, over which its picture lies, and that stays open'() {
+      await go('gestures'); const { at, lit } = await crates(), all = "[...document.querySelectorAll('#app [data-drag=rests]')]", figs = all + ".find(e => e.innerText.startsWith('Figs'))"
+      await button('The store').evaluate(e => e.click()); await p.waitForFunction(figs + "?.closest(':popover-open') != null"); await p.waitForTimeout(400)
+      const r = await p.evaluate(figs + '.getBoundingClientRect().toJSON()'), from = [r.x + r.width / 2, r.y + r.height / 2], shown = "[...document.querySelectorAll(':popover-open')].filter(e => /^Figs/.test(e.innerText) && !e.contains(" + figs + "))"
+      await way(from, [from[0] + 20, from[1] + 4], [at.x + 40, at.y + 20])
+      await p.waitForFunction(shown + '.length === 1'); assert.equal(await p.evaluate(lit), 1)
+      await p.mouse.up(); await p.waitForFunction(shown + '.length === 0'); await p.waitForFunction(figs + "?.closest(':popover-open') === null")
+      assert.equal(await p.evaluate(all + ".find(e => e.innerText.startsWith('Cherries')).closest(':popover-open') !== null"), true)
+    },
+    async 'glass blurs what is behind it, and its ground goes by the letters where it is clear'() {
+      await go('styles'); const all = await grounds(p)
+      // As the page was written, so the app has it.
+      assert.deepEqual(await p.evaluate('ui_web.page.dom.differs'), [])
+      like(all.Weather, [255, 255, 255, 153], 'the ground of usual glass'); like(all.Clear, [0, 0, 0, 140], 'that of clear glass below white letters')
+      like(await p.locator('#app .glass', { hasText: 'Clear' }).first().evaluate(async e => {
+        e.style.color = '#000'; const c = document.createElement('canvas').getContext('2d'); c.fillStyle = getComputedStyle(e).backgroundColor; c.fillRect(0, 0, 1, 1); e.style.color = ''; return [...c.getImageData(0, 0, 1, 1).data]
+      }), [255, 255, 255, 140], 'and below black ones')
+      const blur = title => p.locator('#app .glass', { hasText: title }).first().evaluate(e => { const s = getComputedStyle(e); return s.backdropFilter ?? s.webkitBackdropFilter })
+      assert.equal(await blur('Weather'), 'blur(20px) saturate(1.6)'); assert.equal(await blur('Clear'), 'blur(6px) saturate(1.2)')
+      // Without a window neither engine of Playwright 1.66 draws that on any page. Where one does, it is looked at.
+      const usual = await stripes(p, 'Weather'), clear = await stripes(p, 'Clear')
+      await p.evaluate(() => { document.body.innerHTML = '<div id="app"><div style="padding:40px"><div class="glass" style="width:300px;height:100px;background:rgb(255 255 255/60%);backdrop-filter:blur(20px)">Bare</div></div></div>' })
+      if (await stripes(p, 'Bare') > 60) return console.log('     this browser draws no blur behind anything here: only the style was compared')
+      assert(usual < 12, `stripes of ${usual} are seen through glass`); assert(clear < 40, `stripes of ${clear} are seen through clear glass`)
     },
     async 'menus, lists, dates and colors lie beside what opens them, and in the window'() {
       // By the name that the page gave the two: how far one is from the other, and whether it is all in sight.
@@ -181,7 +259,7 @@ for (const name of only.length ? only : ['webkit', 'firefox']) {
     p.setDefaultTimeout(10000)
     p.on('pageerror', e => said.push(e.stack ?? e.message))
     const go = async at => { await p.goto(url + at); await p.waitForFunction('window.ui_web?.page.tree', null, { timeout: 20000 }); await p.waitForTimeout(400) }
-    for (const [what, f] of Object.entries(tests(p, go, size))) {
+    for (const [what, f] of Object.entries(tests(p, go, size, said))) {
       said.length = 0
       const which = `${name} ${size.width}, ${app}: ${what}`
       try { await f(); assert.equal(said.join('\n'), '', 'the page says that something went wrong'); console.log('ok   ' + which) } catch (e) {
@@ -192,5 +270,15 @@ for (const name of only.length ? only : ['webkit', 'firefox']) {
     await c.close()
   }
   await b.close()
+  // Firefox can be told to have no blur: the veil alone has to do then.
+  if (name === 'firefox') {
+    const plain = await playwright[name].launch({ firefoxUserPrefs: { 'layout.css.backdrop-filter.enabled': false } }), p = await (await plain.newContext({ viewport: WIDE })).newPage(), which = name + ', the gallery: glass is nearly closed where there is no blur'
+    try {
+      await p.goto(gallery + 'styles'); await p.waitForFunction('window.ui_web?.page.tree', null, { timeout: 20000 }); await p.waitForTimeout(400)
+      assert.equal(await p.evaluate(() => CSS.supports('backdrop-filter', 'blur(1px)')), false, 'this Firefox blurs all the same')
+      const all = await grounds(p); like(all.Weather, [255, 255, 255, 230], 'the ground of usual glass'); like(all.Clear, [0, 0, 0, 140], 'that of clear glass'); console.log('ok   ' + which)
+    } catch (e) { bad++; console.log(`BAD  ${which}\n     ${e.message}`) }
+    await plain.close()
+  }
 }
 process.exit(bad ? 1 : 0)
