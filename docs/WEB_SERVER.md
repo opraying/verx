@@ -185,7 +185,7 @@ layer Jobs(site: sessions.Site): ui_server.Works needs { sessions.Sessions, Note
 - 应用没有自己的 `ui_server`、只放静态文件时，标记写在路径里：`/f/标记/app.wasm`，这一份的各个部分也在同一个文件夹。`f/` 下的文件从不改动，服务器可以让浏览器一直留着（`Cache-Control: public, max-age=31536000, immutable`）；`said/` 下的答案也是。新旧对不上时那里没有文件，浏览器得到 404，不会把旧文件当成新的留下。上一版的 `f/` 最好再留一阵，开着旧页面的人还会来取剩下的部分。
 - 事先写好的页面用 `ui_html.Files.read` 读 `f/marks.json`，交给 `ui_site.write` 或 `write_done`，页面里写的就是这些网址。根目录下没有标记的那几份也在，给没有读到 `f/marks.json` 的网页用。
 - 标记写在 `index.html` 里，它自己不带标记，每次都要问服务器。拆开的 Wasm，其余各份的标记写在第一份里；`blood_app.js` 没有自己的页面，打开时去读旁边的 `f/marks.json`：各文件的标记（`files`）、是不是放在 `f/标记/` 里（`apart`）、有没有服务器写网页（`served`）。这两个文件每次都要问服务器。没有这份清单时，照没有标记、没有服务器办。
-- 网页打开了却一直不能用时，在浏览器的控制台里看 `[...ui_waits]`：它列出应用起步时正在等什么，比如 `app.wasm`、`the guests`。没有 `ui_waits` 就是 `ui_web.js` 根本没跑。同一件事等了 30 秒，控制台也会说。Wasm 已经下载完而浏览器约 4 秒还没编译好时，会换一种办法再编译一次，先好的算数。
+- 网页打开了却一直不能用时，在浏览器的控制台里看 `[...ui_waits]`：它列出应用起步时正在等什么，比如 `app.wasm`、`the guests`。没有 `ui_waits` 就是 `ui_web.js` 根本没跑，或者是旧的一份。`ui_web.js` 没取到时（浏览器报了错），服务器写的和事先写好的页面过 1 秒换成 `…?again` 再取一次，只一次。同一件事等了 30 秒，控制台也会说。Wasm 已经下载完而浏览器约 4 秒还没编译好时，会换一种办法再编译一次，先好的算数。
 - 所以 `ui_web.js`、`blood_app.js`、`work.js` 对每个应用都一样，只有自带控件（`own.ts`）的除外。做好的放在 `hosts/web/ui/built/`，打包时不用装 bun。改了 `hosts/web/ui/src` 以后跑 `scripts/web.py scripts` 重写；`scripts/web.py check` 会比对。
 - 让不让浏览器长期留着由服务器定：`serving.Pages` 算一遍，对得上才让留一年。`ui_server` 写的页面还没有带这些标记，照旧每次问一句“变了没有”。
 - 应用自己的某一份 Wasm 没取到（手机上断一次就够）：服务器写的页面照原样留着，样式也留着，底下说一句没有连接；这期间按的、打的字记下来，那一份到了再补做。`web_kit` 的那一份没取到时应用照常能用，服务器的样式留到缺的规则都有了才拿掉。
