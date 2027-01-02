@@ -160,25 +160,29 @@ function drawn(l: Line, name: (look: string) => string): HTMLElement {
   return line
 }
 
+export type Field = HTMLInputElement | HTMLTextAreaElement
+/** One that says where its caret is: a browser does not say it of a number, a date or an address of mail. */
+export const tellsCaret = (e: unknown): e is Field => e instanceof HTMLTextAreaElement || e instanceof HTMLInputElement && e.selectionStart !== null
+
 /** What is selected in the text areas somebody has been in, in bytes of what they show. */
 export class Selections {
-  readonly #been = new Map<HTMLTextAreaElement, bigint>()
+  readonly #been = new Map<Field, bigint>()
   readonly #root: HTMLElement
   #told = ''
   constructor(root: HTMLElement) { this.#root = root }
-  enter(e: Element, uid: bigint) { if (e instanceof HTMLTextAreaElement) this.#been.set(e, uid) }
+  enter(e: Element, uid: bigint) { if (tellsCaret(e)) this.#been.set(e, uid) }
   now(id: (uid: bigint) => string | undefined): UiHostSelected[] {
     const out: UiHostSelected[] = []
     for (const [e, uid] of this.#been) {
       if (!e.isConnected) { this.#been.delete(e); continue }
-      out.push({ uid, named: hash(id(uid) ?? ''), from: BigInt(bytesTo(e.value, e.selectionStart)), to: BigInt(bytesTo(e.value, e.selectionEnd)) })
+      out.push({ uid, named: hash(id(uid) ?? ''), from: BigInt(bytesTo(e.value, e.selectionStart ?? 0)), to: BigInt(bytesTo(e.value, e.selectionEnd ?? 0)) })
     }
     this.#told = JSON.stringify(out, (_, v) => typeof v === 'bigint' ? String(v) : v)
     return out
   }
   /** The field in which it is another one than the app was told, and where it is now. */
   moved(id: (uid: bigint) => string | undefined): { uid: bigint, from: number, to: number } | null {
-    const before = this.#told, e = focusIn(this.#root), uid = e instanceof HTMLTextAreaElement ? this.#been.get(e) : undefined
+    const before = this.#told, e = focusIn(this.#root), uid = e && tellsCaret(e) ? this.#been.get(e) : undefined
     if (uid === undefined) return null
     const all = this.now(id), its = all.find(s => s.uid === uid)
     return its && before !== this.#told ? { uid, from: Number(its.from), to: Number(its.to) } : null

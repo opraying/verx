@@ -91,6 +91,19 @@ const tests = {
     await js('history.forward()'); await at('/find?text=a%20b', 'Find')
     assert.equal(await js(field('Words') + '.value'), 'a b')
   },
+  async 'a field of one line tells its caret and what is selected, and suggestions lie beside their letter'() {
+    await load(url + 'find'); await at('/find', 'Find')
+    const words = field('Words'), said = "document.querySelector('#app [aria-label=\"Heard\"]').textContent"
+    await press(words); await b.tell('Input.insertText', { text: 'né ok' }); await until(words + ".value === 'né ok'"); await sleep(100)
+    // In bytes, as the app counts.
+    await js(words + '.setSelectionRange(1, 4)'); await until(said + ".endsWith('1 to 5.')")
+    const list = () => js(`(() => { const e = ${words}, l = document.getElementById(e.getAttribute('aria-controls')); return l && l.role === 'listbox' ? l.getBoundingClientRect().x - e.getBoundingClientRect().x : null })()`)
+    await js(words + '.select()'); await b.tell('Input.insertText', { text: '@' }); await sleep(300)
+    const first = await list(); assert(first !== null, 'no list')
+    await js(words + '.select()'); await b.tell('Input.insertText', { text: 'a long way @a' }); await sleep(300)
+    const later = await list(); assert(later !== null && later - first > 50, `${first} ${later}`)
+    await key('Enter', 13, '\r'); await until(words + ".value === 'a long way @ann '")
+  },
   async 'an address opens its page, with the way back there, and loading again stays'() {
     await load(url + 'notes/3'); await at('/notes/3', 'Note 3')
     await press(front('Notes')); await at('/notes', 'Notes')
