@@ -8,9 +8,9 @@ const [, , folder, scratch] = process.argv, TYPES = { js: 'text/javascript', was
 let kit = 'there', held = [], rest = false, shown = '', change = (_, data) => data
 const server = createServer((q, a) => {
   const n = q.url.split('?')[0].split('/').pop(), name = n.includes('.') ? n : (n || 'index') + '.html', file = [folder + '/' + name, folder + '/assets/' + name].find(existsSync)
-  const give = () => { const data = file && change(name, readFileSync(file)); a.writeHead(data ? 200 : 404, { 'Content-Type': TYPES[name.split('.').pop()] ?? 'application/octet-stream', 'Cache-Control': 'no-store' }); a.end(data ?? '') }
+  const give = () => { const data = file && change(name, readFileSync(file)); a.writeHead(data ? 200 : 404, { 'Content-Type': TYPES[name.split('.').pop()] ?? 'application/octet-stream', 'Cache-Control': name.endsWith('.html') ? 'no-cache' : 'no-store' }); a.end(data ?? '') }
   // That of the page has to come, and is the one the head asks for.
-  if (rest && kit === 'held' && /^app\.\d+\.wasm$/.test(name) && name !== own(shown)) return held.push([name, give])
+  if (rest && kit !== 'there' && /^app\.\d+\.wasm$/.test(name) && name !== own(shown)) return kit === 'away' ? q.socket.destroy() : held.push([name, give])
   if (name !== 'web_kit.wasm' || kit === 'there') return give()
   if (kit === 'away') return q.socket.destroy()
   held.push([name, give])
@@ -86,5 +86,23 @@ await test('what was said beforehand and is not so any more is put right once we
   assert(b.logs.some(l => l.includes('build them together')), 'nobody noticed'); change = (_, data) => data
   await b.reload(); await b.until('window.ui_web?.page.tree && ' + HAS); await sleep(300); assert.equal(await b.js(LOOKS) === now, true)
 }, (name, data) => said(name, data, all => all.replaceAll('display: flex', 'display: grid').replaceAll('display:flex', 'display:grid')))
+// What comes by itself needs code as well, and a page that lacks that stands still until there is a connection: split.mjs, `COMES`.
+const net = (b, offline) => b.tell('Network.emulateNetworkConditions', { offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }), SAYS = "(document.querySelector('#told')?.textContent ?? '')"
+const opens = async b => { assert.equal(await b.js('ui_web.page.whole'), false, 'all of the app is there: this tests nothing'); await b.press("[...document.querySelectorAll('#app button[aria-haspopup=dialog]')].find(e => e.textContent === 'Rename…')"); await b.until(OPEN, 'the dialog'); assert.equal(await b.js('ui_web.page.stands'), false); assert.equal(await b.js(LACKS), 0) }
+const shuts = async (b, key) => { await key('Escape', 27); await b.until('!' + OPEN, 'the end of the dialog') }
+await test('without a connection before the rest of the app came the page goes on, says so where it needs more, and goes there once there is one', 'away', async (b, { key }) => {
+  await net(b, true); await b.until('!navigator.onLine'); await sleep(300); await opens(b); await shuts(b, key); assert.equal(await b.js(SAYS), '')
+  await b.js("setTimeout(() => ui_web.page.history.open('/charts')); 0"); await b.until(SAYS + ".includes('no connection')", 'what it says')
+  goes(); await net(b, false); await b.until("document.querySelector('h1')?.textContent === 'Charts' && !ui_web.page.stands", 'the page it was to go to'); await b.until(SAYS + " === ''")
+}, undefined, RENAME.at, {}, true)
+await test('whoever looks at another tab and comes back, with no connection meanwhile, goes on', 'away', async (b, { key }) => {
+  const hidden = on => b.js(`${on ? "Object.defineProperty(document, 'hidden', { value: true, configurable: true })" : 'delete document.hidden'}; document.dispatchEvent(new Event('visibilitychange')); 0`)
+  await hidden(true); await net(b, true); await b.until('!navigator.onLine'); await sleep(300); await hidden(false); await sleep(300); await opens(b); await shuts(b, key); assert.equal(await b.js(SAYS), '')
+}, undefined, RENAME.at, {}, true)
+await test('a page that the browser kept, to which somebody goes back without a connection, goes on', 'away', async b => {
+  await b.js("window['was here'] = true; addEventListener('pageshow', e => { window.kept = e.persisted }); 0")
+  await b.tell('Page.navigate', { url: url + 'parts.json' }); await b.until("location.pathname === '/parts.json'"); await net(b, true)
+  await b.js('setTimeout(() => history.back()); 0'); await b.until("window.ui_web && window['was here'] && window.kept", 'the page as it was kept'); await sleep(300); await opens(b)
+}, undefined, RENAME.at, {}, true)
 server.close()
 process.exit(bad ? 1 : 0)

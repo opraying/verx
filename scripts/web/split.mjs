@@ -242,6 +242,16 @@ const OPENS = (most, ms) => `(async () => {
   return { opened, left, here: true }
 })()`
 
+/** What comes by itself at any time, and to every page: no connection any more and then one again, and another tab and back. Without the code for it a page that is offline would stand still
+ *  for what it cannot load: nothing in it could be pressed before it is online again. */
+const COMES = `(async () => {
+  const rests = async () => { for (let i = 0; i < 40 && (ui_web.page.stands || i === 0); i++) await new Promise(done => setTimeout(done, 150)) }
+  for (const [on, name, is, to, event] of [[navigator, 'onLine', false, window, 'offline'], [navigator, 'onLine', null, window, 'online'], [document, 'hidden', true, document, 'visibilitychange'], [document, 'hidden', null, document, 'visibilitychange']]) {
+    if (is === null) delete on[name]; else Object.defineProperty(on, name, { value: is, configurable: true })
+    to.dispatchEvent(new Event(event)); await rests()
+  }
+})()`
+
 /** What ran in each of the two until the page stood and its first work was done, at each address, wide and light and then narrow and dark. `program`: the server of the app if it has one.
  *  Then each page is taken in two ways, once as the server writes it and once as the browser makes it alone. `wider`: the addresses at which it is also looked what the page asks of `web_kit` in
  *  other widths, for which an app may show something else. */
@@ -288,6 +298,7 @@ async function ran(folder, scratch, addresses, told, program, wider) {
           // What begins by itself, like a picture that comes or something that moves, belongs to it.
           await sleep(width === 390 ? 1000 : 600)
           if (!more) {
+            await b.js(COMES)
             const { opened, left, here, stays } = await b.js(OPENS(40, 30_000))
             if (stays) console.log(`${address}: Escape does not close what this opens, so the rest was not tried: ${stays}`)
             if (left || !here) console.log(`${address}: ${here ? `${left} more things could be opened` : 'something that says it opens led to another page'}, after ${opened} at ${width}`)
