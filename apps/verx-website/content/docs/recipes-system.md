@@ -67,7 +67,7 @@ notices.Notices.plan(standup, .Weekly { day: 1, hour: 9, minute: 30 })   // Mond
 - `planned()` returns the ids of those still to come. `remove(id)` cancels one.
 - A click can start the app. The first `news()` then has it, so read it at the start as well.
 - Planning works on Apple platforms, Android and Windows. On Linux and in a browser `news()` says `.Not`. An iPhone keeps 64 planned notifications at most.
-- Android shows a planned notification some minutes late at times, to save the battery. After the phone was restarted, the plans go on once the app was opened. For an alarm clock, provide `notices_android.ThroughRestarts` instead of `System`: Android then starts the app in the background after a restart, and the app has the permission `RECEIVE_BOOT_COMPLETED`.
+- Android shows a planned notification some minutes late at times, to save the battery. After the phone was restarted, the plans go on once the app was opened. For an alarm clock, provide `notices_android.ThroughRestarts` instead of `System`: Android then starts the app in the background after a restart, and the app has the permission `RECEIVE_BOOT_COMPLETED`. Pack such an app with verx 0.17.1 or newer.
 - Windows repeats a notification for 60 days if it comes daily and for 26 weeks if it comes weekly. Opening the app extends this. If nobody opens it for that long, no more come.
 
 | System | Provide | Note |
