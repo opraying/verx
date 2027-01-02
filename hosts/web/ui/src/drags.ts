@@ -3,6 +3,7 @@
 import { Carries } from './carries.ts'
 import { Beyond } from './handing.ts'
 import type { Page } from './page.ts'
+import { held, NOBODY, penOf } from './held.ts'
 import { jump } from './jumps.ts'
 import type { Spec } from './element.ts'
 import { type Node, number } from './tree.ts'
@@ -97,6 +98,8 @@ export class Drags {
   #drawn = false
   /** What is dragged, until it has heard that it is no more: a list keeps the row in the hand, however far away it scrolls. */
   grip: bigint | null = null
+  /** The keys and the pen at what is told next. */
+  #held = NOBODY
 
   constructor(page: Page) {
     this.#page = page
@@ -122,6 +125,7 @@ export class Drags {
     if (!this.cancel()) this.#drop()
     this.carries.put(false)
     if (!e.isPrimary) return
+    this.#held = { ...held(e, e.detail), pen: penOf(e) }
     if (e.button !== 0 || !(e.target instanceof Element)) return
     const touch = e.pointerType === 'touch'
     this.#drawn = e.target.closest('svg.canvas, canvas') !== null
@@ -156,6 +160,7 @@ export class Drags {
   move(e: PointerEvent): boolean {
     const p = this.#pan
     if (!p || p.id !== e.pointerId) return false
+    this.#held = { ...held(e), pen: penOf(e) }
     const dx = e.clientX - p.x, dy = e.clientY - p.y, far = Math.max(Math.abs(dx), Math.abs(dy))
     if (p.waits) {
       // The moment it went away, and not the one of the last of all that came at once.
@@ -181,8 +186,14 @@ export class Drags {
       this.#start(p, [e.clientX, e.clientY])
       if (this.#pan !== p) return true
     }
-    p.at = [e.clientX, e.clientY]
-    this.#tell(p, 'Move')
+    // A pen goes on between two frames, and a line that is drawn has all of it.
+    const all = this.#held.pen && !p.carried ? e.getCoalescedEvents?.() ?? [] : []
+    for (const one of all.length > 1 ? all : [e]) {
+      p.at = [one.clientX, one.clientY]
+      this.#held = { ...held(e), pen: penOf(one) }
+      this.#tell(p, 'Move')
+      if (this.#pan !== p) return true
+    }
     this.#roll(p)
     return true
   }
@@ -191,6 +202,7 @@ export class Drags {
   up(e: PointerEvent, cancelled: boolean): boolean {
     const p = this.#pan
     if (!p || p.id !== e.pointerId) return false
+    this.#held = { ...held(e), pen: penOf(e) }
     if (p.waits && !cancelled) this.#rested(p, e)
     if (p.asks && !cancelled) { p.asks = false; if (p.grip.threshold <= 0 && p.grip.axis === 'Any') this.#start(p) }
     const did = p.on, back = p.lifted && !p.went
@@ -278,7 +290,7 @@ export class Drags {
   #say(uid: bigint, phase: Phase, g: UiCorePanGesture) {
     const { hauls } = this.#page
     if (hauls.drag(uid, phase, g)) return
-    this.#page.tell(uid, { is: 'Pan', 0: phase, 1: g })
+    this.#page.tell(uid, { is: 'Pan', 0: phase, 1: g }, this.#held)
   }
 
   /** Near its edge what is under the pointer scrolls, and not what is around the place it came from. */
@@ -351,6 +363,7 @@ export class Drags {
   }
   #swiped(s: Swipe, phase: Phase) {
     const [x0, y0] = s.box, [dx, dy] = s.at
+    this.#held = NOBODY
     this.#say(s.uid!, phase, { x0, y0, move_x: x0 + dx, move_y: y0 + dy, dx, dy, vx: s.track.v[0], vy: s.track.v[1], active_touches: FINGERS })
   }
   /** The innermost one that takes swipes, if nothing before it scrolls that way. To go between pages is the browser's own. */

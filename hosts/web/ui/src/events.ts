@@ -5,7 +5,8 @@ import { jumped } from './jumps.ts'
 import { isField } from './layers.ts'
 import { calm } from './moves.ts'
 import { Owns } from './own.ts'
-import { CONTEXT_MENU, NOBODY, type Page } from './page.ts'
+import { held, type Keys, NOBODY } from './held.ts'
+import { CONTEXT_MENU, type Page } from './page.ts'
 import { text } from './tree.ts'
 import type { UiCoreHostEvent, UiHostChord, UiHostHeld } from './wire.gen.ts'
 
@@ -20,8 +21,6 @@ function underneath(e: KeyboardEvent): string | undefined {
   return [...e.key].length === 1 && e.key > '~' ? /^Key[A-Z]$/.test(e.code) ? e.code.slice(3) : SIGNS[e.code] : undefined
 }
 
-type Keys = Pick<MouseEvent, 'metaKey' | 'ctrlKey' | 'altKey' | 'shiftKey'>
-const held = (e: Keys, clicks = 0): UiHostHeld => ({ ...NOBODY, cmd: e.metaKey, ctrl: e.ctrlKey, alt: e.altKey, shift: e.shiftKey, clicks: BigInt(clicks) })
 const NAMES: Record<string, string> = { ' ': 'Space' }
 const same = (a: UiHostChord, b: UiHostChord) => a.key === b.key && a.cmd === b.cmd && a.ctrl === b.ctrl && a.alt === b.alt && a.shift === b.shift
 /** `Chord.parse`. */
@@ -64,6 +63,9 @@ export class Events {
     keys.addEventListener('keydown', e => this.#key(e as KeyboardEvent))
     root.addEventListener('mousedown', e => this.#keepFocus(e))
     addEventListener('blur', () => page.layers.closeAll(), { signal })
+    for (const kind of ['keydown', 'keyup', 'pointermove', 'pointerdown'] as const) addEventListener(kind, e => page.holds(e), { capture: true, signal })
+    // Which keys go up while another window is in front, nobody tells.
+    addEventListener('blur', () => page.holds({ metaKey: false, ctrlKey: false, altKey: false, shiftKey: false }), { signal })
     if (!whole) {
       // Keys are for the app once it was pressed, also where that gives nothing the focus. A press elsewhere in the page is one beside everything.
       root.addEventListener('pointerdown', () => { if (!focusIn(root)) top.focus({ preventScroll: true }) }, true)

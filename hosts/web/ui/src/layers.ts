@@ -1,7 +1,8 @@
 // Popovers, dialogs and the focus, by the rules of ui/engine/host/focus.blood and popover.blood: a popover leaves the focus where it is, a dialog takes it, and what closes gives it back.
 // A screen reader goes where the focus goes, so there is a focus for it also where the app and the keys know of none. A popover needs none: it comes right behind its button in the page.
 import { focusIn } from './ground.ts'
-import { NOBODY, type Page } from './page.ts'
+import { NOBODY } from './held.ts'
+import type { Page } from './page.ts'
 import type { Node } from './tree.ts'
 
 const KEY = 2

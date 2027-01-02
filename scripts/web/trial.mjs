@@ -537,6 +537,31 @@ const tests = {
     await sleep(150); near(await js(shelf + '.scrollLeft'), 0); near(Number(await js(held)), 0)
     await b.mouse('mouseReleased', x, y)
   },
+  async 'an app hears which keys are held, and how a pen is pressed at each point'() {
+    await load(url + 'boxes'); await at('/boxes', 'Boxes')
+    const keys = named('Keys') + '.textContent', ink = named('Ink') + '.textContent'
+    const shift = (type, modifiers) => b.tell('Input.dispatchKeyEvent', { type, key: 'Shift', code: 'ShiftLeft', windowsVirtualKeyCode: 16, modifiers })
+    assert.equal(await js(keys), 'keys ')
+    await shift('rawKeyDown', 8); await until(keys + " === 'keys shift '")
+    await shift('keyUp', 0); await until(keys + " === 'keys '")
+    await shift('rawKeyDown', 8); await until(keys + " === 'keys shift '")
+    await js("window.dispatchEvent(new Event('blur'))"); await until(keys + " === 'keys '")
+    await shift('keyUp', 0)
+    await js(named('Ink') + ".scrollIntoView({ block: 'center' })"); await sleep(100)
+    const r = await box(named('Ink')), pen = (type, x, more) => b.mouse(type, r.x + x, r.y + 30, { pointerType: 'pen', buttons: 1, ...more })
+    await pen('mousePressed', 20, { force: 0.25, tiltX: 10, tiltY: -20 }); await pen('mouseMoved', 40, { force: 0.5, modifiers: 8 })
+    await until(ink + ".endsWith('shift 50.0/0.0/0.0')")
+    assert((await js(ink)).startsWith('25.0/10.0/-20.0, '), await js(ink))
+    await b.mouse('mouseReleased', r.x + 40, r.y + 30, { pointerType: 'pen' })
+    await b.mouse('mousePressed', r.x + 20, r.y + 30); await b.mouse('mouseMoved', r.x + 30, r.y + 30, { buttons: 1 }); await until(ink + " === 'none, none'")
+    await b.mouse('mouseReleased', r.x + 30, r.y + 30)
+    // All points between two frames, of a pen that was turned around. Of the class that is none somebody is told once.
+    const before = b.logs.length
+    await js(`(() => { const e = ${named('Ink')}, at = (type, x, more) => new PointerEvent(type, { pointerId: 7, isPrimary: true, pointerType: 'pen', bubbles: true, composed: true, cancelable: true, buttons: 33, clientX: ${r.x} + x, clientY: ${r.y + 30}, pressure: x / 100, ...more })
+      e.dispatchEvent(at('pointerdown', 10)); e.dispatchEvent(at('pointermove', 40, { coalescedEvents: [at('pointermove', 20), at('pointermove', 30), at('pointermove', 40)] })); e.dispatchEvent(at('pointerup', 40)) })()`)
+    await until(ink + " === '10.0/0.0/0.0, 20.0/0.0/0.0, 30.0/0.0/0.0, 40.0/0.0/0.0'"); await sleep(100)
+    assert.deepEqual(b.logs.splice(before), ['there is no class "truncte", in "text-sm truncte"'])
+  },
   async 'what is selected across texts is copied as in a window of ours, with the rows of a list that are gone'() {
     await load(url + 'across'); await at('/across', 'Across')
     await js("document.addEventListener('copy', e => { window.copied = e.defaultPrevented ? [e.clipboardData.getData('text/plain'), e.clipboardData.getData('text/html')] : null })")

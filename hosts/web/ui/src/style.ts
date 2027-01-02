@@ -205,7 +205,11 @@ export class Style {
       if (w.css.includes('[data-unseen]')) this.#waits.add(own)
       if (w.css.includes('--cut: block')) this.#cuts.add(own)
       if (/transition-property:[^;]*\b(left|top)\b/.test(w.css)) this.#glides.add(own)
-      for (const c of w.unknown) this.unknown.add(c)
+      for (const c of w.unknown) if (!this.unknown.has(c)) {
+        this.unknown.add(c)
+        // `UNKNOWN_TOLD` of the engine.
+        if (this.unknown.size <= 50) console.warn(`there is no class "${c}", in "${fresh[i]}"`)
+      }
       for (const rule of this.#ground.css(w.css).split('\n')) if (rule) this.#next.rules.push(rule)
     })
   }

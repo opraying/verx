@@ -37,6 +37,7 @@ import { TextSize } from './size.ts'
 import { Moors } from './moors.ts'
 import { boxIn } from './shares.ts'
 import { isNear, pageOf, Unseen } from './unseen.ts'
+import { held, type Keys, NOBODY } from './held.ts'
 import { bytes, Late, type Said } from './late.ts'
 import { file, render, sizes } from './picture.ts'
 import { items, type Node, putIn, readTree, text } from './tree.ts'
@@ -46,7 +47,6 @@ import { breath } from './breath.ts'
 import type { Spec } from './element.ts'
 import { type UiCoreHostEvent, putGuestUiCall, putGuestUiSight, takeGuestUiSaid, type GuestUiCall, type GuestUiDress, type GuestUiFrame, type GuestUiHop, type GuestUiPoke, type GuestUiSight, type UiHostChord, type UiHostDrawing, type UiHostHaul, type UiHostHeld, type UiHostOwnKey, type UiHostRowGoal, type UiHostSurroundings } from './wire.gen.ts'
 
-export const NOBODY: UiHostHeld = { cmd: false, ctrl: false, alt: false, shift: false, clicks: 0n, pen: null }
 /** So often the app is asked again because what it showed has another size than before. */
 const ROUNDS = 12
 export const CONTEXT_MENU = 4
@@ -123,6 +123,9 @@ export class Page {
   #wishes: GuestUiFrame['wishes'] = []
   #jobs = new Map<string, number>()
   #holds = false
+  /** The modifier keys that are down, and whether the app shows something for them: `u.holding()`. */
+  #holding = NOBODY
+  #asksHeld = false
   /** The shortcuts for all apps that were refused, by their ids. */
   #refused = new Map<bigint, string>()
   readonly #asks: Asks
@@ -289,6 +292,14 @@ export class Page {
   berthed() { this.poke() }
   tell(uid: bigint, event: UiCoreHostEvent, held: UiHostHeld = NOBODY, spot: [number, number] | null = null): boolean {
     return this.poke({ is: 'Event', path: this.way(uid, spot), event, held, lands: false })
+  }
+
+  /** What is held down now. An app that shows something for it is asked again. */
+  holds(now: Keys) {
+    const was = this.#holding
+    if (now.metaKey === was.cmd && now.ctrlKey === was.ctrl && now.altKey === was.alt && now.shiftKey === was.shift) return
+    this.#holding = held(now)
+    if (this.#asksHeld) this.poke()
   }
 
   /** The system went dark or light. What a server wrote stays until the app has said how it looks. */
@@ -521,6 +532,7 @@ export class Page {
     for (const [n, h] of f.courses) this.#courses.set(n, h)
     this.#easels = f.easels
     if (f.asks_gpu) this.#gpu.ask()
+    this.#asksHeld = f.reads[0]
     this.#gpu.take(f.paintings)
     for (const kind of f.own_asks) this.#own.set(kind, hasOwn(kind))
     for (const [n, bytes] of f.photos) this.#photos.set(n, URL.createObjectURL(new Blob([bytes as Uint8Array<ArrayBuffer>])))
@@ -718,7 +730,7 @@ export class Page {
       calm: matchMedia('(prefers-reduced-motion: reduce)').matches, strong: matchMedia('(prefers-contrast: more)').matches, text: this.#written && !this.#taken ? 1 : this.#size.times, by_touch,
       // A server does not know what the keys are called here and writes signs. They get their names as soon as the app has the page.
       keycaps: this.#written && !this.#taken || /Mac|iPhone|iPad/.test(navigator.userAgent) ? 'Signs' : 'Words',
-      holding: NOBODY, screens: [], keyboard: this.#keyboard.high ? 0 : null, keys_room: null, buttons: 0, buttons_after: 0, bars: false, heads: false, sent: 0n, count: 0n,
+      holding: this.#written && !this.#taken ? NOBODY : this.#holding, screens: [], keyboard: this.#keyboard.high ? 0 : null, keys_room: null, buttons: 0, buttons_after: 0, bars: false, heads: false, sent: 0n, count: 0n,
     }
   }
 
