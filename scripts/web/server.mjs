@@ -103,6 +103,34 @@ const tests = {
     b.logs.splice(0, b.logs.length, ...b.logs.filter(l => !/Content Security Policy/.test(l)))
     asked(usual)
   },
+  async 'an app whose script was lost on the way asks for it once more, also where only the scripts of the page run'() {
+    let lost = 0, most = 1
+    b.hear('Fetch.requestPaused', ({ requestId }) => { void (lost++ < most ? b.tell('Fetch.failRequest', { requestId, errorReason: 'ConnectionReset' }) : b.tell('Fetch.continueRequest', { requestId })) })
+    await b.tell('Fetch.enable', { patterns: [{ urlPattern: '*/ui_web.js*' }] })
+    try {
+      await at(usual.url + 'story/4'); await taken(); assert.equal(lost, 2)
+      // Its files are found as ever, and the thread of its work too.
+      await b.until("performance.getEntriesByType('resource').some(e => /\\/work\\.js(\\?v=\\w+)?$/.test(e.name))", 'work.js')
+      await b.press(button('Liked 0')); await b.until(has('Liked 1'))
+      // Once and no more.
+      const s = await serve(0, 0)
+      most = 9; lost = 0; await at(s.url + 'story/5'); await sleep(2000)
+      assert.equal(lost, 2); assert.equal(await b.js('window.ui_waits'), undefined)
+      // The browser would say that the page did not use what it loaded.
+      await b.tell('Page.navigate', { url: 'about:blank' })
+    } finally { await b.tell('Fetch.disable'); b.hear('Fetch.requestPaused') }
+    b.logs.splice(0, b.logs.length, ...b.logs.filter(l => !/ERR_CONNECTION_RESET|dynamically imported module|preload/.test(l)))
+    asked(usual)
+  },
+  async 'an app begins once with a script that the browser still has from before'() {
+    // As one that knows nothing of what a page of today may look for.
+    const older = Buffer.from(readFileSync(app + '/ui_web.js', 'utf8').replaceAll('ui_waits', 'ui_other')).toString('base64')
+    let came = 0
+    b.hear('Fetch.requestPaused', ({ requestId }) => { came++; void b.tell('Fetch.fulfillRequest', { requestId, responseCode: 200, responseHeaders: [{ name: 'Content-Type', value: 'text/javascript' }], body: older }) })
+    await b.tell('Fetch.enable', { patterns: [{ urlPattern: '*/ui_web.js*' }] })
+    try { await at(usual.url + 'story/4'); await taken(); await b.until(has('Reader 5')); await sleep(2000); assert.equal(await b.js("'ui_waits' in window"), false); assert.equal(came, 1); assert.deepEqual(await b.js('ui_web.page.dom.differs'), []) } finally { await b.tell('Fetch.disable'); b.hear('Fetch.requestPaused') }
+    asked(usual)
+  },
   async 'every answer has the heads that keep others out'() {
     for (const path of ['', 'story/4', 'story/03', 'nothing/here', 'ui_web.js', 'nothing.js', 'api/stories']) {
       const got = await fetch(usual.url + path, { redirect: 'manual' }); await got.text()
