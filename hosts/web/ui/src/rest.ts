@@ -1,6 +1,7 @@
 // The parts of a Wasm that `scripts/web/split.mjs` divided: one for each page of the app that has code of its own, and one with what ran on none. They are loaded after the first, that of the
 // address before all others, and every guest made of the first gets them. What happens if a guest wants something of one that is not there is in guest.ts.
 
+import { compiled } from './stalls.ts'
 import type { Thread } from './thread.ts'
 
 /** The part with this number is wanted and not there. The guest is as it was before it was called, and may be called with the same again once it has it. */
@@ -30,7 +31,7 @@ export async function brought(url: string, priority: 'high' | 'low', tries = 2):
   try {
     const got = await fetch(url, { priority })
     if (!got.ok) throw new Error(String(got.status))
-    return await WebAssembly.compileStreaming(got)
+    return await compiled(got)
   } catch (e) {
     // It fails now and then where the page before was left while it loaded the same file, and does not a second time.
     if (tries === 1) throw e

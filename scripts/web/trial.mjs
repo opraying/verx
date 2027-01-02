@@ -109,6 +109,18 @@ const tests = {
     await b.tell('Page.removeScriptToEvaluateOnNewDocument', { identifier })
     assert.deepEqual(await js('[...new Set(places)]'), [24])
   },
+  // Chrome does that about once in some thousand times, and says nothing.
+  async 'an app begins where the browser never says that something is compiled, and tells what it waits for'() {
+    const opens = async (source, until) => {
+      const { identifier } = await b.tell('Page.addScriptToEvaluateOnNewDocument', { source })
+      try { await b.tell('Page.navigate', { url: url + 'notes/2' }); await until() } finally { await b.tell('Page.removeScriptToEvaluateOnNewDocument', { identifier }) }
+    }
+    await opens('window.asked = 0; WebAssembly.compileStreaming = () => { asked++; return new Promise(() => {}) }', () => at('/notes/2', 'Note 2'))
+    assert(await js('asked') > 0, 'nothing was asked: this tests nothing'); assert.deepEqual(await js('[...ui_waits]'), [])
+    await opens('WebAssembly.instantiate = () => new Promise(() => {})', () => until("window.ui_waits?.has('the guests')"))
+    assert.deepEqual(await js('[...ui_waits]'), ['the guests'])
+    await load(url + 'notes/2'); await at('/notes/2', 'Note 2')
+  },
   async 'who would lose something is asked before the page goes'() {
     const asked = "(e => { dispatchEvent(e); return e.defaultPrevented })(new Event('beforeunload', { cancelable: true }))"
     assert.equal(await js(asked), false)

@@ -11,6 +11,7 @@ import { at, type Marks } from './marks.ts'
 import { Page, type Told } from './page.ts'
 import { Rest } from './rest.ts'
 import { Scout, Scouts } from './scout.ts'
+import { compiled as made, waited } from './stalls.ts'
 import { Style } from './style.ts'
 import { filed } from './late.ts'
 import { type Languages, NONE, prefers } from './languages.ts'
@@ -22,7 +23,7 @@ function fetched(url: URL): Promise<WebAssembly.Module> {
   return again(async () => {
     const got = await fetch(url)
     if (!got.ok) throw new Error(`${url.pathname.replace(/.*\//, '')}: ${got.status}`)
-    return WebAssembly.compileStreaming(got)
+    return made(got)
   }).catch(e => { throw new Error(`it could not be loaded: ${e instanceof Error ? e.message : String(e)}`) })
 }
 /** Several of the same app on one page load it once. */
@@ -35,18 +36,18 @@ function compiled(url: URL): Promise<WebAssembly.Module> {
 /** `where` is asked once everything is loaded. `files` is the folder it lies in, `base` where the addresses of its pages begin. */
 export async function start(where: () => Ground | Promise<Ground>, files: URL, app: string, entries: Entries, base: string, marks: Marks, languages: Languages = NONE): Promise<{ page: Page, style: Style }> {
   const urls = [at(app, files, marks), at('web_kit.wasm', files, marks)] as const, work = at('work.js', files, marks)
-  const [module, kit, assets] = await Promise.all([compiled(urls[0]), compiled(urls[1]), Assets.from(files)])
+  const [module, kit, assets] = await Promise.all([compiled(urls[0]), compiled(urls[1]), waited('assets.json', Assets.from(files))])
   // The address in the app, as `History` reckons it.
   const to = new URL(entries.href), goal = '/' + (to.pathname.startsWith(base) ? to.pathname.slice(base.length) : '') + to.search
   const rest = Rest.of(module, urls[0].href, goal), restOfKit = Rest.of(kit, urls[1].href, goal)
-  await Promise.all([rest?.page(), restOfKit?.page()])
+  await waited('the parts of the page', Promise.all([rest?.page(), restOfKit?.page()]))
   for (const r of [rest, restOfKit]) if (r && !r.loading) r.loads(new Thread(work))
-  const ground = await where()
-  await filed(ground.late)
+  const ground = await waited('the rest of the page', Promise.resolve(where()))
+  await waited('the answers beside the page', filed(ground.late))
   // After the page is read: a server may have said them.
   fonts(assets.fonts)
   const turn: Turn = { waits: false, ring() {}, ends: ground.ends }
-  const [guest, dresser] = await Promise.all([Guest.start(module, rest, answers(turn, assets)), Guest.start(kit, restOfKit, [])]), style = new Style(dresser, ground)
+  const [guest, dresser] = await waited('the guests', Promise.all([Guest.start(module, rest, answers(turn, assets)), Guest.start(kit, restOfKit, [])])), style = new Style(dresser, ground)
   ground.ends.throwIfAborted()
   const worker = new Thread<Told>(work)
   ground.ends.addEventListener('abort', () => worker.end())
@@ -59,7 +60,7 @@ export async function start(where: () => Ground | Promise<Ground>, files: URL, a
     restOfKit?.parts.forEach((part, i) => { if (part.module) worker.tell({ part: i, of: part.module, kit: true }) })
   }
   const page = new Page(guest, ground, style, worker, entries, base, turn, assets, languages, scouts, scouts && { app: new Scout(scouts, 'app', guest), kit: new Scout(scouts, 'kit', dresser) })
-  if (scouts) await page.begun
+  if (scouts) await waited('the first page', page.begun, ground.ends)
   // The first page stands by now.
   void restOfKit?.all().then(() => rest?.all())
   if (!restOfKit) void rest?.all()
